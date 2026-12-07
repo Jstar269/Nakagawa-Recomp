@@ -25,7 +25,7 @@
   they stay blue in both themes. tools/test_site_mobile.py renders the page headless at phone and desktop widths in
   every theme and checks it.
 
-  Keep the status text in step with docs/COMPATIBILITY.md, README.md and docs/RELEASE_NOTES_v0.0.3.md.
+  Keep the status text in step with docs/COMPATIBILITY.md, README.md and docs/RELEASE_NOTES_v0.0.4.md.
 -->
 <html lang="en">
 <head>
@@ -40,8 +40,8 @@
       if (choice === "light" || choice === "dark") { root.setAttribute("data-theme", choice); }
     })();
   </script>
-  <title>Nakagawa Recomp: play your PSP games as native PC programs</title>
-  <meta name="description" content="Nakagawa Recomp translates a PSP game you own into a Windows program, once, before you play. It isn't an emulator. Version 0.0.3 is an experimental pre-release for Windows 11. Hot Shots Tennis is playable, and most other games stop early.">
+  <title>Nakagawa Recomp: play your PSP games as native Windows programs</title>
+  <meta name="description" content="Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics and sound. Version 0.0.4 is an experimental pre-release for Windows 11. Hot Shots Tennis: Get a Grip is playable, and most other games are untested or stop early.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#1c3d6e" media="(prefers-color-scheme: light)" data-scheme="light">
   <meta name="theme-color" content="#152c50" media="(prefers-color-scheme: dark)" data-scheme="dark">
@@ -49,12 +49,12 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='14 14 212 212'%3E%3Crect x='14' y='14' width='212' height='212' rx='40' fill='%23102F57'/%3E%3Cpath fill='%238FB8F2' d='M34 34h46v62.8H34zM34 104h46v29.2H34zM34 140.4h46v29.2H34zM34 176.8h46v29.2H34z'/%3E%3Cpath fill='%23F5F7FA' d='M34 34h54l118 161.1V206h-46zM160 34h46v172h-46z'/%3E%3C/svg%3E">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Nakagawa Recomp">
-  <meta property="og:description" content="Play your PSP games as native PC programs. Version 0.0.3, an experimental pre-release, is out for Windows 11. You supply your own game.">
+  <meta property="og:description" content="Play your PSP games as native Windows programs. Version 0.0.4, an experimental pre-release, is out for Windows 11. You supply your own game.">
   <meta property="og:url" content="https://jstar269.github.io/Nakagawa-Recomp/">
-  <meta property="og:image" content="https://jstar269.github.io/Nakagawa-Recomp/images/brand/og-card.png">
+  <meta property="og:image" content="https://jstar269.github.io/Nakagawa-Recomp/images/brand/og-card-2.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="The Nakagawa Recomp mark beside the words: Nakagawa Recomp. Your PSP games, recompiled into native PC programs. MIPS to C to x86-64.">
+  <meta property="og:image:alt" content="The Nakagawa Recomp mark beside the words: Nakagawa Recomp. Your PSP games, recompiled into native Windows programs. MIPS to C to x86-64.">
   <meta name="twitter:card" content="summary_large_image">
   <style>
     /* ---- Tokens ---- */
@@ -235,13 +235,17 @@
     <section class="hero" aria-labelledby="intro-h">
       <div class="in">
         <p class="kicker">MIPS <span class="to">→</span> C <span class="to">→</span> x86-64</p>
-        <h1 id="intro-h">Play your PSP games as native PC programs.</h1>
-        <p class="intro">Nakagawa Recomp takes a PSP game you own and translates its code into a Windows program, once,
-          before you play. It isn't an emulator, and it includes no games: you play your own copy.</p>
-        <p class="status">v0.0.3 - Service Ace! is an experimental pre-release. Hot Shots Tennis is playable, in
-          Authentic, Enhanced or Ace mode, and most other games stop early.</p>
+        <h1 id="intro-h">Play your PSP games as native Windows programs.</h1>
+        <p class="intro">Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it
+          into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics
+          and sound, and a small interpreter runs valid code that wasn't translated, inside code the analyzer found. It
+          includes no games: you play your own copy.</p>
+        <p class="status">v0.0.4 - Pro Shop is an experimental pre-release for Windows 11; Linux is
+          <a href="https://github.com/Jstar269/Nakagawa-Recomp/issues/306">in progress</a>. Hot
+          Shots Tennis: Get a Grip is playable, in Authentic, Enhanced or Ace mode, and most other games are untested or stop
+          early.</p>
         <div class="cta">
-          <a class="btn" href="#download">Download v0.0.3</a>
+          <a class="btn" href="#download">Download v0.0.4</a>
           <a class="btn ghost" href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/COMPATIBILITY.md">See what works</a>
         </div>
         <iframe class="video" src="https://www.youtube-nocookie.com/embed/mddOVOH1U6g"
@@ -261,7 +265,12 @@
           <table class="dl">
             <thead><tr><th scope="col">Version</th><th scope="col" class="rel">Released</th><th scope="col" class="size">Size</th><th scope="col"><span class="visually-hidden">Download</span></th></tr></thead>
             <tbody><tr>
-              <td class="ver">v0.0.3 <span class="latest">Latest</span><span class="plat">Windows 11, 64-bit</span><span class="meta"><time datetime="2026-11-15">Nov 15, 2026</time> · 277 MB</span></td>
+              <td class="ver">v0.0.4 <span class="latest">Latest</span><span class="plat">Windows 11, 64-bit</span><span class="meta"><time datetime="2026-12-05">Dec 5, 2026</time> · 276 MB</span></td>
+              <td class="rel"><time datetime="2026-12-05">Dec 5, 2026</time></td>
+              <td class="size">276 MB</td>
+              <td><a class="btn" href="https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4">Download</a></td>
+            </tr><tr>
+              <td class="ver">v0.0.3<span class="plat">Windows 11, 64-bit</span><span class="meta"><time datetime="2026-11-15">Nov 15, 2026</time> · 277 MB</span></td>
               <td class="rel"><time datetime="2026-11-15">Nov 15, 2026</time></td>
               <td class="size">277 MB</td>
               <td><a class="btn" href="https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.3">Download</a></td>
@@ -278,45 +287,41 @@
             </tr></tbody>
           </table>
         </div>
-        <p class="small">You need Windows 11, a Vulkan graphics card, 8 GB of memory, and 5 GB of free space.
-          The download includes the build tools and no retail game data. To try a retail game, use an image of your own
-          PSP disc.</p>
-        <p class="small">v0.0.3 is a pre-release with one download, the portable ZIP
-          <code>nakagawa-recomp-0.0.3-windows-x64.zip</code>. It has no installer; one is planned for v0.1.0.</p>
+        <p class="small">You need Windows 11, 64-bit, a Vulkan graphics card, 8 GB of memory (16 GB recommended) and
+          5 GB of free space (10 GB recommended). The download includes the build tools and no retail game data. To try
+          a game you own, add a disc image of your own disc.</p>
+        <p class="small">v0.0.4 is a pre-release with one download, the portable ZIP
+          <code>nakagawa-recomp-0.0.4-windows-x64.zip</code>. It has no installer; one is planned for v0.1.0.</p>
         <p class="small"><b>Try the bundled demos.</b> Extract the ZIP, open <code>bin\nakagawa_player.exe</code>,
           and choose <b>3D Showcase</b> or <b>Breakout Showcase</b> under <b>TEST THIS PC</b>.
           Both run without a PSP disc or game files.
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/discussions/3026">Tell us how the demos run on your PC</a>.</p>
-        <p class="small">Updating from v0.0.2: extract v0.0.3 into a new folder. It finds your library, saves and
+        <p class="small">Updating from v0.0.3 or older: extract v0.0.4 into a new folder. It finds your library, saves and
           settings, and <b>Rebuild all</b> in the library rebuilds the games an older version built.</p>
         <p class="small">The download isn't code-signed, so Windows may warn you the first time.
-          <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.3/docs/RELEASE_NOTES_v0.0.3.md#checking-your-download">How to check your download</a>.</p>
+          <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.4/docs/RELEASE_NOTES_v0.0.4.md#checking-your-download">How to check your download</a>.</p>
       </div>
     </section>
 
     <section aria-labelledby="new-h">
       <div class="in">
-        <h2 id="new-h">What's new in v0.0.3</h2>
+        <h2 id="new-h">What's new in v0.0.4</h2>
         <ul class="new">
-          <li><b>Ace mode for Hot Shots Tennis.</b> Ace is Enhanced plus the game's 60 FPS game logic: the game itself
-            updates 60 times a second instead of 30. It is short of a steady 60: an earlier version of its package
-            measured 57 to 60 updates a second on a busy PC, with short dips.</li>
-          <li><b>LittleBigPlanet at 60, Experimental.</b> A 60 FPS game logic package for disc version 2.00 only. The
-            previous version of the package measured a median of 60 updates a second on a busy PC, with two scenes
-            that run long. The game itself is rated Experimental: nothing past the start of its first level has been
-            checked.</li>
-          <li><b>More Enhanced options</b>, each off until you turn it on: supersampling, full 32-bit colour, texture
-            packs you supply, texture scaling, finer curved surfaces and unclipped sound.</li>
-          <li><b>In the player:</b> a build queue and a build speed setting, screenshots with <code>F12</code>, fast
-            forward in Enhanced and Ace, Add to Steam, a disc check that needs no import, mouse aiming, and a notice
-            when a game is drawn in software.</li>
-          <li><b>Reported games.</b> Fixes follow three reports: a black screen in Sonic Rivals, a stop at start in
-            PaRappa the Rapper, and stutter in Warship Gunner 2 Portable. How far each gets now has not been fully
-            checked.</li>
-          <li><b>Hardening</b> of how the player unpacks its build tools, creates Memory Stick files and loads
-            DLLs.</li>
+          <li><b>Opt-in online features, Experimental.</b> The player's first online features: achievements, cover
+            art, online play and a cheat database download. Each is off until you turn it on, and the player stays
+            offline otherwise.</li>
+          <li><b>Cheats you supply.</b> The player reads CWCheat files you provide.</li>
+          <li><b>Dialogs in the game window.</b> A game's message boxes and save lists are now drawn inside its
+            window.</li>
+          <li><b>In the player:</b> a Pause button on the build queue, a game's own startup music on its page,
+            Enhanced and Ace options grouped in tabs, and a setup route for RecompLauncher.</li>
+          <li><b>Faster disc loading</b> in Enhanced and Ace while the game plays no sound.</li>
+          <li><b>Compatibility and accuracy.</b> Many system-call, graphics, movie and save-data fixes. Hot Shots
+            Tennis: Get a Grip is still the one retail game rated Playable.</li>
+          <li><b>Hardening.</b> The download no longer carries keys for the PSP firmware modules the player
+            refuses.</li>
         </ul>
-        <p class="small"><a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.3/docs/RELEASE_NOTES_v0.0.3.md">Read the release notes</a>
+        <p class="small"><a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.4/docs/RELEASE_NOTES_v0.0.4.md">Read the release notes</a>
           for what was measured, what is Experimental and what is known not to work.</p>
         <p class="small">v0.1.0 is next. Its planned work is on the
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/milestone/3">v0.1.0 milestone</a>.</p>
@@ -332,8 +337,9 @@
           <li><div><h3>Build it</h3><p>Press <b>BUILD PACKAGE</b>. The player translates the game's code into C and compiles
             it into a Windows program. It takes a few minutes and needs no internet.</p></div></li>
           <li><div><h3>Play</h3><p>Press <b>PLAY</b> to start the game, as released in Authentic mode, or in Enhanced mode
-            with options such as Smooth motion and Widescreen. A game that has an enhancement package also offers Ace mode. If
-            it needs something Nakagawa can't do yet, it stops and tells you what's missing.</p></div></li>
+            with options such as Smooth motion and Widescreen. A game that has an Ace package also offers Ace mode.
+            When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
+            always: some games end without naming a cause, and some keep running on a black screen.</p></div></li>
         </ol>
       </div>
     </section>
@@ -358,8 +364,9 @@
             ships for Hot Shots Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes
             are unchanged
             (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.3/docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic">what was measured</a>).</li>
-          <li><b>Ultrawide for any game.</b> On a screen wider than 16:9, the Widescreen option shows more of the 3D
-            scene; objects a game skips off screen can pop in at the edges.</li>
+          <li><b>Ultrawide for 3D scenes.</b> On a screen wider than 16:9, the Widescreen option shows more of a game's
+            3D scene; objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth
+            motion.</li>
           <li><b>Open PSP research.</b> Project-written test programs measure a real PSP, and the
             <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize">measured results</a>
             are public, for emulator developers too.</li>
@@ -367,7 +374,7 @@
         <p class="small">Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by default, with no telemetry
           (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/SETUP.md#network-use">network use</a>).</p>
         <p class="small"><b>When PPSSPP is the better choice:</b> to play most of the PSP library today, on PCs, phones
-          and handhelds, with save states. Nakagawa is an experimental pre-release with one playable game.</p>
+          and handhelds, with save states. Nakagawa is an experimental pre-release with one playable retail game.</p>
       </div>
     </section>
 
@@ -376,11 +383,11 @@
         <h2 id="shots-h">Screenshots</h2>
         <div class="strip" tabindex="0" role="region" aria-label="Screenshots, scroll sideways">
           <figure><img src="media/launcher-library.png" width="1440" height="900" loading="lazy" decoding="async"
-            alt="The Nakagawa launcher's library with two games added, Hot Shots Tennis: Get a Grip and LocoRoco, and a tile for adding a disc image."><figcaption>Your library</figcaption></figure>
+            alt="The Nakagawa player's library with two games added, Hot Shots Tennis: Get a Grip and LocoRoco, and a tile for adding a disc image."><figcaption>Your library</figcaption></figure>
           <figure><img src="media/launcher-building.png" width="1440" height="900" loading="lazy" decoding="async"
-            alt="The launcher building Hot Shots Tennis: Get a Grip. Preflight and Extract are done, Compile is at part 60 of 131, and Package comes last."><figcaption>Building a game</figcaption></figure>
+            alt="The player building Hot Shots Tennis: Get a Grip. Preflight and Extract are done, Compile is at part 60 of 131, and Package comes last."><figcaption>Building a game</figcaption></figure>
         </div>
-        <p class="small">Screenshots of the v0.0.1 launcher. The library shows the disc art of Hot Shots Tennis: Get a Grip and LocoRoco. Those games belong to their publishers and are shown only to identify them; this site contains no game data, and you need your own copy of a game to play it.</p>
+        <p class="small">Screenshots of the v0.0.1 player. The library shows the disc art of Hot Shots Tennis: Get a Grip and LocoRoco. Those games belong to their publishers and are shown only to identify them; this site contains no game data, and you need your own copy of a game to play it.</p>
       </div>
     </section>
 

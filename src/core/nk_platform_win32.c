@@ -7,6 +7,7 @@
 
 #include "nk_platform.h"
 #include "nk_data_migrate.h"
+#include "nk_shared_helpers.h"
 #include "nk_types.h"
 #include <windows.h>
 #include <sddl.h>
@@ -595,7 +596,28 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     WCHAR wmode[32];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0])) ||
         !utf8_to_wide(mode, wmode, sizeof(wmode) / sizeof(wmode[0]))) return NULL;
-    return _wfopen(wpath, wmode);
+    if (!strchr(mode, 'x')) return _wfopen(wpath, wmode);
+    /* CREATE_NEW, not the CRT's "x": an older msvcrt.dll refuses that mode letter. It fails
+       when a file already answers to the name, by its long name, its 8.3 short name or any
+       letter case of either. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD why = GetLastError();
+        errno = why == ERROR_FILE_EXISTS || why == ERROR_ALREADY_EXISTS     ? EEXIST
+                : why == ERROR_ACCESS_DENIED                                ? EACCES
+                : why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ? ENOENT
+                                                                          : EIO;
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+    return file;
 }
 
 /* RtlGetVersion reports the real version; GetVersionEx reports what the program's manifest
@@ -1043,6 +1065,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 UnlockFileEx(handle, 0, 1, 0, &at_zero);
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
+                if (GetTickCount64() - start >= timeout_ms) return false;
                 continue;
             }
             break;
@@ -2168,6 +2191,10 @@ bool nk_platform_can_front_process_windows(void) {
     return true;
 }
 
+const char *nk_platform_android_package_inbox(void) {
+    return NULL;
+}
+
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
 }
@@ -2181,6 +2208,12 @@ bool nk_platform_path_is_absolute(const char *path) {
     return (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
             path[1] == ':' && nk_platform_is_path_separator(path[2])) ||
            (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1]));
+}
+
+/* The rule is nk_shared_path_is_device's, so the readers linked without this backend (the
+   disc reader in nk_iso.c) refuse the same paths (#3337). */
+bool nk_platform_path_is_device(const char *path) {
+    return nk_shared_path_is_device(path);
 }
 
 bool nk_platform_path_chars_equal(char a, char b) {

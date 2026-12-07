@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
-/* Replay checkpoints, recording and replay (#2146, #2147). The format and the rules are in
- * replay_checkpoint.h. */
+/* Replay checkpoints, recording and replay (#2146, #2147), and the save states built on them
+ * (#2146 stage 1). The format and the rules are in replay_checkpoint.h. */
 
 #include "replay_checkpoint.h"
+#include "nkstate.h"         /* save states: the container (#2146) */
 #include "osk_text_entry.h" /* SR_OSK_TEXT_PENDING */
 #include "vfpu_tables.h"    /* sr_vfpu_sha256: the runtime's SHA-256 */
 
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,7 +201,6 @@ NkCkptDiff nk_ckpt_compare(const NkCheckpoint *expected, const NkCheckpoint *act
 #define CKPT_CHUNK ((size_t)1u << 20)
 #define CKPT_VRAM_BASE 0x04000000u
 #define CKPT_VRAM_SIZE 0x00200000u
-#define CKPT_RAM_SIZE 0x04000000u
 
 static NkCheckpoint s_ckpt;
 static int s_ckpt_taken;          /* s_ckpt holds this VBLANK's checkpoint */
@@ -257,7 +258,7 @@ static int ckpt_take(uint32_t vcount) {
     if (g_sr_vram_read_pending)
         sr_ge_vram_read_prepare(sr_vram_cpu_address(CKPT_VRAM_BASE), CKPT_VRAM_SIZE);
     nk_ckpt_add_chunks(&s_ckpt, "vram", CKPT_VRAM_BASE, SR_HOST_LINEAR(CKPT_VRAM_BASE), CKPT_VRAM_SIZE, CKPT_CHUNK);
-    nk_ckpt_add_chunks(&s_ckpt, "ram", SR_RAM_BASE, g_mem, CKPT_RAM_SIZE, CKPT_CHUNK);
+    nk_ckpt_add_chunks(&s_ckpt, "ram", SR_RAM_BASE, g_mem, SR_GUEST_RAM_SIZE, CKPT_CHUNK);
     s_ckpt_taken = 1;
     s_ckpt_taken_vcount = vcount;
     return !s_ckpt.overflow;
@@ -375,7 +376,7 @@ static int rec_buf_put(RecBuf *b, const void *bytes, size_t n) {
         b->data = p;
         b->cap = ncap;
     }
-    memcpy(b->data + b->len, bytes, n);
+    if (n) memcpy(b->data + b->len, bytes, n);
     b->len += n;
     return 1;
 }
@@ -396,8 +397,35 @@ static CkptCadence s_rr_cadence;
 static uint32_t s_rr_vcount;        /* the last VBLANK the hook saw */
 static int s_rr_seen_vblank;
 
-/* Recording. */
+/* Recording. The recorder writes SR_RECORD's file or, in save-state mode (SR_SAVESTATE_DIR), the
+ * run's own recording in memory; the two never run together. Each line is written whole, and the
+ * file is flushed after it, as it always was. */
 static FILE *s_rec_fp;
+static int s_ss_on;          /* SR_SAVESTATE_DIR: the run keeps its recording in memory */
+static RecBuf s_ss_rec;      /* that recording, every line since boot */
+static int s_ss_rec_failed;  /* it ran out of memory: no state can be written from this run */
+
+static int recording(void) { return s_rec_fp != NULL || s_ss_on; }
+
+static void rec_put(const char *text, size_t n) {
+    if (s_rec_fp) {
+        fwrite(text, 1, n, s_rec_fp);
+        fflush(s_rec_fp);
+    } else if (s_ss_on && !s_ss_rec_failed && !rec_buf_put(&s_ss_rec, text, n)) {
+        s_ss_rec_failed = 1;
+    }
+}
+
+/* One short line (a header, a pad run, an end line), formatted and written whole. */
+static void rec_line(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof line) die("recording: a line did not fit; the recording stops here");
+    rec_put(line, (size_t)n);
+}
 
 /* The keyboard request in progress, both modes: requests are numbered from 0 in call order,
  * and `pending` counts the polls this request has answered "still open". */
@@ -419,6 +447,7 @@ static size_t s_rep_pad_count;
 static size_t s_rep_pad_next;
 static char *s_rep_text;
 static char **s_rep_ckpt;           /* the recorded checkpoint lines, in order */
+static uint64_t *s_rep_ckpt_frame;  /* and the frame of each */
 static size_t s_rep_ckpt_count;
 static size_t s_rep_ckpt_next;
 static OskAnswer *s_rep_answ;       /* indexed by request number */
@@ -431,10 +460,22 @@ static int s_rep_flight_ok;
 static uint32_t s_rep_flight_frame;
 static int s_rep_have_end_line;
 static NkCheckpoint s_rep_expect;
+/* SR_LOADSTATE: the recording is a save state's. Its checkpoints are checked at their own
+ * frames, not on the cadence, and its verdicts are LOADSTATE_*, not REPLAY_*. */
+static int s_rep_state;
+static const char *s_verdict = "REPLAY";
 
 /* The executable's identity: SHA-256 over its size (8 bytes, little-endian) followed by the
- * SHA-256 of each 1 MiB block of the file, so it is computed without holding the file. */
+ * SHA-256 of each 1 MiB block of the file, so it is computed without holding the file. It is
+ * read once and kept. */
 static int exe_identity(char hex[65]) {
+    static char s_hex[65];
+    static int s_known = -1;
+    if (s_known >= 0) {
+        if (s_known) memcpy(hex, s_hex, sizeof s_hex);
+        return s_known;
+    }
+    s_known = 0;
     FILE *fp = NULL;
 #if defined(_WIN32)
     wchar_t path[4096];
@@ -466,7 +507,9 @@ static int exe_identity(char hex[65]) {
         for (unsigned i = 0; i < 8u; i++) digests.data[i] = (uint8_t)(total >> (8u * i));
         uint8_t d[32];
         sr_vfpu_sha256(digests.data, digests.len, d);
-        for (unsigned i = 0; i < 32u; i++) snprintf(hex + 2u * i, 3u, "%02x", d[i]);
+        for (unsigned i = 0; i < 32u; i++) snprintf(s_hex + 2u * i, 3u, "%02x", d[i]);
+        memcpy(hex, s_hex, sizeof s_hex);
+        s_known = 1;
     }
     free(digests.data);
     return ok;
@@ -493,6 +536,11 @@ static int disc_field(char out[REC_DISC_LEN]) {
 static void rr_exit(void);
 static void pad_flush(void);
 
+static void record_header(const char *exe, const char *disc) {
+    rec_line("NKREC v=1 every=%" PRIu32 " clock=deterministic exe=%s disc=%s abi=%u cpustate=%u\n",
+             s_rr_cadence.every, exe, disc, (unsigned)SR_CPUSTATE_ABI_VERSION, (unsigned)sizeof(CpuState));
+}
+
 static void record_setup(const char *path) {
     char exe[65], disc[REC_DISC_LEN];
     if (!exe_identity(exe)) die("SR_RECORD: this executable's identity could not be read; nothing is recorded");
@@ -503,14 +551,12 @@ static void record_setup(const char *path) {
         fflush(stderr);
         exit(1);
     }
-    fprintf(s_rec_fp, "NKREC v=1 every=%" PRIu32 " clock=deterministic exe=%s disc=%s abi=%u cpustate=%u\n",
-            s_rr_cadence.every, exe, disc, (unsigned)SR_CPUSTATE_ABI_VERSION, (unsigned)sizeof(CpuState));
-    fflush(s_rec_fp);
+    record_header(exe, disc);
 }
 
 static void refuse(const char *reason, size_t line) {
     s_rr = RR_OFF;
-    fprintf(stderr, "REPLAY_REFUSED reason=%s line=%zu\n", reason, line);
+    fprintf(stderr, "%s_REFUSED reason=%s line=%zu\n", s_verdict, reason, line);
     fflush(stderr);
     exit(1);
 }
@@ -631,25 +677,9 @@ static int parse_pad_value(const char *v, PadRun *r) {
     return 1;
 }
 
-static void replay_setup(const char *path) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        s_rr = RR_OFF;
-        fprintf(stderr, "REPLAY_REFUSED reason=io-error path='%s'\n", path);
-        fflush(stderr);
-        exit(1);
-    }
-    RecBuf text = {0};
-    uint8_t chunk[65536];
-    size_t got;
-    while ((got = fread(chunk, 1, sizeof chunk, fp)) > 0)
-        if (!rec_buf_put(&text, chunk, got)) refuse("out-of-memory", 0);
-    const int read_error = ferror(fp);
-    fclose(fp);
-    if (read_error || !rec_buf_put(&text, "", 1u)) refuse("io-error", 0);
-    s_rep_text = (char *)text.data;
-    if (strlen(s_rep_text) != text.len - 1u) refuse("malformed", 0); /* a NUL inside */
-
+/* Parse the recording in s_rep_text (NUL-terminated, every line ending in its newline) into the
+ * replay's tables. Each line is cut at its newline in place. */
+static void replay_parse(void) {
     char exe[65], disc[REC_DISC_LEN];
     size_t ckpt_cap = 0;
     size_t answ_cap = 0;
@@ -687,7 +717,13 @@ static void replay_setup(const char *path) {
             if (s_rep_ckpt_count && s_rep_expect.frame <= s_rep_end) refuse("checkpoint-order", line_no);
             if (s_rep_have_end_line) refuse("after-end", line_no);
             s_rep_end = s_rep_expect.frame;
+            const size_t index = s_rep_ckpt_count;
             if (!push_ptr(&s_rep_ckpt, &s_rep_ckpt_count, &ckpt_cap, line)) refuse("out-of-memory", line_no);
+            /* The frames array grows with the lines array: ckpt_cap is its capacity too. */
+            uint64_t *frames = (uint64_t *)realloc(s_rep_ckpt_frame, ckpt_cap * sizeof *frames);
+            if (!frames) refuse("out-of-memory", line_no);
+            s_rep_ckpt_frame = frames;
+            s_rep_ckpt_frame[index] = s_rep_expect.frame;
         } else if (strncmp(p, "NKANSW v=1 ", 11) == 0) {
             static OskAnswer a;
             if (s_rep_have_end_line) refuse("after-end", line_no);
@@ -745,6 +781,33 @@ static void replay_setup(const char *path) {
     }
     if (line_no == 0u) refuse("bad-magic", 0);
     if (s_rep_ckpt_count == 0u) refuse("no-checkpoints", line_no);
+}
+
+static void replay_setup(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        s_rr = RR_OFF;
+        fprintf(stderr, "REPLAY_REFUSED reason=io-error path='%s'\n", path);
+        fflush(stderr);
+        exit(1);
+    }
+    RecBuf text = {0};
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* The complete record grows in text. This buffer only stages one read
+     * and must fit inside the Lite coroutine's stack preflight margin. */
+    uint8_t chunk[4096];
+#else
+    uint8_t chunk[65536];
+#endif
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, fp)) > 0)
+        if (!rec_buf_put(&text, chunk, got)) refuse("out-of-memory", 0);
+    const int read_error = ferror(fp);
+    fclose(fp);
+    if (read_error || !rec_buf_put(&text, "", 1u)) refuse("io-error", 0);
+    s_rep_text = (char *)text.data;
+    if (strlen(s_rep_text) != text.len - 1u) refuse("malformed", 0); /* a NUL inside */
+    replay_parse();
     /* A run stopped by _Exit (a capture or a vblank budget) leaves no end line; it then
      * replays to its last checkpoint, which is where its record is known to be complete. */
     if (!s_rep_have_end_line)
@@ -752,47 +815,224 @@ static void replay_setup(const char *path) {
                 path, (unsigned long long)s_rep_end);
 }
 
+/* ---- save states (#2146 stage 1; replay_checkpoint.h) ------------------------------------ */
+
+/* The RPLY segment's two sides (nkstate.h): a capture saves the recording it is given; a load
+ * keeps a copy, NUL-terminated for the parser. Either saves it back unchanged, which is what
+ * nkstate_restore's save-back check compares. */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    uint8_t *owned; /* the load's copy */
+} RplySegment;
+
+static NkStateStatus rply_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
+    const RplySegment *seg = (const RplySegment *)ctx;
+    (void)detail;
+    (void)detail_cap;
+    return nkstate_buf_put(out, seg->data, seg->len) ? NKSTATE_OK : NKSTATE_NO_MEMORY;
+}
+
+static NkStateStatus rply_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
+    RplySegment *seg = (RplySegment *)ctx;
+    if (len == 0u || memchr(payload, '\0', len) != NULL) {
+        if (detail && detail_cap) snprintf(detail, detail_cap, "the recording is empty or not text");
+        return NKSTATE_SEGMENT_PAYLOAD;
+    }
+    uint8_t *copy = (uint8_t *)malloc(len + 1u);
+    if (!copy) return NKSTATE_NO_MEMORY;
+    memcpy(copy, payload, len);
+    copy[len] = 0u;
+    free(seg->owned);
+    seg->owned = copy;
+    seg->data = copy;
+    seg->len = len;
+    return NKSTATE_OK;
+}
+
+/* What a state binds itself to, for this run: the executable (the digest SR_RECORD's exe= also
+ * names), the runtime build (SR_BUILD_ID), the disc ID and the deterministic clock. */
+static NkStateIdentity s_self;
+static char s_self_exe[65];
+static char s_self_disc[REC_DISC_LEN];
+
+/* Returns NULL, or the refusal's name when the executable cannot be read or SR_DISC_ID is not a
+ * disc ID. A build without SR_BUILD_ID leaves the runtime field empty: the container refuses it
+ * as no-runtime-identity on both sides. */
+static const char *self_identity(void) {
+    memset(&s_self, 0, sizeof s_self);
+    if (!exe_identity(s_self_exe)) return "no-executable-identity";
+    if (!disc_field(s_self_disc)) return "disc-id";
+    for (unsigned i = 0; i < 32u; i++)
+        s_self.executable[i] = (uint8_t)((hexval(s_self_exe[2u * i]) << 4) | hexval(s_self_exe[2u * i + 1u]));
+    s_self.kind = NKSTATE_KIND_STATE;
+    const char *build = sr_flight_build_id();
+    const size_t n = build ? strlen(build) : 0u;
+    if (n <= NKSTATE_RUNTIME_ID_LEN) memcpy(s_self.runtime, build, n);
+    if (strcmp(s_self_disc, "-") != 0) memcpy(s_self.disc_id, s_self_disc, strlen(s_self_disc));
+    s_self.flags = NKSTATE_FLAG_DETERMINISTIC_CLOCK;
+    return NULL;
+}
+
+static char *s_ss_dir;             /* SR_SAVESTATE_DIR */
+#define SS_AT_MAX 8u
+static uint32_t s_ss_at[SS_AT_MAX]; /* SR_SAVESTATE_AT */
+static size_t s_ss_at_count, s_ss_at_next;
+static volatile int s_ss_key;      /* the save key: save at the next VBLANK */
+static int s_ss_wrote;             /* the run wrote a user file (sr_savestate_user_write) */
+static uint32_t s_ss_wrote_vcount;
+static char s_ss_wrote_what[32];
+static int s_ss_have_ckpt;         /* the recording holds a checkpoint line, the last at: */
+static uint64_t s_ss_last_ckpt;
+
+/* SR_SAVESTATE_AT: up to SS_AT_MAX ascending VBLANK numbers, comma-separated. */
+static void savestate_parse_at(const char *at) {
+    const char *p = at;
+    if (!at || !at[0]) return;
+    for (;;) {
+        char num[16];
+        const size_t n = strcspn(p, ",");
+        uint32_t v;
+        if (n == 0u || n >= sizeof num || s_ss_at_count == SS_AT_MAX) break;
+        memcpy(num, p, n);
+        num[n] = '\0';
+        if (!parse_u32(num, &v) || (s_ss_at_count && v <= s_ss_at[s_ss_at_count - 1u])) break;
+        s_ss_at[s_ss_at_count++] = v;
+        p += n;
+        if (*p == '\0') return;
+        p++;
+    }
+    fprintf(stderr, "SR_SAVESTATE_AT: invalid value '%s'; must be 1 to %u ascending VBLANK numbers, "
+                    "comma-separated\n", at, SS_AT_MAX);
+    fflush(stderr);
+    exit(1);
+}
+
+static void savestate_setup(const char *dir, const char *at) {
+    const size_t n = strlen(dir);
+    if (!s_self.runtime[0])
+        die("SAVESTATE_REFUSED reason=no-runtime-identity frame=start detail=this build carries no "
+            "SR_BUILD_ID, so nothing could tell its states from another build's");
+    savestate_parse_at(at);
+    s_ss_dir = (char *)malloc(n + 1u);
+    if (!s_ss_dir) die("SAVESTATE_REFUSED reason=out-of-memory frame=start detail=the folder's name");
+    memcpy(s_ss_dir, dir, n + 1u);
+    s_ss_on = 1;
+    record_header(s_self_exe, s_self_disc);
+}
+
+static void load_refused(const char *reason, const char *detail) {
+    s_rr = RR_OFF;
+    fprintf(stderr, "LOADSTATE_REFUSED reason=%s detail=%s\n", reason, detail && detail[0] ? detail : "-");
+    fflush(stderr);
+    exit(1);
+}
+
+/* SR_LOADSTATE: every check the container makes, then the recording becomes this run's replay. */
+static void loadstate_setup(const char *path) {
+    static RplySegment s_loaded;
+    char detail[256] = "";
+    NkStateBuf file = {0};
+    s_verdict = "LOADSTATE";
+    s_rep_state = 1;
+    NkStateStatus status = nkstate_read_file(path, &file, detail, sizeof detail);
+    if (status == NKSTATE_OK) {
+        const NkStateExporter rply = {NKSTATE_RPLY_TAG, "replay", NKSTATE_RPLY_VERSION, rply_save, rply_load,
+                                      &s_loaded};
+        const NkStateExpect expect = {&s_self, 1, &rply, 1u};
+        status = nkstate_restore(file.data, file.len, &expect, detail, sizeof detail);
+    }
+    nkstate_buf_free(&file);
+    if (status != NKSTATE_OK) load_refused(nkstate_status_name(status), detail);
+    s_rep_text = (char *)s_loaded.owned;
+    s_loaded.owned = NULL;
+    replay_parse();
+    /* A state's own shape: the recording ends at the frame of its last checkpoint. */
+    if (!s_rep_have_end_line || s_rep_ckpt_frame[s_rep_ckpt_count - 1u] != s_rep_end) refuse("not-a-state", 0);
+    fprintf(stderr, "LOADSTATE: replaying to frame %llu (%zu checkpoint%s to check)\n",
+            (unsigned long long)s_rep_end, s_rep_ckpt_count, s_rep_ckpt_count == 1u ? "" : "s");
+    fflush(stderr);
+}
+
+/* ---- the mode ------------------------------------------------------------------------------ */
+
 static void rr_setup(void) {
     const char *rec = getenv("SR_RECORD");
     const char *rep = getenv("SR_REPLAY");
-    const int recording = rec && rec[0];
+    const char *dir = getenv("SR_SAVESTATE_DIR");
+    const char *load = getenv("SR_LOADSTATE");
+    const char *at = getenv("SR_SAVESTATE_AT");
+    const int recording_file = rec && rec[0];
     const int replaying = rep && rep[0];
+    const int saving = dir && dir[0];
+    const int loading = load && load[0];
     s_rr = RR_OFF;
-    if (!recording && !replaying) return;
-    if (recording && replaying) die("SR_RECORD and SR_REPLAY are both set; a run does one or the other");
-    if (!sched_clock_deterministic())
-        die(recording ? "SR_RECORD needs SR_DETERMINISTIC_CLOCK=1: a run paced by the host clock cannot be replayed"
-                      : "REPLAY_REFUSED reason=clock-not-deterministic line=0 (set SR_DETERMINISTIC_CLOCK=1)");
-    if (recording) {
+    if (at && at[0] && !saving) die("SR_SAVESTATE_AT needs SR_SAVESTATE_DIR, the folder states are saved to");
+    if (!recording_file && !replaying && !saving && !loading) return;
+    if (recording_file && replaying) die("SR_RECORD and SR_REPLAY are both set; a run does one or the other");
+    if ((saving || loading) && (recording_file || replaying))
+        die("SR_SAVESTATE_DIR and SR_LOADSTATE keep their own recording; SR_RECORD and SR_REPLAY cannot be "
+            "combined with them");
+    if (!sched_clock_deterministic()) {
+        if (recording_file || replaying)
+            die(recording_file ? "SR_RECORD needs SR_DETERMINISTIC_CLOCK=1: a run paced by the host clock cannot be replayed"
+                               : "REPLAY_REFUSED reason=clock-not-deterministic line=0 (set SR_DETERMINISTIC_CLOCK=1)");
+        die(loading ? "LOADSTATE_REFUSED reason=clock-not-deterministic detail=set SR_DETERMINISTIC_CLOCK=1"
+                    : "SAVESTATE_REFUSED reason=clock-not-deterministic frame=start detail=SR_SAVESTATE_DIR needs "
+                      "SR_DETERMINISTIC_CLOCK=1: a run paced by the host clock cannot be replayed");
+    }
+    if (recording_file) {
         s_rr_cadence.every = read_every();
         record_setup(rec);
         s_rr = RR_RECORD;
-    } else {
+    } else if (replaying) {
         replay_setup(rep);
         s_rr = RR_REPLAY;
+    } else {
+        const char *why = self_identity();
+        if (why) {
+            if (loading) load_refused(why, "this executable's identity or SR_DISC_ID could not be read");
+            fprintf(stderr, "SAVESTATE_REFUSED reason=%s frame=start detail=this executable's identity or "
+                            "SR_DISC_ID could not be read\n", why);
+            fflush(stderr);
+            exit(1);
+        }
+        if (loading) {
+            loadstate_setup(load);
+            s_rr = RR_REPLAY;
+        }
+        /* The header's cadence: a state's recording takes no periodic checkpoints. */
+        s_rr_cadence.every = read_every();
+        if (saving) savestate_setup(dir, at);
+        /* A run that loads a state is paced from LOADSTATE_COMPLETE on (rr_complete). */
+        if (saving && !loading) sched_set_savestate_host_paced(1);
     }
     if (atexit(rr_exit) != 0) die("replay: could not register the exit handler");
 }
 
 static void rr_complete(uint32_t vcount) {
-    fprintf(stderr, "REPLAY_COMPLETE frame=%" PRIu32 " checkpoints=%zu answers=%zu\n", vcount, s_rep_ckpt_count,
-            s_rep_answ_count);
+    fprintf(stderr, "%s_COMPLETE frame=%" PRIu32 " checkpoints=%zu answers=%zu\n", s_verdict, vcount,
+            s_rep_ckpt_count, s_rep_answ_count);
     fflush(stderr);
     s_rr = RR_COMPLETE;
+    if (s_rep_state) sched_set_savestate_host_paced(1);
 }
 
 static void record_answer(uint32_t request, uint32_t pending, AnswResult result, const wchar_t *text, int cap) {
-    fprintf(s_rec_fp, "NKANSW v=1 call=osk request=%" PRIu32 " pending=%" PRIu32 " result=%s units=", request,
-            pending, k_answ_result[result]);
-    if (result == ANSW_OK) {
-        int n = 0;
-        for (; n < cap - 1 && text[n]; n++) fprintf(s_rec_fp, "%08" PRIx32, (uint32_t)text[n]);
-        if (n == 0) fputc('-', s_rec_fp); /* confirmed with no text */
-    } else {
-        fputc('-', s_rec_fp);
-    }
-    fputc('\n', s_rec_fp);
-    fflush(s_rec_fp);
+    char line[96u + 8u * SR_REPLAY_OSK_UNITS];
+    int n = snprintf(line, sizeof line, "NKANSW v=1 call=osk request=%" PRIu32 " pending=%" PRIu32 " result=%s units=",
+                     request, pending, k_answ_result[result]);
+    if (n < 0) return;
+    size_t len = (size_t)n;
+    int units = 0;
+    if (result == ANSW_OK)
+        for (; units < cap - 1 && units < (int)SR_REPLAY_OSK_UNITS - 1 && text[units]; units++) {
+            snprintf(line + len, 9u, "%08" PRIx32, (uint32_t)text[units]);
+            len += 8u;
+        }
+    if (units == 0) line[len++] = '-'; /* cancelled, abandoned, open, or confirmed with no text */
+    line[len++] = '\n';
+    rec_put(line, len);
 }
 
 /* The first divergent checkpoint arms the flight recorder, when SR_FLIGHT records (#2147): with
@@ -822,6 +1062,17 @@ static void flight_divergence(void) {
                 s_rep_flight_frame, s_rep_flight.kind, s_rep_flight.occurrence, s_rep_flight.after);
 }
 
+/* This VBLANK's checkpoint (s_ckpt, just taken) goes into the save-state recording, after every
+ * pad sample before it, so a state saved later checks it too. */
+static void ss_note_checkpoint(uint32_t vcount) {
+    if (!nk_ckpt_format(&s_ckpt, s_ckpt_line, sizeof s_ckpt_line)) return; /* checked by the caller */
+    pad_flush();
+    if (s_ss_have_ckpt && s_ss_last_ckpt == vcount) return;
+    rec_put(s_ckpt_line, strlen(s_ckpt_line));
+    s_ss_have_ckpt = 1;
+    s_ss_last_ckpt = vcount;
+}
+
 static void rr_vblank(uint32_t vcount) {
     s_rr_vcount = vcount;
     s_rr_seen_vblank = 1;
@@ -833,12 +1084,15 @@ static void rr_vblank(uint32_t vcount) {
         pad_flush(); /* every sample before this VBLANK's own */
         if (!ckpt_take(vcount) || !nk_ckpt_format(&s_ckpt, s_ckpt_line, sizeof s_ckpt_line))
             die("SR_RECORD: a checkpoint did not fit (too many threads); the recording stops here");
-        fputs(s_ckpt_line, s_rec_fp);
-        fflush(s_rec_fp);
+        rec_put(s_ckpt_line, strlen(s_ckpt_line));
         return;
     }
     if (s_rr != RR_REPLAY) return;
-    if (cadence_due(&s_rr_cadence, vcount) && s_rep_ckpt_next < s_rep_ckpt_count) {
+    /* A recording's checkpoints are checked on its cadence; a state's at their own frames, since
+     * the last one is the save VBLANK, wherever it fell. */
+    const int due = s_rep_state ? s_rep_ckpt_next < s_rep_ckpt_count && vcount >= s_rep_ckpt_frame[s_rep_ckpt_next]
+                                : cadence_due(&s_rr_cadence, vcount);
+    if (due && s_rep_ckpt_next < s_rep_ckpt_count) {
         char detail[96];
         NkCkptMismatch m;
         const size_t index = s_rep_ckpt_next;
@@ -850,7 +1104,7 @@ static void rr_vblank(uint32_t vcount) {
         const int taken = ckpt_take(vcount);
         const NkCkptDiff diff = taken ? nk_ckpt_compare(&s_rep_expect, &s_ckpt, &m) : NK_CKPT_SAME;
         if (!taken || diff != NK_CKPT_SAME) {
-            fprintf(stderr, "REPLAY_MISMATCH frame=%" PRIu32 " index=%zu kind=%s digest=%s\n", vcount, index,
+            fprintf(stderr, "%s_MISMATCH frame=%" PRIu32 " index=%zu kind=%s digest=%s\n", s_verdict, vcount, index,
                     taken ? nk_ckpt_diff_name(diff) : "overflow",
                     !taken || diff == NK_CKPT_FRAME ? "-" : m.name);
             flight_divergence();
@@ -861,6 +1115,7 @@ static void rr_vblank(uint32_t vcount) {
         s_rep_ckpt_next++;
         s_rep_flight_ok = sr_flight_mark(&s_rep_flight);
         s_rep_flight_frame = vcount;
+        if (s_ss_on) ss_note_checkpoint(vcount);
     }
     if (s_rep_ckpt_next == s_rep_ckpt_count && vcount >= s_rep_end) rr_complete(vcount);
 }
@@ -869,22 +1124,163 @@ static void rr_exit(void) {
     if (s_rr == RR_RECORD && s_rec_fp) {
         if (s_osk_pending) record_answer(s_osk_request, s_osk_pending, ANSW_OPEN, NULL, 0);
         pad_flush();
-        if (s_rr_seen_vblank) fprintf(s_rec_fp, "NKREC_END frame=%" PRIu32 "\n", s_rr_vcount);
+        if (s_rr_seen_vblank) rec_line("NKREC_END frame=%" PRIu32 "\n", s_rr_vcount);
         fclose(s_rec_fp);
         s_rec_fp = NULL;
     } else if (s_rr == RR_REPLAY) {
         /* Not a pass: the run stopped before the recording was used up. */
-        fprintf(stderr, "REPLAY_NOT_RUN reached=%" PRIu32 " end=%llu checkpoints=%zu/%zu\n", s_rr_vcount,
+        fprintf(stderr, "%s_NOT_RUN reached=%" PRIu32 " end=%llu checkpoints=%zu/%zu\n", s_verdict, s_rr_vcount,
                 (unsigned long long)s_rep_end, s_rep_ckpt_next, s_rep_ckpt_count);
         fflush(stderr);
     }
+}
+
+/* ---- saving a state ------------------------------------------------------------------------ */
+
+static void ss_refused(const char *reason, uint32_t vcount, const char *detail) {
+    fprintf(stderr, "SAVESTATE_REFUSED reason=%s frame=%" PRIu32 " detail=%s\n", reason, vcount,
+            detail && detail[0] ? detail : "-");
+    fflush(stderr);
+}
+
+/* Save at this VBLANK, before its pad sample: the recording so far, this VBLANK's checkpoint and
+ * the end line, in one RPLY segment. Reads guest state only; a refusal writes nothing. */
+static void ss_save(uint32_t vcount) {
+    char detail[320] = "";
+    if (s_rr == RR_REPLAY) {
+        snprintf(detail, sizeof detail, "a state is still loading; the run is live from frame %llu",
+                 (unsigned long long)s_rep_end);
+        ss_refused("not-quiet", vcount, detail);
+        return;
+    }
+    if (s_osk_pending) {
+        ss_refused("not-quiet", vcount, "the on-screen keyboard is open");
+        return;
+    }
+    if (s_ss_wrote) {
+        snprintf(detail, sizeof detail,
+                 "the game wrote the Memory Stick or a user file (%s) at frame %" PRIu32 "; a load would "
+                 "have to replay that write, which stage 1 never does", s_ss_wrote_what, s_ss_wrote_vcount);
+        ss_refused("user-file-write", vcount, detail);
+        return;
+    }
+    if (!ckpt_take(vcount) || !nk_ckpt_format(&s_ckpt, s_ckpt_line, sizeof s_ckpt_line)) {
+        ss_refused("too-many-threads", vcount, "this VBLANK's checkpoint does not fit");
+        return;
+    }
+    ss_note_checkpoint(vcount);
+    if (s_ss_rec_failed) {
+        ss_refused("out-of-memory", vcount, "the recording since boot did not fit in memory");
+        return;
+    }
+    char end[48];
+    const int end_len = snprintf(end, sizeof end, "NKREC_END frame=%" PRIu32 "\n", vcount);
+    RecBuf payload = {0};
+    if (end_len < 0 || !rec_buf_put(&payload, s_ss_rec.data, s_ss_rec.len) ||
+        !rec_buf_put(&payload, end, (size_t)end_len)) {
+        free(payload.data);
+        ss_refused("out-of-memory", vcount, "copying the recording");
+        return;
+    }
+    RplySegment seg = {payload.data, payload.len, NULL};
+    const NkStateExporter rply = {NKSTATE_RPLY_TAG, "replay", NKSTATE_RPLY_VERSION, rply_save, rply_load, &seg};
+    const NkStateRequirement required = {NKSTATE_RPLY_TAG, "replay"};
+    NkStateBuf image = {0};
+    NkStateStatus status = nkstate_capture(&s_self, &required, 1u, &rply, 1u, &image, detail, sizeof detail);
+    free(payload.data);
+    const char *disc = s_self_disc[0] && strcmp(s_self_disc, "-") != 0 ? s_self_disc : "NODISC";
+    const size_t dir_len = strlen(s_ss_dir);
+    const int slash = dir_len && s_ss_dir[dir_len - 1u] != '/' && s_ss_dir[dir_len - 1u] != '\\';
+    const size_t path_cap = dir_len + 1u + strlen(disc) + sizeof ".nkstate";
+    char *path = (char *)malloc(path_cap);
+    if (status == NKSTATE_OK && !path) {
+        status = NKSTATE_NO_MEMORY;
+        snprintf(detail, sizeof detail, "the file's name");
+    }
+    if (status == NKSTATE_OK) {
+        snprintf(path, path_cap, "%s%s%s.nkstate", s_ss_dir, slash ? "/" : "", disc);
+        status = nkstate_write_file(path, &image, detail, sizeof detail);
+    }
+    if (status != NKSTATE_OK) {
+        ss_refused(nkstate_status_name(status), vcount, detail);
+    } else {
+        fprintf(stderr, "SAVESTATE_SAVED frame=%" PRIu32 " bytes=%zu path=%s\n", vcount, image.len, path);
+        fflush(stderr);
+    }
+    nkstate_buf_free(&image);
+    free(path);
+}
+
+static void ss_vblank(uint32_t vcount) {
+    int want = 0;
+    if (s_ss_key) {
+        s_ss_key = 0;
+        want = 1;
+    }
+    while (s_ss_at_next < s_ss_at_count && vcount >= s_ss_at[s_ss_at_next]) {
+        s_ss_at_next++;
+        want = 1;
+    }
+    if (want) ss_save(vcount);
+}
+
+#if defined(SR_HLE_THREAD_SELFTEST)
+static jmp_buf *s_test_stop;
+void sr_replay_test_set_loading(int on) {
+    s_rr = on ? RR_REPLAY : RR_OFF;
+    s_rep_state = on != 0;
+    s_verdict = on ? "LOADSTATE" : "REPLAY";
+}
+void sr_replay_test_set_stop(jmp_buf *stop) { s_test_stop = stop; }
+#endif
+
+void sr_savestate_user_write(const char *what) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    if (s_rr == RR_REPLAY && s_rep_state) {
+        /* Nothing is proven until the state's checkpoint matches: stop before the host file
+         * changes. */
+        s_rr = RR_OFF;
+        fprintf(stderr, "LOADSTATE_STOPPED reason=user-file-write frame=%" PRIu32 " op=%s detail=the replay "
+                        "reached a write to the Memory Stick or a user file before its check; nothing was "
+                        "written\n", s_rr_vcount, what && what[0] ? what : "-");
+        fflush(stderr);
+#if defined(SR_HLE_THREAD_SELFTEST)
+        if (s_test_stop) longjmp(*s_test_stop, 1);
+#endif
+        exit(1);
+    }
+    if (s_ss_on && !s_ss_wrote) {
+        s_ss_wrote = 1;
+        s_ss_wrote_vcount = s_rr_vcount;
+        snprintf(s_ss_wrote_what, sizeof s_ss_wrote_what, "%s", what && what[0] ? what : "-");
+    }
+}
+
+void sr_savestate_request(void) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    if (!s_ss_on) {
+        static int told;
+        if (!told) {
+            told = 1;
+            ss_refused("off", s_rr_vcount,
+                       "save states are off: start the run with SR_SAVESTATE_DIR and SR_DETERMINISTIC_CLOCK=1");
+        }
+        return;
+    }
+    s_ss_key = 1;
+}
+
+int sr_savestate_mode(void) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    return s_ss_on || s_rep_state;
 }
 
 void sr_replay_checkpoint_vblank(uint32_t vcount) {
     s_ckpt_taken = 0; /* the guest ran since the last call */
     if (s_stream_on != 0) stream_vblank(vcount);
     if (s_rr == RR_UNREAD) rr_setup();
-    if (s_rr != RR_OFF) rr_vblank(vcount);
+    if (s_rr != RR_OFF || s_ss_on) rr_vblank(vcount);
+    if (s_ss_on) ss_vblank(vcount);
 }
 
 /* After REPLAY_COMPLETE the recording may still hold input taken after its last checkpoint (the
@@ -897,7 +1293,7 @@ static int serving_pad(void) { return s_rr == RR_REPLAY || (s_rr == RR_COMPLETE 
 
 static void missing_answer(const char *what) {
     s_rr = RR_OFF;
-    fprintf(stderr, "REPLAY_MISSING_ANSWER call=osk request=%" PRIu32 " frame=%" PRIu32 " detail=%s\n",
+    fprintf(stderr, "%s_MISSING_ANSWER call=osk request=%" PRIu32 " frame=%" PRIu32 " detail=%s\n", s_verdict,
             s_osk_request, s_rr_vcount, what);
     fflush(stderr);
     exit(1);
@@ -928,6 +1324,8 @@ int sr_replay_osk_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out
             why = a->result == ANSW_OPEN ? "polled-past-recording" : "polled-after-abandon";
         }
         if (!why) {
+            /* A save-state recording keeps the answer it served, so a later state holds it. */
+            if (recording()) record_answer(s_osk_request, s_osk_pending, a->result, out, cap);
             s_osk_request++;
             s_osk_pending = 0;
             return a->result == ANSW_OK;
@@ -936,12 +1334,14 @@ int sr_replay_osk_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out
         s_osk_live = 1; /* used up: the person answers from here */
     }
     const int answer = live(desc, initial, out, cap, input_type);
-    /* Host failure is not a guest answer and must never be serialized as CANCEL. */
-    if (s_rr != RR_RECORD || answer == SR_OSK_TEXT_UNAVAILABLE) return answer;
+    if (!recording()) return answer;
     if (answer == SR_OSK_TEXT_PENDING) {
         s_osk_pending++;
         return answer;
     }
+    /* A host that cannot show the keyboard declines the field, and the guest is told it was
+     * cancelled (hle_utility.c, osk_decline_field): that is the answer the recording keeps, so a
+     * replay serves the same cancel. The caller still gets SR_OSK_TEXT_UNAVAILABLE, to name it. */
     record_answer(s_osk_request, s_osk_pending, answer == 1 ? ANSW_OK : ANSW_CANCEL, out, cap);
     s_osk_request++;
     s_osk_pending = 0;
@@ -955,6 +1355,7 @@ void sr_replay_osk_abandon(void (*live_abandon)(void)) {
             if (s_rr == RR_REPLAY) return; /* no request open: nothing to abandon, as live */
         } else if (s_osk_request < s_rep_answ_count && s_rep_answ[s_osk_request].result == ANSW_ABANDONED &&
                    s_rep_answ[s_osk_request].pending == s_osk_pending) {
+            if (recording()) record_answer(s_osk_request, s_osk_pending, ANSW_ABANDONED, NULL, 0);
             s_osk_request++;
             s_osk_pending = 0;
             return;
@@ -964,7 +1365,7 @@ void sr_replay_osk_abandon(void (*live_abandon)(void)) {
             s_osk_live = 1;
         }
     }
-    if (s_rr == RR_RECORD && s_osk_pending) {
+    if (recording() && s_osk_pending) {
         record_answer(s_osk_request, s_osk_pending, ANSW_ABANDONED, NULL, 0);
         s_osk_request++;
         s_osk_pending = 0;
@@ -974,21 +1375,22 @@ void sr_replay_osk_abandon(void (*live_abandon)(void)) {
 
 /* ---- the pad sample (sr_ctrl_sample, hle_route.c) ---------------------------------------- */
 
-/* Pad samples are numbered from 0 in call order. A run of equal samples is one NKPAD line. */
-static PadRun s_pad_run;      /* record: the run being built */
+/* Pad samples are numbered from 0 in call order. A run of equal samples is one NKPAD line. The
+ * recorder and the replay keep their own count: a loaded state's run does both. */
+static PadRun s_pad_run;          /* record: the run being built */
 static int s_pad_run_open;
-static uint64_t s_pad_ordinal; /* the next sample's number, both modes */
+static uint64_t s_rec_pad_ordinal; /* record: the next sample's number */
+static uint64_t s_pad_ordinal;     /* replay: the next sample's number */
 
 static void pad_flush(void) {
-    if (!s_pad_run_open || !s_rec_fp) return;
-    fprintf(s_rec_fp, "NKPAD v=1 first=%llu count=%llu value=", (unsigned long long)s_pad_run.first,
-            (unsigned long long)s_pad_run.count);
+    if (!s_pad_run_open || !recording()) return;
     if (s_pad_run.skip)
-        fputs("skip\n", s_rec_fp);
+        rec_line("NKPAD v=1 first=%llu count=%llu value=skip\n", (unsigned long long)s_pad_run.first,
+                 (unsigned long long)s_pad_run.count);
     else
-        fprintf(s_rec_fp, "%08" PRIx32 ".%u.%u.%u\n", s_pad_run.buttons, (unsigned)s_pad_run.lx,
-                (unsigned)s_pad_run.ly, (unsigned)s_pad_run.keyboard);
-    fflush(s_rec_fp);
+        rec_line("NKPAD v=1 first=%llu count=%llu value=%08" PRIx32 ".%u.%u.%u\n",
+                 (unsigned long long)s_pad_run.first, (unsigned long long)s_pad_run.count, s_pad_run.buttons,
+                 (unsigned)s_pad_run.lx, (unsigned)s_pad_run.ly, (unsigned)s_pad_run.keyboard);
     s_pad_run_open = 0;
 }
 
@@ -1003,11 +1405,11 @@ static void pad_record(const PadRun *v) {
     } else {
         pad_flush();
         s_pad_run = *v;
-        s_pad_run.first = s_pad_ordinal;
+        s_pad_run.first = s_rec_pad_ordinal;
         s_pad_run.count = 1u;
         s_pad_run_open = 1;
     }
-    s_pad_ordinal++;
+    s_rec_pad_ordinal++;
 }
 
 /* Replay: the recorded run holding the next sample, or NULL past the recording. */
@@ -1020,7 +1422,7 @@ static const PadRun *pad_recorded(void) {
 
 static void pad_missing(const char *what) {
     s_rr = RR_OFF;
-    fprintf(stderr, "REPLAY_MISSING_ANSWER call=pad sample=%llu frame=%" PRIu32 " detail=%s\n",
+    fprintf(stderr, "%s_MISSING_ANSWER call=pad sample=%llu frame=%" PRIu32 " detail=%s\n", s_verdict,
             (unsigned long long)s_pad_ordinal, s_rr_vcount, what);
     fflush(stderr);
     exit(1);
@@ -1028,51 +1430,48 @@ static void pad_missing(const char *what) {
 
 int sr_replay_pad_live(void) {
     if (s_rr == RR_UNREAD) rr_setup();
-    return s_rr == RR_OFF;
+    return s_rr == RR_OFF && !s_ss_on;
 }
 
 int sr_replay_pad_skip(int live_skip) {
+    static const PadRun skip_run = {0u, 0u, 1, 0u, 0u, 0u, 0u};
     if (s_rr == RR_UNREAD) rr_setup();
-    if (s_rr == RR_RECORD) {
-        if (live_skip) {
-            const PadRun skip = {0u, 0u, 1, 0u, 0u, 0u, 0u};
-            pad_record(&skip);
+    int skip = live_skip;
+    if (serving_pad()) {
+        const PadRun *r = pad_recorded();
+        if (!r) {
+            if (s_rr == RR_REPLAY) pad_missing("no-recorded-sample");
+            s_pad_live = 1; /* used up: the pad is live from here */
+        } else if (r->skip) {
+            s_pad_ordinal++;
+            skip = 1; /* the recorded run skipped this sample (a pause request), so this one does */
+        } else {
+            skip = 0;
         }
-        return live_skip;
     }
-    if (!serving_pad()) return live_skip;
-    const PadRun *r = pad_recorded();
-    if (!r) {
-        if (s_rr == RR_REPLAY) pad_missing("no-recorded-sample");
-        s_pad_live = 1; /* used up: the pad is live from here */
-        return live_skip;
-    }
-    if (r->skip) {
-        s_pad_ordinal++;
-        return 1; /* the recorded run skipped this sample (a pause request), so this one does */
-    }
-    return 0;
+    if (skip && recording()) pad_record(&skip_run);
+    return skip;
 }
 
 void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyboard_took) {
     if (s_rr == RR_UNREAD) rr_setup();
-    if (s_rr == RR_RECORD) {
+    if (serving_pad()) {
+        const PadRun *r = pad_recorded();
+        if (!r || r->skip) {
+            if (s_rr == RR_REPLAY) pad_missing(r ? "sampled-where-recording-skipped" : "no-recorded-sample");
+            s_pad_live = 1;
+        } else {
+            *buttons = r->buttons;
+            *lx = r->lx;
+            *ly = r->ly;
+            *keyboard_took = r->keyboard;
+            s_pad_ordinal++;
+        }
+    }
+    if (recording()) {
         const PadRun v = {0u, 0u, 0, *buttons, *lx, *ly, (uint8_t)(*keyboard_took != 0)};
         pad_record(&v);
-        return;
     }
-    if (!serving_pad()) return;
-    const PadRun *r = pad_recorded();
-    if (!r || r->skip) {
-        if (s_rr == RR_REPLAY) pad_missing(r ? "sampled-where-recording-skipped" : "no-recorded-sample");
-        s_pad_live = 1;
-        return;
-    }
-    *buttons = r->buttons;
-    *lx = r->lx;
-    *ly = r->ly;
-    *keyboard_took = r->keyboard;
-    s_pad_ordinal++;
 }
 
 const char *nk_ckpt_diff_name(NkCkptDiff diff) {

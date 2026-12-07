@@ -150,7 +150,10 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
 bool nk_platform_mkdir_p(const char *dir_path);
 /* Create a directory tree and private files for user-owned source material.
  * POSIX uses owner-only permissions and refuses a final symlink; Win32 uses
- * the user's application-data ACLs through the wide-character backend. */
+ * the user's application-data ACLs through the wide-character backend. A mode
+ * with 'x' ("wbx") creates the file only when nothing is at `path` yet, under
+ * any name the host gives it (on Win32 an 8.3 short name or a case-folded
+ * spelling among them): NULL with errno EEXIST otherwise, never a truncation. */
 bool nk_platform_mkdir_p_private(const char *dir_path);
 FILE *nk_platform_fopen_private(const char *path, const char *mode);
 
@@ -767,6 +770,10 @@ bool nk_platform_spawn_tool_at_priority(
  * tools there (the desktop finds its tools on PATH or in the prerequisites folder). */
 bool nk_platform_get_tool_dir(char *out_path, size_t max_len);
 
+/* App-specific external package inbox on arm64 Android, or NULL when unavailable.
+ * The launcher activity sets this environment value before starting the player. */
+const char *nk_platform_android_package_inbox(void);
+
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
  * bundled tool folder, and its backend answers false. */
@@ -825,9 +832,21 @@ bool nk_platform_path_chars_equal(char a, char b);
 /* '\\' or '/' on Win32; '/' on POSIX. */
 bool nk_platform_is_path_separator(char c);
 /* Whether `path` is absolute as written. Win32: a drive letter, ':' and a separator, or two
-   separators (a UNC or \\?\ path); POSIX: a leading '/'. The text alone: nothing is resolved
-   or looked up. False for NULL. */
+   separators (a UNC, \\?\ or \\.\ path); POSIX: a leading '/'. The text alone: nothing is
+   resolved or looked up. False for NULL. Callers that must refuse Windows device paths check
+   nk_platform_path_is_device as well. */
 bool nk_platform_path_is_absolute(const char *path);
+/* Whether `path` names a Windows device rather than a file or folder. Win32: true for any
+   device-namespace path (\\.\ in any slash mix), for the object-manager prefix \??\, for an
+   extended-length path (\\?\ in any slash mix) other than its drive form (a drive letter,
+   ':' and a separator after the prefix) and its share form (\\?\UNC\server\...), and when
+   the last component is a reserved device name (CON,
+   PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9, COM or LPT with a superscript 1-3;
+   ASCII case-insensitive, with or without an extension, a colon, trailing dots or spaces).
+   Ordinary drive, drive-root and UNC share paths are not devices. POSIX: always false. The
+   text alone: nothing is resolved or looked up. False for NULL. The code is
+   nk_shared_path_is_device (nk_shared_helpers.c), which the disc reader also calls. */
+bool nk_platform_path_is_device(const char *path);
 
 /* The raw environment values naming the user: the profile folder (USERPROFILE on Win32,
    HOME on POSIX) and the account name (USERNAME on Win32, USER on POSIX). NULL when unset.
@@ -927,6 +946,11 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    False, after an NK_ENV_IMPORT_FAILED line in the system log, when a variable could not be
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
+
+/* The SR_GPU_GE value a title gets when its launch names none: what in-app Play sets
+   (nk_launch_start), and what a title started straight through Android's TitleActivity gets as its
+   default (nk_android_title.c), so the two launch paths pick the same GE. */
+#define NK_PLAY_GPU_GE "1"
 
 /* Process start, for hosts whose application model needs it. Android: copy stdout and stderr to
    the system log under log_tag (and to NK_ANDROID_LOG_FILE when set), and make the folder the app

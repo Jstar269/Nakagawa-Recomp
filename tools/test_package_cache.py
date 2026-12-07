@@ -30,6 +30,30 @@ from nk_doctor_core import Report
 from makefile_text import read_makefile  # noqa: E402
 
 
+def _per_module_import_rows(module_count: int, nid_count: int,
+                            name: str | None = None) -> list[dict[str, Any]]:
+    """The planner's own per-module ``unsupported_imports`` rows (_make_input_images).
+
+    A game of many modules imports the same NIDs from each, so the row count is modules
+    times NIDs. 59 modules of 2364 NIDs are the measured shape of Ape Escape Academy
+    (#3362): 139,476 rows, 26 MB as the planner wrote them before it folded them.
+    """
+    return [
+        {
+            "boundary": f"PSP import main:0x{nid:08x}",
+            "module": f"{module:03d}_module.bin",
+            "library": "main",
+            "nid": f"0x{nid:08x}",
+            "name": name,
+            "classification": "missing",
+            "status": "in the works",
+            "tracking_issue": 308,
+        }
+        for module in range(module_count)
+        for nid in range(0x200000, 0x200000 + nid_count)
+    ]
+
+
 def _aot_gap_report(cache: dict, region_count: int) -> str:
     """A synthetic build-report body in the planner's own AOT-gap record shape.
 
@@ -750,6 +774,84 @@ class PackageCacheTests(unittest.TestCase):
         package_cache.write_completion_manifest(package_dir, key)
         valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
         self.assertTrue(valid, reason)
+
+    def test_title_scale_import_rows_fold_into_a_report_the_reader_accepts(self) -> None:
+        # #3362: the member that grows is unsupported.imports, one row per importing
+        # module and NID. At title scale (about 26 MB) the planner refused its own report
+        # with PACKAGE_REPORT_TOO_LARGE. The report lists each distinct import once.
+        limit = package_cache.MAX_BUILD_REPORT_JSON_BYTES
+        rows = _per_module_import_rows(59, 2364)
+        unbounded = {"cache": {}, "unsupported": {"imports": rows}}
+        self.assertGreater(len(package_cache.canonical_json(unbounded).encode("utf-8")), 20 * 1024 * 1024)
+        with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan._build_report_text(unbounded)
+        self.assertEqual(caught.exception.code, "PACKAGE_REPORT_TOO_LARGE")
+
+        listed, distinct = title_codegen_plan._fold_unsupported_imports(rows)
+        self.assertEqual((len(listed), distinct), (2364, 2364))
+        self.assertEqual({row["module_count"] for row in listed}, {59})
+        self.assertTrue(all("module" not in row for row in listed))
+        package_dir, key, cache = self._new_package_dir("title_scale_imports")
+        report = {
+            "cache": cache,
+            "coverage": {"unsupported_import_count": len(rows),
+                         "unsupported_import_distinct_count": distinct},
+            "unsupported": {"imports": listed, "instructions": [], "regions": []},
+        }
+        text = title_codegen_plan._build_report_text(report)
+        self.assertLess(len(text.encode("utf-8")), limit)
+        (package_dir / "build-report.json").write_text(text, encoding="utf-8")
+        package_cache.write_completion_manifest(package_dir, key)
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+        self.assertTrue(valid, reason)
+
+    def test_folded_imports_keep_what_the_readers_use_and_count_each_module_once(self) -> None:
+        rows = _per_module_import_rows(3, 4, name="sceSyntheticName")
+        rows.append(dict(rows[0]))  # the same module listing the same import twice
+        rows.append({**rows[0], "module": "extra.bin", "classification": "controlled_unsupported"})
+        listed, distinct = title_codegen_plan._fold_unsupported_imports(rows)
+        self.assertEqual(distinct, 5)  # four NIDs, plus one NID under a second classification
+        self.assertEqual(listed, sorted(listed, key=lambda row: (row["nid"], row["classification"])))
+        first = listed[0]
+        self.assertEqual(
+            {name: first[name] for name in ("boundary", "library", "nid", "name", "classification",
+                                            "status", "tracking_issue")},
+            {"boundary": "PSP import main:0x00200000", "library": "main", "nid": "0x00200000",
+             "name": "sceSyntheticName", "classification": "controlled_unsupported",
+             "status": "in the works", "tracking_issue": 308},
+        )
+        self.assertEqual(
+            [(row["classification"], row["module_count"]) for row in listed[:2]],
+            [("controlled_unsupported", 1), ("missing", 3)],
+        )
+
+    def test_folding_keeps_imports_apart_that_differ_in_library_or_name(self) -> None:
+        # A NID is only unique inside its library, and a name the readers show is part of
+        # what a row says, so neither may be folded into another library's or name's row.
+        row = _per_module_import_rows(1, 1, name="sceSyntheticName")[0]
+        rows = [
+            row,
+            {**row, "module": "other.bin", "library": "sceOther",
+             "boundary": "PSP import sceOther:0x00200000"},
+            {**row, "module": "renamed.bin", "name": "sceSyntheticRename"},
+        ]
+        listed, distinct = title_codegen_plan._fold_unsupported_imports(rows)
+        self.assertEqual(distinct, 3)
+        self.assertEqual(
+            sorted((entry["library"], entry["name"], entry["module_count"]) for entry in listed),
+            [("main", "sceSyntheticName", 1), ("main", "sceSyntheticRename", 1),
+             ("sceOther", "sceSyntheticName", 1)],
+        )
+
+    def test_the_import_list_is_cut_at_its_cap_and_still_fits_the_reader(self) -> None:
+        cap = title_codegen_plan.MAX_REPORT_IMPORT_ROWS
+        rows = _per_module_import_rows(1, cap + 500, name="sceLongestSyntheticImportName" * 2)
+        listed, distinct = title_codegen_plan._fold_unsupported_imports(rows)
+        self.assertEqual((len(listed), distinct), (cap, cap + 500))
+        self.assertEqual(listed[0]["nid"], "0x00200000")
+        text = title_codegen_plan._build_report_text(
+            {"unsupported": {"imports": listed, "instructions": [], "regions": []}})
+        self.assertLess(len(text.encode("utf-8")), package_cache.MAX_BUILD_REPORT_JSON_BYTES // 2)
 
     def test_build_report_byte_ceiling_accepts_the_limit_and_rejects_one_over(self) -> None:
         limit = package_cache.MAX_BUILD_REPORT_JSON_BYTES

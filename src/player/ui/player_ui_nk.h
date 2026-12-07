@@ -44,13 +44,14 @@ typedef enum {
     PLAYER_UI_ROUTE_SAVES = 8,     /* a title's saves: back up, restore, add (#1883) */
     PLAYER_UI_ROUTE_STEAM = 9,     /* a title's Add to Steam (#2152) */
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
-    PLAYER_UI_ROUTE_LOVE_ALL = 11  /* the hidden credits (launcher_secret.h) */
+    PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
+    PLAYER_UI_ROUTE_CHEATS = 12    /* a title's cheats: each one on or off (#2639) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
    "v" NK_PLAYER_VERSION " (MM-DD-YYYY)"; nothing else (tags, releases, the
    tools' package version) reads it. */
-#define NK_PLAYER_VERSION "0.1.0-dev"
+#define NK_PLAYER_VERSION "0.0.4"
 
 typedef enum {
     PLAYER_UI_PRIMARY_NONE = 0,
@@ -150,6 +151,9 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
+    PLAYER_UI_ACTION_OPEN_CHEATS,       /* the title page's Cheats (#2639) */
+    PLAYER_UI_ACTION_CHEATS,            /* a Cheats panel control; .primary carries the op
+                                           (PlayerUiCheatsOp) */
     PLAYER_UI_ACTION_ADD_TO_STEAM,      /* the title page's Add to Steam (#2152) */
     PLAYER_UI_ACTION_STEAM,             /* an Add to Steam dialog control; .primary carries
                                            the op (PlayerUiSteamOp) */
@@ -163,6 +167,16 @@ typedef enum {
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL      /* About's Love All: the hidden credits */
 } PlayerUiActionKind;
+
+/* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
+   PLAYER_UI_ACTION_BACK. */
+typedef enum {
+    PLAYER_UI_CHEATS_NONE = 0,
+    PLAYER_UI_CHEATS_SWITCH,         /* the Cheats setting, on or off */
+    PLAYER_UI_CHEATS_PREVIOUS,       /* the list's previous page */
+    PLAYER_UI_CHEATS_NEXT,           /* the list's next page */
+    PLAYER_UI_CHEATS_ROW_BASE = 0x100 /* + the cheat's row: turn it on or off */
+} PlayerUiCheatsOp;
 
 /* What a build queue control asks for (PLAYER_UI_ACTION_QUEUE). main.c runs
    the player_state handlers; the player UI opens the queue and turns its pages.
@@ -378,6 +392,11 @@ typedef struct {
        the setting is off, the disc is unmatched, or no box art is cached yet. Last,
        so positional fixture lists stay explicit without shifting fields. */
     const struct NkUiImage *cover;
+    /* The latest launch's render facts, separate from package status; NULL when absent or
+       hidden. The library card shows only a GRAPHICS NOTE indicator for it and keeps its
+       size; the title page holds the full text. Last so positional fixtures retain their
+       existing fields. */
+    const char *render_notice;
 } PlayerUiTitle;
 
 typedef struct {
@@ -390,7 +409,7 @@ typedef struct {
     float logical_width;
     const char *page_label;
     float logical_height;   /* 0 selects 800 */
-    /* "Version 0.0.4 is out" after the opt-in check at start, or NULL. Its button
+    /* "Version 0.1.0 is out" after the opt-in check at start, or NULL. Its button
        opens Settings > Updates (PLAYER_UI_ACTION_SETTINGS). */
     const char *update_notice;
     /* The grid of the user's games, in order: title indices, none a demo. NULL
@@ -730,7 +749,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 21
+#define PLAYER_UI_ENHANCED_ROWS 22
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -752,6 +771,7 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_MIPS, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_TEXSCALE, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_SMART2D, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
+    X(PLAYER_PART_DEPTH, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_TEXT, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_SMOOTH, PLAYER_UI_ENHANCED_GROUP_MOTION) \
     X(PLAYER_PART_SAS, PLAYER_UI_ENHANCED_GROUP_SOUND) \
@@ -922,8 +942,8 @@ typedef struct {
     bool cheat_db_download_available;
     bool cheat_db_busy;
     bool cheat_db_fetching_sources;
-    const char *current_version;    /* "0.0.3" */
-    const char *update_version;     /* "0.0.4", once checked */
+    const char *current_version;    /* "0.0.4" */
+    const char *update_version;     /* "0.1.0", once checked */
     bool update_prerelease;
     const char *update_published;   /* "2026-11-04", or "" */
     const char *update_notes;
@@ -1238,6 +1258,11 @@ typedef struct {
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
+    /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
+       demo. The button's words say how many cheats a start applies while the Cheats setting
+       is on ("Cheats (2 on)"); NULL reads "Cheats". */
+    bool cheats_shown;
+    const char *cheats_label;
     double now_s;           /* drives the starting bar (0 holds it still) */
     float logical_width;    /* 0 selects 1280 */
     float logical_height;   /* 0 selects 800 */
@@ -1322,6 +1347,12 @@ enum {
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
+    PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
+    PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
+    PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
+    PLAYER_UI_ID_CHEATS_PREVIOUS = 0x4463u,
+    PLAYER_UI_ID_CHEATS_NEXT = 0x4464u,
+    PLAYER_UI_ID_CHEATS_ROW_BASE = 0x4470u,         /* + the cheat's row on this page */
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
@@ -1371,7 +1402,7 @@ enum {
     PLAYER_UI_ID_UPDATE_INSTALL = 0x4525u,
     PLAYER_UI_ID_UPDATE_FOLDER = 0x4526u,
     PLAYER_UI_ID_UPDATE_PAGE = 0x4527u,
-    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.0.4 is out" on the library */
+    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.0 is out" on the library */
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
@@ -1555,6 +1586,9 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model);
 size_t player_ui_library_grid_title(const PlayerUiLibraryModel *model, size_t position);
 size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t index);
+/* The right edge of the library page, its body and the empty library's card by the last
+   layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
+bool player_ui_library_right_edge(const NkUi *ui, float *right);
 
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
@@ -1676,6 +1710,52 @@ typedef struct {
 } PlayerUiSteamModel;
 
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model);
+
+/* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
+   with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A
+   cheat that cannot run says so in its state and gives the reason under its name, by the
+   file's line (in words, never by colour alone); its Turn on is off. `note` says what a
+   launch will apply; `problem` is a warning about the file or the saved choices; `status` is
+   why the last change was refused. */
+#define PLAYER_UI_CHEATS_ROW_CAP 4u
+typedef struct {
+    const char *name;           /* the cheat's name, as its file gives it */
+    const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
+    const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
+    bool on;                    /* its button reads Turn off */
+    bool can_turn_on;           /* false: it cannot run, so Turn on is off */
+} PlayerUiCheatsRow;
+
+typedef struct {
+    const char *title;          /* the game */
+    size_t title_index;
+    bool switch_on;             /* the Cheats setting */
+    const char *lead;           /* which file the list is from, or where to put one */
+    const char *note;           /* what a launch applies */
+    PlayerUiNoteKind note_kind;
+    const char *problem;        /* the file or the saved choices cannot be used, or NULL */
+    const PlayerUiCheatsRow *rows;  /* this page of cheats, in file order */
+    size_t row_count;           /* up to PLAYER_UI_CHEATS_ROW_CAP */
+    size_t first_row;           /* the page's first cheat, from 0 */
+    size_t total;               /* cheats in the list */
+    const char *status;         /* why the last change was refused, or NULL */
+    PlayerUiNoteKind status_kind;
+    float logical_width;
+    float logical_height;
+} PlayerUiCheatsModel;
+
+PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *model);
+/* The Cheats panel's lead for the cheat file at `path`: the file a launch reads (`has_file`),
+   or where to put one of the user's own. It names the path's last part after "cheats/". A
+   launch's file is <DISC>.ini, so a real name is always whole; a name of
+   PLAYER_UI_CHEATS_NAME_SHOWN bytes or more keeps its start and its end (the extension) around
+   an ellipsis, each cut on a character boundary, so the shortening shows and the sentence
+   around the name stays whole. A sentence that still does not fit `out_size` (a catalog's
+   longer words) ends in an ellipsis on a character boundary. Writes "" for an empty path.
+   False when anything was shortened. */
+#define PLAYER_UI_CHEATS_NAME_SHOWN 48u
+#define PLAYER_UI_CHEATS_LEAD_SIZE 320u
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file);
 /* The older-build prompt (model->title NULL: Rebuild all, Later) and the launch
    reminder (Rebuild now, Play anyway). Back is the second choice. */
 PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *model);
@@ -1862,6 +1942,14 @@ const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* Test only: how many of the library's games the last library frame's grid held (the
    find box's matches while it is open), and in *total how many games it has. */
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total);
+/* Test only: the notice line the last library frame drew (its data folder, library file, drop
+   and command-line notices together), or "" when it drew none. */
+const char *player_ui_nk_test_library_notice(const PlayerUiNk *player);
+/* Test only: how far right the library page reaches by the last layout
+   (player_ui_library_right_edge), and the layout's width, in logical px; false before the
+   library was laid out. */
+bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right,
+                                          float *layout_width);
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);

@@ -40,6 +40,7 @@ static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+#define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
@@ -2069,6 +2070,98 @@ static void test_module_start_thread_create_failure_stops_by_name(void) {
     expect(rc == SCHED_RUN_NO_ENTRY_THREAD,
            "sched_run reports the module-start thread it could not create (nonzero)");
     sched_set_module_start_thread(32, 0u, 0u, NULL, 0u);
+}
+
+/* #3382: a run that ends because nothing can be woken says how. Every thread ended and every
+ * waiting thread asleep both end it as before (sched_run returns 0); a thread waiting on an
+ * object nothing can signal is a GUEST_DEADLOCK, which sched_run reports so the driver ends
+ * the run with a failure status instead of a clean exit.
+ * MUTANT: return 0 instead of run_status from sched_run -- the deadlock run looks clean.
+ * MUTANT: count a sleeping thread as a deadlock in sched_classify_end -- the asleep run fails.
+ * MUTANT: count a join wait as asleep -- the mixed table reads asleep. */
+enum { END_ENTRY = 0x09330000u, END_OBJECT = 0x00777001u };
+static void end_returns_body(CpuState *s) { (void)s; }
+static void end_sleeps_body(CpuState *s) { (void)s; (void)sched_thread_sleep(); }
+static void end_blocks_body(CpuState *s) { (void)s; sched_block_on(END_OBJECT); }
+
+static int run_to_end(TestBody body) {
+    reset_sched();
+    g_test_body = body;
+    return sched_run(END_ENTRY, 0u, 0u);
+}
+
+static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
+    int rc = run_to_end(end_returns_body);
+    SchedEndState end = sched_classify_end();
+    expect(rc == 0 && end.kind == SCHED_END_THREADS_ENDED && end.waiting == 0,
+           "a run whose every thread ended is GUEST_THREADS_ENDED and returns 0");
+
+    rc = run_to_end(end_sleeps_body);
+    end = sched_classify_end();
+    expect(rc == 0 && end.kind == SCHED_END_THREADS_ASLEEP && end.waiting == 1 && end.asleep == 1,
+           "a run whose last thread sleeps forever is GUEST_THREADS_ASLEEP and returns 0");
+
+    rc = run_to_end(end_blocks_body);
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.waiting == 1 && end.asleep == 0,
+           "a thread waiting on an object nothing can signal is a GUEST_DEADLOCK");
+    expect(rc == SCHED_RUN_GUEST_DEADLOCK,
+           "sched_run reports the deadlock, so the driver ends the run with a failure status");
+
+    /* The table alone decides: one sleeper beside an object wait, or beside a thread waiting
+     * for another's end, is a deadlock; sleepers alone are asleep; nothing waiting has ended. */
+    reset_sched();
+    s_ntcb = 3;
+    s_tcb[0].state = TH_WAIT_OBJ; s_tcb[0].sleeping = 1;
+    s_tcb[0].uid = s_tcb[0].wait_obj = 1u;
+    s_tcb[1].state = TH_WAIT_OBJ; s_tcb[1].wait_obj = END_OBJECT; s_tcb[1].uid = 2u;
+    s_tcb[2].state = TH_DORMANT;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.waiting == 2 && end.asleep == 1,
+           "a sleeper beside an object wait is a deadlock");
+    s_tcb[1].sleeping = 1; s_tcb[1].join_waiting = 1;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.asleep == 1,
+           "a wait for another thread's end is not a sleep");
+    s_tcb[1].join_waiting = 0;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.asleep == 1,
+           "a sleeping callback blocked on another object is not a sleep");
+    s_tcb[1].wait_obj = s_tcb[1].uid;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_THREADS_ASLEEP && end.asleep == 2, "two sleepers are asleep");
+    s_tcb[0].state = TH_DORMANT; s_tcb[1].state = TH_DORMANT;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_THREADS_ENDED && end.waiting == 0, "nothing waiting has ended");
+    reset_sched();
+}
+
+static void test_deadlock_records_the_boot_event(void) {
+    const char *path = "sched_selftest_deadlock.events";
+    const char *prior = getenv("SR_BOOT_EVENT_FILE");
+    char *saved = NULL;
+    if (prior) {
+        saved = malloc(strlen(prior) + 1u);
+        expect(saved != NULL, "save the boot-event environment for the scheduler test");
+        if (!saved) return;
+        strcpy(saved, prior);
+    }
+    remove(path);
+    pause_test_set_env("SR_BOOT_EVENT_FILE", path);
+    const int rc = run_to_end(end_blocks_body);
+    pause_test_set_env("SR_BOOT_EVENT_FILE", saved);
+    free(saved);
+
+    char line[128] = {0};
+    FILE *events = fopen(path, "rb");
+    if (events) {
+        (void)fgets(line, sizeof(line), events);
+        fclose(events);
+    }
+    expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
+               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock issue=3382\n") == 0,
+           "the scheduler deadlock records the semantic-boundary boot event");
+    remove(path);
 }
 
 static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
@@ -6614,9 +6707,16 @@ static void test_pause_s11_refusal_verdicts(void) {
     }
     expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_NO_PRESENTER,
            "S11 a user request without a presenter is refused");
+    expect(strcmp(sched_pause_source_name(SR_PAUSE_SRC_BACKGROUND), "background") == 0,
+           "S11 background pause source is named background");
+    expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_REFUSED_NO_PRESENTER,
+           "S11 a background request without a presenter is refused as no_presenter, not unknown");
     g_pause_test_busy_reason = SR_PAUSE_REFUSED_KEYBOARD;
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_KEYBOARD,
            "S11 the OSK busy reason refuses even a scripted request");
+    g_pause_test_busy_reason = SR_PAUSE_REFUSED_DIALOG;
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "S11 an open message dialog or save list refuses even a scripted request");
     g_pause_test_busy_reason = 0;
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "S11 scripted tests are allowed without a presenter");
@@ -7418,8 +7518,52 @@ static void test_ace_readout_auto_load_detached_backlog(void) {
     reset_sched();
 }
 
+static void test_compact_display_math(void) {
+    const uint64_t boundary[] = {
+        0, 1, 16682, 16683, 16684, 50049, 50050, 50051,
+        1000999, 1001000, 1001001, UINT32_MAX, (uint64_t)UINT32_MAX + 1u,
+        UINT64_MAX / 50050u * 3u, UINT64_MAX / 50050u * 3u + 1u,
+        UINT64_MAX - 1u, UINT64_MAX
+    };
+    const uint32_t phase[] = { 0, 1, 19999, 20000, 20001, 39999, 40000, 40001, 59999 };
+    const size_t boundaries = sizeof(boundary) / sizeof(boundary[0]);
+    uint64_t saved_time = s_vtime_us;
+    uint64_t random = 1;
+    for (size_t i = 0; i < boundaries + 4096; ++i) {
+        random = random * UINT64_C(6364136223846793005) + 1u;
+        uint64_t value = i < boundaries ? boundary[i] : random;
+        s_vtime_us = value;
+        if (scheduler_hcount_total_64(value) != scheduler_display_hcount_total()) {
+            expect(0, "compact horizontal count matches the full-width scheduler calculation");
+            s_vtime_us = saved_time;
+            return;
+        }
+        for (size_t p = 0; p < sizeof(phase) / sizeof(phase[0]); ++p) {
+            uint32_t rem = phase[p], actual_rem, expected_rem;
+            __uint128_t wide = scheduler_vblank_delta(value, rem, &expected_rem);
+            uint64_t clipped = wide >= UINT64_MAX ? UINT64_MAX : (uint64_t)wide;
+            uint64_t elapsed = scheduler_vblank_delta_64(value, rem, &actual_rem);
+            uint64_t due = scheduler_vblank_count_64(value, rem);
+            /* Bound the returned count by its two adjacent wide deadlines, even
+             * at UINT64_MAX, where a saturating comparison alone is ambiguous. */
+            if (elapsed != clipped || actual_rem != expected_rem || !due ||
+                scheduler_vblank_delta(due - 1u, rem, NULL) > value ||
+                scheduler_vblank_delta(due, rem, NULL) <= value) {
+                fprintf(stderr, "compact display mismatch at value=%" PRIu64 " phase=%u\n",
+                        value, rem);
+                expect(0, "compact elapsed time, phase and due count match wide deadlines");
+                s_vtime_us = saved_time;
+                return;
+            }
+        }
+    }
+    s_vtime_us = saved_time;
+    expect(1, "compact display arithmetic matches wide time, deadlines and phase");
+}
+
 int main(int argc, char **argv) {
     g_self_path = argv[0];
+    test_compact_display_math();
     if (argc > 1 && strcmp(argv[1], "--test-pace-setup") == 0) {
         s_pace_on = -1;
         pace_setup();
@@ -7536,6 +7680,8 @@ int main(int argc, char **argv) {
     test_deterministic_clock_environment_is_validated();
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
+    test_a_run_nothing_can_wake_names_how_it_ends();
+    test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();

@@ -78,6 +78,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
   constants, partial-byte write masks — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
+- A target is known by its address. When the GE draws at that address with another stride or format,
+  as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
+  target is written back to guest VRAM, keeps its image and every Vulkan object made for it, and is
+  seeded from guest VRAM at the new stride and format: what a new target there would hold (#3288).
+  Freeing it and making another drained the device and made those objects again each time. The
+  `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
+  sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -98,7 +105,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   destination, so its primitives share the batch, drawn last to first, and match `ge.c` with
   one copy. Points that read the destination share a batch until one lands on a guest pixel
   an earlier point of the batch drew; that point opens the next batch, with a new copy
-  (`point_batch_place`), so points match `ge.c` on this path too. On the interlock path (`VK_EXT_fragment_shader_interlock`
+  (`point_batch_place`), so points match `ge.c` on this path too. A copy takes the whole target,
+  or, when the snapshot already holds the target, only the rows drawn into since, each row whole
+  (#3552): the validation layer's synchronization validation tracks a narrower region as one range
+  per row and carries those ranges into every later render pass of the command buffer.
+  On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
   `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK`. Each fragment loads the
   target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
@@ -315,6 +326,45 @@ presenter's work) and presents that; wings the frame did not draw are black. The
 by its own shape (`sdl3vk_present_plan`). The software renderer's picture is composed in
 `src/rt/gui.c` and presented with `sdl3vk_present_rgba_ex`.
 
+## Startup render status (#2151)
+
+`sdl3vk_missing_features` reports requested capabilities that the Vulkan device cannot provide.
+`gui.c` stores them in `NkRenderPath.missing_features` and appends `missing_features=<names>` to
+the existing `BOOT_EVENT phase=render_path` line. The presenter, GE and fallback values keep their
+meaning, including `vulkan_cpu`; missing features do not replace the CPU fallback. No features
+missing means the original event is emitted unchanged. Older players ignore the added field;
+new players treat an absent field as an empty list and ignore future feature names individually.
+
+The list uses stable Vulkan names, separated by commas:
+
+| Name | Reported when requested and unavailable |
+| --- | --- |
+| `samplerAnisotropy` | Enhanced texture filtering cannot be enabled. |
+| `maxSamplerAnisotropy` | Filtering is supported, but not at the requested level. |
+| `VK_KHR_shader_float_controls` | GPU T&L was requested, but the required extension is absent. |
+| `shaderDenormPreserveFloat32` | That extension is present, but it does not preserve fp32 subnormals. |
+| `VK_EXT_fragment_shader_interlock` | The default or forced interlock path lacks its extension. |
+| `fragmentShaderPixelInterlock` | That extension is present, but pixel interlock is unavailable. |
+| `fragmentStoresAndAtomics` | The queried interlock path lacks fragment storage operations. |
+| `rgba8StorageImage` | The queried interlock path lacks RGBA8 storage images. |
+
+No GPU GE request means no missing-feature report. Filtering follows the existing Ace/Enhanced
+request and records its limit before clamping; float controls follow `ge_tnl_enabled`, the same
+request the draw path uses. Explicit `SR_GPU_DST_READ=snapshot` requests no interlock features.
+Only queried capabilities are named: an absent extension does not invent values for its unqueried
+feature bits, and an extension query failure is logged as unknown. Startup failure and shutdown
+clear the device's status. None of this changes which renderer or device feature is enabled.
+
+The library shows a Graphics Note indicator on fixed-size cards and keeps the package status visible.
+The game page explains the active fallback and lists visible missing features, including when a CPU
+Vulkan device lacks requested capabilities. Hide dismisses the listed features for that game during
+the player session. The boot event retains the full device status.
+`gpu-capture-selftest` checks the request/support policy with synthetic capabilities before
+opening a device. `gui-present-selftest` writes the real startup event for missing-feature and
+CPU cases. `shared-helpers-selftest` covers extended and legacy event records, and the native
+player state and screen tests cover missing features, CPU Vulkan, hiding, relaunches and fixed card
+bounds. These synthetic tests do not measure fallback costs or recalibrate the thresholds below.
+
 ## Present and swapchain failures (#1377)
 
 Every state-changing Vulkan result on the present, pause-overlay and swapchain paths is checked.
@@ -362,6 +412,24 @@ go on decides the transition:
   reports it again, rebuilds the swapchain. When that rebuild finds the window minimized (a 0x0
   surface) or the surface query fails, the old swapchain stays and the next acquire rebuilds it;
   the frame was presented and the renderer goes on.
+- The swapchain is made with the identity pre-transform whenever the surface offers it
+  (`sdl3vk_pick_swap_transform`), at the window's own orientation: a surface that reports a 90 or
+  270 degree transform (Android with the phone turned to landscape) may give its extent in the
+  display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
+  is swapped when its orientation differs from SDL's window size, and the compositor rotates the
+  finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
+  the swapchain at the next present or pause-overlay query, for drivers that report neither
+  suboptimal nor out of date. The picture is letterboxed upright in that image and is never
+  pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
+  its side and stretched. Android reports a swapchain whose transform differs from the display's as
+  suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if
+  the extent the swapchain would be made with (`sdl3vk_swap_extent`, clamped to the surface's image
+  extent limits as the swapchain's own is) differs from the one it has. The decisions are the pure
+  functions `sdl3vk_swap_extent`, `sdl3vk_suboptimal_needs_rebuild` and
+  `sdl3vk_resize_rebuild_due`, which `tests/native/gpu_capture_selftest.c` drives, and the
+  lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
+  line on stderr (surface extent, transform, the transform it was created with) is printed on
+  Android; elsewhere only for a surface whose transform is not the identity.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why
@@ -651,8 +719,11 @@ a title whose GPU path falls back.
 
 To measure again: run a title on the GPU GE with `SR_GPU_STATS=1`. Each accepted present that handed
 anything to the software renderer prints `GEGPU_FALLBACK present gpu=<n>` followed by
-`<reason>=<software primitives>/<readbacks>` for each reason it had; a present that did not prints
-nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
+`<reason>=<software primitives>/<readbacks>` for each reason it had, then, when `color_test` was one,
+its causes in a token of their own, `color_test_cause=<cause>:<software primitives>/<readbacks>,...`
+(`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
+`filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
+did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
 presents and compare with the rule.
 
 ## Environment variables
@@ -684,8 +755,10 @@ presents and compare with the rule.
   saved and how long pipeline creation took.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
-  if the layer is requested but missing). See `docs/DEBUGGING.md` for FBSNAP/FBDUMP capture
-  controls.
+  if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
+  reported an error, and runs selected legs under it with synchronization validation by itself
+  (`--validation`). See `docs/DEBUGGING.md` (Quick recipes) for that run and for FBSNAP/FBDUMP
+  capture controls.
 
 ## PSP/GE semantics that MUST carry over (hard-won, see ge.c comments)
 

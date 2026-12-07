@@ -461,7 +461,8 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
 
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
-    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+    bool exclusive = strchr(mode, 'x') != NULL;
+    int flags = O_WRONLY | O_CREAT | (exclusive ? O_EXCL : O_TRUNC);
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
@@ -470,7 +471,8 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
 #endif
     int fd = open(path, flags, 0600);
     if (fd < 0) return NULL;
-    FILE *file = fdopen(fd, mode);
+    /* The descriptor already carries O_EXCL, so fdopen gets the mode without its 'x'. */
+    FILE *file = fdopen(fd, "wb");
     if (!file) close(fd);
     return file;
 }
@@ -588,6 +590,13 @@ bool nk_platform_guest_memory_channel_read_notification(NkGuestMemoryChannel *ch
     return false;
 }
 
+static long long posix_elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)(now.tv_sec - start->tv_sec) * 1000LL +
+           (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms) {
     if (!lock) return false;
     memset(lock, 0, sizeof(*lock));
@@ -620,17 +629,14 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 flock(fd, LOCK_UN);
                 close(fd);
                 fd = -1;
+                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) return false;
                 continue;
             }
             break;
         }
         int error = errno;
         if (error == EINTR) continue;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long elapsed_ms = (long long)(now.tv_sec - start.tv_sec) * 1000LL +
-                               (now.tv_nsec - start.tv_nsec) / 1000000L;
-        if (error != EWOULDBLOCK || elapsed_ms >= (long long)timeout_ms) {
+        if (error != EWOULDBLOCK || posix_elapsed_ms(&start) >= (long long)timeout_ms) {
             close(fd);
             return false;
         }
@@ -992,6 +998,15 @@ bool nk_platform_get_executable_path(char *out_path, size_t max_len) {
 
 bool nk_platform_get_app_data_dir(char *out_path, size_t max_len) {
     return nk_platform_get_path(NK_PATH_DATA, out_path, max_len);
+}
+
+const char *nk_platform_android_package_inbox(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const char *path = getenv("NK_ANDROID_PACKAGE_INBOX");
+    return path && *path ? path : NULL;
+#else
+    return NULL;
+#endif
 }
 
 bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
@@ -2319,6 +2334,12 @@ bool nk_platform_is_path_separator(char c) {
 
 bool nk_platform_path_is_absolute(const char *path) {
     return path != NULL && path[0] == '/';
+}
+
+/* POSIX has no Win32 device namespace or reserved DOS device path names. */
+bool nk_platform_path_is_device(const char *path) {
+    (void)path;
+    return false;
 }
 
 bool nk_platform_path_chars_equal(char a, char b) {

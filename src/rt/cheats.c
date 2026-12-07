@@ -10,6 +10,7 @@
 #include "recomp.h"
 #include "../core/nk_cheats.h"
 #include "../core/nk_platform.h"
+#include "../core/nk_shared_helpers.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,7 +20,11 @@
 /* The guest's main memory a cheat may touch: from the address CWCheat offsets count from to the
  * end of the arena's RAM (recomp.c). Kernel memory below it, the scratchpad and VRAM are not
  * cheat memory. */
+#ifdef SR_LITE_COMPACT_MEMORY
+#define CHEATS_USER_END (SR_RAM_BASE + SR_GUEST_RAM_SIZE)
+#else
 #define CHEATS_USER_END 0x0C000000u
+#endif
 /* Where a PSP loads a game's relocatable main module: the address a CWCheat written for the
  * game on a PSP, or in PPSSPP, counts the image from (PSP_DEFAULT_MAIN_LOAD_ADDRESS in
  * tools/nk_core/iso_inspect.py, which places every generic title's relocatable image there). */
@@ -191,6 +196,14 @@ static void cheats_announce(const char *path) {
     fprintf(stderr, "CHEATS: %s: %lu on, %lu refused, %lu off, %lu for other discs\n", cheats_file_name(path),
             (unsigned long)sum.on, (unsigned long)sum.refused, (unsigned long)sum.off,
             (unsigned long)sum.other_game);
+    if (sum.chosen) {
+        fprintf(stderr, "CHEATS: the Cheats panel's saved choices say which cheats are on, not the file's "
+                        "_C lines\n");
+    }
+    if (sum.choices_unmatched > 0u) {
+        fprintf(stderr, "CHEATS: %lu saved choice(s) name no cheat in this file and change nothing\n",
+                (unsigned long)sum.choices_unmatched);
+    }
     for (size_t i = 0u; i < nk_cheats_note_count(s_set); i++) {
         fprintf(stderr, "CHEATS: not part of a cheat: %s\n", nk_cheats_note(s_set, i));
     }
@@ -236,9 +249,12 @@ void sr_cheats_init(void) {
     const char *on = getenv("SR_CHEATS");
     const char *record, *replay, *checkpoint;
     char path[4096];
-    char error[128];
+    char choices_path[4096];
+    char error[NK_CHEATS_REASON_MAX];
+    unsigned char *choices = NULL;
+    size_t choices_size = 0u;
     NkCheatConfig config;
-    int named;
+    int named, chosen;
     sr_cheats_reset();
     s_started = 1;
     if (!on || strcmp(on, "1") != 0) return;   /* off: nothing else is read */
@@ -248,6 +264,15 @@ void sr_cheats_init(void) {
     if ((record && record[0]) || (replay && replay[0])) {
         fprintf(stderr, "CHEATS: refused: this run records or replays (SR_RECORD, SR_REPLAY), and a "
                         "recording has to replay without a cheat file; nothing is applied\n");
+        return;
+    }
+    /* A save state is the run's own recording (#2146), so the same holds for it. */
+    record = getenv("SR_SAVESTATE_DIR");
+    replay = getenv("SR_LOADSTATE");
+    if ((record && record[0]) || (replay && replay[0])) {
+        fprintf(stderr, "CHEATS: refused: this run saves or loads states (SR_SAVESTATE_DIR, "
+                        "SR_LOADSTATE), and a state has to replay without a cheat file; nothing is "
+                        "applied\n");
         return;
     }
     /* The acceptance checkpoint is evidence of the game as it is. The launcher and the player
@@ -269,8 +294,29 @@ void sr_cheats_init(void) {
     memset(&config, 0, sizeof(config));
     config.disc_id = getenv("SR_DISC_ID");
     if (!cheats_layout(&config)) return;
+    /* The Cheats panel's saved choices (nk_cheats.h): the launcher names the file, or exports
+     * an empty value when the game has none, and then the cheat file's own _C lines decide. A
+     * choices file that is named and cannot be read whole refuses every cheat: reading on
+     * without it could run a cheat the user turned off. */
+    chosen = nk_platform_env_utf8("SR_CHEATS_CHOICES", choices_path, sizeof(choices_path));
+    if (chosen < 0) {
+        fprintf(stderr, "CHEATS: refused: SR_CHEATS_CHOICES is too long or not valid text, so which cheats "
+                        "are on is not known; nothing is applied\n");
+        return;
+    }
+    if (chosen > 0 && choices_path[0]) {
+        if (nk_read_file_bounded(choices_path, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
+            NK_READ_FILE_OK) {
+            fprintf(stderr, "CHEATS: refused: the saved cheat choices (%s) cannot be read, so which cheats "
+                            "are on is not known; nothing is applied\n", cheats_file_name(choices_path));
+            return;
+        }
+        config.choices = (const char *)choices;
+        config.choices_size = choices_size;
+    }
     s_status.file_opened = 1;
     s_set = nk_cheats_load_file(path, &config, &k_host, error, sizeof(error));
+    free(choices);
     if (!s_set) {
         fprintf(stderr, "CHEATS: on, but %s (%s); nothing is applied\n", error, cheats_file_name(path));
         return;

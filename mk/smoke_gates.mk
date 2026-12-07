@@ -97,6 +97,7 @@ display-smoke-run: display-smoke
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) vramdump --build-dir $(DISPLAY_SMOKE_DIR)
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) flight --build-dir $(DISPLAY_SMOKE_DIR)
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) cheats-relocated --build-dir $(DISPLAY_SMOKE_DIR)
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) savestate --build-dir $(DISPLAY_SMOKE_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DSR_VIDEOREC_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		-o $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe tests/native/videorec_selftest.c src/rt/videorec.c
 	$(MAKE) DISPLAY_SMOKE_DIR="$(DISPLAY_SMOKE_RECORD_DIR)" DISPLAY_SMOKE_LAYOUT_FLAGS=--double-buffer display-smoke
@@ -440,6 +441,13 @@ RECOMP_OPT ?= -O0
 # RECOMP_CC_IS_CLANG is resolved in the root Makefile beside REPRODUCIBLE_COMPILE_FLAG.
 RECOMP_GCC_ONLY_FLAGS := $(if $(RECOMP_CC_IS_CLANG),,-ftrack-macro-expansion=0)
 RECOMP_FLAGS ?= $(RECOMP_OPT) -w -fno-strict-aliasing -fno-var-tracking $(RECOMP_GCC_ONLY_FLAGS) $(NAN_TRAP_CFLAG)
+
+# Lite and its PC fixtures share the layout across the runtime, GE and generated code.
+ifeq ($(LITE_COMPACT_MEMORY),1)
+override CFLAGS += -DSR_LITE_COMPACT_MEMORY
+override GE_CFLAGS += -DSR_LITE_COMPACT_MEMORY
+override RECOMP_FLAGS += -DSR_LITE_COMPACT_MEMORY
+endif
 # An Android title is a shared library: its generated and GE objects are position
 # independent like the runtime's (the root Makefile adds -fPIC to CFLAGS).
 ifeq ($(NK_TARGET_OS),android)

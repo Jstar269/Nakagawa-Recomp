@@ -635,8 +635,11 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
     if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1u), &layout, &style)) {
         const char *badge = spec->badge != NULL && spec->badge[0] != '\0'
                                ? spec->badge : NK_UI_STR(SHARED_DISC_TILE_BADGE);
-        if (spec->badge_right != NULL && spec->badge_right[0] != '\0') {
-            /* The second badge sits at the top right, on the row of the first. */
+        bool has_right = spec->badge_right != NULL && spec->badge_right[0] != '\0';
+        bool has_note = spec->note_badge != NULL && spec->note_badge[0] != '\0';
+        if (has_right || has_note) {
+            /* The other badges sit at the top right, on the row of the first, as tall as
+               it, so the art panel and the card keep their size. */
             NkUiLayout badges = nk_ui_row(nk_ui_grow(), nk_ui_fit(), NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, nk_ui_child_id(id, 11u), &badges, NULL)) {
                 NkUiLayout gap = nk_ui_row(nk_ui_grow(), nk_ui_fixed(1.0f), 0.0f);
@@ -644,7 +647,8 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                 if (nk_ui_begin_container(ui, nk_ui_child_id(id, 12u), &gap, NULL)) {
                     nk_ui_end_container(ui);
                 }
-                nk_ui_badge(ui, nk_ui_child_id(id, 13u), spec->badge_right);
+                if (has_note) nk_ui_badge(ui, nk_ui_child_id(id, 14u), spec->note_badge);
+                if (has_right) nk_ui_badge(ui, nk_ui_child_id(id, 13u), spec->badge_right);
                 nk_ui_end_container(ui);
             }
         } else {

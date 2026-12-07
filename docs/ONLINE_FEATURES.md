@@ -106,8 +106,13 @@ opt-in and off by default.
 
 ## RetroAchievements
 
-Built for v0.1.0 (#1316): an opt-in client using the MIT-licensed rcheevos client, in Casual Mode only
-(the mode RetroAchievements formerly called Softcore). Hardcore is not offered.
+Nakagawa's opt-in integration shipped in v0.0.4 (#1316). It uses the MIT-licensed rcheevos client
+to load the original PSP game's existing achievement set as supplied by RetroAchievements. All unlocks
+use Casual Mode (formerly Softcore), and every request identifies Nakagawa in its User-Agent.
+
+RetroAchievements permits recompilations and decompilations to use existing sets in Casual Mode
+without prior approval. Its policy for Hardcore support is still under development and has no announced
+release date. [RetroAchievements announcement, December 6, 2026](https://retroachievements.org/forums/topic/38675?comment=453458).
 
 - **Settings > Online and developer options** has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists every data
@@ -363,6 +368,13 @@ default 10000).
     `sceNetInit`/`sceNetTerm` follow PSP measurements; the online tier (`Join`, `GetAddrByName`, `GetNameByAddr`,
     `sceNetAdhoc` PDP/PTP/`PollSocket`/`SocketAlert`, `sceNetAdhocMatching`) is labelled **PPSSPP-derived, not
     PSP-measured** (classified `derived-translated` from PPSSPP rev `3bc60270`) and logs once when first activated.
+    The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
+    run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
+    not PSP-measured) and finish with result 0 once the console is in the group; with Online play off, or for an
+    access point action, the dialog is refused by name and finishes cancelled. Game Sharing is refused by name
+    whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its system id (type 2)
+    stops the run, since it would send a program from the game disc to another console
+    ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     Unimplemented services (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`, `sceNetApctl*`, `sceHttp*`, `sceSsl*`)
     stay named refusals (`0x80010086`).
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,

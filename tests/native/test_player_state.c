@@ -33,6 +33,13 @@
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
 #include "nk_zip.h"
+/* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
+ * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
+ * once this file has already pulled the headers in. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "native_test_isolation.h"
 #include "nk_psp_builtin_keys.h"
 #include "nk_psp_keystore.h"
@@ -368,6 +375,24 @@ static size_t test_iso_add_node(TestIsoNode *nodes, size_t *node_count,
  * small user libraries do. */
 static bool s_module_scan_empty_data_segment = false;
 
+/* When set, synthetic module members are 2-byte "~S" files (#3424). */
+static bool s_module_scan_short_sce_member = false;
+
+/* Seed the stack below this frame with repeated "~SCE" bytes so an uninitialised
+ * header[0x64] in player_scan_module_entry sees "CE" in bytes 2..3 (#3424). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void poison_stack_with_sce_magic(void) {
+    volatile unsigned char buf[131072];
+    for (size_t i = 0; i < sizeof(buf); i += 4) {
+        buf[i + 0] = '~';
+        buf[i + 1] = 'S';
+        buf[i + 2] = 'C';
+        buf[i + 3] = 'E';
+    }
+}
+
 static void write_module_scan_iso(const char *path, size_t candidate_count,
                                   bool duplicate_name, size_t child_directories,
                                   bool malformed_usrdir) {
@@ -418,7 +443,7 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
     for (size_t i = 0; i < node_count; i++) {
         if (nodes[i].is_directory) continue;
         nodes[i].lba = next_lba++;
-        nodes[i].size = TEST_ISO_MODULE_BYTES;
+        nodes[i].size = s_module_scan_short_sce_member ? 2u : TEST_ISO_MODULE_BYTES;
     }
     size_t image_size = (size_t)next_lba * TEST_ISO_SECTOR_BYTES;
     uint8_t *image = (uint8_t *)calloc(1, image_size);
@@ -469,9 +494,14 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
             }
         } else {
             uint8_t *module = image + (size_t)nodes[i].lba * TEST_ISO_SECTOR_BYTES;
-            memcpy(module, "~PSP", 4);
-            module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
-            module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            if (s_module_scan_short_sce_member) {
+                module[0] = '~';
+                module[1] = 'S';
+            } else {
+                memcpy(module, "~PSP", 4);
+                module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
+                module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            }
         }
     }
 
@@ -1441,6 +1471,7 @@ static const NkPackageBuildIdentity *g_fixture_build_identity = NULL;
 /* Extra build-report members the next fixture package carries, each with its leading
  * comma; empty for none. */
 static const char *g_fixture_report_extra = "";
+static const char *g_fixture_guest_module_hash;
 static const char *g_fixture_runtime_extra = "";
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
@@ -1598,13 +1629,21 @@ static void write_runtime_package_fixture_variant(
                  disc_id, region);
     }
     if (!source_media_json) source_media_json = "null";
+    char identity_modules[160] = "[]", input_modules[192] = "[]";
+    if (g_fixture_guest_module_hash) {
+        snprintf(identity_modules, sizeof(identity_modules),
+                 "[{\"name\":\"fixture.prx\",\"sha256\":\"%s\"}]", g_fixture_guest_module_hash);
+        snprintf(input_modules, sizeof(input_modules),
+                 "[{\"load_address\":\"0x00000000\",\"name\":\"fixture.prx\",\"sha256\":\"%s\"}]",
+                 g_fixture_guest_module_hash);
+    }
     int identity_length = snprintf(identity_json, sizeof(identity_json),
         "{\"container\":null,\"disc\":%s,\"format\":\"nakagawa-title-input-identity\","
         "\"main_executable\":{\"name\":\"EBOOT.BIN\",\"sha256\":\"%s\"},"
         "\"manifest\":{\"id\":\"%s\",\"schema_version\":1},"
-        "\"modules\":[],\"param_sfo\":null,\"psp_header\":null,\"schema_version\":2,"
+        "\"modules\":%s,\"param_sfo\":null,\"psp_header\":null,\"schema_version\":2,"
         "\"source_media\":%s}",
-        disc_identity_json, input_executable_sha256, title_id, source_media_json);
+        disc_identity_json, input_executable_sha256, title_id, identity_modules, source_media_json);
     assert(identity_length > 0 && (size_t)identity_length < sizeof(identity_json));
     int identity_hash_length = snprintf(identity_hash_input,
         sizeof(identity_hash_input), "%s\n", identity_json);
@@ -1622,7 +1661,9 @@ static void write_runtime_package_fixture_variant(
              identity_dir, nk_platform_path_separator());
     write_text_file(identity_path, identity_json);
 
-    fixture_sha_bytes("[]\n", 3, modules_digest);
+    char modules_hash_input[sizeof(input_modules) + 2];
+    snprintf(modules_hash_input, sizeof(modules_hash_input), "%s\n", input_modules);
+    fixture_sha_bytes(modules_hash_input, strlen(modules_hash_input), modules_digest);
     int aot_components_length = snprintf(aot_components_json, sizeof(aot_components_json),
         "{\"analyzer_codegen_epoch\":\"analyzer-codegen-v1\","
         "\"analyzer_sha256\":\"%s\",\"codegen_options_sha256\":\"%s\","
@@ -1662,10 +1703,10 @@ static void write_runtime_package_fixture_variant(
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
         "\"input_hashes\":{\"manifest\":{\"sha256\":\"%064d\"},"
-        "\"executable\":{\"sha256\":\"%s\"},\"modules\":[],\"psp_header\":null},"
+        "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
-        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256,
+        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256, input_modules,
         g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
@@ -1684,7 +1725,7 @@ static void write_runtime_package_fixture_variant(
         "\"kind\":\"retail\",\"manifest_sha256\":\"%064d\","
         "\"protected_digest\":\"%064d\"},"
         "\"inputs\":{\"manifest\":{\"sha256\":\"%064d\"},"
-        "\"executable\":{\"sha256\":\"%s\"},\"modules\":[],\"psp_header\":null},"
+        "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"title_input_identity\":%s,"
         "\"runtime\":{\"abi\":\"CpuState\",\"abi_version\":%u,"
         "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x00000000\","
@@ -1693,7 +1734,7 @@ static void write_runtime_package_fixture_variant(
         "\"executable\":{\"path\":\"%s\",\"sha256\":\"%s\","
         "\"guest_entry\":\"0x00000000\"},\"generated_objects\":[],"
         "\"required_local_assets\":[],\"build_report\":\"build-report.json\"}\n",
-        cache_json, title_id, 0, 0, 0, input_executable_sha256, identity_json,
+        cache_json, title_id, 0, 0, 0, input_executable_sha256, input_modules, identity_json,
         (unsigned)abi_version, 0, g_fixture_runtime_extra, executable_relative_path,
         executable_hash);
     assert(package_length > 0 && (size_t)package_length < sizeof(package_json));
@@ -2902,10 +2943,10 @@ static void test_library_card_status_text(void) {
 
     /* Staged assets keep their count, and say why the runtime is still missing. */
     player_library_status_text(false, false, false, true, 12, NULL, out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12") == 0);
+    assert(strcmp(out, "Game files copied: 12") == 0);
     player_library_status_text(false, false, false, true, 12,
                                "Runtime package is missing.", out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12. Runtime package is missing") == 0);
+    assert(strcmp(out, "Game files copied: 12. Runtime package is missing") == 0);
 
     /* A small buffer is never overrun. */
     char tiny[8];
@@ -4143,9 +4184,9 @@ static void test_dropped_files_are_queued_and_summarised(void) {
 static void test_platform_cards_name_this_platform(void) {
     char message[1024];
     player_launcher_unavailable_message(
-        "The next UI needs the SDL_Renderer and SDL3_ttf build dependencies.", true,
+        "The launcher needs the SDL_Renderer and SDL3_ttf build dependencies.", true,
         message, sizeof(message));
-    assert(strstr(message, "can't open its launcher: The next UI needs") != NULL);
+    assert(strstr(message, "can't open its launcher: The launcher needs") != NULL);
     assert(strstr(message, "dependencies..") == NULL);
     assert(strstr(message, "compiled without the SDL_Renderer and SDL3_ttf support") != NULL);
     assert(strstr(message, "build the player again") != NULL);
@@ -4278,8 +4319,6 @@ static void test_error_cards_are_plain(void) {
                   "video playback") == 0);
     assert(strcmp(player_runtime_stop_feature("unsupported-import-sceutilitysavedatainitstart"),
                   "a system dialog") == 0);
-    assert(strcmp(player_runtime_stop_feature("osk-host-unavailable"),
-                  "the on-screen keyboard") == 0);
     assert(strcmp(player_runtime_stop_feature("unsupported-interpreter-form"),
                   "a processor feature") == 0);
     assert(strcmp(player_runtime_stop_feature("host-fiber-stack-exhausted"),
@@ -4342,30 +4381,53 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
     assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit") != NULL);
     {
-        /* The log's path as Copy details shows it: an absolute build root (CMake's binary tree, or
-           a BUILD_ROOT under the profile) goes through the same "~" and "<user>" rewrite. */
+        /* The real run log is the one place this fixture can show a drive path. */
+        const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+        char profile[MAX_PATH_LEN];
+        char user[256];
         char shown_home[NATIVE_TEST_PATH_MAX + 128];
         char shown[NATIVE_TEST_PATH_MAX + 128];
         char expected[NATIVE_TEST_PATH_MAX + 160];
-        (void)player_display_text_with_home(report_run_log, nk_platform_env_home_dir(), shown_home,
+        if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
+            profile[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
+            user[0] = '\0';
+        (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, nk_platform_env_user_name(), shown,
-                                     sizeof(shown)));
+        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
-        assert(strstr(report, expected) != NULL);
-        assert(strstr(report, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        char *log_line = strstr(report, "\nLog file: ");
+        assert(log_line != NULL);
+        assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
+        /* Start at the checked line's trailing newline to include the next line. */
+        const char *log_end = log_line + strlen(expected);
+        assert(strstr(log_end, "\nLog file: ") == NULL);
+        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
+
+        /* Keep rejecting unrelated Windows paths before and after the checked line. */
+        *log_line = '\0';
+        assert(strchr(report, '\\') == NULL && strchr(log_end, '\\') == NULL);
+        assert(strstr(report, ":/") == NULL && strstr(log_end, ":/") == NULL);
+        *log_line = '\n';
     }
     assert(strstr(report, "Last boot events:\n"
                           "  BOOT_EVENT phase=boot reason=entry entry=0x08804000\n"
                           "  BOOT_EVENT phase=stop") != NULL);
     assert(strstr(report, "0x08a9c92c") == NULL);
     assert(strstr(report, "synthetic runtime output") == NULL);
-    /* Only the user's own log location: no other path, no profile folder. */
-    assert(strchr(report, '\\') == NULL);
-    assert(strstr(report, ":/") == NULL);
-    const char *profile = getenv("USERPROFILE");
-    if (!profile || !profile[0]) profile = getenv("HOME");
-    if (profile && strlen(profile) > 3) assert(strstr(report, profile) == NULL);
+    {
+        /* Check both replacements without relying on the build root or the host identity. */
+        static const char profile[] = "C:" "/nk-fixture-profile";
+        static const char user[] = "nk-fixture-user";
+        snprintf(app->last_error.details, sizeof(app->last_error.details),
+                 "Opened %s/cache for %s", profile, user);
+        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user,
+                                                  report, sizeof(report)) > 0);
+        assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, user) == NULL);
+    }
     remove(report_run_log);
 
     /* Restart game asks the main loop to relaunch the same game off the UI
@@ -4649,6 +4711,127 @@ static const char *android_demo_skip_line(PlayerApp *app, const char *disc) {
             strstr(line, "skipped: ")) return line;
     }
     return NULL;
+}
+
+static void test_android_package_import_validates_before_publish(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *entry = &nk_title_catalog_entries[i];
+        if (entry->id && strncmp(entry->id, "showcase-", 9) == 0 &&
+            entry->primary_disc_id) title = entry;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char path[NK_MAX_PATH + 128], library[NK_MAX_PATH + 128], image[NK_MAX_PATH + 128];
+    char installed[NK_MAX_PATH + 74], identity[NK_MAX_PATH + 139], reason[512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/android-import-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/android-import-destination", root);
+    snprintf(iso, sizeof(iso), "%s/android-import.iso", root);
+    snprintf(seed, sizeof(seed), "%s/android-import.seed", root);
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    char hash[65], media[256];
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    static const char module_bytes[] = "module fixture";
+    fixture_sha_bytes(module_bytes, sizeof(module_bytes) - 1, hash);
+    g_fixture_guest_module_hash = hash;
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION,
+        ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    g_fixture_guest_module_hash = NULL;
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(path, sizeof(path), "%s/%s.exe", package, title->id);
+    snprintf(library, sizeof(library), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(path, library) == 0);
+    snprintf(path, sizeof(path), "%s/%s_image.bin", package, title->id);
+    snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(path, image) == 0);
+
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
+             destination, disc);
+    /* The package and its completion record can otherwise agree while omitting a guest module. */
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    if (!strstr(reason, "modules/fixture.prx"))
+        fprintf(stderr, "Android import omission returned an unexpected reason: %s\n", reason);
+    assert(strstr(reason, "modules/fixture.prx") && nk_platform_path_missing(installed));
+    assert(nk_platform_path_missing(identity));
+
+    /* Add the module artifact and require the importer to verify and copy it. */
+    snprintf(path, sizeof(path), "%s/modules", package);
+    assert(nk_platform_mkdir_p_private(path));
+    char module[NK_MAX_PATH + 128];
+    snprintf(module, sizeof(module), "%s/modules/fixture.prx", package);
+    write_text_file(module, module_bytes);
+    fixture_sha_file(module, hash);
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
+    char *completion = read_text_file(path);
+    assert(completion);
+    char *end = strrchr(completion, ']');
+    assert(end);
+    *end = '\0';
+    char manifest[8192];
+    int written = snprintf(manifest, sizeof(manifest),
+                           "%s,{\"path\":\"modules/fixture.prx\",\"sha256\":\"%s\"}]}\n",
+                           completion, hash);
+    assert(written > 0 && (size_t)written < sizeof(manifest));
+    write_text_file(path, manifest);
+    free(completion);
+
+    assert(nk_title_manifest_validate_aot_package(destination, disc, NULL, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+        sizeof(reason)) == NK_RUNTIME_PACKAGE_MISSING);
+    write_text_file(module, "module changed");
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(strstr(reason, "modules/fixture.prx") && nk_platform_path_missing(installed));
+    assert(nk_platform_path_missing(identity));
+
+    write_text_file(module, module_bytes);
+    char identity_parent[NK_MAX_PATH + 85];
+    snprintf(identity_parent, sizeof(identity_parent), "%s/title-input-identities/%s",
+             destination, disc);
+    assert(nk_platform_mkdir_p_private(identity_parent));
+    write_text_file(identity, "different identity");
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    char *saved = read_text_file(identity);
+    assert(saved && strcmp(saved, "different identity") == 0 && nk_platform_path_missing(installed));
+    free(saved);
+    assert(nk_remove_utf8(identity) == 0);
+    assert(nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    snprintf(path, sizeof(path), "%s/modules/fixture.prx", installed);
+    char copied_hash[65];
+    fixture_sha_file(path, copied_hash);
+    assert(strcmp(hash, copied_hash) == 0 && nk_platform_file_exists(identity));
+    assert(nk_title_manifest_validate_aot_package(destination, disc, NULL, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
@@ -5024,7 +5207,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
     (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
-    assert(strcmp(text, "The build queue is paused. 2 games wait.") == 0);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0);
     {
         PlayerApp *resumed = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(resumed != NULL);
@@ -11443,7 +11626,7 @@ static void test_play_mode_settings(void) {
                                       "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"},") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"},") != NULL);
         assert(strstr(saved, "\"TEST90001\": {\"mode\": \"library\", \"af\": \"8\", "
                              "\"notice\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST90002\": {\"mode\": \"library\", \"logic_60\": \"off\"}")
@@ -11707,7 +11890,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"sinc\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"off\"}") != NULL);
         free(saved);
     }
@@ -11735,7 +11918,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"sinc\"}") != NULL);
         free(saved);
     }
@@ -11803,7 +11986,7 @@ static void test_play_mode_cull_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"on\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         free(saved);
     }
     memset(back, 0, sizeof(*back));
@@ -11849,7 +12032,8 @@ static void test_play_mode_shadow_settings(void) {
     const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_SHADOW);
     assert(info && strcmp(info->key, "shadow") == 0 && strcmp(info->name, "Soft shadows") == 0 &&
            info->fresh == 0 && strstr(info->sentence, "Ace only") != NULL &&
-           strstr(info->sentence, "Changes what the frame shows") != NULL);
+           strstr(info->sentence, "Softens shadow edges") != NULL &&
+           strstr(info->sentence, "Save pictures show it too.") != NULL);
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_SHADOW, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_SHADOW, 0), "Off") == 0);
     player_app_settings_init_default(&app->settings);
@@ -11890,7 +12074,7 @@ static void test_play_mode_shadow_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"ace\", \"shadow\": \"off\"}") != NULL);
         free(saved);
     }
@@ -12019,7 +12203,7 @@ static void test_play_mode_peak_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST97001\": {\"mode\": \"library\", \"peak\": \"off\"}") != NULL);
         free(saved);
     }
@@ -12116,7 +12300,7 @@ static void test_play_mode_stick_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"on\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         free(saved);
     }
 
@@ -12280,7 +12464,7 @@ static void test_play_mode_load_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"fast\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"ace\", \"load\": \"off\"}") != NULL);
         free(saved);
     }
@@ -12463,7 +12647,7 @@ static void test_play_mode_ssaa_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"ssaa\": \"4\"}") != NULL && strstr(saved, "\"ssaa\": \"off\"}") != NULL);
         free(saved);
     }
@@ -12537,9 +12721,10 @@ static void test_ssaa_guard(void) {
     }
     assert(strcmp(PLAYER_SSAA_WARNING, "About 16 times the graphics work at this resolution; may stutter. "
                                        "Runs at 2x; pick 4x anyway.") == 0);
-    /* As long as the longest sentence a row has (Finer patches'), so it keeps to two lines. */
-    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
-    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
+    /* No longer than the longest sentence a Picture row has (32-bit depth's), so it takes no more
+       lines than a row already does. */
+    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
+    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
 
     /* A file from before the guard: the library at 4x, the Resolution row at 4x. One title has 4x
        anyway, one its own plain 4x, one is Ace, one Authentic; TEST96100 follows the library. */
@@ -12686,7 +12871,7 @@ static void test_play_mode_mips_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", \"mips\": \"on\", "
-                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"enhanced\", \"mips\": \"off\"}") != NULL);
         free(saved);
     }
@@ -12752,9 +12937,9 @@ static void test_play_mode_texscale_settings(void) {
     assert(s2->fresh == 0 && s2->value_count == 2 && strcmp(s2->key, "smart2d") == 0 &&
            strcmp(s2->name, "Smart 2D filter") == 0);
     assert(strstr(xs->sentence, "xBRZ") != NULL && strstr(xs->sentence, "GPU memory") != NULL &&
-           strstr(xs->sentence, "game receives changed pictures") != NULL);
+           strstr(xs->sentence, "Save pictures show it too.") != NULL);
     assert(strstr(s2->sentence, "blocky") != NULL &&
-           strstr(s2->sentence, "game receives changed pictures") != NULL);
+           strstr(s2->sentence, "Save pictures show it too.") != NULL);
     for (int f = 2; f <= ACE_TEXSCALE_MAX; f++) {
         char label[8];
         snprintf(label, sizeof(label), "%dx", f);
@@ -12854,7 +13039,7 @@ static void test_play_mode_texscale_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\"}") != NULL);
+        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"texscale\": \"6\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"TEST97006\": {\"mode\": \"library\", \"texscale\": \"off\"}") != NULL);
@@ -12935,6 +13120,181 @@ static void test_play_mode_texscale_settings(void) {
            "saved at both levels, and Enhanced and Ace launches hand the runtime the chosen values\n");
 }
 
+/* 32-bit depth (#2051, contract 10.20, 11.3.12, 11.2 item 2): off in a fresh file and in every
+ * graphics preset; a library value and a title's own are read (on or off), the title's wins, and
+ * both survive a save and a load. Enhanced and Ace launches carry ";depth=32" after load and before
+ * ssaa only when on, so a launch with it off writes the line of a build without the part.
+ * Authentic and the acceptance checkpoint carry no line, an unknown word is off, the rows step
+ * through their values, and the line a session is configured with is one the runtime reads
+ * depth=32 back from. */
+static void test_play_mode_depth_settings(void) {
+    static const char k_plain[] =
+        "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+    /* The same for the settings file below, whose "enhanced" block names no other part: each is off. */
+    static const char k_plain_read[] =
+        "v1;tier=enhanced;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off";
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800];
+    char line[ACE_SPEC_MAX], expected[ACE_SPEC_MAX], why[64];
+    PlayerPlayResolved r;
+    AceConfig c;
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_depth_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(NkRuntimeConfig));
+    assert(app && back && config);
+
+    /* Fresh: off, named, what it changes in its sentence, and no preset turns it on. */
+    player_app_settings_init_default(&app->settings);
+    const PlayerEnhancedPartInfo *depth = player_enhanced_part(PLAYER_PART_DEPTH);
+    assert(depth && app->settings.enhanced.part[PLAYER_PART_DEPTH] == 0);
+    assert(depth->fresh == 0 && depth->value_count == 2 && strcmp(depth->key, "depth") == 0 &&
+           strcmp(depth->name, "32-bit depth") == 0 && !depth->ace_only);
+    assert(strstr(depth->sentence, "flicker") != NULL && strstr(depth->sentence, "GPU memory") != NULL &&
+           strstr(depth->sentence, "Save pictures show it too.") != NULL);
+    assert(strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 1), "On") == 0 &&
+           strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 0), "Off") == 0 &&
+           strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 32), "Off") == 0);
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    /* With it off the launch line is the line from before the part, byte for byte. */
+    player_play_resolve(&app->settings, "TEST98003", &r);
+    assert(r.on && r.part[PLAYER_PART_DEPTH] == 0);
+    assert(player_play_launch_line(&r, line, sizeof(line)));
+    if (strcmp(line, k_plain) != 0) {
+        fprintf(stderr, "FAIL: a fresh Enhanced launch line is '%s'\n", line);
+        assert(!"with 32-bit depth off the line is the one from before it");
+    }
+    for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
+        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_DEPTH] == -1);
+        player_app_apply_graphics_preset(app, preset);
+        player_play_resolve(&app->settings, "TEST98003", &r);
+        assert(r.on && r.part[PLAYER_PART_DEPTH] == 0);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "depth") == NULL);
+    }
+
+    /* The library on; one title off, one following, one Ace, one Authentic, and one on while the
+       library is off is checked below. */
+    write_text_file(path,
+        "{\"schema_version\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\", \"depth\": \"32\"},"
+        " \"title_play\": {\"TEST98001\": {\"depth\": \"off\"},"
+        " \"TEST98004\": {\"mode\": \"ace\"},"
+        " \"TEST98005\": {\"mode\": \"authentic\"}}}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.enhanced.part[PLAYER_PART_DEPTH] == 1);
+    player_play_resolve(&app->settings, "TEST98001", &r);       /* the title's own wins */
+    assert(r.on && r.mode == PLAYER_PLAY_ENHANCED && r.part[PLAYER_PART_DEPTH] == 0);
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strcmp(line, k_plain_read) == 0);
+    expect_line_parses_in_runtime(&r);
+    player_play_resolve(&app->settings, "TEST98003", &r);       /* follows the library */
+    assert(r.on && r.part[PLAYER_PART_DEPTH] == 1);
+    snprintf(expected, sizeof(expected), "%s;depth=32", k_plain_read);
+    assert(player_play_launch_line(&r, line, sizeof(line)));
+    if (strcmp(line, expected) != 0) {
+        fprintf(stderr, "FAIL: an Enhanced launch with 32-bit depth on is '%s'\n", line);
+        assert(!"the line carries depth=32 when the part is on");
+    }
+    expect_line_parses_in_runtime(&r);
+    player_play_resolve(&app->settings, "TEST98004", &r);       /* Ace carries it too */
+    assert(r.on && r.mode == PLAYER_PLAY_ACE && r.part[PLAYER_PART_DEPTH] == 1);
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "tier=ace;") != NULL &&
+           strcmp(line + strlen(line) - 9, ";depth=32") == 0);
+    expect_line_parses_in_runtime(&r);
+    /* The line's own order (ace_format's): load, then depth, then ssaa and peak, and cull last. */
+    r.part[PLAYER_PART_LOAD] = ACE_LOAD_AUTO;
+    r.part[PLAYER_PART_SSAA] = 2;
+    r.part[PLAYER_PART_PEAK] = 1;
+    r.part[PLAYER_PART_CULL] = 1;
+    assert(player_play_launch_line(&r, line, sizeof(line)) &&
+           strstr(line, ";load=auto;depth=32;ssaa=2;peak=limit;") != NULL &&
+           strcmp(line + strlen(line) - 8, ";cull=on") == 0);
+    expect_line_parses_in_runtime(&r);
+    player_play_resolve(&app->settings, "TEST98005", &r);       /* Authentic: no line */
+    assert(!r.on);
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strcmp(line, "off") == 0);
+
+    /* What a session is configured with (player_launch_work_run): the line in
+       NkRuntimeConfig.ace_spec, which nk_launch exports as SR_ACE (test_launch_resolution), and the
+       runtime reads depth=32 back from it. */
+    player_play_config_session(&app->settings, "TEST98003", false, false, config, &r);
+    assert(strcmp(config->ace_spec, expected) == 0);
+    assert(ace_parse(config->ace_spec, &c, why, sizeof(why)) == 1 && c.on && c.depth == 32);
+    player_play_config_session(&app->settings, "TEST98001", false, false, config, &r);
+    assert(strcmp(config->ace_spec, k_plain_read) == 0 &&
+           ace_parse(config->ace_spec, &c, why, sizeof(why)) == 1 && c.on && c.depth == 0);
+    /* The acceptance checkpoint runs Authentic whatever the parts say, as a title on Authentic does. */
+    player_play_config_session(&app->settings, "TEST98003", false, true, config, &r);
+    assert(!r.on && strcmp(config->ace_spec, "off") == 0 &&
+           ace_parse(config->ace_spec, &c, why, sizeof(why)) == 1 && !c.on && c.depth == 0);
+    player_play_config_session(&app->settings, "TEST98005", false, false, config, &r);
+    assert(!r.on && strcmp(config->ace_spec, "off") == 0);
+
+    assert(player_app_save_settings(app, path) == NK_OK);
+    {
+        char *saved = read_text_file(path);
+        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\"}") != NULL);
+        assert(strstr(saved, "\"TEST98001\": {\"mode\": \"library\", \"depth\": \"off\"}") != NULL);
+        free(saved);
+    }
+    memset(back, 0, sizeof(*back));
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(back->settings.enhanced.part[PLAYER_PART_DEPTH] == 1);
+    player_play_resolve(&back->settings, "TEST98001", &r);
+    assert(r.on && r.part[PLAYER_PART_DEPTH] == 0);
+    player_play_resolve(&back->settings, "TEST98003", &r);
+    assert(r.on && r.part[PLAYER_PART_DEPTH] == 1);
+
+    /* The rows step: the library's Off, On, Off; a title's Library default, On, Off, then Library
+       default again, and a title's On wins while the library is off. */
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST98003");
+    app->settings.enhanced.part[PLAYER_PART_DEPTH] = 0;
+    player_app_cycle_enhanced_part(app, PLAYER_PART_DEPTH);
+    assert(app->settings.enhanced.part[PLAYER_PART_DEPTH] == 1);
+    player_app_cycle_enhanced_part(app, PLAYER_PART_DEPTH);
+    assert(app->settings.enhanced.part[PLAYER_PART_DEPTH] == 0);
+    assert(player_app_title_part(app, 0, PLAYER_PART_DEPTH) == -1);
+    player_app_cycle_title_part(app, 0, PLAYER_PART_DEPTH);      /* library -> on */
+    assert(player_app_title_part(app, 0, PLAYER_PART_DEPTH) == 1);
+    player_play_resolve(&app->settings, "TEST98003", &r);
+    assert(r.on && r.part[PLAYER_PART_DEPTH] == 1);
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, ";depth=32") != NULL);
+    player_app_cycle_title_part(app, 0, PLAYER_PART_DEPTH);      /* on -> off */
+    assert(player_app_title_part(app, 0, PLAYER_PART_DEPTH) == 0);
+    player_app_cycle_title_part(app, 0, PLAYER_PART_DEPTH);      /* off -> library */
+    assert(player_app_title_part(app, 0, PLAYER_PART_DEPTH) == -1);
+
+    /* A word this build does not know reads as off, never as more: the runtime's only value is 32,
+       and "on", "24" or "16" are not words for it. */
+    write_text_file(path,
+        "{\"schema_version\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\", \"depth\": \"on\"},"
+        " \"title_play\": {\"TEST98001\": {\"mode\": \"ace\", \"depth\": \"24\"},"
+        " \"TEST98002\": {\"depth\": \"16\"}}}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.enhanced.part[PLAYER_PART_DEPTH] == 0);
+    for (int i = 1; i <= 3; i++) {
+        char disc[16];
+        snprintf(disc, sizeof(disc), "TEST9800%d", i);
+        player_play_resolve(&app->settings, disc, &r);
+        assert(r.on && r.part[PLAYER_PART_DEPTH] == 0);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "depth") == NULL);
+    }
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(config);
+    free(back);
+    free(app);
+    printf("PASS: 32-bit depth is off by default and in every preset, read and saved at both levels, and "
+           "Enhanced and Ace launches carry depth=32 only when it is on\n");
+}
+
 /* Late pad sampling (contract 11.3.9, 11.2 item 2): off in a fresh file and in every graphics
  * preset, read at both levels, the title's value wins, it survives a save and a load, only an Ace
  * launch carries the key (after texpack, before cull), and a file without it or with a word this
@@ -12987,7 +13347,7 @@ static void test_play_mode_pad_settings(void) {
     {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"late\", "
-                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"ace\", \"pad\": \"off\"}") != NULL);
         free(saved);
     }
@@ -13035,7 +13395,7 @@ static void test_play_mode_tess_settings(void) {
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_TESS] == 0);
     assert(player_enhanced_part(PLAYER_PART_TESS)->fresh == 0);
-    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "alters GE timing") != NULL);
+    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "Slower.") != NULL);
     app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
         player_app_apply_graphics_preset(app, preset);
@@ -13068,7 +13428,7 @@ static void test_play_mode_tess_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"4\", \"cull\": \"off\", "
                                       "\"upscale\": \"off\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"library\", \"tess\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93002\": {\"mode\": \"ace\", \"tess\": \"2\"}") != NULL);
         free(saved);
@@ -13719,7 +14079,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"on\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -13746,7 +14106,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"on\"}") != NULL);
         free(saved);
     }
@@ -13910,6 +14270,8 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
        either tier: the factor the player chose is the factor the renderer is handed. */
     assert(c.texscale == r->part[PLAYER_PART_TEXSCALE]);
     assert(c.smart2d == r->part[PLAYER_PART_SMART2D]);
+    /* 32-bit depth (11.3.12) is an Enhanced part: depth=32 in either tier when the part is on. */
+    assert(c.depth == (r->part[PLAYER_PART_DEPTH] == 1 ? 32 : 0));
     /* Late pad sampling (11.3.9) reaches the runtime only from an Ace launch with the part on. */
     assert(c.pad == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_PAD] == 1 ? 1 : 0));
     /* Finer patches reach the runtime at the part's own factor, in either tier. */
@@ -14025,9 +14387,8 @@ static void test_play_mode_upscale_settings(void) {
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 1), "FSR 1") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 0), "Off") == 0);
     /* The row says which outputs FSR 1 changes, and which stay untouched (#2122). */
-    assert(strstr(info->sentence, "AMD FSR 1 sharpens display and recordings") != NULL &&
-           strstr(info->sentence, "game memory") != NULL &&
-           strstr(info->sentence, "screenshots do not change") != NULL);
+    assert(strstr(info->sentence, "AMD FSR 1 sharpens what you see and record") != NULL &&
+           strstr(info->sentence, "Screenshots and save pictures don't change") != NULL);
 
     PlayerSettings fresh;
     player_app_settings_init_default(&fresh);
@@ -14106,7 +14467,7 @@ static void test_play_mode_upscale_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"off\", \"cull\": \"off\", "
                                       "\"upscale\": \"fsr1\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST94001\": {\"mode\": \"library\", \"upscale\": \"off\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -14137,7 +14498,7 @@ static void test_play_mode_texpack_settings(void) {
     PlayerPlayResolved r;
     const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_TEXPACK);
     assert(info && strcmp(info->key, "texpack") == 0 && info->fresh == 0 && info->value_count == 2);
-    assert(strstr(info->sentence, "The game receives changed pictures.") != NULL);
+    assert(strstr(info->sentence, "Save pictures show it too.") != NULL);
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
         assert(player_graphics_preset_row(preset)->part[PLAYER_PART_TEXPACK] == -1);
 
@@ -14820,6 +15181,47 @@ static void test_enhanced_package_variants(void) {
         assert(nk_launch_runtime_package_cache_identity(root, &stock, stock_identity));
         assert(nk_launch_runtime_package_cache_identity(root, &enhanced, enhanced_identity));
         assert(strcmp(stock_identity, enhanced_identity) != 0);
+
+        /* With the package complete, an iso_path with no terminator in its field, or one
+           that names a Windows device, still has no cache identity: the path is not read
+           (#3337), and the package-status worker's validation refuses it by name. */
+        NkGameEntry refused = stock;
+        char identity[65];
+        memset(refused.iso_path, 'a', sizeof(refused.iso_path));
+        memset(identity, 'x', sizeof(identity) - 1u);
+        identity[sizeof(identity) - 1u] = '\0';
+        assert(!nk_launch_runtime_package_cache_identity(root, &refused, identity));
+        assert(identity[0] == '\0');
+#if defined(_WIN32) || defined(_WIN64)
+        static const char *const device_isos[] = {
+            "\\\\.\\C:\\games\\disc.iso", "\\??\\C:\\games\\disc.iso", "C:\\games\\NUL",
+            "\\\\?\\GLOBALROOT\\Device\\Null"
+        };
+        for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
+            refused = stock;
+            int written = snprintf(refused.iso_path, sizeof(refused.iso_path), "%s",
+                                   device_isos[i]);
+            assert(written > 0 && (size_t)written < sizeof(refused.iso_path));
+            memset(identity, 'x', sizeof(identity) - 1u);
+            assert(!nk_launch_runtime_package_cache_identity(root, &refused, identity));
+            assert(identity[0] == '\0');
+            reason[0] = '\0';
+            assert(nk_launch_validate_runtime_package(root, &refused, NULL, reason,
+                                                      sizeof(reason)) ==
+                   NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+            assert(strstr(reason, "names a Windows device") != NULL);
+        }
+        /* The same names are ordinary files elsewhere: a drive path keeps its identity. */
+        static const char ordinary_iso[] = "C:\\games\\disc.iso";
+#else
+        /* POSIX has no device names: a file named NUL keeps its identity. */
+        static const char ordinary_iso[] = "/games/NUL";
+#endif
+        _Static_assert(sizeof(ordinary_iso) <= sizeof(refused.iso_path),
+                       "the ordinary path fits the entry's field");
+        refused = stock;
+        memcpy(refused.iso_path, ordinary_iso, sizeof(ordinary_iso));
+        assert(nk_launch_runtime_package_cache_identity(root, &refused, identity));
     }
 
     /* The authentic package gone: the enhanced one still validates on its own,
@@ -15128,10 +15530,31 @@ static void test_live_ace_declarations(void) {
     assert(strstr(reason, "selected Ace declaration changed"));
     assert(nk_launch_start(&prepared) == NK_ERROR_INVALID_EXECUTABLE);
     assert(strstr(prepared.last_error, "selected Ace declaration changed") && !prepared.is_running);
+    /* An Experimental declaration is valid data, but neither legacy control can enable it. */
+    char experimental[1024];
+    int experimental_length = snprintf(experimental, sizeof(experimental),
+        "{\"schema_version\":1,\"id\":\"fixture-experimental\",\"display_name\":\"Synthetic aim\","
+        "\"version\":\"1.0.0\",\"target_title_id\":\"synthetic-allegrex-v1\","
+        "\"category\":\"guest_memory_code_hook\",\"capabilities\":[\"camera_aim\"],"
+        "\"status\":\"experimental\",\"experimental_reason\":\"Camera site is still raw.\","
+        "\"executable_sha256\":\"%s\",\"frame_input_writes\":["
+        "{\"address\":\"0x08801000\",\"width\":4,\"access\":\"write\",\"purpose\":\"Set camera yaw\"}]}",
+        FIXTURE_SHA256);
+    assert(experimental_length > 0 && (size_t)experimental_length < sizeof(experimental));
+    char cull_declaration[NK_MAX_PATH];
+    assert(nk_title_manifest_enhancement_declaration_path(
+        root, NULL, disc, true, cull_declaration, sizeof(cull_declaration), NULL));
+    write_text_file(user_declaration, experimental);
+    write_text_file(cull_declaration, experimental);
+    assert(!player_read_title_enhancement(root, sources.shipped_root, &game, &selection));
+    assert(!selection.available && !selection.package_id[0]);
+    assert(!selection.cull_available && !selection.cull_package_id[0]);
+    assert(strstr(selection.problem, "Experimental lane"));
+    assert(strstr(selection.cull_problem, "Experimental lane"));
     assert(nk_platform_remove_tree(root, NULL));
     printf("[PLAYER_STATE_TEST] live Ace declarations: warm reuse, long numeric spelling, "
            "legacy rebuild, timing/hook and symbol changes blocked before spawn, "
-           "Authentic and rebuild accepted PASS\n");
+           "Experimental discovery refused, Authentic and rebuild accepted PASS\n");
 }
 
 static void test_acceptance_launch_uses_stock_package(const char *self_executable) {
@@ -16212,6 +16635,94 @@ static void test_add_to_steam_writes_grid_artwork(void) {
     free(app);
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* Writes `prefix` then `path` into out and asserts that the result fits. */
+static void device_spelling(char *out, size_t out_size, const char *prefix, const char *path) {
+    int written = snprintf(out, out_size, "%s%s", prefix, path);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
+/* The library's disc readers refuse a disc image path that names a Windows device before
+ * they open it (#3337): the picture and clip readers by status, the inspector by name, and
+ * the package check by not looking. The device-namespace spellings name this test's own
+ * image, which Windows opens as that file, so a missing refusal reads the disc; the image's
+ * own path reads as before. */
+static void test_library_disc_readers_refuse_device_paths(void) {
+    char iso[NK_MAX_PATH], absolute_iso[NK_MAX_PATH];
+    uint8_t icon0[2048], pic1[2048];
+    size_t icon0_len = steam_art_test_make_png(16u, 9u, 0x10u, 0x60u, 0xb0u, 0xffu, icon0,
+                                               sizeof(icon0));
+    size_t pic1_len = steam_art_test_make_png(20u, 11u, 0xc0u, 0x40u, 0x20u, 0xffu, pic1,
+                                              sizeof(pic1));
+    device_spelling(iso, sizeof(iso), native_test_get_root(), "\\device_reader_disc.iso");
+    steam_art_test_write_iso(iso, icon0, icon0_len, pic1, pic1_len);
+    assert(nk_platform_absolute_path(iso, absolute_iso, sizeof(absolute_iso)));
+
+    char device_isos[3][NK_MAX_PATH + 32];
+    device_spelling(device_isos[0], sizeof(device_isos[0]), "\\\\.\\", absolute_iso);
+    device_spelling(device_isos[1], sizeof(device_isos[1]), "\\??\\", absolute_iso);
+    device_spelling(device_isos[2], sizeof(device_isos[2]), native_test_get_root(), "\\NUL");
+    for (size_t i = 0; i < 3u; i++) {
+        const char *device = device_isos[i];
+        uint8_t *data = NULL;
+        size_t size = 0u;
+        uint32_t w = 0u, h = 0u;
+        assert(nk_iso_read_image_entry(device, "PSP_GAME/ICON0.PNG", &data, &size, &w, &h) ==
+               NK_ICON_ERR_DEVICE_PATH);
+        assert(data == NULL && size == 0u);
+        assert(nk_iso_read_bounded_entry(device, "PSP_GAME/PIC1.PNG", 4096u, &data, &size,
+                                         NULL, NULL) == NK_ICON_ERR_DEVICE_PATH);
+        assert(data == NULL && size == 0u);
+        NkIsoImageData icon, picture;
+        nk_iso_read_game_art(device, NK_ISO_ART_ICON | NK_ISO_ART_PICTURE, &icon, &picture);
+        assert(icon.status == NK_ICON_ERR_DEVICE_PATH && icon.data == NULL);
+        assert(picture.status == NK_ICON_ERR_DEVICE_PATH && picture.data == NULL);
+
+        IsoInspectResult inspected;
+        assert(!iso_inspect_file(device, &inspected));
+        assert(strcmp(inspected.boundary_code, "DISC_PATH_IS_DEVICE") == 0);
+        assert(strstr(inspected.error_message, "names a Windows device") != NULL);
+        assert(strcmp(player_disc_refusal_title(inspected.boundary_code),
+                      "Not a disc image") == 0);
+    }
+
+    /* The image's own path: every reader reads it. */
+    uint8_t *data = NULL;
+    size_t size = 0u;
+    uint32_t w = 0u, h = 0u;
+    assert(nk_iso_read_image_entry(absolute_iso, "PSP_GAME/ICON0.PNG", &data, &size, &w,
+                                   &h) == NK_ICON_OK);
+    assert(size == icon0_len && w == 16u && h == 9u);
+    free(data);
+    data = NULL;
+    assert(nk_iso_read_bounded_entry(absolute_iso, "PSP_GAME/PIC1.PNG", 4096u, &data, &size,
+                                     NULL, NULL) == NK_ICON_OK);
+    assert(size == pic1_len);
+    free(data);
+    NkIsoImageData icon, picture;
+    nk_iso_read_game_art(absolute_iso, NK_ISO_ART_ICON | NK_ISO_ART_PICTURE, &icon, &picture);
+    assert(icon.status == NK_ICON_OK && picture.status == NK_ICON_OK);
+    free(icon.data);
+    free(picture.data);
+    IsoInspectResult inspected;
+    assert(iso_inspect_file(absolute_iso, &inspected));
+    assert(strcmp(inspected.disc_id, "ULUS10001") == 0);
+
+    /* A package file is recognised by its own path and not opened through a device one. */
+    char pbp[NK_MAX_PATH], absolute_pbp[NK_MAX_PATH], device_pbp[NK_MAX_PATH + 32];
+    static const unsigned char pbp_bytes[16] = { 0x00, 'P', 'B', 'P' };
+    device_spelling(pbp, sizeof(pbp), native_test_get_root(), "\\device_reader_EBOOT.PBP");
+    write_binary_file(pbp, pbp_bytes, sizeof(pbp_bytes));
+    assert(nk_platform_absolute_path(pbp, absolute_pbp, sizeof(absolute_pbp)));
+    device_spelling(device_pbp, sizeof(device_pbp), "\\\\.\\", absolute_pbp);
+    assert(player_path_is_pbp_package(absolute_pbp));
+    assert(!player_path_is_pbp_package(device_pbp));
+    assert(remove(pbp) == 0);
+    assert(remove(iso) == 0);
+    printf("[PLAYER_STATE_TEST] Library disc readers refuse Windows device paths PASSED\n");
+}
+#endif
+
 /* Every game's shortcut runs the same player and differs only in its launch options: each
  * game added in turn gets its own pictures under its own app ID, and an unusable picture never
  * stops the add (#2630 review, findings 1 and 3). */
@@ -16763,6 +17274,9 @@ int main(int argc, char **argv) {
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
     test_add_to_steam_artwork_per_title();
+#if defined(_WIN32) || defined(_WIN64)
+    test_library_disc_readers_refuse_device_paths();
+#endif
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_change_nothing_without_a_whole_backup();
@@ -16782,6 +17296,7 @@ int main(int argc, char **argv) {
     test_windows_block_cards_name_the_block();
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
+    test_android_package_import_validates_before_publish();
     test_build_outcome_is_shown_once_per_session();
     test_display_path_hides_profile_folder();
     test_report_this_game();
@@ -16817,6 +17332,7 @@ int main(int argc, char **argv) {
     test_play_mode_upscale_settings();
     test_play_mode_texpack_settings();
     test_play_mode_texscale_settings();
+    test_play_mode_depth_settings();
     test_play_mode_title_page();
     /* Saves a library file under the cache root, so it runs only once that
      * root is the temporary one. */
@@ -17658,6 +18174,52 @@ int main(int argc, char **argv) {
         check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
         assert(check != NULL && strstr(check->message, "0 of 1 ready") != NULL);
         assert(strstr(check->message, "module-000.prx") != NULL);
+#if defined(_WIN32) || defined(_WIN64)
+        /* The same disc through a Windows device spelling of its own path, which Windows
+           opens as the file, is never read (#3337): the disc step names the refusal, the
+           module scan does not run, and the encrypted EBOOT.BIN is not decrypted from it. */
+        {
+            char absolute_module_iso[NK_MAX_PATH];
+            assert(nk_platform_absolute_path(module_iso_path, absolute_module_iso,
+                                             sizeof(absolute_module_iso)));
+            static const char *const device_prefixes[] = { "\\\\.\\", "\\??\\" };
+            NkIsoExecutableReport encrypted_report;
+            memset(&encrypted_report, 0, sizeof(encrypted_report));
+            encrypted_report.eboot.kind = NK_ISO_EXEC_PSP_ENCRYPTED;
+            for (size_t i = 0; i < 2u; i++) {
+                int written = snprintf(wiz->inspecting_game.iso_path,
+                                       sizeof(wiz->inspecting_game.iso_path), "%s%s",
+                                       device_prefixes[i], absolute_module_iso);
+                assert(written > 0 &&
+                       (size_t)written < sizeof(wiz->inspecting_game.iso_path));
+                player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+                check = find_preflight_check(&wiz->wizard.preflight, "DISC_SFO");
+                assert(check != NULL && check->status == PREFLIGHT_UNSUPPORTED);
+                assert(strstr(check->message, "DISC_PATH_IS_DEVICE") != NULL);
+                assert(find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES") == NULL);
+
+                player_app_build_compatibility_preflight(wiz, true, true, &encrypted_report);
+                check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
+                assert(check != NULL && check->status == PREFLIGHT_UNSUPPORTED);
+                assert(strstr(check->message, "DISC_PATH_IS_DEVICE") != NULL);
+            }
+        }
+#endif
+        assert(remove(module_iso_path) == 0);
+
+        /* #3424: a 1-3 byte .PRX member ("~S") must not match "~SCE" via
+         * uninitialised stack bytes in player_scan_module_entry. */
+        snprintf(module_iso_path, sizeof(module_iso_path), "%s%cmodules-short-sce.iso",
+                 preflight_root, nk_platform_path_separator());
+        s_module_scan_short_sce_member = true;
+        write_module_scan_iso(module_iso_path, 1, false, 0, false);
+        s_module_scan_short_sce_member = false;
+        assert(strlen(module_iso_path) < sizeof(wiz->inspecting_game.iso_path));
+        memcpy(wiz->inspecting_game.iso_path, module_iso_path, strlen(module_iso_path) + 1);
+        poison_stack_with_sce_magic();
+        player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+        check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
+        assert(check == NULL);
         assert(remove(module_iso_path) == 0);
         wiz->inspecting_game.iso_path[0] = '\0';
 
@@ -20509,7 +21071,7 @@ int main(int argc, char **argv) {
             player_app_achievements_card_not_now(s_app2);
             assert(s_app2->active_view == VIEW_ONLINE_SETTINGS);
             assert(!s_app2->settings.achievements_enabled);
-            assert(strcmp(s_app2->achievements_status, "RetroAchievements was not enabled.") == 0);
+            assert(strcmp(s_app2->achievements_status, "RetroAchievements was not turned on.") == 0);
 
             assert(player_app_open_achievements_card(s_app2));
             assert(player_app_achievements_card_agree(s_app2));
@@ -22982,6 +23544,126 @@ int main(int argc, char **argv) {
                    !rep->render_notice_hidden[NK_RENDER_FALLBACK_SOFTWARE_GE]);
             assert(dev_log_contains(rep, "render path: presenter=gdi ge=software "
                                          "fallback=gdi_presenter"));
+        }
+
+        /* #2151: extended records travel through the real session event reader. These use
+           the existing APIs and literal wire records: the missing-feature case must gain a
+           notice, and a CPU device must keep both its CPU fact and its missing features. */
+        {
+            static const char *const records[] = {
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy,fragmentStoresAndAtomics t_ns=77\n",
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,shaderDenormPreserveFloat32,"
+                "fragmentStoresAndAtomics t_ns=77\n"
+            };
+            for (size_t f = 0u; f < sizeof(records) / sizeof(records[0]); ++f) {
+                const char *heading = NULL;
+                const char *text = NULL;
+                char status[512];
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, 0) && rep->is_game_running);
+                (void)player_app_monitor_game_session(rep, 96000 + (uint64_t)f * 1000);
+                assert(!rep->render_path_known);
+                assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                assert(append_runtime_event(rep->boot_event_file_path, records[f]));
+                (void)player_app_monitor_game_session(rep, 96500 + (uint64_t)f * 1000);
+                bool shown = player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text);
+                assert(shown && heading != NULL && text != NULL);
+                assert(strstr(text, "anisotropic filtering") != NULL);
+                assert(strstr(text, "fragment storage") != NULL);
+                if (f == 1u) {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
+                    assert(strstr(text, "Vulkan is running on the CPU") != NULL);
+                    assert(strstr(text, "precise shader maths") != NULL);
+                } else {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
+                    assert(strcmp(heading, "Graphics features unavailable") == 0);
+                }
+                assert(nk_render_path_event_format(&rep->render_path, status, sizeof(status)) > 0);
+                assert(strstr(status, "missing_features=samplerAnisotropy") != NULL);
+                assert(strstr(status, "fragmentStoresAndAtomics") != NULL);
+                assert(rep->game_count > 1);
+                assert(!player_app_render_notice(rep, rep->games[1].disc_id, &heading, &text));
+                if (f == 1u) {
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                    assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+                    char after_hide[512];
+                    assert(nk_render_path_event_format(&rep->render_path, after_hide,
+                                                       sizeof(after_hide)) > 0);
+                    assert(strcmp(status, after_hide) == 0);  /* Hide keeps the reported facts. */
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+            /* A new feature shows without reviving the hidden feature or CPU warning. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 98000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,maxSamplerAnisotropy t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 98500);
+            const char *heading = NULL;
+            const char *text = NULL;
+            assert(player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(strcmp(heading, "Graphics features unavailable") == 0);
+            assert(strstr(text, "requested filtering level") != NULL);
+            assert(strstr(text, "Vulkan is running on the CPU") == NULL);
+            assert(strstr(text, "anisotropic filtering") == NULL);
+            assert(player_app_render_card_notice(rep, rep->games[0].disc_id));
+            assert(!player_app_render_card_notice(rep, rep->games[1].disc_id));
+            char mixed_status[512];
+            assert(nk_render_path_event_format(&rep->render_path, mixed_status,
+                                               sizeof(mixed_status)) > 0);
+            assert(strstr(mixed_status, "missing_features=samplerAnisotropy,maxSamplerAnisotropy")
+                   != NULL);
+            player_app_hide_render_notice(rep);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+
+            /* Dismissing the same feature on a second title must leave the first title's
+               dismissal intact. The second title still sees it until it uses Hide. */
+            static const char shared_feature[] =
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy t_ns=77\n";
+            const int titles[] = {second_index, first_index};
+            for (size_t i = 0u; i < sizeof(titles) / sizeof(titles[0]); ++i) {
+                const char *disc = i == 0u ? disc2 : disc_id;
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, titles[i]));
+                assert(append_runtime_event(rep->boot_event_file_path, shared_feature));
+                (void)player_app_monitor_game_session(rep, 98700 + (uint64_t)i * 100);
+                assert(rep->render_path_known);
+                const bool show_notice = i == 0u;
+                assert(player_app_render_notice(rep, disc, &heading, &text) == show_notice);
+                assert((player_app_render_card_notice(rep, disc) != NULL) == show_notice);
+                if (show_notice) {
+                    assert(strstr(text, "anisotropic filtering") != NULL);
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_card_notice(rep, disc));
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+
+            /* A legacy healthy launch must not inherit the preceding device's feature list. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 99000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 99500);
+            assert(rep->render_path_known);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            char legacy[512];
+            assert(nk_render_path_event_format(&rep->render_path, legacy, sizeof(legacy)) > 0);
+            assert(strstr(legacy, "missing_features=") == NULL);
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
         }
 
         /* #2151: while the GPU renderer draws, the runtime reports each effect it hands to the

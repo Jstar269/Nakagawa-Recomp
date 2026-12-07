@@ -228,24 +228,34 @@ class NonCodeOverlayTest(unittest.TestCase):
             self.assertNotIn(address, entries, kind)
         withdrawn = {a for a, *_ in self.module.non_code}
         self.assertTrue(set(self.overlay.planted) <= withdrawn)
-        # Ambiguous data runs whose generated body ends in a legal tail transfer stay: the
-        # analyzer cannot prove those bytes are data. A direct `j` out of the image ends its
-        # body after the delay slot, so the walk must not borrow a later reserved word to
-        # withdraw it. Supported branch targets can make such a run longer without changing
-        # that ownership boundary.
+        # Ambiguous data runs whose generated body ends in a legal tail transfer or at a
+        # withdrawn entry stay: their own body holds no reserved word. A direct `j` or an
+        # always-taken branch out of the image ends after its slot, so the walk must not borrow
+        # a later reserved word to withdraw it. The same applies to a sequential boundary:
+        # its successor's reserved body belongs to that other entry.
         elf = analyze.Elf(analyze.code_overlay_elf(self.overlay.image))
         image = analyze.exec_ranges(elf)
         left = [a for a in entries if self.overlay.in_blob(a)]
         self.assertTrue(left)
         for a in left:
-            insns = sorted(codegen.function_flow(elf, a, self.module.spans, entries)[0])
+            insns, _labels, continuations = codegen.function_flow(
+                elf, a, self.module.spans, entries, dispatch_boundaries=withdrawn)
+            insns = sorted(insns)
             self.assertTrue(insns)
             words = [codegen.read32(elf, word_address) for word_address in insns]
             for word in words:
                 self.assertIsNone(analyze.reserved_encoding(word))
+            if (continuations.get(insns[-1]) == insns[-1] + 4
+                    and insns[-1] + 4 in withdrawn):
+                continue
+            self.assertGreaterEqual(len(words), 2)
             last = words[-2]                                     # the delay slot follows it
             target = (insns[-2] & 0xF0000000) | ((last & 0x3FFFFFF) << 2)
             self.assertTrue((last >> 26 == 0x02 and not analyze.in_ranges(target, image))
+                            or (analyze.is_cond_branch(last)
+                                and analyze.branch_kind(last) == analyze.BRANCH_UNCOND
+                                and not analyze.in_ranges(
+                                    analyze.branch_target(insns[-2], last), image))
                             or (last >> 26 == 0 and last & 0x3F == 0x08), hex(last))
 
     def test_every_real_function_keeps_its_translated_body(self):
@@ -635,6 +645,44 @@ class WithdrawalRulesTest(unittest.TestCase):
         self.assertNotIn("NON_CODE_TRANSLATED", log)
         self.assertNotIn("withdrew", log)
 
+    def test_patch_only_fallthrough_keeps_bytes_without_keeping_a_data_entry(self):
+        # G skips D, a prologue-shaped data seed whose body holds a reserved word. A future
+        # patch could expose D's words in G's unsplit body, so they stay executable, but that
+        # hypothetical path is no evidence that D itself is a callable entry (#3629).
+        g, d, target = TEXT, TEXT + 8, TEXT + 16
+        for op, rs, rt in ((4, 8, 8), (20, 8, 8), (6, 0, 0), (22, 0, 0), (4, 0, 0)):
+            with self.subTest(op=op, rs=rs, rt=rt):
+                words = [branch(op, rs, rt, g, target), 0, PROLOGUE, RESERVED, JR_RA, 0]
+                module, log = translate_image(overlay_image(words, [g]))
+                self.assertEqual({a for a, *_ in module.non_code}, {d}, log)
+                self.assertEqual({a for a, _ in module.functions}, {g})
+                self.assertFalse(module.stubbed)
+                self.assertEqual(module.spans, [(g, target + 8)])
+                elf = small_overlay(words, [g])
+                ranges = analyze.span_index(module.spans)
+                unpatched = codegen._walk_body(elf, g, ranges, {g}, {}, {d}, False, None)[0]
+                self.assertNotIn(d, unpatched)
+                with mock.patch.dict(codegen.GUEST_PATCHES,
+                                     {g: {"kind": "cond", "value": 0, "why": "test"}}):
+                    patched = codegen._walk_body(elf, g, ranges, {g}, {}, {d}, False, None)[0]
+                self.assertLessEqual({d, d + 4}, patched)
+                self.assertLessEqual(patched, {a for lo, hi in module.spans
+                                              for a in range(lo, hi, 4)})
+
+    def test_a_clean_seed_keeps_its_patch_only_words_before_it_becomes_an_entry(self):
+        # U is still only a weak seed: an earlier data body's trace covered it. Its possible
+        # patched fall-through must protect D's bytes just as an existing entry's does.
+        first, u, d, target = TEXT, TEXT + 8, TEXT + 16, TEXT + 24
+        words = [PROLOGUE, RESERVED, branch(4, 8, 8, u, target), 0,
+                 PROLOGUE, RESERVED, JR_RA, 0]
+        discovery = analyze._Discovery(small_overlay(words), (), False, True)
+        discovery.functions.update((first, d))
+        discovery.noisy.update((first, u, d))
+        found, void, shadow = analyze._non_code_entries(discovery, set())
+        self.assertEqual(set(found), {first, d})
+        self.assertEqual(void, {first, first + 4})
+        self.assertFalse({d, d + 4} & shadow)
+
     def test_a_clean_seed_after_data_keeps_its_words_and_becomes_an_entry(self):
         # G is named by a data word. D, data, reads as a prologue and then a reserved word;
         # after it U, a real function with a frame that only a pointer the analysis cannot see
@@ -1015,6 +1063,10 @@ class BodyWalkDifferentialTest(unittest.TestCase):
                 where = f"start 0x{start:08x}, words {[f'{w:08x}' for w in words]}"
                 # Every form of the generated body lies in the reach that protects it.
                 self.assertLessEqual(unsplit | split, walk.reach([start]), where)
+                # These bodies have no patches. Their real edges still include reentry at
+                # a labelled delay slot, which must continue after that slot as usual.
+                self.assertLessEqual(unsplit | split,
+                                     walk.reach([start], patched_fallthrough=False), where)
                 judged = judged_body(walk, start)
                 if not judged <= split:
                     # The one known difference: a branch lands on a delay slot that holds a
@@ -1254,14 +1306,22 @@ class PublicFixtureTest(unittest.TestCase):
     # runs it (`_t = (s->r[N] & ~3u)`, codegen.emit_latched_target), and ctc1 drops FCR31 bits
     # 18..22 as well as 25..31 (`& ~0xfe7c0000u`, #3197); nothing else in any output differs.
     # The cosim guest also gains the jrlow cells.
+    # The cosim `ldst` cell gains 11 words (a negative-offset `sh`, then byte and halfword loads
+    # at a negative offset with sign and zero extension) and the `imm` cell 6 (`sltiu` against a
+    # negative immediate), which move every later cosim address. On that input main's codegen and
+    # this one write identical files.
+    # #3629 omits the three unreachable words at 0x08804b0c..0x08804b14 after BEQ v0,v0;
+    # only the cosim guests' generated body and coverage change on otherwise identical input.
+    # The expanded cosim fixture adds 39 instruction words and removes three alignment
+    # words. The main and merged generators produce identical files on each expanded image.
     # #3398: an import stub traces its two guest words, so each stub body gains
     # `sr_begin(s, <stub>, MEM_R32(<stub>)); sr_end(s, 0u, 0);` and `sr_begin(s, <stub+4>,
     # MEM_R32(<stub+4>));` before its call. Only the PRX outputs carry import stubs (display_smoke
     # and production_smoke three each, snapshot one); nothing else in any output differs, and
     # unless SR_INSTRUCTION_TRACE or PERF_AOT_INSTRUCTIONS is set both hooks compile to nothing.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "fc6910b20de5e3ba20ccab88df1b524fc40eb03cede69b0397a96344f764d2d7",
-        ("cosim", "exec"): "9347defaf5236f50382294471057c486db410a04f1e603a10782c205457981fe",
+        ("cosim", "prx"): "9cb3b2b3305280b4e373f08ca981867c8c4f586756f2961d271c06e8cac3bedc",
+        ("cosim", "exec"): "23056c460be58ae0e83429f372f0182b8a5075ce653a1b64594f66955eaeaa45",
         ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",

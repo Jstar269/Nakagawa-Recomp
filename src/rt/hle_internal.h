@@ -65,6 +65,7 @@
 #include "ge_shared.h"      /* GE state snapshot for headless VRAM diagnostics */
 #include "osk_text_entry.h" /* keyboard text collected without stopping guest time */
 #include "osk_overlay.h"    /* the in-window keyboard the presenter draws and the pad drives */
+#include "dialog_ui.h"      /* the in-window message dialog and save list (#3389) */
 #include "flash0_font.h"    /* read-only flash0: font device (FONT_PLAN section 5) */
 #include "../core/nk_font.h" /* shared Latin index filenames and cache validation */
 
@@ -587,6 +588,10 @@ typedef struct UtilityDialog {
     unsigned work_started : 1;
     unsigned work_done : 1;
     unsigned aborted : 1;     /* sceUtilityMsgDialogAbort was accepted while visible */
+    unsigned adhoc_pending : 1; /* netconf: an ad hoc action still runs (hle_net_netconf_adhoc_step) */
+    int adhoc_action;         /* that action, and the step's phase */
+    int adhoc_phase;
+    uint32_t adhoc_group;     /* the guest address of the group name it asks for */
 } UtilityDialog;
 
 /* ---- sceUtilityOsk: the on-screen keyboard, answered by a person through a native input
@@ -1223,6 +1228,12 @@ uint32_t free_block(uint32_t uid);
 /* sceNet state (hle_network.c): reset at LoadExec and by the self-tests. */
 void hle_net_reset(void);
 int hle_net_inet_initialized(void);
+/* sceUtilityNetconf's ad hoc actions (hle_utility.c) run the ad hoc control library
+ * (hle_network.c): Connect (2), Create (4) and Join (5), PPSSPP's action numbers. */
+enum { HLE_NETCONF_ADHOC_CONNECT = 2, HLE_NETCONF_ADHOC_CREATE = 4, HLE_NETCONF_ADHOC_JOIN = 5 };
+enum { HLE_NETCONF_ADHOC_FAILED = -1, HLE_NETCONF_ADHOC_WAITING = 0, HLE_NETCONF_ADHOC_IN_GROUP = 1 };
+int hle_net_online_play(void);
+int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error);
 int hle_utility_inet_modules_loaded(void);
 /* sceReg handles (hle_system.c): closed at LoadExec; the registry stays. */
 void hle_sysreg_loadexec_reset(void);
@@ -1539,6 +1550,12 @@ void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
 void ge_finish_release_owner(uint32_t owner);
+/* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
+ * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
+ * Returns 1 when it ran and the run goes on, 0 after a stop. ge_signal_handler_running() is 1
+ * while one runs (on any thread: a handler that blocks lets others run). */
+int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
+int ge_signal_handler_running(void);
 int ge_finish_masked_pending(void);
 void ge_finish_deliver_masked(CpuState *s);
 void ge_finish_from_ge_interrupt(void);

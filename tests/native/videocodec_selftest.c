@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 //
 // The Media Engine boundary a disc mpeg.prx calls when it runs as LLE (#286): sceVideocodec,
 // sceMpegbase and sceAudiocodec in src/rt/hle_videocodec.c. Standalone host executable, no game
@@ -192,7 +197,7 @@ static uint32_t call5(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint3
 #define G_RGB      0x08920000u   /* CSC destination */
 #define RGB_STRIDE 80u           /* pixels per destination row: 16 more than the picture */
 #define G_AU       0x08948000u   /* an access unit in guest memory (16 KiB) */
-#define G_NOWHERE  0x0C000000u   /* past the guest arena: neither ME RAM nor guest memory */
+#define G_NOWHERE  SR_GUEST_RAM_END   /* past the guest arena: neither ME RAM nor guest memory */
 
 static uint8_t *host(uint32_t addr) { return (uint8_t *)SR_HOST(addr); }
 

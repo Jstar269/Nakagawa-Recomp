@@ -400,6 +400,94 @@ def _extract_zip(item: dict, archive: Path, target: Path, notices_root: Path,
     return notices
 
 
+def _folded(path: PurePosixPath) -> tuple[str, ...]:
+    """A member path as Windows compares names: ignoring letter case."""
+    return tuple(part.casefold() for part in path.parts)
+
+
+_LINK_LOOPS_BACK = ("ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                    "or a folder above it.")
+_LINK_ESCAPES = "ARCHIVE_LINK_REJECTED: package link escapes its install directory."
+_HARD_LINK_TO_FOLDER = "ARCHIVE_LINK_REJECTED: package hard link names a folder."
+_LINK_TAKES_A_PLACE = ("ARCHIVE_LINK_REJECTED: package link has the same name as another member, or another "
+                       "member is inside it.")
+# ERROR_CANT_RESOLVE_FILENAME: Windows' answer to opening a path through a symlink loop.
+_WINDOWS_CANT_RESOLVE_FILENAME = 1921
+
+
+def _refuse_symlink_loops(made: list[Path]) -> None:
+    """Refuse the archive when a symlink it made cannot be followed because it loops.
+
+    ``_check_resolved_link`` resolves each target before its link is made, but on Windows a
+    non-strict ``resolve()`` stops reading links at the first missing part, so a cycle such as
+    ``a/l1`` to ``l2/x``, ``a/l2`` to ``l3``, ``a/l3`` to ``l1``, or a link to its own 8.3 alias,
+    can pass it. With every link made the loop is complete, and following it fails. The links
+    are removed before the refusal, so no loop is left behind. A dangling target fails with
+    "not found" instead and keeps its handling.
+    """
+    for path in made:
+        try:
+            os.stat(path)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP or getattr(exc, "winerror", None) == _WINDOWS_CANT_RESOLVE_FILENAME:
+                for link in made:
+                    if link.is_symlink():
+                        link.unlink()
+                raise PrerequisiteFetchError(_LINK_LOOPS_BACK) from None
+
+
+def _check_tar_link_layout(members: list[tuple[tarfile.TarInfo, PurePosixPath]]) -> None:
+    """Refuse links that tar's order of members would make something else (#3746).
+
+    Links are made after every file and folder, so no member is written through one. A link
+    with another member's name, or with a member inside it, would therefore be merged with that
+    member's folder or overwrite it with the link's target. A hard link names a file:
+    ``os.link`` cannot link a folder, and copying it instead duplicates the folder.
+    """
+    counts: dict[tuple[str, ...], int] = {}
+    links: set[tuple[str, ...]] = set()
+    folders: set[tuple[str, ...]] = set()
+    for member, relative in members:
+        key = _folded(relative)
+        counts[key] = counts.get(key, 0) + 1
+        if member.issym() or member.islnk():
+            links.add(key)
+        if member.isdir():
+            folders.add(key)
+        folders.update(_folded(parent) for parent in relative.parents)
+    for member, relative in members:
+        key = _folded(relative)
+        if (key in links and counts[key] > 1) or any(_folded(parent) in links for parent in relative.parents):
+            raise PrerequisiteFetchError(_LINK_TAKES_A_PLACE)
+        if member.islnk() and _folded(PurePosixPath(member.linkname)) in folders:
+            raise PrerequisiteFetchError(_HARD_LINK_TO_FOLDER)
+
+
+def _check_resolved_link(member: tarfile.TarInfo, source: Path, destination: Path, root: Path) -> None:
+    """Resolve a link's target through the links already made, before the link is made or copied.
+
+    The names were checked one by one; a chain of them can still lead back: a hard link to
+    ``a/s``, where ``a/s`` is a link to ``a/b``, names the folder that holds ``a/b/h``, and
+    ``a/l1`` to ``l2/x`` with ``a/l2`` to ``l1`` puts ``a/l2`` inside itself. Links are made after
+    every member, so a path that already exists is another member's: on Windows a name can reach
+    it that the folded names do not match, such as the 8.3 alias ``LONGFO~1``.
+    """
+    if os.path.lexists(destination):
+        raise PrerequisiteFetchError(_LINK_TAKES_A_PLACE)
+    try:
+        resolved_root = root.resolve()
+        resolved = source.resolve()
+        place = destination.parent.resolve() / destination.name
+    except (OSError, RuntimeError) as exc:
+        raise PrerequisiteFetchError(_LINK_LOOPS_BACK) from exc
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise PrerequisiteFetchError(_LINK_ESCAPES)
+    if resolved == place or resolved in place.parents or place in resolved.parents:
+        raise PrerequisiteFetchError(_LINK_LOOPS_BACK)
+    if member.islnk() and resolved.is_dir():
+        raise PrerequisiteFetchError(_HARD_LINK_TO_FOLDER)
+
+
 def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                  cancelled: CancelCheck | None = None) -> list[str]:
     notices: list[str] = []
@@ -430,8 +518,16 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                     )
                 combined = relative.parent.joinpath(link) if member.issym() else link
                 if any(part == ".." for part in combined.parts):
-                    raise PrerequisiteFetchError("ARCHIVE_LINK_REJECTED: package link escapes its install directory.")
+                    raise PrerequisiteFetchError(_LINK_ESCAPES)
+                # "." or an empty target names the link's own folder, which the fallback below
+                # copied into itself; a hard link may name any folder above it, and a target
+                # inside the link (``a/l`` to ``l/x``) makes a loop (#3746).
+                folded_target, folded_link = _folded(combined), _folded(relative)
+                if folded_target[:len(folded_link)] == folded_link or folded_target in {
+                        _folded(parent) for parent in relative.parents}:
+                    raise PrerequisiteFetchError(_LINK_LOOPS_BACK)
             safe_members.append((member, relative))
+        _check_tar_link_layout(safe_members)
 
         links: list[tuple[tarfile.TarInfo, PurePosixPath]] = []
         for member, relative in safe_members:
@@ -466,6 +562,7 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                     *(relative.parent.joinpath(link).parts if member.issym() else link.parts)
                 )
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                _check_resolved_link(member, source_path, destination, target)
                 try:
                     if member.issym():
                         os.symlink(os.path.relpath(source_path, destination.parent), destination,
@@ -488,6 +585,8 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                     "ARCHIVE_LINK_UNRESOLVED: package link target is missing."
                 ) from None
             pending_links = deferred
+        _refuse_symlink_loops([target.joinpath(*relative.parts) for _member, relative in links
+                               if target.joinpath(*relative.parts).is_symlink()])
     return notices
 
 
@@ -604,6 +703,53 @@ def install_items(
     )
 
 
+# The files pacman keeps in its own database rather than installing: an MSYS2 package
+# carries them at its archive root. Unpacking without pacman must not leave them in the
+# shared prefix, where each package would overwrite the previous one's (#3450).
+PACKAGE_METADATA_MEMBERS = (".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL")
+
+
+def _package_record(item: dict, payload: Path) -> dict | None:
+    """Record an unpacked MSYS2 package's own name and version and the DLLs it installed.
+
+    The pinned toolchain is unpacked without pacman, so it has no pacman database for
+    tools/package_notices.py to read a copied DLL's package version from (#3450). This
+    takes the name and version from the package's ``.PKGINFO`` (the same values pacman
+    would record), refuses a package that is not the pinned one, and records the SHA-256
+    of every ``.dll`` it installs, keyed by its path under the msys64 prefix, so a DLL is
+    tied to the package that installed it by its bytes. pacman's metadata files are
+    removed from the payload. Returns None for an archive with no ``.PKGINFO``.
+    """
+    pkginfo = payload / ".PKGINFO"
+    record: dict | None = None
+    if pkginfo.is_file() and not pkginfo.is_symlink():
+        values: dict[str, str] = {}
+        for line in pkginfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, separator, value = line.partition(" = ")
+            if separator and not key.startswith("#") and key.strip() not in values:
+                values[key.strip()] = value.strip()
+        name, version = values.get("pkgname", ""), values.get("pkgver", "")
+        expected = (item.get("name", item["id"]), item["version"])
+        if (name, version) != expected:
+            raise PrerequisiteFetchError(
+                f"PACKAGE_METADATA_MISMATCH: {item['id']} unpacked as {name or '?'} "
+                f"{version or '?'}, not the pinned {expected[0]} {expected[1]}."
+            )
+        dlls: dict[str, str] = {}
+        for directory, dirnames, filenames in os.walk(payload):
+            dirnames.sort()
+            for filename in sorted(filenames):
+                path = Path(directory) / filename
+                if filename.lower().endswith(".dll") and path.is_file():
+                    dlls[path.relative_to(payload).as_posix()] = _sha256_file(path)
+        record = {"name": name, "version": version, "dlls": dlls}
+    for member in PACKAGE_METADATA_MEMBERS:
+        metadata = payload / member
+        if metadata.is_file() or metadata.is_symlink():
+            metadata.unlink()
+    return record
+
+
 def _install_artifacts(
     manifest: dict,
     install_root: Path,
@@ -672,6 +818,8 @@ def _install_artifacts(
                 raise PrerequisiteFetchError(f"MANIFEST_INVALID: unsupported archive format {format_name!r}.")
             if cancelled and cancelled():
                 raise PrerequisiteFetchError("INSTALL_CANCELLED: extraction cancelled by the user.")
+            package = (_package_record(item, staged_payload)
+                       if format_name in {"tar.gz", "tar.zst"} else None)
             # The native player has already hash-verified and installed this archive
             # before launching its embedded Python. Replacing that running executable
             # or its loaded OpenSSL DLLs fails on Windows, so verify the cached archive
@@ -696,6 +844,8 @@ def _install_artifacts(
                         if install_root in archive.parents else archive.name),
             "notices": notice_paths,
         }
+        if package is not None:
+            records[item["id"]]["package"] = package
         if record_each:
             _write_install_record(install_root / "installed.json", {
                 "schema_version": 1,
@@ -970,6 +1120,23 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
     unlisted = sorted(set(bundle_files) - set(listed))
     if unlisted:
         raise PrerequisiteFetchError(f"BUNDLE_INVALID: {unlisted[0]} is not in the file inventory.")
+    # The package records tools/package_notices.py reads in place of a pacman database
+    # (#3450) must name the pinned package and the exact bytes the bundle ships.
+    for item_id, item in ready.items():
+        package = installed[item_id].get("package")
+        if package is None:
+            continue
+        dlls = package.get("dlls") if isinstance(package, dict) else None
+        if (not isinstance(dlls, dict) or package.get("name") != item.get("name", item_id)
+                or package.get("version") != item["version"]):
+            raise PrerequisiteFetchError(
+                f"BUNDLE_INVALID: the package record of {item_id} does not name the pinned package."
+            )
+        for relative, digest in dlls.items():
+            if listed.get(f"msys64/{relative}", ("",))[0] != digest:
+                raise PrerequisiteFetchError(
+                    f"BUNDLE_INVALID: msys64/{relative} is not the DLL {item_id} installed."
+                )
     if (BUNDLE_SOURCE_NOTICE not in listed or (bundle_root / BUNDLE_SOURCE_NOTICE).read_bytes()
             != _source_notice(manifest_bytes, manifest, sources).encode("utf-8")):
         raise PrerequisiteFetchError(f"BUNDLE_INVALID: {BUNDLE_SOURCE_NOTICE} does not name the pinned sources.")

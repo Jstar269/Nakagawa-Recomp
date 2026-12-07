@@ -101,6 +101,16 @@ ENVIRONMENT_CLASSES = frozenset({
     "RUNTIME_ARGUMENT_FAILURE",
 })
 CRASH_CLASSES = frozenset({"NATIVE_RUNTIME_CRASH", "LAUNCH_FAILED"})
+# A launch its time limit stopped: older runs name it LAUNCH_TIMEOUT, newer ones say whether the
+# game was still presenting (#3382). The ladder places all three by the frames it presented.
+TIME_LIMIT_CLASSES = frozenset({
+    "LAUNCH_TIMEOUT", "LAUNCH_TIMEOUT_PRESENTING", "LAUNCH_TIMEOUT_NO_NEW_FRAMES",
+})
+# A clean exit after frames that a newer run names by how it ended (#3382); an older run left
+# it NONE. The ladder places both alike, so the two compare like for like.
+CLEAN_END_CLASSES = frozenset({
+    "GUEST_EXIT_REQUESTED", "GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP",
+})
 # Titles that have not ended in this run (still to build, building, or a copy of another disc).
 UNTESTED_OUTCOMES = frozenset({"PENDING", "RUNNING", "DUPLICATE", "REPLACED"})
 
@@ -181,14 +191,14 @@ def classify(record: dict[str, Any], frames_threshold: int = DEFAULT_FRAMES) -> 
     elif status == "NOT_RUN" or failure in ENVIRONMENT_CLASSES:
         end = "environment"
         stop = _stop_name(failure or "LAUNCH_NOT_RUN")
-    elif failure in (None, "NONE"):
+    elif failure in (None, "NONE") or failure in CLEAN_END_CLASSES:
         if launch.get("exit_classification") == "RUN_BUDGET_ENDED":
             end = _live_end(presented, frames, frames_threshold)
         elif presented and frames >= frames_threshold:
             end = "exited"
         else:
             end, stop = "guest_exit", "GUEST_EXIT"
-    elif failure == "LAUNCH_TIMEOUT":
+    elif failure in TIME_LIMIT_CLASSES:
         end = _live_end(presented, frames, frames_threshold)
     elif failure in CRASH_CLASSES:
         end = "crash"

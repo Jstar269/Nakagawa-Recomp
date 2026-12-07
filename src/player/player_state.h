@@ -372,6 +372,10 @@ typedef enum {
     PLAYER_PART_SMART2D,       /* the smart 2D filter (#1273, sections 10.10 and 11.3.3): 0 off, 1 on.
                                   Guest-visible; off in a fresh file and in every preset. Appended; the
                                   line carries smart2d=on after texscale, before cull, only when on */
+    PLAYER_PART_DEPTH,         /* the 32-bit host depth buffer (#2051, sections 10.20 and 11.3.12): 0 off
+                                  (the PSP's 16 bits), 1 on. Guest-visible; off in a fresh file and in
+                                  every preset. Appended; the line carries depth=32 after load, before
+                                  ssaa, in either tier, only when on */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -1345,6 +1349,10 @@ struct PlayerApp {
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
     char drop_notice[256];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
+    /* What a start that opens the launcher ignored on its command line (an unknown option, or a
+     * file handed to the program, by its file name only), for the whole run, or an empty string
+     * (player_cli_notice in main.c). Shown on the Library screen with the notices above. */
+    char cli_notice[640];
 
     /* Window & layout metrics */
     int window_width;
@@ -1369,6 +1377,16 @@ struct PlayerApp {
     NkRenderPath render_path;
     char render_path_disc[MAX_DISC_ID_LEN];
     bool render_notice_hidden[NK_RENDER_FALLBACK_COUNT];
+    /* Missing device features appear on the page and trigger the library indicator.
+       Hide remembers each disc's dismissed features for this player session. */
+    char render_features_text[512];
+    char render_notice_with_features[1024];
+    char render_card_text[640];
+    struct {
+        char disc_id[MAX_DISC_ID_LEN];
+        uint32_t features;
+    } render_feature_dismissals[MAX_LIBRARY_GAMES];
+    int render_feature_dismissal_count;
     /* What the GPU renderer of the latest launch hands to the software renderer for long
        enough to slow the game, from its render_fallback boot events (#2151): one bit per
        NkRenderEffect, and the sentence that names them. Cleared by each launch. Hide on the
@@ -1741,7 +1759,7 @@ typedef struct {
     const char *title_name;
     const char *disc_id;
     const char *disc_version;
-    const char *version;      /* "v0.0.3 (commit 3efc890)" */
+    const char *version;      /* "v0.0.4 (commit 3efc890)" */
     const char *platform;     /* player_platform_name() */
     const char *problem;      /* the named boundary or stop code; "" from a title page */
 } PlayerReportFacts;
@@ -2205,6 +2223,8 @@ void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
  * catalog entry declares a dead zone (stick_counts > 0); a missing stick is off.
  * ";load=fast" follows only for Ace and ";load=auto" for Enhanced or Ace. A missing load is off.
  * nk_launch exports Automatic separately as SR_ACE_LOAD_AUTO and the rest of the line as SR_ACE.
+ * ";depth=32" follows load, before ssaa, with the 32-bit depth part on, in either tier; a missing
+ * depth is the PSP's 16 bits.
  * ";ssaa=2" or ";ssaa=4" follows with the Supersampling part on, in either tier: the resolved
  * factor, so plain 4x at a render scale of 3x or 4x writes ";ssaa=2" (player_ssaa_factor).
  * ";peak=limit" follows ssaa, before texpack, with the Unclipped sound part on, in either tier;
@@ -2381,9 +2401,13 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity);
 /* The notice for disc_id's page when the latest launch started this disc and its render_path
    event has been read: its start-up fallback, or else, while the GPU renderer draws, the
-   effects it hands to the software renderer (render_fallback events), unless hidden. */
+   effects it hands to the software renderer (render_fallback events), plus requested device
+   features that are missing, unless hidden. A CPU fallback does not suppress the feature list. */
 bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
                               const char **text);
+/* The same visible facts in short form for the library card; NULL unless this disc has a
+   notice. Package status stays separate. */
+const char *player_app_render_card_notice(const PlayerApp *app, const char *disc_id);
 /* Hide: the notice shown stays hidden for the rest of this player session. */
 void player_app_hide_render_notice(PlayerApp *app);
 
@@ -2444,6 +2468,7 @@ typedef struct {
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
     /* Results, written by player_launch_work_run. */
+    bool installed_android_package;
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
@@ -2455,6 +2480,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 

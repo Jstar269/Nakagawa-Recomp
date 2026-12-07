@@ -121,9 +121,13 @@ PUBLIC_TARGETS := \
 	launcher-secret-selftest \
 	coro-selftest \
 	coro-selftest-asm \
+	hle-dialog-render-selftest \
 	hle-thread-selftest \
 	aot-return-boundary-thread-selftest \
 	hle-thread-selftest-build \
+	hle-thread-compact-selftest \
+	sdl3-headless-shim \
+	sdl3-headless-selftest \
 	hle-title-selftest \
 	hle-title-selftest-one \
 	dispatch-selftest \
@@ -142,6 +146,7 @@ PUBLIC_TARGETS := \
 	ge-cpu-profile-validate-selftest \
 	ge-vertex-cache-mutants \
 	ge-list-window-mutants \
+	ge-aa-line-mutants \
 	ge-tnl-census-selftest \
 	xr-selftest \
 	ge-patch-tess-selftest \
@@ -158,6 +163,8 @@ PUBLIC_TARGETS := \
 	videorec-selftest \
 	osk-text-entry-selftest \
 	osk-overlay-selftest \
+	msgdialog-overlay-selftest \
+	dialog-ui-selftest \
 	ace-selftest \
 	fsr3-host-selftest \
 	dmac-mutants \
@@ -354,9 +361,13 @@ HELP_DESCRIPTION_nk-ui-focus-selftest := build and run the nk_ui focus graph, in
 HELP_DESCRIPTION_launcher-secret-selftest := build and run the launcher's hidden moment, its themes and the Love All table, SDL-free
 HELP_DESCRIPTION_coro-selftest := run the coroutine selftest
 HELP_DESCRIPTION_coro-selftest-asm := run the coroutine selftest on the Android stack-switch backend (POSIX hosts)
+HELP_DESCRIPTION_hle-dialog-render-selftest := check utility dialog acknowledgement through SDL3/Vulkan and savedata
 HELP_DESCRIPTION_hle-thread-selftest := build and run the HLE thread selftest
 HELP_DESCRIPTION_aot-return-boundary-thread-selftest := run the real recomp/scheduler thread-boundary regression
 HELP_DESCRIPTION_hle-thread-selftest-build := build the HLE thread selftest only
+HELP_DESCRIPTION_hle-thread-compact-selftest := build and run the HLE thread selftest in Lite's compact layout
+HELP_DESCRIPTION_sdl3-headless-shim := build the headless SDL3 stand-in for hosts without SDL3 (NK_HEADLESS_SDL3=1)
+HELP_DESCRIPTION_sdl3-headless-selftest := check the headless SDL3 stand-in's contracts
 HELP_DESCRIPTION_hle-title-selftest := run title-configured HLE selftests
 HELP_DESCRIPTION_hle-title-selftest-one := run one title-configured HLE selftest
 HELP_DESCRIPTION_dispatch-selftest := run the production dispatch selftest
@@ -375,10 +386,11 @@ HELP_DESCRIPTION_ge-float24-selftest := run the GE float24/row-sum/reciprocal re
 HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile validator selftest on the production GE object
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills four broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM)
 HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
+HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills nine broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
-HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object
+HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object, and the fixed-function colour-stage plan (#3494) against ge.c's arithmetic
 HELP_DESCRIPTION_ge-flight-overhead := measure the disarmed flight recorder cost on the GE draw path (recorder linked vs absent; no game data)
 HELP_DESCRIPTION_vfpu-tables-selftest := run the VFPU table-loader selftest
 HELP_DESCRIPTION_watchpoints-file-selftest := run the watchpoints-file selftest
@@ -391,6 +403,8 @@ HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selft
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest
 HELP_DESCRIPTION_osk-overlay-selftest := run the in-window keyboard's state-machine selftest (pure C)
+HELP_DESCRIPTION_msgdialog-overlay-selftest := run the in-window message dialog's state-machine selftest (pure C)
+HELP_DESCRIPTION_dialog-ui-selftest := run the in-window dialogs' policy and save list chooser selftest (pure C)
 HELP_DESCRIPTION_ace-selftest := run Ace Mode's CPU-only selftest (launch line, 30 Hz detector, readout, report; pure C)
 HELP_DESCRIPTION_fsr3-host-selftest := run FSR 3's host selftest against the record of AMD's host code (pure C)
 HELP_DESCRIPTION_dmac-mutants := run the sceDmacMemcpy mutation campaign (each defect must build and fail the HLE thread selftest)

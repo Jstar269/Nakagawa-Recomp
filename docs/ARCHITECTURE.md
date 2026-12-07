@@ -123,9 +123,12 @@ flow exits are reported as excluded and keep the result `PARTIAL`, while an
 ordinary unexplained stack delta reports `FAILED`. An unobserved workload reports
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
-A callable body that loads `$sp` owns its exit `$sp`, so the census leaves it unwrapped:
-it is not an expected entry, and the report counts it as `unwrapped=N`, which also keeps
-the result `PARTIAL`.
+A callable body that loads `$sp`, or writes it from two registers (#3576, as in
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write), owns its exit `$sp`,
+so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
+`unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
+(`addu sp, sp, reg`) keeps the run-time verdict described under tail transfers, so its tail
+transfers still carry the restore of an alloca by a negative size.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
 `spleak` cell as a positive control and passes only when that cell is the sole observed
@@ -409,6 +412,8 @@ The runtime executes generated guest functions and implements the host side of P
 | `osk_text_entry.c` / `osk_text_entry.h` | Project-authored, non-blocking keyboard text entry: answers a field in the game window when the presenter can draw the keyboard, otherwise shows the input box on a worker thread so the keyboard never stops guest time; closes whatever it shows when the title drops the keyboard, and opens nothing under the offscreen presenter |
 | `osk_overlay.c` / `osk_overlay.h` | Project-authored in-window on-screen keyboard: the key grid, cursor, typing, the guest's length bound and inputtype, the UTF-16 answer, and edge-based pad input. Pure C with no host dependency; the session it keeps is the one the HLE keyboard polls and the vblank controller latch feeds |
 | `osk_overlay_paint.c` / `osk_overlay_paint.h` | Draws the in-window keyboard over the host copy of the frame the SDL3/Vulkan presenter is about to show, with SDL's software renderer. Guest VRAM is never written, and the frame capture sees the same pixels |
+| `msgdialog_overlay.c` / `msgdialog_overlay.h` | In-window message dialog (`sceUtilityMsgDialog`): the message, OK or Yes/No with the cursor on the game's default, the answer and edge-based pad input. Imported from pataport byte-identical ([`src/rt/PROVENANCE.md`](../src/rt/PROVENANCE.md)). Pure C, no window. |
+| `dialog_ui.c` / `dialog_ui.h` | Adapted in part from pataport's `msgdialog_overlay.c` ([`src/rt/PROVENANCE.md`](../src/rt/PROVENANCE.md)): when a system dialog waits on a person (never in a hidden, headless or automated run), the savedata list chooser with its overwrite and delete questions, and the session that routes the pad and keys to the open dialog. Drawn by `gpu_sdl3vk/ace_ui.c`. Pure C, no window. |
 | `gui.c` | Host GUI/input integration and fallback presentation plumbing |
 
 Unknown/unregistered PSP operations are not intentionally converted into fabricated success in a
@@ -705,6 +710,27 @@ callable target) is a nested native call: the callee's frame lives on the guest 
 until its `jr $ra` returns, so host stack use follows guest call depth. A linking branch whose
 target is its own link (`bal .+8`, which reads the PC) or a frame-releasing continuation is a jump
 that also writes `$ra`, not a call; the analyzer, the frame walk and codegen share that one rule.
+Such a jump to a continuation that is always taken (`bal`, which is `bgezal $zero`, or `bgezall
+$zero`) has no fall-through either (#3585): the words after its delay slot are the data its target
+reads through `$ra`, not code. A plain `bal` also takes this path when its link holds a fixed
+reserved word and a short, straight-line integer veneer proves a computed continuation at a
+fixed offset from the link (#3625). The link word must be readable in the executable ranges
+and rejected by `analyze.reserved_encoding`, the same narrow judgment used for non-code
+withdrawal. An ordinary return link can survive in another register or through untracked
+arithmetic, so a fixed computed destination alone does not justify this additional proof.
+`entry_frame_balance.linked_branch_continuation` follows the link through the branch's delay
+slot and the veneer, latching the `jr` target before its slot. It admits no stack write, memory
+operation or other control transfer. It scans at most sixteen veneer instructions, including
+the terminal `jr`, and checks the `jr` delay slot separately. Load-dependent
+relocations and variable-import patch sites cannot supply fixed words for this proof, including
+the reserved word at the link.
+The raw `ProgramImage` view does not use this additional proof because its patch-site metadata is incomplete.
+The analyzer gives the proven continuation an entry; the veneer and its computed transfer still execute normally.
+The proof does not cover a continuation at the ordinary link. It also refuses a veneer whose
+tracked `$ra` after the `jr` delay slot still names that link once bits 1:0 are cleared, because
+the veneer can call a function that returns there. A target without either proof is called,
+so `PC+8` stays code and a word there that does not decode is still refused by name
+(`entry_frame_balance.linked_branch_is_jump`).
 A pseudo-direct `jal .+8` also reads the PC (#2574). It writes `$ra = PC+8` before executing its
 delay slot, then continues at the link without starting a nested host call. The analyzer keeps
 the next word executable and keeps any independently established entry there. An independently
@@ -744,6 +770,13 @@ drains it:
 - `sr_call_body`, for runtime direct calls;
 - the stack-census and title profile wrappers, for the bodies they wrap.
 
+In the default CPU lane, the specified execution contract for a raw syscall in a non-`$ra`
+`jr` delay slot (#3790) latches and checks the register target, runs the syscall once, then
+records the TAIL. The latched target survives a syscall that changes its register.
+[Synthetic C and LLVM execution tests](../tools/test_codegen_control_effects.py) cover this
+ordering and preservation of the live stack; this is specified behavior, not PSP-measured
+evidence. The LLE lane keeps its existing delay-slot exception path.
+
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs
 the direct transfers that follow it and handles the exception and ERET flow they raise. It hands
@@ -758,7 +791,13 @@ restore (#1935). A body whose `$sp` load left its frame, a context switch or a l
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. Once a restore is
+alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
+from two other registers gets the same verdict as a load. A write that moves `$sp` by a
+register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
+body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
+bound is where it landed; a move down is an alloca by a negative size and keeps the restore.
+An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
+restore. Once a restore is
 void, the first restore recorded after the release is the chain's. A body that leaves that way by
 returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
 for the enclosing drain and for an interpreted caller's continuation.
@@ -766,10 +805,11 @@ for the enclosing drain and for an interpreted caller's continuation.
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
 
-**What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero` and
-the `b` idiom (`beq $zero, $zero`, which the analyzer's CFG also gives no fall-through) end a
-straight line after their delay slot, so the words after it belong to the body only when another
-edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
+**What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero`,
+a statically taken non-linking branch (`beq`/`beql` with equal registers, `blez`/`blezl $zero`,
+or `bgez`/`bgezl $zero`; #3629) and a `bal` that is a jump, not a call (#3585),
+end a straight line after their delay slot, so the words after
+it belong to the body only when another edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
 reached it: on one compilation disc a module of about 100,000 instructions became 2 GB of C. A
 branch may also land on the delay slot of such a transfer; on that path the slot is an ordinary
 instruction, so the body owns the word after it too, whichever the walk meets first. The emitter
@@ -1290,7 +1330,7 @@ the maintained references for exact behavior.
 | `SR_MSGLOG` | present/unset | Bounded message-pipe diagnostics |
 | `PSP_VFPU_TABLES` | path | Override VFPU lookup-table directory |
 | `PSP_ISO` | path | Private ISO path where a route consumes it |
-| `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`) |
+| `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive |
 | `SR_FSDIR` | path | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root (default `fs/`) |
 | `SR_HOST_TIME_ZONE` | `<minutes>,<0\|1>` | The host's standard offset from UTC and whether daylight saving is on now, set by the launcher; adopted as the console's time zone only on the first run, when the registry overlay does not exist yet or is invalid (the invalid file is moved to `system.json.corrupt`), never over an overlay that cannot be read (#1382) |
 | `SR_SYSTEM_REGISTRY` | path | Per-user overlay file of the virtual PSP system registry that `sceRegFlush*` writes (default `registry/system.json` in the per-user data directory) |

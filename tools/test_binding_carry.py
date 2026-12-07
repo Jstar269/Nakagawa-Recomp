@@ -12,7 +12,6 @@ update does to a real executable.
 from __future__ import annotations
 
 import contextlib
-import copy
 import hashlib
 import io
 import json
@@ -258,7 +257,6 @@ class ManifestTests(Revisions, unittest.TestCase):
             "fallback_entry": old["U1"],
             "worker_thread_entry": old["EDIT"],
             "launcher_thread_entry": old["GONE"],
-            "dispatch_aliases": [{"from": old["H1"], "to": old["H2"]}],
         }
         manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
         manifest["runtime_bindings"] = bindings
@@ -287,7 +285,6 @@ class ManifestTests(Revisions, unittest.TestCase):
         self.assertEqual(proposal["fallback_entry"], self.new["U1"])
         self.assertNotIn("worker_thread_entry", proposal)
         self.assertNotIn("launcher_thread_entry", proposal)
-        self.assertEqual(proposal["dispatch_aliases"], [{"from": self.new["H1"], "to": self.new["H2"]}])
         self.assertEqual(code, 1, "an uncarried binding must make the run fail loudly")
         title_manifest.validate_runtime_bindings(proposal, "$.runtime_bindings")
 
@@ -297,17 +294,18 @@ class ManifestTests(Revisions, unittest.TestCase):
         self.assertEqual(proposal["worker_thread_entry"], self.new["EDIT"])
         self.assertNotIn("launcher_thread_entry", proposal)
 
-    def test_a_dropped_pair_end_drops_the_whole_alias_and_says_so(self):
-        bindings = copy.deepcopy(self.bindings)
-        bindings["dispatch_aliases"] = [{"from": self.old["H1"], "to": self.old["GONE"]}]
+    def neighbour_manifest(self):
+        """The same manifest with its fallback entry at H1, which only its neighbours identify."""
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        manifest["runtime_bindings"] = bindings
-        path = self.root / "title-dropped.json"
+        manifest["runtime_bindings"] = dict(self.bindings, fallback_entry=self.old["H1"])
+        path = self.root / "title-neighbour.json"
         path.write_text(json.dumps(manifest), encoding="utf-8")
-        _, report = binding_carry.run(self.args(manifest=str(path)))
-        proposal = report["proposed_runtime_bindings"]
-        self.assertNotIn("dispatch_aliases", proposal)
-        self.assertTrue(any("dispatch_aliases[0]" in note for note in report["notes"]))
+        return path
+
+    def test_a_neighbour_match_is_written_without_accept_fuzzy(self):
+        _, report = binding_carry.run(self.args(manifest=str(self.neighbour_manifest())))
+        self.assertEqual(self.rows(report)["fallback_entry"]["status"], "neighbour")
+        self.assertEqual(report["proposed_runtime_bindings"]["fallback_entry"], self.new["H1"])
 
     def test_an_interior_address_is_carried_only_where_the_code_lines_up(self):
         matcher = binding_carry.Matcher(binding_carry.load_module(self.old_cfg, None),
@@ -337,8 +335,12 @@ class ManifestTests(Revisions, unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.manifest_path.read_bytes()).hexdigest(), before)
         self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["fallback_entry"], self.new["U1"])
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["private"], True)
-        for token in ("EXACT", "NEIGHBOUR", "FUZZY", "UNMATCHED", "CHECK BY HAND", "CARRY_INCOMPLETE"):
+        for token in ("EXACT", "FUZZY", "UNMATCHED", "CHECK BY HAND", "CARRY_INCOMPLETE"):
             self.assertIn(token, stderr.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            binding_carry.main(["--old-cfg", str(self.old_cfg), "--new-cfg", str(self.new_cfg),
+                                "--manifest", str(self.neighbour_manifest())])
+        self.assertIn("NEIGHBOUR", stderr.getvalue())
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(binding_carry.main(["--old-cfg", "nope.json", "--new-cfg", str(self.new_cfg),
                                                  "--manifest", str(self.manifest_path)]), 2)

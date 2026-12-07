@@ -200,10 +200,10 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
             if (app->inspecting_game.is_experimental) {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                         "Experimental: this game has not been verified. Compatibility is unknown. Review the missing preflight checks below.");
+                         "Not tested with this game yet. The Verify step shows what Nakagawa checked.");
             } else {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                         "Disc image inspected: %s (%s). Review the preflight checks below.",
+                         "Disc image read: %s (%s). The Verify step shows what Nakagawa checked.",
                          res.title_name, app->inspecting_game.disc_id);
             }
         } else if (app->inspecting_game.is_experimental) {
@@ -714,16 +714,17 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     if (PLAYER_UI_TEST_BUILD) {
         player_ui_test_report_quit_dialog(&dialog);
         if (!player_ui_test_messagebox_fails()) {
-            dialog_shown = SDL_ShowMessageBox(&dialog, &button_id);
+            dialog_shown = player_host_show_message_box(&dialog, &button_id);
         }
     } else {
         /* The box is owned by the launcher window: bring that to the front first,
-           or the box opens behind the running game's window. */
-        if (window != NULL) {
+           or the box opens behind the running game's window. No box opens under
+           SR_WINDOW_HIDDEN, so nothing is brought forward then. */
+        if (window != NULL && !player_host_dialogs_hidden()) {
             (void)SDL_RestoreWindow(window);
             (void)SDL_RaiseWindow(window);
         }
-        dialog_shown = SDL_ShowMessageBox(&dialog, &button_id);
+        dialog_shown = player_host_show_message_box(&dialog, &button_id);
     }
     if (!dialog_shown) {
         player_app_note_close_confirmation_failure(app);
@@ -1187,7 +1188,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
 #define NK_PLAYER_BUILD_COMMIT ""
 #endif
 
-/* The version a report names: "v0.0.3", with the source commit when the
+/* The version a report names: "v0.0.4", with the source commit when the
    build knows it. */
 static const char *player_report_version(void) {
     static char version[64];
@@ -4761,7 +4762,7 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             return 8;
         }
         fprintf(stderr,
-                "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached child_exit=%d presented_frames=%u\n",
+                "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached child_exit=%d requested_presented_frames=%u\n",
                 child_code, app->headless_accept_presented_frames);
         return 8;
     }
@@ -4796,60 +4797,76 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
  * Every option the player takes is named once in k_player_cli_options; --help is printed from it
  * and player_cli_normalize checks the whole command line against it before anything else reads
  * it. A value option takes its value as `--name=value` or `--name value` (what a launcher
- * template such as Pegasus, ES-DE, LaunchBox or Steam ROM Manager writes). An unknown option, a
- * stray argument, a value option with no value, or a value on a switch is refused by name and
- * the process exits 2: nothing on the command line is ignored in silence. The rest of startup
- * sees only the canonical `--name=value` form. */
+ * template such as Pegasus, ES-DE, LaunchBox or Steam ROM Manager writes). A value option with
+ * no value, or a value on a switch, is refused by name and the process exits 2.
+ *
+ * An unknown option or a stray argument (a file dragged onto the program, "Open with", an old
+ * shortcut) depends on what the command line starts. Beside an `unattended` option (one that runs
+ * without the launcher window, --help and --version included) it is refused the same way, so a
+ * script or launcher that passes a wrong option still fails with exit code 2. A start that opens
+ * the launcher ignores it, as the player did before the parser became strict: the log names it
+ * and the library shows a notice saying what was ignored (player_cli_notice). Nothing is ignored
+ * in silence. The rest of startup sees only the canonical `--name=value` form. */
 typedef struct {
     const char *name;   /* "--iso" */
     const char *value;  /* NULL for a switch; else the value's name in --help */
     const char *help;   /* NULL: left out of --help (harness options, legacy spellings) */
     bool empty_ok;      /* `--name=` is a real value (an empty event script) */
+    bool unattended;    /* runs without the launcher window: a bad argument beside it exits 2 */
 } PlayerCliOption;
 
 static const PlayerCliOption k_player_cli_options[] = {
-    {"--help", NULL, "Print this list and exit.", false},
-    {"--version", NULL, "Print the version and build commit on one line and exit.", false},
-    {"--user-data-root", "<folder>", "Keep the library, settings, logs and saves in <folder>.", false},
-    {"--iso", "<path>", "Add a disc image (with --stage, --stage-only, --prepare or --launch-now).", false},
-    {"--game", "<path>", "The same as --iso.", false},
-    {"--stage", NULL, "Stage the --iso image into the library, then open the launcher.", false},
-    {"--stage-only", NULL, "Stage the --iso image and exit.", false},
+    {"--help", NULL, "Print this list and exit.", false, true},
+    {"--version", NULL, "Print the version and build commit on one line and exit.", false, true},
+    {"--user-data-root", "<folder>", "Keep the library, settings, logs and saves in <folder>.",
+     false, false},
+    {"--iso", "<path>",
+     "Add a disc image (with --stage, --stage-only, --prepare or --launch-now).", false, false},
+    {"--game", "<path>", "The same as --iso.", false, false},
+    {"--stage", NULL, "Stage the --iso image into the library, then open the launcher.", false,
+     false},
+    {"--stage-only", NULL, "Stage the --iso image and exit.", false, true},
     {"--prepare", NULL,
      "Stage the --iso image, build it for this PC without a window, print progress, then exit.",
-     false},
-    {"--expect-disc", "<disc ID>", "With --prepare: refuse any disc but this one.", false},
-    {"--launch-now", NULL, "Start the --iso game without opening the launcher window.", false},
+     false, true},
+    {"--expect-disc", "<disc ID>", "With --prepare: refuse any disc but this one.", false, true},
+    {"--launch-now", NULL, "Start the --iso game without opening the launcher window.", false,
+     true},
     {"--launch-title", "<disc ID>",
      "Start a library game by disc ID (or <disc ID>:<SHA-1>) without the launcher window.",
+     false, true},
+    {"--launch-index", "<N>", "Start the library game at place N (0 up).", false, true},
+    {"--runtime-root", "<path>", "Use a runtime folder (a checkout or a title package).", false,
      false},
-    {"--launch-index", "<N>", "Start the library game at place N (0 up).", false},
-    {"--runtime-root", "<path>", "Use a runtime folder (a checkout or a title package).", false},
-    {"--runtime-bin", "<path>", NULL, false}, /* the old spelling of --runtime-root */
-    {"--manifest-overlay", "<file>", "Load one more title manifest.", false},
-    {"--view", "<name>", NULL, false},
-    {"--screenshot", "<bmp>", "Draw one page, save it as a BMP and exit.", false},
-    {"--width", "<W>", NULL, false},
-    {"--height", "<H>", NULL, false},
-    {"--render-scale", "<S>", NULL, false},
-    {"--headless-launch", NULL, "Run the launched game without a window.", false},
-    {"--headless-accept-presented-frames", "<N>", NULL, false},
-    {"--headless-timeout-ms", "<N>", NULL, false},
-    {"--experimental-60hz", NULL, "Run at 60 Hz for this session only (experimental).", false},
-    {"--cheats", NULL, "Turn cheats on for this session, from each game's own file.", false},
-    {"--cheats-file", "<path>", "Turn cheats on for this session, from this cheat file.", false},
-    {"--demo", NULL, NULL, false},
-    {"--empty", NULL, NULL, false},
-    {"--wizard", NULL, NULL, false},
-    {"--ui", "<ignored>", NULL, false}, /* removed; shortcuts made before still pass --ui=next */
+    {"--runtime-bin", "<path>", NULL, false, false}, /* the old spelling of --runtime-root */
+    {"--manifest-overlay", "<file>", "Load one more title manifest.", false, false},
+    {"--view", "<name>", NULL, false, false},
+    {"--screenshot", "<bmp>", "Draw one page, save it as a BMP and exit.", false, true},
+    {"--width", "<W>", NULL, false, false},
+    {"--height", "<H>", NULL, false, false},
+    {"--render-scale", "<S>", NULL, false, false},
+    {"--headless-launch", NULL, "Run the launched game without a window.", false, true},
+    {"--headless-accept-presented-frames", "<N>", NULL, false, true},
+    {"--headless-timeout-ms", "<N>", NULL, false, true},
+    {"--experimental-60hz", NULL, "Run at 60 Hz for this session only (experimental).", false,
+     false},
+    {"--cheats", NULL, "Turn cheats on for this session, from each game's own file.", false,
+     false},
+    {"--cheats-file", "<path>", "Turn cheats on for this session, from this cheat file.", false,
+     false},
+    {"--demo", NULL, NULL, false, false},
+    {"--empty", NULL, NULL, false, false},
+    {"--wizard", NULL, NULL, false, false},
+    {"--ui", "<ignored>", NULL, false, false}, /* removed; old shortcuts still pass --ui=next */
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    {"--ui-test-events", "<events>", NULL, true},
-    {"--ui-test-screenshot", "<bmp>", NULL, false},
-    {"--ui-test-error-code", "<code>", NULL, false},
-    {"--ui-test-iso-path", "<path>", NULL, false},
-    {"--ui-test-wait-background", NULL, NULL, false},
-    {"--ui-test-catalog-reload-path", "<path>", NULL, false},
-    {"--ui-test-catalog-reload-count", "<N>", NULL, false},
+    /* The UI regression harness drives the launcher window, so none of these is unattended. */
+    {"--ui-test-events", "<events>", NULL, true, false},
+    {"--ui-test-screenshot", "<bmp>", NULL, false, false},
+    {"--ui-test-error-code", "<code>", NULL, false, false},
+    {"--ui-test-iso-path", "<path>", NULL, false, false},
+    {"--ui-test-wait-background", NULL, NULL, false, false},
+    {"--ui-test-catalog-reload-path", "<path>", NULL, false, false},
+    {"--ui-test-catalog-reload-count", "<N>", NULL, false, false},
 #endif
 };
 
@@ -4858,7 +4875,15 @@ typedef struct {
     char **argv;      /* argv[0], then each option as `--name` or `--name=value`; no --help/--version */
     bool help;
     bool version;
-    char error[512];  /* "" when the command line is good */
+    bool unattended;  /* an option marked unattended was given */
+    size_t ignored_count;  /* unknown options and stray arguments */
+    bool ignored_bare;     /* a stray argument (a file handed to the program) is among them */
+    bool ignored_cut;      /* `ignored` ran out of room and ends in "..." */
+    /* Each ignored argument, quoted: an unknown option by its name (no value), a stray argument
+       by its file name, never its folders. For the log and the library's notice. */
+    char ignored[384];
+    char refusal[512];  /* the first ignored argument's refusal, for an unattended command line */
+    char error[512];    /* "" when the command line is good */
 } PlayerCli;
 
 static const PlayerCliOption *player_cli_find(const char *name, size_t length) {
@@ -4871,8 +4896,36 @@ static const PlayerCliOption *player_cli_find(const char *name, size_t length) {
     return NULL;
 }
 
+/* The last part of a path, so a notice names a file handed to the program without its folders. */
+static const char *player_cli_file_name(const char *arg) {
+    const char *name = arg;
+    for (const char *p = arg; *p != '\0'; p++) {
+        if ((*p == '/' || *p == '\\') && p[1] != '\0') name = p + 1;
+    }
+    return name;
+}
+
+/* Notes one ignored argument (its first `length` bytes) in cli->ignored. */
+static void player_cli_ignore(PlayerCli *cli, const char *text, size_t length, bool bare) {
+    const size_t room = sizeof(cli->ignored) - 4u; /* "..." and its NUL always fit after */
+    const size_t used = strlen(cli->ignored);
+    const char *gap = cli->ignored_count > 0u ? ", " : "";
+    if (!cli->ignored_cut) {
+        if (used + strlen(gap) + length + 2u < room) {
+            snprintf(cli->ignored + used, sizeof(cli->ignored) - used, "%s'%.*s'", gap,
+                     (int)length, text);
+        } else {
+            snprintf(cli->ignored + used, sizeof(cli->ignored) - used, "...");
+            cli->ignored_cut = true;
+        }
+    }
+    cli->ignored_count++;
+    if (bare) cli->ignored_bare = true;
+}
+
 /* Checks the command line against the table and rewrites it to the canonical form. The strings it
-   builds live until the process ends. False, with cli->error set, for the first bad argument. */
+   builds live until the process ends. False, with cli->error set, for the first bad argument; an
+   unknown option or a stray argument is bad only beside an unattended option (see above). */
 static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
     memset(cli, 0, sizeof(*cli));
     cli->argv = (char **)calloc((size_t)(argc > 0 ? argc : 1) + 1u, sizeof(char *));
@@ -4884,19 +4937,29 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strncmp(arg, "--", 2) != 0 || arg[2] == '\0') {
-            snprintf(cli->error, sizeof(cli->error),
-                     "Unexpected argument '%s': every option starts with -- (a game is given "
-                     "as --iso <path> or --launch-title <disc ID>).", arg);
-            return false;
+            if (!cli->refusal[0]) {
+                snprintf(cli->refusal, sizeof(cli->refusal),
+                         "Unexpected argument '%s': every option starts with -- (a game is given "
+                         "as --iso <path> or --launch-title <disc ID>).", arg);
+            }
+            const char *name = player_cli_file_name(arg);
+            player_cli_ignore(cli, name, strlen(name), true);
+            continue;
         }
         const char *equals = strchr(arg, '=');
         const size_t name_length = equals ? (size_t)(equals - arg) : strlen(arg);
         const PlayerCliOption *option = player_cli_find(arg, name_length);
         if (!option) {
-            snprintf(cli->error, sizeof(cli->error), "Unknown option: %.*s.",
-                     (int)name_length, arg);
-            return false;
+            if (!cli->refusal[0]) {
+                snprintf(cli->refusal, sizeof(cli->refusal), "Unknown option: %.*s.",
+                         (int)name_length, arg);
+            }
+            player_cli_ignore(cli, arg, name_length, false);
+            /* `--name value`: the next argument is its value, ignored with it, never shown. */
+            if (!equals && i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) i++;
+            continue;
         }
+        if (option->unattended) cli->unattended = true;
         if (!option->value) {
             if (equals) {
                 snprintf(cli->error, sizeof(cli->error), "%s takes no value (got '%s').",
@@ -4929,7 +4992,24 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
         snprintf(joined, joined_size, "%s=%s", option->name, value);
         cli->argv[cli->argc++] = joined;
     }
+    if (cli->ignored_count > 0u && cli->unattended) {
+        memcpy(cli->error, cli->refusal, sizeof(cli->error));
+        return false;
+    }
     return true;
+}
+
+/* The library's notice for what a start that opens the launcher ignored, or "" (ACCESSIBILITY.md:
+   plain words that say what happened and what to do, shown as text, not by colour alone). */
+static void player_cli_notice(const PlayerCli *cli, char *out, size_t size) {
+    if (cli->ignored_count == 0u) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, size, "Nakagawa did not use what it was started with: %s. %s", cli->ignored,
+             cli->ignored_bare
+                 ? "To add a game, press O or drag its disc image onto this window."
+                 : "Check the shortcut that starts it (nakagawa_player --help lists the options).");
 }
 
 /* ---- Exit codes: the one table --help and docs/SETUP.md both come from ----
@@ -4968,7 +5048,14 @@ static void player_cli_print_usage(void) {
     for (size_t i = 0; i < sizeof(k_player_exit_codes) / sizeof(k_player_exit_codes[0]); i++) {
         printf("  %d  %s\n", k_player_exit_codes[i].code, k_player_exit_codes[i].meaning);
     }
-    printf("\nAn unknown option or a missing value is refused with exit code 2, never ignored.\n");
+    printf("\nA missing value, or a value given to a switch, is refused with exit code 2. So is an\n"
+           "unknown option or a stray argument beside one of:");
+    for (size_t i = 0; i < sizeof(k_player_cli_options) / sizeof(k_player_cli_options[0]); i++) {
+        if (k_player_cli_options[i].unattended && k_player_cli_options[i].help) {
+            printf(" %s", k_player_cli_options[i].name);
+        }
+    }
+    printf(".\nA start that opens the launcher ignores one and names it there and in the log.\n");
 }
 
 /* --user-data-root=<folder> makes this process keep its library, title
@@ -4991,9 +5078,9 @@ static bool player_apply_user_data_root(int argc, char *argv[]) {
         if (nk_portable_apply(&portable) == NK_PORTABLE_REFUSED) {
             fprintf(stderr, "[PLAYER] %s\n", portable.message);
             /* A double-clicked player has no console to print to. */
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                           "Nakagawa Recomp can't start in portable mode",
-                                           portable.message, NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                                "Nakagawa Recomp can't start in portable mode",
+                                                portable.message, NULL);
             return false;
         }
     }
@@ -5121,7 +5208,8 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
         player_app_prereq_fail(app,
             app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_FETCH_START_FAILED",
             app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                "The verified prerequisite fetcher could not start. Check app-data permissions and retry.");
+                "The build tool download could not start. Check that Nakagawa's data folder can be "
+                "written to, then try again.");
         return;
     }
     app->prerequisite_fetcher_started = true;
@@ -5201,12 +5289,13 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
                 player_app_prereq_fail(app,
                     app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_INSTALL_FAILED",
                     app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                        "The verified build prerequisites could not be installed. Check the error and retry.");
+                        "The build tools could not be installed. Check the details, then try again.");
             } else if (app->build_session.prerequisite_install_complete) {
                 player_app_prereq_complete(app);
             } else {
                 player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED",
-                    "The prerequisite fetcher exited before confirming a complete install. Retry the download.");
+                    "The build tool download ended before the install was complete. Try the download "
+                    "again.");
             }
         }
     }
@@ -6318,7 +6407,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!app->settings.achievements_enabled) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in requires Windows Credential Manager; this platform is unsupported.");
+                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
         return;
     }
     if (!player_achievements_create(run)) {
@@ -6357,7 +6446,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     } else if (!run->app.settings.achievements_enabled ||
                !run->app.achievements_store_available) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "Enable RetroAchievements first; this platform needs Windows Credential Manager.");
+                 "Turn RetroAchievements on first. Sign-in also needs Windows Credential Manager.");
     } else if (run->achievements_login_pending) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
                  "Sign-in is already in progress.");
@@ -6846,12 +6935,13 @@ static int player_parse_command_line(PlayerRun *run, int argc, char *argv[]) {
    headless launches and UI tests run beside a launcher on purpose and are left alone. */
 /* A --launch-title start that cannot go on (#2152). A Steam shortcut started this process,
    which has no console to read: the reason goes to the log and to a message box. Headless
-   runs and UI tests only log it. */
+   runs and UI tests only log it, and SR_WINDOW_HIDDEN keeps the box off the desktop. */
 static void player_launch_title_refused(const PlayerRun *run, const char *message) {
     fprintf(stderr, "[PLAYER] --launch-title: %s\n", message);
     if (run->app.launch_headless || player_ui_test_active(&run->ui_test)) return;
-    (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                   "Nakagawa Recomp could not start the game", message, NULL);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp could not start the game", message,
+                                        NULL);
 }
 
 static int player_claim_single_instance(PlayerRun *run) {
@@ -7444,7 +7534,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
                      sizeof(app->wizard.extraction_current_file),
                      "xbdata/menu.xb");
             snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                     "Extracting game assets into local application data…");
+                     "Copying the game's files into Nakagawa's data folder…");
         } else if (strcmp(test_view, "wizard4") == 0) {
             player_app_start_setup_wizard(app);
             app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
@@ -7789,8 +7879,8 @@ static int player_open_window(PlayerRun *run) {
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
         if (run->interactive_window) {
             SDL_HideWindow(run->window);
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                           "Nakagawa Recomp can't start", message, NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                                "Nakagawa Recomp can't start", message, NULL);
         }
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
@@ -8637,8 +8727,10 @@ static int player_shutdown(PlayerRun *run) {
         if (start_copy && !player_start_fresh_copy()) {
             fprintf(stderr, "[PLAYER] Factory reset is done, but a new copy of the player could "
                             "not be started (%s). Start it again to set it up.\n", SDL_GetError());
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Factory reset is done",
-                                           "Start Nakagawa Recomp again to set it up.", NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_INFORMATION,
+                                                "Factory reset is done",
+                                                "Start Nakagawa Recomp again to set it up.",
+                                                NULL);
         }
     }
     SDL_Quit();
@@ -8677,7 +8769,8 @@ int main(int argc, char *argv[]) {
                         "(SetDefaultDllDirectories); the current folder and PATH may still be "
                         "searched.\n");
     }
-    /* A bad argument is refused wherever it stands, --help and --version included. */
+    /* A bad argument is refused wherever it stands, --help and --version included; an unknown
+       option or a stray argument only beside an unattended option (player_cli_normalize). */
     if (!cli_good) {
         fprintf(stderr, "[PLAYER] %s Run nakagawa_player --help to list the options.\n",
                 cli.error);
@@ -8687,6 +8780,10 @@ int main(int argc, char *argv[]) {
         if (cli.help) player_cli_print_usage();
         else printf("Nakagawa Recomp %s\n", player_report_version());
         return 0;
+    }
+    if (cli.ignored_count > 0u) {
+        fprintf(stderr, "[PLAYER] Ignoring what this player does not use: %s. Run "
+                        "nakagawa_player --help to list the options.\n", cli.ignored);
     }
     player_report_legacy_data_root();
 
@@ -8710,6 +8807,7 @@ int main(int argc, char *argv[]) {
         }
         run.app.window_width = run.override_w;
         run.app.window_height = run.override_h;
+        player_cli_notice(&cli, run.app.cli_notice, sizeof(run.app.cli_notice));
         code = player_command_line_launch(&run);
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_open_window(&run);

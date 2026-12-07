@@ -464,9 +464,9 @@ class TestGeFirstBadDrawWiring(unittest.TestCase):
         # A skip is reported as a skip (exit 77 run alone), never as a pass.
         self.assertIn("GE_FBD_SKIP_STATUS ?= 77", self.makefile)
         self.assertNotIn("exit 77; fi", self.rule)
-        # Six runs can skip: the clean synthetic, the mutants, the overlap, the wide and narrow
-        # captures and the refused cells.
-        self.assertEqual(self.rule.count("exit $(GE_FBD_SKIP_STATUS); fi"), 6)
+        # Seven runs can skip: the clean synthetic, the mutants, the overlap, the wide, narrow
+        # and stalled captures and the refused cells.
+        self.assertEqual(self.rule.count("exit $(GE_FBD_SKIP_STATUS); fi"), 7)
         self.assertIn('echo "SKIP ge-first-bad-draw-selftest wide (no Vulkan device)"; '
                       "exit $(GE_FBD_SKIP_STATUS); fi", self.rule)
         self.assertIn("--fbd-self-check", self.rule)
@@ -505,6 +505,83 @@ class TestGeFirstBadDrawWiring(unittest.TestCase):
         self.assertIn('"result=FIRST_BAD_DRAW index=1 draws=2 "', self.rule)
         self.assertIn('"bbox=140,100,239,199"', self.rule)
         self.assertIn('"result=NO_DIFFERENCE draws=2 "', self.rule)
+
+    def test_stalled_capture_is_replayed_run_by_run(self):
+        # #3476: the capture records each GE run with its stall address and where it stopped,
+        # and the replay stops there. The behaviour is the recipe's stall leg, which needs no
+        # Vulkan device: it runs before the first leg that can skip.
+        ge = (RT / "ge.c").read_text(encoding="utf-8")
+        begin = ge.split("static void ge_list_begin(uint32_t list_addr, int resume) {", 1)[1]
+        begin = begin.split("\n}\n", 1)[0]
+        self.assertIn("resume ? ge_capture_add_resume(list_addr) : ge_capture_add_list(list_addr)",
+                      begin)
+        self.assertIn("if (ge_capture_active()) ge_capture_note_stall(g_ge_stall_addr);", begin)
+        self.assertIn("uint32_t next_addr = ge_run_list_inner(addr, resume);\n"
+                      "    if (g_ge_capture_active) ge_capture_note_run_end(next_addr, "
+                      "g_ge_list_commands);", ge)
+        replay = (RT / "ge_replay.c").read_text(encoding="utf-8")
+        self.assertIn("g_ge_stall_addr = run->end_addr ? run->end_addr : run->stall_addr;", replay)
+        # Both replay loops go through the one stop and the one check; neither runs a list
+        # with no stall address of its own.
+        self.assertEqual(replay.count("replay_run(fixture, list)"), 1)
+        self.assertEqual(replay.count("replay_run(&fixture, list)"), 1)
+        self.assertEqual(replay.count("replay_run_matches("), 3)
+        self.assertNotIn("ge_run_list(fixture.list_addrs[list], 0)", replay)
+        self.assertNotIn("ge_run_list(fixture->list_addrs[list], 0)", replay)
+        # The synthetic capture is made by the runtime's capture, not assembled by the tool.
+        stalled = replay.split("static int fbd_capture_stalled(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("ge_capture_begin(", stalled)
+        self.assertIn('replay_setenv("SR_GE_CAPTURE_FRAME", "1")', replay)
+        self.assertIn("ge_set_frame(2);", stalled)
+
+        leg = self.rule.split("--write-synthetic $(GE_FBD_DIR)/stall.ngef stall", 1)[1]
+        leg = leg.split("--write-synthetic $(GE_FBD_DIR)/synthetic.ngef", 1)[0]
+        self.assertNotIn("GE_FBD_SKIP_STATUS", leg)
+        self.assertIn("for n in 1 2 3; do", leg)
+        self.assertIn("--runs --repeat $$repeat", leg)
+        self.assertIn("test \"$$(grep -c '^GE_REPLAY_RUN ' $$log)\" -ne 2", leg)
+        self.assertIn('"GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800038 '
+                      'end=0x08800038 commands=14"', leg)
+        self.assertIn('"GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800040 '
+                      'end=0x08800040 commands=2"', leg)
+        self.assertIn('"GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 '
+                      'stall=0x08800040 reason=stall-address-not-moved"', leg)
+        self.assertIn('grep -Eq "unhandled command|out-of-range|did not terminate" $$log', leg)
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-$$n.ppm", leg)
+        compared = self.rule.split("@log=$(GE_FBD_DIR)/stall-fbd.log;", 1)[1].split(
+            "@for cell in", 1)[0]
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef --first-bad-draw", compared)
+        self.assertIn('"result=NO_DIFFERENCE draws=4 "', compared)
+
+    def test_each_part_of_a_run_record_is_pinned(self):
+        # #3563: four edited copies of the stall and synthetic captures, each pinning one part
+        # of the run records that the stall leg alone leaves free. Like the stall leg they need
+        # no Vulkan device, so they run before the first leg that can skip.
+        legs = self.rule.split('echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"',
+                               1)[1]
+        legs = legs.split("@for mode in linear bisect; do", 1)[0]
+        self.assertNotIn("GE_FBD_SKIP_STATUS", legs)
+        # A run the scheduler stopped short of a later stall address stops where it stopped
+        # (end_addr, not stall_addr) and is named for it.
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-end.ngef", legs)
+        self.assertIn('"GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800048 '
+                      'end=0x08800040 commands=2"', legs)
+        self.assertIn('"GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 '
+                      'stall=0x08800048 reason=run-stopped-at-capture-end"', legs)
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-end.ppm", legs)
+        # A run recorded as reaching its END stays off the stalled list.
+        self.assertIn("$(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-ended.ngef $$commands", legs)
+        self.assertIn("grep -q '^GE_REPLAY_STALLED' $$log", legs)
+        # A run with nothing recorded must reach END: stopping short exits 3 by name.
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-unrecorded.ngef", legs)
+        self.assertIn('test $$result -ne 3 || ! grep -Fq "ge_replay: list 1 did not terminate" $$log',
+                      legs)
+        # A resumed run carries the earlier run's call stack (GE_CAPTURE_RUN_RESUME reaches
+        # ge_run_list as resume).
+        self.assertIn("0x0A800100", legs)
+        self.assertIn('"GE_REPLAY_RUN list=1 addr=0x08800104 resume=1 stall=0x08800038 '
+                      'end=0x08800038 commands=3"', legs)
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-call.ppm", legs)
 
     def test_replay_stops_before_a_draw_and_restores_no_observer(self):
         ge = (RT / "ge.c").read_text(encoding="utf-8")

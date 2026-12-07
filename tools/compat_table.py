@@ -101,6 +101,12 @@ NO_CAUSE = "NONE"
 # Plain words beside the causes a reader would otherwise misread.
 CAUSE_NOTES = {
     "LAUNCH_TIMEOUT": "still running when its first launch ended",
+    "GUEST_EXIT_REQUESTED": "the game asked to exit after presenting frames",
+    "GUEST_THREADS_ENDED": "every game thread ended after presenting frames",
+    "GUEST_THREADS_ASLEEP": "every remaining game thread went to sleep with nothing left to wake it",
+    "LAUNCH_TIMEOUT_PRESENTING": "still presenting new frames when its first launch's time limit ended it",
+    "LAUNCH_TIMEOUT_NO_NEW_FRAMES": ("no new frame in the last 10 s of its first launch; the report "
+                                     "names what the game's threads were waiting on"),
 }
 # A datafile version is published only in one of these shapes (Redump's is a date and time);
 # anything else in that free-text field is left out.
@@ -378,6 +384,7 @@ def template_words() -> frozenset[str]:
     summary = summarize(sample, codes)
     text = render_markdown(summary, "2000-01-01") + json.dumps(summary)
     text += " ".join(code.replace("_", " ") for code in codes)
+    text += " " + " ".join(CAUSE_NOTES.values())
     no_list = dict(summary, datafile={"version": None, "discs": None, "serials": None})
     text += render_markdown(no_list, "2000-01-01")
     return frozenset(_words(text))

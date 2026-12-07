@@ -4,6 +4,14 @@ Thanks for helping with Nakagawa Recomp. This page is the short path to a first 
 The rules it links to decide whether a change can land, so read them once. To maintain a fork of
 your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.md).
 
+## Three ways to help
+
+- **Report a game.** Try a game you own. Use the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml) to tell us how far it got. You do not need to set up development tools.
+- **Fix something small.** Pick a [good first issue](https://github.com/Jstar269/Nakagawa-Recomp/labels/good%20first%20issue). Check that nobody has taken it and leave a comment to claim it. Follow [Contributing without a game disc](#contributing-without-a-game-disc) to try the checks.
+- **Make a game's Ace Mode.** Start with the [Ace Mode or mod proposal form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=ace_mode_proposal.yml). List what you want to improve in the game. Read the [enhancement rules](docs/ENHANCEMENT_CONTRACT.md) before writing the mod.
+
+[Open in Codespaces](https://codespaces.new/Jstar269/Nakagawa-Recomp) for a ready-to-use Linux setup ([container settings](.devcontainer/devcontainer.json), [tool list](.devcontainer/Dockerfile)).
+
 ## Start here
 
 1. **Set up.** Follow [docs/SETUP.md](docs/SETUP.md), the authoritative development baseline. Build
@@ -92,19 +100,13 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` against `origin/main` (override with
-`CONTRIB_BASE`, as with `contrib-check`). It keeps the claim already recorded for each changed path,
-prints `claim kept <path>` for each, writes both files and stages them; for an ordinary change neither
-file's bytes change. Add `CONTRIB_REFRESH_CHECK=--check` to see what would change without writing
-anything.
+`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
+`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
+`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
+regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
-This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
-historical frozen debt or a changed executable path with no public entry, and it never invents a
-claim. The maintainer's **Trusted provenance attestation** re-derives both files from the private
-authority at landing, and that re-derivation — not this target — is what admits your change. If
-**Trusted provenance attestation** or the publication-safety step in **Hygiene and security**
-reports a provenance mismatch the refresh did not resolve, a maintainer refreshes those files on
-your branch.
+The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
+authority records to verify the public provenance controls for the exact candidate.
 
 ### New test files
 
@@ -201,14 +203,15 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
 | Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>` |
-| Python tooling gates (0–3) | The `tools/` unit tests, split into four shards | Run the failing test module with `python -m unittest tools.<module>` |
+| Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Windows runtime compile gate (smoke-ladder-fuzz, player, homebrew, routes, cosim, selftests) | The runtime builds with MSYS2 UCRT64 on Windows; each of the six jobs runs its parts one after another | Check Windows-only APIs and headers; the failing step names the part |
 | Trusted provenance attestation | Your change against the private trusted ledger | Provenance mismatches are handled by a maintainer |
 | Fork provenance check | Runs only in a fork, in place of the attestation: the trusted publication audit and public-ledger self-consistency on your exact tree ([docs/FORKING.md](docs/FORKING.md)) | Read the listed findings; the fork's maintainer admits new paths |
 | dependency-review, OSV, CodeQL | Dependency and static security scans | Read the finding; ask if unsure |
 | CodeQL (waiting) | CodeQL runs when a maintainer batches or dispatches the pull request | Nothing: a waiting CodeQL check is not a failure |
-| Public export audit and profile-zero fixture | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path; then, when the Python or Windows gates run, the profile-zero fixture build from source, checked against its digests | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
+| Public export audit | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
+| Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
 | Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
@@ -312,10 +315,12 @@ make contrib-check          # Linux
 mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-check` looks at the files your branch changed against `origin/main` and runs only the
-gates that apply to them — Ruff, the Python test modules matching the changed `tools/` modules, a
-strict `-Werror` C compile of the changed C, markdownlint and the documentation-freshness lint for
-changed Markdown, and the publication-safety audit. A changed C file that a vendored folder's
+`contrib-check` uses changes since the merge base with `origin/main` and local edits to select
+gates. It skips staged and unstaged deletions when reading local status. A deletion in the
+committed diff can select gates that check the remaining files. The available gates include Ruff,
+Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
+markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
+A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
 subsets under `src/rt/` or in libchdr) is compiled with the flags the build uses for that folder
 instead, so upstream's own warnings do not fail it; project files in those folders keep the strict
@@ -340,6 +345,21 @@ run up to that many lanes of modules in parallel, packed by those measured secon
 shards are (one lane per 300 measured seconds at most). The modules that change tracked files (that
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
+
+What the Python step does not stop or catch:
+
+- On Linux and macOS a process that leaves its module's process group (`setsid`) keeps running, and a
+  module stopped at its limit is still reported with "its processes were stopped". If the gate itself
+  is killed with `SIGKILL`, the module running then is not stopped either.
+- On Windows a module's processes cannot leave its job object: a test that starts a process with
+  `CREATE_BREAKAWAY_FROM_JOB` gets `PermissionError`.
+- The `OK` rule reads `unittest`'s output. A line that begins `Ran N tests in`, printed after the `OK`
+  line, fails a module that passed; a test that prints a summary and `OK` of its own and then ends its
+  process with `os._exit(0)` passes.
+- Known from the code, not seen in a run: restoring a `SIGTERM` or `SIGBREAK` handler that was
+  installed outside Python raises `TypeError`; a failure to stop a module's processes when the module
+  ends normally is not reported; and on Linux and macOS that stop signals the module's process group
+  after its first process has exited, so it could in principle reach a new group that reused the id.
 
 It is a local pre-push helper with its own smaller gate set — not a representation of the hosted
 matrix, and not evidence that a pull request is ready to merge. A green `contrib-check` does **not**
@@ -371,8 +391,8 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 
-Path routing is `tools/ci_paths.py`, the same classifier the hosted workflow uses, so the local
-selection cannot drift from the hosted one. Set `CONTRIB_BASE` to measure against a different base
+The helper uses the hosted classifier in `tools/ci_paths.py` and selects its own local gates and Python
+test modules. Set `CONTRIB_BASE` to measure against a different base
 (`CONTRIB_BASE=upstream/main make contrib-check`).
 
 ### The full gates
@@ -465,8 +485,12 @@ tool checks the new files against the whitespace, end-of-file, line-ending and b
 refuses if a hook would change a byte. Run `python -m pre_commit run --files <new files>` and commit what it
 changes before asking for admission. The
 maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
-attestation** check stays red until the admission, which is expected: a pull request that is otherwise green with
-only this check red is ready for review. Edits to existing files need no admission.
+attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
+that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
+the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
+warning for each new file (the two publication hooks run verbose, so pre-commit shows their output on every run);
+every other finding still stops them. Hosted CI switches this off and still fails a new file until the admission
+([Pushing before admission](docs/PUBLICATION_READINESS.md#pushing-before-admission)).
 
 ## Governance and roles
 
