@@ -1872,14 +1872,18 @@ static int sdl3vk_display_awake_selftest(void) {
     AWAKE_CHECK(SDL_ScreenSaverEnabled(), "an event pump while paused kept the display awake");
     sdl3vk_set_play_paused(0);
     AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "back in play, the display may still sleep");
-    /* Minimised or in the background: the pump after it lets the display sleep, and the one
-     * after the return keeps it awake again. */
-    s_app_background = 1;
+    /* Minimised (sdl3vk_window_minimized, which a background event also sets): the next pump
+     * lets the display sleep, and the one after the restore keeps it awake again. The window
+     * is reported minimised through the selftest-build seam, since the host's own events (a
+     * foreground event on Windows among them) may clear the background flag at any pump. */
+#ifdef SR_VIDEOREC_SELFTEST
+    s_window_minimized_fault = 1;
     poll_input(&quit);
-    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "in the background, the display is still kept awake");
-    s_app_background = 0;
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "minimised, the display is still kept awake");
+    s_window_minimized_fault = 0;
     poll_input(&quit);
-    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "back from the background, the display may sleep");
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "restored, the display may still sleep");
+#endif
 #undef AWAKE_CHECK
     s_play_paused = 0;
     s_display_kept_awake = -1;

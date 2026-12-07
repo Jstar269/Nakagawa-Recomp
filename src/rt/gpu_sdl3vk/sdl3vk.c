@@ -2342,12 +2342,15 @@ static void display_awake_sync(void) {
     if (awake == s_display_kept_awake) return;
     int result = awake;
     sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
-    if (result < 0) {
-        fprintf(stderr, "sdl3vk: the display's sleep setting could not be changed: %s\n",
-                SDL_GetError());
-        return;
-    }
+    /* SDL records the request even when the video driver cannot pass it on (it then says the
+     * operation is unsupported), so the request is what is remembered; the log says it once. */
     s_display_kept_awake = awake;
+    static int reported;
+    if (result < 0 && !reported) {
+        reported = 1;
+        fprintf(stderr, "sdl3vk: the display's sleep setting could not be passed on: %s\n",
+                SDL_GetError());
+    }
 }
 
 void sdl3vk_set_play_paused(int paused) {
