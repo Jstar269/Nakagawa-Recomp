@@ -331,9 +331,10 @@ struct PlayerUiNk {
     bool rebuild_focus_pending;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* the data folder notice, the library file's notice, the drop summary and what the command
-       line had that was ignored (player_cli_notice), together */
-    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 5u];
+    /* The backup failure, data folder notice, library file's notice, drop summary and
+       command-line notice together. */
+    char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
+                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 5u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
