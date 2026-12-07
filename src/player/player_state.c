@@ -7303,6 +7303,19 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     }
 }
 
+void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size) {
+    if (!out || out_size == 0u) return;
+    out[0] = '\0';
+    if (!app) return;
+    const char *notices[] = {app->data_folder_notice, app->library_notice, app->drop_notice,
+                             app->cli_notice, app->kept_copies_notice};
+    for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
+        if (notices[i][0] == '\0') continue;
+        size_t used = strlen(out);
+        snprintf(out + used, out_size - used, "%s%s", used ? " " : "", notices[i]);
+    }
+}
+
 /* The first move's kept copies (#2744), named once on the library: at most three saves, then
    how many more. Names only: the old folders and the save's place on the stick, never a path
    on this computer. */

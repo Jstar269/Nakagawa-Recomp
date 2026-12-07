@@ -166,6 +166,9 @@ completion. It does not measure when a pixel became visible on the physical disp
 
 The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle pad
 drives the PSP analog stick. Audio uses the existing null output.
+The build keeps no saves claims record of the shared Memory Stick (#2744): an
+`SR_SAVES_CLAIMS` value set anyway is refused once with `SAVES_CLAIMS_UNSUPPORTED`,
+and nothing is recorded.
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
 available memory and writes frame windows and first-seen HID inputs on exit. Each window

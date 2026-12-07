@@ -2134,6 +2134,39 @@ int data_archive_guest_path_allowed(const char *guest_path) {
  * never replaced: the run records nothing more. A name the record cannot hold is left out
  * (SAVES_CLAIMS_NAME_REFUSED, SAVES_CLAIMS_FULL). A write that fails (SAVES_CLAIMS_WRITE_FAILED,
  * with the error number) is tried again with the next new name. */
+#ifdef __3DS__
+/* The Lite 3DS build (mk/lite_3ds.mk) links neither the claims record
+ * (src/core/nk_memstick_layout.c) nor the file platform it needs, and nothing there sets
+ * SR_SAVES_CLAIMS. A value set anyway is refused by name, once a run (SAVES_CLAIMS_UNSUPPORTED),
+ * and nothing is recorded; the guest's call returns what it would without the variable. */
+static atomic_int s_claims_read;   /* 0 not read yet, 1 read */
+
+static int claims_active(void) {
+    if (atomic_exchange(&s_claims_read, 1) == 0) {
+        char *env = NULL;
+        int present = 0;
+        if (sr_utf8_env_alloc(L"SR_SAVES_CLAIMS", &env, &present) && present && env && env[0])
+            fprintf(stderr, "SAVES_CLAIMS_UNSUPPORTED: this build keeps no saves claims record; "
+                    "this run records no names\n");
+        free(env);
+    }
+    return 0;
+}
+
+void sr_saves_claims_game_name(const char *game_name) {
+    (void)game_name;
+    (void)claims_active();
+}
+
+/* Never reached: claims_active() is false here. */
+static void claims_created_file(const char *guest_path) {
+    (void)guest_path;
+}
+
+void sr_hle_test_saves_claims_reset(void) {
+    atomic_store(&s_claims_read, 0);
+}
+#else
 enum {
     CLAIMS_NOTE_NEWER = 1u << 0,
     CLAIMS_NOTE_DAMAGED = 1u << 1,
@@ -2300,6 +2333,7 @@ void sr_hle_test_saves_claims_reset(void) {
     s_claims_noted = 0u;
     atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
 }
+#endif /* __3DS__ */
 
 /* sceIoOpen with PSP_O_CREAT | PSP_O_EXCL found an existing file (#1380): EEXIST
  * (0x80010011), and the file is left as it was (not truncated), measured on a PSP-3000 6.61

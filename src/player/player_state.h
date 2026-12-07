@@ -1832,6 +1832,11 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
+/* The Library screen's one notice line into out: the data folder notice, the library file's
+   notice, the drop summary, what the command line had that was ignored (cli_notice) and the
+   first move's kept copies (#2744), in that order, each one that is set, joined by a space.
+   Empty when none is set; a notice that does not fit whole is cut at the end of out. */
+void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
 bool player_path_looks_like_disc_image(const char *path);
 

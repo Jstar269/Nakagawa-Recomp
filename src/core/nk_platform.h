@@ -489,8 +489,9 @@ NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,
 void nk_platform_single_instance_release(NkSingleInstance *instance);
 
 /* Take the lock on path, trying again every 50 ms for up to timeout_ms (0 tries
-   once). False when another holder keeps it that long (lock->failure HELD) or the file
-   cannot be opened or locked (IO). */
+   once). False when another holder keeps it that long, or keeps removing or replacing the
+   file each time this one locks it (lock->failure HELD), or the file cannot be opened or
+   locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);

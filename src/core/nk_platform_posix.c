@@ -630,7 +630,12 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 flock(fd, LOCK_UN);
                 close(fd);
                 fd = -1;
-                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) return false;
+                /* Another holder removed or replaced the file while this one waited: the lock
+                   was in use for the whole wait, not a file that cannot be locked. */
+                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) {
+                    lock->failure = NK_FILE_LOCK_HELD;
+                    return false;
+                }
                 continue;
             }
             break;

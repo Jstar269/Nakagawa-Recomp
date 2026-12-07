@@ -1066,7 +1066,12 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 UnlockFileEx(handle, 0, 1, 0, &at_zero);
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
-                if (GetTickCount64() - start >= timeout_ms) return false;
+                /* Another holder deleted the file while this one waited: the lock was in use
+                   for the whole wait, not a file that cannot be locked. */
+                if (GetTickCount64() - start >= timeout_ms) {
+                    lock->failure = NK_FILE_LOCK_HELD;
+                    return false;
+                }
                 continue;
             }
             break;

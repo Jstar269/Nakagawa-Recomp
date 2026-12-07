@@ -5180,16 +5180,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         /* The data folder notice (#324), the library file's notice, the one summary of files
            dropped together (#2007), what the command line had that was ignored and the first
-           move's kept copies (#2744), in that order. */
-        const char *notices[5] = {app->data_folder_notice, app->library_notice, app->drop_notice,
-                                  app->cli_notice, app->kept_copies_notice};
-        player->library_notice[0] = '\0';
-        for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
-            if (notices[i][0] == '\0') continue;
-            size_t used = strlen(player->library_notice);
-            snprintf(player->library_notice + used, sizeof(player->library_notice) - used, "%s%s",
-                     used ? " " : "", notices[i]);
-        }
+           move's kept copies (#2744), in that order (player_state.c). */
+        player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
             (void)player_app_rebuild_banner_text(app, player->rebuild_notice,

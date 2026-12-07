@@ -18366,6 +18366,20 @@ static void test_memstick_stock_restart(const char *self) {
            strstr(notice, expected) && !strstr(notice, saves));
     player_app_set_view(app, VIEW_LIBRARY);
     assert(app->kept_copies_notice_visible);
+    /* The library's one notice line shows it with what the command line had that was ignored
+       (cli_notice): both, the command line's first and the kept copies' last, one space apart. */
+    snprintf(app->cli_notice, sizeof(app->cli_notice), "%s",
+             "Nakagawa ignored on its command line: --not-an-option.");
+    static char joined[sizeof(app->data_folder_notice) + sizeof(app->library_notice) +
+                       sizeof(app->drop_notice) + sizeof(app->cli_notice) +
+                       sizeof(app->kept_copies_notice)];
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    const char *cli_at = strstr(joined, app->cli_notice);
+    const char *kept_at = strstr(joined, notice);
+    assert(cli_at && kept_at && cli_at < kept_at && kept_at[-1] == ' ' && strcmp(kept_at, notice) == 0);
+    app->cli_notice[0] = '\0';
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(!strstr(joined, "--not-an-option") && strstr(joined, notice));
     player_app_set_view(app, VIEW_SETTINGS);
     assert(!app->kept_copies_notice[0]);
     char listed[4][NK_MAX_PATH];
