@@ -4947,6 +4947,19 @@ class TestSanitizedBringup(unittest.TestCase):
             ("\x0c" + markers[34] + "\n", "budget line after a form feed"),
             ("x" * 4096, "a line exactly at the read size"),
             ("x" * 4097 + "\n" + markers[24], "a line one past the read size"),
+            # Split across the first two reads of a long line (4097 characters each), and past
+            # both its kept head and tail: found only through the carry between reads.
+            ("x" * 4090 + "Unsupported instruction at 0x08804000" + "y" * 3000 + "\n",
+             "long line folded marker across two reads"),
+            ("x" * 4085 + "=== PSP RECOMPILER CRASH REPORT ===" + "y" * 3000 + "\n",
+             "long line crash banner across two reads"),
+            ("x" * 4080 + "CODE_CAPTURE: wrote code_capture_0880a000_0123456789abcdef.nkcap "
+             + "y" * 6000 + "\n", "long line capture across two reads"),
+            ("x" * 8190 + "aot-gap" + "y" * 3000 + "\n", "long line marker across the second read"),
+            # Whitespace alone, longer than one read: still a blank line.
+            (" " * 5000 + "\n", "long blank line"),
+            ("\t" * 9000, "long blank line, unended"),
+            (" " * 5000 + "\n" + "\t" * 9000 + "\n", "two long blank lines"),
         ]
         rounds = []
         for index in range(4000):
@@ -5065,13 +5078,37 @@ class TestSanitizedBringup(unittest.TestCase):
                 # The last round's table is cut at the limit: its stall record, header and rows.
                 self.assertEqual(len(digest._watchdog), 2 + nk_cli._LAUNCH_THREAD_TABLE_LINES_MAX)
                 self.assertLessEqual(len(digest._log_head), self._DIGEST_LOG_LIMIT)
-                self.assertLess(digest._log_tail_bytes,
-                                self._DIGEST_LOG_LIMIT + 4 * (nk_cli._LAUNCH_LINE_MAX_CHARS + 1))
+                self.assertLess(len(digest._log_tail),
+                                2 * self._DIGEST_LOG_LIMIT + 4 * (nk_cli._LAUNCH_LINE_MAX_CHARS + 1))
                 self.assertEqual(digest.output().count("CODE_CAPTURE"), 1)
                 self.assertIn(f"BOUNDARY_{rounds - 1:05d};", digest.output())
             retained.append((digest.retained_chars(), len(digest._lines)))
         # Twice the output, held in the same space: past the import records' limit nothing grows.
         self.assertEqual(retained[0], retained[1])
+
+    def test_the_log_tail_costs_bytes_not_objects_on_tiny_lines(self):
+        """#3644: a runtime printing two-byte lines makes one read per line; the log's tail
+        holds their bytes, not an object per read, so it stays near twice its byte limit."""
+        import tracemalloc
+        limit = 64 * 1024
+        stream = self._GeneratedOutput(256 * 1024, lambda _index: "a\n")
+        tracemalloc.start()
+        try:
+            with mock.patch.object(nk_cli, "BRINGUP_LAUNCH_LOG_MAX_BYTES", limit):
+                pump = nk_cli._LaunchOutputPump(stream)
+                log = pump.finish(timeout=600)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(stream.total_bytes, 512 * 1024)
+        self.assertLessEqual(len(pump.digest._log_tail), 2 * limit)
+        # The head, the tail and the log made from them take under 6 times the limit; an object
+        # per read held the last 64 KiB as 32768 objects, more than 1 MiB.
+        self.assertLess(peak, 8 * limit)
+        self.assertLessEqual(len(log.encode("utf-8")), limit)
+        self.assertTrue(log.endswith("a\na\n"), log[-8:])
+        self.assertIn("[... %d bytes elided to keep the launch log bounded ...]"
+                      % (512 * 1024 - (limit - 128)), log)
 
     def test_frames_the_presentation_check_refuses_do_not_make_a_launch_presenting(self):
         """#3382: submission lines that keep arriving without their present events are not

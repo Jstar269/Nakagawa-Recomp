@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 import contextlib
@@ -5935,8 +5935,9 @@ class _LaunchOutputDigest:
     def __init__(self, log_limit: int) -> None:
         self._log_limit = log_limit
         self._log_head = bytearray()
-        self._log_tail: deque[bytes] = deque()
-        self._log_tail_bytes = 0
+        # The bytes after the head, of which the last _log_limit are kept. Trimmed only when it
+        # holds twice that, so a run of tiny reads costs bytes, not one object per read.
+        self._log_tail = bytearray()
         self._log_total = 0
         self._lines: dict[int, tuple[str, set]] = {}
         self._arrivals = 0
@@ -5960,13 +5961,12 @@ class _LaunchOutputDigest:
         self._log_head += data[:room]
         data = data[room:]
         if data:
-            self._log_tail.append(data)
-            self._log_tail_bytes += len(data)
-            while self._log_tail_bytes - len(self._log_tail[0]) >= self._log_limit:
-                self._log_tail_bytes -= len(self._log_tail.popleft())
+            self._log_tail += data
+            if len(self._log_tail) >= 2 * self._log_limit:
+                del self._log_tail[:len(self._log_tail) - self._log_limit]
 
     def log_bytes(self) -> bytes:
-        tail_data = b"".join(self._log_tail)
+        tail_data = bytes(self._log_tail)
         if self._log_total <= self._log_limit:
             return bytes(self._log_head) + tail_data
         keep = self._log_limit - 128  # as _bounded_launch_output
@@ -5998,7 +5998,9 @@ class _LaunchOutputDigest:
         part = self._long
         if part is None:
             part = self._long = {"head": chunk[:_LAUNCH_LONG_LINE_KEEP_CHARS], "tail": "",
-                                 "folded": "", "text": "", "markers": set(), "capture": None}
+                                 "folded": "", "text": "", "markers": set(), "capture": None,
+                                 "blank": True}
+        part["blank"] = part["blank"] and not chunk.strip()
         folded = part["folded"] + chunk.casefold()
         text = part["text"] + chunk
         part["markers"].update(m for m in _LAUNCH_FOLDED_MARKERS if m in folded)
@@ -6012,10 +6014,13 @@ class _LaunchOutputDigest:
 
     def _long_line(self) -> str:
         """A long line as it is classified: its head, the markers and last capture anywhere in
-        it, and its tail. NUL separates them, so no marker or record spans two of them."""
+        it, and its tail. NUL separates them, so no marker or record spans two of them. A line
+        of whitespace alone is its tail, which is whitespace too, so it stays a blank line."""
         part = self._long
         assert part is not None
         self._long = None
+        if part["blank"]:
+            return str(part["tail"])
         middle = [m for m in _LAUNCH_FOLDED_MARKERS + _LAUNCH_EXACT_MARKERS
                   if m in part["markers"]]
         if part["capture"] is not None:
