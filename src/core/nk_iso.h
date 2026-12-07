@@ -305,7 +305,11 @@ typedef bool (*NkIsoProgressCallback)(const char *relative_path,
  * relative path and is also the destination path below host_root. The ISO is
  * walked from its own directory records; no host-side directory listing or
  * external extractor is involved. An iso_path that names a Windows device is
- * NK_ERROR_INVALID_ISO, before it is opened. */
+ * NK_ERROR_INVALID_ISO, before it is opened. Staging never replaces an
+ * earlier member's file. A member that aliases an existing host file, has
+ * bytes outside ASCII in its name, or matches an adjacent XB archive's
+ * "<archive>.d" output folder (nk_xb_is_archive_name) is refused by name
+ * with NK_ERROR_INVALID_ISO. */
 NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                              const char *const *loose_content_roots,
                              size_t loose_content_root_count,

@@ -773,6 +773,15 @@ static int data_walk(const wchar_t *root, const char *mount,
     free(stack);
     return ok;
 }
+#elif defined(SR_CD_BACKEND_3DS)
+static int data_walk(const wchar_t *root, const char *mount, const wchar_t *skip_top_name,
+                     const char exclude_paths[][241], size_t exclude_count,
+                     SrAssetIndex *index, uint32_t precedence) {
+    (void)root; (void)mount; (void)skip_top_name; (void)exclude_paths;
+    (void)exclude_count; (void)index; (void)precedence;
+    fputs("LITE_HOST_DATA_CENSUS_UNAVAILABLE: descriptor-relative scan unavailable\n", stderr);
+    return 0;
+}
 #else /* !_WIN32: the same index census over the POSIX directory primitives ---
  * The walk below is the identical algorithm -- iterative heap stack, same
  * relative-key construction, same refusals -- reading each directory with
@@ -1650,6 +1659,15 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
     if (size_out) *size_out = size;
     return 1;
 }
+#elif defined(SR_CD_BACKEND_3DS)
+static int data_loose_file_open_at(const char *root_utf8, const char *key,
+                                   FILE **file_out, uint32_t *size_out) {
+    (void)root_utf8; (void)key;
+    if (file_out) *file_out = NULL;
+    if (size_out) *size_out = 0;
+    fputs("LITE_LOOSE_DATA_OPEN_UNAVAILABLE: contained host open unavailable\n", stderr);
+    return -1;
+}
 #else /* !_WIN32: the same open, refusing directories and symlinks ------------- */
 static int data_loose_file_open_at(const char *root_utf8, const char *key,
                                    FILE **file_out, uint32_t *size_out) {
@@ -1752,6 +1770,14 @@ int sr_host_data_prepare(void) {
                         "to disc/VFS\n");
         return SR_DATA_STATE_DISABLED;
     }
+#ifdef SR_CD_BACKEND_3DS
+    /* A directory census needs descriptor-relative probes. Reject the
+     * configured census before inspecting any names on the SD card. */
+    free(configured_root);
+    atomic_store_explicit(&s_data_state, SR_DATA_STATE_FAILED, memory_order_release);
+    fputs("LITE_HOST_DATA_CENSUS_UNAVAILABLE: descriptor-relative scan unavailable\n", stderr);
+    return SR_DATA_STATE_FAILED;
+#endif
     SrAssetIndex temporary;
     sr_asset_index_init(&temporary);
     sr_archive_vfs_destroy(&s_archive_vfs);

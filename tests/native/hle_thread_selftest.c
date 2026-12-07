@@ -72,6 +72,13 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "osk_text_entry.h"     /* the keyboard's text-entry seam, stubbed below */
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
 #include "dialog_ui.h"          /* the in-window message dialog and save list (#3389) */
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
+#include "gpu_sdl3vk/sdl3vk.h"
+#include "nk_ui_text.h"
+#include <vulkan/vulkan.h>
+#endif
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
 #include "../core/nk_memstick_layout.h" /* the saves claims record the runtime writes (#2744) */
@@ -207,11 +214,37 @@ extern void sr_watchdog_test_state(unsigned long *fires, uint32_t *vblanks_since
 static unsigned long s_gpu_dirty_calls;
 static uint32_t s_gpu_dirty_addr;
 static uint32_t s_gpu_dirty_bytes;
+/* Every span since the last reset, for a notice made of more than one call. */
+#define SELFTEST_GPU_DIRTY_SPANS 8u
+static uint32_t s_gpu_dirty_span_addr[SELFTEST_GPU_DIRTY_SPANS];
+static uint32_t s_gpu_dirty_span_bytes[SELFTEST_GPU_DIRTY_SPANS];
 
 static void selftest_vram_dirty_hook(uint32_t addr, uint32_t bytes) {
+    if (s_gpu_dirty_calls < SELFTEST_GPU_DIRTY_SPANS) {
+        s_gpu_dirty_span_addr[s_gpu_dirty_calls] = addr;
+        s_gpu_dirty_span_bytes[s_gpu_dirty_calls] = bytes;
+    }
     s_gpu_dirty_calls++;
     s_gpu_dirty_addr = addr;
     s_gpu_dirty_bytes = bytes;
+}
+
+/* Whether one recorded span holds every byte of [lo, hi). */
+static int gpu_dirty_covers(uint64_t lo, uint64_t hi) {
+    for (unsigned long i = 0; i < s_gpu_dirty_calls && i < SELFTEST_GPU_DIRTY_SPANS; i++) {
+        const uint64_t a = s_gpu_dirty_span_addr[i], b = a + s_gpu_dirty_span_bytes[i];
+        if (a <= lo && hi <= b) return 1;
+    }
+    return 0;
+}
+
+/* Whether any recorded span shares a byte with [lo, hi). */
+static int gpu_dirty_touches(uint64_t lo, uint64_t hi) {
+    for (unsigned long i = 0; i < s_gpu_dirty_calls && i < SELFTEST_GPU_DIRTY_SPANS; i++) {
+        const uint64_t a = s_gpu_dirty_span_addr[i], b = a + s_gpu_dirty_span_bytes[i];
+        if (a < hi && lo < b) return 1;
+    }
+    return 0;
 }
 
 static const GeGpuHooks s_selftest_gpu_hooks = {
@@ -222,6 +255,8 @@ static void gpu_dirty_reset(void) {
     s_gpu_dirty_calls = 0;
     s_gpu_dirty_addr = 0;
     s_gpu_dirty_bytes = 0;
+    memset(s_gpu_dirty_span_addr, 0, sizeof(s_gpu_dirty_span_addr));
+    memset(s_gpu_dirty_span_bytes, 0, sizeof(s_gpu_dirty_span_bytes));
     ge_set_gpu_hooks(&s_selftest_gpu_hooks);
 }
 
@@ -420,7 +455,19 @@ static uint32_t vblank_delivered(uint32_t no, uint32_t *arg) {
 #define NID_SCE_KERNEL_TERMINATE_DELETE_THREAD 0x383f7bccu
 #define NID_SCE_DISPLAY_WAIT_VBLANK_CB 0x8eb9ec49u
 #define NID_SCE_DISPLAY_WAIT_VBLANK_START_CB 0x46f186c3u
-#define TEST_SYSCLOCK_DELAY_ADDR 0x00270000u
+/* Desktop selftests historically used flat low addresses for temporary data.
+ * Give those same offsets backing in the compact map, below the user partition. */
+#ifdef SR_LITE_COMPACT_MEMORY
+#define FIXTURE_LOW_RAM(address) (SR_RAM_BASE + (address))
+#define FIXTURE_RAM_BACKING_OFFSET 0u
+#define FIXTURE_LOW_PARTITION_TOP SR_STACK_ARENA_CEIL
+#else
+#define FIXTURE_LOW_RAM(address) (address)
+#define FIXTURE_RAM_BACKING_OFFSET SR_RAM_BASE
+#define FIXTURE_LOW_PARTITION_TOP SR_VBLANK_STACK_BASE
+#endif
+
+#define TEST_SYSCLOCK_DELAY_ADDR FIXTURE_LOW_RAM(0x00270000u)
 #define NID_DISPLAY_FRAME_PER_SEC 0xdba6c4c4u
 #define NID_SCE_KERNEL_LIBC_CLOCK 0x91e4f6a7u
 #define NID_SCE_AUDIO_CH_RESERVE 0x5ec81c55u
@@ -844,6 +891,7 @@ const GeRendererOps *ge_renderer_get(void) {
 #endif
 void sr_profile_dump(void) {}
 void sr_profile_dump_final(void) {}
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 uint64_t SDL_GetTicksNS(void) { return 0; }
 int sr_capture_arm(const char *path) {
     s_cap_arm_calls++;
@@ -889,6 +937,7 @@ int sr_picture_watch_collect(SrPictureWatch *w, int block, uint32_t *brightest) 
 int sdl3vk_renderer_terminal(void) { return 0; }
 const char *sr_capture_source_label(void) { return ""; }
 int sdl3vk_validation_error_count(void) { return 0; }
+#endif
 unsigned long g_mpeg_put;
 unsigned long g_mpeg_getavc;
 unsigned long g_mpeg_avcdec;
@@ -1001,6 +1050,39 @@ void sr_perf_vulkan_wait(uint64_t started_ns, int readback) { (void)started_ns; 
 void sr_perf_vulkan_pipeline(uint64_t started_ns) { (void)started_ns; }
 void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+void sr_perf_enable_counters(void) {}
+int sr_perf_gpu_timestamps_requested(void) { return 0; }
+void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
+const SrPerfHistory *sr_perf_history(void) { return NULL; }
+const SrPerfLiveInterval *sr_perf_history_at(const SrPerfHistory *history, unsigned age) {
+    (void)history;
+    (void)age;
+    return NULL;
+}
+unsigned sr_perf_live_rows(const SrPerfLiveInterval *interval, SrPerfLiveRow *rows, unsigned cap) {
+    (void)interval;
+    (void)rows;
+    (void)cap;
+    return 0;
+}
+unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned max) {
+    (void)direction;
+    (void)out;
+    (void)max;
+    return 0;
+}
+void sr_perf_get_hud_metrics(double *fps, double *frame_ms, double *vblank_hz) {
+    *fps = *frame_ms = *vblank_hz = 0.0;
+}
+void sr_perf_get_hud_frames(double *game_fps, double *vblanks_per_frame) {
+    *game_fps = *vblanks_per_frame = 0.0;
+}
+void sr_perf_present_wait(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_submit(void) {}
+void sr_perf_present_done(uint64_t started_ns, int result) { (void)started_ns; (void)result; }
+#endif
 void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) { (void)buffer; (void)bytes; (void)vcount; }
 void sr_perf_note_render(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
 void sr_perf_texture_decode(uint64_t started_ns, uint32_t bytes) { (void)started_ns; (void)bytes; }
@@ -1160,10 +1242,10 @@ uint32_t iso_physical_lba(uint32_t lba_or_token) {
  * is the loader's high-water mark for the module image.
  *
  * This synthetic world loads no module, so the value is a declared property of
- * the fixture rather than a measurement: 4 MiB, which sits above every guest
- * address this file fabricates (the 0x00200000 time block, the 0x00240000
- * conformance block, and sched.c's 0x0031xxxx / 0x00331b80 counters) and below
- * both the stack arena floor (0x08800000) and the default partition top
+ * the fixture rather than a measurement. Its 4 MiB extent covers the time
+ * and conformance blocks, which the compact map backs from the start of RAM.
+ * In either layout the image
+ * ends below the stack arena floor (0x08800000) and the default partition top
  * (0x0A000000). Returning 0 is not an option -- user_partition_init() correctly
  * fail-closes on it rather than placing the partition over the image. */
 #ifndef SR_HLE_AOT_BOUNDARY_TEST
@@ -1215,7 +1297,7 @@ void sr_null_code_entry(CpuState *s, const char *owner) {
 
 /* A test that needs a module image inside PSP user RAM sets this before
  * sr_hle_test_partition_reset() and restores the default afterwards. */
-static uint32_t s_fixture_loaded_end = 0x00400000u;
+static uint32_t s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 uint32_t sr_loaded_end(void) { return s_fixture_loaded_end; }
 /* The main image's lowest loaded address; UINT32_MAX (nothing loaded) by default. */
 static uint32_t s_fixture_loaded_base = UINT32_MAX;
@@ -1467,7 +1549,7 @@ static void test_title_config_hle_bindings(void) {
     const char *expected_diagnostics = getenv("SR_EXPECT_HLE_DIAGNOSTICS");
     CpuState cpu;
 
-    memset(g_mem_base, 0, 0x0c000000u);
+    memset(g_mem_base, 0, SR_GUEST_ARENA_SIZE);
     memset(&cpu, 0, sizeof(cpu));
     sr_hle_init();
 
@@ -3239,7 +3321,7 @@ static void test_runtime_placed_modules(void) {
                s_rt_stop_calls == 0u,
            "runtime placement: a stop thread stack outside the user partition is refused");
     /* The option block's 20 bytes would run past the end of guest memory. */
-    expect(rt_stop_with_option(uid, 0x0bfffff0u) == SCE_KERNEL_ERROR_ILLEGAL_ADDR &&
+    expect(rt_stop_with_option(uid, (SR_GUEST_RAM_END - 0x10u)) == SCE_KERNEL_ERROR_ILLEGAL_ADDR &&
                s_rt_stop_calls == 0u,
            "runtime placement: an unreadable stop option is refused");
 
@@ -5169,12 +5251,12 @@ static void test_io_memory_stick_cells_through_syscall(void) {
            "read-only CREAT|EXCL on an existing Memory Stick file stays at its unmeasured boundary");
     /* A plain read-only open of the same name is a Memory Stick open too: it reads the
      * Memory Stick file, and a missing one is not found, whatever the disc holds. */
-    memset(g_mem_base + MS_CELL_BACK, 0, 64u);
+    memset(SR_HOST_LINEAR(MS_CELL_BACK), 0, 64u);
     uint32_t ms0_umd_read_fd = ms_cell_path_call(MS_CELL_OPEN, ms0_umd_guest, 0x0001u);
     expect(ms0_umd_read_fd >= 3u && ms0_umd_read_fd < 64u &&
                ms_cell_fd_call(MS_CELL_READ, ms0_umd_read_fd, MS_CELL_BACK, 64u) ==
                    sizeof(ms0_umd_bytes) &&
-               memcmp(g_mem_base + MS_CELL_BACK, ms0_umd_bytes, sizeof(ms0_umd_bytes)) == 0,
+               memcmp(SR_HOST_LINEAR(MS_CELL_BACK), ms0_umd_bytes, sizeof(ms0_umd_bytes)) == 0,
            "a read-only ms0: open reads the Memory Stick file, not a same-named disc file");
     if (ms0_umd_read_fd >= 3u && ms0_umd_read_fd < 64u)
         (void)ms_cell_fd_call(MS_CELL_CLOSE, ms0_umd_read_fd, 0u, 0u);
@@ -6262,8 +6344,8 @@ static void test_fd_namespace(void) {
         enum { IOCTL_SEEK = 0x01010005u, IOCTL_READ = 0x01030008u, IOCTL_TELL = 0x01020004u };
         const uint32_t record = payload_addr + 0x100u;
         const uint32_t tell_out = payload_addr + 0x200u;
-        const uint32_t short_record = 0x0c000000u - 8u;
-        const uint32_t tail_out = 0x0c000000u - 4u;
+        const uint32_t short_record = SR_GUEST_RAM_END - 8u;
+        const uint32_t tail_out = SR_GUEST_RAM_END - 4u;
         char ioctl_host[256];
         fd_host_path(ioctl_host, sizeof(ioctl_host), ioctl_guest);
         remove(ioctl_host);
@@ -7018,7 +7100,7 @@ static void test_fd_namespace(void) {
         fd_guest_copy(payload_addr, span_bytes, 4u);
         fd_set_write(&cpu, span_fd, payload_addr, 4u);
         expect(sr_hle_test_io_write(&cpu) == 4u, "the span-edge fixture's first write lands");
-        fd_set_write(&cpu, span_fd, 0x0bffff00u, 0x200u);
+        fd_set_write(&cpu, span_fd, (SR_GUEST_RAM_END - 0x100u), 0x200u);
         expect(sr_hle_test_io_write(&cpu) == 0x80010016u,
                "sceIoWrite from a source that leaves guest memory is 0x80010016");
         fd_guest_copy(payload_addr, span_bytes + 4, 2u);
@@ -7034,16 +7116,16 @@ static void test_fd_namespace(void) {
         cpu.r[5] = 0x0001u; /* PSP_O_RDONLY */
         span_fd = sr_hle_test_io_open(&cpu);
         expect(span_fd >= 3u && span_fd < 64u, "the span-edge fixture opens for reading");
-        fd_set_write(&cpu, span_fd, 0x0bfffff0u, 0x1000u);
+        fd_set_write(&cpu, span_fd, (SR_GUEST_RAM_END - 0x10u), 0x1000u);
         int top_ok = sr_hle_test_io_read(&cpu) == 6u;
-        for (uint32_t k = 0; k < 6u; k++) top_ok = top_ok && MEM_R8(0x0bfffff0u + k) == span_bytes[k];
+        for (uint32_t k = 0; k < 6u; k++) top_ok = top_ok && MEM_R8((SR_GUEST_RAM_END - 0x10u) + k) == span_bytes[k];
         expect(top_ok, "a long sceIoRead whose bytes after the clamp fit guest memory reads the file");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = span_fd;
         cpu.r[5] = 0u;
         cpu.r[6] = SEEK_SET;
         expect(sr_hle_test_io_lseek32(&cpu) == 0u, "the span-edge read descriptor seeks to 0");
-        fd_set_write(&cpu, span_fd, 0x0bfffffcu, 0x40u);
+        fd_set_write(&cpu, span_fd, (SR_GUEST_RAM_END - 0x4u), 0x40u);
         expect(sr_hle_test_io_read(&cpu) == 0x80010016u,
                "sceIoRead into a destination that leaves guest memory is 0x80010016");
         fd_set_write(&cpu, span_fd, payload_addr, 0x40u);
@@ -7318,7 +7400,7 @@ static void test_umd_block_device_sectors(uint32_t fd, uint32_t data_addr) {
                umd_test_read(fd, data_addr, 1u) == 1u &&
                umd_test_sectors_match(data_addr, UMD_SYNTHETIC_SECTORS - 1u, 1u),
            "the last UMD sector itself is readable");
-    expect(umd_test_seek32(fd, 0, 0u) == 0u && umd_test_read(fd, 0x0bffff00u, 1u) == 0x80010016u &&
+    expect(umd_test_seek32(fd, 0, 0u) == 0u && umd_test_read(fd, (SR_GUEST_RAM_END - 0x100u), 1u) == 0x80010016u &&
                umd_test_seek32(fd, 0, 1u) == 0u,
            "a UMD read that would run past the end of guest memory is refused");
 }
@@ -7409,7 +7491,7 @@ static void test_umd_block_device_async(uint32_t fd, uint32_t data_addr, uint32_
                umd_test_async_result(result_addr) == (int64_t)(int32_t)0x80010016u &&
                umd_test_seek32(fd, 0, 1u) == 21u,
            "a zero-sector raw UMD async read completes with 0x80010016 and keeps the position");
-    expect(umd_test_async_call(UMD_NID_READ_ASYNC, fd, 0x0bffff00u, 1u, 0u, 0u) == 0u &&
+    expect(umd_test_async_call(UMD_NID_READ_ASYNC, fd, (SR_GUEST_RAM_END - 0x100u), 1u, 0u, 0u) == 0u &&
                umd_test_async_call(UMD_NID_WAIT_ASYNC, fd, result_addr, 0u, 0u, 0u) == 0u &&
                umd_test_async_result(result_addr) == (int64_t)(int32_t)0x80010016u &&
                umd_test_seek32(fd, 0, 1u) == 21u,
@@ -8261,7 +8343,7 @@ static void test_ms0_unified_namespace(void) {
         static const char save[] = "NSPACE";
         static const char data[] = "SAVEDATA_BRIDGE\n";
         char guest_open[128];
-        memset(g_mem_base + PARAM_ADDR, 0, 0x600);
+        memset(SR_HOST_LINEAR(PARAM_ADDR), 0, 0x600);
         fd_guest_copy(PARAM_ADDR + 0x3c, game, sizeof(game));
         fd_guest_copy(PARAM_ADDR + 0x4c, save, sizeof(save));
         fd_guest_copy(PARAM_ADDR + 0x64, "DATA.BIN", sizeof("DATA.BIN"));
@@ -8603,7 +8685,7 @@ static void test_ms0_unified_namespace(void) {
 #endif
                    !nk_platform_path_missing(lock_link);
         if (made) {
-            memset(g_mem_base + PARAM_ADDR, 0, 0x600);
+            memset(SR_HOST_LINEAR(PARAM_ADDR), 0, 0x600);
             fd_guest_copy(PARAM_ADDR + 0x3c, game, sizeof(game));
             fd_guest_copy(PARAM_ADDR + 0x4c, save, sizeof(save));
             fd_guest_copy(PARAM_ADDR + 0x64, "DATA.BIN", sizeof("DATA.BIN"));
@@ -8910,7 +8992,7 @@ static void test_npdrm_licensee_key(void) {
     expect(sr_syscall(&cpu, NID_NPDRM_SET_LICENSEE_KEY) == 0u, "sceNpDrmSetLicenseeKey returns 0");
     expect(sr_hle_test_npdrm_licensee_key(key) == 1u && key[0] == 0xa0u && key[15] == 0xafu,
            "sceNpDrmSetLicenseeKey records all 16 key bytes");
-    cpu.r[4] = 0x0bfffff8u;
+    cpu.r[4] = (SR_GUEST_RAM_END - 0x8u);
     expect(sr_syscall(&cpu, NID_NPDRM_SET_LICENSEE_KEY) == 0x80550902u &&
                sr_hle_test_npdrm_licensee_key(key) == 1u && key[0] == 0xa0u,
            "an unreadable licensee key is refused and the recorded key is kept");
@@ -9310,7 +9392,7 @@ static void test_console_profile_identity(void) {
     expect(profile_call(PROFILE_NID_ETHER_ADDR, 0u) == PROFILE_ILLEGAL_ADDR &&
                profile_call(PROFILE_NID_OPEN_PSID, 0u) == PROFILE_ILLEGAL_ADDR,
            "NULL outputs answer ILLEGAL_ADDR");
-    uint32_t tail = 0x0c000000u - 4u;
+    uint32_t tail = SR_GUEST_RAM_END - 4u;
     MEM_W32(tail, 0x5a5a5a5au);
     expect(profile_call(PROFILE_NID_ETHER_ADDR, tail) == PROFILE_ILLEGAL_ADDR &&
                profile_call(PROFILE_NID_OPEN_PSID, tail) == PROFILE_ILLEGAL_ADDR &&
@@ -9566,9 +9648,9 @@ static void test_sysreg_virtual_registry(void) {
     long_text[sizeof(long_text) - 1u] = '\0';
     (void)sysreg_open_category(reg, long_text, 1u, &r);
     expect(r == SYSREG_E_NAMETOOLONG, "a category path with no NUL in 256 bytes is refused with ENAMETOOLONG");
-    MEM_W8(0x0bfffffeu, '/');
-    MEM_W8(0x0bffffffu, 'C');
-    expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, reg, 0x0bfffffeu, 1u, SYSREG_OUT, 0u) == SYSREG_E_ILLEGAL_ADDR,
+    MEM_W8((SR_GUEST_RAM_END - 0x2u), '/');
+    MEM_W8((SR_GUEST_RAM_END - 0x1u), 'C');
+    expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, reg, (SR_GUEST_RAM_END - 0x2u), 1u, SYSREG_OUT, 0u) == SYSREG_E_ILLEGAL_ADDR,
            "a category name that runs off guest memory is refused with ILLEGAL_ADDR");
     expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, 0x12345678u, SYSREG_NAME, 1u, SYSREG_OUT, 0u) == SYSREG_E_BAD_HANDLE,
            "sceRegOpenCategory refuses a bad registry handle");
@@ -9850,7 +9932,7 @@ static uint32_t refuse_call(uint32_t nid) {
 }
 
 static void test_named_refusals(void) {
-    enum { NID_NET_ETHER_NTOSTR = 0x89360950u, MAC_ADDR = 0x00241000u, TEXT_ADDR = 0x00241040u };
+    enum { NID_NET_ETHER_NTOSTR = 0x89360950u, MAC_ADDR = FIXTURE_LOW_RAM(0x00241000u), TEXT_ADDR = FIXTURE_LOW_RAM(0x00241040u) };
     static const uint8_t mac[6] = {0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu};
     reset_fixture();
     sr_hle_init();
@@ -9888,7 +9970,7 @@ static void test_named_refusals(void) {
  * The zero fill of the counters after the size word is pinned here as current behaviour only. It is a
  * known divergence: hardware reports non-zero, time-dependent counter values (not cited). */
 #define NID_REFER_SYSTEM_STATUS 0x627e6f3au
-#define SYS_STATUS_BUF          0x00240c00u
+#define SYS_STATUS_BUF          FIXTURE_LOW_RAM(0x00240c00u)
 #define SYS_STATUS_BYTES        0x40u
 #define SYS_STATUS_SENTINEL     0xa5u
 
@@ -9963,7 +10045,7 @@ static void test_ge_edram_addr_translation(void) {
  * source, then restores the default. Covers the copy and its NUL, the short-buffer failure, the unknown-id, null-buffer and
  * zero-length failures (PSPSDK PSP_SYSTEMPARAM_RETVAL_FAIL 0x80110103). */
 #define NID_SYSPARAM_STRING 0x34b78343u
-#define SYSPARAM_STR_OUT    0x00241c00u
+#define SYSPARAM_STR_OUT    FIXTURE_LOW_RAM(0x00241c00u)
 #define SYSPARAM_FAIL_ERR   0x80110103u
 
 static uint32_t sysparam_string(uint32_t id, uint32_t out, uint32_t len) {
@@ -10392,7 +10474,7 @@ static void test_unregistered_batch_profiler_refer_null(void) {
     enum {
         NID_REFER_THREAD_PROFILER = 0x64d4540eu,
         NID_REFER_GLOBAL_PROFILER = 0x8218b4ddu,
-        PROFILER_PROBE = 0x00270050u,
+        PROFILER_PROBE = FIXTURE_LOW_RAM(0x00270050u),
     };
     const uint32_t sentinel = 0xa57c3de1u;
     const uint32_t nids[2] = {NID_REFER_THREAD_PROFILER, NID_REFER_GLOBAL_PROFILER};
@@ -10648,7 +10730,7 @@ static void test_net_core_without_network(void) {
     enum {
         NID_NET_INIT = 0x39af39a6u, NID_NET_TERM = 0x281928a9u,
         NID_NET_LOCAL_ETHER = 0x0bf0a3aeu, NID_ADHOCCTL_GET_PARAMETER = 0xded9d28eu,
-        MAC_ADDR = 0x00281000u, PARAM_ADDR = 0x00281040u, PARAM_SIZE = 0x70u,
+        MAC_ADDR = FIXTURE_LOW_RAM(0x00281000u), PARAM_ADDR = FIXTURE_LOW_RAM(0x00281040u), PARAM_SIZE = 0x70u,
         POOL = 0x20000u,
     };
     extern void sr_hle_test_partition_reset(void);
@@ -15866,7 +15948,7 @@ static void test_volatile_mem_output_preflight(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0u;
     cpu.r[5] = paddr_out;
-    cpu.r[6] = 0x0bfffffeu; /* starts inside the arena; the 4-byte span crosses its end */
+    cpu.r[6] = (SR_GUEST_RAM_END - 0x2u); /* starts inside the arena; the 4-byte span crosses its end */
     uint32_t ret = sr_syscall(&cpu, NID_SCE_KERNEL_VOLATILE_MEM_LOCK);
     expect(ret == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
            "volatile-memory Lock returns illegal-address when its size output is outside guest memory");
@@ -15879,7 +15961,7 @@ static void test_volatile_mem_output_preflight(void) {
     MEM_W32(size_out, sentinel);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0u;
-    cpu.r[5] = 0x0bfffffeu;
+    cpu.r[5] = (SR_GUEST_RAM_END - 0x2u);
     cpu.r[6] = size_out;
     ret = sr_syscall(&cpu, NID_SCE_KERNEL_VOLATILE_MEM_TRY_LOCK);
     expect(ret == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
@@ -15965,10 +16047,18 @@ int sr_osk_input(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int 
 /* 1: the presenter draws the keyboard, so the field is answered by the real in-window overlay
  * (src/rt/osk_overlay.c) that the integration test drives through the HLE path. */
 static int s_osk_overlay_mode;
+/* 1: the host can show no keyboard at all (Linux or macOS with no SDL3 keyboard): the real seam
+ * (osk_text_entry.c, osk_win.c) answers SR_OSK_TEXT_UNAVAILABLE at once, leaving `out` alone. */
+static int s_osk_host_unavailable;
+static int s_osk_unavailable_polls;
 
 int sr_osk_text_entry_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap,
                            uint32_t input_type) {
     if (s_osk_overlay_mode) return sr_osk_overlay_poll(desc, initial, out, cap, input_type);
+    if (s_osk_host_unavailable) {
+        s_osk_unavailable_polls++;
+        return SR_OSK_TEXT_UNAVAILABLE;
+    }
     (void)desc;
     (void)initial;
     (void)input_type;
@@ -15999,6 +16089,8 @@ static void osk_person_reset(void) {
     s_osk_request_open = 0;
     s_osk_person_typing = 0;
     s_osk_native_answer = 1;
+    s_osk_host_unavailable = 0;
+    s_osk_unavailable_polls = 0;
 }
 
 #define OSK_PARAM_ADDR  0x09030000u
@@ -16108,8 +16200,8 @@ static void test_osk_parameter_sizes(void) {
         expect(sr_syscall(&cpu, NID_OSK_INIT) == 0u, "OSK accepts a versioned parameter size");
         sr_hle_test_osk_slot_reset();
     }
-    MEM_W32(0x0bffffc0u, 0x44u);
-    cpu.r[4] = 0x0bffffc0u;
+    MEM_W32((SR_GUEST_RAM_END - 0x40u), 0x44u);
+    cpu.r[4] = (SR_GUEST_RAM_END - 0x40u);
     expect(sr_syscall(&cpu, NID_OSK_INIT) == 0x80110004u,
            "OSK rejects a truncated versioned parameter block");
     sr_hle_test_osk_slot_reset();
@@ -16390,7 +16482,7 @@ static void test_osk_scripted_answer(void) {
     /* A parameter block that is not readable is refused instead of being written into. */
     osk_guest_build(1, 16u, 0u);
     memset(&cpu, 0, sizeof(cpu));
-    cpu.r[4] = 0x0bffffffu;
+    cpu.r[4] = (SR_GUEST_RAM_END - 0x1u);
     expect(sr_syscall(&cpu, k_init) == 0x80110004u,
            "sceUtilityOskInitStart refuses a parameter block outside the guest arena");
 
@@ -16782,8 +16874,8 @@ static void test_netconf_parameter_sizes(void) {
                "netconf accepts a versioned parameter size");
         sr_hle_test_osk_slot_reset();
     }
-    MEM_W32(0x0bffffc0u, 0x44u);
-    expect(utility_call(&cpu, NID_NETCONF_DIALOG_INIT, 0x0bffffc0u) == 0x80110004u,
+    MEM_W32((SR_GUEST_RAM_END - 0x40u), 0x44u);
+    expect(utility_call(&cpu, NID_NETCONF_DIALOG_INIT, (SR_GUEST_RAM_END - 0x40u)) == 0x80110004u,
            "netconf rejects a truncated versioned parameter block");
     sr_hle_test_osk_slot_reset();
 }
@@ -16813,8 +16905,8 @@ static void test_storage_dialog_parameter_sizes(void) {
                    "storage dialog accepts a versioned parameter size");
             sr_hle_test_osk_slot_reset();
         }
-        MEM_W32(0x0bffffc0u, cases[i].valid[0]);
-        expect(utility_call(&cpu, cases[i].nid, 0x0bffffc0u) == 0x80110004u,
+        MEM_W32((SR_GUEST_RAM_END - 0x40u), cases[i].valid[0]);
+        expect(utility_call(&cpu, cases[i].nid, (SR_GUEST_RAM_END - 0x40u)) == 0x80110004u,
                "storage dialog rejects a truncated parameter block");
         sr_hle_test_osk_slot_reset();
     }
@@ -16958,9 +17050,9 @@ static void test_utility_dialog_single_slot(void) {
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
-        /* Gamedata and sharing get no Update here (the gamedata work creates memory-stick
-         * directories; test_game_sharing_dialog_refused covers sharing's): the test reset frees
-         * their slot. */
+        /* Gamedata and sharing get no Update here (test_gamedata_install_declines_and_run_goes_on
+         * covers the gamedata install's, test_game_sharing_dialog_refused sharing's): the test
+         * reset frees their slot. */
         if (init != NID_NETCONF_DIALOG_INIT) {
             sr_hle_test_osk_slot_reset();
             continue;
@@ -17378,8 +17470,8 @@ static void test_msg_dialog_abort_without_update(void) {
  * sharing in any state are UNMEASURED. The dialog keeps the slot and moves on as before: no other
  * InitStart takes the slot, and a dialog that does its work runs to FINISHED, shuts down, and the
  * next InitStart of its type starts from INIT with a cleared result word. Gamedata and sharing get
- * no Update (the gamedata work creates memory-stick directories), so the test reset frees their
- * slot. */
+ * no Update (their own tests cover it: test_gamedata_install_declines_and_run_goes_on,
+ * test_game_sharing_dialog_refused), so the test reset frees their slot. */
 static void test_utility_dialog_refused_cancel(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilitySavedata", NID_SAVEDATA_DIALOG_INIT, NID_SAVEDATA_DIALOG_UPDATE,
@@ -17544,6 +17636,10 @@ static void test_msg_dialog_in_window(void) {
     expect(view->yesno == 1 && view->cursor == 0 && view->error_mode == 0 && view->len == 17 &&
                view->text[0] == 'D' && view->text[16] == '?',
            "the window shows the title's message with Yes and No, the cursor on Yes");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 0x5a5a5a5au,
+           "Cross before the first message frame writes no answer");
+    sr_dialog_ui_drawn(1);
     int left_running = 0;
     for (int frame = 0; frame < 300; frame++)
         if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
@@ -17564,6 +17660,7 @@ static void test_msg_dialog_in_window(void) {
     /* 2. Default No puts the cursor on No, and Circle answers No. */
     msg_ui_block(0x2c4u, 0x110u, "Overwrite?");
     expect(msg_ui_open(&cpu) == 2u && view->cursor == 1, "options 0x110: the cursor starts on No");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
            "Circle answers a yes/no dialog No");
@@ -17572,7 +17669,9 @@ static void test_msg_dialog_in_window(void) {
     /* 3. Option 0x80 on a 708-byte block takes Circle away (PPSSPP-derived, not PSP-measured);
      * a 580-byte block does not carry the rule. */
     msg_ui_block(0x2c4u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the no-cancel V3 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
            "option 0x80 on a V3 block: Circle does not cancel the dialog");
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
@@ -17580,7 +17679,9 @@ static void test_msg_dialog_in_window(void) {
            "the person still answers it with Cross: Yes");
     sr_hle_test_osk_slot_reset();
     msg_ui_block(0x244u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the V2 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "option 0x80 on a V2 block is not that rule: Circle answers No");
     sr_hle_test_osk_slot_reset();
@@ -17664,6 +17765,7 @@ static void test_msg_dialog_in_window(void) {
     expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u &&
                sr_msgdialog_overlay_active() && !sr_savelist_overlay_active(),
            "a savedata InitStart is refused while the message dialog is open, which stays open");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "the person's answer to the first dialog is still taken after the refusals");
@@ -17696,7 +17798,7 @@ static void test_savedata_older_parameter_versions(void) {
             expect(sr_savedata_execute_sized(UTILITY_SAVEDATA_PARAM_ADDR, sizes[i]) == 0u,
                    "savedata modes ignore pointers outside the declared parameter version");
         }
-        const uint32_t edge = 0x0c000000u - sizes[i];
+        const uint32_t edge = SR_GUEST_RAM_END - sizes[i];
         utility_param_block(edge, sizes[i]);
         MEM_W32(edge, sizes[i]);
         MEM_W32(edge + 0x30u, UTILITY_SAVEDATA_MODE_GETSIZE);
@@ -17734,8 +17836,7 @@ static void test_utility_dialog_status_sequence(void) {
     sr_hle_test_osk_slot_reset();
 
     /* Update during INIT is refused and moves nothing: the next GetStatus still reports INIT,
-     * and RUNNING follows without an Update. (The test reset frees the slot afterwards; the
-     * gamedata work would create memory-stick directories.) */
+     * and RUNNING follows without an Update. (The test reset frees the slot afterwards.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -17876,7 +17977,7 @@ static void test_utility_dialog_frame_driven_status(void) {
 
     /* Start-up: INIT for every poll in the InitStart's frame, RUNNING after its vblank with no
      * poll in between, so the next Update is accepted. (The gamedata and sharing Updates are not
-     * made: the gamedata work would create memory-stick directories.) */
+     * made here: their own tests cover them.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -18335,8 +18436,8 @@ static int getsize_guest_bytes_are(uint32_t addr, const char expected[8]) {
 }
 
 static void getsize_param(uint32_t mode, const char *save) {
-    memset(g_mem_base + GETSIZE_PARAM_ADDR, 0, 0x600u);
-    memset(g_mem_base + GETSIZE_INFO_ADDR, 0, 0x300u);
+    memset(SR_HOST_LINEAR(GETSIZE_PARAM_ADDR), 0, 0x600u);
+    memset(SR_HOST_LINEAR(GETSIZE_INFO_ADDR), 0, 0x300u);
     fd_guest_copy(GETSIZE_PARAM_ADDR + 0x3cu, "NKGETSIZE", sizeof("NKGETSIZE"));
     fd_guest_copy(GETSIZE_PARAM_ADDR + 0x4cu, save, strlen(save) + 1u);
     MEM_W32(GETSIZE_PARAM_ADDR + 0x30u, mode);
@@ -18418,7 +18519,7 @@ static void test_savedata_getsize_free_space(void) {
         getsize_entry(GETSIZE_SECURE_ADDR, 0x2000u, "DATA.BIN");
         MEM_W32(GETSIZE_INFO_ADDR + 0u, 1u);
         MEM_W32(GETSIZE_INFO_ADDR + 8u, GETSIZE_SECURE_ADDR);
-        memset(g_mem_base + GETSIZE_INFO_ADDR + 16u, 0xA5, SAVEDATA_GETSIZE_OUT_BYTES);
+        memset(SR_HOST_LINEAR(GETSIZE_INFO_ADDR + 16u), 0xA5, SAVEDATA_GETSIZE_OUT_BYTES);
         expect(sr_savedata_execute(GETSIZE_PARAM_ADDR) == 0x80110327u &&
                    MEM_R32(GETSIZE_INFO_ADDR + 16u) == 0x8000u &&
                    MEM_R32(GETSIZE_INFO_ADDR + 36u) == 0u,
@@ -18465,7 +18566,7 @@ static void test_savedata_getsize_free_space(void) {
         getsize_entry(GETSIZE_SECURE_ADDR, 0x20000u, "DATA.BIN");
         MEM_W32(GETSIZE_INFO_ADDR + 0u, 1u);
         MEM_W32(GETSIZE_INFO_ADDR + 8u, GETSIZE_SECURE_ADDR);
-        memset(g_mem_base + GETSIZE_INFO_ADDR + 16u, 0xA5, SAVEDATA_GETSIZE_OUT_BYTES);
+        memset(SR_HOST_LINEAR(GETSIZE_INFO_ADDR + 16u), 0xA5, SAVEDATA_GETSIZE_OUT_BYTES);
         expect(sr_savedata_execute(GETSIZE_PARAM_ADDR) == 0x80110327u &&
                    getsize_guest_bytes_are(GETSIZE_INFO_ADDR + 28u, "64 KB\0\xA5\xA5"),
                "GETSIZE on a missing save reports RW_NO_DATA and writes freeString through its NUL only");
@@ -18508,7 +18609,7 @@ static void test_savedata_getsize_free_space(void) {
                    kb == 0x100000u && memcmp(free_text, "1 GB\0\0\0\0", 8u) == 0,
                "GETSIZE on 1 GiB free reports 0x8000 sectors, 0x100000 KB and \"1 GB\" as the PSP did");
         getsize_param(8u, "_GameData0");
-        memset(g_mem_base + GETSIZE_MSFREE_ADDR, 0, 20u);
+        memset(SR_HOST_LINEAR(GETSIZE_MSFREE_ADDR), 0, 20u);
         uint32_t sizes_rc = sr_savedata_execute(GETSIZE_PARAM_ADDR);
         expect(sizes_rc == 0u && MEM_R32(GETSIZE_MSFREE_ADDR + 0u) == sector_size &&
                    MEM_R32(GETSIZE_MSFREE_ADDR + 4u) == sectors &&
@@ -18680,8 +18781,8 @@ static int sdt_kept_copies(const char *dir, const char *member) {
 }
 
 static void sdt_param(uint32_t mode, const char *game, const char *save, const char *file) {
-    memset(g_mem_base + SDT_PARAM, 0, 0x600u);
-    memset(g_mem_base + SDT_BUF, 0, 0x100u);
+    memset(SR_HOST_LINEAR(SDT_PARAM), 0, 0x600u);
+    memset(SR_HOST_LINEAR(SDT_BUF), 0, 0x100u);
     MEM_W32(SDT_PARAM, 0x600u);
     fd_guest_copy(SDT_PARAM + 0x3cu, game, strlen(game) + 1u);
     fd_guest_copy(SDT_PARAM + 0x4cu, save, strlen(save) + 1u);
@@ -18693,7 +18794,7 @@ static void sdt_param(uint32_t mode, const char *game, const char *save, const c
 
 static void sdt_list(uint32_t mode, uint32_t focus, const char *save, const char *const *names) {
     sdt_param(mode, "NKLIST", save, "DATA.BIN");
-    memset(g_mem_base + SDT_NAMES, 0, 0x400u);
+    memset(SR_HOST_LINEAR(SDT_NAMES), 0, 0x400u);
     MEM_W32(SDT_PARAM + 0x5c8u, focus);
     if (names) {
         for (uint32_t i = 0; names[i]; i++)
@@ -18892,7 +18993,7 @@ static void test_savedata_list_selection(void) {
     {
         static const char *const want[] = { "", "EXTRA", "SLOT1", "SLOT3", "SLOT4" };
         sdt_list(11u /* LIST */, 0u, "", NULL);
-        memset(g_mem_base + SDT_IDENT, 0, 72u * 8u);
+        memset(SR_HOST_LINEAR(SDT_IDENT), 0, 72u * 8u);
         MEM_W32(SDT_IDLIST + 0u, 8u);
         MEM_W32(SDT_IDLIST + 4u, 0u);
         MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
@@ -18933,6 +19034,7 @@ static uint32_t sd_ui_frame(CpuState *cpu, uint32_t pad) {
     s_osk_test_pulse = pad;
     sr_ctrl_sample();
     (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    if (s_test_dialog_host && sr_dialog_ui_active()) sr_dialog_ui_drawn(1);
     return utility_status(cpu, NID_SAVEDATA_DIALOG_STATUS);
 }
 
@@ -19076,6 +19178,388 @@ static void test_savedata_list_in_window(void) {
     sr_hle_test_osk_slot_reset();
     sdt_root_end(root, old);
 }
+
+static int dialog_draw_fail_pause_busy_reason(void) {
+    return sr_dialog_ui_active() ? SR_PAUSE_REFUSED_DIALOG : 0;
+}
+
+static void dialog_draw_fail_clear_pause(void) {
+    s_pause_requested = 0;
+    s_pause_source = (SrPauseSource)0;
+}
+
+/* ---- undrawable utility dialogs must not hold the pad or refuse the pause (#3507) ------------
+ * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
+ * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
+ * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
+ * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * CANCEL for a save list),
+ * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
+static void test_dialog_draw_failure_releases_pad_and_pause(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_draw_fail";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    static const SrPauseHost pause_host = {
+        .busy_reason = dialog_draw_fail_pause_busy_reason,
+    };
+    char *old = sdt_root_begin(root);
+    char slot1[600];
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_osk_test_pulse = 0u;
+    s_test_gui_on = 1;
+    s_test_gui_buttons = 0u;
+    s_test_gui_pulse = 0u;
+    sr_sched_pause_host = &pause_host;
+    dialog_draw_fail_clear_pause();
+    snprintf(slot1, sizeof(slot1), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "draw-fail test: synthetic saves planted");
+
+    /* 1. Message dialog (V3 block with option 0x80 no-cancel and default No = 0x190):
+     * while open it holds the pad and refuses pause; a failed draw releases both at once and
+     * finishes the dialog with its default button (No = 2) on the following Updates. */
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x190u, "Cannot cancel me.");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_msgdialog_overlay_active(),
+           "draw-fail: no-cancel message dialog opens and stays RUNNING");
+    sr_dialog_ui_drawn(1);
+    expect(sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
+           "draw-fail: a successful draw keeps the message dialog open");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: while open the dialog holds the pad");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "draw-fail: while open the dialog refuses pause");
+
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_msgdialog_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail: failed draw abandons the open message dialog and latches draw_failed");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "draw-fail: pause is accepted once the undrawable message dialog is abandoned");
+    dialog_draw_fail_clear_pause();
+    sr_ctrl_sample();
+    expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+           "draw-fail: pad reaches the title again after message dialog draw failure");
+    s_test_gui_buttons = 0u;
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u,
+           "draw-fail: next Update writes the default button (No = 2) to buttonPressed");
+    expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           "draw-fail: following Update finishes the message dialog with result 0");
+    /* Slot ownership (#1386) stays intact until ShutdownStart -> NONE. */
+    utility_savedata_block();
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u,
+           "draw-fail: utility slot stays owned by message dialog until shutdown");
+    expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 0u,
+           "draw-fail: message dialog shuts down cleanly to NONE");
+    sr_hle_test_osk_slot_reset();
+
+    /* Later message dialog in the same run answers at once even though host is still 1. */
+    msg_ui_block(0x2c4u, 0x10u, "Second question?");
+    expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
+               msg_ui_frame(&cpu, 0u) == 3u,
+           "draw-fail: later cancellable question returns No even if Yes is its default");
+    sr_hle_test_osk_slot_reset();
+
+    /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
+     * while open it holds the pad and refuses pause; a failed draw releases both at once, cancels
+     * the list without deleting anything, and later list dialogs answer at once. */
+    sr_dialog_ui_reset_draw_failed();
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_savelist_overlay_active(),
+           "draw-fail: LISTDELETE list opens and stays RUNNING");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+               osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: LISTDELETE enters confirm prompt while holding the pad");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "draw-fail: while save list is open pause is refused");
+
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail: failed draw abandons the open save list and latches draw_failed");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "draw-fail: pause is accepted once the undrawable save list is abandoned");
+    dialog_draw_fail_clear_pause();
+    sr_ctrl_sample();
+    expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+           "draw-fail: pad reaches the title again after save list draw failure");
+    s_test_gui_buttons = 0u;
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "draw-fail: abandoned LISTDELETE finishes CANCELLED (result 1) and deletes nothing");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u,
+           "draw-fail: savedata dialog shuts down cleanly to NONE");
+    sr_hle_test_osk_slot_reset();
+
+    /* Later LISTLOAD in the same run runs at once (focus row) without opening an overlay. */
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && !strcmp(sdt_loaded(), "ONE") &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "draw-fail: later LISTLOAD answers at once without opening an overlay");
+    sr_hle_test_osk_slot_reset();
+
+    /* 3. Blind-delete regression (#3507): a keyboard burst (Select, Left, Select) queued before
+     * any confirmation frame is presented must not transition LISTDELETE to CHOSEN; an injected
+     * draw failure must still abandon the list, finish CANCELLED (result 1), and leave the save
+     * intact on disk. */
+    sr_dialog_ui_reset_draw_failed();
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_savelist_overlay_active(),
+           "draw-fail blind-delete: LISTDELETE opens");
+    sr_dialog_ui_drawn(1); /* presents OPEN only, before entering CONFIRM */
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    expect(sr_savelist_overlay_active() &&
+               sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+               sr_savelist_overlay_view()->confirm.cursor == 1,
+           "draw-fail blind-delete: queued Select/Left/Select before confirm frame does not commit Yes");
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail blind-delete: draw failure abandons the unconfirmed LISTDELETE");
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "draw-fail blind-delete: LISTDELETE finishes CANCELLED (result 1) and the synthetic save survives");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u,
+           "draw-fail blind-delete: savedata dialog shuts down cleanly to NONE");
+
+    sr_dialog_ui_reset_draw_failed();
+    dialog_draw_fail_clear_pause();
+    sr_sched_pause_host = NULL;
+    s_test_gui_on = 0;
+    s_test_gui_buttons = 0u;
+    s_test_gui_pulse = 0u;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+int gui_dialog_render_test_start(const NkUiTextBackend *text);
+void gui_dialog_render_test_keys(void);
+void gui_dialog_render_test_stop(void);
+void ace_ui_test_scrim_only(int enabled);
+void sdl3vk_dialog_test_fail_submit(void);
+
+static void dialog_render_key(SDL_Keycode key) {
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.key = key;
+    ev.key.scancode = SDL_GetScancodeFromKey(key, NULL);
+    expect(SDL_PushEvent(&ev), "renderer dialog: key queued");
+}
+
+static void dialog_render_drain_keys(void) {
+    expect(sdl3vk_poll(), "renderer dialog: poll the live window");
+    gui_dialog_render_test_keys();
+}
+
+/* Fixed metrics keep the test independent of font files. Supply a real coverage
+ * bitmap so the Vulkan backend has glyph quads to record. */
+static int s_msg_render_enqueue_return;
+static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
+                                 NkUiGlyphBitmap *out) {
+    static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
+    (void)user;
+    (void)font;
+    (void)px;
+    if (s_msg_render_enqueue_return) {
+        s_msg_render_enqueue_return = 0;
+        dialog_render_key(SDLK_RETURN);
+    }
+    if (glyph == ' ') return false;
+    *out = (NkUiGlyphBitmap){
+        .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
+    };
+    return true;
+}
+
+/* A text engine that can rasterise the question mark alone (#3507 review): the confirmation
+ * draws one glyph of its question and none of the save's title or the Yes and No labels. */
+static bool dialog_render_raster_question_mark(void *user, int font, int px, uint32_t glyph,
+                                               NkUiGlyphBitmap *out) {
+    if (glyph != '?') return false;
+    return dialog_render_raster(user, font, px, glyph, out);
+}
+
+/* Use the actual queue and present path, including input polled by the first present and
+ * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
+static int test_message_dialog_renderer(const char *which) {
+    static uint32_t pixels[480u * 272u];
+    const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
+    const int truncated = strcmp(which, "msg-truncated") == 0;
+    const int complete = strcmp(which, "msg-success") == 0;
+    if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
+    if (!sdl3vk_init("Synthetic message dialog")) {
+        fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x10u, truncated ? "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nHidden question?"
+                                           : "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
+           "renderer message: a default-Yes question opens");
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    s_msg_render_enqueue_return = complete;
+    expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    if (complete) {
+        expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
+        dialog_render_drain_keys();
+        expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
+                   msg_ui_pressed() == 0x5a5a5a5au,
+               "renderer message: keys queued before and during the first complete present are discarded");
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    } else {
+        gui_dialog_render_test_keys();
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer message: an unreadable question is abandoned");
+        expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer message: unreadable question releases the pad");
+    }
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == (complete ? 1u : 2u) &&
+               msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           complete ? "renderer message: a fresh Return after the full present answers Yes"
+                    : "renderer message: the unreadable question returns No like Circle");
+    sr_hle_test_osk_slot_reset();
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
+/* Real SDL queue -> GUI -> Ace UI/Vulkan -> present_common -> utility Update.
+ * All cases begin with the destructive answer queued before its confirmation. */
+static int test_dialog_renderer(const char *which) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_renderer";
+    static const char *const listed[] = { "SLOT1", NULL };
+    static uint32_t pixels[480u * 272u];
+    const int scrim_only = strcmp(which, "scrim-only") == 0;
+    const int no_glyphs = strcmp(which, "no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "partial-glyphs") == 0;
+    const int terminal_present = strcmp(which, "terminal-present") == 0;
+    const int terminal_submit = strcmp(which, "terminal-submit") == 0;
+    const int terminal = terminal_present || terminal_submit;
+    const int recover = strcmp(which, "recover") == 0;
+    const int deletes = recover || strcmp(which, "success") == 0;
+    if (!scrim_only && !no_glyphs && !partial_glyphs && !terminal && !deletes) return 2;
+    if (!sdl3vk_init("Synthetic utility dialog")) {
+        fprintf(stderr, "SKIP dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    char *old = sdt_root_begin(root);
+    char slot[600], data[5];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000),
+           "renderer dialog: synthetic save planted");
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(),
+           "renderer dialog: LISTDELETE opens");
+    /* Poll once to claim keyboard text before sending events. */
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_key(SDLK_LEFT);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    const SaveListOverlay *list = sr_savelist_overlay_view();
+    expect(list->status == SAVELIST_OVERLAY_CONFIRM && list->confirm.cursor == 1 &&
+               nk_platform_file_exists(slot),
+           "renderer dialog: queued burst leaves the unseen question on No");
+    expect(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG,
+           "renderer dialog: open confirmation owns pause");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u, "renderer dialog: open confirmation owns the pad");
+
+    ace_ui_test_scrim_only(scrim_only);
+    if (recover) sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_DATE_KHR);
+    if (terminal_present) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+    if (terminal_submit) sdl3vk_dialog_test_fail_submit();
+    expect(sdl3vk_present_rgba(pixels) == (terminal || recover ? -1 : 1),
+           "renderer dialog: real presenter reports the requested case");
+    expect(sdl3vk_renderer_terminal() == terminal, "renderer dialog: renderer terminal verdict");
+
+    /* The events are dispatched after present as in the game window. */
+    dialog_render_key(SDLK_LEFT);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    if (recover) {
+        const int retrying = list->status == SAVELIST_OVERLAY_CONFIRM &&
+                             list->confirm.cursor == 1 && !sr_dialog_ui_draw_failed();
+        const uint32_t status = sd_ui_frame(&cpu, 0u);
+        expect(retrying && status == 2u && nk_platform_file_exists(slot),
+               "renderer dialog: failed present cannot acknowledge or commit and stays retryable");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer dialog: retry presents the question");
+        dialog_render_key(SDLK_LEFT);
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    }
+    if (!deletes) {
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer dialog: losing the confirmation abandons the dialog");
+        expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
+               "renderer dialog: pause reports the renderer stop after terminal loss");
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer dialog: abandoned confirmation gives the pad back");
+    }
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u,
+           "renderer dialog: following Updates finish");
+    expect(MEM_R32(SDT_PARAM + 0x1cu) == (deletes ? 0u : 1u) &&
+               (deletes ? !nk_platform_file_exists(slot)
+                        : sdt_read(slot, data, sizeof(data)) && !strcmp(data, "ONE")),
+           deletes ? "renderer dialog: presented confirmation permits deletion"
+                   : "renderer dialog: cancelled confirmation preserves the save on disk");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+#endif
 
 /* ---- the list acts on what it showed (#3389): the block the game rewrites, and the cancels ------
  * The list stays open while the game runs, so a choice is carried out from the list as it was
@@ -19321,7 +19805,7 @@ static void test_savedata_listing_times(void) {
     expect(planted, "three dated saves can be planted, out of name order");
 
     sdt_param(11u /* LIST */, "NKTIME", "", "");
-    memset(g_mem_base + SDT_IDENT, 0, 72u * 4u);
+    memset(SR_HOST_LINEAR(SDT_IDENT), 0, 72u * 4u);
     MEM_W32(SDT_IDLIST + 0u, 4u);
     MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
     MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
@@ -19341,8 +19825,8 @@ static void test_savedata_listing_times(void) {
            "the second row carries its own PARAM.SFO time");
 
     sdt_param(12u /* FILES */, "NKTIME", "SLOTA", "");
-    memset(g_mem_base + SDT_FILES, 0, 80u * 8u);
-    memset(g_mem_base + SDT_FILELIST, 0, 36u);
+    memset(SR_HOST_LINEAR(SDT_FILES), 0, 80u * 8u);
+    memset(SR_HOST_LINEAR(SDT_FILELIST), 0, 36u);
     MEM_W32(SDT_FILELIST + 4u, 4u);              /* maxNormal */
     MEM_W32(SDT_FILELIST + 28u, SDT_FILES);      /* normal entries */
     MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
@@ -19437,7 +19921,7 @@ static void test_savedata_listing_time_extremes(void) {
         for (size_t i = 0; i < sizeof(list_cases) / sizeof(list_cases[0]); i++) {
             sr_savedata_test_mtime("PARAM.SFO", list_cases[i].when);
             sdt_param(11u /* LIST */, "NKEDGE", "", "");
-            memset(g_mem_base + SDT_IDENT, 0xa5, 72u);
+            memset(SR_HOST_LINEAR(SDT_IDENT), 0xa5, 72u);
             MEM_W32(SDT_IDLIST + 0u, 1u);
             MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
             MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
@@ -19457,8 +19941,8 @@ static void test_savedata_listing_time_extremes(void) {
         for (size_t i = 0; i < sizeof(file_times) / sizeof(file_times[0]); i++) {
             sr_savedata_test_mtime("DATA.BIN", file_times[i]);
             sdt_param(12u /* FILES */, "NKEDGE", "SLOT", "");
-            memset(g_mem_base + SDT_FILES, 0xa5, 80u);
-            memset(g_mem_base + SDT_FILELIST, 0, 36u);
+            memset(SR_HOST_LINEAR(SDT_FILES), 0xa5, 80u);
+            memset(SR_HOST_LINEAR(SDT_FILELIST), 0, 36u);
             MEM_W32(SDT_FILELIST + 4u, 1u);              /* maxNormal */
             MEM_W32(SDT_FILELIST + 28u, SDT_FILES);      /* normal entries */
             MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
@@ -19536,7 +20020,7 @@ static void test_savedata_encrypted_save_refused(void) {
     static const uint32_t loads[] = { 2u /* LOAD */, 15u /* READDATASECURE */, 16u /* READDATA */ };
     for (size_t i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
         sdt_param(loads[i], "NKSECURE", "SLOT", "DATA.BIN");
-        memset(g_mem_base + SDT_BUF, 0xee, 0x100u);
+        memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
         MEM_W32(SDT_PARAM + 0x7cu, 0x1234u);
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110306u && MEM_R8(SDT_BUF) == 0xeeu &&
                    MEM_R32(SDT_PARAM + 0x7cu) == 0x1234u,
@@ -19571,7 +20055,7 @@ static void test_savedata_encrypted_save_refused(void) {
                    sdt_write(sfo, "\0PSFtorn", 8u),
                "a save with a truncated PARAM.SFO can be planted");
         sdt_param(2u, "NKDAMAGED", "SLOT", "DATA.BIN");
-        memset(g_mem_base + SDT_BUF, 0xee, 0x100u);
+        memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110306u && MEM_R8(SDT_BUF) == 0xeeu,
                "a load beside an unreadable PARAM.SFO is refused and writes nothing");
         sdt_param(3u, "NKDAMAGED", "SLOT", "DATA.BIN");
@@ -19595,8 +20079,8 @@ static void test_savedata_encrypted_save_refused(void) {
  * three result counts preset to 0x7f so a written zero shows. */
 static uint32_t sdt_files(const char *game, const char *save) {
     sdt_param(12u /* FILES */, game, save, "");
-    memset(g_mem_base + SDT_FILES, 0, 80u * 4u);
-    memset(g_mem_base + SDT_FILELIST, 0, 36u);
+    memset(SR_HOST_LINEAR(SDT_FILES), 0, 80u * 4u);
+    memset(SR_HOST_LINEAR(SDT_FILELIST), 0, 36u);
     MEM_W32(SDT_FILELIST + 0u, 4u);              /* maxSecure */
     MEM_W32(SDT_FILELIST + 4u, 4u);              /* maxNormal */
     MEM_W32(SDT_FILELIST + 8u, 4u);              /* maxSystem */
@@ -19628,7 +20112,7 @@ static int sdt_files_untouched(void) {
  * dataSize preset to 0x40, so a write to either shows. */
 static uint32_t sdt_run(uint32_t mode, const char *game, const char *save) {
     sdt_param(mode, game, save, "DATA.BIN");
-    memset(g_mem_base + SDT_BUF, 0xee, 0x100u);
+    memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
     MEM_W32(SDT_PARAM + 0x7cu, 0x40u);
     return sr_savedata_execute(SDT_PARAM);
 }
@@ -19637,7 +20121,7 @@ static uint32_t sdt_run(uint32_t mode, const char *game, const char *save) {
 static uint32_t sdt_run_listload(const char *save) {
     const char *const names[] = { save, NULL };
     sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", names);
-    memset(g_mem_base + SDT_BUF, 0xee, 0x100u);
+    memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
     MEM_W32(SDT_PARAM + 0x7cu, 0x40u);
     return sr_savedata_execute(SDT_PARAM);
 }
@@ -19818,7 +20302,7 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
             if (i == 0) {
                 expect(sdt_files("NKWHOLE", "SLOT") == 0u, "FILES of a whole save succeeds");
                 expect(sdt_run(2u /* LOAD */, "NKWHOLE", "SLOT") == 0u &&
-                           !memcmp(g_mem_base + SDT_BUF, "WHOLE", 5u) &&
+                           !memcmp(SR_HOST_LINEAR(SDT_BUF), "WHOLE", 5u) &&
                            MEM_R32(SDT_PARAM + 0x7cu) == 5u,
                        "LOAD of a whole save reads its data");
             }
@@ -20112,12 +20596,12 @@ static void test_savedata_nested_outputs(void) {
     sr_hle_test_register_iofilemgr();
     expect(sdt_plant(root, "NKNESTSLOT", "DATA.BIN", "DATA"), "a save can be planted");
     sdt_param(11u /* LIST */, "NKNEST", "", "");
-    MEM_W32(SDT_PARAM + 0x5f4u, 0x0bfffffcu);
+    MEM_W32(SDT_PARAM + 0x5f4u, (SR_GUEST_RAM_END - 0x4u));
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110328u, "LIST refuses an idList block past the arena");
     sdt_param(11u, "NKNEST", "", "");
     MEM_W32(SDT_IDLIST + 0u, 5u);
     MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
-    MEM_W32(SDT_IDLIST + 8u, 0x0bffffd0u);
+    MEM_W32(SDT_IDLIST + 8u, (SR_GUEST_RAM_END - 0x30u));
     MEM_W32(SDT_PARAM + 0x5f4u, SDT_IDLIST);
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110328u && MEM_R32(SDT_IDLIST + 4u) == 0xdeadbeefu,
            "LIST refuses an entry array it cannot write, before writing resultCount");
@@ -20125,10 +20609,10 @@ static void test_savedata_nested_outputs(void) {
     expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_IDLIST + 4u) == 0u,
            "a LIST that writes no entry does not need an entry array");
     sdt_param(12u /* FILES */, "NKNEST", "SLOT", "");
-    MEM_W32(SDT_PARAM + 0x5f8u, 0x0bfffff0u);
+    MEM_W32(SDT_PARAM + 0x5f8u, (SR_GUEST_RAM_END - 0x10u));
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110328u, "FILES refuses a fileList block past the arena");
     sdt_param(8u /* SIZES */, "NKNEST", "SLOT", "");
-    MEM_W32(SDT_PARAM + 0x5d0u, 0x0bfffff8u);
+    MEM_W32(SDT_PARAM + 0x5d0u, (SR_GUEST_RAM_END - 0x8u));
     expect(sr_savedata_execute(SDT_PARAM) == 0x801103c8u, "SIZES refuses an msFree block past the arena");
     sdt_param(23u, "NKNEST", "SLOT", "");
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110300u, "an unknown savedata mode is refused, not a success");
@@ -20145,7 +20629,7 @@ extern void sr_savedata_test_dir_read_error(const char *leaf, int listing, int a
 
 static uint32_t sdt_list_rows(uint32_t max) {
     sdt_param(11u /* LIST */, "NKRDERR", "", "");
-    memset(g_mem_base + SDT_IDENT, 0x5a, 72u * 4u);
+    memset(SR_HOST_LINEAR(SDT_IDENT), 0x5a, 72u * 4u);
     MEM_W32(SDT_IDLIST + 0u, max);
     MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
     MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
@@ -20156,7 +20640,7 @@ static uint32_t sdt_list_rows(uint32_t max) {
 /* SIZES of NKRDERRSLOT1 through msData, its used-space words preset to 0x5a. */
 static uint32_t sdt_sizes_slot1(void) {
     sdt_param(8u /* SIZES */, "NKRDERR", "", "");
-    memset(g_mem_base + SDT_BLOBS, 0x5a, 64u);
+    memset(SR_HOST_LINEAR(SDT_BLOBS), 0x5a, 64u);
     fd_guest_copy(SDT_BLOBS + 0u, "NKRDERR", 8u);
     fd_guest_copy(SDT_BLOBS + 16u, "SLOT1", 6u);
     MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
@@ -20266,7 +20750,7 @@ static void test_savedata_directory_read_error(void) {
  * guest memory is never partly read or written, and the keyboard ends CANCELLED rather than
  * CHANGED. What a PSP does with such a block is not captured, so the CANCELLED answer is the
  * fail-closed choice, not a measurement. */
-#define OSK_RAM_END         0x0c000000u
+#define OSK_RAM_END         SR_GUEST_RAM_END
 #define OSK_CANARY          0xdeadbeefu
 static void osk_run_malformed(CpuState *cpu, const char *what) {
     char msg[256];
@@ -20364,13 +20848,15 @@ static void test_osk_nested_ranges(void) {
  * and sharing have no capture of their own (PSPAutotests utility/dialog measures message and
  * savedata, #363 the OSK); each refuses Update and ShutdownStart at NONE and a repeated
  * ShutdownStart, as every measured type does. Their refusals during INIT and RUNNING are
- * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install never
- * reaches FINISHED: its first Update while RUNNING stops the run by name
- * (test_gamedata_install_update_stops_by_name, #3387). */
+ * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install runs to
+ * FINISHED again: it declines the install it cannot perform and finishes CANCELLED, writing
+ * nothing to the Memory Stick (test_gamedata_install_declines_and_run_goes_on, #3387). */
 static void test_utility_dialog_wrong_states_unmeasured_types(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilityNetconf", NID_NETCONF_DIALOG_INIT, NID_NETCONF_DIALOG_UPDATE,
           NID_NETCONF_DIALOG_STATUS, NID_NETCONF_DIALOG_SHUTDOWN },
+        { "sceUtilityGamedataInstall", NID_GAMEDATA_DIALOG_INIT, NID_GAMEDATA_DIALOG_UPDATE,
+          NID_GAMEDATA_DIALOG_STATUS, NID_GAMEDATA_DIALOG_SHUTDOWN },
         { "sceUtilityGameSharing", NID_SHARING_DIALOG_INIT, NID_SHARING_DIALOG_UPDATE,
           NID_SHARING_DIALOG_STATUS, NID_SHARING_DIALOG_SHUTDOWN },
     };
@@ -20692,7 +21178,7 @@ static void selftest_park_on_scheduler(void) {
 static TCB *fixture_thread(uint32_t uid, int state, int priority);
 
 static void reset_fixture(void) {
-    memset(g_mem_base, 0, 0x0c000000u);
+    memset(g_mem_base, 0, SR_GUEST_ARENA_SIZE);
     sr_display_test_reset();
     memset(s_tcb, 0, sizeof(s_tcb));
     memset(&s_cpu_store, 0, sizeof(s_cpu_store));
@@ -21363,7 +21849,7 @@ static void test_audio_output_telemetry_counts_guest_frames(void) {
  * or scheduler-time changes. It is HOST_TESTED, not PSP_HARDWARE evidence. */
 static void test_audio_regular_contract_safety(void) {
     enum {
-        MONO_EDGE = 0x0bffff80u,  /* exactly 64 mono frames fit in the arena */
+        MONO_EDGE = (SR_GUEST_RAM_END - 0x80u),  /* exactly 64 mono frames fit in the arena */
         STEREO_BUF = 0x08a00000u, /* 64 stereo frames, well inside the arena */
     };
     CpuState cpu;
@@ -23110,16 +23596,16 @@ static uint64_t selftest_guest_u64(uint32_t addr) {
  * repeated observations must agree without changing that timeline. */
 static void test_time_domains_are_coherent(void) {
     enum {
-        SYS_OUT = 0x00200000u,
-        TICK_OUT = 0x00200010u,
-        TV_OUT = 0x00200020u,
-        TZ_OUT = 0x00200030u,
-        DATE_EXPLICIT = 0x00200100u,
-        DATE_LOCAL = 0x00200120u,
-        DATE_TICK_EXPLICIT = 0x00200140u,
-        DATE_TICK_LOCAL = 0x00200150u,
-        BAD_U64 = 0x0bfffffcu,
-        BAD_DATE = 0x0bfffff4u,
+        SYS_OUT = FIXTURE_LOW_RAM(0x00200000u),
+        TICK_OUT = FIXTURE_LOW_RAM(0x00200010u),
+        TV_OUT = FIXTURE_LOW_RAM(0x00200020u),
+        TZ_OUT = FIXTURE_LOW_RAM(0x00200030u),
+        DATE_EXPLICIT = FIXTURE_LOW_RAM(0x00200100u),
+        DATE_LOCAL = FIXTURE_LOW_RAM(0x00200120u),
+        DATE_TICK_EXPLICIT = FIXTURE_LOW_RAM(0x00200140u),
+        DATE_TICK_LOCAL = FIXTURE_LOW_RAM(0x00200150u),
+        BAD_U64 = (SR_GUEST_RAM_END - 0x4u),
+        BAD_DATE = (SR_GUEST_RAM_END - 0xcu),
     };
     reset_fixture();
     sr_hle_init();
@@ -23215,9 +23701,9 @@ static void test_time_domains_are_coherent(void) {
  * positions.  The GE VBLANK bit shares the same rational frame phase, including
  * the interval just beyond the old integer-16667-us rollover. */
 static void test_kernel_import_sweep_sysclock_conversion(void) {
-    const uint32_t clock = 0x00270010u;
-    const uint32_t low_out = 0x00270020u;
-    const uint32_t high_out = 0x00270024u;
+    const uint32_t clock = FIXTURE_LOW_RAM(0x00270010u);
+    const uint32_t low_out = FIXTURE_LOW_RAM(0x00270020u);
+    const uint32_t high_out = FIXTURE_LOW_RAM(0x00270024u);
     reset_fixture();
     sr_hle_init();
     MEM_W32(clock, 0x89abcdefu);
@@ -23247,7 +23733,7 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
     MEM_W32(low_out, sentinel);
     MEM_W32(high_out, sentinel);
     memset(&cpu, 0, sizeof(cpu));
-    cpu.r[4] = 0x0bfffffcu; /* 8-byte input crosses the guest-memory boundary */
+    cpu.r[4] = (SR_GUEST_RAM_END - 0x4u); /* 8-byte input crosses the guest-memory boundary */
     cpu.r[5] = low_out;
     cpu.r[6] = high_out;
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u &&
@@ -23365,8 +23851,8 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
 static void test_unregistered_batch_sysclock_wide(void) {
     enum {
         NID_SYS_CLOCK_TO_USEC_WIDE = 0xe1619d7cu,
-        WIDE_LOW_OUT = 0x00270030u,
-        WIDE_HIGH_OUT = 0x00270034u,
+        WIDE_LOW_OUT = FIXTURE_LOW_RAM(0x00270030u),
+        WIDE_HIGH_OUT = FIXTURE_LOW_RAM(0x00270034u),
     };
     const uint32_t sentinel = 0xa57c3de1u;
     reset_fixture();
@@ -23493,9 +23979,9 @@ static void test_kernel_usec_sysclock_conversions(void) {
     enum {
         NID_USEC_TO_SYSCLOCK = 0x110dec9au,
         NID_USEC_TO_SYSCLOCK_WIDE = 0xc8cd158cu,
-        CLOCK = 0x00270050u,
-        LOW_OUT = 0x00270060u,
-        HIGH_OUT = 0x00270064u,
+        CLOCK = FIXTURE_LOW_RAM(0x00270050u),
+        LOW_OUT = FIXTURE_LOW_RAM(0x00270060u),
+        HIGH_OUT = FIXTURE_LOW_RAM(0x00270064u),
     };
     static const uint32_t values[] = {0u, 1u, 999999u, 0xffffffffu};
     reset_fixture();
@@ -23539,7 +24025,7 @@ static void test_kernel_usec_sysclock_conversions(void) {
     /* An 8-byte span that starts inside RAM and runs past its end is not writable. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = values[1];
-    cpu.r[5] = 0x0bfffffcu;
+    cpu.r[5] = (SR_GUEST_RAM_END - 0x4u);
     expect(sr_syscall(&cpu, NID_USEC_TO_SYSCLOCK) == 0x800200d3u,
            "sceKernelUSec2SysClock rejects an unwritable clock span");
 }
@@ -23658,7 +24144,7 @@ static void test_psp_measured_power_battery_20261024(void) {
  * literal number and also pins that the handlers read no argument register.) Every leg goes
  * through sr_syscall, the production dispatch of the production registration. */
 static void test_pinned_handlers_1814_1815_1816(void) {
-    enum { CLOCK = 0x00270080u, GARBAGE = 0xa57c3de1u };
+    enum { CLOCK = FIXTURE_LOW_RAM(0x00270080u), GARBAGE = 0xa57c3de1u };
     CpuState cpu;
     uint32_t i;
 
@@ -23879,7 +24365,7 @@ enum {
     RTCT_NID_GET_TICK = 0x6ff40accu, RTCT_NID_SET_TICK = 0x7ed29e40u,
     RTCT_NID_GET_TIME_T = 0x27c4594cu, RTCT_NID_ADD_YEARS = 0x42842c77u,
     RTCT_NID_RESOLUTION = 0xc41c2853u,
-    RTCT_DATE = 0x00200300u, RTCT_SRC = 0x00200320u, RTCT_DST = 0x00200330u, RTCT_OUT = 0x00200340u,
+    RTCT_DATE = FIXTURE_LOW_RAM(0x00200300u), RTCT_SRC = FIXTURE_LOW_RAM(0x00200320u), RTCT_DST = FIXTURE_LOW_RAM(0x00200330u), RTCT_OUT = FIXTURE_LOW_RAM(0x00200340u),
 };
 
 static void rtct_date(uint16_t y, uint16_t mo, uint16_t d, uint16_t h, uint16_t mi, uint16_t sec,
@@ -24366,8 +24852,8 @@ static void test_psp_measured_safe_scalar_rtc_20261117(void) {
 static void test_psp_measured_rtc_time64_20261024(void) {
     enum {
         NID_RTC_GET_TIME64 = 0xe1c93e47u,
-        DATE = 0x00200200u,
-        TIME_OUT = 0x00200210u,
+        DATE = FIXTURE_LOW_RAM(0x00200200u),
+        TIME_OUT = FIXTURE_LOW_RAM(0x00200210u),
     };
     static const struct {
         uint16_t year, month, day, hour, minute, second;
@@ -24707,7 +25193,7 @@ static void test_unregistered_batch_ctrl_sampling_getter(void) {
     enum {
         NID_CTRL_GET_SAMPLING_MODE = 0xda6b76a1u,
         NID_CTRL_SET_SAMPLING_MODE = 0x1f4011e6u,
-        CTRL_MODE_OUT = 0x00270040u,
+        CTRL_MODE_OUT = FIXTURE_LOW_RAM(0x00270040u),
     };
     reset_fixture();
     sr_hle_init();
@@ -24750,7 +25236,7 @@ static void test_ctrl_sampling_mode_cycle_matrix(void) {
         NID_CTRL_SET_SAMPLING_MODE = 0x1f4011e6u,
         NID_CTRL_GET_SAMPLING_CYCLE = 0x02baad91u,
         NID_CTRL_SET_SAMPLING_CYCLE = 0x6a2774f3u,
-        CTRL_SAMPLING_OUT = 0x00270040u,
+        CTRL_SAMPLING_OUT = FIXTURE_LOW_RAM(0x00270040u),
     };
     static const uint32_t refused_cycles[] = { 1u, 333u, 4444u, 5554u, 20001u, 0xffffffffu };
     reset_fixture();
@@ -24939,7 +25425,7 @@ static void test_rtc_epoch_is_fixed_in_a_deterministic_run(void) {
  * issue #80 (system time and RTC advance ~1 us/us over a 1 ms delay; the
  * display counter does not move inside the window). */
 static void test_delay_advances_unified_timeline(void) {
-    enum { SYS_OUT = 0x00200000u, TICK_OUT = 0x00200010u };
+    enum { SYS_OUT = FIXTURE_LOW_RAM(0x00200000u), TICK_OUT = FIXTURE_LOW_RAM(0x00200010u) };
     reset_fixture();
     sr_hle_init();
     sr_hle_test_reset_rtc_epoch();   /* re-anchor the RTC epoch at our timeline */
@@ -25055,9 +25541,9 @@ static void test_display_frame_per_sec_float_return(void) {
  * arithmetic.expected, rtc.expected). */
 static void test_rtc_conversion_errors_and_full_range(void) {
     enum {
-        DATE = 0x00200200u,
-        TICK_OUT = 0x00200210u,
-        FT_OUT = 0x00200220u,
+        DATE = FIXTURE_LOW_RAM(0x00200200u),
+        TICK_OUT = FIXTURE_LOW_RAM(0x00200210u),
+        FT_OUT = FIXTURE_LOW_RAM(0x00200220u),
     };
     reset_fixture();
     sr_hle_init();
@@ -25163,13 +25649,13 @@ static void test_rtc_conversion_errors_and_full_range(void) {
  * boundary, not a claimed firmware equivalence. */
 static void test_rtc_pointer_validation_and_measured_conversions(void) {
     enum {
-        DATE_A = 0x00200400u,
-        DATE_B = 0x00200420u,
-        TICK_A = 0x00200440u,
-        TICK_B = 0x00200448u,
-        FT_OUT = 0x00200450u,
-        BAD_DATE = 0x0bfffff4u, /* 16-byte datetime span crosses the arena end */
-        BAD_U64 = 0x0bfffffcu,  /* 8-byte tick span crosses the arena end */
+        DATE_A = FIXTURE_LOW_RAM(0x00200400u),
+        DATE_B = FIXTURE_LOW_RAM(0x00200420u),
+        TICK_A = FIXTURE_LOW_RAM(0x00200440u),
+        TICK_B = FIXTURE_LOW_RAM(0x00200448u),
+        FT_OUT = FIXTURE_LOW_RAM(0x00200450u),
+        BAD_DATE = (SR_GUEST_RAM_END - 0xcu), /* 16-byte datetime span crosses the arena end */
+        BAD_U64 = (SR_GUEST_RAM_END - 0x4u),  /* 8-byte tick span crosses the arena end */
     };
     const uint64_t tick_2012 = 63483721935000500ull; /* 2012-09-20 07:12:15.500 */
     reset_fixture();
@@ -25452,13 +25938,13 @@ static void test_rtc_pointer_validation_and_measured_conversions(void) {
  * DAYLIGHTSAVINGS daylight, which give a local offset of local_minutes. */
 static void rtc_expect_profile(int32_t zone, uint32_t daylight, int64_t local_minutes, const char *setting) {
     enum {
-        DATE_LOCAL = 0x00200500u,
-        DATE_EXPLICIT = 0x00200520u,
-        TICK_LOCAL = 0x00200540u,
-        TICK_EXPLICIT = 0x00200548u,
-        TICK_IN = 0x00200550u,
-        TICK_OUT = 0x00200558u,
-        TZ_OUT = 0x00200560u,
+        DATE_LOCAL = FIXTURE_LOW_RAM(0x00200500u),
+        DATE_EXPLICIT = FIXTURE_LOW_RAM(0x00200520u),
+        TICK_LOCAL = FIXTURE_LOW_RAM(0x00200540u),
+        TICK_EXPLICIT = FIXTURE_LOW_RAM(0x00200548u),
+        TICK_IN = FIXTURE_LOW_RAM(0x00200550u),
+        TICK_OUT = FIXTURE_LOW_RAM(0x00200558u),
+        TZ_OUT = FIXTURE_LOW_RAM(0x00200560u),
     };
     const uint64_t tick_2012 = 63483721935000500ull; /* 2012-09-20 07:12:15.500 UTC */
     const uint64_t local_2012 = tick_2012 + (uint64_t)(local_minutes * 60000000ll);
@@ -25511,7 +25997,7 @@ static void rtc_expect_profile(int32_t zone, uint32_t daylight, int64_t local_mi
  * sceReg moves local time at once. Production dispatch only; nothing is
  * flushed, so the build-scoped overlay file stays absent. */
 static void test_rtc_rfc2822_local(void) {
-    const uint32_t nid = 0x7de6711bu, tick = 0x00200210u, out = 0x00200300u;
+    const uint32_t nid = 0x7de6711bu, tick = FIXTURE_LOW_RAM(0x00200210u), out = FIXTURE_LOW_RAM(0x00200300u);
     CpuState cpu = {0};
     uint32_t rc, reg, cat;
     reset_fixture(); sr_hle_init(); sysreg_scratch_clean(); sysreg_restart();
@@ -25728,9 +26214,9 @@ static void test_unix_time_to_filetime_ticks(void) {
  * arithmetic on the same microsecond timeline. */
 static void test_bulk_clock_reads_are_side_effect_free(void) {
     enum {
-        TICK_OUT = 0x00200300u,
-        TV_OUT = 0x00200310u,
-        TZ_OUT = 0x00200320u,
+        TICK_OUT = FIXTURE_LOW_RAM(0x00200300u),
+        TV_OUT = FIXTURE_LOW_RAM(0x00200310u),
+        TZ_OUT = FIXTURE_LOW_RAM(0x00200320u),
     };
     reset_fixture();
     sr_hle_init();
@@ -26626,7 +27112,7 @@ static int hle_archive_dir_has(CpuState *cpu, uint32_t dir_fd,
         memset(cpu, 0, sizeof(*cpu));
         cpu->r[4] = dir_fd; cpu->r[5] = entry;
         if (sr_hle_test_io_dread(cpu) != 1u) break;
-        const char *name = (const char *)(g_mem_base + entry + 0x58u);
+        const char *name = (const char *)SR_HOST_LINEAR(entry + 0x58u);
         if (strcmp(name, first) == 0) found_first = 1;
         if (strcmp(name, second) == 0) found_second = 1;
     }
@@ -26655,7 +27141,7 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     static const uint32_t data_addr = 0x09106000u;
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = data_addr; cpu.r[6] = 64u;
     expect(sr_hle_test_io_read(&cpu) == 12u, "an archive member read returns its full size");
-    expect(memcmp((const uint8_t *)(g_mem_base + data_addr), "archive-only", 12u) == 0,
+    expect(memcmp(SR_HOST_LINEAR(data_addr), "archive-only", 12u) == 0,
            "archive bytes match the source-owned fixture");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = 3u; cpu.r[6] = SEEK_SET;
     expect(sr_hle_test_io_lseek32(&cpu) == 3u, "archive member seek uses logical file offsets");
@@ -26667,12 +27153,12 @@ static void test_direct_xb_read_precedence_and_listing(void) {
      * position kept. It used to test the unclamped count and refuse the first read. */
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = 3u; cpu.r[6] = SEEK_SET;
     expect(sr_hle_test_io_lseek32(&cpu) == 3u, "archive member seeks back to 3");
-    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = 0x0bfffff0u; cpu.r[6] = 0x10000u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = (SR_GUEST_RAM_END - 0x10u); cpu.r[6] = 0x10000u;
     expect(sr_hle_test_io_read(&cpu) == 9u,
            "a long archive read whose clamped bytes fit guest memory returns them");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = 3u; cpu.r[6] = SEEK_SET;
     expect(sr_hle_test_io_lseek32(&cpu) == 3u, "archive member seeks back to 3 again");
-    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = 0x0bfffffcu; cpu.r[6] = 64u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = (SR_GUEST_RAM_END - 0x4u); cpu.r[6] = 64u;
     expect(sr_hle_test_io_read(&cpu) == 0x80010016u,
            "an archive read whose clamped bytes leave guest memory is 0x80010016");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = data_addr; cpu.r[6] = 64u;
@@ -26687,7 +27173,7 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     expect(fd >= 3u && fd < 64u, "a loose override opens for an archive member path");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd; cpu.r[5] = data_addr; cpu.r[6] = 64u;
     expect(sr_hle_test_io_read(&cpu) == 14u &&
-               memcmp((const uint8_t *)(g_mem_base + data_addr), "loose-override", 14u) == 0,
+               memcmp(SR_HOST_LINEAR(data_addr), "loose-override", 14u) == 0,
            "a loose file overrides archive bytes");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd;
     expect(sr_hle_test_io_close(&cpu) == 0u, "the loose override descriptor closes");
@@ -27292,7 +27778,7 @@ static int hle_archive_route_file_matches(const char *path, const char *expected
     cpu.r[6] = 64u;
     uint32_t content_size = sr_hle_test_io_read(&cpu);
     int content_matches = content_size == strlen(expected) &&
-        memcmp((const uint8_t *)(g_mem_base + content_addr), expected,
+        memcmp(SR_HOST_LINEAR(content_addr), expected,
                strlen(expected)) == 0;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = fd;
@@ -27986,7 +28472,7 @@ static void test_disc_route_serves_archive_and_loose_content_in_one_namespace(vo
     static const uint32_t data_addr = 0x09106000u;
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = loose_fd; cpu.r[5] = data_addr; cpu.r[6] = 64u;
     expect(sr_hle_test_io_read(&cpu) == 10u &&
-           memcmp((const uint8_t *)(g_mem_base + data_addr), "first-root", 10u) == 0,
+           memcmp(SR_HOST_LINEAR(data_addr), "first-root", 10u) == 0,
            "the lower-precedence-number root wins duplicate guest-file keys");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = loose_fd;
     expect(sr_hle_test_io_close(&cpu) == 0u, "the configured loose descriptor closes");
@@ -27997,7 +28483,7 @@ static void test_disc_route_serves_archive_and_loose_content_in_one_namespace(vo
            "the second declared root also resolves through HLE");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = second_fd; cpu.r[5] = data_addr; cpu.r[6] = 64u;
     expect(sr_hle_test_io_read(&cpu) == 11u &&
-           memcmp((const uint8_t *)(g_mem_base + data_addr), "second-only", 11u) == 0,
+           memcmp(SR_HOST_LINEAR(data_addr), "second-only", 11u) == 0,
            "unique files from later roots remain available");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = second_fd;
     expect(sr_hle_test_io_close(&cpu) == 0u, "the second-root descriptor closes");
@@ -29080,7 +29566,7 @@ static void test_dispatch_suspend_resume_nid_semantics(void) {
 #define NID_CNW_WAIT_THREAD_END_CB  0x840e8133u
 
 #define CNW_ERR      0x800201a7u   /* SCE_KERNEL_ERROR_CAN_NOT_WAIT */
-#define CNW_NAMEBUF  0x00250000u
+#define CNW_NAMEBUF  FIXTURE_LOW_RAM(0x00250000u)
 
 /* Put the caller on a fixture thread and disable ONE of the two states. When
  * intr_off is 0 the CPU stays interrupt-enabled and only dispatch is suspended,
@@ -29409,8 +29895,8 @@ static void test_can_not_wait_semantics(void) {
 #define NID_WSV_SIGNAL_SEMA      0x3f53e640u
 #define NID_WSV_CREATE_CALLBACK  0xe81caf8fu
 #define NID_WSV_NOTIFY_CALLBACK  0xc11ba8c4u
-#define WSV_NAMEBUF              0x00250100u
-#define WSV_TIMEOUT_PTR          0x00250200u
+#define WSV_NAMEBUF              FIXTURE_LOW_RAM(0x00250100u)
+#define WSV_TIMEOUT_PTR          FIXTURE_LOW_RAM(0x00250200u)
 #define WSV_TIMEOUT_US           500000u
 #define WSV_ILLEGAL_COUNT        0x800201bdu   /* SCE_KERNEL_ERROR_ILLEGAL_COUNT */
 #define WSV_UNKNOWN_SEMID        0x80020199u   /* SCE_KERNEL_ERROR_UNKNOWN_SEMID */
@@ -29571,7 +30057,7 @@ static void test_sema_hardware_codes(void) {
  * docs/HARDWARE_ORACLE.md): LwMutex return codes and workarea
  * writes. The workarea lives at a fixed guest address; the fixture thread is the
  * owner, and "another owner" is simulated by writing a foreign uid. */
-#define B1_LW_WORKAREA 0x00250300u
+#define B1_LW_WORKAREA FIXTURE_LOW_RAM(0x00250300u)
 #define NID_B1_CREATE_LWMUTEX 0x19cff145u
 #define NID_B1_DELETE_LWMUTEX 0x60107536u
 #define NID_B1_LOCK_LWMUTEX   0xbea46419u
@@ -29584,8 +30070,8 @@ static void test_sema_hardware_codes(void) {
  * numWaitThreads(52). Covers the live count, a genuinely blocked waiter, the unknown-UID
  * and bad-pointer codes, and a small caller size word. */
 #define NID_RSS_REFER_SEMA 0xbc6febc5u
-#define RSS_INFO           0x00250a00u
-#define RSS_NAME           0x00250a80u
+#define RSS_INFO           FIXTURE_LOW_RAM(0x00250a00u)
+#define RSS_NAME           FIXTURE_LOW_RAM(0x00250a80u)
 #define RSS_UNKNOWN_UID    0x0badf00du
 #define RSS_BAD_PTR        0xfffffff0u
 #define RSS_ILLEGAL_ADDR   0x80000103u   /* SCE_KERNEL_ERROR_ILLEGAL_ADDR */
@@ -29893,7 +30379,7 @@ static void test_trylock600_cells(void) {
 #define NID_B1_SET_EVF    0x1fb15a32u
 #define NID_B1_POLL_EVF   0x30fd48f0u
 #define NID_B1_REFER_EVF  0xa66b0120u
-#define B1_EVF_INFO       0x00250400u
+#define B1_EVF_INFO       FIXTURE_LOW_RAM(0x00250400u)
 
 static void test_evf_hardware_codes(void) {
     (void)wsv_begin();
@@ -30157,7 +30643,7 @@ static void test_wait_sema_count_validation(void) {
  * consume a count that was never available, or leave a ghost waiter that a later
  * signal would be absorbed by.
  * ------------------------------------------------------------------------- */
-#define SLC_TIMEOUT_PTR   0x00250300u
+#define SLC_TIMEOUT_PTR   FIXTURE_LOW_RAM(0x00250300u)
 #define SLC_TIMEOUT_US    1000u
 #define SLC_WAIT_TIMEOUT  0x800201a8u   /* SCE_KERNEL_ERROR_WAIT_TIMEOUT */
 
@@ -30341,10 +30827,10 @@ static void test_expired_timed_object_waits_enter_strict_priority(void) {
  * non-satisfaction wake. The waiter runs on its own coroutine exactly like the
  * strict-priority fixture above; the main fixture thread plays the canceller.
  * ------------------------------------------------------------------------- */
-#define WCR_NAMEBUF     0x00250500u
-#define WCR_NUMWAIT     0x00250540u
-#define WCR_EVF_OUT     0x00250544u
-#define WCR_T0_DECOY    0x00250548u
+#define WCR_NAMEBUF     FIXTURE_LOW_RAM(0x00250500u)
+#define WCR_NUMWAIT     FIXTURE_LOW_RAM(0x00250540u)
+#define WCR_EVF_OUT     FIXTURE_LOW_RAM(0x00250544u)
+#define WCR_T0_DECOY    FIXTURE_LOW_RAM(0x00250548u)
 #define WCR_WAIT_CANCEL 0x800201a9u
 #define WCR_WAIT_RELEASE 0x800201aau
 #define NID_WCR_CANCEL_SEMA     0x8ffdf9a2u
@@ -30921,7 +31407,7 @@ static void test_terminate_from_interrupt_handler(void) {
  * a 100 ms wait signalled 30 ms in reads about 70 ms back, as ReceiveMbx and LockLwMutex
  * already do. MUTANT: drop sema_write_timeout_left after the hand-over -- WaitSema leaves
  * the caller's 100000 and WaitSemaCB the 100000 it wrote before blocking. */
-#define RV_TIMEOUT_PTR 0x00244f00u
+#define RV_TIMEOUT_PTR FIXTURE_LOW_RAM(0x00244f00u)
 static void test_sema_timed_wait_writes_time_left(void) {
     for (int cb = 0; cb <= 1; cb++) {
         const char *k = cb ? "WaitSemaCB" : "WaitSema";
@@ -31094,7 +31580,7 @@ static void test_lwmutex_delete_schedules_released_waiter(int waiter_priority) {
  * wait is not marked callback-capable. */
 #define RV_CB_ENTRY 0x089b8000u
 #define NID_RV_DELETE_CALLBACK 0xedba5844u
-#define RV_CB_NAME  0x00244e00u
+#define RV_CB_NAME  FIXTURE_LOW_RAM(0x00244e00u)
 static unsigned s_rv_cb_calls;
 static void rv_cb_count_fn(CpuState *cpu) { s_rv_cb_calls++; cpu->r[2] = 0u; }
 static uint32_t rv_make_pending_callback(TCB *owner) {
@@ -31213,11 +31699,11 @@ static void test_lock_lwmutex_cb_overflow_after_callback(void) {
 #define NID_EVT_POLL_SEMA     0x58b1f937u
 #define NID_EVT_REFER_SEMA    0xbc6febc5u
 #define NID_EVT_REFER_LW_ID   0x4c145944u
-#define EVT_NAME              0x00250800u
-#define EVT_OUT               0x00250840u
-#define EVT_TMO               0x00250844u
-#define EVT_INFO              0x00250880u
-#define EVT_LW_WA             0x00250900u
+#define EVT_NAME              FIXTURE_LOW_RAM(0x00250800u)
+#define EVT_OUT               FIXTURE_LOW_RAM(0x00250840u)
+#define EVT_TMO               FIXTURE_LOW_RAM(0x00250844u)
+#define EVT_INFO              FIXTURE_LOW_RAM(0x00250880u)
+#define EVT_LW_WA             FIXTURE_LOW_RAM(0x00250900u)
 #define EVT_UNKNOWN_EVFID     0x8002019au
 #define EVT_LW_NOT_FOUND      0x800201cau
 #define EVT_LW_FAILED_TO_OWN  0x800201c4u
@@ -31659,10 +32145,10 @@ static void test_evf_typed_uids_and_delete(void) {
  * single-wait rejection, LwMutex handoff/timeout, msgpipe modes, dormant
  * threads and waitType. Each cell enters through the production NID.
  * ------------------------------------------------------------------------- */
-#define B23_LW_WA       0x00250600u
-#define B23_LW_TIMEOUT  0x00250640u
-#define B23_EVF_OUT     0x00250680u
-#define B23_EVF_TMO     0x00250684u
+#define B23_LW_WA       FIXTURE_LOW_RAM(0x00250600u)
+#define B23_LW_TIMEOUT  FIXTURE_LOW_RAM(0x00250640u)
+#define B23_EVF_OUT     FIXTURE_LOW_RAM(0x00250680u)
+#define B23_EVF_TMO     FIXTURE_LOW_RAM(0x00250684u)
 #define B23_MPP_NAME    0x08030000u
 #define B23_MPP_BUF     0x08010000u
 #define B23_MPP_OUT     0x08020000u
@@ -32154,8 +32640,8 @@ static void test_b23_second_round(void) {
 #define FPL_NO_MEMORY_ERR     0x80020190u
 /* UNMEASURED: a blocking allocate outside a thread keeps its pre-measurement code. */
 #define FPL_UNMEASURED_NO_SPACE_ERR 0x800200d9u
-#define FPL_NAMEBUF           0x00240900u
-#define FPL_OUTPTR            0x00240940u
+#define FPL_NAMEBUF           FIXTURE_LOW_RAM(0x00240900u)
+#define FPL_OUTPTR            FIXTURE_LOW_RAM(0x00240940u)
 #define FPL_SENTINEL          0xfeedfaceu
 #define FPL_BSIZE             0x100u
 #define FPL_NBLOCKS           0x10
@@ -32173,8 +32659,8 @@ static void test_b23_second_round(void) {
  * (pspautotests tests/threads/vpl/try.expected; the 16th allocation of PSP-HLE-KERNEL-STATUS-002
  * on the PSP-3000). */
 #define VPL_NO_SPACE_ERR      0x80020190u
-#define VPL_INFO              0x00240a00u
-#define VPL_OUTPTR            0x00240a80u
+#define VPL_INFO              FIXTURE_LOW_RAM(0x00240a00u)
+#define VPL_OUTPTR            FIXTURE_LOW_RAM(0x00240a80u)
 #define NID_TLSPL_CREATE      0x8daff657u
 #define NID_TLSPL_DELETE      0x32bf938eu
 #define NID_TLSPL_FREE        0x4a719fb2u
@@ -32183,9 +32669,9 @@ static void test_b23_second_round(void) {
 #define TLSPL_BAD_ID_ERR      0x800200d3u
 #define TLSPL_SIZE_ERR        0x800201bcu
 #define TLSPL_BUSY_ERR        0x800201a8u
-#define TLSPL_NAMEBUF         0x00240b00u
-#define TLSPL_INFO            0x00240b40u
-#define TLSPL_OPTIONS         0x00240bc0u
+#define TLSPL_NAMEBUF         FIXTURE_LOW_RAM(0x00240b00u)
+#define TLSPL_INFO            FIXTURE_LOW_RAM(0x00240b40u)
+#define TLSPL_OPTIONS         FIXTURE_LOW_RAM(0x00240bc0u)
 #define NID_MBX_CREATE        0x8125221du
 #define NID_MBX_DELETE        0x86255adau
 #define NID_MBX_SEND          0xe9b3061eu
@@ -32199,12 +32685,12 @@ static void test_b23_second_round(void) {
 #define MBX_WAIT_TIMEOUT_ERR  0x800201a8u
 #define MBX_WAIT_CANCEL_ERR   0x800201a9u
 #define MBX_WAIT_DELETE_ERR   0x800201b5u
-#define MBX_NAMEBUF           0x00241100u
-#define MBX_MSG_BASE          0x00241200u
-#define MBX_OUTPTR            0x00241300u
-#define MBX_TIMEOUT_PTR       0x00241304u
-#define MBX_NUMWAIT_PTR       0x00241308u
-#define MBX_INFO              0x00241400u
+#define MBX_NAMEBUF           FIXTURE_LOW_RAM(0x00241100u)
+#define MBX_MSG_BASE          FIXTURE_LOW_RAM(0x00241200u)
+#define MBX_OUTPTR            FIXTURE_LOW_RAM(0x00241300u)
+#define MBX_TIMEOUT_PTR       FIXTURE_LOW_RAM(0x00241304u)
+#define MBX_NUMWAIT_PTR       FIXTURE_LOW_RAM(0x00241308u)
+#define MBX_INFO              FIXTURE_LOW_RAM(0x00241400u)
 #define MBX_PRIORITY_ATTR     0x400u
 
 /* Fresh FPL_NBLOCKS x FPL_BSIZE pool. Returns 0 on arrangement failure. */
@@ -32237,8 +32723,8 @@ static uint32_t fpl_call(uint32_t nid, uint32_t uid, uint32_t outptr) {
  * fresh pool, freeBlocks after allocations and a free, a caller size of 40 (bytes 40..55 kept),
  * a caller size of 0, the unknown-UID code and a null info pointer. */
 #define NID_RFS_REFER_FPL  0xd8199e4cu
-#define RFS_INFO           0x00241a00u
-#define RFS_NAME           0x00241a80u
+#define RFS_INFO           FIXTURE_LOW_RAM(0x00241a00u)
+#define RFS_NAME           FIXTURE_LOW_RAM(0x00241a80u)
 #define RFS_UNKNOWN_UID    0x0badf00du
 #define RFS_ILLEGAL_ADDR   0x80000103u   /* SCE_KERNEL_ERROR_ILLEGAL_ADDR */
 
@@ -32515,7 +33001,7 @@ static void test_atrac_context_abi(void) {
     expect(short_ret == ATRAC_ERROR_SIZE_TOO_SMALL,
            "sceAtracSetData rejects a null or short buffer");
     cpu.r[4] = ids[0];
-    cpu.r[5] = 0x0bfffffeu;
+    cpu.r[5] = (SR_GUEST_RAM_END - 0x2u);
     cpu.r[6] = 44;
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA) == ATRAC_ERROR_SIZE_TOO_SMALL,
            "sceAtracSetData rejects a guest span that crosses the arena boundary");
@@ -33142,8 +33628,8 @@ void sr_hle_test_register_mpeg_create_handlers(void);
 #define NID_MPI_FINISH  0x874624d6u
 #define NID_MPI_CREATE  0xd8c5f121u
 #define NID_MPI_DELETE  0x606a4649u
-#define MPI_DESC        0x00258000u   /* SceMpeg word */
-#define MPI_DATA        0x00260000u   /* 0x10000-byte context buffer */
+#define MPI_DESC        FIXTURE_LOW_RAM(0x00258000u)   /* SceMpeg word */
+#define MPI_DATA        FIXTURE_LOW_RAM(0x00260000u)   /* 0x10000-byte context buffer */
 
 static void mpi_create_args(CpuState *c) {
     memset(c, 0, sizeof *c);
@@ -34034,7 +34520,7 @@ static uint32_t sysclib_snprintf(uint32_t dst, uint32_t size, uint32_t fmt) {
 
 static void test_sysclib_snprintf(void) {
     const uint32_t fmt = 0x08301000u, dst = 0x08302000u, str = 0x08303000u;
-    const uint32_t stack = 0x08304000u, last = 0x0bffffffu;
+    const uint32_t stack = 0x08304000u, last = (SR_GUEST_RAM_END - 0x1u);
     const uint32_t stopped = 0x80020002u;  /* selftest return for a named stop */
     reset_fixture();
     sr_hle_init();
@@ -34181,9 +34667,9 @@ static void test_refer_thread_status(void) {
     s_cpu->r[5] = THREAD_INFO;
     expect(sr_syscall(s_cpu, NID_REFER_THREAD_STATUS) == TEST_UNKNOWN_THID,
            "ReferThreadStatus reports an unknown thread UID");
-    MEM_W32(0x0bfffff0u, (uint32_t)sizeof(SrThreadInfo));
+    MEM_W32((SR_GUEST_RAM_END - 0x10u), (uint32_t)sizeof(SrThreadInfo));
     s_cpu->r[4] = uid;
-    s_cpu->r[5] = 0x0bfffff0u;
+    s_cpu->r[5] = (SR_GUEST_RAM_END - 0x10u);
     expect(sr_syscall(s_cpu, NID_REFER_THREAD_STATUS) == TEST_ILLEGAL_ADDR,
            "ReferThreadStatus validates the complete output structure span");
 
@@ -34257,7 +34743,7 @@ static void test_refer_thread_status(void) {
 
     /* Exactly 104 bytes fit. The newer 108-byte write must check the whole span
      * before modifying the prefix. The legacy write fits despite the request. */
-    const uint32_t end_buffer = 0x0c000000u - (uint32_t)sizeof(legacy);
+    const uint32_t end_buffer = SR_GUEST_RAM_END - (uint32_t)sizeof(legacy);
     memset(expected, 0xa5, sizeof(legacy));
     fixture_wr32(expected, (uint32_t)sizeof(extended));
     memcpy((void *)SR_HOST(end_buffer), expected, sizeof(legacy));
@@ -34288,9 +34774,9 @@ extern uint32_t sr_hle_test_refer_callback_status(CpuState *s);
 static void test_refer_run_and_callback_status_check_their_span(void) {
     enum {
         RUN_INFO = 0x08302000u,
-        RUN_EDGE = 0x0bffffe0u,      /* 0x20 mapped bytes: the 0x2c-byte record overruns */
+        RUN_EDGE = (SR_GUEST_RAM_END - 0x20u),      /* 0x20 mapped bytes: the 0x2c-byte record overruns */
         CB_INFO = 0x08302100u,
-        CB_EDGE = 0x0bffffe0u,       /* 0x20 mapped bytes: the 56-byte record overruns */
+        CB_EDGE = (SR_GUEST_RAM_END - 0x20u),       /* 0x20 mapped bytes: the 56-byte record overruns */
         CB_NAME = 0x08302200u,
         TEST_ILLEGAL_ADDR = 0x80000103u,
     };
@@ -34330,7 +34816,7 @@ static void test_refer_run_and_callback_status_check_their_span(void) {
            "ReferCallbackStatus answers ILLEGAL_ADDR for a record that runs off guest memory");
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = cb;
-    cpu.r[5] = 0x0c000000u;
+    cpu.r[5] = SR_GUEST_RAM_END;
     expect(sr_hle_test_refer_callback_status(&cpu) == TEST_ILLEGAL_ADDR,
            "ReferCallbackStatus answers ILLEGAL_ADDR for an unmapped info pointer");
     (void)b1_call(0xedba5844u, cb, 0u, 0u, 0u);
@@ -34394,7 +34880,7 @@ static void test_cancel_wakeup_and_run_status_unknown_thread(void) {
            "ReferThreadRunStatus answers UNKNOWN_THID for an unknown UID with a null output");
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = 0x7fffffffu;
-    cpu.r[5] = 0x0c000000u;          /* unmapped */
+    cpu.r[5] = SR_GUEST_RAM_END;          /* unmapped */
     expect(sr_hle_test_refer_thread_run_status(&cpu) == TEST_UNKNOWN_THID,
            "ReferThreadRunStatus checks the UID before an unwritable output pointer");
     memset(&cpu, 0, sizeof cpu);
@@ -34410,7 +34896,7 @@ static void test_cancel_wakeup_and_run_status_unknown_thread(void) {
            "ReferThreadRunStatus with a known thread and a null output still answers 0");
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = other->uid;
-    cpu.r[5] = 0x0c000000u;
+    cpu.r[5] = SR_GUEST_RAM_END;
     expect(sr_hle_test_refer_thread_run_status(&cpu) == 0x80000103u,
            "ReferThreadRunStatus with a known thread and an unwritable output is ILLEGAL_ADDR");
     (void)self;
@@ -36767,9 +37253,9 @@ static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
 /* Guest scratch well inside RAM, and a base whose 16-byte first sample fits the
  * arena exactly so that a second sample must cross the end. */
 #define CTRL_OK_BUF   0x08a00000u
-#define CTRL_TAIL_BUF 0x0bfffff0u
-/* phys(0xfffffff0) is past the arena, so sample 0 is dropped -- but every later
- * sample address wraps uint32_t down into guest 0x00000000.., which IS in range. */
+#define CTRL_TAIL_BUF (SR_GUEST_RAM_END - 0x10u)
+/* Sample 0 is past the arena. Later sample addresses wrap to zero, which
+ * is backed only in the desktop flat map. */
 #define CTRL_WRAP_BUF 0xfffffff0u
 #define CTRL_WRAP_LANDING 0x00000000u
 #define CTRL_WRAP_LANDING_BYTES 0x400u
@@ -37162,8 +37648,11 @@ static void test_ctrl_read_buffer_contract(void) {
         ctrl_log[0] = '\0';
         if (ctrl_capturing) hle_data_stderr_capture_end(ctrl_capture, ctrl_saved_fd, ctrl_log, sizeof(ctrl_log));
         expect(ctrl_rc == 0u, "a span crossing the end of the guest arena reports nothing written");
-        expect(ctrl_capturing && strstr(ctrl_log, "HLE: PPSSPP-derived, not PSP-measured: sceCtrlReadBufferPositive "
-                                                  "into 0x0bfffff0") != NULL,
+        char diagnostic[128];
+        snprintf(diagnostic, sizeof(diagnostic),
+                 "HLE: PPSSPP-derived, not PSP-measured: sceCtrlReadBufferPositive into 0x%08x",
+                 CTRL_TAIL_BUF);
+        expect(ctrl_capturing && strstr(ctrl_log, diagnostic) != NULL,
                "a read into an unwritable span logs its PPSSPP-derived label");
     }
     expect(ctrl_guest_all(CTRL_TAIL_BUF, CTRL_SAMPLE_BYTES, 0xa5a5a5a5u),
@@ -37172,12 +37661,22 @@ static void test_ctrl_read_buffer_contract(void) {
     /* --- span whose element addresses wrap uint32_t ------------------------ */
     ctrl_drain(&cpu);
     ctrl_tick(63u);
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* Every wrapped sample address is in the unmapped page below scratchpad.
+     * A scalar access there would hit sr_oor rather than writing a sentinel. */
+    const unsigned long oor_before = s_oor_calls;
+#else
     ctrl_fill_guest(CTRL_WRAP_LANDING, CTRL_WRAP_LANDING_BYTES, 0x5a5a5a5au);
+#endif
     expect(ctrl_dispatch(&cpu, CTRL_WRAP_BUF, 64u) == 0u,
            "a base past the arena reports nothing written even when later elements wrap into it");
+#ifdef SR_LITE_COMPACT_MEMORY
+    expect(s_oor_calls == oor_before, "wrapped sample addresses cause no unmapped guest access");
+#else
     expect(ctrl_guest_all(CTRL_WRAP_LANDING, CTRL_WRAP_LANDING_BYTES, 0x5a5a5a5au),
            "wrapped sample addresses do not scribble over unrelated guest memory");
     ctrl_fill_guest(CTRL_WRAP_LANDING, CTRL_WRAP_LANDING_BYTES, 0u);
+#endif
 
     ctrl_env("1", "", "", "");
     ctrl_drain(&cpu);
@@ -37190,7 +37689,7 @@ static void test_ctrl_read_buffer_contract(void) {
  * a press, a held button, a release, two transitions inside one read, the return count, and a null
  * latch pointer. */
 #define NID_CTRL_READ_LATCH 0x0b588501u
-#define CTRL_LATCH_OUT      0x00241d00u
+#define CTRL_LATCH_OUT      FIXTURE_LOW_RAM(0x00241d00u)
 #define PSP_CTRL_CROSS_BIT  0x00004000u
 #define PSP_CTRL_CIRCLE_BIT 0x00002000u
 #define SCE_KERNEL_ILLEGAL_ADDR_ERR 0x80000103u
@@ -42077,8 +42576,8 @@ static void test_ge_list_stops_for_a_stronger_thread(void) {
            "a peek at a list stopped on the way to a stall address reads that stall");
 
     /* SIGNAL pairs with the END after it: no stop between them. The pair is a SIGNAL JUMP
-     * to the word after its END, a behaviour the GE models; a handler behaviour (0x01 to
-     * 0x03) is a named stop (test_ge_signal_jump_call_ret). */
+     * to the word after its END, a behaviour the GE models; HANDLER_PAUSE (0x03) is a named
+     * stop (test_ge_signal_jump_call_ret). */
     sr_hle_test_ge_lists_reset();
     s_gpp_mode = GPP_STOP_EVERY;
     s_gpp_stops = s_gpp_finishes = 0u;
@@ -42567,7 +43066,7 @@ static void lpp_saver_fn(CpuState *cpu) {
     fd_guest_copy(param + 0x4cu, "A", sizeof("A"));
     fd_guest_copy(param + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
     fd_guest_copy(LPP_DATA, "LIST-SAVE", 9u);
-    memset(g_mem_base + LPP_NAMES, 0, 60u);
+    memset(SR_HOST_LINEAR(LPP_NAMES), 0, 60u);
     fd_guest_copy(LPP_NAMES, "A", sizeof("A"));
     fd_guest_copy(LPP_NAMES + 20u, "B", sizeof("B"));
     MEM_W32(param + 0x30u, 5u);   /* LISTSAVE */
@@ -43318,14 +43817,12 @@ static void test_ge_signal_jump_call_ret(void) {
     expect(sr_hle_test_unmodelled_stops() == stops + 1u,
            "a SIGNAL RET with an empty stack stops the run by name");
 
-    /* The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02) call the list's
-     * signal callback, which is not modelled, so a list with one stops the run by name at the
-     * SIGNAL, the list unfinished; before, it ran on after a once-only note and the callback a
-     * title waits on never ran. HANDLER_PAUSE (0x03) pauses the list until sceGeContinue and
-     * the undefined 0x00 and 0x04 left the GE busy (PSP-GE-SIGNAL-001, CAPTURED): each stops
-     * with or without a handler. With no handler (a callback id of -1, or one registered with
-     * a NULL signal function), 0x01 and 0x02 run on after the END to the list's own END, as
-     * the capture's b01-nocb and b02-nocb completed without a sceGeContinue. */
+    /* HANDLER_PAUSE (0x03) pauses the list until sceGeContinue and the undefined 0x00 and 0x04
+     * left the GE busy (PSP-GE-SIGNAL-001, CAPTURED): each stops with or without a handler.
+     * With no handler (a callback id of -1, or one registered with a NULL signal function),
+     * 0x01 and 0x02 run on after the END to the list's own END, as the capture's b01-nocb and
+     * b02-nocb completed without a sceGeContinue. 0x01 and 0x02 with a signal callback call it:
+     * test_ge_signal_handler_dispatch. */
     const uint32_t hl = 0x08927800u, cb_with = 0x08927a00u, cb_none = 0x08927a10u;
     MEM_W32(cb_with, 0x08a00000u);              /* signal_func: never called, the run stops */
     MEM_W32(cb_with + 4u, 0u);
@@ -43337,7 +43834,7 @@ static void test_ge_signal_jump_call_ret(void) {
     expect(id_with < 16u && id_none < 16u && id_with != id_none,
            "a callback with a signal function and an all-NULL one register");
     static const struct { unsigned behaviour; int handler; } cells[] = {
-        {0x01u, 1}, {0x02u, 1}, {0x03u, 1}, {0x03u, 0}, {0x00u, 0}, {0x04u, 0},
+        {0x03u, 1}, {0x03u, 0}, {0x00u, 0}, {0x04u, 0},
     };
     int handler_stops_ok = 1;
     for (size_t k = 0; k < sizeof cells / sizeof cells[0]; k++) {
@@ -43362,8 +43859,8 @@ static void test_ge_signal_jump_call_ret(void) {
         }
     }
     expect(handler_stops_ok,
-           "a SIGNAL 0x01 or 0x02 whose list has a signal callback, a 0x03 and an undefined 0x00 "
-           "or 0x04 stop the run by name at the SIGNAL, and the list does not run on");
+           "a SIGNAL 0x03, with or without a signal callback, and an undefined 0x00 or 0x04 stop "
+           "the run by name at the SIGNAL, and the list does not run on");
 
     static const unsigned no_handler[] = {0x01u, 0x02u};
     int no_handler_runs_on = 1;
@@ -43395,6 +43892,276 @@ static void test_ge_signal_jump_call_ret(void) {
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, id_none, 0u, 0u, 0u);
     sr_hle_test_set_compiled_sdk_version(0u);
     sr_hle_test_ge_lists_reset();
+}
+
+/* SIGNAL HANDLER_SUSPEND (0x01) and HANDLER_CONTINUE (0x02) on a list whose callback has a signal
+ * function call it, as signal_func(id, signal_arg, a2), and the list goes on to its FINISH, whose
+ * callback runs after the handler. #2706 made both a named stop, so every libgu program that called
+ * sceGuSignal stopped (libpspgu enqueues every list with a signal callback); v0.0.3 ran the list on
+ * without calling the handler. What the evidence supports:
+ *   - id is the SIGNAL's 16-bit argument (PSP-GE-TIMING-001 c4, MEASURED; PSP-GE-SIGNAL-001 b01/b02);
+ *   - arg is the registered signal_arg, and a2 the address of the word after the END that follows
+ *     the SIGNAL under a compiled SDK version of 0x06060110 or none set (b01/b02, CAPTURED, from a
+ *     PSPSDK probe that sets none and read 0x06060110; the address is an inference); under a version
+ *     set to 0x02000010 or lower, a2 is 0 (uofw f7b06231, reference only, UNMEASURED);
+ *   - 0x01 holds the list at the SIGNAL while the handler runs (b01: marker A only), 0x02 lets it
+ *     run on (b02: marker B already there), and the finish callback runs after the handler
+ *     (b01, b02-block).
+ * What stays a named stop: a list call of sceGe from inside the handler (so no handler nests), a
+ * dispatch with the interrupts suspended or inside a finish callback, and a HANDLER_SUSPEND under a
+ * compiled SDK version set to 0x02000010 or lower (uofw: the list state the driver sets after the
+ * handler, which this runtime does not model). */
+#define GSH_SIG_FN   0x08949000u
+#define GSH_FIN_FN   0x08949010u
+#define GSH_CB       0x08949100u
+#define GSH_CB_NULL  0x08949120u
+#define GSH_LIST     0x08948000u
+#define GSH_LIST2    0x08948400u
+#define GSH_SIG_ARG  0x00005161u
+#define GSH_FIN_ARG  0x0000f161u
+enum { GSH_MAX_CALLS = 32 };
+static unsigned s_gsh_sig_calls, s_gsh_fin_calls, s_gsh_seq;
+static uint32_t s_gsh_id[GSH_MAX_CALLS], s_gsh_arg, s_gsh_a2, s_gsh_mark_in, s_gsh_mark_out;
+static unsigned s_gsh_last_sig_seq, s_gsh_fin_seq;
+static uint32_t s_gsh_fin_id;
+static int s_gsh_mode;              /* 0: record only; >0: the handler also calls a list API */
+static int s_gsh_fin_enqueue;       /* the finish callback enqueues GSH_LIST2 */
+static uint32_t s_gsh_cbid;
+
+static void gsh_sig_fn(CpuState *cpu) {
+    const uint32_t id = cpu->r[4], arg = cpu->r[5], a2 = cpu->r[6];
+    if (s_gsh_sig_calls < GSH_MAX_CALLS) s_gsh_id[s_gsh_sig_calls] = id;
+    if (s_gsh_sig_calls == 0u) {
+        s_gsh_arg = arg;
+        s_gsh_a2 = a2;
+        s_gsh_mark_in = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+    }
+    s_gsh_sig_calls++;
+    s_gsh_last_sig_seq = ++s_gsh_seq;
+    switch (s_gsh_mode) {
+    case 1: (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid, 0u); break;
+    case 2: (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE_HEAD, GSH_LIST2, 0u, s_gsh_cbid, 0u); break;
+    case 3: (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, 0x35000000u, 0u, 0u, 0u); break;
+    case 4: (void)gsw_call(NID_SCE_GE_LIST_SYNC, 0x35000000u, 1u, 0u, 0u); break;
+    case 5: (void)gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u); break;
+    case 6: (void)gsw_call(NID_SCE_GE_BREAK, 0u, 0u, 0u, 0u); break;
+    case 7: (void)gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u); break;
+    case 8: (void)gsw_call(NID_SCE_GE_LIST_DEQUEUE, 0x35000000u, 0u, 0u, 0u); break;
+    case 9: (void)gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB_NULL, 0u, 0u, 0u); break;
+    case 10: (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, 15u, 0u, 0u, 0u); break;
+    default: break;
+    }
+    s_gsh_mark_out = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void gsh_fin_fn(CpuState *cpu) {
+    s_gsh_fin_calls++;
+    s_gsh_fin_id = cpu->r[4];
+    s_gsh_fin_seq = ++s_gsh_seq;
+    if (s_gsh_fin_enqueue) {
+        s_gsh_fin_enqueue = 0;
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid, 0u);
+    }
+    cpu->r[2] = 0u;
+}
+
+/* FOG1 0xaa (marker A), SIGNAL behaviour|0x1234, END, FOG1 0xbb (marker B), FINISH 0x5678, END. */
+static void gsh_write_list(uint32_t list, unsigned behaviour) {
+    MEM_W32(list, 0xcd0000aau);
+    MEM_W32(list + 4u, 0x0e000000u | (behaviour << 16) | 0x1234u);
+    MEM_W32(list + 8u, 0x0c000000u);
+    MEM_W32(list + 12u, 0xcd0000bbu);
+    MEM_W32(list + 16u, 0x0f005678u);
+    MEM_W32(list + 20u, 0x0c000000u);
+}
+
+static void gsh_reset_counts(void) {
+    sr_hle_test_ge_lists_reset();
+    s_gsh_sig_calls = s_gsh_fin_calls = s_gsh_seq = 0u;
+    s_gsh_last_sig_seq = s_gsh_fin_seq = 0u;
+    s_gsh_arg = s_gsh_a2 = s_gsh_mark_in = s_gsh_mark_out = s_gsh_fin_id = 0xdeadbeefu;
+    memset(s_gsh_id, 0xff, sizeof s_gsh_id);
+    s_gsh_mode = 0;
+    s_gsh_fin_enqueue = 0;
+    MEM_W32(0x08948800u, 0xcd000000u);          /* FOG1 0 */
+    MEM_W32(0x08948804u, 0x0c000000u);
+    (void)ge_run_list(0x08948800u, 0);
+}
+
+static void test_ge_signal_handler_dispatch(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GSH_SIG_FN, gsh_sig_fn);
+    sr_test_register_guest_fn(GSH_FIN_FN, gsh_fin_fn);
+    MEM_W32(GSH_CB, GSH_SIG_FN);
+    MEM_W32(GSH_CB + 4u, GSH_SIG_ARG);
+    MEM_W32(GSH_CB + 8u, GSH_FIN_FN);
+    MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
+    for (uint32_t w = 0; w < 16u; w += 4u) MEM_W32(GSH_CB_NULL + w, 0u);
+    s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+    expect(s_gsh_cbid < 16u, "GE signal dispatch: the signal and finish callbacks register");
+    char msg[256];
+
+    /* The measured and captured cells, under the capture's compiled SDK version and under none. */
+    static const uint32_t sdks[] = {0x06060110u, 0u};
+    for (size_t v = 0; v < sizeof sdks / sizeof sdks[0]; v++) {
+        sr_hle_test_set_compiled_sdk_version(sdks[v]);
+        for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+            gsh_reset_counts();
+            gsh_write_list(GSH_LIST, behaviour);
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+            const uint32_t a2 = GSH_LIST + 12u;
+            snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: the signal handler runs once "
+                     "as (0x1234, signal_arg, 0x%08x)", behaviour, sdks[v], a2);
+            expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
+                       s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == a2, msg);
+            snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: %s", behaviour, sdks[v],
+                     behaviour == 1u ? "the list waits at the SIGNAL while the handler runs (marker A only)"
+                                     : "the list has run on past the END when the handler runs (marker B)");
+            expect(s_gsh_mark_in == (behaviour == 1u ? 0xaau : 0xbbu) &&
+                       s_gsh_mark_out == s_gsh_mark_in, msg);
+            snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: the list finishes, the marker "
+                     "after the SIGNAL is written and the finish callback runs once, after the handler",
+                     behaviour, sdks[v]);
+            expect(gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                       gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xbbu &&
+                       s_gsh_fin_calls == 1u && s_gsh_fin_id == 0x5678u &&
+                       s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
+        }
+    }
+
+    /* The libgu shape, with no compiled SDK version set (every PSPSDK program) and with the
+     * capture's: sceGuStart enqueues the list held at its start, sceGuSignal writes SIGNAL and END
+     * and moves the stall address to the word after the END, a later command moves it on, and
+     * sceGuFinish moves it to the list's END. The list stalls right after the handler; it must
+     * run on from there each time, not stop. */
+    for (int capture_sdk = 0; capture_sdk < 2; capture_sdk++) {
+        sr_hle_test_set_compiled_sdk_version(capture_sdk ? 0x06060110u : 0u);
+        for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+            gsh_reset_counts();
+            gsh_write_list(GSH_LIST, behaviour);
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
+            const unsigned held = s_gsh_sig_calls;
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 12u, 0u, 0u);
+            const unsigned at_signal = s_gsh_sig_calls;
+            const uint32_t stalled_after_signal = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 16u, 0u, 0u);
+            const uint32_t marker_b = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
+            snprintf(msg, sizeof msg, "libgu shape, SIGNAL 0x%02x, compiled SDK %s: the handler runs once "
+                     "as (0x1234, signal_arg, after-END address) when the stall passes the SIGNAL, the list "
+                     "stalls there and runs on through two more stall updates to its finish callback",
+                     behaviour, capture_sdk ? "0x06060110" : "none set");
+            expect(held == 0u && at_signal == 1u && stalled_after_signal == 3u && marker_b == 0xbbu &&
+                       sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
+                       s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == GSH_LIST + 12u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u && s_gsh_fin_calls == 1u &&
+                       s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
+        }
+    }
+
+    /* A compiled SDK version set to 0x02000010 or lower: CONTINUE calls the handler with a NULL
+     * third argument (uofw f7b06231, reference only, UNMEASURED); SUSPEND stops the run by name
+     * before its handler, as the list state the driver sets after it is not modelled. */
+    sr_hle_test_set_compiled_sdk_version(0x02000010u);
+    for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, behaviour);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        if (behaviour == 1u) {
+            expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 0u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) != 0u,
+                   "a HANDLER_SUSPEND under compiled SDK 0x02000010 stops the run by name before its "
+                   "handler, the list unfinished");
+        } else {
+            expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u && s_gsh_a2 == 0u &&
+                       s_gsh_id[0] == 0x1234u && gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                       s_gsh_fin_calls == 1u,
+                   "a HANDLER_CONTINUE under compiled SDK 0x02000010 calls its handler once with a NULL "
+                   "third argument, and the list finishes");
+        }
+    }
+
+    /* Twenty CONTINUE SIGNALs in one list: more than the eight calls one run queues. The run
+     * stops to make them whenever the queue fills, so every handler runs once, in list order,
+     * and nothing is dropped or overrun. */
+    sr_hle_test_set_compiled_sdk_version(0x06060110u);
+    gsh_reset_counts();
+    for (uint32_t i = 0; i < 20u; i++) {
+        MEM_W32(GSH_LIST + i * 12u, 0xcd000000u | i);
+        MEM_W32(GSH_LIST + i * 12u + 4u, 0x0e020000u | i);
+        MEM_W32(GSH_LIST + i * 12u + 8u, 0x0c000000u);
+    }
+    MEM_W32(GSH_LIST + 240u, 0x0f000001u);
+    MEM_W32(GSH_LIST + 244u, 0x0c000000u);
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        int in_order = 1;
+        for (uint32_t i = 0; i < 20u; i++) if (s_gsh_id[i] != i) in_order = 0;
+        expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 20u && in_order &&
+                   gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 19u &&
+                   s_gsh_fin_calls == 1u && s_gsh_fin_seq > s_gsh_last_sig_seq,
+               "twenty CONTINUE SIGNALs call twenty handlers in list order, past the 8-call queue, "
+               "and the finish callback runs after the last");
+    }
+
+    /* A list call of sceGe from inside the handler stops the run by name, each one; a list it
+     * would enqueue (GSH_LIST2, itself with a SIGNAL) never runs, so no handler nests. sceGeGetCmd
+     * stays allowed (the handler reads its markers with it). */
+    static const char *const apis[] = {
+        "", "sceGeListEnQueue", "sceGeListEnQueueHead", "sceGeListUpdateStallAddr", "sceGeListSync",
+        "sceGeDrawSync", "sceGeBreak", "sceGeContinue", "sceGeListDeQueue", "sceGeSetCallback",
+        "sceGeUnsetCallback",
+    };
+    for (int mode = 1; mode <= 10; mode++) {
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, 2u);
+        gsh_write_list(GSH_LIST2, 2u);
+        s_gsh_mode = mode;
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        snprintf(msg, sizeof msg, "%s from inside a GE signal handler stops the run by name, and the "
+                 "handler is not entered again", apis[mode]);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 1u, msg);
+    }
+
+    /* A dispatch with the CPU's interrupts suspended, and one inside a finish callback, stop by
+     * name: the handler is not called. */
+    gsh_reset_counts();
+    gsh_write_list(GSH_LIST, 1u);
+    {
+        const uint32_t flags = gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        const uint32_t after = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, flags, 0u, 0u, 0u);
+        expect(after == stops + 1u && s_gsh_sig_calls == 0u,
+               "a SIGNAL handler dispatch with the CPU's interrupts suspended stops the run by name");
+    }
+    gsh_reset_counts();
+    MEM_W32(GSH_LIST, 0x0f000000u);             /* FINISH, END: the finish callback enqueues LIST2 */
+    MEM_W32(GSH_LIST + 4u, 0x0c000000u);
+    gsh_write_list(GSH_LIST2, 2u);
+    s_gsh_fin_enqueue = 1;
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 0u &&
+                   s_gsh_fin_calls >= 1u,
+               "a SIGNAL handler dispatch inside a GE finish callback stops the run by name");
+    }
+
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
+    sr_hle_test_set_compiled_sdk_version(0u);
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
 }
 
 /* The list's own CALL and RET, and a run that does not reach its END. A CALL past the call
@@ -43770,7 +44537,7 @@ static void test_ge_break_continue(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0u;
-    cpu.r[5] = 0x0c000000u - 8u; /* crosses arena boundary */
+    cpu.r[5] = SR_GUEST_RAM_END - 8u; /* crosses arena boundary */
     expect(sr_syscall(&cpu, NID_SCE_GE_BREAK) == 0x80000103u,
            "sceGeBreak with crossing-arena param returns ILLEGAL_ADDR");
 
@@ -45490,8 +46257,23 @@ static void test_dcache_maintenance_notifies_renderer(void) {
         gpu_dirty_reset();
         uint32_t rv = sr_syscall(&cpu, all_ops[i].nid);
         snprintf(msg, sizeof(msg), "%s tells the renderer all of main RAM changed", all_ops[i].name);
-        expect(rv == 0u && s_gpu_dirty_calls == 1u && s_gpu_dirty_addr == 0x08000000u &&
-                   s_gpu_dirty_bytes == 0x04000000u, msg);
+        expect(rv == 0u && s_gpu_dirty_calls >= 1u &&
+                   gpu_dirty_covers(SR_RAM_BASE, (uint64_t)SR_RAM_BASE + SR_GUEST_RAM_SIZE), msg);
+#ifndef SR_LITE_COMPACT_MEMORY
+        /* An executable linked at address zero keeps its RAM textures below the VRAM window:
+         * Hot Shots Tennis copies its glyph atlas there with its own copy routine and then writes
+         * the whole cache back. A notice naming main RAM only left that atlas cached with new
+         * glyphs missing. 0x00400000 stands for any such texture (synthetic, 64 KiB). */
+        snprintf(msg, sizeof(msg), "%s tells the renderer the low-arena RAM of a zero-based image "
+                 "changed", all_ops[i].name);
+        expect(gpu_dirty_covers(0x00400000u, 0x00400000u + 0x10000u) &&
+                   gpu_dirty_covers(SR_PSP_UNMAPPED_END, SR_VRAM_CPU_BASE), msg);
+#endif
+        /* The renderer reads every 0x04xxxxxx address as VRAM (ge_gpu.c is_vram), so a notice
+         * anywhere from the VRAM window up to main RAM would mark its render targets CPU-written. */
+        snprintf(msg, sizeof(msg), "%s leaves VRAM to the per-store path and names nothing between "
+                 "VRAM and main RAM", all_ops[i].name);
+        expect(!gpu_dirty_touches(SR_VRAM_CPU_BASE, SR_RAM_BASE), msg);
     }
     ge_set_gpu_hooks(NULL);
 }
@@ -45573,11 +46355,11 @@ static void test_icache_maintenance_returns_zero_for_every_range(void) {
 
 /* Host-memory safety for the production GE block-transfer command path.  The
  * temporary arena deliberately commits one complete maximum-transfer window after
- * the modeled 192 MiB guest arena.  That makes the historical later-row write
+ * the modeled guest arena.  That makes the historical later-row write
  * observable as a canary mutation rather than an access violation: the regression
  * fails before the fix, while the host process remains safe and deterministic. */
 static void test_ge_block_transfer_span_atomicity(void) {
-    const size_t arena_bytes = 0x0c000000u;
+    const size_t arena_bytes = SR_GUEST_ARENA_SIZE;
     const size_t extra_bytes = 0x00400000u;
     uint8_t *saved_base = g_mem_base;
     uint8_t *scratch = (uint8_t *)calloc(1, arena_bytes + extra_bytes);
@@ -45585,35 +46367,37 @@ static void test_ge_block_transfer_span_atomicity(void) {
     if (!scratch) return;
 
     g_mem_base = scratch;
-    g_mem = scratch + 0x08000000u;
+    g_mem = scratch + FIXTURE_RAM_BACKING_OFFSET;
     reset_fixture();
     sr_hle_init();
 
-    /* Destination first row is valid; row two starts four bytes past the arena. */
+    /* Destination first row is valid; row two starts four bytes past RAM. */
+    /* The next host byte is the extra allocation on desktop and eDRAM on compact. */
+    uint8_t *past_ram = SR_HOST_LINEAR(SR_GUEST_RAM_END - 1u) + 1u;
     MEM_W32(0x08010000u, 0x11223344u);
     MEM_W32(0x08010020u, 0xa1b2c3d4u);
-    MEM_W32(0x0bfff004u, 0x55555555u);
-    memcpy(scratch + arena_bytes + 4u, &(uint32_t){0x66666666u}, 4u);
+    MEM_W32((SR_GUEST_RAM_END - 0xffcu), 0x55555555u);
+    memcpy(past_ram + 4u, &(uint32_t){0x66666666u}, 4u);
     gpu_dirty_reset();
     uint32_t qid = ge_transfer_enqueue(0x08010000u, 8u, 0u, 0u,
-                                       0x0bfff000u, 1024u, 1u, 0u,
+                                       (SR_GUEST_RAM_END - 0x1000u), 1024u, 1u, 0u,
                                        1u, 2u, 4u);
     uint32_t outside = 0u;
-    memcpy(&outside, scratch + arena_bytes + 4u, 4u);
+    memcpy(&outside, past_ram + 4u, 4u);
     expect((qid & 0xff000000u) == 0x35000000u,
            "invalid-destination GE list still completes through production dispatch");
-    expect(MEM_R32(0x0bfff004u) == 0x55555555u && outside == 0x66666666u,
+    expect(MEM_R32((SR_GUEST_RAM_END - 0xffcu)) == 0x55555555u && outside == 0x66666666u,
            "a later invalid destination row causes no prefix or native-canary write");
     expect(s_gpu_dirty_calls == 0u,
            "a rejected destination rectangle causes no GPU dirty notification");
 
     /* Mirror the shape: the source tail is outside while both destination rows are valid. */
-    MEM_W32(0x0bfff004u, 0x778899aau);
-    memcpy(scratch + arena_bytes + 4u, &(uint32_t){0xbbccddefu}, 4u);
+    MEM_W32((SR_GUEST_RAM_END - 0xffcu), 0x778899aau);
+    memcpy(past_ram + 4u, &(uint32_t){0xbbccddefu}, 4u);
     MEM_W32(0x08020000u, 0x13572468u);
     MEM_W32(0x08020020u, 0x24681357u);
     gpu_dirty_reset();
-    (void)ge_transfer_enqueue(0x0bfff000u, 1024u, 1u, 0u,
+    (void)ge_transfer_enqueue((SR_GUEST_RAM_END - 0x1000u), 1024u, 1u, 0u,
                               0x08020000u, 8u, 0u, 0u,
                               1u, 2u, 4u);
     expect(MEM_R32(0x08020000u) == 0x13572468u &&
@@ -45623,7 +46407,9 @@ static void test_ge_block_transfer_span_atomicity(void) {
            "a rejected source rectangle causes no GPU dirty notification");
 
     /* The register arithmetic itself must not wrap a high base into physical zero. */
+#ifndef SR_LITE_COMPACT_MEMORY
     MEM_W32(0x00000000u, 0xdeadc0deu);
+#endif
     MEM_W32(0x08021000u, 0xabcdef01u);
     gpu_dirty_reset();
     (void)ge_transfer_enqueue(0xfffffff0u, 8u, 4u, 0u,
@@ -45635,25 +46421,25 @@ static void test_ge_block_transfer_span_atomicity(void) {
     /* Last byte exactly at the arena end is valid, including on a later row. */
     MEM_W32(0x08030000u, 0x01020304u);
     MEM_W32(0x08030020u, 0x11121314u);
-    MEM_W32(0x0bffeffcu, 0u);
-    MEM_W32(0x0bfffffcu, 0u);
+    MEM_W32((SR_GUEST_RAM_END - 0x1004u), 0u);
+    MEM_W32((SR_GUEST_RAM_END - 0x4u), 0u);
     gpu_dirty_reset();
     (void)ge_transfer_enqueue(0x08030000u, 8u, 0u, 0u,
-                              0x0bffeff0u, 1024u, 3u, 0u,
+                              (SR_GUEST_RAM_END - 0x1010u), 1024u, 3u, 0u,
                               1u, 2u, 4u);
-    expect(MEM_R32(0x0bffeffcu) == 0x01020304u &&
-               MEM_R32(0x0bfffffcu) == 0x11121314u,
+    expect(MEM_R32((SR_GUEST_RAM_END - 0x1004u)) == 0x01020304u &&
+               MEM_R32((SR_GUEST_RAM_END - 0x4u)) == 0x11121314u,
            "a complete transfer ending exactly at the arena boundary succeeds");
-    expect(s_gpu_dirty_calls == 2u && s_gpu_dirty_addr == 0x0bfffffcu &&
+    expect(s_gpu_dirty_calls == 2u && s_gpu_dirty_addr == (SR_GUEST_RAM_END - 0x4u) &&
                s_gpu_dirty_bytes == 4u,
            "a valid two-row transfer reports each completed destination row");
 
     /* The same rectangle two pixels wide: row 0 lies inside the arena and row 1, which starts
      * inside it, ends 4 bytes past the end. The whole rectangle is refused and named before any
      * write (#3474's ge_transfer_rect checks the last row's end, not only its start). */
-    MEM_W32(0x0bffeffcu, 0x5a5a5a5au);
-    MEM_W32(0x0bfffffcu, 0x6b6b6b6bu);
-    memcpy(scratch + arena_bytes, &(uint32_t){0x7c7c7c7cu}, 4u);
+    MEM_W32((SR_GUEST_RAM_END - 0x1004u), 0x5a5a5a5au);
+    MEM_W32((SR_GUEST_RAM_END - 0x4u), 0x6b6b6b6bu);
+    memcpy(past_ram, &(uint32_t){0x7c7c7c7cu}, 4u);
     {
         FILE *capture = NULL;
         int saved_fd = -1;
@@ -45661,15 +46447,15 @@ static void test_ge_block_transfer_span_atomicity(void) {
         int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
         gpu_dirty_reset();
         (void)ge_transfer_enqueue(0x08030000u, 8u, 0u, 0u,
-                                  0x0bffeff0u, 1024u, 3u, 0u,
+                                  (SR_GUEST_RAM_END - 0x1010u), 1024u, 3u, 0u,
                                   2u, 2u, 4u);
         if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
         uint32_t past_end = 0u;
-        memcpy(&past_end, scratch + arena_bytes, 4u);
+        memcpy(&past_end, past_ram, 4u);
         expect(capturing && strstr(log, "ge_block_transfer: invalid rectangle") != NULL,
                "a rectangle whose last row ends past the arena is skipped and named");
-        expect(MEM_R32(0x0bffeffcu) == 0x5a5a5a5au && MEM_R32(0x0bfffffcu) == 0x6b6b6b6bu &&
-                   past_end == 0x7c7c7c7cu,
+        expect(MEM_R32((SR_GUEST_RAM_END - 0x1004u)) == 0x5a5a5a5au &&
+                   MEM_R32((SR_GUEST_RAM_END - 0x4u)) == 0x6b6b6b6bu && past_end == 0x7c7c7c7cu,
                "a last row ending past the arena writes no row and no byte past the arena");
         expect(s_gpu_dirty_calls == 0u,
                "a rectangle whose last row ends past the arena reports nothing dirty");
@@ -45709,13 +46495,13 @@ static void test_ge_block_transfer_span_atomicity(void) {
      * boundary.  A valid first texel with row two outside must return a fully zeroed
      * decode, never read the committed host canary. */
     GeState *state = ge_state_ptr();
-    state->tex_addr = 0x0bfffffcu;
+    state->tex_addr = (SR_GUEST_RAM_END - 0x4u);
     state->tex_bufw = 1u;
     state->tex_fmt = 3u;
     state->tex_w = 1;
     state->tex_h = 2;
     state->tex_swizzle = 0;
-    MEM_W32(0x0bfffffcu, 0x01020304u);
+    MEM_W32((SR_GUEST_RAM_END - 0x4u), 0x01020304u);
     memcpy(scratch + arena_bytes, &(uint32_t){0xaabbccddu}, 4u);
     uint32_t decoded[2] = { 0x55555555u, 0x66666666u };
     ge_decode_tex_rgba(decoded);
@@ -45733,16 +46519,16 @@ static void test_ge_block_transfer_span_atomicity(void) {
     state->tex_bufw = 8u;
     state->tex_w = 1;
     state->tex_h = 2;
-    state->tex_addr = 0x0bffffefu;                 /* last row ends at arena_end + 1 */
+    state->tex_addr = (SR_GUEST_RAM_END - 0x11u);                 /* last row ends at arena_end + 1 */
     memcpy(scratch + arena_bytes, &(uint16_t){0x7fffu}, 2u);
     decoded[0] = 0x55555555u; decoded[1] = 0x66666666u;
     ge_decode_tex_rgba(decoded);
     expect(decoded[0] == 0u && decoded[1] == 0u,
            "a texture rectangle ending one byte past the arena is rejected whole");
 
-    state->tex_addr = 0x0bffffeeu;                 /* last row ends AT arena_end */
-    MEM_W16(0x0bffffeeu, 0xffffu);
-    MEM_W16(0x0bfffffeu, 0xffffu);
+    state->tex_addr = (SR_GUEST_RAM_END - 0x12u);                 /* last row ends AT arena_end */
+    MEM_W16((SR_GUEST_RAM_END - 0x12u), 0xffffu);
+    MEM_W16((SR_GUEST_RAM_END - 0x2u), 0xffffu);
     decoded[0] = 0u; decoded[1] = 0u;
     ge_decode_tex_rgba(decoded);
     expect(decoded[0] != 0u && decoded[1] != 0u,
@@ -45800,8 +46586,8 @@ static void test_ge_block_transfer_span_atomicity(void) {
      * unchanged. */
     memset(state->clutram, 0x5au, sizeof(state->clutram));
     uint32_t clut_generation = state->clut_gen;
-    MEM_W32(0x0bfffffcu, 0x12345678u);
-    (void)ge_clut_enqueue(0x0bfffffcu, 1u);
+    MEM_W32((SR_GUEST_RAM_END - 0x4u), 0x12345678u);
+    (void)ge_clut_enqueue((SR_GUEST_RAM_END - 0x4u), 1u);
     int clut_unchanged = state->clut_gen == clut_generation;
     for (uint32_t i = 0; i < sizeof(state->clutram); i++)
         if (state->clutram[i] != 0x5au) clut_unchanged = 0;
@@ -45903,7 +46689,7 @@ static void test_ge_block_transfer_span_atomicity(void) {
 
     ge_set_gpu_hooks(NULL);
     g_mem_base = saved_base;
-    g_mem = saved_base + 0x08000000u;
+    g_mem = saved_base + FIXTURE_RAM_BACKING_OFFSET;
     free(scratch);
 }
 
@@ -46151,7 +46937,7 @@ static void test_ge_texture_decode_notes_the_capture(void) {
 static void test_inline_stores_match_full_bodies(void) {
     reset_fixture();
     static const uint32_t addrs[] = {
-        0x08100000u, 0x0bfffffcu, 0x88104000u, 0xa8104010u, 0x48104020u,
+        0x08100000u, (SR_GUEST_RAM_END - 0x4u), 0x88104000u, 0xa8104010u, 0x48104020u,
         0x04001000u, 0x04201f00u, 0x04403040u, 0x04603040u,
     };
     int stores_ok = 1;
@@ -46186,8 +46972,8 @@ static void test_inline_stores_match_full_bodies(void) {
 static void test_bulk_guest_span_atomicity(void) {
     reset_fixture();
     sr_hle_init();
-    const uint32_t src = 0x0bffff80u;
-    const uint32_t dst = 0x0bffffc0u;
+    const uint32_t src = (SR_GUEST_RAM_END - 0x80u);
+    const uint32_t dst = (SR_GUEST_RAM_END - 0x40u);
     for (uint32_t i = 0; i < 64u; i++) {
         MEM_W8(src + i, (uint8_t)(0x30u + i));
         MEM_W8(dst + i, 0xa5u);
@@ -46196,24 +46982,24 @@ static void test_bulk_guest_span_atomicity(void) {
            "production memcpy returns the destination on a valid span");
     expect(MEM_R8(dst) == 0x30u && MEM_R8(dst + 63u) == 0x6fu,
            "production memcpy copies the complete valid span");
-    for (uint32_t i = 0; i < 16u; i++) MEM_W8(0x0bfffff0u + i, 0x5au);
-    expect(bulk_call(NID_SCE_KERNEL_MEMCPY, 0x0bfffff0u, src, 17u) == 0x0bfffff0u,
+    for (uint32_t i = 0; i < 16u; i++) MEM_W8((SR_GUEST_RAM_END - 0x10u) + i, 0x5au);
+    expect(bulk_call(NID_SCE_KERNEL_MEMCPY, (SR_GUEST_RAM_END - 0x10u), src, 17u) == (SR_GUEST_RAM_END - 0x10u),
            "production memcpy reports the destination for a rejected span");
-    expect(MEM_R8(0x0bfffff0u) == 0x5au && MEM_R8(0x0bfffff0u + 15u) == 0x5au,
+    expect(MEM_R8((SR_GUEST_RAM_END - 0x10u)) == 0x5au && MEM_R8((SR_GUEST_RAM_END - 0x10u) + 15u) == 0x5au,
            "rejected memcpy performs no partial guest mutation");
     expect(bulk_call(NID_SCE_KERNEL_MEMSET, dst, 0x7cu, 64u) == dst,
            "production memset returns the destination on a valid span");
     expect(MEM_R8(dst) == 0x7cu && MEM_R8(dst + 63u) == 0x7cu,
            "production memset writes the complete valid span");
-    for (uint32_t i = 0; i < 16u; i++) MEM_W8(0x0bfffff0u + i, 0x3cu);
-    expect(bulk_call(NID_SCE_KERNEL_MEMSET, 0x0bfffff0u, 0x44u, 17u) == 0x0bfffff0u,
+    for (uint32_t i = 0; i < 16u; i++) MEM_W8((SR_GUEST_RAM_END - 0x10u) + i, 0x3cu);
+    expect(bulk_call(NID_SCE_KERNEL_MEMSET, (SR_GUEST_RAM_END - 0x10u), 0x44u, 17u) == (SR_GUEST_RAM_END - 0x10u),
            "production memset reports the destination for a rejected span");
-    expect(MEM_R8(0x0bfffff0u) == 0x3cu && MEM_R8(0x0bfffff0u + 15u) == 0x3cu,
+    expect(MEM_R8((SR_GUEST_RAM_END - 0x10u)) == 0x3cu && MEM_R8((SR_GUEST_RAM_END - 0x10u) + 15u) == 0x3cu,
            "rejected memset performs no partial guest mutation");
-    for (uint32_t i = 0; i < 16u; i++) MEM_W8(0x0bfffff0u + i, 0x2au);
-    expect(bulk_call(NID_SCE_DMAC_MEMCPY, 0x0bfffff0u, src, 17u) == 0x80000103u,
+    for (uint32_t i = 0; i < 16u; i++) MEM_W8((SR_GUEST_RAM_END - 0x10u) + i, 0x2au);
+    expect(bulk_call(NID_SCE_DMAC_MEMCPY, (SR_GUEST_RAM_END - 0x10u), src, 17u) == 0x80000103u,
            "production DMA refuses a one-byte tail past the arena");
-    expect(MEM_R8(0x0bfffff0u) == 0x2au && MEM_R8(0x0bfffff0u + 15u) == 0x2au,
+    expect(MEM_R8((SR_GUEST_RAM_END - 0x10u)) == 0x2au && MEM_R8((SR_GUEST_RAM_END - 0x10u) + 15u) == 0x2au,
            "a refused DMA tail performs no partial guest mutation");
 }
 
@@ -46303,29 +47089,29 @@ static void test_dmac_hardware_semantics(uint32_t nid, const char *who) {
      * span one byte past it is refused whole, from either side: nothing is copied
      * and the GPU is not told. Runtime safety boundary, not a PSP measurement. */
     dmac_fill(src, 17u);
-    dmac_clear(0x0bfffff0u, 16u, 0x3bu);
+    dmac_clear((SR_GUEST_RAM_END - 0x10u), 16u, 0x3bu);
     gpu_dirty_reset();
-    expect(bulk_call(nid, 0x0bfffff0u, src, 17u) == SCE_DMAC_ILLEGAL_ADDR,
+    expect(bulk_call(nid, (SR_GUEST_RAM_END - 0x10u), src, 17u) == SCE_DMAC_ILLEGAL_ADDR,
            "a destination span one byte past the arena is refused");
-    expect(dmac_span_is(0x0bfffff0u, 16u, 0x3bu),
+    expect(dmac_span_is((SR_GUEST_RAM_END - 0x10u), 16u, 0x3bu),
            "a refused one-byte destination tail copies nothing");
 
-    dmac_fill(0x0bfffff0u, 16u);
+    dmac_fill((SR_GUEST_RAM_END - 0x10u), 16u);
     dmac_clear(dst, 17u, 0x4bu);
-    expect(bulk_call(nid, dst, 0x0bfffff0u, 17u) == SCE_DMAC_ILLEGAL_ADDR,
+    expect(bulk_call(nid, dst, (SR_GUEST_RAM_END - 0x10u), 17u) == SCE_DMAC_ILLEGAL_ADDR,
            "a source span one byte past the arena is refused");
     expect(dmac_span_is(dst, 17u, 0x4bu),
            "a refused one-byte source tail copies nothing");
 
     /* Larger tails and uint32 wrap: no partial host pointer is formed. */
-    dmac_clear(0x0bff1000u, 0xc000u, 0x3bu);
-    expect(bulk_call(nid, 0x0bff1000u, src, 0x10000u) == SCE_DMAC_ILLEGAL_ADDR,
+    dmac_clear((SR_GUEST_RAM_END - 0xf000u), 0xc000u, 0x3bu);
+    expect(bulk_call(nid, (SR_GUEST_RAM_END - 0xf000u), src, 0x10000u) == SCE_DMAC_ILLEGAL_ADDR,
            "a multi-byte tail past the arena is refused");
-    expect(bulk_call(nid, 0x0bffff00u, src, 0xFFFFFF00u) == SCE_DMAC_ILLEGAL_ADDR,
+    expect(bulk_call(nid, (SR_GUEST_RAM_END - 0x100u), src, 0xFFFFFF00u) == SCE_DMAC_ILLEGAL_ADDR,
            "PSP class: a destination span that wraps uint32_t is rejected");
-    expect(bulk_call(nid, dst, 0x0bffff00u, 0xFFFFFF00u) == SCE_DMAC_ILLEGAL_ADDR,
+    expect(bulk_call(nid, dst, (SR_GUEST_RAM_END - 0x100u), 0xFFFFFF00u) == SCE_DMAC_ILLEGAL_ADDR,
            "PSP class: a source span that wraps uint32_t is rejected");
-    expect(dmac_span_is(0x0bff1000u, 0xc000u, 0x3bu) &&
+    expect(dmac_span_is((SR_GUEST_RAM_END - 0xf000u), 0xc000u, 0x3bu) &&
                dmac_span_is(dst + 16u, 1u, 0x4bu),
            "PSP: unmeasured invalid tails leave their destinations unchanged");
     /* A rejection must not issue a GPU dirty notification for a transfer that
@@ -46356,12 +47142,12 @@ static void test_dmac_hardware_semantics(uint32_t nid, const char *who) {
     /* Exactly-to-the-end must still be accepted: the bound is the real arena
      * end, not a conservative margin that would reject legal transfers. */
     dmac_fill(src, 16u);
-    expect(bulk_call(nid, 0x0bfffff0u, src, 16u) == 0u,
+    expect(bulk_call(nid, (SR_GUEST_RAM_END - 0x10u), src, 16u) == 0u,
            "a span ending exactly at the arena end is accepted");
-    expect(dmac_span_matches(0x0bfffff0u, 16u, 0u),
+    expect(dmac_span_matches((SR_GUEST_RAM_END - 0x10u), 16u, 0u),
            "a span ending exactly at the arena end copies completely");
     /* ...and a successful transfer dirties exactly its own destination range. */
-    expect(s_gpu_dirty_calls == 1u && s_gpu_dirty_addr == 0x0bfffff0u &&
+    expect(s_gpu_dirty_calls == 1u && s_gpu_dirty_addr == (SR_GUEST_RAM_END - 0x10u) &&
                s_gpu_dirty_bytes == 16u,
            "a successful DMA dirties exactly the destination range, once");
 
@@ -46652,7 +47438,7 @@ static int s_dmac_vr_first_rendered, s_dmac_vr_main_finished;
 static int dmac_vr_vram_read(uint32_t addr, uint32_t bytes) {
     if (s_dmac_vr_render_pending && bytes != 0u && addr < DMAC_VR_VRAM_SRC + DMAC_VR_SIZE &&
         DMAC_VR_VRAM_SRC < addr + bytes) {
-        memset(g_mem_base + DMAC_VR_VRAM_SRC, 0xc3, DMAC_VR_SIZE);
+        memset(SR_HOST_LINEAR(DMAC_VR_VRAM_SRC), 0xc3, DMAC_VR_SIZE);
         s_dmac_vr_render_pending = 0;
         s_dmac_vr_reads++;
     }
@@ -46711,8 +47497,8 @@ static void test_dmac_copy_after_wait_reads_current_vram(void) {
     s_dmac_vr_first_uid = 0u;
     s_dmac_vr_first_rendered = s_dmac_vr_main_finished = 0;
     dmac_fill(DMAC_CC_SRC, DMAC_CC_SIZE);
-    memset(g_mem_base + DMAC_VR_VRAM_SRC, 0x5a, DMAC_VR_SIZE);   /* host VRAM before the render */
-    memset(g_mem_base + DMAC_VR_DST, 0, DMAC_VR_SIZE);
+    memset(SR_HOST_LINEAR(DMAC_VR_VRAM_SRC), 0x5a, DMAC_VR_SIZE);   /* host VRAM before the render */
+    memset(SR_HOST_LINEAR(DMAC_VR_DST), 0, DMAC_VR_SIZE);
     g_sr_vram_read_pending = 0;
     ge_set_gpu_hooks(&s_dmac_vr_gpu_hooks);
     g_worker_uid = SR_ROLE_UID_NONE;
@@ -46725,7 +47511,7 @@ static void test_dmac_copy_after_wait_reads_current_vram(void) {
            "dmac-vram-wait: both copies return 0 and the render lands while the second waits");
     int rendered = 1;
     for (uint32_t i = 0; i < DMAC_VR_SIZE; i++)
-        if (g_mem_base[DMAC_VR_DST + i] != 0xc3u) { rendered = 0; break; }
+        if (SR_HOST_LINEAR(DMAC_VR_DST)[i] != 0xc3u) { rendered = 0; break; }
     expect(rendered && s_dmac_vr_reads == 1u,
            "dmac-vram-wait: a VRAM copy made after the wait reads the pixels rendered during it");
     ge_set_gpu_hooks(NULL);
@@ -47000,7 +47786,7 @@ static void test_display_narrow_stride_span(void) {
            "a latched request selects the legal stride 64");
     expect(display_set(0x08800000u, 64, 3, 0) == 0u && s_test_gui_present_calls == 1u,
            "a stride-64 framebuffer whose 480-pixel rows fit is presented");
-    expect(display_set(0x0bfef000u, 64, 3, 0) == 0u && s_test_gui_present_calls == 1u,
+    expect(display_set((SR_GUEST_RAM_END - 0x11000u), 64, 3, 0) == 0u && s_test_gui_present_calls == 1u,
            "a stride-64 framebuffer whose last 480-pixel row runs past RAM is not presented");
     expect(display_set(0x041ef000u, 64, 3, 0) == 0u && s_test_gui_present_calls == 1u,
            "a stride-64 framebuffer whose last 480-pixel row runs past eDRAM is not presented");
@@ -47095,6 +47881,118 @@ static void test_display_static_scanout(void) {
     s_test_gui_on = 0;
 }
 
+/* An interrupt handler can change a single-buffered image and restore it at
+ * the next owed VBLANK. Both guest handler executions and both host pictures
+ * must survive even when the scheduler services the edges back to back. */
+static unsigned s_test_scanout_handler_calls;
+
+static void test_scanout_changing_handler(CpuState *cpu) {
+    const uint32_t pixel = ++s_test_scanout_handler_calls == 1 ? 0xffabcdefu : 0xff123456u;
+    MEM_W32(cpu->r[5], pixel);
+    cpu->r[2] = 0u;
+}
+
+extern unsigned sr_test_scanout_comparisons;
+
+static void test_display_static_scanout_clean_batch(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_interrupts_enabled = 1;
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: accept the original frame");
+    sr_test_scanout_comparisons = 0u;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 4u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_vbl_count == delivered + 4u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: deliver four edges and do not repeat a picture");
+    expect(sr_test_scanout_comparisons == 1u,
+           "stable batch scanout: clean observation reused after the first exact compare");
+    MEM_W32(vram, 0xff765432u);
+    s_pending_vblanks = 1u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_gui_present_calls == 2u,
+           "stable batch scanout: a guest write after one batch refreshes the next");
+    s_test_gui_on = 0;
+}
+
+static unsigned s_test_scanout_host_calls;
+
+static void test_scanout_host_writer(void) {
+    if (s_test_scanout_host_calls++ == 0u)
+        MEM_W32(0x04000000u, 0xff0c0b0au);
+}
+
+static void test_display_static_scanout_host_hook(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    s_interrupts_enabled = 1;
+    s_test_scanout_host_calls = 0;
+    MEM_W32(vram, 0xff010203u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff010203u,
+           "host hook scanout: accept the original picture");
+    sched_set_vblank_host(test_scanout_host_writer);
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    sched_set_vblank_host(NULL);
+    expect(s_test_scanout_host_calls == 2u && s_test_gui_present_calls == 2u &&
+               s_test_gui_first_pixel == 0xff0c0b0au,
+           "host hook scanout: write between two episodes refreshes the second picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+}
+
+static void test_display_static_scanout_transient_interrupt(void) {
+    const uint32_t vram = 0x04000000u;
+    const uint32_t entry = 0x08804140u;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(entry, test_scanout_changing_handler);
+    s_vbl_next_us = UINT64_MAX;
+    s_interrupts_enabled = 1;
+    s_test_scanout_handler_calls = 0;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    MEM_W32(vram, 0xff123456u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: the original picture was accepted");
+
+    CpuState cpu = {0};
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = entry;
+    cpu.r[7] = vram;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_REGISTER_SUBINTR) == 0u,
+           "transient scanout: register VBLANK handler");
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_ENABLE_SUBINTR) == 0u,
+           "transient scanout: enable VBLANK handler");
+    const unsigned long presents = s_test_gui_present_calls;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_scanout_handler_calls == 2u && s_vbl_count == delivered + 2u,
+           "transient scanout: both owed VBLANK episodes and handlers run");
+    expect(s_test_gui_present_calls == presents + 2u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: show the changed picture and then the restored picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+    sr_test_guest_fn_reset();
+}
+
 static void test_display_gpu_scanout_cpu_writes(void) {
     const uint32_t active = 0x04000000u;
     const uint32_t alias = 0x44000000u;
@@ -47162,13 +48060,13 @@ static void test_display_get_mode_span(void) {
     MEM_W32(width_out, 0xa5a5a5a5u);
     MEM_W32(height_out, 0xa5a5a5a5u);
     s_cpu->r[4] = mode_out;
-    s_cpu->r[5] = 0x0c000000u; /* one byte past user RAM */
+    s_cpu->r[5] = SR_GUEST_RAM_END; /* one byte past user RAM */
     s_cpu->r[6] = height_out;
     expect(sr_syscall(s_cpu, 0xdea197d4u) == 0x80000103u,
            "GetMode refuses an unwritable width pointer with ILLEGAL_ADDR");
     expect(MEM_R32(mode_out) == 0xa5a5a5a5u && MEM_R32(height_out) == 0xa5a5a5a5u,
            "GetMode writes no output when one of them is unwritable");
-    s_cpu->r[4] = 0x0c000000u;
+    s_cpu->r[4] = SR_GUEST_RAM_END;
     s_cpu->r[5] = width_out;
     s_cpu->r[6] = height_out;
     expect(sr_syscall(s_cpu, 0xdea197d4u) == 0x80000103u,
@@ -47176,9 +48074,11 @@ static void test_display_get_mode_span(void) {
     mode_log[0] = '\0';
     if (mode_capturing)
         hle_data_stderr_capture_end(mode_capture, mode_saved_fd, mode_log, sizeof(mode_log));
-    expect(mode_capturing &&
-               count_occurrences(mode_log, "HLE: JPCSP-derived, not PSP-measured: sceDisplayGetMode output "
-                                           "0x0c000000 is not 4 writable bytes") == 1,
+    char diagnostic[128];
+    snprintf(diagnostic, sizeof(diagnostic),
+             "HLE: JPCSP-derived, not PSP-measured: sceDisplayGetMode output 0x%08x is not 4 writable bytes",
+             SR_GUEST_RAM_END);
+    expect(mode_capturing && count_occurrences(mode_log, diagnostic) == 1,
            "the derived GetMode refusal is noted once per run");
     s_cpu->r[4] = mode_out;
     s_cpu->r[5] = width_out;
@@ -47282,7 +48182,7 @@ static void test_display_framebuf_latch(void) {
            "SetFrameBuf rejects a misaligned address");
     expect(display_set(0x00100000u, 512, 3, 0) == 0x80000103u,
            "SetFrameBuf rejects scratchpad addresses");
-    expect(display_get(0x0c000000u, 0, 0, 0) == 0x80000103u,
+    expect(display_get(SR_GUEST_RAM_END, 0, 0, 0) == 0x80000103u,
            "GetFrameBuf rejects an output pointer outside guest memory");
     expect(display_get(0, 0, 0, 2) == 0x80000107u,
            "GetFrameBuf rejects an invalid latch selector");
@@ -47988,7 +48888,7 @@ static void test_td24c_atrac_info_batch(void) {
                    SCE_KERNEL_ERROR_ILLEGAL_ADDR,
                "sceAtracGetInternalErrorInfo rejects a null out-pointer");
         MEM_W32(TD24C_OUT, TD24C_SENTINEL);
-        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_CHANNEL, id, 0x0bfffffeu, 0u, 0u) ==
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_CHANNEL, id, (SR_GUEST_RAM_END - 0x2u), 0u, 0u) ==
                    SCE_KERNEL_ERROR_ILLEGAL_ADDR && MEM_R32(TD24C_OUT) == TD24C_SENTINEL,
                "sceAtracGetChannel rejects a span crossing the arena boundary");
         td24c_build_track(TD24C_BASE, TD24C_FILESIZE, 16000u);
@@ -50341,7 +51241,7 @@ static void test_sas_state_contracts(void) {
     /* A multichannel grain needs the complete 4-plane span.  The old stereo
      * mixer wrote only the first 256 bytes and accepted this truncated target. */
     reset_fixture(); sr_hle_init(); sas_test_init(&cpu, CORE, 1);
-    const uint32_t BAD_OUT = 0x0bffff00u;
+    const uint32_t BAD_OUT = (SR_GUEST_RAM_END - 0x100u);
     MEM_W32(OUT, 0xdeadbeefu);
     cpu.r[4] = CORE; cpu.r[5] = BAD_OUT;
     expect(sr_syscall(&cpu, NID_SAS_CORE) == SAS_ERROR_ADDRESS,
@@ -52377,7 +53277,7 @@ static void test_msgpipe_safety(void) {
     const uint32_t GUEST_OUT  = 0x08020000u;
     const uint32_t GUEST_NAME = 0x08030000u;
     const uint32_t GUEST_RES  = 0x08040000u; /* distinct resultSize slot */
-    const uint32_t ARENA_END  = 0x0c000000u;
+    const uint32_t ARENA_END  = SR_GUEST_RAM_END;
     g_mem[0x010000] = 'p'; g_mem[0x010001] = '0'; g_mem[0x010002] = 0;   /* pipe name */
     g_mem[0x030000] = 'p'; g_mem[0x030001] = '0'; g_mem[0x030002] = 0;
 
@@ -52617,7 +53517,7 @@ static void test_msgpipe_blocking(void) {
     const uint32_t GUEST_NAME = 0x08030000u;
     const uint32_t GUEST_RES = 0x08040000u;
     const uint32_t GUEST_TIMEOUT = 0x08050000u;
-    const uint32_t ARENA_END = 0x0c000000u;
+    const uint32_t ARENA_END = SR_GUEST_RAM_END;
     MEM_W8(GUEST_NAME, 'b');
     MEM_W8(GUEST_NAME + 1u, 'p');
     MEM_W8(GUEST_NAME + 2u, 0);
@@ -53072,7 +53972,7 @@ static void test_msgpipe_cancel_and_refer(void) {
     const uint32_t GUEST_INFO = 0x08050000u;
     const uint32_t GUEST_COUNTS = 0x08060000u;
     const uint32_t GUEST_TMO = 0x08070000u;
-    const uint32_t ARENA_END = 0x0c000000u;
+    const uint32_t ARENA_END = SR_GUEST_RAM_END;
     MEM_W8(GUEST_NAME, 'c'); MEM_W8(GUEST_NAME + 1u, 'r'); MEM_W8(GUEST_NAME + 2u, 0u);
     for (uint32_t i = 0; i < 8u; i++) MEM_W8(GUEST_BUF + i, (uint8_t)(0x50u + i));
 
@@ -55017,7 +55917,7 @@ static void test_hle_liveness_event_handoff(void) {
     s_cur = (int)(producer - s_tcb);
     producer->started = 1;
     s_live_event_obj = b1_call(NID_B1_CREATE_EVF, WSV_NAMEBUF, 0u, 0u, 0u);
-    s_live_event_out = 0x00250700u;
+    s_live_event_out = FIXTURE_LOW_RAM(0x00250700u);
     MEM_W32(s_live_event_out, 0u);
     s_live_event_ret = 0xffffffffu;
     s_live_event_returned = 0;
@@ -55104,7 +56004,7 @@ static void test_hle_liveness_timeout_cancel_delete(void) {
     s_cur = (int)(main_t - s_tcb);
     main_t->started = 1;
     s_live_race_obj = wsv_create(0, 1);
-    s_live_race_timeout_ptr = 0x00250780u;
+    s_live_race_timeout_ptr = FIXTURE_LOW_RAM(0x00250780u);
     MEM_W32(s_live_race_timeout_ptr, 100u);
     s_live_race_ret = 0xffffffffu;
     s_live_race_returned = 0;
@@ -55137,12 +56037,12 @@ static void test_hle_liveness_timeout_cancel_delete(void) {
     TCB *cancelled = liveness_start_waiter(liveness_race_waiter, 0x2a34u, 16);
     if (!cancelled || !cancelled->coro) return;
     s_cur = (int)(main_t - s_tcb);
-    MEM_W32(0x00250784u, 0xffffffffu);
+    MEM_W32(FIXTURE_LOW_RAM(0x00250784u), 0xffffffffu);
     cpu = (CpuState){0};
     cpu.r[4] = s_live_race_obj;
     cpu.r[5] = 0xffffffffu;
-    cpu.r[6] = 0x00250784u;
-    cpu.r[8] = 0x00250784u;
+    cpu.r[6] = FIXTURE_LOW_RAM(0x00250784u);
+    cpu.r[8] = FIXTURE_LOW_RAM(0x00250784u);
     expect(sr_syscall(&cpu, NID_WCR_CANCEL_SEMA) == 0u,
            "HLE cancel race cancels a blocked semaphore waiter");
     s_cur = (int)(cancelled - s_tcb);
@@ -55241,7 +56141,7 @@ static void test_td23_guest_pointer_validation(void) {
     sr_hle_init();
 
     CpuState cpu;
-    const uint32_t ARENA_END = 0x0c000000u;
+    const uint32_t ARENA_END = SR_GUEST_RAM_END;
     const uint32_t NID_ALLOC_PARTITION = 0x237dbd4fu;
     const uint32_t NID_SAVEDATA_INIT = 0x50c4cd57u;
 
@@ -55381,10 +56281,10 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
     extern void sr_hle_test_partition_reset(void);
     extern uint32_t sr_hle_test_compiled_sdk_version(void);
     extern uint32_t sr_hle_test_partition_bump_top(void);
-    const uint32_t options = 0x00280000u;
-    const uint32_t addr_out = 0x00280004u;
-    const uint32_t name = 0x00280010u;
-    const uint32_t long_name = 0x00280020u;
+    const uint32_t options = FIXTURE_LOW_RAM(0x00280000u);
+    const uint32_t addr_out = FIXTURE_LOW_RAM(0x00280004u);
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    const uint32_t long_name = FIXTURE_LOW_RAM(0x00280020u);
     reset_fixture();
     s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
     sr_hle_test_partition_reset();
@@ -55405,7 +56305,7 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
         expect(memblock_addr(uid, addr_out) != 0u, "sceKernelGetMemoryBlockAddr writes the allocated guest address");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
-        cpu.r[5] = 0x0bffffffu; /* 4-byte output crosses the guest-memory boundary */
+        cpu.r[5] = (SR_GUEST_RAM_END - 0x1u); /* 4-byte output crosses the guest-memory boundary */
         expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0x800200d3u,
                "sceKernelGetMemoryBlockAddr rejects an invalid output span");
         expect(memblock_free(uid) == 0u, "sceKernelFreeMemoryBlock releases its allocation");
@@ -55493,7 +56393,7 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
            "sceKernelAllocMemoryBlock returns MEMBLOCK_ALLOC_FAILED when partition space is exhausted");
     expect(memblock_alloc(name, 1u, 0xffffff00u, options) == 0x800200d9u,
            "a High block larger than the arena returns MEMBLOCK_ALLOC_FAILED");
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
 
     const uint32_t sdk_version = 0x03070000u;
@@ -55515,14 +56415,14 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
 static void test_memory_block_high_in_low_based_partition(void) {
     extern void sr_hle_test_partition_reset(void);
     extern uint32_t sr_hle_test_partition_bump_top(void);
-    const uint32_t addr_out = 0x00280004u;
-    const uint32_t name = 0x00280010u;
+    const uint32_t addr_out = FIXTURE_LOW_RAM(0x00280004u);
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
     title_hle_write_cstr(name, "test");
-    expect(sr_hle_test_partition_bump_top() == SR_VBLANK_STACK_BASE,
-           "memblock high: the default image's partition ends at the runtime stacks");
+    expect(sr_hle_test_partition_bump_top() == FIXTURE_LOW_PARTITION_TOP,
+           "memblock high: the default image has the expected partition ceiling");
 
     static const struct { uint32_t size, delta; } deltas[] = {
         {1u, 0x100u}, {2u, 0x100u}, {3u, 0x100u}, {4u, 0x100u}, {5u, 0x100u}, {0x11u, 0x100u},
@@ -55553,12 +56453,12 @@ static void test_memory_block_high_in_low_based_partition(void) {
            "stops nothing");
     expect(placed_ok, "memblock high: the blocks stack downward from the top of user RAM");
 
+    const uint32_t low_top = next_top < FIXTURE_LOW_PARTITION_TOP ? next_top : FIXTURE_LOW_PARTITION_TOP;
     uint32_t low = memblock_alloc(name, 0u, 0x100u, 0u);
     uint32_t low_addr = low != 0u && low < 0x80000000u ? memblock_addr(low, addr_out) : 0u;
-    expect(low_addr != 0u && low_addr + 0x100u <= SR_VBLANK_STACK_BASE &&
-               sr_hle_test_partition_bump_top() == SR_VBLANK_STACK_BASE,
-           "memblock high: a Low block still comes from the bump region, which the High blocks "
-           "leave whole");
+    expect(low_addr != 0u && low_addr + 0x100u <= low_top &&
+               sr_hle_test_partition_bump_top() == low_top,
+           "memblock high: a Low block comes from the bump region below the High blocks");
     int freed_ok = low_addr != 0u && memblock_free(low) == 0u;
     for (size_t i = 0; i < nuids; i++)
         if (memblock_free(uids[i]) != 0u) freed_ok = 0;
@@ -55845,7 +56745,7 @@ static void test_partition_skipped_gap_space_comes_back(void) {
     (void)sr_syscall(&cpu, NID_FREE_PART);
     expect(sr_hle_test_partition_heap_ptr() == heap0 && sr_hle_test_partition_free_block_count() == free0,
            "after the skipped-gap checks the bump pointer and the free list are back where they started");
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 }
 
 static void test_partition_ends_at_lowest_live_stack(void) {
@@ -55942,10 +56842,10 @@ static void test_partition_ends_at_lowest_live_stack(void) {
     upper_floor = sched_guest_stack_floor();
     /* sceKernelAllocMemoryBlock type 1 is the High path (sceKernelAllocPartitionMemory's type 1
      * is placed Low here). */
-    title_hle_write_cstr(0x00280010u, "high");
-    const uint32_t high = memblock_alloc(0x00280010u, 1u, 0x8000u, 0u);
+    title_hle_write_cstr(FIXTURE_LOW_RAM(0x00280010u), "high");
+    const uint32_t high = memblock_alloc(FIXTURE_LOW_RAM(0x00280010u), 1u, 0x8000u, 0u);
     expect(high != 0x800200d9u && high < 0x80000000u && high != 0u, "a High block is allocated");
-    const uint32_t high_head = memblock_addr(high, 0x00280004u);
+    const uint32_t high_head = memblock_addr(high, FIXTURE_LOW_RAM(0x00280004u));
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = upper;
     expect(sr_syscall(&cpu, 0x9fa03cd3u) == 0u, "the dormant thread above the High block is deleted");
     expect((sr_hle_test_partition_heap_ptr() + 0xFFu) < high_head && high_head + 0x8000u <= upper_floor,
@@ -55960,7 +56860,7 @@ static void test_partition_ends_at_lowest_live_stack(void) {
             free_over_high = 1;
     }
     expect(!free_over_high, "no free-list entry covers the live High block");
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 }
 
 /* PSP-MODULE-START-001: the module_start thread's 0x40000-byte stack is at the top of the user
@@ -55994,7 +56894,7 @@ static void test_max_free_unchanged_after_top_stack_deleted(void) {
     uint32_t after = sr_syscall(&cpu, NID_MAX_FREE);
     expect(after == before && after == lower_floor - base0,
            "MaxFreeMemSize is unchanged after the top stack is freed (PSP-MODULE-START-001)");
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 }
 
 /* sceKernelQueryModuleInfo answers the main module from its generated record, as uOFW
@@ -56075,7 +56975,7 @@ static void test_query_module_info_answers_main_module_record(void) {
     s_cur = caller;
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = main_id; cpu.r[5] = 0u;
     expect(sr_syscall(&cpu, NID_QUERY) == 0x800200d3u, "a null buffer is ILLEGAL_ADDR");
-    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = main_id; cpu.r[5] = 0x0c000000u - 64u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = main_id; cpu.r[5] = SR_GUEST_RAM_END - 64u;
     expect(sr_syscall(&cpu, NID_QUERY) == 0x800200d3u,
            "a buffer without 96 writable bytes is ILLEGAL_ADDR");
     MEM_W32(BUF, 96u);
@@ -56096,7 +56996,7 @@ static void test_query_module_info_answers_main_module_record(void) {
     sr_hle_test_set_compiled_sdk_version(0u);
     sr_hle_test_module_reset();
     s_fixture_loaded_base = UINT32_MAX;
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 }
 
 /* #1385: sceKernelGetModuleIdByAddress and sceKernelGetModuleId resolve through the
@@ -56165,7 +57065,7 @@ static void test_module_id_queries_resolve_owning_module(void) {
 
     sr_hle_test_module_reset();
     s_fixture_loaded_base = UINT32_MAX;
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 }
 
 /* sceDisplayIsForeground, sceKernelGetModuleIdList, LoadExecForUser_362A956B and the utility
@@ -56203,7 +57103,7 @@ static void test_imports_20261102_measured_contracts(void) {
 
     /* idlist.expected: byte size, whole entries, count is the module total, the caller's module is in it. */
     const uint32_t NID_ID_LIST = NID_SCE_KERNEL_GET_MODULE_ID_LIST, NID_GET_ID_BY_ADDR = 0xd8b73127u;
-    const uint32_t BUF = 0x00200600u, CNT = 0x00200680u;
+    const uint32_t BUF = FIXTURE_LOW_RAM(0x00200600u), CNT = FIXTURE_LOW_RAM(0x00200680u);
     const uint32_t A_BASE = 0x08a10000u, B_BASE = 0x08a20000u, SPAN = 0x10000u;
     s_fixture_loaded_base = 0x08804000u;
     s_fixture_loaded_end = 0x08a00000u;
@@ -56272,21 +57172,21 @@ static void test_imports_20261102_measured_contracts(void) {
     expect(sr_hle_test_unmodelled_stops() == stops, "the recorded pointer refusals stop nothing");
     /* A pointer outside guest memory that is not in the kernel segment has no recorded cell: it
      * still stops by name, before anything is written. */
-    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = BUF; cpu.r[5] = 32u; cpu.r[6] = 0x0c000000u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = BUF; cpu.r[5] = 32u; cpu.r[6] = SR_GUEST_RAM_END;
     (void)sr_syscall(&cpu, NID_ID_LIST);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u && MEM_R32(BUF) == 0xdeadbeefu,
            "a count pointer outside guest memory stops by name and writes nothing");
-    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0x0c000000u; cpu.r[5] = 4u; cpu.r[6] = CNT;
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = SR_GUEST_RAM_END; cpu.r[5] = 4u; cpu.r[6] = CNT;
     (void)sr_syscall(&cpu, NID_ID_LIST);
     expect(sr_hle_test_unmodelled_stops() == stops + 2u && MEM_R32(CNT) == 0xffffffffu,
            "a buffer outside guest memory stops by name and leaves count untouched");
     sr_hle_test_module_reset();
     s_fixture_loaded_base = UINT32_MAX;
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
 
     /* exit.expected: LoadExecForUser_362A956B reads the registered exit callback's argument block. */
     const uint32_t NID_LOADEXEC_362 = 0x362a956bu, NID_CREATE_CB = 0xe81caf8fu, NID_REG_EXIT = 0x4ac57943u;
-    const uint32_t NAME = 0x00200700u, BLOCK = 0x00200720u, PARAMS = 0x00200740u;
+    const uint32_t NAME = FIXTURE_LOW_RAM(0x00200700u), BLOCK = FIXTURE_LOW_RAM(0x00200720u), PARAMS = FIXTURE_LOW_RAM(0x00200740u);
     expect(sr_hle_test_is_registered(NID_LOADEXEC_362), "LoadExecForUser_362A956B is registered");
     memset(&cpu, 0, sizeof(cpu));
     expect(sr_syscall(&cpu, NID_LOADEXEC_362) == 0x800201a1u, "without an exit callback: UNKNOWN_CBID");
@@ -56391,22 +57291,22 @@ static void test_partition_spans_the_whole_user_partition(void) {
            SR_VBLANK_STACK_TOP == nested_base,
            "the runtime's VBLANK stack and nested frames sit in kernel RAM, below the volatile partition");
 
-    /* An image linked at a low address: the free span stops below the runtime's stacks. */
+    /* A low image still leaves the runtime's stacks outside the free partition. */
     reset_fixture();
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
     sr_hle_init();
     base0 = sr_hle_test_partition_heap_ptr();
-    expect(sr_hle_test_partition_bump_top() == SR_VBLANK_STACK_BASE,
-           "a low-based partition ends at the runtime's VBLANK stack");
+    expect(sr_hle_test_partition_bump_top() == FIXTURE_LOW_PARTITION_TOP,
+           "a low image has the expected partition ceiling");
     memset(&cpu, 0, sizeof(cpu));
     uint32_t low_free = sr_syscall(&cpu, NID_MAX_FREE);
-    expect(low_free == SR_VBLANK_STACK_BASE - base0,
+    expect(low_free == FIXTURE_LOW_PARTITION_TOP - base0,
            "the reported free memory excludes the runtime's stacks");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = 0u; cpu.r[7] = low_free + 0x100u;
     expect(sr_syscall(&cpu, NID_ALLOC_PART) == 0x800200d9u /* MEMBLOCK_ALLOC_FAILED */,
-           "a block that would cover the runtime's stacks is refused");
+           "a block that exceeds the partition ceiling is refused");
 
     /* A fixed reservation above kernel RAM (a late PRX base) returns the skipped span to the
      * free list without the runtime's stacks, and none may be reserved over them. */
@@ -56424,8 +57324,16 @@ static void test_partition_spans_the_whole_user_partition(void) {
             fa < nested_end && fa + fs > SR_VBLANK_STACK_BASE)
             overlapping++;
     }
+#ifdef SR_LITE_COMPACT_MEMORY
+    uint32_t free_addr = 0u, free_size = 0u;
+    expect(pieces == 1 && overlapping == 0 &&
+               sr_hle_test_partition_get_free_block(0, &free_addr, &free_size) == 1 &&
+               free_addr == base0 && free_size == 0x09000000u - base0,
+           "the skipped span returns to the compact user partition above the runtime's stacks");
+#else
     expect(pieces >= 2 && overlapping == 0,
            "the skipped span returns to the free list around the runtime's stacks");
+#endif
 }
 
 /* A PSP takes a thread stack, and a High memory block, from the highest free block of the user
@@ -56438,8 +57346,8 @@ static void test_partition_spans_the_whole_user_partition(void) {
 #define FPB_NID_GET_HEAD   0x9d9a5ba1u
 #define FPB_NID_FREE_PART  0xb6d61d02u
 #define FPB_NID_MAX_FREE   0xa291f107u
-#define FPB_NAME           0x00280010u
-#define FPB_ADDR_OUT       0x00280004u
+#define FPB_NAME           FIXTURE_LOW_RAM(0x00280010u)
+#define FPB_ADDR_OUT       FIXTURE_LOW_RAM(0x00280004u)
 #define FPB_ENTRY          0x08900000u
 
 static uint32_t fpb_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
@@ -56546,7 +57454,7 @@ static void test_high_requests_take_a_freed_partition_block(void) {
     (void)fpb_call(NID_SCE_KERNEL_DELETE_THREAD, under, 0u, 0u, 0u);
     (void)memblock_free(h2);
 
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
 }
 
@@ -56595,7 +57503,7 @@ static void test_refused_arena_range_spares_a_freed_block_stack(void) {
     (void)fpb_call(NID_SCE_KERNEL_DELETE_THREAD, s2, 0u, 0u, 0u);
     (void)fpb_free(low);
 
-    s_fixture_loaded_end = 0x00400000u;
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
 }
 
@@ -57727,9 +58635,9 @@ static void test_tlspl_highmem_pool(void) {
         sr_hle_init();
         sr_hle_test_tlspl_highmem_note_reset();
         TCB *thread = fixture_thread(0x33b1u, TH_RUNNING, 32);
-        expect(thread != NULL &&
-                   (sr_hle_test_partition_bump_top() == SR_VBLANK_STACK_BASE) == !user_ram,
-               "tlspl highmem: only the default image's partition ends at the runtime stacks");
+        const uint32_t low_top = user_ram ? SR_STACK_ARENA_CEIL : FIXTURE_LOW_PARTITION_TOP;
+        expect(thread != NULL && sr_hle_test_partition_bump_top() == low_top,
+               "tlspl highmem: the partition has the expected ceiling for each image layout");
         if (!thread) break;
         s_cur = (int)(thread - s_tcb);
 
@@ -57761,7 +58669,7 @@ static void test_tlspl_highmem_pool(void) {
                        MEM_R32(TLSPL_INFO + 48u) == 4u && MEM_R32(TLSPL_INFO + 52u) == 4u &&
                        MEM_R32(TLSPL_INFO + 56u) == 0u,
                    "tlspl highmem: the status reads attr 0x4000, block size 0x100 and 4 free blocks of 4");
-            if (user_ram)
+            if (low_top == SR_STACK_ARENA_CEIL)
                 expect(taken == 0x400u,
                        "tlspl highmem: the pool takes its 1024 bytes from the free total");
             const uint32_t a_low = selftest_tlspl_get_addr(low);
@@ -57769,7 +58677,7 @@ static void test_tlspl_highmem_pool(void) {
             const uint32_t a_second = selftest_tlspl_get_addr(second);
             expect(a_low != 0u && a_high == SR_STACK_ARENA_CEIL - 0x400u &&
                        a_second == a_high - 0x400u && a_low < a_second &&
-                       (user_ram || a_low < SR_VBLANK_STACK_BASE),
+                       a_low < low_top,
                    "tlspl highmem: the pools sit at the top of user RAM, the second below the "
                    "first, and the attr 0 pool below both");
             expect(selftest_tlspl_simple(high, NID_TLSPL_FREE) == 0u &&
@@ -58008,9 +58916,9 @@ static void test_fpl_blocking_waits(void) {
     s_cur = (int)(cur - s_tcb);
     cur->started = 1;
 
-    uint32_t out1 = 0x00271010u;
-    uint32_t out2 = 0x00271014u;
-    uint32_t out3 = 0x00271018u;
+    uint32_t out1 = FIXTURE_LOW_RAM(0x00271010u);
+    uint32_t out2 = FIXTURE_LOW_RAM(0x00271014u);
+    uint32_t out3 = FIXTURE_LOW_RAM(0x00271018u);
 
     /* ---- 1. FreeFpl reuse and validation ---- */
     uint32_t pool = selftest_fpl_create(64, 2);
@@ -58129,7 +59037,7 @@ static void test_fpl_blocking_waits(void) {
     addr1 = MEM_R32(out1);
 
     /* Timeout = 0 returns immediately without blocking */
-    uint32_t toptr_0 = 0x00271030u;
+    uint32_t toptr_0 = FIXTURE_LOW_RAM(0x00271030u);
     MEM_W32(toptr_0, 0u);
     MEM_W32(out2, 0xfeedfaceu);
     TCB *th_to = fixture_thread(0x133u, TH_READY, 32);
@@ -58146,7 +59054,7 @@ static void test_fpl_blocking_waits(void) {
     w_to.tcb->started = 1;
     w_to.pool_uid = pool;
     w_to.outptr = out2;
-    uint32_t toptr_exp = 0x00271034u;
+    uint32_t toptr_exp = FIXTURE_LOW_RAM(0x00271034u);
     MEM_W32(toptr_exp, 50000u);
     w_to.toptr = toptr_exp;
     w_to.tcb->coro = sr_coro_create(selftest_fpl_waiter_fiber_body, &w_to, (size_t)4 << 20);
@@ -58215,7 +59123,7 @@ static uint32_t std_handle_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t
 static void test_std_handles_measured(void) {
     reset_fixture();
     sr_hle_init();
-    const uint32_t buf = 0x00240c00u;
+    const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
     MEM_W8(buf, (uint8_t)'x');
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
@@ -58267,7 +59175,7 @@ static void test_std_handles_unmeasured_are_named(void) {
            BOUNDARY = 0x80010086u, REFUSED = 0x80020325u };
     reset_fixture();
     sr_hle_init();
-    const uint32_t buf = 0x00240c00u, result = 0x00240c10u;
+    const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u), result = FIXTURE_LOW_RAM(0x00240c10u);
     MEM_W8(buf, (uint8_t)'x');
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
@@ -58382,9 +59290,9 @@ static void test_vpl_blocking_waits(void) {
     s_cur = (int)(cur - s_tcb);
     cur->started = 1;
 
-    uint32_t out1 = 0x00271040u;
-    uint32_t out2 = 0x00271044u;
-    uint32_t out3 = 0x00271048u;
+    uint32_t out1 = FIXTURE_LOW_RAM(0x00271040u);
+    uint32_t out2 = FIXTURE_LOW_RAM(0x00271044u);
+    uint32_t out3 = FIXTURE_LOW_RAM(0x00271048u);
 
     /* ---- 1. FreeVpl reuse and validation ---- */
     /* PSP-B1-01: 0x130 bytes hand out 0x110, two 128-byte blocks of 136. */
@@ -58528,7 +59436,7 @@ static void test_vpl_blocking_waits(void) {
     addr1 = MEM_R32(out1);
 
     /* Timeout = 0 returns immediately without blocking */
-    uint32_t toptr_0 = 0x00271050u;
+    uint32_t toptr_0 = FIXTURE_LOW_RAM(0x00271050u);
     MEM_W32(toptr_0, 0u);
     MEM_W32(out2, 0xfeedfaceu);
     TCB *th_to = fixture_thread(0x139u, TH_READY, 32);
@@ -58546,7 +59454,7 @@ static void test_vpl_blocking_waits(void) {
     w_to.pool_uid = vpool;
     w_to.req_size = 128;
     w_to.outptr = out2;
-    uint32_t toptr_exp = 0x00271054u;
+    uint32_t toptr_exp = FIXTURE_LOW_RAM(0x00271054u);
     MEM_W32(toptr_exp, 50000u);
     w_to.toptr = toptr_exp;
     w_to.tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, &w_to, (size_t)4 << 20);
@@ -58616,7 +59524,7 @@ static void test_fpl_create_size_product_does_not_wrap(void) {
     /* A product that fits is still a pool of exactly that many blocks. */
     uint32_t uid = selftest_fpl_create(0x40u, 4u);
     expect(uid != 0u && uid < 0x80000000u, "CreateFpl 0x40 x 4 makes a pool");
-    uint32_t out = 0x00271060u, seen = 0u;
+    uint32_t out = FIXTURE_LOW_RAM(0x00271060u), seen = 0u;
     for (int k = 0; k < 4; k++)
         if (selftest_fpl_try_allocate(uid, out) == 0u) seen++;
     expect(seen == 4u && selftest_fpl_try_allocate(uid, out) == FPL_NO_MEMORY_ERR,
@@ -58632,7 +59540,7 @@ static void test_fpl_free_bounds_do_not_wrap(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    uint32_t out = 0x00271070u;
+    uint32_t out = FIXTURE_LOW_RAM(0x00271070u);
     uint32_t pool = selftest_fpl_create(2u, 2u);
     expect(pool != 0u && pool < 0x80000000u, "FPL bounds: a 2 x 2-byte pool is created");
     expect(selftest_fpl_free(pool, 0xfffffffeu) == 0x80000103u,
@@ -58674,7 +59582,7 @@ static void test_vpl_free_serves_every_waiter_that_fits(void) {
     TCB *cur = fixture_thread(0x6a20u, TH_RUNNING, 32);
     s_cur = (int)(cur - s_tcb);
     cur->started = 1;
-    const uint32_t held_out = 0x00271050u, out1 = 0x00271054u, out2 = 0x00271058u;
+    const uint32_t held_out = FIXTURE_LOW_RAM(0x00271050u), out1 = FIXTURE_LOW_RAM(0x00271054u), out2 = FIXTURE_LOW_RAM(0x00271058u);
     /* PSP-B1-01 accounting: a 0x200-byte pool hands out 0x1e0 bytes, all of them to one
      * 0x1d8-byte block, and two 0x40-byte blocks cost 0x48 each. */
     uint32_t vpool = selftest_vpl_create(0x200u);
@@ -58733,8 +59641,8 @@ static void test_pool_released_waiter_leaves_queue(void) {
     TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
     s_cur = (int)(cur - s_tcb);
     cur->started = 1;
-    const uint32_t out1 = 0x00271080u, out2 = 0x00271084u, toptr = 0x00271088u;
-    const uint32_t info = 0x00271100u;
+    const uint32_t out1 = FIXTURE_LOW_RAM(0x00271080u), out2 = FIXTURE_LOW_RAM(0x00271084u), toptr = FIXTURE_LOW_RAM(0x00271088u);
+    const uint32_t info = FIXTURE_LOW_RAM(0x00271100u);
     CpuState cpu;
 
     for (int vpl = 0; vpl < 2; vpl++) {
@@ -58832,15 +59740,15 @@ static void test_pool_uids_come_from_the_shared_pool(void) {
     expect(!collided, "pool uids: no later shared-pool UID equals a live FPL or VPL UID");
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
-    MEM_W32(0x00271200u, 56u);
+    MEM_W32(FIXTURE_LOW_RAM(0x00271200u), 56u);
     cpu.r[4] = fpl;
-    cpu.r[5] = 0x00271200u;
+    cpu.r[5] = FIXTURE_LOW_RAM(0x00271200u);
     expect(sr_syscall(&cpu, NID_RFS_REFER_FPL) == 0u, "pool uids: ReferFplStatus finds the pool by its UID");
     expect(selftest_fpl_delete(fpl) == 0u && selftest_vpl_delete(vpl) == 0u,
            "pool uids: both pools delete by their UIDs");
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = fpl;
-    cpu.r[5] = 0x00271200u;
+    cpu.r[5] = FIXTURE_LOW_RAM(0x00271200u);
     expect(sr_syscall(&cpu, NID_RFS_REFER_FPL) == FPL_UNKNOWN_ID_ERR,
            "pool uids: a deleted FPL UID is unknown");
 }
@@ -58854,7 +59762,7 @@ static void test_partition_alloc_size_zero_refused(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    const uint32_t name = 0x00271300u;
+    const uint32_t name = FIXTURE_LOW_RAM(0x00271300u);
     MEM_W8(name, (uint8_t)'z');
     MEM_W8(name + 1u, 0u);
     static const struct { uint32_t part, type; const char *what; } cases[] = {
@@ -59027,7 +59935,7 @@ static void test_pools_past_the_old_table(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    const uint32_t count_out = 0x00271400u, out = 0x00271404u, info = 0x00271440u;
+    const uint32_t count_out = FIXTURE_LOW_RAM(0x00271400u), out = FIXTURE_LOW_RAM(0x00271404u), info = FIXTURE_LOW_RAM(0x00271440u);
     char msg[192];
     for (int vpl = 0; vpl < 2; vpl++) {
         const char *k = vpl ? "VPL" : "FPL";
@@ -59139,7 +60047,7 @@ static void test_fpl_create_alignment_option(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    const uint32_t opt = 0x00271500u, out = 0x00271480u, info = 0x00271540u;
+    const uint32_t opt = FIXTURE_LOW_RAM(0x00271500u), out = FIXTURE_LOW_RAM(0x00271480u), info = FIXTURE_LOW_RAM(0x00271540u);
     char msg[160];
 
     MEM_W32(opt + 0u, 8u);
@@ -59233,7 +60141,7 @@ static void test_fpl_aligned_pool_wakes_waiter_with_aligned_block(void) {
     TCB *cur = fixture_thread(0x101u, TH_RUNNING, 8);   /* never preempted by the waiter */
     s_cur = (int)(cur - s_tcb);
     cur->started = 1;
-    const uint32_t opt = 0x00271500u, out1 = 0x00271480u, out2 = 0x00271484u;
+    const uint32_t opt = FIXTURE_LOW_RAM(0x00271500u), out1 = FIXTURE_LOW_RAM(0x00271480u), out2 = FIXTURE_LOW_RAM(0x00271484u);
     char msg[192];
     MEM_W32(opt + 0u, 8u);
     MEM_W32(opt + 4u, 32u);
@@ -59313,7 +60221,7 @@ static void test_pool_delete_tears_down_before_waking(void) {
         TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
         s_cur = (int)(cur - s_tcb);
         cur->started = 1;
-        const uint32_t out1 = 0x00271480u, out2 = 0x00271484u;
+        const uint32_t out1 = FIXTURE_LOW_RAM(0x00271480u), out2 = FIXTURE_LOW_RAM(0x00271484u);
         const uint32_t pool = vpl ? selftest_vpl_create(256u) : selftest_fpl_create(64u, 1u);
         const uint32_t rc = vpl ? selftest_vpl_allocate(pool, 216u, out1, 0u) : selftest_fpl_allocate(pool, out1, 0u);
         snprintf(msg, sizeof msg, "%s delete order: the owner exhausts a new pool", k);
@@ -59385,7 +60293,7 @@ static void test_pool_priority_attribute_orders_waiters(void) {
             TCB *cur = fixture_thread(0x101u, TH_RUNNING, 8);   /* never preempted by a waiter */
             s_cur = (int)(cur - s_tcb);
             cur->started = 1;
-            const uint32_t out0 = 0x00271500u, out1 = 0x00271504u, out2 = 0x00271508u;
+            const uint32_t out0 = FIXTURE_LOW_RAM(0x00271500u), out1 = FIXTURE_LOW_RAM(0x00271504u), out2 = FIXTURE_LOW_RAM(0x00271508u);
             CpuState cpu;
             memset(&cpu, 0, sizeof cpu);
             cpu.r[4] = FPL_NAMEBUF;
@@ -59450,7 +60358,7 @@ static void test_fpl_calls_are_quiet_without_trace(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    const uint32_t out = 0x00271580u;
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271580u);
     rt_capture_begin();
     const uint32_t pool = selftest_fpl_create(64u, 1u);
     const uint32_t ok = selftest_fpl_try_allocate(pool, out);
@@ -59818,7 +60726,7 @@ static void test_mbx_lifecycle_and_ordering(void) {
  * MUTANT: restore the 128-message array -- the 129th SendMbx answers NO_MEMORY. MUTANT:
  *   restore the 32-mailbox array -- the 33rd CreateMbx answers NO_MEMORY. MUTANT: restore the
  *   64-waiter array -- the 65th receiver answers NO_MEMORY instead of waiting. */
-#define MBX_BULK_BASE   0x00244000u
+#define MBX_BULK_BASE   FIXTURE_LOW_RAM(0x00244000u)
 #define MBX_BULK_COUNT  200u
 #define MBX_BULK_BOXES  40u
 #define MBX_BULK_WAITERS 70u
@@ -60431,13 +61339,14 @@ static uint32_t mtx_create_raw(uint32_t name_addr, uint32_t attr, int init_count
 static uint32_t mtx_create(const char *name, uint32_t attr, int init_count) {
     static uint32_t name_cur = 0x00260000u;
     name_cur = (name_cur + 64u) & 0x002ffff0u;
+    const uint32_t name_addr = FIXTURE_LOW_RAM(name_cur);
     if (name) {
         size_t len = strlen(name);
         for (size_t i = 0; i <= len; i++) {
-            MEM_W8(name_cur + (uint32_t)i, (uint8_t)name[i]);
+            MEM_W8(name_addr + (uint32_t)i, (uint8_t)name[i]);
         }
     }
-    return mtx_create_raw(name ? name_cur : 0, attr, init_count);
+    return mtx_create_raw(name ? name_addr : 0, attr, init_count);
 }
 
 static uint32_t mtx_delete(uint32_t uid) {
@@ -60500,7 +61409,7 @@ typedef struct {
 } SceKernelMutexInfoTest;
 
 static int mtx_get_info(uint32_t uid, SceKernelMutexInfoTest *out) {
-    uint32_t buf = 0x00270000u;
+    uint32_t buf = FIXTURE_LOW_RAM(0x00270000u);
     memset(out, 0, sizeof(*out));
     MEM_W32(buf, (uint32_t)sizeof(SceKernelMutexInfoTest));
     uint32_t rc = mtx_refer(uid, buf);
@@ -60718,7 +61627,7 @@ static void test_mutex_departure_schedules_released_waiter(int cancel, int waite
     const char *who = cancel ? "CancelMutex" : "DeleteMutex";
     const char *rank = waiter_priority < 32 ? "higher" : waiter_priority == 32 ? "equal" : "lower";
     const int stronger = waiter_priority < 32;
-    const uint32_t num_wait_addr = 0x00271000u;
+    const uint32_t num_wait_addr = FIXTURE_LOW_RAM(0x00271000u);
     char msg[192];
     reset_fixture();
     sr_hle_init();
@@ -60838,7 +61747,7 @@ static void test_pool_cb_waiter_takes_block_freed_by_its_callback(void) {
         TCB *thread = fixture_thread(0x6a11u + (uint32_t)vpl * 4u, TH_READY, 40);
         owner->started = thread->started = 1;
         s_cur = (int)(owner - s_tcb);
-        const uint32_t held_out = 0x00271040u, wait_out = 0x00271044u;
+        const uint32_t held_out = FIXTURE_LOW_RAM(0x00271040u), wait_out = FIXTURE_LOW_RAM(0x00271044u);
         uint32_t pool = vpl ? selftest_vpl_create(0x100u) : selftest_fpl_create(64u, 1u);
         expect(pool != 0u && pool < 0x80000000u, "pool CB free: the pool is created");
         uint32_t rc = vpl ? selftest_vpl_try_allocate(pool, 0xc0u, held_out)
@@ -60915,7 +61824,7 @@ static void test_vpl_free_serves_waiter_behind_parked_callback(void) {
     TCB *owner = fixture_thread(0x6a30u, TH_RUNNING, 32);
     owner->started = 1;
     s_cur = (int)(owner - s_tcb);
-    const uint32_t held_out = 0x00271200u, first_out = held_out + 4u;
+    const uint32_t held_out = FIXTURE_LOW_RAM(0x00271200u), first_out = held_out + 4u;
     const uint32_t next_out = held_out + 8u;
     uint32_t pool = selftest_vpl_create(0x200u);
     expect(selftest_vpl_try_allocate(pool, 0x1d8u, held_out) == 0u,
@@ -61008,7 +61917,7 @@ static void test_vpl_priority_reserves_blocks_before_waiters_run(void) {
     TCB *owner = fixture_thread(0x6a40u, TH_RUNNING, 8);
     owner->started = 1;
     s_cur = (int)(owner - s_tcb);
-    const uint32_t held_out = 0x00271400u;
+    const uint32_t held_out = FIXTURE_LOW_RAM(0x00271400u);
     CpuState cpu = {0};
     cpu.r[5] = 2u; cpu.r[6] = 0x100u; cpu.r[7] = 0x1020u;
     uint32_t pool = sr_syscall(&cpu, NID_VPL_CREATE);
@@ -61024,7 +61933,7 @@ static void test_vpl_priority_reserves_blocks_before_waiters_run(void) {
         w->pool_uid = pool;
         w->req_size = 0x800u - (uint32_t)i * 0x100u;
         w->outptr = held_out + 8u + (uint32_t)i * 4u;
-        w->status_ptr = 0x00271500u + (uint32_t)i * 0x40u;
+        w->status_ptr = FIXTURE_LOW_RAM(0x00271500u) + (uint32_t)i * 0x40u;
         w->status_result = ~0u;
         MEM_W32(w->outptr, 0xfeedfaceu);
         w->tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, w, (size_t)4 << 20);
@@ -61080,7 +61989,7 @@ static void test_vpl_whole_pool_priority_arrival(void) {
         TCB *owner = fixture_thread(0x6a60u, TH_RUNNING, 8);
         owner->started = 1;
         s_cur = (int)(owner - s_tcb);
-        const uint32_t held_out = 0x00271900u;
+        const uint32_t held_out = FIXTURE_LOW_RAM(0x00271900u);
         CpuState cpu = {0};
         cpu.r[5] = 2u; cpu.r[6] = priority ? 0x100u : 0u; cpu.r[7] = 0x1020u;
         uint32_t pool = sr_syscall(&cpu, NID_VPL_CREATE);
@@ -61097,7 +62006,7 @@ static void test_vpl_whole_pool_priority_arrival(void) {
             w->pool_uid = pool;
             w->req_size = 0x800u - (uint32_t)i * 0x100u;
             w->outptr = held_out + 4u + (uint32_t)i * 4u;
-            w->status_ptr = 0x00271a00u + (uint32_t)i * 0x40u;
+            w->status_ptr = FIXTURE_LOW_RAM(0x00271a00u) + (uint32_t)i * 0x40u;
             w->status_result = ~0u;
             MEM_W32(w->outptr, 0xfeedfaceu);
             w->tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, w, (size_t)4 << 20);
@@ -61149,7 +62058,7 @@ static void test_vpl_abandoned_reservation_serves_next_waiter(void) {
     TCB *owner = fixture_thread(0x6a50u, TH_RUNNING, 32);
     owner->started = 1;
     s_cur = (int)(owner - s_tcb);
-    const uint32_t held_out = 0x00271800u, info = held_out + 0x40u;
+    const uint32_t held_out = FIXTURE_LOW_RAM(0x00271800u), info = held_out + 0x40u;
     uint32_t pool = selftest_vpl_create(0x200u);
     expect(selftest_vpl_try_allocate(pool, 0x1d8u, held_out) == 0u,
            "VPL abandoned grant: owner exhausts the pool");
@@ -61447,7 +62356,7 @@ static void test_psp_mutex(void) {
 
     /* ---- T14, T15, T16: Timeout cases ---- */
     uint32_t m_to = mtx_create("to_mtx", 0, 1);
-    uint32_t toptr_0 = 0x00270080u; MEM_W32(toptr_0, 0u);
+    uint32_t toptr_0 = FIXTURE_LOW_RAM(0x00270080u); MEM_W32(toptr_0, 0u);
     TCB *th_to = fixture_thread(0x107u, TH_READY, 32);
     s_cur = (int)(th_to - s_tcb);
     expect(mtx_lock(m_to, 1, toptr_0) == 0x800201a8u, "T14: timeout 0 returns 0x800201a8 immediately");
@@ -61457,7 +62366,7 @@ static void test_psp_mutex(void) {
     MtxWaiterCtx w_to; memset(&w_to, 0, sizeof w_to);
     w_to.uid = 0x108u; w_to.tcb = fixture_thread(w_to.uid, TH_READY, 32); w_to.tcb->started = 1;
     w_to.mtx_uid = m_to; w_to.count = 1;
-    uint32_t toptr_exp = 0x00270084u; MEM_W32(toptr_exp, 50000u);
+    uint32_t toptr_exp = FIXTURE_LOW_RAM(0x00270084u); MEM_W32(toptr_exp, 50000u);
     w_to.toptr = toptr_exp;
     w_to.tcb->coro = sr_coro_create(mtx_waiter_fiber_body, &w_to, (size_t)4 << 20);
     s_cur = (int)(w_to.tcb - s_tcb); sr_coro_switch(w_to.tcb->coro);
@@ -61474,7 +62383,7 @@ static void test_psp_mutex(void) {
     MtxWaiterCtx w_sat; memset(&w_sat, 0, sizeof w_sat);
     w_sat.uid = 0x109u; w_sat.tcb = fixture_thread(w_sat.uid, TH_READY, 32); w_sat.tcb->started = 1;
     w_sat.mtx_uid = m_to; w_sat.count = 1;
-    uint32_t toptr_sat = 0x00270088u; MEM_W32(toptr_sat, 100000u);
+    uint32_t toptr_sat = FIXTURE_LOW_RAM(0x00270088u); MEM_W32(toptr_sat, 100000u);
     w_sat.toptr = toptr_sat;
     w_sat.tcb->coro = sr_coro_create(mtx_waiter_fiber_body, &w_sat, (size_t)4 << 20);
     s_cur = (int)(w_sat.tcb - s_tcb); sr_coro_switch(w_sat.tcb->coro);
@@ -61545,9 +62454,9 @@ static void test_psp_mutex(void) {
         mtx_delete(m_neg);
     }
 
-    uint32_t num_wait_out = 0x00270090u; MEM_W32(num_wait_out, 0xdeadbeefu);
+    uint32_t num_wait_out = FIXTURE_LOW_RAM(0x00270090u); MEM_W32(num_wait_out, 0xdeadbeefu);
     s_cur = (int)(cur - s_tcb);
-    expect(mtx_cancel(m_cn, 0, 0x0c000000u - 2) == 0x80000103u,
+    expect(mtx_cancel(m_cn, 0, SR_GUEST_RAM_END - 2) == 0x80000103u,
            "T21: CancelMutex rejects an invalid numWaitThreads pointer");
     expect(mtx_get_info(m_cn, &info) && info.currentCount == 1 &&
            info.lockThread == (int32_t)cur->uid && info.numWaitThreads == 1,
@@ -61563,10 +62472,10 @@ static void test_psp_mutex(void) {
 
     /* ---- T22: ReferMutexStatus partial buffers and errors ---- */
     uint32_t m_ref = mtx_create("ref_probe", 0, 1);
-    uint32_t ref_buf = 0x00270100u;
+    uint32_t ref_buf = FIXTURE_LOW_RAM(0x00270100u);
     expect(mtx_refer(0, ref_buf) == 0x800201c3u, "T22: ReferMutexStatus invalid UID returns 0x800201c3");
     expect(mtx_refer(m_ref, 0) == 0x80000103u, "T22: ReferMutexStatus NULL info_addr returns 0x80000103");
-    expect(mtx_refer(m_ref, 0x0c000000u - 2) == 0x80000103u, "T22: ReferMutexStatus unmapped info_addr returns 0x80000103");
+    expect(mtx_refer(m_ref, SR_GUEST_RAM_END - 2) == 0x80000103u, "T22: ReferMutexStatus unmapped info_addr returns 0x80000103");
 
     MEM_W32(ref_buf, 0u); MEM_W32(ref_buf + 4, 0xaaaaaaaa);
     expect(mtx_refer(m_ref, ref_buf) == 0, "T22: ReferMutexStatus size=0 returns 0");
@@ -61578,7 +62487,7 @@ static void test_psp_mutex(void) {
 
     MEM_W32(ref_buf, 12u);
     expect(mtx_refer(m_ref, ref_buf) == 0, "T22: ReferMutexStatus size=12 returns 0");
-    expect(MEM_R32(ref_buf) == 56u && memcmp((const void *)((char *)g_mem_base + (ref_buf + 4)), "ref_probe", 8) == 0,
+    expect(MEM_R32(ref_buf) == 56u && memcmp(SR_HOST_LINEAR(ref_buf + 4u), "ref_probe", 8) == 0,
            "T22: size=12 wrote size and prefix of name");
     mtx_delete(m_ref);
 
@@ -62046,12 +62955,12 @@ static int oracle_parse_args(int argc, char **argv, OracleArgs *out) {
 }
 
 static int oracle_runtime_init(void) {
-    g_mem_base = (uint8_t *)calloc(1, 0x0c000000u);
+    g_mem_base = (uint8_t *)calloc(1, SR_GUEST_ARENA_SIZE);
     if (!g_mem_base) {
         fprintf(stderr, "hle_thread_selftest: cannot allocate guest arena for PSP oracle\n");
         return 0;
     }
-    g_mem = g_mem_base + 0x08000000u;
+    g_mem = g_mem_base + FIXTURE_RAM_BACKING_OFFSET;
     s_cpu = &s_cpu_store;
     sched_init(&s_cpu_store);
     return 1;
@@ -64818,12 +65727,36 @@ static void exit_game_atexit_probe(void) { _Exit(EXITGAME_ATEXIT); }
 #define EXITGAME_NO_CHEATS 94  /* the child could not start a held cheat (SR_TEST_EXITGAME_CHEATS) */
 static int exit_game_cheats_held(const char *log_path);   /* with the cheats tests below */
 
+#ifdef SR_LITE_COMPACT_MEMORY
+static int run_compact_exit_dump(const char *view) {
+    CpuState cpu = {0};
+    uint32_t base = strcmp(view, "scratchpad") == 0 ? 0x00010000u : 0x04600000u;
+    uint32_t size = base == 0x00010000u ? 0x4000u : 0x10000u;
+    g_mem = calloc(1u, SR_GUEST_ARENA_SIZE);
+    if (!g_mem) return 2;
+    s_cpu = &s_cpu_store;
+    sched_init(s_cpu);
+    sr_hle_init();
+    for (uint32_t i = 0; i < size; ++i)
+        *SR_HOST(base + i) = (uint8_t)((i >> 5) + (i & 31u));
+    cpu.r[29] = base + size - 4u;
+    cpu.pc = 0x09fffffcu;  /* the second instruction would cross the end of RAM */
+    s_cur = -1;             /* print the interrupt-context instruction diagnostics */
+    (void)sr_syscall(&cpu, 0x05572a5fu);
+    return EXITGAME_RETURNED;
+}
+#endif
+
 static int run_exit_game_poisoned(void) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    const char *view = getenv("SR_TEST_COMPACT_EXIT_DUMP");
+    if (view) return run_compact_exit_dump(view);
+#endif
     if (getenv("SR_TEST_EXITGAME_ATEXIT")) atexit(exit_game_atexit_probe);
     CpuState cpu;
-    g_mem_base = (uint8_t *)calloc(1, 0x0c000000u);
+    g_mem_base = (uint8_t *)calloc(1, SR_GUEST_ARENA_SIZE);
     if (!g_mem_base) return 2;
-    g_mem = g_mem_base + 0x08000000u;
+    g_mem = g_mem_base + FIXTURE_RAM_BACKING_OFFSET;
     s_cpu = &s_cpu_store;
     sched_init(&s_cpu_store);
     sr_hle_init();
@@ -65088,6 +66021,71 @@ static void test_exit_game_dump_is_opt_in(const char *self) {
     free(dump);
     free(flag);
 }
+
+#ifdef SR_LITE_COMPACT_MEMORY
+static void test_compact_partition_bounds(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    extern uint32_t alloc_block(uint32_t size);
+    extern uint32_t block_addr(uint32_t uid);
+    extern uint32_t alloc_block_high(uint32_t size);
+    const uint32_t ends[] = {0x00014000u, 0x04200000u, 0x08803111u, 0x09fff000u, 0x0a000000u};
+    const uint32_t floors[] = {0x08800000u, 0x08800000u, 0x08804000u, 0x09fff000u, 0x0a000000u};
+    hle_test_setenv("SR_HEAP_BASE", NULL);
+    hle_test_setenv("SR_PARTITION_TOP", "0c000000");
+    for (size_t i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+        sr_hle_test_partition_reset();
+        s_fixture_loaded_end = ends[i];
+        expect(sr_hle_test_partition_heap_ptr() == floors[i], "compact heap starts in mapped user RAM");
+        uint32_t uid = alloc_block(0x1000u);
+        if (floors[i] == SR_GUEST_RAM_END) {
+            uint32_t stack = 0u;
+            expect(uid == UINT32_MAX, "empty compact partition refuses allocation");
+            expect(alloc_block_high(0x1000u) == UINT32_MAX, "empty compact partition refuses High");
+            expect(!stack_range_alloc(0x1000u, &stack), "compact stack cannot overlap a full image");
+        } else
+            expect(uid != UINT32_MAX && block_addr(uid) == floors[i], "compact allocation lands at expected floor");
+        expect(sr_alloc_block_at(SR_GUEST_RAM_END - 4u, 8u, "crossing") == UINT32_MAX,
+               "compact fixed block cannot cross RAM end under an oversized override");
+    }
+    hle_test_setenv("SR_PARTITION_TOP", NULL);
+}
+
+static void test_compact_exit_dump(const char *self) {
+    char *dump = exit_game_artifact_path(L"crash_dump.bin");
+    char *flag = exit_game_artifact_path(L"exited.flag");
+    expect(dump != NULL && flag != NULL, "compact exit artifact paths resolved");
+    if (!dump || !flag) { free(dump); free(flag); return; }
+    const struct { const char *view; uint32_t base, size; } cases[] = {
+        {"scratchpad", 0x00010000u, 0x4000u},
+        {"swizzled", 0x04600000u, 0x10000u},
+    };
+    hle_test_setenv("SR_EXIT_DUMP", "1");
+    for (size_t n = 0; n < sizeof cases / sizeof cases[0]; ++n) {
+        remove(dump);
+        remove(flag);
+        hle_test_setenv("SR_TEST_COMPACT_EXIT_DUMP", cases[n].view);
+        expect(exit_game_spawn_child(self) == 0, "compact exit tolerates diagnostic window edges");
+        FILE *f = sr_fopen_utf8(dump, L"rb");
+        uint32_t header[6];
+        CpuState state;
+        int ok = f && fread(header, sizeof header, 1, f) == 1 &&
+                 header[0] == 0x44435253u && header[1] == 1u && header[2] == SR_CPUSTATE_ABI_VERSION &&
+                 header[3] == sizeof state && header[4] == cases[n].base && header[5] == cases[n].size &&
+                 fread(&state, sizeof state, 1, f) == 1 && state.r[29] == header[4] + header[5] - 4u;
+        for (uint32_t i = 0; ok && i < cases[n].size; ++i)
+            ok = fgetc(f) == (uint8_t)((i >> 5) + (i & 31u));
+        expect(ok && fgetc(f) == EOF && feof(f), cases[n].view);
+        if (f) fclose(f);
+    }
+    hle_test_setenv("SR_TEST_COMPACT_EXIT_DUMP", NULL);
+    hle_test_setenv("SR_EXIT_DUMP", NULL);
+    remove(dump);
+    remove(flag);
+    free(dump);
+    free(flag);
+}
+#endif
 
 static void test_exit_game_ignores_argument_registers(const char *self) {
     intptr_t rc;
@@ -66448,7 +67446,7 @@ static void test_self_stop_unload_measured_forms(void) {
         {1u, 0u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg1 */
         /* PSP-HLE-SELFSTOP-001's past-RAM cell unloaded with a substituted pointer.
          * The host deliberately refuses an unreadable span instead. */
-        {0u, 4u, 0x0c000000u, 0x80000103u},
+        {0u, 4u, SR_GUEST_RAM_END, 0x80000103u},
         {1u, 4u, SELFSTOP_ARG_ADDR, 0x80020002u}, /* Unmeasured first argument of 1 with a block. */
     };
 
@@ -66763,8 +67761,8 @@ static uint32_t psmf_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1)
 #define NID_VM_UNLOCK  0xa569e425u
 #define NID_VM_LOCK    0x3e0271d3u
 #define NID_VM_TRYLOCK 0xa14f40b2u
-#define VM_PTR_OUT     0x00250e00u
-#define VM_SIZE_OUT    0x00250e04u
+#define VM_PTR_OUT     FIXTURE_LOW_RAM(0x00250e00u)
+#define VM_SIZE_OUT    FIXTURE_LOW_RAM(0x00250e04u)
 
 static void test_volatile_mem_unlock_states(void) {
     CpuState cpu;
@@ -66821,8 +67819,8 @@ static void test_volatile_mem_unlock_states(void) {
  * parks in a scheduler wait; Unlock completes the oldest live waiter's wait and writes its
  * outputs. A Lock that can block is only ever entered on a waiter coroutine here, never on the
  * scheduler's own. */
-#define VM_A_OUT     0x00250e10u   /* address output; the size output follows at +4 */
-#define VM_PROBE_OUT 0x00250e18u
+#define VM_A_OUT     FIXTURE_LOW_RAM(0x00250e10u)   /* address output; the size output follows at +4 */
+#define VM_PROBE_OUT FIXTURE_LOW_RAM(0x00250e18u)
 #define VM_SENTINEL  0x5a5a5a5au
 
 static uint32_t s_vm_waiter_out[3];
@@ -66870,7 +67868,7 @@ static void vm_start_waiters(TCB **waiters, const int *priority, int n, uint32_t
                              TCB *holder) {
     s_vm_waiter_next = 0;
     for (int i = 0; i < n; i++) {
-        s_vm_waiter_out[i] = 0x00250e40u + 0x10u * (uint32_t)i;
+        s_vm_waiter_out[i] = FIXTURE_LOW_RAM(0x00250e40u) + 0x10u * (uint32_t)i;
         s_vm_waiter_ret[i] = 0xffffffffu;
         s_vm_waiter_returned[i] = 0;
         vm_out_fill(s_vm_waiter_out[i]);
@@ -67128,18 +68126,18 @@ static void test_ctrl_late_refresh(void) {
      * never disagree about it. */
     sr_hle_test_ctrl_latch_reset();
     sr_hle_test_ctrl_push_sample(0x4000u);
-    expect(ctrlc_call(CTRLC_NID_READ_LATCH, 0x00241d00u, 0u) == 1u && MEM_R32(0x00241d00u) == 0x4000u,
+    expect(ctrlc_call(CTRLC_NID_READ_LATCH, CTRL_LATCH_OUT, 0u) == 1u && MEM_R32(CTRL_LATCH_OUT) == 0x4000u,
            "late refresh: the latch reports the press");
     expect(!ctrl_refresh_newest(0x0u, 128u, 128u, 445u, 0u) &&
                ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u) == 1u &&
                MEM_R32(CTRL_OK_BUF + 4u) == 0x4000u,
            "late refresh: a sample a latch read was handed is never refreshed");
     sr_hle_test_ctrl_push_sample(0x0u);
-    expect(ctrlc_call(NID_CTRL_PEEK_LATCH, 0x00241d00u, 0u) == 1u &&
+    expect(ctrlc_call(NID_CTRL_PEEK_LATCH, CTRL_LATCH_OUT, 0u) == 1u &&
                !ctrl_refresh_newest(0x4000u, 128u, 128u, 446u, 0u),
            "late refresh: nor one a latch peek was handed");
-    expect(ctrlc_call(CTRLC_NID_READ_LATCH, 0x00241d00u, 0u) == 1u && MEM_R32(0x00241d00u + 4u) == 0x4000u &&
-               MEM_R32(0x00241d00u + 8u) == 0u,
+    expect(ctrlc_call(CTRLC_NID_READ_LATCH, CTRL_LATCH_OUT, 0u) == 1u && MEM_R32(CTRL_LATCH_OUT + 4u) == 0x4000u &&
+               MEM_R32(CTRL_LATCH_OUT + 8u) == 0u,
            "late refresh: the latch read after the peek sees the same release");
     (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);
 
@@ -67663,7 +68661,7 @@ static void test_pad_late_through_the_boundary(void) {
         s_pad_host_ns = t + PAD_MS;
         TCB *u = pad_update_start();
         expect(pad_update_held(u), "pad: held before the other thread's read");
-        const uint32_t out = 0x00241d00u;
+        const uint32_t out = CTRL_LATCH_OUT;
         (void)ctrlc_call(latch_nids[i], latch_nids[i] == NID_SCE_CTRL_PEEK_BUFFER_POSITIVE ? CTRL_OK_BUF : out,
                          1u);
         s_test_gui_buttons = 0u;                       /* released during the hold */
@@ -68041,7 +69039,7 @@ static void test_ctrl_sampling_contract(void) {
     for (uint32_t i = 0; i < 9u; i++)
         if (MEM_R32(CTRL_OK_BUF + i * 16u) != (uint32_t)(t0 + 5555u * (i + 1u))) spaced = 0;
     expect(spaced, "each cycle sample is stamped at its own 5555 us boundary");
-    uint32_t latch_out = 0x00241d00u;
+    uint32_t latch_out = CTRL_LATCH_OUT;
     expect(ctrlc_call(CTRLC_NID_READ_LATCH, latch_out, 0u) == 9u,
            "sceCtrlReadLatch counts the nine cycle samples");
     sr_ctrl_sample();
@@ -68160,13 +69158,13 @@ static void test_volatile_mem_lock_departures_and_type(void) {
  * per-module ownership, so the objects are simply left alone by unload. */
 #define LATE_OBJ_BASE            0x09300000u
 #define LATE_OBJ_EXPORT          0x7a0000c1u
-#define LATE_OBJ_WAIT_TMO_PTR    0x00250e00u
+#define LATE_OBJ_WAIT_TMO_PTR    FIXTURE_LOW_RAM(0x00250e00u)
 #define LATE_OBJ_WAIT_US         600000000u
-#define LATE_OBJ_INFO_THREAD     0x00250e40u
-#define LATE_OBJ_INFO_SEMA       0x00250e80u
-#define LATE_OBJ_INFO_FLAG       0x00250ec0u
-#define LATE_OBJ_INFO_CB         0x00250f00u
-#define LATE_OBJ_NAME            0x00250f40u
+#define LATE_OBJ_INFO_THREAD     FIXTURE_LOW_RAM(0x00250e40u)
+#define LATE_OBJ_INFO_SEMA       FIXTURE_LOW_RAM(0x00250e80u)
+#define LATE_OBJ_INFO_FLAG       FIXTURE_LOW_RAM(0x00250ec0u)
+#define LATE_OBJ_INFO_CB         FIXTURE_LOW_RAM(0x00250f00u)
+#define LATE_OBJ_NAME            FIXTURE_LOW_RAM(0x00250f40u)
 #define LATE_OBJ_START_NID       0x50f0c1ecu
 #define LATE_OBJ_STOP_NID        0xd1ff982au
 #define LATE_OBJ_UNLOAD_NID      0x2e0911aau
@@ -68422,12 +69420,12 @@ static void test_late_prx_unload_keeps_module_owned_objects(void) {
 #define GPLAYER_WORKER_OFF     0x90u         /* three entries, 8 bytes apart, inside the image */
 #define GPLAYER_WORKERS        3u
 #define GPLAYER_RUNNER_ENTRY   0x08ffde80u
-#define GPLAYER_HANDLE         0x00251000u   /* the title's PsmfPlayer handle */
-#define GPLAYER_DATA           0x00251100u   /* player data: mbx uid, then the worker uids */
-#define GPLAYER_NAME           0x00251200u
-#define GPLAYER_MSG            0x00251300u   /* one 16-byte quit packet per worker */
-#define GPLAYER_RECV_OUT       0x00251400u   /* one received-packet word per worker */
-#define GPLAYER_INFO           0x00251480u
+#define GPLAYER_HANDLE         FIXTURE_LOW_RAM(0x00251000u)   /* the title's PsmfPlayer handle */
+#define GPLAYER_DATA           FIXTURE_LOW_RAM(0x00251100u)   /* player data: mbx uid, then the worker uids */
+#define GPLAYER_NAME           FIXTURE_LOW_RAM(0x00251200u)
+#define GPLAYER_MSG            FIXTURE_LOW_RAM(0x00251300u)   /* one 16-byte quit packet per worker */
+#define GPLAYER_RECV_OUT       FIXTURE_LOW_RAM(0x00251400u)   /* one received-packet word per worker */
+#define GPLAYER_INFO           FIXTURE_LOW_RAM(0x00251480u)
 #define GPLAYER_START_NID      LATE_OBJ_START_NID
 #define GPLAYER_STOP_NID       LATE_OBJ_STOP_NID
 #define GPLAYER_UNLOAD_NID     LATE_OBJ_UNLOAD_NID
@@ -69389,7 +70387,7 @@ static void test_psmf_rejected_stream_names_the_boundary(void) {
     s_psmf_synthetic_enabled = 1;
 
     MEM_W32(PSMF_SELFTEST_CREATE + 0, PSMF_SELFTEST_BUFFER);
-    MEM_W32(PSMF_SELFTEST_CREATE + 4, 0x00285800u);
+    MEM_W32(PSMF_SELFTEST_CREATE + 4, FIXTURE_LOW_RAM(0x00285800u));
     MEM_W32(PSMF_SELFTEST_CREATE + 8, 0x30u);            /* priority inside the accepted range */
     MEM_W32(PSMF_SELFTEST_CONFIG + 0, 0x0eu);           /* H.264 video */
     MEM_W32(PSMF_SELFTEST_CONFIG + 4, 0u);              /* video stream 0 */
@@ -69483,7 +70481,7 @@ static void test_psmf_get_current_pts_after_stop_stops_by_name(void) {
     psmf_synthetic_build();
     s_psmf_synthetic_enabled = 1;
     MEM_W32(PSMF_SELFTEST_CREATE + 0, PSMF_SELFTEST_BUFFER);
-    MEM_W32(PSMF_SELFTEST_CREATE + 4, 0x00285800u);
+    MEM_W32(PSMF_SELFTEST_CREATE + 4, FIXTURE_LOW_RAM(0x00285800u));
     MEM_W32(PSMF_SELFTEST_CREATE + 8, 0x30u);
     MEM_W32(PSMF_SELFTEST_CONFIG + 0, 0x0eu);
     MEM_W32(PSMF_SELFTEST_CONFIG + 4, 0u);
@@ -69533,7 +70531,7 @@ static void test_psmf_start_reads_init_pts_from_the_third_argument(void) {
     s_psmf_synthetic_enabled = 1;
 
     MEM_W32(PSMF_SELFTEST_CREATE + 0, PSMF_SELFTEST_BUFFER);
-    MEM_W32(PSMF_SELFTEST_CREATE + 4, 0x00285800u);
+    MEM_W32(PSMF_SELFTEST_CREATE + 4, FIXTURE_LOW_RAM(0x00285800u));
     MEM_W32(PSMF_SELFTEST_CREATE + 8, 0x30u);
     MEM_W32(PSMF_SELFTEST_CONFIG + 0, 0x0eu);           /* H.264 video */
     MEM_W32(PSMF_SELFTEST_CONFIG + 4, 0u);              /* video stream 0 */
@@ -69594,7 +70592,7 @@ static void psmf_play_mode_cells(int basic) {
     if (basic) memset(s_psmf_synthetic + 0x82 + 4, 0, 4);   /* no entry points: a BASIC player */
     s_psmf_synthetic_enabled = 1;
     MEM_W32(PSMF_SELFTEST_CREATE + 0, PSMF_SELFTEST_BUFFER);
-    MEM_W32(PSMF_SELFTEST_CREATE + 4, 0x00285800u);
+    MEM_W32(PSMF_SELFTEST_CREATE + 4, FIXTURE_LOW_RAM(0x00285800u));
     MEM_W32(PSMF_SELFTEST_CREATE + 8, 0x30u);
     MEM_W32(PSMF_SELFTEST_CONFIG + 0, 0x0eu);           /* H.264 video */
     MEM_W32(PSMF_SELFTEST_CONFIG + 4, 0u);              /* video stream 0 */
@@ -71601,7 +72599,7 @@ static void test_flash0_font_registry(const char *root, const char *served_latin
 #define FLT_LIB_A       0x09060000u
 #define FLT_LIB_B       0x09068000u
 #define FLT_FONT        0x09070000u
-#define FLT_GUEST_TOP   0x0c000000u
+#define FLT_GUEST_TOP   SR_GUEST_RAM_END
 #define FLT_NID_NEWLIB  0x67f17ed7u
 #define FLT_NID_OPEN    0xa834319du
 #define FLT_NID_DONELIB 0x574b6fbcu
@@ -72928,10 +73926,10 @@ static int hle_selftest_main(int argc, char **argv);
 #define NID_VT_CANCEL_HANDLER   0xd2d615efu
 #define VT_BAD_ID_ERR           0x800201beu
 #define VT_REFUSED_ERR          0x80020002u
-#define VT_NAME                 0x00242400u
-#define VT_CLOCK                0x00242500u
-#define VT_INFO                 0x00242600u
-#define VT_OPTION               0x00242700u
+#define VT_NAME                 FIXTURE_LOW_RAM(0x00242400u)
+#define VT_CLOCK                FIXTURE_LOW_RAM(0x00242500u)
+#define VT_INFO                 FIXTURE_LOW_RAM(0x00242600u)
+#define VT_OPTION               FIXTURE_LOW_RAM(0x00242700u)
 #define VT_INFO_SIZE            0x48u
 
 static uint32_t vt_call(uint32_t nid, uint32_t a0, uint32_t a1) {
@@ -73565,8 +74563,8 @@ enum {
     AOT_THREAD_TEST_ENTRY_LAUNCHER = 0x088a0000u,
     AOT_THREAD_TEST_ENTRY_A = 0x088a0100u,
     AOT_THREAD_TEST_ENTRY_B = 0x088a0200u,
-    AOT_THREAD_TEST_SEMA_A_NAME = 0x00250b00u,
-    AOT_THREAD_TEST_SEMA_B_NAME = 0x00250b40u,
+    AOT_THREAD_TEST_SEMA_A_NAME = FIXTURE_LOW_RAM(0x00250b00u),
+    AOT_THREAD_TEST_SEMA_B_NAME = FIXTURE_LOW_RAM(0x00250b40u),
     AOT_THREAD_TEST_ID_A = 0xaaaau,
     AOT_THREAD_TEST_ID_B = 0xbbbbu,
 };
@@ -74131,7 +75129,7 @@ static void test_resume_describe_from_the_scheduler(void) {
  * module_start at offset 0) is not a code pointer and runs. */
 enum {
     NULLENTRY_LAUNCHER = 0x088a0400u,
-    NULLENTRY_NAME = 0x00250b80u,
+    NULLENTRY_NAME = FIXTURE_LOW_RAM(0x00250b80u),
 };
 static unsigned s_nullentry_offset0_runs;
 static uint32_t s_nullentry_create_result;
@@ -74596,10 +75594,10 @@ static void test_mp3_error_paths(void) {
     mp3t_write_arg(0, len, MP3T_AUBUF, MP3T_AUBUF_SIZE, MP3T_PCMBUF, 4608u);
     expect(mp3t_call(NID_MP3_RESERVE, MP3T_ARG, 0, 0, 0) == MP3_ERR_BAD_SIZE,
            "errors: a PCM buffer under 9216 bytes is BAD_SIZE");
-    mp3t_write_arg(0, len, 0x0bfff000u, MP3T_AUBUF_SIZE, MP3T_PCMBUF, MP3T_PCMBUF_SIZE);
+    mp3t_write_arg(0, len, (SR_GUEST_RAM_END - 0x1000u), MP3T_AUBUF_SIZE, MP3T_PCMBUF, MP3T_PCMBUF_SIZE);
     expect(mp3t_call(NID_MP3_RESERVE, MP3T_ARG, 0, 0, 0) == MP3_ERR_BAD_ADDR,
            "errors: a stream buffer running past guest memory is BAD_ADDR");
-    expect(mp3t_call(NID_MP3_RESERVE, 0x0bfffff0u, 0, 0, 0) == 0x80000103u,
+    expect(mp3t_call(NID_MP3_RESERVE, (SR_GUEST_RAM_END - 0x10u), 0, 0, 0) == 0x80000103u,
            "errors: an argument block running past guest memory is refused");
 
     /* Two handles at most; the lowest free one is reused. */
@@ -74648,7 +75646,7 @@ static void test_mp3_error_paths(void) {
     /* An unmapped PCM out-pointer is refused before anything is decoded. */
     (void)mp3t_feed(h, len);
     expect(mp3t_call(NID_MP3_INIT, h, 0, 0, 0) == 0u, "errors: sceMp3Init after the full refill");
-    expect(mp3t_call(NID_MP3_DECODE, h, 0x0bfffffeu, 0, 0) == MP3_ERR_BAD_ADDR &&
+    expect(mp3t_call(NID_MP3_DECODE, h, (SR_GUEST_RAM_END - 0x2u), 0, 0) == MP3_ERR_BAD_ADDR &&
                mp3t_call(NID_MP3_GET_SUM_DECODED, h, 0, 0, 0) == 0u,
            "errors: sceMp3Decode refuses an unmapped out-pointer without decoding");
     expect(mp3t_call(NID_MP3_DECODE, h, 0u, 0, 0) == MP3_TONE_FRAME_SAMPLES * 4u,
@@ -74819,7 +75817,7 @@ static void test_mp3_low_level(void) {
            "low-level: a NULL out-word or source pointer returns -1 and writes nothing");
     /* The whole 4096-byte source and 4608-byte PCM spans must be mapped: either one starting 16
      * bytes before the end of guest memory is -1 and nothing is written. */
-    const uint32_t mem_tail = 0x0c000000u - 16u;
+    const uint32_t mem_tail = SR_GUEST_RAM_END - 16u;
     mp3ll_sentinels();
     expect(mp3ll_decode(h, mem_tail, MP3LL_USED, MP3LL_PCM, MP3LL_BYTES) == 0xffffffffu &&
                mp3ll_decode(h, MP3LL_SRC, MP3LL_USED, mem_tail, MP3LL_BYTES) == 0xffffffffu &&
@@ -74871,10 +75869,10 @@ static void test_mp3_low_level(void) {
 #define NID_TMID_DELETE_MPP    0xf0b7da1cu
 #define NID_TMID_CREATE_VT     0x20fff560u
 #define NID_TMID_DELETE_VT     0x328f9e52u
-#define TMID_BUF               0x00252000u
-#define TMID_COUNT             0x00252100u
-#define TMID_NAME              0x00252140u
-#define TMID_LWMUTEX_WA        0x00252200u
+#define TMID_BUF               FIXTURE_LOW_RAM(0x00252000u)
+#define TMID_COUNT             FIXTURE_LOW_RAM(0x00252100u)
+#define TMID_NAME              FIXTURE_LOW_RAM(0x00252140u)
+#define TMID_LWMUTEX_WA        FIXTURE_LOW_RAM(0x00252200u)
 #define TMID_HANDLER           0x08a10000u
 #define TMID_BUF_SLOTS         32u
 #define TMID_SENTINEL          0xa5a5a5a5u
@@ -75045,13 +76043,13 @@ static void test_threadman_id_list(void) {
     expect(tmid_list(1u, 0u, 4u, TMID_COUNT) == TMID_ILLEGAL_ADDR_ERR &&
                MEM_R32(TMID_COUNT) == TMID_SENTINEL,
            "ThreadmanIdList NULL readbuf with a size: ILLEGAL_ADDR, no count written");
-    expect(tmid_list(1u, 0x0bfffff8u, 4u, TMID_COUNT) == TMID_ILLEGAL_ADDR_ERR &&
+    expect(tmid_list(1u, (SR_GUEST_RAM_END - 0x8u), 4u, TMID_COUNT) == TMID_ILLEGAL_ADDR_ERR &&
                MEM_R32(TMID_COUNT) == TMID_SENTINEL,
            "ThreadmanIdList readbuf span past guest memory: ILLEGAL_ADDR, no count written");
     expect(tmid_list(1u, TMID_BUF, 0xffffffffu, TMID_COUNT) == TMID_ILLEGAL_ADDR_ERR &&
                MEM_R32(TMID_COUNT) == TMID_SENTINEL,
            "ThreadmanIdList negative readbufsize: ILLEGAL_ADDR (threadmanidlist.expected), no count written");
-    expect(tmid_list(1u, TMID_BUF, 8u, 0x0bfffffeu) == TMID_ILLEGAL_ADDR_ERR &&
+    expect(tmid_list(1u, TMID_BUF, 8u, (SR_GUEST_RAM_END - 0x2u)) == TMID_ILLEGAL_ADDR_ERR &&
                MEM_R32(TMID_BUF) == TMID_SENTINEL,
            "ThreadmanIdList unwritable idcount: ILLEGAL_ADDR, no uid written");
 
@@ -75182,7 +76180,7 @@ static void test_threadman_id_list_cells(void) {
     s_cur = -1;
 }
 
-#define CBC_NAME 0x00252600u
+#define CBC_NAME FIXTURE_LOW_RAM(0x00252600u)
 #define CBC_FUNC TMID_HANDLER
 static uint32_t cbc_create(uint32_t name, uint32_t func, uint32_t arg) {
     return b1_call(0xe81caf8fu, name, func, arg, 0u);
@@ -75237,6 +76235,7 @@ static void test_callback_object_cells(void) {
  * VBLANKs through sr_vblank_tick. What it asserts is guest memory, the marker and the named
  * refusals. The disc ID and every address are made up; no game is involved. */
 #include "cheats.h"
+#include "../core/nk_cheats.h"
 #include <stdarg.h>
 
 #define CHEAT_BASE 0x08800000u
@@ -75725,62 +76724,94 @@ static void test_cheats_say_their_origin_once_at_first_use(void) {
  * #2652, defect 1: the cheat's address was used as written, so a value cheat wrote memory that
  * is not the game's variable and a code patch was not refused. */
 static void test_cheats_on_an_image_below_psp_memory(void) {
-    static const char text[] =
+    const uint32_t psp_image = 0x08804000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* The complete image fits in scratchpad so the VRAM pointer is above
+     * user_base and must still be refused as an explicit device window. */
+    const uint32_t image = SR_LITE_SCRATCH_BASE, image_size = 0x3000u;
+    const uint32_t data_offset = 0x2000u, heap = 0x08400000u;
+#else
+    const uint32_t image = 0u, image_size = 0x00300000u;
+    const uint32_t data_offset = 0x001fc000u, heap = 0x00400000u;
+#endif
+    const uint32_t psp_data = psp_image + data_offset;
+    const uint32_t pointer = image + data_offset + 0x10u;
+    char text[384];
+    snprintf(text, sizeof(text),
         "_C1 A code patch\n"                          /* line 1 */
-        "_L 0x20005010 0x00000000\n"                  /* PSP 0x08805010: this run's 0x00001010, code */
+        "_L 0x20005010 0x00000000\n"                  /* PSP 0x08805010: code at image + 0x1010 */
         "_C1 A value in the image\n"
-        "_L 0x20200000 0x000003E7\n"                  /* PSP 0x08A00000: this run's 0x001FC000 */
+        "_L 0x%08X 0x000003E7\n"
         "_C1 A value in the heap\n"                   /* line 5 */
         "_L 0x20B50000 0x000003E7\n"                  /* PSP 0x09350000: past the image */
         "_C1 Through the game's pointer\n"
-        "_L 0x60200010 0x000000AA\n"                  /* the pointer cell is in the image */
-        "_L 0x00000001 0x00000008\n";
+        "_L 0x%08X 0x000000AA\n"                  /* the pointer cell is in the image */
+        "_L 0x00000001 0x00000008\n",
+        0x20000000u | (psp_data - 0x08800000u),
+        0x60000000u | (psp_data + 0x10u - 0x08800000u));
     char path[MAX_PATH];
     SrCheatsStatus status;
+    char diagnostic[192];
     reset_fixture();
-    expect(cheats_file_write(path, sizeof(path), "base0", text), "cheats base 0: the cheat file is written");
-    cheats_image(0x00000000u, 0x00300000u);
-    expect(sr_exec_span_register(0x00001000u, 0x00001100u), "cheats base 0: the image's code is registered where it is");
-    memset(SR_HOST(0x00001000u), 0x5Au, 0x100u);
-    MEM_W32(0x001FC010u, 0x00400000u);   /* the game's pointer into its heap, as this run holds it */
+    expect(cheats_file_write(path, sizeof(path), "base0", text), "cheats low image: the cheat file is written");
+    cheats_image(image, image + image_size);
+    expect(sr_exec_span_register(image + 0x00001000u, image + 0x00001100u), "cheats low image: the image's code is registered where it is");
+    memset(SR_HOST(image + 0x00001000u), 0x5Au, 0x100u);
+    MEM_W32(pointer, heap);   /* the game's pointer into its heap */
     cheats_start("1", path);
     sr_cheats_status(&status);
-    expect(strstr(s_cheat_log, "CHEATS: this game's image is at 0x00000000 here and at 0x08804000 on a PSP: a cheat's "
-                               "address inside the image (0x08804000 to 0x08B03FFF) is moved with it") != NULL,
-           "cheats base 0: the start says where the image is and what that means for a cheat's address");
+    snprintf(diagnostic, sizeof(diagnostic),
+             "CHEATS: this game's image is at 0x%08X here and at 0x08804000 on a PSP: a cheat's "
+             "address inside the image (0x08804000 to 0x%08X) is moved with it",
+             image, psp_image + image_size - 1u);
+    expect(strstr(s_cheat_log, diagnostic) != NULL,
+           "cheats low image: the start says where the image is and what that means for a cheat's address");
     expect(status.applying && status.on == 2u && status.refused == 2u,
-           "cheats base 0: the two cheats that name the image's data are on, the other two are refused");
-    expect(strstr(s_cheat_log, "refused \"A code patch\" (line 1): line 2 writes 4 byte(s) at 0x08805010 "
-                               "(0x00001010 in this run), inside code the recompiler translated") != NULL,
-           "cheats base 0: a write into the image's code is refused by name, at the address the code has in this run");
-    expect(strstr(s_cheat_log, "refused \"A value in the heap\" (line 5): line 6 names 4 byte(s) at 0x09350000, "
-                               "outside the game's image as a PSP loads it (0x08804000 to 0x08B03FFF)") != NULL,
-           "cheats base 0: an address outside the image is refused by name, not written somewhere else");
+           "cheats low image: the two cheats that name the image's data are on, the other two are refused");
+    snprintf(diagnostic, sizeof(diagnostic),
+             "refused \"A code patch\" (line 1): line 2 writes 4 byte(s) at 0x08805010 "
+             "(0x%08X in this run), inside code the recompiler translated", image + 0x1010u);
+    expect(strstr(s_cheat_log, diagnostic) != NULL,
+           "cheats low image: a write into the image's code is refused by name, at the address the code has in this run");
+    snprintf(diagnostic, sizeof(diagnostic),
+             "refused \"A value in the heap\" (line 5): line 6 names 4 byte(s) at 0x09350000, "
+             "outside the game's image as a PSP loads it (0x08804000 to 0x%08X)",
+             psp_image + image_size - 1u);
+    expect(strstr(s_cheat_log, diagnostic) != NULL,
+           "cheats low image: an address outside the image is refused by name, not written somewhere else");
     cheats_tick(1);
-    expect(MEM_R32(0x001FC000u) == 0x000003E7u,
-           "cheats base 0: a data write lands on the image's bytes where this run has them");
-    expect(MEM_R32(0x08A00000u) == 0u && MEM_R32(0x09350000u) == 0u && MEM_R32(0x08805010u) == 0u,
-           "cheats base 0: nothing is written at the addresses as the file wrote them");
+    expect(MEM_R32(image + data_offset) == 0x000003E7u,
+           "cheats low image: a data write lands on the image's bytes where this run has them");
+    expect(MEM_R32(psp_data) == 0u && MEM_R32(0x09350000u) == 0u && MEM_R32(0x08805010u) == 0u,
+           "cheats low image: nothing is written at the addresses as the file wrote them");
     {
         int code_kept = 1;
-        for (uint32_t i = 0; i < 0x100u; i++) code_kept &= MEM_R8(0x00001000u + i) == 0x5Au;
-        expect(code_kept, "cheats base 0: no byte of the image's translated code changes");
+        for (uint32_t i = 0; i < 0x100u; i++) code_kept &= MEM_R8(image + 0x00001000u + i) == 0x5Au;
+        expect(code_kept, "cheats low image: no byte of the image's translated code changes");
     }
-    expect(MEM_R8(0x00400008u) == 0xAAu, "cheats base 0: the game's own pointer is followed as it is");
+    expect(MEM_R8(heap + 8u) == 0xAAu, "cheats low image: the game's own pointer is followed as it is");
     /* The VRAM window lies inside this layout's range and is not the game's memory. */
-    MEM_W32(0x001FC010u, 0x04000000u);
+    MEM_W32(pointer, 0x04000000u);
     cheats_tick(1);
     expect(MEM_R8(0x04000008u) == 0u &&
            strstr(s_cheat_log, "is held: line 8: its pointer leads to 0x04000008, outside user memory") != NULL,
-           "cheats base 0: a pointer into the VRAM window holds its cheat");
+           "cheats low image: a pointer into the VRAM window holds its cheat");
     /* A pointer the game has not set yet is null (audit 2026-11-17). On a PSP null plus the
-     * offset is below user memory and the cheat is held; here it is the image's own byte. */
-    MEM_W32(0x001FC010u, 0u);
+     * offset is below user memory. In the flat fixture, that offset is an image byte. */
+    MEM_W32(pointer, 0u);
+#ifdef SR_LITE_COMPACT_MEMORY
+    const unsigned long oor_before = s_oor_calls;
+    cheats_tick(1);
+    const int landing_untouched = s_oor_calls == oor_before;
+#else
     MEM_W8(0x00000008u, 0x11u);
     cheats_tick(1);
-    expect(MEM_R8(0x00000008u) == 0x11u &&
-           strstr(s_cheat_log, "is held: line 8: the pointer it follows at 0x001FC010 is null") != NULL,
-           "cheats base 0: a null pointer holds its cheat, and null plus the offset is not written");
+    const int landing_untouched = MEM_R8(0x00000008u) == 0x11u;
+#endif
+    snprintf(diagnostic, sizeof(diagnostic),
+             "is held: line 8: the pointer it follows at 0x%08X is null", pointer);
+    expect(landing_untouched && strstr(s_cheat_log, diagnostic) != NULL,
+           "cheats low image: a null pointer holds its cheat, and null plus the offset is not written");
     cheats_end(path);
 }
 
@@ -76034,6 +77065,100 @@ static void cheats_text_addf(char *text, size_t cap, size_t *used, const char *f
     *used += strlen(text + *used);
 }
 
+/* The Cheats panel's saved choices at the VBLANK seam (cheats.h, "Which cheats are on"): the
+ * launcher names the choices file in SR_CHEATS_CHOICES, and then a cheat is on only when the
+ * choices name it, whatever its _C line says. An empty value leaves the file's _C lines in
+ * charge, and a choices file that cannot be read whole refuses every cheat by name. */
+static void test_cheats_follow_the_panels_saved_choices(void) {
+    static const char text[] =
+        "_S TEST-00001\n"
+        "_C1 On in the file\n"
+        "_L 0x00000120 0x000000A1\n"
+        "_C0 Off in the file\n"
+        "_L 0x00000121 0x000000B2\n";
+    static const uint8_t chosen[2] = { 0u, 1u };   /* the panel turned the first off, the second on */
+    char path[MAX_PATH];
+    char choices_path[MAX_PATH + 16];
+    char choices[512];
+    char error[128];
+    NkCheatConfig config;
+    NkCheatSet *set;
+    SrCheatsStatus status;
+    FILE *f;
+    reset_fixture();
+    expect(cheats_file_write(path, sizeof(path), "choices", text), "cheat choices: the cheat file is written");
+    expect(snprintf(choices_path, sizeof(choices_path), "%s.choices", path) < (int)sizeof(choices_path),
+           "cheat choices: the choices file path fits");
+    memset(&config, 0, sizeof(config));
+    config.disc_id = "TEST-00001";
+    config.user_base = CHEAT_BASE;
+    config.user_end = CHEAT_BASE + 0x10000u;
+    set = nk_cheats_load(text, strlen(text), &config, NULL, error, sizeof(error));
+    expect(set != NULL && nk_cheats_choices_text(set, chosen, 2u, choices, sizeof(choices)) < sizeof(choices),
+           "cheat choices: the text the panel saves is made");
+    nk_cheats_free(set);
+
+    /* The launcher's export for a game with no saved choices: the file's _C lines decide. */
+    hle_test_setenv("SR_CHEATS_CHOICES", "");
+    cheats_start("1", path);
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0xA1u && MEM_R8(CHEAT_BASE + 0x121u) == 0u &&
+           cheats_marker_is("Cheats on: 1"),
+           "cheat choices: with none named, the cheat file's own _C lines decide");
+    sr_cheats_reset();
+    MEM_W8(CHEAT_BASE + 0x120u, 0u);
+
+    /* The panel's choices: the cheat the file has on is off, the one it has off is on. */
+    f = fopen(choices_path, "wb");
+    expect(f != NULL && fwrite(choices, 1u, strlen(choices), f) == strlen(choices) && fclose(f) == 0,
+           "cheat choices: the choices file is written");
+    hle_test_setenv("SR_CHEATS_CHOICES", choices_path);
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(status.applying && status.on == 1u && status.off == 1u && status.refused == 0u &&
+           cheats_marker_is("Cheats on: 1") && strstr(s_cheat_log, "saved choices say which cheats are on") != NULL,
+           "cheat choices: the start says the saved choices decide, and counts what they turn on");
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0xB2u,
+           "cheat choices: only the chosen cheat is applied, though the file's _C lines say the reverse");
+    sr_cheats_reset();
+    MEM_W8(CHEAT_BASE + 0x121u, 0u);
+
+    /* A choices text that is not one: every cheat is refused, by name, and nothing is written. */
+    f = fopen(choices_path, "wb");
+    expect(f != NULL && fputs("on 0123456789abcdef\n", f) >= 0 && fclose(f) == 0,
+           "cheat choices: a choices file without its header is written");
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(!status.applying && status.on == 0u && cheats_marker_is(NULL) &&
+           strstr(s_cheat_log, "the saved cheat choices do not start with") != NULL &&
+           strstr(s_cheat_log, "nothing is applied") != NULL,
+           "cheat choices: a choices file that is not one refuses every cheat by name");
+    cheats_tick(2);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0u,
+           "cheat choices: nothing is written while the choices cannot be read");
+    sr_cheats_reset();
+
+    /* A choices file that is named and is not there: the same, never the file's own _C lines. */
+    remove(choices_path);
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(!status.applying && !status.file_opened && cheats_marker_is(NULL) &&
+           strstr(s_cheat_log, "refused: the saved cheat choices") != NULL &&
+           strstr(s_cheat_log, "cannot be read") != NULL,
+           "cheat choices: a named choices file that cannot be opened refuses every cheat by name");
+    cheats_tick(2);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0u,
+           "cheat choices: the file's own _C1 cheat is not applied in place of the choices");
+
+    /* With the switch off the choices file is never asked for. */
+    hle_test_setenv("SR_CHEATS_CHOICES", choices_path);
+    cheats_start("0", path);
+    expect(s_cheat_log[0] == '\0', "cheat choices: with cheats off the start says nothing about them");
+    hle_test_setenv("SR_CHEATS_CHOICES", NULL);
+    cheats_end(path);
+}
+
 static void test_cheats_bounds_and_late_code(void) {
     static char text[8192];
     char path[MAX_PATH];
@@ -76132,7 +77257,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1], "--psp-oracle") == 0 ||
                      strcmp(argv[1], "--exit-game-poisoned") == 0))
         return hle_selftest_main(argc, argv);
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    static const char scratch_rel[] = HLE_BUILD_ROOT "/hle_dialog_render_cwd";
+#else
     static const char scratch_rel[] = HLE_BUILD_ROOT "/hle_selftest_cwd";
+#endif
     char original[MAX_PATH];
     if (!getcwd(original, sizeof(original))) {
         fprintf(stderr, "hle_thread_selftest: cannot read the working directory\n");
@@ -76629,12 +77758,29 @@ static void texdump_stop_probe(void) {
     fclose(f);
 }
 
-/* The gamedata route's run-end probe: the result word of the dialog's block when the run ended. */
-static void gamedata_stop_probe(void) {
-    FILE *f = fopen(s_texdump_probe, "wb");
-    if (!f) return;
-    fprintf(f, "result=0x%08x\n", (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
-    fclose(f);
+/* #3387: a gamedata install block (0x590 or 0x598 bytes) whose every word after the size holds
+ * a pattern unique to its offset, so a write the declined install makes anywhere in it shows. */
+static uint32_t gamedata_block_word(uint32_t off) { return 0xa5000000u | off; }
+static void gamedata_block_fill(uint32_t addr, uint32_t size) {
+    MEM_W32(addr, size);
+    for (uint32_t off = 4u; off < size; off += 4u) MEM_W32(addr + off, gamedata_block_word(off));
+}
+/* The words of the block other than the common result word (+0x1c) that no longer hold what
+ * gamedata_block_fill wrote (the size word included). Only +0x1c may change: InitStart clears it and FINISHED writes the result
+ * there. A PSP's cancel writes nothing else that any source records: PPSSPP's Abort writes only
+ * common.result (PSPGamedataInstallDialog::Abort, rev 22ceb12c0afa); its install writes the
+ * progress and file-count words (+0x55c, +0x560, +0x564), which a declined install must not. The
+ * first changed offset goes to *first. */
+static unsigned gamedata_block_changed(uint32_t addr, uint32_t size, uint32_t *first) {
+    unsigned changed = 0u;
+    *first = 0u;
+    for (uint32_t off = 0u; off < size; off += 4u) {
+        const uint32_t want = off ? gamedata_block_word(off) : size;
+        if (off == 0x1cu || MEM_R32(addr + off) == want) continue;
+        if (!changed) *first = off;
+        changed++;
+    }
+    return changed;
 }
 
 static int run_texdump_stop_child(const char *arg) {
@@ -76726,8 +77872,9 @@ static int run_texdump_stop_child(const char *arg) {
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
     } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
-        /* #3387: let a vblank end INIT, then exercise both GetStatus-first and Update-first
-         * polling. The parent prepared the Memory Stick. */
+        /* #3387: two gamedata install dialogs, each run as a title runs it: a vblank ends INIT,
+         * then GetStatus-first or Update-first polling to FINISHED, ShutdownStart and the frames
+         * back to NONE. The parent prepared the Memory Stick and reads what the child reports. */
         char ms[MAX_PATH], events[MAX_PATH];
         const char *root = colon + 1;
         if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
@@ -76736,29 +77883,115 @@ static int run_texdump_stop_child(const char *arg) {
             return 96;
         hle_test_setenv("SR_MEMSTICK", ms);
         hle_test_setenv("SR_BOOT_EVENT_FILE", events);
-        sr_texdump_exit_hook(gamedata_stop_probe);
         CpuState cpu;
-        utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
-        if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
-            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u)
-            return 95;
-        /* utility_status delivered the vblank. Only the GetStatus-first route polls again. */
-        if (strcmp(route, "gamedata") == 0 &&
-            utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
-            return 95;
-        /* InitStart cleared the result word; any later write by the dialog replaces this. */
-        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
-        const uint32_t update = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
-        /* Reached only when the Update came back: poll as a title does and report what it reads. */
-        uint32_t status = 2u;
-        for (int k = 0; k < 8 && status == 2u; k++) {
-            (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
-            status = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+        for (int dialog = 1; dialog <= 2; dialog++) {
+            char seen[64];
+            size_t used = 0;
+            uint32_t last = 0xffffffffu;
+            const uint32_t size = dialog == 1 ? 0x590u : 0x598u;   /* both block versions */
+            gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, size);
+            if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u)
+                return 95;
+            /* InitStart cleared the result word; any later write by the dialog replaces this. */
+            MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+            uint32_t update = 0xffffffffu, shutdown = 0xffffffffu;
+            for (int frame = 0; frame < 16; frame++) {
+                const int update_first = strcmp(route, "gamedata-update") == 0 && frame > 0;
+                if (update_first && last == 2u) {
+                    const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+                    if (update == 0xffffffffu) update = u;
+                }
+                const uint32_t st = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+                if (st != last && used + 4u < sizeof(seen))
+                    used += (size_t)snprintf(seen + used, sizeof(seen) - used, "%s%u",
+                                             used ? "," : "", (unsigned)st);
+                last = st;
+                if (st == 2u && !update_first) {
+                    const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+                    if (update == 0xffffffffu) update = u;
+                }
+                if (st == 3u && shutdown == 0xffffffffu)
+                    shutdown = utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u);
+                if (st == 0u) break;
+            }
+            uint32_t first = 0u;
+            const unsigned changed = gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, size, &first);
+            fprintf(stderr, "GAMEDATA_DIALOG %d update=0x%08x statuses=%s result=0x%08x "
+                    "shutdown=0x%08x size=0x%03x changed=%u first=0x%03x\n", dialog,
+                    (unsigned)update, seen, (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu),
+                    (unsigned)shutdown, (unsigned)size, changed, (unsigned)first);
         }
-        fprintf(stderr, "GAMEDATA_UPDATE_RETURNED update=0x%08x status=%u result=0x%08x\n",
-                (unsigned)update, (unsigned)status,
-                (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
         fflush(stderr);
+        return 0;   /* the run goes on: no stop ended it */
+    } else if (strcmp(route, "osk-unavailable") == 0 || strcmp(route, "osk-notice") == 0) {
+        /* #306: a host that can show no keyboard (osk-unavailable: nobody at a window;
+         * osk-notice: a person at a window that draws the message dialog). Two keyboards of two
+         * fields each run their whole lifecycle through the production NIDs, with the scheduler
+         * on; each reports what the guest saw. A stop ends the child before any report. */
+        const int window = strcmp(route, "osk-notice") == 0;
+        char events[MAX_PATH];
+        if (snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", colon + 1, route) >=
+            (int)sizeof(events))
+            return 96;
+        hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+        osk_env("SR_OSK_SCRIPT", NULL);
+        osk_env("SR_OSK_TEXT", NULL);
+        sr_hle_test_osk_slot_reset();
+        osk_person_reset();
+        s_osk_host_unavailable = 1;
+        s_test_dialog_host = window;
+        const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+        for (int k = 0; k < 2; k++) {
+            CpuState cpu;
+            char seq[64] = "";
+            size_t len = 0u;
+            uint32_t status = 0xffffffffu, last = 0xffffffffu;
+            int visible = 0, notice = 0;
+            osk_guest_build(2, 16u, 0u);
+            for (int f = 0; f < 2; f++)                    /* past the initial text: a sentinel */
+                for (uint32_t u = 4u; u < 16u; u++) MEM_W16(osk_out_addr(f) + u * 2u, 0x5a5au);
+            MEM_W32(OSK_PARAM_ADDR + 0x1cu, 0xdeadbeefu);
+            s_osk_unavailable_polls = 0;
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = OSK_PARAM_ADDR;
+            if (sr_syscall(&cpu, NID_OSK_INIT) != 0u) return 95;
+            for (int frame = 0; frame < 400 && status != 3u; frame++) {
+                if (window && visible == 150) {              /* the person closes the notice */
+                    s_osk_test_pulse = NK_PSP_BTN_CROSS_BIT;
+                    sr_ctrl_sample();
+                }
+                status = osk_poll(&cpu);
+                if (status == 2u) visible++;
+                if (sr_msgdialog_overlay_active() && view->len > 0 && view->text[0] == 'T') notice = 1;
+                if (status != last && len + 4u < sizeof(seq))
+                    len += (size_t)snprintf(seq + len, sizeof(seq) - len, "%s%u", len ? "," : "",
+                                            (unsigned)status);
+                last = status;
+            }
+            memset(&cpu, 0, sizeof(cpu));
+            const uint32_t down = sr_syscall(&cpu, NID_OSK_SHUTDOWN);
+            for (int frame = 0; frame < 2; frame++) {
+                status = osk_poll(&cpu);
+                if (len + 4u < sizeof(seq))
+                    len += (size_t)snprintf(seq + len, sizeof(seq) - len, ",%u", (unsigned)status);
+            }
+            static const uint16_t old[] = { 'o', 'l', 'd' };
+            fprintf(stderr,
+                    "OSK_ROUTE keyboard=%d statuses=%s shutdown=0x%08x visible_polls=%s "
+                    "fields=%u,%u common=0x%08x out=%s,%s tail=%04x,%04x host_polls=%d notice=%d\n",
+                    k, seq, (unsigned)down,
+                    window ? (visible > 150 ? "held" : "short") : (visible == 1 ? "1" : "many"),
+                    (unsigned)MEM_R32(OSK_FIELDS_ADDR + 0x2cu),
+                    (unsigned)MEM_R32(OSK_FIELDS_ADDR + 0x34u + 0x2cu),
+                    (unsigned)MEM_R32(OSK_PARAM_ADDR + 0x1cu),
+                    osk_guest_out_is(0, old, 3) ? "old" : "other",
+                    osk_guest_out_is(1, old, 3) ? "old" : "other",
+                    (unsigned)MEM_R16(osk_out_addr(0) + 8u), (unsigned)MEM_R16(osk_out_addr(1) + 8u),
+                    s_osk_unavailable_polls, notice);
+        }
+        s_test_dialog_host = 0;
+        fflush(stderr);
+        return 0;
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -76922,23 +78155,26 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
     closedir(d);
 }
 
-/* #3387: sceUtilityGamedataInstall no longer reports an install it did not perform. A gamedata
- * install dialog that reached RUNNING used to finish with result 0 at its next Updates, after
- * creating PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR. Now the Update that would
- * start the install stops the run by name (status 7) on the production NID path: the guest never
- * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
- * it was, and the named line and the semantic-boundary event appear once each. */
-static void test_gamedata_install_update_stops_by_name(const char *self, const char *route) {
+/* #3387: sceUtilityGamedataInstall neither reports an install it did not perform nor stops the
+ * run. A gamedata install dialog that reached RUNNING used to finish with result 0 after creating
+ * PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR (fake success), and then stopped
+ * the run by name at that Update (GAMEDATA_INSTALL_UNMEASURED, status 7), which ended a game whose
+ * player chose to install. Now the install is declined on the production NID path, with the
+ * scheduler on: each dialog goes INIT, RUNNING, FINISHED, SHUTDOWN, NONE with result 1 (CANCEL,
+ * PPSSPP-derived, not PSP-measured) in the common result word, the child carries on to a second
+ * dialog and exits normally, each decline is named once, the emulator-derived result once per
+ * run, no stop event is written, and the Memory Stick is byte for byte as it was. */
+static void test_gamedata_install_declines_and_run_goes_on(const char *self, const char *route) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
-        log[MAX_PATH], leftover[MAX_PATH];
+        log[MAX_PATH], leftover[MAX_PATH], what[256];
     if (!hle_scratch_root(root, sizeof(root)) ||
         snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
         snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
         snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
             (int)sizeof(events) ||
         !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
-        expect(0, "gamedata install stop: the selftest knows its scratch root");
+        expect(0, "gamedata install decline: the selftest knows its scratch root");
         return;
     }
     /* A Memory Stick holding one file, and nothing left from an earlier run. */
@@ -76958,28 +78194,187 @@ static void test_gamedata_install_update_stops_by_name(const char *self, const c
 
     const int status = run_end_child(self, root, route, text, sizeof(text));
     gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
-    char probed[256], logged[1024];
-    (void)run_end_read_file(probe, probed, sizeof(probed));
+    char logged[1024];
     (void)run_end_read_file(events, logged, sizeof(logged));
 
     expect(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
-           "gamedata install stop: the Memory Stick fixture holds its one file");
-    expect(status == 7,
-           "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) instead of "
-           "reporting an install it did not perform");
-    expect(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
-           "the guest never gets an answer from the install Update: no FINISHED, no result");
-    expect(strcmp(probed, "result=0xdeadbeef\n") == 0,
-           "the gamedata block's result word is never written: no success (0) reaches the guest");
+           "gamedata install decline: the Memory Stick fixture holds its one file");
+    snprintf(what, sizeof(what), "%s: the install Update does not stop the run: the child runs "
+             "both dialogs and exits 0", route);
+    expect(status == 0, what);
+    for (int dialog = 1; dialog <= 2; dialog++) {
+        char line[200];
+        snprintf(line, sizeof(line), "GAMEDATA_DIALOG %d update=0x00000000 statuses=1,2,3,4,0 "
+                 "result=0x00000001 shutdown=0x00000000 size=0x%03x changed=0 first=0x000",
+                 dialog, dialog == 1 ? 0x590u : 0x598u);   /* stderr is text mode: no newline */
+        snprintf(what, sizeof(what), "%s dialog %d: Update returns 0, GetStatus goes INIT, "
+                 "RUNNING, FINISHED, SHUTDOWN, NONE, the result word is 1 (CANCEL), never 0, "
+                 "ShutdownStart from FINISHED is accepted, and no other word of the block changed",
+                 route, dialog);
+        expect(strstr(text, line) != NULL, what);
+    }
     expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
-                                   "would install PSP_GAME/INSDIR") == 1,
-           "the refused install is named once in the log");
-    expect(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                                     "boundary=gamedata-install-unmeasured issue=3387\n") == 1,
-           "the stop writes the player's semantic-boundary event line once");
+                                   "declined the install of PSP_GAME/INSDIR") == 2,
+           "each declined install is named in the log, once per dialog");
+    expect(count_occurrences(text, "CANCEL), PPSSPP-derived, not PSP-measured") == 1,
+           "the emulator-derived result is named once per run");
+    expect(strstr(text, "nobody at the window to tell, no notice shown") != NULL,
+           "with nobody at the window the log says no notice was shown");
+    expect(strstr(logged, "phase=stop") == NULL && strstr(text, "stopped the run") == NULL,
+           "no stop event and no stop line: the run is not ended by the install");
     expect(strcmp(before, after) == 0,
-           "the gamedata install stop leaves the Memory Stick byte for byte unchanged: no "
+           "the declined install leaves the Memory Stick byte for byte unchanged: no "
            "PSP/SAVEDATA directory, no PARAM.SFO, no file");
+    remove(events);
+}
+
+/* #3387: with a person at the window the declined install says so there, on the message dialog
+ * the utility dialogs draw (#3389), an OK notice in plain words, and the gamedata dialog stays
+ * RUNNING until the person confirms it; it then finishes CANCELLED, writing nothing but the
+ * common result word: the whole block is compared (gamedata_block_changed). With nobody there the same dialog finishes at the next Update. */
+static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_ctrl_sample();
+    (void)utility_call(cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS);
+}
+static void test_gamedata_install_notice_in_window(void) {
+    static const char notice[] = "This game asked to install data to the Memory Stick. Installing "
+                                 "game data is not supported yet. The game was told the install was "
+                                 "cancelled.";
+    CpuState cpu;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;                /* a person is at a window that draws the dialog */
+    uint32_t first = 0u;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u,
+           "a gamedata install dialog starts and reaches RUNNING");
+    expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
+           "its first Update opens the notice in the window and the dialog stays RUNNING");
+    int same = view->len == (int)(sizeof(notice) - 1u) && view->yesno == 0 && view->error_mode == 0;
+    for (int i = 0; same && notice[i]; i++)
+        if (view->text[i] != (uint16_t)(unsigned char)notice[i]) same = 0;
+    expect(same, "the window shows the plain notice, as an OK dialog, not an error code");
+    int left_running = 0;
+    for (int frame = 0; frame < 120; frame++)
+        if (gamedata_ui_frame(&cpu, frame == 10 ? NK_PSP_BTN_CIRCLE_BIT : 0u) != 2u) left_running++;
+    expect(left_running == 0 && sr_msgdialog_overlay_active() &&
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u,
+           "the notice waits for the person (Circle does not close an OK notice); no result yet");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active(),
+           "Cross confirms the notice");
+    expect(gamedata_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "the confirmed dialog is FINISHED with result 1 (CANCEL)");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x598u, &first) == 0u,
+           "confirming the notice writes no other word of the block: no button answer at +0x240, "
+           "no progress or file count");
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0u,
+           "it shuts down to NONE as every dialog does");
+
+    /* With nobody at the window: no notice, FINISHED with CANCEL at the next Update. */
+    s_test_dialog_host = 0;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u &&
+               gamedata_ui_frame(&cpu, 0u) == 2u && !sr_msgdialog_overlay_active() &&
+               gamedata_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "with nobody at the window nothing opens and the dialog finishes CANCELLED at once");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "with nobody at the window no other word of the block is written either");
+    sr_hle_test_osk_slot_reset();
+
+    /* A person is at the window but another request holds the dialog there: the notice cannot
+     * open, the log says that (not "nobody at the window"), the open request is left alone, and
+     * the dialog finishes CANCELLED at the next Update. */
+    static const uint16_t busy_text[] = {'B', 'u', 's', 'y', 0};
+    static char logged[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    s_test_dialog_host = 1;
+    sr_msgdialog_overlay_set_host(1);
+    const int busy = sr_msgdialog_overlay_open_request(busy_text, 0, 0u, 0u);
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const int started = utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u;
+    const uint32_t declined = gamedata_ui_frame(&cpu, 0u);
+    const uint32_t finished = gamedata_ui_frame(&cpu, 0u);
+    logged[0] = '\0';
+    if (capturing) (void)hle_data_stderr_capture_end(capture, saved_fd, logged, sizeof(logged));
+    fputs(logged, stderr);
+    expect(busy && capturing && started, "a gamedata dialog starts while another request is open");
+    expect(declined == 2u && finished == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
+               gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "the notice cannot open: the dialog finishes CANCELLED at once and writes nothing else");
+    expect(sr_msgdialog_overlay_active() && view->len == 4 && view->text[0] == 'B',
+           "the request already open stays as it was");
+    expect(strstr(logged, "the window could not open the notice (another dialog is open), no "
+                          "notice shown") != NULL &&
+               strstr(logged, "nobody at the window") == NULL,
+           "the log says the window could not open the notice, not that nobody is there");
+    sr_msgdialog_overlay_abandon();
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
+/* #306 (a regression against v0.0.3): on a host that can show no on-screen keyboard (Linux or
+ * macOS without the SDL3 keyboard), the keyboard used to stop the run (status 7). It now declines
+ * each field as a person's cancel does and the run goes on: the guest sees the normal status
+ * sequence, each field CANCELLED (1) with its own initial text and nothing written past it, the
+ * common result 0, and no text it did not have. Every declined field is named on stderr; a person
+ * at a window that draws the message dialog is told, and the keyboard waits for them. */
+static void test_osk_host_unavailable_declines(const char *self, const char *route) {
+    static char text[65536];
+    char root[MAX_PATH], events[MAX_PATH], logged[1024];
+    const int window = strcmp(route, "osk-notice") == 0;
+    if (!hle_scratch_root(root, sizeof(root)) ||
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+            (int)sizeof(events)) {
+        expect(0, "OSK host unavailable: the selftest knows its scratch root");
+        return;
+    }
+    remove(events);
+    const int status = run_end_child(self, root, route, text, sizeof(text));
+    logged[0] = '\0';
+    (void)run_end_read_file(events, logged, sizeof(logged));
+    expect(status == 0 && strstr(text, "OSK_HOST_UNAVAILABLE stopped the run") == NULL,
+           window ? "a keyboard the host cannot show, with a person at the window, does not stop "
+                    "the run"
+                  : "a keyboard the host cannot show does not stop the run (v0.0.3 went on)");
+    char want[512];
+    for (int k = 0; k < 2; k++) {
+        snprintf(want, sizeof(want),
+                 "OSK_ROUTE keyboard=%d statuses=1,2,3,4,0 shutdown=0x00000000 visible_polls=%s "
+                 "fields=1,1 common=0x00000000 out=old,old tail=5a5a,5a5a host_polls=2 notice=%d",
+                 k, window ? "held" : "1", window);
+        expect(strstr(text, want) != NULL,
+               window ? "with a person at the window the keyboard stays VISIBLE under the notice "
+                        "until they close it, then QUIT, FINISHED and NONE; each field CANCELLED "
+                        "with its initial text and nothing past it, the common result 0"
+                      : "the declined keyboard goes VISIBLE, QUIT on that poll, then FINISHED and "
+                        "NONE after ShutdownStart; each field CANCELLED (1, never CHANGED) with "
+                        "its initial text and nothing past it, the common result 0");
+    }
+    expect(count_occurrences(text, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a "
+                                   "live on-screen keyboard on this host; field ") == 4,
+           "every declined field is named on stderr (two fields, two keyboards)");
+    expect(count_occurrences(text, window ? "OSK_HOST_UNAVAILABLE: the window tells the person"
+                                          : "OSK_HOST_UNAVAILABLE: nobody at the window to tell, "
+                                            "no notice shown") == 2,
+           window ? "the window tells the person once per keyboard"
+                  : "with nobody at the window no notice is shown, and the log says so");
+    expect(strstr(logged, "phase=stop") == NULL,
+           "no stop event is written for a declined keyboard");
     remove(events);
 }
 
@@ -77063,12 +78458,24 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_psp_oracle(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--exit-game-poisoned") == 0)
         return run_exit_game_poisoned();
-    g_mem_base = (uint8_t *)calloc(1, 0x0c000000u);
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (argc > 1 && strcmp(argv[1], "--compact-partition-bounds") == 0) {
+        test_compact_partition_bounds();
+        fprintf(stderr, "compact-partition-bounds: %d checks, %d failures\n", s_checks, s_failures);
+        return s_failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--compact-exit-dump") == 0) {
+        test_compact_exit_dump(argv[0]);
+        fprintf(stderr, "compact-exit-dump: %d checks, %d failures\n", s_checks, s_failures);
+        return s_failures ? 1 : 0;
+    }
+#endif
+    g_mem_base = (uint8_t *)calloc(1, SR_GUEST_ARENA_SIZE);
     if (!g_mem_base) {
         fprintf(stderr, "hle_thread_selftest: cannot allocate guest arena\n");
         return 2;
     }
-    g_mem = g_mem_base + 0x08000000u;
+    g_mem = g_mem_base + FIXTURE_RAM_BACKING_OFFSET;
     s_cpu = &s_cpu_store;
     /* The registry tests assume no caller's nickname: the ones before a nickname fixture read the
      * neutral default, and the fixtures leave the variable unset. No driver passes it here. */
@@ -77107,6 +78514,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_static_scanout_clean_batch();
+        test_display_static_scanout_host_hook();
+        test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -77120,6 +78530,15 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
+        const int result = strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
+                                                          : test_dialog_renderer(argv[2]);
+        free(g_mem_base);
+        return result;
+    }
+#endif
 
     if (argc > 1 && strcmp(argv[1], "--utility-usb") == 0) {
         test_utility_usb_module_state();
@@ -77422,6 +78841,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_enqueue_busy_on_active_list();
     test_ge_enqueue_busy_uses_the_paused_resume_address();
     test_ge_signal_jump_call_ret();
+    test_ge_signal_handler_dispatch();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();
     test_ge_stopped_run_keeps_the_list_totals();
@@ -77453,6 +78873,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_older_parameter_versions();
     test_msg_dialog_answer_field();
     test_msg_dialog_in_window();
+    test_gamedata_install_notice_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
     test_io_devctl_memory_stick();
@@ -77460,6 +78881,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
+    test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
@@ -77601,6 +79023,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_static_scanout_clean_batch();
+    test_display_static_scanout_host_hook();
+    test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
     test_display_narrow_stride_span();
     test_display_get_mode_span();
@@ -77759,8 +79184,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata");
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata-update");
+    test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata");
+    test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata-update");
+    test_osk_host_unavailable_declines(argc > 0 ? argv[0] : NULL, "osk-unavailable");
+    test_osk_host_unavailable_declines(argc > 0 ? argv[0] : NULL, "osk-notice");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();
@@ -77895,6 +79322,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_cheats_stop_when_the_marker_stops_being_drawn();
     test_cheats_button_condition_reads_the_vblank_latch();
     test_cheats_bounds_and_late_code();
+    test_cheats_follow_the_panels_saved_choices();
     test_cheats_counts_at_exit_game(argc > 0 ? argv[0] : NULL);
     test_pad_vblank_deadline();
     test_pad_late_through_the_boundary();

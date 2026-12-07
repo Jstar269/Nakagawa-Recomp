@@ -4717,6 +4717,92 @@ static int sdl3vk_capture_selftest_body(void) {
         }
         remove("selftest_subopt.ppm");
 
+        /* Test 1b: a swapchain the compositor rotates (Android's turned display). A suboptimal
+         * result at the extent the surface asks for keeps it; one at a changed extent replaces
+         * it; and a window size change SDL reported replaces it at the next present or overlay
+         * query. Desktop surfaces are not turned, so the flag is set here as create_swapchain
+         * sets it for a turned surface. */
+        {
+            const VkExtent2D made = s_swap_ext;
+            int clean = 1;
+            sc0 = sdl3vk_swapchain_generation();
+            s_swap_rotated_by_compositor = 1;
+            sdl3vk_present_fault_inject(VK_SUBOPTIMAL_KHR);
+            const int kept = sdl3vk_present_rgba(px);
+            sdl3vk_present_fault_clear();
+            if (kept != 1 || sdl3vk_swapchain_generation() != sc0 ||
+                s_swap_ext.width != made.width || s_swap_ext.height != made.height) {
+                fprintf(stderr, "rotated swapchain, suboptimal at its own extent: present=%d "
+                                "(want 1), rebuilt=%d (want 0)\n", kept,
+                        sdl3vk_swapchain_generation() != sc0);
+                ok = clean = 0;
+            }
+            s_swap_want_wider_fault = 1;   /* the surface now asks for another window size */
+            sdl3vk_present_fault_inject(VK_SUBOPTIMAL_KHR);
+            const int replaced = sdl3vk_present_rgba(px);
+            sdl3vk_present_fault_clear();
+            if (replaced != 1 || sdl3vk_swapchain_generation() <= sc0 ||
+                s_swap_ext.width != made.width || s_swap_ext.height != made.height) {
+                fprintf(stderr, "rotated swapchain, suboptimal at a changed extent: present=%d "
+                                "(want 1), rebuilt=%d (want 1)\n", replaced,
+                        sdl3vk_swapchain_generation() > sc0);
+                ok = clean = 0;
+            }
+            /* The same through the pause overlay's present. */
+            int ow = 0, oh = 0, orgba = 0;
+            uint32_t *opx = NULL;
+            if (clean && sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+                (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+                sc0 = sdl3vk_swapchain_generation();
+                s_swap_rotated_by_compositor = 1;
+                s_pstep_fault = PSTEP_PRESENT;
+                s_pstep_fault_result = VK_SUBOPTIMAL_KHR;
+                const int o_kept = sdl3vk_present_overlay(opx, ow * 4);
+                s_pstep_fault = PSTEP_NONE;
+                const int o_same = sdl3vk_swapchain_generation() == sc0;
+                s_swap_rotated_by_compositor = 1;
+                s_swap_want_wider_fault = 1;
+                s_pstep_fault = PSTEP_PRESENT;
+                s_pstep_fault_result = VK_SUBOPTIMAL_KHR;
+                const int o_new = sdl3vk_present_overlay(opx, ow * 4);
+                s_pstep_fault = PSTEP_NONE;
+                const int o_rebuilt = sdl3vk_swapchain_generation() > sc0;
+                if (o_kept != 1 || !o_same || o_new != 2 || !o_rebuilt) {
+                    fprintf(stderr, "rotated swapchain, suboptimal pause overlay: present=%d (want "
+                                    "1) rebuilt=%d (want 0); at a changed extent present=%d (want "
+                                    "2, the swapchain replaced) rebuilt=%d (want 1)\n",
+                            o_kept, !o_same, o_new, o_rebuilt);
+                    ok = 0;
+                }
+            }
+            free(opx);
+            sdl3vk_overlay_release();
+            /* A window size change SDL reported: rebuilt by the next present, and by an overlay
+             * query, and not while the app is in the background. */
+            sc0 = sdl3vk_swapchain_generation();
+            s_swapchain_resize_pending = 1;
+            const int resized = sdl3vk_present_rgba(px);
+            if (resized != 1 || sdl3vk_swapchain_generation() <= sc0 || s_swapchain_resize_pending) {
+                fprintf(stderr, "window size change: present=%d (want 1), rebuilt=%d (want 1), "
+                                "still pending=%d (want 0)\n", resized,
+                        sdl3vk_swapchain_generation() > sc0, s_swapchain_resize_pending);
+                ok = 0;
+            }
+            sc0 = sdl3vk_swapchain_generation();
+            s_swapchain_resize_pending = 1;
+            int qw = 0, qh = 0, qrgba = 0;
+            const int asked = sdl3vk_overlay_extent(&qw, &qh, &qrgba);
+            if (asked != 1 || sdl3vk_swapchain_generation() <= sc0 || s_swapchain_resize_pending) {
+                fprintf(stderr, "window size change: overlay query=%d (want 1), rebuilt=%d (want "
+                                "1), still pending=%d (want 0)\n", asked,
+                        sdl3vk_swapchain_generation() > sc0, s_swapchain_resize_pending);
+                ok = 0;
+            }
+            sdl3vk_overlay_release();
+            s_swapchain_resize_pending = 0;
+            s_swap_rotated_by_compositor = 0;
+        }
+
         /* Test 2: VK_ERROR_OUT_OF_DATE_KHR (enqueued present / stale swapchain) */
         sc0 = sdl3vk_swapchain_generation();
         uint64_t sem0 = sdl3vk_frame_semaphore_generation();

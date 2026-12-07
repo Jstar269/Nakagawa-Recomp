@@ -337,6 +337,7 @@ static int write_launch_environment_probe(void) {
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
     const char *cheats_file = getenv("SR_CHEATS_FILE");
+    const char *cheats_choices = getenv("SR_CHEATS_CHOICES");
     int ok = fprintf(f,
                      "PSP_ISO=%s\n"
                      "NK_LAUNCH_TEST_UNRELATED=%s\n"
@@ -420,6 +421,7 @@ static int write_launch_environment_probe(void) {
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
+    if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
     /* Subtest 21 sets NK_LAUNCH_TEST_DIE so the probe ends without an exit status the wait can
      * tell from a timeout's: killed by a signal on POSIX, exit code 0xFFFFFFFF on Windows. */
@@ -616,6 +618,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_cheats, had_cheats_file;
     char *old_cheats = capture_environment_value("SR_CHEATS", &had_cheats);
     char *old_cheats_file = capture_environment_value("SR_CHEATS_FILE", &had_cheats_file);
+    bool had_cheats_choices;
+    char *old_cheats_choices = capture_environment_value("SR_CHEATS_CHOICES", &had_cheats_choices);
+    set_environment_value("SR_CHEATS_CHOICES", "poisoned-parent-choices");
     set_environment_value("SR_CHEATS", "1");
     set_environment_value("SR_CHEATS_FILE", "poisoned-parent-cheats");
     /* Nor an inherited Ace Mode line (src/rt/ace.h): a session the player did not resolve on
@@ -895,6 +900,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_CHEATS=0\n") != NULL);
     assert(strstr(observed, "SR_CHEATS_FILE=\n") != NULL);
     assert(strstr(observed, "poisoned-parent-cheats") == NULL);
+    /* Nor an inherited choices file: with cheats off the variable is exported empty. */
+    assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+    assert(strstr(observed, "poisoned-parent-choices") == NULL);
     assert(strcmp(session.config.ace_spec, "off") == 0);   /* prepare_session's default */
     assert(strstr(observed, "SR_ACE=off\n") != NULL);
     assert(strstr(observed, "SR_ACE_REPORT=\n") != NULL);   /* the parent's path is masked */
@@ -1011,6 +1019,53 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_CHEATS=1\n") != NULL);
         assert(strstr(observed, expected) != NULL);
         assert(strstr(observed, "poisoned-parent-cheats") == NULL);
+        /* The title has no saved choices yet: the variable is exported empty, so the cheat
+           file's own _C lines decide and an inherited value names nothing. */
+        assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        assert(strstr(observed, "poisoned-parent-choices") == NULL);
+    }
+    {
+        /* The Cheats panel's saved choices (src/core/nk_cheats.h): once the title has the
+           file, a launch with cheats on names it; a package built before the panel existed
+           refuses to start rather than ignore it; and a session that names its own cheat file
+           (--cheats-file) is read as written, without the choices. */
+        char cheats_dir[NK_MAX_PATH + 16];
+        char choices[NK_MAX_PATH];
+        char expected[NK_MAX_PATH * 2 + 64];
+        char kept[NK_MAX_PATH + 8];
+        assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", per_user_root, sep) < (int)sizeof(cheats_dir));
+        assert(nk_platform_mkdir_p(cheats_dir));
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(expected));
+        assert(strcmp(choices, expected) == 0);
+        assert(!nk_launch_cheat_choices_path("", session.disc_id, choices, sizeof(choices)) && choices[0] == '\0');
+        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, 8u) && choices[0] == '\0');
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        write_file(choices, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(nk_launch_runtime_reads_cheat_choices(session.executable_path));
+        assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
+        assert(rename(session.executable_path, kept) == 0);
+        write_file(session.executable_path,
+                   "a runtime from before the panel: it names SR_CHEATS_FILE and SR_CHEATS_CHOICE, never the choices");
+        assert(nk_launch_runtime_reads_cheats(session.executable_path));
+        assert(!nk_launch_runtime_reads_cheat_choices(session.executable_path));
+        assert(nk_launch_start(&session) != NK_OK);
+        assert(strstr(session.last_error, "choices from the Cheats panel") != NULL &&
+               strstr(session.last_error, "Rebuild the package, or turn cheats off") != NULL);
+        assert(remove(session.executable_path) == 0 && rename(kept, session.executable_path) == 0);
+        snprintf(session.config.cheats_file, sizeof(session.config.cheats_file), "named-cheats.ini");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_CHEATS_FILE=named-cheats.ini\n") != NULL);
+        assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        session.config.cheats_file[0] = '\0';
+        session.config.cheats = false;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_CHEATS=0\n") != NULL && strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        session.config.cheats = true;
+        assert(remove(choices) == 0);
     }
     {
         /* A cheat database (cheats/cheat.db, src/player/cheat_db.h) is read when the title has
@@ -1685,6 +1740,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);
+    restore_environment_value("SR_CHEATS_CHOICES", old_cheats_choices, had_cheats_choices);
+    free(old_cheats_choices);
     free(old_cheats);
     free(old_cheats_file);
     free(old_developer);

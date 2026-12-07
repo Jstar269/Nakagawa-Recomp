@@ -208,6 +208,14 @@ $(BUILD_DIR)/verify_ref.o: src/ref/snapshot_ref.cpp src/ref/snapshot_ref.h
 	$(CXX) -std=c++17 -O1 -Isrc/ref -Isrc/rt -fno-exceptions -c $< -o $@
 endif
 
+# Nakagawa Lite (#3492): `make LITE_PROFILE=1 ...` builds a runtime whose settings are fixed at
+# build time (src/rt/ace.h, ace_lite_profile_apply): Authentic play at native resolution, offline.
+# Off by default; the default objects do not change. Use its own BUILD_ROOT.
+LITE_PROFILE ?= 0
+ifeq ($(LITE_PROFILE),1)
+override CFLAGS += -DSR_LITE_PROFILE
+endif
+
 RT_OBJS   := $(addprefix $(BUILD_DIR)/,$(notdir $(RT_SRCS:.c=.o)))
 RT_OBJS    += $(H264_SUB_OBJS)
 ifeq ($(VERIFY),1)

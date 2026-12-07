@@ -6,8 +6,9 @@
    the user ticks them: the saves, and the decrypted files and disc copy
    (#2003). Cancel holds focus first.
 
-   Saves (#1883) and Add to Steam (#2152), the title page's other dialogs, are
-   here too: player_ui_screen_saves and player_ui_screen_steam. */
+   Saves (#1883), Add to Steam (#2152) and Cheats (#2639), the title page's other
+   dialogs, are here too: player_ui_screen_saves, player_ui_screen_steam and
+   player_ui_screen_cheats. */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"
@@ -563,6 +564,195 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
     if (model->status != NULL && model->status[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
                         note_rgba(theme, model->status_kind));
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
+/* `limit` moved back while the byte there continues a UTF-8 sequence, so text[0..limit) ends
+   on a character boundary. Requires limit <= strlen(text). */
+static size_t cheats_utf8_floor(const char *text, size_t limit) {
+    while (limit > 0u && ((unsigned char)text[limit] & 0xC0u) == 0x80u) limit--;
+    return limit;
+}
+
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file) {
+    static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
+    const size_t mark = sizeof(ellipsis) - 1u;
+    char name[PLAYER_UI_CHEATS_NAME_SHOWN];
+    const char *base;
+    size_t length;
+    bool whole = true;
+    int written;
+    if (out == NULL || out_size == 0u) return false;
+    out[0] = '\0';
+    if (path == NULL || path[0] == '\0') return true;
+    base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    length = strlen(base);
+    if (length < sizeof(name)) {
+        memcpy(name, base, length + 1u);
+    } else {
+        /* The end keeps half the room, so the extension shows; the start keeps the rest. */
+        size_t tail = (sizeof(name) - 1u - mark) / 2u;
+        size_t head = cheats_utf8_floor(base, sizeof(name) - 1u - mark - tail);
+        size_t from = length - tail;
+        while (from < length && ((unsigned char)base[from] & 0xC0u) == 0x80u) from++;
+        memcpy(name, base, head);
+        memcpy(name + head, ellipsis, mark);
+        memcpy(name + head + mark, base + from, length - from + 1u);
+        whole = false;
+    }
+    written = has_file ? snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), name)
+                       : snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), name);
+    if (written < 0) {
+        out[0] = '\0';
+        return false;
+    }
+    if ((size_t)written >= out_size) {
+        size_t keep;
+        if (out_size <= mark) {
+            out[0] = '\0';
+            return false;
+        }
+        keep = cheats_utf8_floor(out, out_size - 1u - mark);
+        memcpy(out + keep, ellipsis, mark + 1u);
+        return false;
+    }
+    return whole;
+}
+
+/* Cheats (#2639): the cheats of the file a launch reads for this game, each with its state
+   and its own switch, under the Cheats setting's switch. A cheat that cannot run says why
+   under its name, by the file's line, and its Turn on is off. The note says what a launch
+   will do: nothing while the setting is off, how many cheats while it is on. */
+PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(REMOVE_BACK)}
+    };
+    const NkUiTheme *theme;
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    NkUiTextStyle body;
+    float inner;
+    float text_width;
+    char text[160];
+    size_t shown;
+    if (ui == NULL || model == NULL) return result;
+    theme = nk_ui_theme(ui);
+    shown = model->rows != NULL ? model->row_count : 0u;
+    if (shown > PLAYER_UI_CHEATS_ROW_CAP) shown = PLAYER_UI_CHEATS_ROW_CAP;
+    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                           model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                           720.0f);
+    if (inner <= 0.0f) return result;
+    body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+    text_width = inner - 2.0f * 14.0f;
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_CHEATS_HEADING), theme->accent_dark);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)),
+                    NK_UI_TYPE_TITLE, theme->paper);
+    if (model->lead != NULL && model->lead[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_text_break(ui, model->lead, &body, inner), NK_UI_TYPE_BODY_S,
+                        theme->muted);
+    }
+    if (model->problem != NULL && model->problem[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_NOTICE, nk_ui_text_break(ui, model->problem, &body, inner),
+                        NK_UI_TYPE_BODY_S, theme->warning);
+    }
+    if (model->note != NULL && model->note[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_MESSAGE, nk_ui_text_break(ui, model->note, &body, inner), NK_UI_TYPE_BODY_S,
+                        note_rgba(theme, model->note_kind));
+    }
+    {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
+        const char *label = model->switch_on ? NK_UI_STR(REMOVE_CHEATS_SWITCH_ON) : NK_UI_STR(REMOVE_CHEATS_SWITCH_OFF);
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
+            if (nk_ui_button(ui, PLAYER_UI_ID_CHEATS_SWITCH, label, 0u)) {
+                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
+                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_SWITCH);
+            }
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
+            if (nk_ui_button(ui, PLAYER_UI_ID_CHEATS_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
+                result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    if (model->status != NULL && model->status[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->status, &body, inner), NK_UI_TYPE_BODY_S,
+                        note_rgba(theme, model->status_kind));
+    }
+    if (model->total > 0u && shown > 0u) {
+        /* The count, with PREVIOUS and NEXT beside it, above the list: paging stays on screen
+           however long the rows' reasons are. */
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+        row.align_y = NK_UI_ALIGN_CENTER;
+        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CHEATS_PAGE_FORMAT),
+                       (unsigned long)(model->first_row + 1u), (unsigned long)(model->first_row + shown),
+                       (unsigned long)model->total);
+        if (nk_ui_begin_container(ui, FLOW_ID_REPORT_ROW, &row, NULL)) {
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S, theme->muted);
+            nk_ui_spacer(ui, FLOW_ID_DETAILS, sizing_grow(), sizing_fixed(1.0f));
+            if (model->first_row > 0u &&
+                nk_ui_button(ui, PLAYER_UI_ID_CHEATS_PREVIOUS, NK_UI_STR(REMOVE_CHEATS_PREVIOUS),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
+                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_PREVIOUS);
+            }
+            if (model->first_row + shown < model->total &&
+                nk_ui_button(ui, PLAYER_UI_ID_CHEATS_NEXT, NK_UI_STR(REMOVE_CHEATS_NEXT),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
+                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_NEXT);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    if (shown > 0u) {
+        NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);
+        NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+        rows.padding_top = rows.padding_bottom = 8.0f;
+        rows.padding_left = rows.padding_right = 14.0f;
+        if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
+            for (size_t i = 0u; i < shown; ++i) {
+                const PlayerUiCheatsRow *cheat = &model->rows[i];
+                NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+                const bool cannot_run = cheat->reason != NULL && cheat->reason[0] != '\0';
+                const char *label = cheat->on ? NK_UI_STR(REMOVE_CHEATS_TURN_OFF)
+                                              : NK_UI_STR(REMOVE_CHEATS_TURN_ON);
+                uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
+                                 (!cheat->on && !cheat->can_turn_on ? NK_UI_BUTTON_DISABLED : 0u);
+                line.align_y = NK_UI_ALIGN_CENTER;
+                if (nk_ui_begin_container(ui, (NkUiId)(FLOW_ID_ITEMS + (NkUiId)i), &line, NULL)) {
+                    nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x10u + (NkUiId)i),
+                                    safe_text(cheat->name, ""), NK_UI_TYPE_BODY_S, theme->paper);
+                    nk_ui_spacer(ui, (NkUiId)(FLOW_ID_ITEMS + 0x20u + (NkUiId)i), sizing_grow(),
+                                 sizing_fixed(1.0f));
+                    /* The state in a word beside the switch, never by colour alone. */
+                    nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
+                                    safe_text(cheat->state, ""), NK_UI_TYPE_DATA,
+                                    cannot_run ? theme->warning : theme->muted);
+                    if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), label, flags)) {
+                        result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
+                                        (PlayerUiPrimaryAction)(PLAYER_UI_CHEATS_ROW_BASE + (int)i));
+                    }
+                    nk_ui_end_container(ui);
+                }
+                if (cannot_run) {
+                    nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x38u + (NkUiId)i),
+                                    nk_ui_text_break(ui, cheat->reason, &body, text_width),
+                                    NK_UI_TYPE_BODY_S, theme->warning);
+                }
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    if (result.kind == PLAYER_UI_ACTION_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+        result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
     }
     scr_flow_end(ui, "", prompts, 3u);
     return result;

@@ -245,14 +245,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      "RETRY PACKAGE CHECK", "◆", 0xC29AF4FFu,
@@ -260,35 +260,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      "BUILD PACKAGE", "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      "Player launch stops at the package boundary.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul}
+     NULL, NULL, false, false, 0ul, 0ul}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -300,28 +300,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul}
+     NULL, NULL, false, false, 0ul, 0ul}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -332,14 +332,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, false, false, 0ul, 0ul}
+     NULL, NULL, false, false, 0ul, 0ul}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -404,6 +404,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
                FLOW_PAGE_QUEUE, FLOW_PAGE_QUEUE_PAUSED, FLOW_PAGE_QUEUE_HELD,
+               FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
                FLOW_CONSENT_FULL, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
@@ -801,7 +802,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_BUILD_CACHE) {
         settings.notice = "Shared library cache cleared. The next build compiles its libraries again.";
     }
-    settings.current_version = "0.1.0-dev";
+    settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
@@ -1393,6 +1394,54 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         saves.logical_width = g_flow_width;
         saves.logical_height = g_flow_height;
         return player_ui_screen_saves(ui, &saves);
+    }
+    if (which == FLOW_PAGE_CHEATS || which == FLOW_PAGE_CHEATS_OFF ||
+        which == FLOW_PAGE_CHEATS_NONE) {
+        /* #2639: a full page of made-up cheats in every state a row has, with Previous and
+           Next, the note of what a launch applies and a refused change; the same list with
+           the Cheats setting off; and a game with no cheat file. */
+        static const PlayerUiCheatsRow rows[PLAYER_UI_CHEATS_ROW_CAP] = {
+            {"Synthetic counter stays full", "On", NULL, true, true},
+            {"Synthetic timer stops", "Off", NULL, false, true},
+            {"Synthetic patch", "Cannot run",
+             "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is "
+             "not supported.", false, false},
+            {"Synthetic table fill", "On, cannot run",
+             "Line 22 of the file would bring what the file's cheats do in one frame past the limit "
+             "(16384 writes, 1048576 bytes, 16384 codes); turn another cheat off to use this one.",
+             true, false}
+        };
+        PlayerUiCheatsModel cheats;
+        memset(&cheats, 0, sizeof(cheats));
+        cheats.title = "Synthetic Untested Fixture";
+        cheats.title_index = 0u;
+        cheats.switch_on = which != FLOW_PAGE_CHEATS_OFF;
+        if (which == FLOW_PAGE_CHEATS_NONE) {
+            cheats.lead = "No cheats for this game yet. Put your own CWCheat file at cheats/TEST00001.ini "
+                          "in the user data folder, or get a cheat database in Settings > Online and "
+                          "developer options.";
+            cheats.note = "Cheats are on, and no cheat is turned on for this game.";
+        } else {
+            cheats.lead = "From your file cheats/TEST00001.ini. A change applies the next time the game "
+                          "starts.";
+            cheats.rows = rows;
+            cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
+            cheats.first_row = 4u;
+            cheats.total = 12u;
+            if (which == FLOW_PAGE_CHEATS) {
+                cheats.note = "Cheats on for this game: 1, and 1 more that cannot run. The game shows a "
+                              "marker while they apply.";
+                cheats.note_kind = PLAYER_UI_NOTE_WARNING;
+                cheats.status = "This cheat cannot run: line 14 is code type 0xA (PPSSPP's vibration "
+                                "and shader codes), which is not supported.";
+                cheats.status_kind = PLAYER_UI_NOTE_WARNING;
+            } else {
+                cheats.note = "Cheats are off. Nothing here applies until you turn Cheats on.";
+            }
+        }
+        cheats.logical_width = g_flow_width;
+        cheats.logical_height = g_flow_height;
+        return player_ui_screen_cheats(ui, &cheats);
     }
     if (which == FLOW_PAGE_TITLE_STEAM) {
         /* #2152: a disc's title page with all three of Add to Steam, Report a problem
@@ -2815,7 +2864,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LOVE_ALL + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_CHEATS + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -3546,6 +3595,61 @@ static bool flow_case_shows(FlowCase which, int width, int height, const char *n
     bool shows = draw_shows(flow_case_layout(which, width, height, &ui), needle);
     nk_ui_destroy(ui);
     return shows;
+}
+
+/* Whether `needle` is a whole text run in `draw`: on screen, unclipped, inside the window. */
+static bool draw_shows_whole(const NkUiDrawList *draw, const char *needle, int width, int height) {
+    const size_t needle_length = strlen(needle);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || run->length != needle_length ||
+            memcmp(run->text, needle, needle_length) != 0) {
+            continue;
+        }
+        if (command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] && cmd->clip[1] == cmd->bounds[1] &&
+            cmd->clip[2] == cmd->bounds[2] && cmd->clip[3] == cmd->bounds[3] && cmd->bounds[0] >= 0 &&
+            cmd->bounds[1] >= 0 && cmd->bounds[2] <= width && cmd->bounds[3] <= height) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether `needle` is a whole run on screen in `which`, as first laid out. */
+static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const bool whole = draw_shows_whole(flow_case_layout(which, width, height, &ui), needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
+/* `which` laid out, then scrolled with wheel notches over the middle of the window until its
+   card has reached its end: whether `needle` is then a whole run on screen. */
+static bool flow_case_scrolled_shows_whole(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    double clock_s = 0.0;
+    bool whole;
+    for (int notch = 0; ui != NULL && notch < 16; ++notch) {
+        NkUiEvent wheel;
+        memset(&wheel, 0, sizeof(wheel));
+        wheel.type = NK_UI_EV_WHEEL;
+        wheel.x = g_flow_width * 0.5f;
+        wheel.y = g_flow_height * 0.5f;
+        wheel.dir = NK_UI_DIR_DOWN;
+        wheel.down = true;
+        nk_ui_push_event(ui, &wheel);
+        for (int frame = 0; frame < 4; ++frame) {
+            clock_s += 1.0 / 60.0;
+            nk_ui_begin(ui, clock_s);
+            (void)draw_flow_case(ui, which);
+            draw = end_frame(ui);
+        }
+    }
+    whole = draw_shows_whole(draw, needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
 }
 
 /* The developer log's box at 1280 x 800 is 479 px, about 30 of its 16 px
@@ -8246,6 +8350,211 @@ static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t 
     return found;
 }
 
+/* The union of the text runs drawn for `id`, in layout units; false when none is drawn. A text
+   run has no layout element of its own, so its rect comes from its drawn runs (device px). */
+static bool drawn_text_rect(NkUi *ui, const NkUiDrawList *draw, int pixel_w, NkUiId id,
+                            NkUiRect *out, bool *clipped) {
+    float px = (float)pixel_w / nk_ui_layout_width(ui);
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool any = false;
+    *clipped = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        if (!any || cmd->bounds[0] < x0) x0 = cmd->bounds[0];
+        if (!any || cmd->bounds[1] < y0) y0 = cmd->bounds[1];
+        if (!any || cmd->bounds[2] > x1) x1 = cmd->bounds[2];
+        if (!any || cmd->bounds[3] > y1) y1 = cmd->bounds[3];
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            *clipped = true;
+        }
+        any = true;
+    }
+    if (!any || !(px > 0.0f)) return false;
+    out->x = (float)x0 / px;
+    out->y = (float)y0 / px;
+    out->w = (float)(x1 - x0) / px;
+    out->h = (float)(y1 - y0) / px;
+    return true;
+}
+
+static bool same_rect(NkUiRect a, NkUiRect b) {
+    return fabsf(a.x - b.x) < 0.01f && fabsf(a.y - b.y) < 0.01f &&
+           fabsf(a.w - b.w) < 0.01f && fabsf(a.h - b.h) < 0.01f;
+}
+
+/* #2151 (owner decision): a render notice (Vulkan on the CPU, missing graphics features) puts
+   only a GRAPHICS NOTE indicator on its library card, a badge at the art's top right on a disc
+   card (beside Ace when it has one) or a word in a demo card's status line, and every card keeps
+   the size it has without a notice. The card keeps its package status and never draws the
+   notice's own sentences; the title page carries those (test_title_render_notice_full_text). */
+static void test_library_render_notices(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char *const notices[] = {
+        "Graphics features unavailable: anisotropic filtering, fragment storage.",
+        "Vulkan is running on the CPU.",
+        "Vulkan is running on the CPU. Graphics features unavailable: "
+        "anisotropic filtering, fragment storage."
+    };
+    static const int text_sizes[] = {100, 150};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        /* kind 0: a disc card; 1: a disc card with the Ace badge; 2: a demo card. */
+        for (int kind = 0; kind < 3; ++kind) {
+            for (size_t n = 0u; n < sizeof(notices) / sizeof(notices[0]); ++n) {
+                bool demo = kind == 2;
+                NkUiConfig config;
+                NkUiTextBackend text = screen_test_text_backend();
+                NkUiViewport viewport = {960, 800, 1.0f, 0, 100, 1280.0f, 720.0f};
+                PlayerUiTitle titles[4];
+                PlayerUiLibraryModel model;
+                const NkUiDrawList *draw = NULL;
+                size_t index = demo ? 0u : 3u;  /* a lower grid row, or a demo before another */
+                NkUiId card = PLAYER_UI_ID_LIBRARY_ITEM(index);
+                NkUiId mark = demo ? nk_ui_child_id(card, 6u)
+                                   : nk_ui_child_id(nk_ui_child_id(card, 14u), 1u);
+                NkUiRect plain[4], card_rect = {0}, mark_rect = {0};
+                bool clipped = false;
+                char shown[256], status[96];
+                memset(&config, 0, sizeof(config));
+                config.host = NK_UI_HOST_LAUNCHER;
+                config.text = &text;
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "create a library render-notice context");
+                if (!ui) continue;
+                viewport.text_size_pct = text_sizes[t];
+                nk_ui_set_viewport(ui, &viewport);
+                for (size_t i = 0u; i < 4u; ++i) {
+                    titles[i] = k_titles[i];
+                    titles[i].library_status = "Ready";
+                    titles[i].status_marker = NULL;
+                }
+                if (kind == 1) titles[index].play_badge = "Ace";
+                if (demo) titles[0].is_demo = titles[3].is_demo = true;
+                memset(&model, 0, sizeof(model));
+                model.titles = titles;
+                model.title_count = 4u;
+                model.logical_width = 960.0f;
+                model.logical_height = 800.0f;
+                (void)player_ui_library_page_size_at(960.0f, 800.0f,
+                    (float)text_sizes[t] / 100.0f, false, demo ? 2u : 0u, &model.columns);
+                model.page_size = 4u;
+                /* Without a notice: each card's size, and no indicator. */
+                (void)library_frame_dump(ui, &model, NULL);
+                nk_ui_focus(ui, card);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_library(ui, &model);
+                    draw = end_frame(ui);
+                }
+                bool sized = draw != NULL && g_ended_ok;
+                for (size_t i = 0u; i < 4u; ++i) {
+                    sized = sized && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &plain[i]);
+                }
+                CHECK(sized, "the library's cards have a size without a render notice");
+                CHECK(draw != NULL && !draw_text_of(draw, mark, shown, sizeof(shown)),
+                      "a card without a render notice draws no GRAPHICS NOTE indicator");
+                /* With a notice: the same sizes, the indicator, and no notice sentences. */
+                titles[index].render_notice = notices[n];
+                (void)library_frame_dump(ui, &model, NULL);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_library(ui, &model);
+                    draw = end_frame(ui);
+                }
+                bool dumped = draw != NULL && g_ended_ok &&
+                    dump_frame(ui, dump, sizeof(dump)) < sizeof(dump);
+                CHECK(dumped, "dump the library with a render notice");
+                for (size_t i = 0u; i < 4u; ++i) {
+                    NkUiRect now = {0};
+                    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &now) &&
+                              same_rect(now, plain[i]),
+                          "a render notice leaves every library card the size and place it has "
+                          "without one");
+                }
+                CHECK(draw_text_of(draw, mark, shown, sizeof(shown)) &&
+                          strcmp(shown, "GRAPHICS NOTE") == 0,
+                      "a card with a render notice draws the GRAPHICS NOTE indicator");
+                CHECK(nk_ui_element_rect(ui, card, &card_rect) &&
+                          drawn_text_rect(ui, draw, viewport.pixel_w, mark, &mark_rect, &clipped) &&
+                          rect_inside(mark_rect, card_rect) && !clipped,
+                      "the GRAPHICS NOTE indicator is drawn whole inside its card");
+                CHECK(dumped && !dump_says(dump, "Vulkan is running") &&
+                          !dump_says(dump, "unavailable"),
+                      "the library card does not draw the render notice's own sentences");
+                CHECK(draw_text_of(draw, nk_ui_child_id(card, demo ? 5u : 8u),
+                                   status, sizeof(status)) && strstr(status, "READY") != NULL,
+                      "a render notice keeps the card's package status");
+                if (kind == 1) {
+                    NkUiRect ace = {0};
+                    CHECK(draw_text_of(draw, nk_ui_child_id(nk_ui_child_id(card, 13u), 1u),
+                                       shown, sizeof(shown)) && strcmp(shown, "ACE") == 0 &&
+                              drawn_text_rect(ui, draw, viewport.pixel_w,
+                                              nk_ui_child_id(nk_ui_child_id(card, 13u), 1u),
+                                              &ace, &clipped) &&
+                              rect_inside(ace, card_rect) && !clipped &&
+                              ace.x >= mark_rect.x + mark_rect.w,
+                          "the Ace badge stays whole at the top right, after the indicator");
+                }
+                /* Hide, or the next launch, clears the notice and its indicator. */
+                titles[index].render_notice = NULL;
+                (void)library_frame_dump(ui, &model, NULL);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_library(ui, &model);
+                draw = end_frame(ui);
+                CHECK(draw != NULL && !draw_text_of(draw, mark, shown, sizeof(shown)),
+                      "hiding or clearing the render notice removes the card's indicator");
+                nk_ui_destroy(ui);
+            }
+        }
+    }
+}
+
+/* #2151: the title page, which a library card's GRAPHICS NOTE leads to, carries the full render
+   notice: the CPU sentence and the missing features, as player_app_render_notice composes
+   them, at the design text size and at 150%. */
+static void test_title_render_notice_full_text(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char full[] =
+        "Vulkan is running on the CPU, so the game may run slower. Selecting a graphics card "
+        "or updating its driver may help. Graphics features unavailable: anisotropic "
+        "filtering, fragment storage.";
+    static const int text_sizes[] = {100, 150};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        NkUiConfig config;
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiViewport viewport = {1280, 800, 1.0f, 0, 100, 1280.0f, 720.0f};
+        PlayerUiTitle fixture = k_titles[6];
+        PlayerUiTitleModel title;
+        const NkUiDrawList *draw = NULL;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a title render-notice context");
+        if (!ui) continue;
+        viewport.text_size_pct = text_sizes[t];
+        nk_ui_set_viewport(ui, &viewport);
+        fixture.render_notice = "Vulkan is running on the CPU.";
+        memset(&title, 0, sizeof(title));
+        title.title = &fixture;
+        title.title_index = 6u;
+        title.logical_width = 1280.0f;
+        title.logical_height = 800.0f;
+        title.render_notice_heading = "Drawn in software";
+        title.render_notice_text = full;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &title);
+            draw = end_frame(ui);
+        }
+        CHECK(draw != NULL && g_ended_ok && dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
+                  dump_says(dump, full) && dump_says(dump, "DRAWN IN SOFTWARE"),
+              "the title page carries the full render notice the card's indicator points to");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* The text run drawn whose text starts with `prefix`; NULL where none is. */
 static const NkUiDrawCmd *draw_run_starting(const NkUiDrawList *draw, const char *prefix) {
     const size_t length = strlen(prefix);
@@ -9812,7 +10121,11 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_ACE, "settings-enhanced-texture-scaling",
              ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
             {FLOW_SETTINGS_ACE_TITLE, "settings-enhanced-title-texture-scaling",
-             ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)}
+             ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
+            /* #2639: the Cheats panel with every row state, with the setting off, and empty. */
+            {FLOW_PAGE_CHEATS, "flow-cheats", PLAYER_UI_ID_CHEATS_SWITCH},
+            {FLOW_PAGE_CHEATS_OFF, "flow-cheats-off", PLAYER_UI_ID_CHEATS_SWITCH},
+            {FLOW_PAGE_CHEATS_NONE, "flow-cheats-none", PLAYER_UI_ID_CHEATS_SWITCH}
         };
         g_enhanced_value[PLAYER_PART_TEXSCALE] = "4x";
         g_enhanced_value[PLAYER_PART_SMART2D] = "On";
@@ -10966,6 +11279,241 @@ static void test_add_to_steam_dialog(void) {
                   flow_case_shows(FLOW_PAGE_STEAM, 960, 540, "nakagawa-backup-20261108"),
               "at 960 x 540 the result, with its backup's name, is on screen");
     }
+}
+
+static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_cheats(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+static unsigned cheats_op(PlayerUiAction action) {
+    return action.kind == PLAYER_UI_ACTION_CHEATS ? (unsigned)action.primary : 0u;
+}
+
+/* #2639: the Cheats panel lists a game's cheats with each one's state in words, its switches
+   say what they ask for, a cheat that cannot run gives its reason and cannot be turned on,
+   and the note says what a launch applies. The cheats are made up. */
+static void test_cheats_panel(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const PlayerUiCheatsRow rows[] = {
+        {"Synthetic counter stays full", "On", NULL, true, true},
+        {"Synthetic timer stops", "Off", NULL, false, true},
+        {"Synthetic patch", "Cannot run",
+         "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is not "
+         "supported.", false, false},
+        {"Synthetic table fill", "On, cannot run", "Line 22 of the file has no code lines.", true, false}
+    };
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiCheatsModel cheats;
+    PlayerUiAction action;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Cheats UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    memset(&cheats, 0, sizeof(cheats));
+    cheats.title = "Synthetic Untested Fixture";
+    cheats.title_index = 2u;
+    cheats.switch_on = true;
+    cheats.lead = "From your file cheats/TEST00001.ini.";
+    cheats.note = "Cheats on for this game: 1, and 1 more that cannot run.";
+    cheats.note_kind = PLAYER_UI_NOTE_WARNING;
+    cheats.rows = rows;
+    cheats.row_count = 4u;
+    cheats.total = 4u;
+    cheats.logical_width = 1280.0f;
+    cheats.logical_height = 800.0f;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL && strstr(dump, "CHEATS: ON") != NULL &&
+              strstr(dump, "TEST00001.ini") != NULL,
+          "the panel names the game, the file and the Cheats setting");
+    CHECK(strstr(dump, "Synthetic counter stays full") != NULL && strstr(dump, "Synthetic timer stops") != NULL &&
+              strstr(dump, "TURN OFF") != NULL && strstr(dump, "TURN ON") != NULL &&
+              strstr(dump, "CHEATS 1-4 OF 4") != NULL,
+          "the panel lists each cheat with a switch for it");
+    CHECK(strstr(dump, "Cannot run") != NULL && strstr(dump, "On, cannot run") != NULL &&
+              strstr(dump, "Line 14 of the file is code type 0xA") != NULL &&
+              strstr(dump, "Line 22 of the file has no code lines.") != NULL,
+          "a cheat that cannot run says so in words, with the file's line and the reason");
+    CHECK(strstr(dump, "Cheats on for this game: 1, and 1 more that cannot run.") != NULL,
+          "the note says what a launch applies while a cheat is on");
+    CHECK(strstr(dump, "\"PREVIOUS\"") == NULL && strstr(dump, "\"NEXT\"") == NULL,
+          "one page of cheats offers no Previous or Next");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_SWITCH, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_SWITCH && action.title_index == 2u,
+          "the Cheats switch asks for the setting, for this game's panel");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 0u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 0u, "Turn off asks for its row");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 1u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 1u, "Turn on asks for its row");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 2u, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a cheat that cannot run has no Turn on to press");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 3u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 3u,
+          "a cheat that is on and cannot run can still be turned off");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_BACK, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the panel");
+
+    /* A middle page of a longer list: both page buttons, each asking for its page. */
+    cheats.first_row = 4u;
+    cheats.total = 12u;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHEATS 5-8 OF 12") != NULL && strstr(dump, "\"PREVIOUS\"") != NULL &&
+              strstr(dump, "\"NEXT\"") != NULL,
+          "a middle page says which cheats it shows and offers both pages");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_PREVIOUS, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_PREVIOUS, "Previous asks for the page before");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_NEXT, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_NEXT, "Next asks for the page after");
+
+    /* The setting off: the switch says so, and so does the note. No file: no list. */
+    cheats.switch_on = false;
+    cheats.note = "Cheats are off. Nothing here applies until you turn Cheats on.";
+    cheats.note_kind = PLAYER_UI_NOTE_NEUTRAL;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHEATS: OFF") != NULL && strstr(dump, "Nothing here applies") != NULL,
+          "with the setting off the panel says nothing here applies");
+    cheats.rows = NULL;
+    cheats.row_count = 0u;
+    cheats.first_row = 0u;
+    cheats.total = 0u;
+    cheats.lead = "No cheats for this game yet.";
+    cheats.problem = "The saved choices for this game cannot be used.";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "No cheats for this game yet.") != NULL && strstr(dump, "TURN O") == NULL &&
+              strstr(dump, "CHEATS 1-") == NULL &&
+              strstr(dump, "The saved choices for this game cannot be used.") != NULL,
+          "a game with no cheats shows where they go, a warning when there is one, and no list");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 0u, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "an empty list has no row to press");
+    nk_ui_destroy(ui);
+
+    {
+        static const FlowCase cases[] = {FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE};
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
+                  "the Cheats panel, full, off and empty, fits the 960 x 540 minimum window");
+        }
+        /* At the minimum window a page of four rows, each in a different state, with a refused
+           change above them, is taller than the card: PREVIOUS and NEXT sit beside the count,
+           above the list, and every row's switch is on screen before any scroll; the last
+           row's three-line reason is reached by scrolling the card. */
+        CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "PREVIOUS") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "NEXT") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "On, cannot run"),
+              "at 960 x 540 the page buttons and the last row's state and switch are on screen");
+        CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_CHEATS, 960, 540,
+                                             "turn another cheat off to use this one."),
+              "at 960 x 540 the longest reason is shown whole once the card is scrolled");
+    }
+}
+
+/* The text of a lead format after its file name, the sentence a shortened name must not cut. */
+static const char *lead_after_name(const char *format) {
+    const char *at = strstr(format, "%s");
+    return at != NULL ? at + 2 : "";
+}
+
+static bool ends_with(const char *text, const char *end) {
+    size_t text_length = strlen(text);
+    size_t end_length = strlen(end);
+    return end_length <= text_length && strcmp(text + text_length - end_length, end) == 0;
+}
+
+/* #3508: the Cheats panel's lead names the cheat file, whose path holds up to NK_MAX_PATH - 1
+   bytes. A 511-byte name is shortened around an ellipsis, keeping its start and its ".ini",
+   with no character cut, and the sentence after it stays whole in the panel's lead buffer. */
+static void test_cheats_lead_bounds_the_file_name(void) {
+    static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
+    static const char *const formats[2] = {NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT),
+                                           NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT)};
+    static const char kana[] = "\xE3\x81\x82"; /* a three-byte character */
+    char path[8u + 511u + 1u];
+    char lead[PLAYER_UI_CHEATS_LEAD_SIZE];
+    char expected[PLAYER_UI_CHEATS_LEAD_SIZE];
+    char small[41]; /* the cut for its ellipsis lands inside the name's third character */
+    size_t used;
+    /* "UL", 168 three-byte characters, then "1.ini": 511 bytes, laid out so that both cuts, the
+       start's and the end's, land inside a character and move to its edge. */
+    memcpy(path, "/cheats/UL", 10u);
+    used = 10u;
+    for (size_t i = 0u; i < 168u; ++i) {
+        memcpy(path + used, kana, 3u);
+        used += 3u;
+    }
+    memcpy(path + used, "1.ini", 6u);
+    CHECK(strlen(path) - 8u == 511u, "the long cheat file name is 511 bytes");
+    for (size_t has_file = 0u; has_file < 2u; ++has_file) {
+        const char *at = strstr(formats[has_file], "%s");
+        const char *after = lead_after_name(formats[has_file]);
+        const char *name = lead + (at != NULL ? (size_t)(at - formats[has_file]) : 0u);
+        const char *mark;
+        memset(lead, 'x', sizeof(lead));
+        CHECK(!player_ui_cheats_lead(lead, sizeof(lead), path, has_file != 0u),
+              "a 511-byte cheat file name is reported as shortened");
+        CHECK(at != NULL && strlen(lead) < sizeof(lead) && after[0] != '\0' && ends_with(lead, after),
+              "a 511-byte cheat file name leaves the lead's sentence after it whole");
+        CHECK(strncmp(name, "UL", 2u) == 0 && strncmp(name + 2u, kana, 3u) == 0,
+              "the shortened name keeps its start");
+        mark = strstr(name, ellipsis);
+        CHECK(mark != NULL && (size_t)(mark - name) < PLAYER_UI_CHEATS_NAME_SHOWN,
+              "the shortened name shows an ellipsis where it was cut");
+        CHECK(mark != NULL && strncmp(mark + strlen(ellipsis), kana, 3u) == 0 &&
+                  strlen(lead) - strlen(after) - (size_t)(name - lead) < PLAYER_UI_CHEATS_NAME_SHOWN,
+              "the shortened name is shorter than the room for a name and starts its end whole");
+        CHECK(strlen(lead) > strlen(after) + 4u &&
+                  strncmp(lead + strlen(lead) - strlen(after) - 4u, ".ini", 4u) == 0,
+              "the shortened name keeps its extension");
+        CHECK(utf8_whole(lead), "the shortened name cuts no character");
+    }
+
+    /* A launch's own name is shown whole, exactly as the format places it. */
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/ULUS10001.ini", true),
+          "a disc's own cheat file name is whole");
+    CHECK(snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), "ULUS10001.ini") <
+              (int)sizeof(expected),
+          "the expected lead fits its buffer");
+    CHECK(strcmp(lead, expected) == 0, "a disc's own cheat file name is in the lead unchanged");
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "", false) && lead[0] == '\0',
+          "no cheat file path gives no lead");
+
+    /* A buffer too small for the sentence: it ends in an ellipsis, on a character boundary. */
+    CHECK(!player_ui_cheats_lead(small, sizeof(small), path, true) && strlen(small) < sizeof(small) &&
+              ends_with(small, ellipsis) && utf8_whole(small),
+          "a lead that does not fit ends in an ellipsis and cuts no character");
 }
 
 static PlayerUiAction activate_stop_button(NkUiId id, const PlayerUiStopModel *model) {
@@ -12597,27 +13145,6 @@ static bool dump_text_says(const char *dump, const char *sentence) {
 
 /* Whether a text run containing `needle` is drawn whole in the window on the page's first,
    unscrolled frame: not clipped at all, by a scroll container or by the window's edge. */
-static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle) {
-    NkUi *ui = NULL;
-    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
-    const size_t needle_length = strlen(needle);
-    bool whole = false;
-    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd && !whole; ++i) {
-        const NkUiDrawCmd *cmd = &draw->cmd[i];
-        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
-        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || run->length != needle_length ||
-            memcmp(run->text, needle, needle_length) != 0) {
-            continue;
-        }
-        whole = command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] &&
-                cmd->clip[1] == cmd->bounds[1] && cmd->clip[2] == cmd->bounds[2] &&
-                cmd->clip[3] == cmd->bounds[3] && cmd->bounds[0] >= 0 && cmd->bounds[1] >= 0 &&
-                cmd->bounds[2] <= width && cmd->bounds[3] <= height;
-    }
-    if (ui != NULL) nk_ui_destroy(ui);
-    return whole;
-}
-
 static void test_achievements_card_and_sign_in(void) {
     static char dump[CASE_DUMP_CAP];
     /* The Windows message box this card replaces was wider than the screen, its buttons and even
@@ -12854,6 +13381,8 @@ int main(int argc, char **argv) {
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
     test_saves_dialog();
+    test_cheats_panel();
+    test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_wizard_refused_pick_is_not_chosen();
@@ -12871,6 +13400,8 @@ int main(int argc, char **argv) {
     test_library_touch_prompts();
     test_build_bar_shows_compiled_parts();
     test_library_demos();
+    test_library_render_notices();
+    test_title_render_notice_full_text();
     test_library_centres_in_a_wide_window();
     test_library_sort_button();
     test_library_find_box();

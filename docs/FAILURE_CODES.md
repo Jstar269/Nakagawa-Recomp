@@ -138,6 +138,7 @@ The **Where** column of each table names the places a code can appear:
 | `ISO_UNSUPPORTED_TITLE` | staging | No catalogued title profile matches the disc's ID. |
 | `PLAYER_NOT_FOUND` | staging | The native player, which stages the files, was not found. |
 | `PLAYER_START_FAILED` | staging | The native player could not be started to stage the files. |
+| `PREPARATION_BUSY` | staging | Another preparation is already promoting files for this title. Try again when it finishes. |
 | `PREPARATION_CANCELLED` | staging | Staging was cancelled. |
 | `PREPARATION_FAILED` | staging | Staging failed; the message says why. |
 | `PREPARATION_OUTPUT_INVALID` | staging | Staging finished but its output failed the check. |

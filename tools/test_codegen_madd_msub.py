@@ -400,13 +400,20 @@ class TestDivDivuEmission(unittest.TestCase):
         ("divu", 0x1B, 0xFFFFFF9C, 0x00000007, 0x24924916, 0x00000002),
     )
 
-    def _run(self, flags):
-        """LO and HI for every MEASURED row, from one program built with `flags`."""
+    # Boundary derived from the interpreter's inclusive 0xffff rule. The PSP
+    # rows above independently anchor the two outcomes on either side.
+    THRESHOLD = (
+        ("divu", 0x1B, 0x0000FFFF, 0, 0x0000FFFF, 0x0000FFFF),
+        ("divu", 0x1B, 0x00010000, 0, 0xFFFFFFFF, 0x00010000),
+    )
+
+    def _run(self, flags, vectors):
+        """LO and HI for every vector, from one program built with `flags`."""
         cases = []
-        for i, (name, funct, _, _, _, _) in enumerate(self.MEASURED):
+        for i, (name, funct, _, _, _, _) in enumerate(vectors):
             stmt, _, _ = codegen.effect(0, encode_special(4, 5, 0, funct))
             cases.append(f"        case {i}: {stmt} break; /* {name} */")
-        rows = ", ".join(f"{{0x{a:08x}u, 0x{b:08x}u}}" for _, _, a, b, _, _ in self.MEASURED)
+        rows = ", ".join(f"{{0x{a:08x}u, 0x{b:08x}u}}" for _, _, a, b, _, _ in vectors)
         # The operands are volatile so the compiler cannot fold a division away.
         src = f"""
 #include <stdint.h>
@@ -442,9 +449,10 @@ int main(void) {{
         return [tuple(int(v, 16) for v in line.split()) for line in out.stdout.splitlines()]
 
     def _assert_measured(self, flags):
-        got = self._run(flags)
-        self.assertEqual(len(got), len(self.MEASURED))
-        for (name, _, a, b, want_lo, want_hi), (lo, hi) in zip(self.MEASURED, got, strict=True):
+        vectors = self.MEASURED + self.THRESHOLD
+        got = self._run(flags, vectors)
+        self.assertEqual(len(got), len(vectors))
+        for (name, _, a, b, want_lo, want_hi), (lo, hi) in zip(vectors, got, strict=True):
             with self.subTest(insn=name, rs=f"0x{a:08x}", rt=f"0x{b:08x}", flags=flags):
                 self.assertEqual((f"0x{lo:08x}", f"0x{hi:08x}"),
                                  (f"0x{want_lo:08x}", f"0x{want_hi:08x}"))

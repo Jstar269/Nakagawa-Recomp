@@ -143,9 +143,30 @@ const SaveListOverlay *sr_savelist_overlay_view(void);
 /* 1 while the message dialog or the save list waits for the person. */
 int sr_dialog_ui_active(void);
 
+/* A Yes/No message is awaiting its first complete presentation. It takes no answer yet. */
+int sr_dialog_ui_msg_awaiting_draw(void);
+
 /* Pad and keyboard input for whichever dialog is open. The pad is fed every vblank, open or
  * not, so both sessions keep their held state current. */
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses);
 void sr_dialog_ui_key(MsgDialogKey key);
+
+/* Report whether a present drew and presented the open dialog (f.dialog or f.save_list in gui.c,
+ * ace_ui_record + sdl3vk present; #3507). On a failed draw (drawn == 0): abandons any open message
+ * dialog and save list at once so the pad returns to the title and the pause is no longer refused,
+ * marks dialog drawing unavailable for the rest of the run so later dialogs answer at once, and
+ * logs the failure once by name. On a successful presentation (drawn != 0), marks the current
+ * Yes/No message or save-list confirmation prompt as presented so Yes may be accepted. */
+void sr_dialog_ui_drawn(int drawn);
+/* Latch the reason the host cannot show dialogs and abandon any open dialog. */
+void sr_dialog_ui_abandon(const char *why);
+
+/* 1 once a present failed to draw an open dialog in this run. */
+int sr_dialog_ui_draw_failed(void);
+
+#if defined(SR_DIALOG_UI_SELFTEST) || defined(SR_HLE_THREAD_SELFTEST)
+/* Reset the draw-failed latch for tests that run multiple scenarios in one process. */
+void sr_dialog_ui_reset_draw_failed(void);
+#endif
 
 #endif /* SR_DIALOG_UI_H */

@@ -538,8 +538,15 @@ gate runs in exactly one part with the command it had in the serial job:
   merge groups and manual runs skip it, so their time is unchanged.
 - `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
-  and mip chain selftests and their mutants, the FSR 3 pass selftest and frame generation's
-  refusal. It reproduces the embedded
+  and mip chain selftests and their mutants, the utility dialog renderer selftest
+  (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
+  refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
+  It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
+  Changes to those test modules route the native matrix on a full pull request run. The step
+  requires both the `API desktop-gl-3.3-core` and `API gles-3.0` lines to report llvmpipe,
+  six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
+  renderer or any unittest skip fails this part and therefore `CI required`.
+  It reproduces the embedded
   SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
   GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
@@ -680,9 +687,36 @@ download or resolution error from a repository (`Could not find` or `Could not r
 plugin not found), it runs the build again, three attempts in all, 30 and then 60 seconds apart,
 each retry with an empty Gradle user home. Any other failure ends the step at once, and every
 retry leaves a warning in the run summary (`GradleRetryHelperTests` in
-`tools/test_public_ci_wiring.py`). The plugins and libraries are trusted as the repositories
-serve them over HTTPS: the repository commits no Gradle dependency verification metadata, so the
-job caches no Gradle dependencies. No title is
+`tools/test_public_ci_wiring.py`).
+
+The plugins and libraries are trusted only as far as the SHA-256 sums committed in
+`android/gradle/verification-metadata.xml` (#3545). Gradle wrote that file with
+`--write-verification-metadata sha256` from the pinned build; it lists every artifact the build
+resolves, its POM and module files included (`verify-metadata` is on), with no
+`trusted-artifacts` rule. The job builds with `--dependency-verification strict`, and the step
+first checks that the file is there, since without it Gradle checks nothing. An artifact whose
+sum is missing or differs fails the build, whether it was downloaded or restored, and the helper
+does not retry that failure, which names no repository error. CI never writes the file. Because of that check, the job keeps Gradle's dependency store between runs (the
+downloaded plugins and libraries, `caches/modules-2`, never a build output):
+
+- Every run restores the store into the first attempt's Gradle user home. The key names the
+  runner's OS and architecture and the hashes of the verification metadata, the wrapper
+  properties, `android/gradle.properties` and every Gradle build script. A run that cannot
+  save may fall back to the newest entry of the same OS and architecture, and then downloads
+  only what that entry lacks.
+- Only a run of `main` on `main` saves it (`save_compiler_cache`, the decision the
+  [Windows compiler cache](#cost-and-caching-rules) uses), when its exact key was not the one
+  restored and the build succeeded on its first attempt: a retry runs in an empty Gradle user
+  home, and the restored one then holds the failed attempt's state. A saving run restores only
+  its exact key, so the store it saves holds what its own build used and nothing older. Gradle's
+  lock files and `gc.properties` are left out, as Gradle asks of a copied dependency cache.
+- Pull requests and merge groups restore it and never write it.
+
+A change to the Android dependencies (the Android Gradle plugin, a library, the Gradle version)
+regenerates the file in the same pull request
+([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#dependency-verification)), and the new key
+starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci_wiring.py` pins the
+strict mode, the key, the save rule and the file's form. No title is
 bundled and nothing runs: running needs a device or an emulator
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
 artifact `nakagawa-android-arm64-debug`, for installing on a phone
@@ -788,7 +822,8 @@ fixture title configurations.
 Most Linux jobs run on Ubuntu 26.04. The `native_tools` job stays on Ubuntu 24.04 because its
 translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
 archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
-SDL3 from its pinned 3.4.20 release commit with X11 and Vulkan enabled, and SDL3_ttf 3.2.2 from upstream commit
+SDL3 from its pinned 3.4.20 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
+and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
 and commits, the SDL3 pin where applicable, the gcc and cmake versions, and the workflow file
@@ -796,7 +831,8 @@ hash. A cache hit skips the build while the pkg-config and runtime feature check
 SDL3_ttf build asserts that CMake selected vendored FreeType and HarfBuzz; a runtime probe prints
 their versions and fails if either backend is unavailable. The job installs Mesa's Vulkan drivers, Vulkan tools,
 the Khronos validation layer, Xvfb, and the X11/XTest development libraries needed by the pinned
-SDL3 build. `vulkaninfo --summary` selects the lavapipe ICD and must list llvmpipe. The
+SDL3 build. It also installs the EGL, OpenGL and OpenGL ES development packages and the Mesa EGL
+and DRI runtimes. `vulkaninfo --summary` selects the lavapipe ICD and must list llvmpipe. The
 `gpu-capture-selftest` runs through Xvfb with SDL's X11 driver and the validation layer. Its
 terminal present-fault cases each get a fresh process, because the renderer must not reuse a
 device after a terminal failure; an exit 77 skip fails the gate. A separate step runs
@@ -1480,6 +1516,7 @@ whenever their jobs run; neither can change a gate's result.
     the FSR 3 and GLSL shader reproductions.
   - Sanitizer builds: the parser mutation fuzzers under ASan and UBSan (`fuzz-parsers`), whose
     harness `native-core-tests` measures.
+  - The OpenGL presenter test, whose Python harness compiles the presenter in a temporary directory.
   - End-to-end routes: the CMake player build, test and smokes, the showcase, the installed
     player smoke, the profile-zero route, and the codegen gates (run_elf, the MIPS
     microtests, their golden traces and the framebuffer parity checks).
@@ -1657,10 +1694,11 @@ workflow therefore starts the Windows runner only after the cheaper Linux classi
 and guest fixture jobs (the second builds the fixtures it downloads), cancels superseded PR runs (runs on
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
-ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, and the
-release prerequisites route's pinned archives, keyed by `assets/prereq_manifest.json` and each
-checked against its pinned size and SHA-256 before use), the only cache is the Windows compiler
-cache below. Build trees and generated
+ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, the
+[Android job's Gradle dependency store](#android-launcher-build), which is saved under the same
+main-only rule, and the release prerequisites route's pinned archives, keyed by
+`assets/prereq_manifest.json` and each checked against its pinned size and SHA-256 before use),
+the only cache is the Windows compiler cache below. Build trees and generated
 shader/code output are not cached across jobs or runs, so the repository's
 content-addressed invalidation and freshness checks remain the source of truth.
 No volatile dollar figure is part of the repository contract.
