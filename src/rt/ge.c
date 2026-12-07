@@ -782,6 +782,12 @@ static uint32_t s_stalled_signal_op = 0;
 uint32_t g_ge_signal_stack_limit = 32u;
 uint32_t g_ge_signal_handler = 0u;
 static char s_ge_signal_fault[160];
+/* SIGNAL HANDLER_SUSPEND and HANDLER_CONTINUE whose list has a signal callback: the calls the
+ * run owes, in list order, for hle_ge.c to make once the run returns (ge_take_signal_dispatches).
+ * s_ge_signal_suspended: the run stopped after the END of a dispatch it queued. */
+static GeSignalDispatch s_ge_signal_dispatch[GE_SIGNAL_DISPATCH_MAX];
+static unsigned s_ge_signal_dispatch_count;
+static int s_ge_signal_suspended;
 /* Result of the last BOUNDINGBOX, read by BJUMP (ge_bounding_box_visible). A list starts
  * with "visible", so a BJUMP before any BOUNDINGBOX falls through; the PSP's value there is
  * unmeasured. */
@@ -9273,6 +9279,16 @@ int ge_take_signal_fault(char *detail, size_t size) {
     return 1;
 }
 
+unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended) {
+    unsigned n = s_ge_signal_dispatch_count;
+    if (n > max) n = max;
+    for (unsigned i = 0; i < n; i++) out[i] = s_ge_signal_dispatch[i];
+    if (suspended) *suspended = s_ge_signal_suspended;
+    s_ge_signal_dispatch_count = 0u;
+    s_ge_signal_suspended = 0;
+    return n;
+}
+
 static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why) {
     snprintf(s_ge_signal_fault, sizeof(s_ge_signal_fault),
              "GE SIGNAL %s at 0x%08" PRIx32 ": %s", name, signal_pc, why);
@@ -9285,14 +9301,21 @@ static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why)
  * list's stack full and a RET with it empty return -1 with the fault recorded: the GE
  * driver reports each, and stops the game on an SDK 2.00 or later title, so the list stops
  * at the SIGNAL. The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02)
- * call the list's signal callback (g_ge_signal_handler), which is not modelled, so with one
- * they return -1 with a named fault: running on would skip the callback a title may wait
- * on. With none they return 0 after a once-per-behaviour note and the list runs on after the
- * END, as PSP-GE-SIGNAL-001 b01-nocb and b02-nocb (CAPTURED, not accepted) showed both
- * completing without a sceGeContinue. Every other behaviour also returns -1 with a named
- * fault: HANDLER_PAUSE (0x03) parks the list until sceGeContinue, with or without a handler
- * (b03-nocb), which is not modelled, and the undefined 0x00 and 0x04 left the GE busy in
- * the same capture. */
+ * call the list's signal callback (g_ge_signal_handler). With one, the call is queued for the
+ * caller (ge_take_signal_dispatches) with the SIGNAL's 16-bit argument and the address after
+ * the END. HANDLER_SUSPEND returns 2: the run stops at the word after the END, so the list
+ * waits there while the handler runs and resumes after it returns (PSP-GE-SIGNAL-001 b01,
+ * CAPTURED, not accepted: only the marker before the SIGNAL had run when the handler ran).
+ * HANDLER_CONTINUE returns 0 and the list runs on; its handler runs when the run returns, before
+ * the list's finish callback (b02 and b02-block, CAPTURED: the marker after the SIGNAL had run
+ * at the handler's entry, and the finish callback came after the handler returned; PSP-GE-
+ * TIMING-001 c4, MEASURED: the list continues). A CONTINUE that fills the queue returns 2 as
+ * well, a bound of this runtime's. With no signal callback they return 0 after a
+ * once-per-behaviour note and the list runs on after the END, as PSP-GE-SIGNAL-001 b01-nocb
+ * and b02-nocb (CAPTURED, not accepted) showed both completing without a sceGeContinue. Every
+ * other behaviour returns -1 with a named fault: HANDLER_PAUSE (0x03) parks the list until
+ * sceGeContinue, with or without a handler (b03-nocb), which is not modelled, and the
+ * undefined 0x00 and 0x04 left the GE busy in the same capture. */
 static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, uint32_t *next) {
     static const char *const names[] = {"JUMP", "CALL", "RET", "RJUMP", "RCALL", "OJUMP", "OCALL"};
     static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE", "HANDLER_PAUSE"};
@@ -9300,6 +9323,19 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
     const uint32_t signal_pc = addr - 8u;
     if (behavior < 0x10u || behavior > 0x16u) {
         const int handler = behavior >= 0x01u && behavior <= 0x03u;
+        if (behavior != 0x03u && handler && g_ge_signal_handler != 0u) {
+            if (s_ge_signal_dispatch_count >= GE_SIGNAL_DISPATCH_MAX)   /* never: a full queue stops */
+                return ge_signal_fail(handlers[behavior - 1u], signal_pc, "signal dispatch queue full");
+            GeSignalDispatch *d = &s_ge_signal_dispatch[s_ge_signal_dispatch_count++];
+            d->id = signal_op & 0xFFFFu;
+            d->behaviour = behavior;
+            d->after_end = addr;
+            if (behavior == 0x01u || s_ge_signal_dispatch_count == GE_SIGNAL_DISPATCH_MAX) {
+                s_ge_signal_suspended = 1;
+                return 2;
+            }
+            return 0;
+        }
         if (behavior != 0x03u && handler && g_ge_signal_handler == 0u) {
             static unsigned char reported[3];
             if (!reported[behavior]) {
@@ -9313,8 +9349,7 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
         char other[24];
         snprintf(other, sizeof other, "behaviour 0x%02x", behavior);
         const char *why = !handler ? "this SIGNAL behaviour is not modelled"
-                          : behavior == 0x03u ? "the pause until sceGeContinue is not modelled"
-                                              : "signal handler dispatch is not modelled";
+                                   : "the pause until sceGeContinue is not modelled";
         return ge_signal_fail(handler ? handlers[behavior - 1u] : other, signal_pc, why);
     }
     const char *name = names[behavior - 0x10u];
@@ -9577,6 +9612,8 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_hw_floor = 0;
         s_stalled_signal = 0;
         s_ge_signal_fault[0] = '\0';
+        s_ge_signal_dispatch_count = 0u;
+        s_ge_signal_suspended = 0;
         s_bbox_visible = 1;
         s_list_sig = 0;
         s_list_prims = 0;
@@ -9719,6 +9756,10 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                     if (flow < 0) {                  /* stop at the SIGNAL: a named fault */
                         ge_run_close(sig, prims);
                         return addr - 8u;
+                    }
+                    if (flow == 2) {                 /* a handler call first: stop after the END */
+                        ge_run_close(sig, prims);
+                        return addr;
                     }
                     if (flow > 0) addr = signal_next;
                     break;

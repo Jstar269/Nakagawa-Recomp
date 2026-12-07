@@ -1000,6 +1000,15 @@ bool nk_platform_get_app_data_dir(char *out_path, size_t max_len) {
     return nk_platform_get_path(NK_PATH_DATA, out_path, max_len);
 }
 
+const char *nk_platform_android_package_inbox(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const char *path = getenv("NK_ANDROID_PACKAGE_INBOX");
+    return path && *path ? path : NULL;
+#else
+    return NULL;
+#endif
+}
+
 bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
     return nk_platform_absolute_path(path, out_path, max_len);
 }

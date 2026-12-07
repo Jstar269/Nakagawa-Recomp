@@ -2384,6 +2384,19 @@ extern uint32_t g_ge_stall_addr;
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
 int ge_take_signal_fault(char *detail, size_t size);
+/* A SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) the run met while its list had a
+ * signal callback (g_ge_signal_handler != 0): the SIGNAL's 16-bit argument, the behaviour and
+ * the address of the word after the END that follows it. The run does not call the guest: it
+ * queues these, up to GE_SIGNAL_DISPATCH_MAX a run, and the caller makes the calls once the run
+ * has returned (hle_ge.c ge_list_run). A HANDLER_SUSPEND, or the dispatch that fills the queue,
+ * stops the run at the word after its END, as a stall does; the run resumes there. */
+enum { GE_SIGNAL_DISPATCH_MAX = 8 };
+typedef struct {
+    uint32_t id, behaviour, after_end;
+} GeSignalDispatch;
+/* Move the dispatches the last run queued into out[] (at most `max`) and return how many;
+ * *suspended is 1 when the run stopped after one of them rather than at a stall or its END. */
+unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended);
 /* Diagnostic counters the watchdog and statistics reports print (hle.c). The GE ones
  * are kept by ge.c, the MPEG ones by mpeg.c. */
 extern uint32_t g_frame_prims;
