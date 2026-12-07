@@ -154,7 +154,10 @@ class StrictUnit:
 STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/hle_thread_selftest.c": StrictUnit(
         recipes=("hle-thread-selftest-build", "$(PSP_ORACLE_SMOKE_EXE)"),
-        defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST"),
+        # SR_SDL3VK comes from $(CFLAGS): the harness includes sched.c, whose SDL3 host
+        # services exist only in an SDL3 build (#3734), and it is one by design.
+        defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST",
+                 "SR_SDL3VK"),
         # The Makefile's audited suppression list for this source: the
         # intr_conformance.h IcProbe rows omit the trailing `skip` field on purpose.
         warnings=("-Wno-missing-field-initializers",),
@@ -165,7 +168,8 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
     ),
     "tests/native/sched_selftest.c": StrictUnit(
         recipes=("sched-selftest-one",),
-        defines=("SR_SCHED_LIVENESS_TEST",),
+        # As for hle_thread_selftest.c: it includes sched.c and tests its SDL3 path.
+        defines=("SR_SCHED_LIVENESS_TEST", "SR_SDL3VK"),
     ),
     "tests/native/gpu_coherence_selftest.c": StrictUnit(
         recipes=("$(GPU_COHERENCE_BIN)",),
