@@ -192,14 +192,20 @@ $(PORTABLE_CORE_DIR)/%.o: src/rt/%.c src/rt/recomp.h $(PORTABLE_CORE_PROFILE_STA
 # path, as it found the unconditional SDL3 includes of sched.c, which then stopped every build
 # on a host without SDL3. So the gate first has the preprocessor list every header each source
 # reaches with the portable flags, found or not (-M -MG), and stops by name when one is an SDL3
-# header. The answer is the same whether SDL3 is installed, hidden or absent.
+# header. A test of whether SDL3 is installed (`__has_include(<SDL3/...>)`) in the source or a
+# header it reaches would make that answer depend on the host, so it counts as reaching SDL3 too.
+# The answer is the same whether SDL3 is installed, hidden or absent.
 PORTABLE_CORE_SDL3_AUDIT_SRCS = $(filter %.c,$(PORTABLE_CORE_SRCS))
 portable-core-sdl3-audit: $(TITLE_CONFIG_HEADER)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@reached=; \
 	for src in $(PORTABLE_CORE_SDL3_AUDIT_SRCS); do \
 		deps=$$($(CC) $(PORTABLE_CORE_CFLAGS) -I$(TITLE_CONFIG_DIR) -M -MG "$$src") || exit 1; \
-		case " $$deps " in *" SDL3/"*|*"/SDL3/"*) reached="$$reached $$src";; esac; \
+		case " $$deps " in *" SDL3/"*|*"/SDL3/"*) reached="$$reached $$src"; continue;; esac; \
+		files=$$(printf '%s\n' $$deps | sed -e '/:$$/d' -e '/^\\$$/d'); \
+		if grep -qsE '__has_include[[:space:]]*\([[:space:]]*[<"]SDL3/' $$files; then \
+			reached="$$reached $$src"; \
+		fi; \
 	done; \
 	if [ -n "$$reached" ]; then \
 		echo "portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header:$$reached" >&2; \

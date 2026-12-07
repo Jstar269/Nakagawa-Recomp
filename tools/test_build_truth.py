@@ -1236,6 +1236,25 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
         proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={guarded.as_posix()}")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_a_test_for_installed_sdl3_fails_by_name_on_every_host(self) -> None:
+        # Second reading of #3769: a source that includes SDL3 only where
+        # `__has_include(<SDL3/...>)` finds it reaches no SDL3 header on a host without SDL3
+        # and one on a host with it, so -M -MG alone answers differently on the two. The audit
+        # names it on both, here in the source and in a header the source includes.
+        sources = self.build_root.parent / "sources"
+        sources.mkdir(parents=True)
+        probe = ("#if defined(__has_include)\n#if __has_include(<SDL3/SDL_timer.h>)\n"
+                 "#include <SDL3/SDL_timer.h>\n#endif\n#endif\n")
+        direct = sources / "probes_sdl3.c"
+        direct.write_text(probe + "int probes_sdl3;\n", encoding="ascii")
+        (sources / "probes_sdl3.h").write_text(probe, encoding="ascii")
+        indirect = sources / "includes_a_probe.c"
+        indirect.write_text('#include "probes_sdl3.h"\nint includes_a_probe;\n', encoding="ascii")
+        proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={direct.as_posix()} {indirect.as_posix()}")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header: "
+                      f"{direct.as_posix()} {indirect.as_posix()}\n", proc.stderr)
+
 
 class PortableCoreProfileTests(unittest.TestCase):
     """A portable-core object is rebuilt when its compiler or flags change, not only its source.
