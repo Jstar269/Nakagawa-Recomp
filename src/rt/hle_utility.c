@@ -288,7 +288,6 @@ static uint32_t h_UtilityUnloadUsbModule(CpuState *s) { return utility_usb_modul
 
 /* sceUtilitySavedata: real persistence on a virtual memory stick (src/rt/savedata.c). */
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
-uint32_t sr_savedata_prepare_utility(unsigned kind);
 int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, SaveListEntry *out,
                           int max, int *focus_out);
 uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const char *name);
@@ -303,8 +302,6 @@ static int dialog_ui_host(void) {
     sr_msgdialog_overlay_set_host(host);
     return host;
 }
-
-enum { SR_UTILITY_STORAGE_GAMEDATA = 1 };
 
 /* One utility dialog slot (#1386). Savedata, message, netconf, gamedata-install, game-sharing
  * and the OSK share it: only one utility dialog runs at a time. InitStart takes the slot only
@@ -624,16 +621,14 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     dialog_unlock();
     return 0;
 }
-/* The answer a message dialog confirmed at once gives: its default button. With nobody to
- * answer (a hidden, headless or automated run, or a presenter that cannot draw the dialog:
- * dialog_ui_host), the runtime presses the button the cursor starts on, which is what a person
- * pressing X straight away gets. PSPSDK psputility_msgdialog.h: options bit 0x10 asks for
+/* With nobody at a visible window (a hidden, headless or automated run), the runtime presses
+ * the button the cursor starts on, as if the person pressed Cross. PSPSDK
+ * psputility_msgdialog.h: options bit 0x10 asks for
  * YES/NO buttons and bit 0x100 puts the cursor on NO; buttonPressed reads 1 for YES (and OK) and
  * 2 for NO. A "delete this save? (default No)" prompt is therefore answered No, never Yes. */
 #define MSG_DIALOG_OPTION_YESNO      0x10u
 #define MSG_DIALOG_OPTION_DEFAULT_NO 0x100u
-static uint32_t msg_dialog_default_answer(uint32_t param) {
-    const uint32_t options = MEM_R32(param + 0x23c);
+static uint32_t msg_dialog_default_answer(uint32_t options) {
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
     fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
             "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
@@ -693,12 +688,26 @@ static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
  * Core/Dialog/PSPMsgDialog.cpp PSPMsgDialog::Init (SCE_UTILITY_MSGDIALOG_OPTION_NOCANCEL, read
  * only for SCE_UTILITY_MSGDIALOG_SIZE_V3). Its first use is logged once per run. */
 #define MSG_DIALOG_OPTION_NOCANCEL 0x80u
+static int msg_dialog_no_cancel(uint32_t param_size, uint32_t options) {
+    return param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+}
+
+static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
+    const uint32_t options = MEM_R32(param + 0x23c);
+    if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
+        !msg_dialog_no_cancel(param_size, options)) {
+        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+        return 2u;
+    }
+    return msg_dialog_default_answer(options);
+}
+
 static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
     uint16_t text[MSGDIALOG_TEXT_MAX];
     if (!dialog_ui_host()) return 0;
     const uint32_t options = param_size >= 0x244u ? MEM_R32(param + 0x23c) : 0u;
     const int error_mode = MEM_R32(param + 0x34) == 0u;
-    const int no_cancel = param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+    const int no_cancel = msg_dialog_no_cancel(param_size, options);
     if (no_cancel) {
         static int s_no_cancel_logged;
         if (!s_no_cancel_logged) {
@@ -712,6 +721,62 @@ static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
         fprintf(stderr, "MsgDialog: open in the window: type=%" PRIu32 " error=0x%08" PRIx32
                 " options=0x%08" PRIx32 "\n", MEM_R32(param + 0x34), MEM_R32(param + 0x38), options);
     return sr_dialog_ui_msg_open(text, error_mode, MEM_R32(param + 0x38), options, no_cancel);
+}
+
+/* sceUtilityGamedataInstall copies the disc's PSP_GAME/INSDIR to the Memory Stick and writes a
+ * PARAM.SFO for it (#3387). The runtime does not do that install yet: it would be a save-data
+ * write whose behaviour is not measured on a PSP (the one capture, PSP-HLE-UTILITY-DIALOG-001
+ * boot 206, recorded no result word; the attended case, -005, is NOT_RUN), and the execution
+ * contract keeps such writes out (docs/ARCHITECTURE.md, "Current execution contract").
+ *
+ * So the install is declined, at the Update that would start it: nothing is copied, no folder or
+ * PARAM.SFO is created, and the dialog finishes CANCELLED, result 1 in the common result word
+ * (+0x1c), the answer for a gamedata install that stopped without installing. Result 1 for that
+ * case is PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
+ * 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, Core/Dialog/PSPGamedataInstallDialog.cpp
+ * PSPGamedataInstallDialog::Abort writes common.result = 1, and Core/Dialog/PSPDialog.h names it
+ * SCE_UTILITY_DIALOG_RESULT_CANCEL. PPSSPP reaches it through Abort; ending at FINISHED with it
+ * through Update follows this runtime's shared dialog model (INIT, RUNNING, FINISHED after
+ * Update, SHUTDOWN, NONE; utility_dialog_update), which Game Sharing and the netconf refusals
+ * also use, and that status sequence is UNMEASURED for this dialog. A PSP measurement of the
+ * install supersedes both. A game told CANCELLED knows its data is not installed; result 0, which
+ * the runtime once answered after copying nothing, told it the opposite.
+ *
+ * Each decline is named on stderr with GAMEDATA_INSTALL_UNMEASURED; the emulator-derived result
+ * is named once per run. With a person at the window (dialog_ui_host) the window says the
+ * install is not supported and the dialog stays RUNNING until they confirm it; with nobody there
+ * (a hidden, headless or automated run, or a window that cannot draw the dialog) the dialog
+ * finishes on the next Update, as every other dialog keeps its answer at once there, and so it
+ * does when the window cannot open the notice because another dialog holds it. The notice and
+ * the log say only what the runtime knows: what a game does with a cancelled install is its own
+ * (Hot Shots Tennis plays on; one that needs the data may not). Returns 1 when the notice is
+ * open in the window. */
+static const char k_gamedata_notice[] =
+    "This game asked to install data to the Memory Stick. Installing game data is not supported "
+    "yet. The game was told the install was cancelled.";
+static int gamedata_install_decline(void) {
+    static int s_derived_logged;
+    if (!s_derived_logged) {
+        s_derived_logged = 1;
+        fprintf(stderr, "sceUtilityGamedataInstall: a declined install finishes with result %u "
+                "(CANCEL), PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 22ceb12c0afa, "
+                "PSPGamedataInstallDialog::Abort)\n", (unsigned)UTILITY_DIALOG_RESULT_CANCEL);
+    }
+    uint16_t text[MSGDIALOG_TEXT_MAX];
+    size_t n = 0;
+    for (; k_gamedata_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
+        text[n] = (uint16_t)(unsigned char)k_gamedata_notice[n];
+    text[n] = 0;
+    const int host = dialog_ui_host();
+    const int shown = host && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+    fprintf(stderr, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate declined the "
+            "install of PSP_GAME/INSDIR to the Memory Stick: nothing was copied and the dialog "
+            "finishes CANCELLED (result %u), so the game is told the install was cancelled; %s "
+            "(#3387)\n", (unsigned)UTILITY_DIALOG_RESULT_CANCEL,
+            shown ? "the window tells the player"
+            : host ? "the window could not open the notice (another dialog is open), no notice shown"
+                   : "nobody at the window to tell, no notice shown");
+    return shown;
 }
 
 /* sceUtilityNetconf's block (PSPSDK psputility_netconf.h, pspUtilityNetconfData): the action at
@@ -860,16 +925,19 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         param_size = d->param_size;
         generation = d->generation;
         kind = d->kind;
-    } else if (d->status == 2 && d->kind == UTILITY_MSG && !d->work_done) {
+    } else if (d->status == 2 && (d->kind == UTILITY_MSG || d->kind == UTILITY_GAMEDATA) &&
+               !d->work_done) {
         /* A message dialog the window shows stays RUNNING until the person answers; each
          * Update polls the answer (#3389; this branch and the poll below are copied from
-         * pataport 8c47d59a, Danilo Civati's, with the calls renamed). On a
+         * pataport 8c47d59a, Danilo Civati's, with the calls renamed). The gamedata install's
+         * notice (gamedata_install_decline) waits the same way until the person confirms it. On a
          * PSP a visible message dialog reports status 2 until it ends (pspautotests
          * tests/utility/msgdialog/abort.expected); how long that is with nobody pressing is
          * the person's doing, not a measured count. */
         param = d->param;
         param_size = d->param_size;
         generation = d->generation;
+        kind = d->kind;
         msg_poll = 1;
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
@@ -887,23 +955,30 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     dialog_unlock();
 
     if (param && msg_poll) {
-        /* The person's answer, or the default button when the request went away without one.
-         * It goes to buttonPressed (+0x240), which a V1 block does not have (below). */
+        /* The person's answer, the presenter's No when cancel is allowed, or the fallback
+         * when the request went away without an answer. A V1 block has no buttonPressed. */
         int answer = sr_msgdialog_overlay_poll();
         if (!answer && sr_msgdialog_overlay_active()) return 0;     /* still choosing */
-        if (param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_default_answer(param));
+        /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
+         * installed, however it was closed. Its block has no buttonPressed. */
+        const int notice = kind == UTILITY_GAMEDATA;
+        if (!notice && param_size >= 0x244u)
+            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
         dialog_lock();
         if (generation == d->generation) {
-            d->result = 0;
+            d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
             d->work_done = 1;
         }
         dialog_unlock();
         return 0;
     }
     if (param) {
-        if (kind == UTILITY_GAMEDATA)
-            result = sr_savedata_prepare_utility(SR_UTILITY_STORAGE_GAMEDATA);
+        /* A gamedata install is declined: nothing is copied or created, the person is told in
+         * the window when one is there, and the dialog finishes CANCELLED (#3387). */
+        if (kind == UTILITY_GAMEDATA) {
+            result = UTILITY_DIALOG_RESULT_CANCEL;
+            if (gamedata_install_decline()) msg_waiting = 1;
+        }
         /* Game Sharing sends a program from the game disc to another console, and Nakagawa never
          * shares anything built from a user's game (AGENTS.md section 5), so the dialog never
          * sends: it finishes the way a person backing out of it does, CANCEL in the common result
@@ -921,8 +996,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         else if (kind == UTILITY_NETCONF) {
             if (netconf_begin(param, &result, &adhoc_action, &adhoc_group)) adhoc = 1;
         }
-        /* The message dialog answers with its default button (msg_dialog_default_answer). The
-         * answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
+        /* The message dialog's answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
          * block on; +0x23c is the caller's options word (YES/NO, default NO, ...) and is
          * input, never written (PPSSPP Core/Dialog/PSPMsgDialog.h pspMessageDialog: V1 ends
          * at 572 bytes, V2 adds options and buttonPressed, V3 is 708 bytes). Writing the
@@ -930,9 +1004,9 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * version is the size InitStart proved, never a re-read of the guest's size word. */
         else if (kind == UTILITY_MSG) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
-             * lands on a later Update (above). Otherwise the default button answers now. */
+             * lands on a later Update (above). Otherwise the fallback answers now. */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_default_answer(param));
+            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
         }
     }
     if (param || adhoc) {
@@ -1056,49 +1130,8 @@ static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
     return utility_dialog_init(d, param);
 }
 static uint32_t h_GamedataDialogInit(CpuState *s) { return utility_storage_init(&s_gamedata_dialog, A0); }
-/* sceUtilityGamedataInstall copies the disc's PSP_GAME/INSDIR to the Memory Stick and writes a
- * PARAM.SFO for it. The runtime does not do that install, and no PSP evidence says what the
- * dialog writes or reports when it cannot: in the one capture (PSP-HLE-UTILITY-DIALOG-001, boot
- * 206, no disc, not acceptance-eligible) it stayed RUNNING to the poll cap, its progress word 0
- * and its result word unread. Answering FINISHED with result 0 told a game its data was installed
- * when nothing was written, and the game then failed looking for the files (#3387). So the
- * Update that would start the install stops the run by name instead, before the dialog has
- * written, created or remembered anything: no result word, no Memory Stick directory, no
- * PARAM.SFO. The measured install waits for a PSP measurement (#3387). */
-static _Noreturn void gamedata_install_stop(void) {
-    fprintf(stderr, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate would install "
-                    "PSP_GAME/INSDIR to the Memory Stick; that install and its result are not "
-                    "measured on a PSP, so the run stops here with nothing written (#3387)\n");
-    const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (path && *path) {
-        FILE *events = fopen(path, "ab");
-        if (events) {
-            fputs("BOOT_EVENT phase=stop reason=semantic-boundary "
-                  "boundary=gamedata-install-unmeasured issue=3387\n", events);
-            fclose(events);
-        }
-    }
-    sr_hit_hle = 1;
-    if (sr_sched_on)
-        sr_run_end(7, "gamedata_install_unmeasured", "GAMEDATA_INSTALL_UNMEASURED stopped the run");
-    longjmp(g_hle_jmp, 1);
-}
-/* Every other state takes the shared rules of utility_dialog_update (WRONG_TYPE, INVALID_STATUS
- * during INIT and at NONE); only the Update that would start the install work stops. */
-static uint32_t h_GamedataDialogUpdate(CpuState *s) {
-    (void)s;
-    dialog_lock();
-    int install = 0;
-    if (s_utility_slot == UTILITY_SLOT_GAMEDATA) {
-        utility_slot_settle_locked();
-        install = s_gamedata_dialog.status == 2 && !s_gamedata_dialog.work_started;
-    }
-    dialog_unlock();
-    if (install) gamedata_install_stop();
-    return utility_dialog_update(&s_gamedata_dialog);
-}
-static uint32_t h_GamedataDialogStatus(CpuState *s) { (void)s; return utility_dialog_status(&s_gamedata_dialog); }
-static uint32_t h_GamedataDialogShutdown(CpuState *s) { (void)s; return utility_dialog_shutdown(&s_gamedata_dialog); }
+/* The install itself is declined at its first Update (gamedata_install_decline, #3387). */
+UTILITY_DIALOG_HANDLERS(h_GamedataDialog, s_gamedata_dialog)
 /* sceUtilityHtmlViewerGetStatus and sceUtilityScreenshotGetStatus: the runtime has no HTML viewer
  * or screenshot dialog (their InitStart imports are not registered and stop the run), so neither
  * type can hold the dialog slot, and a GetStatus for a type that does not hold it is WRONG_TYPE.

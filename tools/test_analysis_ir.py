@@ -408,6 +408,8 @@ class AnalysisIrModuleGateTests(unittest.TestCase):
             except (showcase.ShowcaseError, OSError) as missing:
                 cls._showcase_missing = f"NOT_RUN: the showcase PRXs need PSPDEV: {missing}"
             else:
+                if not showcase.DEMOS:
+                    raise AssertionError("the showcase registry contains no demos to build")
                 cls._showcase_dir = tempfile.TemporaryDirectory()
                 built = []
                 for demo in showcase.DEMOS:

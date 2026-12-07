@@ -234,6 +234,10 @@ add_executable(test_disc_expand
     src/core/nk_disc_chd.c
 )
 target_link_libraries(test_disc_expand PRIVATE nakagawa_core nk_libchdr)
+if(NOT WIN32 AND NOT ANDROID)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_disc_expand PRIVATE Threads::Threads)
+endif()
 # The failing-allocator case wraps malloc; MSVC's and Apple's linkers have no --wrap, so
 # there the test prints a SKIP for that case and runs the rest. test_shared_helpers' bounded-reader
 # out-of-memory case (defined above) wraps malloc the same way, under the same guard.
