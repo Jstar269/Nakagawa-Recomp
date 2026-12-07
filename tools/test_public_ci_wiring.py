@@ -1042,18 +1042,26 @@ class PublicCiWiringTests(unittest.TestCase):
         workflow_hash = hashlib.sha256(workflow.read_bytes()).hexdigest()[:16]
         version = "3.4.22"
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
-        tools = "gcc() { echo 13.3.0; }\ncmake() { echo 'cmake version 3.31.6'; }\n"
+        tools = textwrap.dedent("""\
+            gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 3.31.6'; }
+        """)
         for job in ("native_tools", "c_coverage"):
             with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
                 step = _named_step("\n".join(jobs[job]), "Key the pinned SDL3 install")
-                self.assertNotIn("continue-on-error:", step)
+                fields = _step_fields(step)
+                self.assertNotIn("if", fields)
+                self.assertNotIn("continue-on-error", fields)
+                # GitHub Actions applies errexit and pipefail only for explicit bash.
+                self.assertEqual(fields.get("shell"), "bash")
+                shell = [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c"]
                 script = tools + _step_script(step)
                 github_env = Path(tmp) / "env"
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
                            GITHUB_OUTPUT=_bash_path(github_output))
                 result = subprocess.run(
-                    [bash, "-e", "-c", script], cwd=ROOT, env=env,
+                    [*shell, script], cwd=ROOT, env=env,
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1068,11 +1076,39 @@ class PublicCiWiringTests(unittest.TestCase):
                     with self.subTest(unwritable=destination):
                         broken_env = {**env, destination: _bash_path(directory)}
                         result = subprocess.run(
-                            [bash, "-e", "-c", script], cwd=ROOT, env=broken_env,
+                            [*shell, script], cwd=ROOT, env=broken_env,
                             capture_output=True, text=True, timeout=30, check=False,
                         )
                         self.assertEqual(result.returncode, 1, result.stderr)
                         self.assertIn("Is a directory", result.stderr)
+
+                failed_output = Path(tmp) / "failed-output"
+                result = subprocess.run(
+                    [*shell, "sha256sum() { return 65; }\n" + script], cwd=ROOT,
+                    env={**env, "GITHUB_OUTPUT": _bash_path(failed_output)},
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, 65, result.stderr)
+                self.assertFalse(failed_output.exists(), "a failed workflow hash must not publish a cache key")
+
+    def test_workflow_run_scalar_preserves_comments_and_heredoc_payload(self) -> None:
+        job = textwrap.dedent("""\
+            steps:
+                - name: Verify
+                  shell: bash
+                  run: |
+                      # shell comment
+                      cat <<'TEXT'
+                      # data, not a YAML comment
+                      TEXT
+                  env:
+                    NAME: value
+                - name: Next
+                  run: echo separate
+        """)
+        step = _named_step(job, "Verify")
+        self.assertEqual(_step_fields(step)["shell"], "bash")
+        self.assertEqual(_step_script(step), "# shell comment\ncat <<'TEXT'\n# data, not a YAML comment\nTEXT\n")
 
     def test_devcontainer_sdl3_pin_matches_native_ci(self) -> None:
         native_tools = "\n".join(_ci_job_blocks()["native_tools"])
@@ -1086,6 +1122,39 @@ class PublicCiWiringTests(unittest.TestCase):
         for name, pattern, expected in pins:
             with self.subTest(pin=name):
                 self.assertEqual(_matched(re.search(pattern, dockerfile, re.MULTILINE)).group(1), expected)
+
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        lines = dockerfile.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("RUN git init /opt/SDL "))
+        end = next(i for i in range(start, len(lines)) if not lines[i].rstrip().endswith("\\"))
+        script = "\n".join([lines[start].removeprefix("RUN "), *lines[start + 1:end + 1]])
+        # The RUN block sees only these offline executables; none does system work.
+        commands = {
+            "git": 'if [ "$1 $2 $3" = "-C /opt/SDL fetch" ]; then exit "$TEST_FETCH_STATUS"; fi\n',
+            "cmake": "",
+            "ldconfig": "",
+            "pkg-config": 'printf "%s\\n" "$TEST_SDL_VERSION"\n',
+            "rm": "",
+        }
+        with tempfile.TemporaryDirectory(prefix="SDL3 Docker ") as tmp:
+            root = Path(tmp)
+            for name, body in commands.items():
+                executable = root / name
+                executable.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+                executable.chmod(0o700)
+            for installed, fetch_status, expected_status in ((version, 0, 0), ("3.4.20", 0, 1),
+                                                             (version, 66, 66)):
+                with self.subTest(installed=installed, fetch_status=fetch_status):
+                    result = subprocess.run(
+                        [bash, "--noprofile", "--norc", "--posix", "-c",
+                         'export PATH="$SDL_FIXTURE_BIN"\n' + script], cwd=root,
+                        env=dict(os.environ, SDL_FIXTURE_BIN=_bash_path(root), BASH_ENV="", ENV="",
+                                 TEST_SDL_VERSION=installed, TEST_FETCH_STATUS=str(fetch_status)),
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
 
     def test_windows_vfpu_ci_uses_pregenerated_public_mode(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -3973,18 +4042,43 @@ def _uncommented(text: str) -> str:
 
 
 def _named_step(job: str, name: str) -> str:
-    """One step of a job's text: from its ``- name:`` line to the next step, comments dropped."""
+    """Return the raw lines of the named step, retaining literal scalar payload."""
     lines = job.splitlines()
-    first = lines.index(f"      - name: {name}")
-    last = next((i for i in range(first + 1, len(lines)) if lines[i].startswith("      - ")), len(lines))
-    return "".join(line + "\n" for line in lines[first:last] if not line.lstrip().startswith("#"))
+    header = re.compile(r"^( +)- name:\s*" + re.escape(name) + r"\s*(?:#.*)?$")
+    matches = [(i, match) for i, line in enumerate(lines) if (match := header.fullmatch(line))]
+    if len(matches) != 1:
+        raise AssertionError(f"expected one workflow step named {name!r}")
+    (first, match), = matches
+    indent = len(match[1])
+    last = next((i for i in range(first + 1, len(lines))
+                 if lines[i].startswith(" " * indent + "- ")), len(lines))
+    return "\n".join(lines[first:last]) + "\n"
+
+
+def _step_fields(step: str) -> dict[str, str]:
+    """Read the step's own keys, excluding nested mappings and script text."""
+    lines = step.splitlines()
+    indent = len(lines[0]) - len(lines[0].lstrip()) + 2
+    key = re.compile(rf"^ {{{indent}}}([^ :]+)\s*:\s*(.*)$")
+    return {match[1]: match[2].split(" #", 1)[0].strip()
+            for line in lines[1:] if (match := key.fullmatch(line))}
 
 
 def _step_script(step: str) -> str:
-    """The body of a step's ``run: |`` block, without its indentation."""
+    """Read the literal, clip-terminated YAML run block used by these workflows."""
+    if _step_fields(step).get("run") != "|":
+        raise AssertionError("expected a literal workflow run block")
     lines = step.splitlines()
-    start = lines.index("        run: |")
-    return "".join(line[10:] + "\n" for line in lines[start + 1:] if line.startswith("          ") or not line.strip())
+    indent = len(lines[0]) - len(lines[0].lstrip()) + 2
+    run = re.compile(rf"^ {{{indent}}}run\s*:\s*\|\s*(?:#.*)?$")
+    first = next(i for i, line in enumerate(lines) if run.fullmatch(line)) + 1
+    body_start = next(i for i in range(first, len(lines)) if lines[i].strip())
+    body_indent = len(lines[body_start]) - len(lines[body_start].lstrip())
+    if body_indent <= indent:
+        raise AssertionError("workflow run block has no indented body")
+    last = next((i for i in range(body_start, len(lines))
+                 if lines[i].strip() and not lines[i].startswith(" " * body_indent)), len(lines))
+    return "\n".join(line[body_indent:] for line in lines[first:last]).rstrip("\n") + "\n"
 
 
 def _workflow_job_blocks(name: str) -> dict[str, list[str]]:
@@ -4633,18 +4727,26 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
         self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
         setup = _named_step("\n".join(job), setup_name)
+        fields = _step_fields(setup)
+        self.assertNotIn("if", fields)
+        self.assertNotIn("continue-on-error", fields)
+        self.assertTrue(fields.get("uses", "").startswith("msys2/setup-msys2@"))
+        release = re.search(r"(?m)^\s+release:\s*([^#\n]+)", setup)
+        if release is not None:
+            self.assertEqual(release[1].strip(), "true")
         packages = [line.strip() for line in setup.splitlines()]
         self.assertIn("mingw-w64-ucrt-x86_64-sdl3-ttf", packages)
         self.assertNotIn("mingw-w64-ucrt-x86_64-sdl3", packages)
-        self.assertNotIn("continue-on-error:", setup)
 
     def _run_candidate_msys2_step(
         self, name: str, fixture: str, root: Path, **env: str,
     ) -> subprocess.CompletedProcess[str]:
         job = "\n".join(self.blocks["candidate_binary_l2"])
         step = _named_step(job, name)
-        self.assertIn("        shell: msys2 {0}\n", step)
-        self.assertNotIn("continue-on-error:", step)
+        fields = _step_fields(step)
+        self.assertEqual(fields.get("shell"), "msys2 {0}")
+        self.assertNotIn("if", fields)
+        self.assertNotIn("continue-on-error", fields)
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -4668,6 +4770,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         # The real downloader still verifies, rejects, or promotes the fixture archive.
         transport = textwrap.dedent("""\
             import io
+            import os
             from pathlib import Path
             import sys
             from unittest import mock
@@ -4687,7 +4790,8 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                         raise URLError("fixture transport failure")
                     body = path.read_bytes()
                     response = io.BytesIO(body)
-                    response.headers = {"Content-Length": str(len(body))}
+                    length = os.environ["TEST_CONTENT_LENGTH"]
+                    response.headers = {"Content-Length": length} if length else {}
                     return response
 
             with mock.patch.object(prereq_fetcher, "_allow_listed_opener", return_value=FixtureOpener()):
@@ -4711,49 +4815,80 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                   ;;
                 "-Q mingw-w64-ucrt-x86_64-sdl3")
                   printf 'mingw-w64-ucrt-x86_64-sdl3 %s\\n' "$TEST_INSTALLED_VERSION"
+                  return "$TEST_QUERY_STATUS"
                   ;;
                 *) return 99 ;;
               esac
             }
         """)
-        # Case, response bytes, installed version, pacman -U exit, step exit, diagnostic, calls.
-        cases: tuple[tuple[str, bytes | None, str, int, int, str, list[str]], ...] = (
-            ("verified", contents, "9.8.7-1", 0, 0, "", ["-U", "-Q"]),
-            ("installed version", contents, "9.8.7-2", 0, 1, "SDL3_PACKAGE_VERSION_MISMATCH", ["-U", "-Q"]),
-            ("install transaction", contents, "9.8.7-1", 42, 42, "PACMAN_FIXTURE_INSTALL_FAILED", ["-U"]),
-            ("hash", b"X" + contents[1:], "9.8.7-1", 0, 1, "HASH_MISMATCH", []),
-            ("size", contents + b"!", "9.8.7-1", 0, 1, "SIZE_MISMATCH", []),
-            ("transport", None, "9.8.7-1", 0, 1, "OFFLINE_OR_NETWORK_ERROR", []),
-            ("ambiguous lock", contents, "9.8.7-1", 0, 1, "SDL3_PACKAGE_LOCK_INVALID", []),
+        class InstallCase(NamedTuple):
+            name: str
+            body: bytes | None
+            status: int = 0
+            diagnostic: str = ""
+            calls: tuple[str, ...] = ("-U", "-Q")
+            installed: str = "9.8.7-1"
+            install_status: int = 0
+            query_status: int = 0
+            content_length: str | None = None
+            lock_digest: str | None = None
+            duplicate: bool = False
+
+        digest = str(item["sha256"])
+        short = contents[:-1]
+        cases = (
+            InstallCase("verified", contents),
+            InstallCase("installed version", contents, 1, "SDL3_PACKAGE_VERSION_MISMATCH", installed="9.8.7-2"),
+            InstallCase("installed query failed", contents, 1, "SDL3_PACKAGE_VERSION_MISMATCH", query_status=27),
+            InstallCase("install transaction", contents, 42, "PACMAN_FIXTURE_INSTALL_FAILED", ("-U",),
+                        install_status=42),
+            # The lock and valid bytes agree through all but the last digest character.
+            InstallCase("full hash", contents, 1, "HASH_MISMATCH", (),
+                        lock_digest=digest[:-1] + ("0" if digest[-1] != "0" else "1")),
+            InstallCase("declared size", contents, 1, f"declared {len(contents) + 1} bytes", (),
+                        content_length=str(len(contents) + 1)),
+            InstallCase("streamed overrun", contents + b"!", 1, f"exceeded {len(contents)} bytes", (),
+                        content_length=""),
+            # The response promises the expected size and its bytes match the lock digest.
+            # Only the final length check can reject this incomplete stream.
+            InstallCase("final length", short, 1, f"interrupted after {len(short)} of {len(contents)} bytes", (),
+                        content_length=str(len(contents)), lock_digest=hashlib.sha256(short).hexdigest()),
+            InstallCase("transport", None, 1, "OFFLINE_OR_NETWORK_ERROR", ()),
+            InstallCase("ambiguous lock", contents, 1, "SDL3_PACKAGE_LOCK_INVALID", (), duplicate=True),
         )
-        for case, body, version, install_status, status, diagnostic, expected_calls in cases:
-            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="candidate SDL3 ") as tmp:
+        for case in cases:
+            with self.subTest(case=case.name), tempfile.TemporaryDirectory(prefix="candidate SDL3 ") as tmp:
                 root = Path(tmp)
                 (root / "assets").mkdir()
-                items = [item, item] if case == "ambiguous lock" else [item]
+                locked = {**item, "sha256": case.lock_digest or digest}
+                items = [locked, locked] if case.duplicate else [locked]
                 (root / "assets" / "prereq_manifest.json").write_text(json.dumps({"artifacts": items}), encoding="utf-8")
                 (root / "fixture_download.py").write_text(transport, encoding="utf-8")
-                if body is not None:
-                    (root / "response").write_bytes(body)
+                if case.body is not None:
+                    (root / "response").write_bytes(case.body)
+                length = case.content_length
+                if length is None:
+                    length = "" if case.body is None else str(len(case.body))
                 result = self._run_candidate_msys2_step(
                     "Install SDL3 from the Windows prerequisite lock", fixture, root,
                     PYTHON="fixture_python", TEST_PYTHON=_bash_path(sys.executable), PYTHONPATH=str(ROOT),
-                    TEST_INSTALLED_VERSION=version, TEST_INSTALL_STATUS=str(install_status),
+                    TEST_INSTALLED_VERSION=case.installed, TEST_INSTALL_STATUS=str(case.install_status),
+                    TEST_QUERY_STATUS=str(case.query_status), TEST_CONTENT_LENGTH=length,
                 )
                 log = root / "pacman-calls"
-                calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-                self.assertEqual(calls, expected_calls, result.stderr)
-                self.assertEqual(result.returncode, status, result.stderr)
+                calls = tuple(log.read_text(encoding="utf-8").splitlines()) if log.exists() else ()
+                self.assertEqual(calls, case.calls, result.stderr)
+                self.assertEqual(result.returncode, case.status, result.stderr)
                 archive = root / "nk-sdl3.pkg.tar.zst"
-                if expected_calls:
+                if case.calls:
                     self.assertEqual(archive.read_bytes(), contents)
                 else:
                     self.assertFalse(archive.exists())
-                if diagnostic:
-                    self.assertIn(diagnostic, result.stderr)
+                if case.diagnostic:
+                    self.assertIn(case.diagnostic, result.stderr)
                 else:
                     self.assertEqual(result.stderr, "")
-                if case == "installed version":
+                if case.name == "installed version":
                     self.assertIn(f"expected {package} 9.8.7-1, got {package} 9.8.7-2", result.stderr)
 
     def test_windows_candidate_checks_the_staged_sdl3_dll(self) -> None:
