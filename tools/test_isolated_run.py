@@ -304,7 +304,8 @@ class IsolatedRunTests(unittest.TestCase):
         self.assertEqual(code, isolated_run.SETUP_FAILED_STATUS, out)
         left = list(self.work.glob("isolated-*"))
         self.assertEqual(len(left), 1)
-        self.assertIn(f"(partial copy={left[0]})", out)
+        # isolated_run resolves the work folder, so compare the long spelling: a Windows TEMP may be 8.3 short.
+        self.assertIn(f"(partial copy={left[0].resolve()})", out)
 
     def test_any_start_failure_still_rechecks_and_is_reported(self) -> None:
         """A command that exists but cannot run (permission) is a start failure, not a crash."""
