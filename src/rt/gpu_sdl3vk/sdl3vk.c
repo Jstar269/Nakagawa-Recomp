@@ -2322,8 +2322,42 @@ static void poll_input_on_this_stack(void *arg) {
    accepts a JNI call only from the stack it registered for the thread, so a present or a
    controller read made from a guest coroutine pumps on the thread's own stack (sr_coro.h). On
    the desktop backends this is a plain call. */
+/* The display may sleep unless the game is being played (#3750). SDL keeps it awake from video
+ * start; a paused game (sdl3vk_set_play_paused) or a minimised or backgrounded window gives the
+ * system its screen saver and display sleep back, and play takes them again. Checked after every
+ * event pump, so a minimise or restore is seen at the next frame; SDL is told only of a change. */
+static int s_play_paused;
+static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
+
+/* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the setting goes
+ * through Java. */
+static void display_awake_on_this_stack(void *arg) {
+    int *awake = (int *)arg;
+    if (!(*awake ? SDL_DisableScreenSaver() : SDL_EnableScreenSaver())) *awake = -1;
+}
+
+static void display_awake_sync(void) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    const int awake = !s_play_paused && !sdl3vk_window_minimized();
+    if (awake == s_display_kept_awake) return;
+    int result = awake;
+    sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
+    if (result < 0) {
+        fprintf(stderr, "sdl3vk: the display's sleep setting could not be changed: %s\n",
+                SDL_GetError());
+        return;
+    }
+    s_display_kept_awake = awake;
+}
+
+void sdl3vk_set_play_paused(int paused) {
+    s_play_paused = paused != 0;
+    display_awake_sync();
+}
+
 static void poll_input(int *quit) {
     sr_coro_call_on_thread_stack(poll_input_on_this_stack, quit);
+    display_awake_sync();
 }
 
 bool sdl3vk_uses_cpu(void) { return s_dev && s_cpu_device; }
@@ -4319,6 +4353,8 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST
     s_window_minimized_fault = 0;

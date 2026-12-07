@@ -215,6 +215,7 @@ class AndroidAppContractTests(unittest.TestCase):
         "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
         "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
         "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
+        "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
     )
 
     def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:

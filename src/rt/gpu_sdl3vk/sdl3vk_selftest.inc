@@ -1835,6 +1835,59 @@ static int cap_test_init_failed(void) {
     return status;
 }
 
+/* The display may sleep while the game is paused, minimised or in the background, and is kept
+ * awake in play (#3750): SDL's own screen-saver state after each change and each event pump. The
+ * offscreen video driver, so the cell needs no display; a video subsystem already started keeps
+ * its driver. Returns 1 when every check holds. */
+static int sdl3vk_display_awake_selftest(void) {
+    int ok = 1;
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved[64];
+    (void)snprintf(saved, sizeof saved, "%s", driver ? driver : "");
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    const bool started = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved[0] ? saved : NULL);
+    if (!started) {
+        fprintf(stderr, "display_awake_selftest: SDL video unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
+    s_app_background = 0;
+#define AWAKE_CHECK(cond, what)                                                       \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "display_awake_selftest: %s\n", what);                    \
+            ok = 0;                                                                   \
+        }                                                                             \
+    } while (0)
+    /* In play the display is kept awake, even when the system's setting allowed sleep. */
+    (void)SDL_EnableScreenSaver();
+    int quit = 0;
+    poll_input(&quit);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "in play, the display may still sleep");
+    sdl3vk_set_play_paused(1);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "paused, the display is still kept awake");
+    poll_input(&quit);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "an event pump while paused kept the display awake");
+    sdl3vk_set_play_paused(0);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "back in play, the display may still sleep");
+    /* Minimised or in the background: the pump after it lets the display sleep, and the one
+     * after the return keeps it awake again. */
+    s_app_background = 1;
+    poll_input(&quit);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "in the background, the display is still kept awake");
+    s_app_background = 0;
+    poll_input(&quit);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "back from the background, the display may sleep");
+#undef AWAKE_CHECK
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
+    s_app_background = 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return ok;
+}
+
 /* Init unwind, repeated shutdown and re-init (#1377). A failure injected at each fallible step
  * of sdl3vk_init in turn must leave no Vulkan object, window or SDL subsystem alive and raise no
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
@@ -3480,6 +3533,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
     if (!sdl3vk_touch_controls_selftest()) {
         fprintf(stderr, "gpu capture selftest: touch controls selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the display may sleep unless the game is played (#3750); no Vulkan needed ---- */
+    if (!sdl3vk_display_awake_selftest()) {
+        fprintf(stderr, "gpu capture selftest: display awake selftest failed\n");
         return 1;
     }
 

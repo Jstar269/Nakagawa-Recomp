@@ -2378,6 +2378,23 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
                                               bool handoff_attempted,
                                               bool child_window_ready);
 
+/* How the launcher's loop runs one pass (#3740): whether it draws, and the longest it waits
+ * for an event before the next pass. A launcher no one can see (minimised, hidden or covered)
+ * draws nothing. One that is seen but not focused while a game runs still draws, so a notice
+ * about the game (a stall, its end) shows, but no more often than its wakes. Both wait at least
+ * PLAYER_LAUNCHER_AWAY_WAIT_MS, so neither keeps a CPU core and the GPU busy at the UI's 30 to
+ * 60 frames a second; input and worker events still wake the loop at once. A run with no
+ * interactive window (a screenshot, a UI test) keeps its pace. ui_wait_ms is the wait the UI's
+ * motion asks for. Pure, so the rule is tested without SDL. */
+#define PLAYER_LAUNCHER_AWAY_WAIT_MS 250u
+typedef struct {
+    bool draw;
+    uint32_t wait_ms;
+} PlayerLauncherPace;
+PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_seen,
+                                        bool window_focused, bool game_running,
+                                        uint32_t ui_wait_ms);
+
 /* The boot-event marker pathname the next interactive launch will use, without
  * consuming the sequence. Pure naming so tests can build a filesystem seam at
  * the exact path production will choose instead of assuming a sequence. */
