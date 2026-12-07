@@ -27,6 +27,15 @@ set(NK_ANDROID_TITLES "" CACHE STRING
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/deps.cmake")   # NK_SDL3_DIR, NK_SDL3_TTF_DIR
 
+# Android's symbol stripping leaves source locations in assertion messages and
+# C++ type names. Keep those locations useful without embedding the build host.
+add_compile_options(
+    "-ffile-prefix-map=${NK_REPO_ROOT}=."
+    "-ffile-prefix-map=${NK_ANDROID_DEPS_DIR}=android-deps"
+    "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=android-build"
+    "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=android-ndk"
+)
+
 # SDL3: the shared library SDLActivity loads, with Vulkan.
 set(SDL_SHARED ON CACHE BOOL "" FORCE)
 set(SDL_STATIC OFF CACHE BOOL "" FORCE)
@@ -61,6 +70,8 @@ foreach(pair IN LISTS NK_ANDROID_TITLES)
     set(code_name "${CMAKE_MATCH_2}")
     file(TO_CMAKE_PATH "${CMAKE_MATCH_3}" package_dir)   # Gradle on Windows passes backslashes
     set(target "nk_title_${title_id}")
+    # Apply before the runtime's object libraries are created, including generated C.
+    add_compile_options("-ffile-prefix-map=${package_dir}=generated/${title_id}")
     nk_add_title_runtime(${target} "${package_dir}" "${code_name}")
     # The Android process start and end (pid and exit status for the launcher).
     target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/nk_android_title.c")
