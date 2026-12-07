@@ -7596,6 +7596,18 @@ static void test_saves_on_a_ready_shared_stick(void) {
     snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
     assert(stick_test_has_text(s.paths.stick, relative, "own old"));
 
+    /* A lock file that cannot be opened (a folder in its place) is not a busy stick: the write
+       is refused as Launch refuses it, SAVES_LAYOUT_IO, and changes nothing. */
+    if (!nk_platform_path_missing(s.paths.lock)) assert(nk_remove_utf8(s.paths.lock) == 0);
+    assert(nk_platform_mkdir_p(s.paths.lock));
+    assert(player_app_back_up_saves(app, 0, "20261129-095930", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "SAVES_LAYOUT_IO") != NULL && !strstr(error, "STICK_IN_USE") &&
+           backup[0] == '\0');
+    assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
+    assert(nk_platform_remove_tree(s.paths.lock, NULL));
+    assert(stick_test_has_text(s.paths.stick, relative, "own old"));
+
     /* Back up: a ZIP of the title's units only (its own and the shared one), named as on the
        stick, under the same name and folder as before, read back whole. */
     assert(player_app_back_up_saves(app, 0, "20261129-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,

@@ -10057,13 +10057,35 @@ static void player_stick_close(PlayerStick *stick) {
 
 /* The stick lock, tried once (no wait): false while a game or another Nakagawa holds it. A lock
    file that cannot even be opened is held too, as Bring In takes it. */
-static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *lock) {
+static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *lock, bool *io) {
+    *io = false;
     if (!nk_platform_path_missing(paths->lock)) {
         FILE *file = nk_platform_open_regular_file(paths->lock);
-        if (!file) return false;
+        if (!file) {
+            *io = true;
+            return false;
+        }
         (void)fclose(file);
     }
-    return nk_platform_file_lock_acquire(lock, paths->lock, 0u);
+    if (nk_platform_file_lock_acquire(lock, paths->lock, 0u)) return true;
+    *io = lock->failure != NK_FILE_LOCK_HELD;
+    return false;
+}
+
+/* The refusal when the stick's lock was not taken: held by a game or another window, or a lock
+   file that cannot be opened or locked (the code Launch gives, SAVES_LAYOUT_IO). */
+static void player_stick_lock_refusal(bool io, const char *tail, char *error,
+                                      size_t error_size) {
+    if (io) {
+        player_saves_error(error, error_size,
+                           "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not "
+                           "be opened. %s", tail);
+        return;
+    }
+    player_saves_error(error, error_size,
+                       "STICK_IN_USE: the shared Memory Stick is in use by a game or by another "
+                       "Nakagawa window. Stop the game and try again.%s%s", tail[0] ? " " : "",
+                       tail);
 }
 
 /* Every library game once (two images of one disc ID, a retail disc and its fan translation,
@@ -10154,13 +10176,14 @@ static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game
         return false;
     }
     if (lock) {
-        if (!player_stick_take_lock(&stick->paths, &stick->lock)) {
+        bool io = false;
+        if (!player_stick_take_lock(&stick->paths, &stick->lock, &io)) {
             if (code_out) {
-                *code_out = nk_memstick_bring_in_result_code(NK_MEMSTICK_COLLISION_STICK_IN_USE);
+                *code_out = io ? nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_IO)
+                               : nk_memstick_bring_in_result_code(
+                                     NK_MEMSTICK_COLLISION_STICK_IN_USE);
             }
-            player_saves_error(error, error_size,
-                               "STICK_IN_USE: the shared Memory Stick is in use by a game or by "
-                               "another Nakagawa window. Stop the game and try again. %s", tail);
+            player_stick_lock_refusal(io, tail, error, error_size);
             return false;
         }
         stick->locked = true;
@@ -10448,10 +10471,9 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
         }
         if (nk_platform_dir_exists(out)) return true;
         /* Making the folder is a write on the stick: it holds the lock. */
-        if (!player_stick_take_lock(&paths, &lock)) {
-            player_saves_error(error, error_size,
-                               "STICK_IN_USE: the shared Memory Stick is in use by a game or by "
-                               "another Nakagawa window. Stop the game and try again.");
+        bool io = false;
+        if (!player_stick_take_lock(&paths, &lock, &io)) {
+            player_stick_lock_refusal(io, "", error, error_size);
             out[0] = '\0';
             return false;
         }
