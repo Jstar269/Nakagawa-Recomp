@@ -704,7 +704,8 @@ showcase PRXs (`showcase.py build-prx`), and builds their packages with
 `showcase.py build --target android --prebuilt-prx-dir`, using the pinned NDK's
 `aarch64-linux-android29-clang` (the app's `minSdk`), the `libSDL3.so` from the APK it just built,
 and the SDL3 headers Gradle fetched. `python -m unittest tools.test_android_build.AndroidShowcaseBuildTests`
-then checks each package: its `lib<game>.so` is an AArch64 shared object that exports
+then checks each package: its `lib<game>.so` is an AArch64 shared object with a `PT_LOAD`
+segment and one `PT_DYNAMIC` segment at its `.dynamic` section, exports
 `nk_android_title_main`, needs nothing outside `libSDL3`, `libvulkan`, `libm`, `liblog`,
 `libandroid`, `libc` and `libdl`, and finds every strong undefined dynamic symbol in `libSDL3.so` or
 in the NDK's API 29 stub of a library it needs; its `completion-manifest.json` lists the library and

@@ -1350,7 +1350,8 @@ int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
                                   "libc.so", "libdl.so"})
 ANDROID_TITLE_ENTRY = "nk_android_title_main"
-# Weak undefined symbols a title library may leave unresolved at its minSdk. Each is a probe
+# The weak undefined symbols a title library may leave unresolved at its minSdk, the rule the
+# maintainer accepted on #3444: only memfd_create. It is a probe
 # that only tests its own address: compiler-rt's AArch64 FMV resolver
 # (cpu_model/aarch64/fmv/android.inc) declares memfd_create weak and reads a null address as
 # "API below 30". Any other weak symbol the API 29 stubs do not provide would be a null call.
@@ -1368,13 +1369,15 @@ ANDROID_NDK_STUB_DIR = "NK_ANDROID_NDK_STUB_DIR"
 _EM_AARCH64 = 183
 _ET_DYN = 3
 _SHT_DYNSYM, _SHT_DYNAMIC = 11, 6
+_PT_LOAD, _PT_DYNAMIC = 1, 2
 _DT_NEEDED = 1
 _STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE = 1, 2, 10
 _STV_HIDDEN, _STV_INTERNAL = 2, 1
 
 
 class ElfDynamicInfo:
-    """The dynamic linking facts of one little-endian ELF64 shared object, read from its sections."""
+    """The dynamic linking facts of one little-endian ELF64 shared object: its sections, and the
+    program headers the loader maps it by."""
 
     def __init__(self, path: Path) -> None:
         data = path.read_bytes()
@@ -1383,7 +1386,11 @@ class ElfDynamicInfo:
         if data[4] != 2 or data[5] != 1:
             raise ValueError(f"{path.name}: not a little-endian ELF64 object")
         self.elf_type, self.machine = struct.unpack_from("<HH", data, 16)
-        shoff, = struct.unpack_from("<Q", data, 0x28)
+        phoff, shoff = struct.unpack_from("<QQ", data, 0x20)
+        phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+        segments = [struct.unpack_from("<IIQ", data, phoff + index * phentsize) for index in range(phnum)]
+        self.load_segments = sum(1 for kind, _flags, _offset in segments if kind == _PT_LOAD)
+        self.dynamic_segments = [offset for kind, _flags, offset in segments if kind == _PT_DYNAMIC]
         shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
         sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize) for index in range(shnum)]
 
@@ -1395,6 +1402,7 @@ class ElfDynamicInfo:
         self.exports: set[str] = set()
         self.undefined_strong: set[str] = set()
         self.undefined_weak: set[str] = set()
+        self.dynamic_sections = [s[4] for s in sections if s[1] == _SHT_DYNAMIC]
         dynsym = [s for s in sections if s[1] == _SHT_DYNSYM]
         if len(dynsym) != 1:
             raise ValueError(f"{path.name}: expected one .dynsym section, found {len(dynsym)}")
@@ -1421,7 +1429,8 @@ class ElfDynamicInfo:
 def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path) -> list[str]:
     """What keeps `library` from loading as an arm64 title library on a device, one line each.
 
-    It must be an AArch64 shared object exporting nk_android_title_main, need only the
+    It must be an AArch64 shared object with a loadable segment and one PT_DYNAMIC segment at
+    its .dynamic section, export nk_android_title_main, need only the
     libraries in ANDROID_TITLE_NEEDED, and find each strong undefined dynamic symbol in a
     library it needs: libSDL3.so from `sdl3_dir`, every other one from the NDK stubs in
     `stub_dir`. Only a weak undefined symbol in ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED may stay
@@ -1437,6 +1446,11 @@ def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path
     if info.machine != _EM_AARCH64 or info.elf_type != _ET_DYN:
         problems.append(f"{library.name}: ELF machine {info.machine}, type {info.elf_type}; "
                         f"an arm64 title library is machine {_EM_AARCH64}, type {_ET_DYN}")
+    if not info.load_segments:
+        problems.append(f"{library.name}: has no PT_LOAD segment, so the loader maps nothing")
+    if len(info.dynamic_segments) != 1 or info.dynamic_segments != info.dynamic_sections:
+        problems.append(f"{library.name}: needs one PT_DYNAMIC segment at its .dynamic section "
+                        f"(segments at {info.dynamic_segments}, sections at {info.dynamic_sections})")
     if ANDROID_TITLE_ENTRY not in info.exports:
         problems.append(f"{library.name}: does not export {ANDROID_TITLE_ENTRY}")
     extra = sorted(set(info.needed) - ANDROID_TITLE_NEEDED)
@@ -1487,8 +1501,10 @@ def android_package_manifest_problems(package_dir: Path) -> list[str]:
 
 def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _ET_DYN,
                    needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
-                   undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = ()) -> Path:
-    """A section-only ELF64 shared object with the given dynamic records, for the checker's cases."""
+                   undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = (),
+                   load_segment: bool = True, dynamic_segment: bool = True) -> Path:
+    """An ELF64 shared object with the given dynamic records, for the checker's cases: one PT_LOAD
+    over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves either out."""
     strtab = bytearray(b"\0")
 
     def intern(text: str) -> int:
@@ -1501,18 +1517,27 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
         for name in names:
             symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
     dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
-    strtab_off = 64
+    phnum = int(load_segment) + int(dynamic_segment)
+    strtab_off = 64 + 56 * phnum
     dynsym_off = strtab_off + len(strtab)
     dynamic_off = dynsym_off + len(symbols)
     shoff = dynamic_off + len(dynamic)
     header = bytearray(64)
     header[:8] = b"\x7fELF\x02\x01\x01\x00"
-    struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 4, 0)
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 64 if phnum else 0, shoff, 0, 64,
+                     56, phnum, 64, 4, 0)
+    file_size = shoff + 4 * 64
+    program = b""
+    if load_segment:
+        program += struct.pack("<IIQQQQQQ", _PT_LOAD, 4, 0, 0, 0, file_size, file_size, 0x1000)
+    if dynamic_segment:
+        program += struct.pack("<IIQQQQQQ", _PT_DYNAMIC, 6, dynamic_off, dynamic_off, dynamic_off,
+                               len(dynamic), len(dynamic), 8)
     sections = bytes(64)
     sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
     sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNSYM, 0, 0, dynsym_off, len(symbols), 1, 1, 8, 24)
     sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNAMIC, 0, 0, dynamic_off, len(dynamic), 1, 0, 8, 16)
-    path.write_bytes(bytes(header) + bytes(strtab) + bytes(symbols) + dynamic + sections)
+    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + sections)
     return path
 
 
@@ -1546,6 +1571,15 @@ class AndroidTitleLibraryCheckTests(unittest.TestCase):
         self.assertIn("ELF machine 62", self._problems(machine=62)[0])  # x86_64
         self.assertIn("type 2", self._problems(elf_type=2)[0])  # ET_EXEC
 
+    def test_a_library_the_loader_cannot_map_is_refused(self) -> None:
+        # Section headers alone are no evidence of loadability: the loader reads the program
+        # headers, so a library needs a PT_LOAD and its PT_DYNAMIC.
+        self.assertEqual(self._problems(load_segment=False),
+                         ["libgame.so: has no PT_LOAD segment, so the loader maps nothing"])
+        problems = self._problems(dynamic_segment=False)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
     def test_a_library_without_the_title_entry_is_refused(self) -> None:
         self.assertEqual(self._problems(exports=("main",)),
                          [f"libgame.so: does not export {ANDROID_TITLE_ENTRY}"])
@@ -1563,10 +1597,12 @@ class AndroidTitleLibraryCheckTests(unittest.TestCase):
         problems = self._problems(needed=("libSDL3.so", "libc.so"))
         self.assertEqual(problems, ["libgame.so: no library it needs provides sinf"])
 
-    def test_a_weak_reference_may_stay_unresolved(self) -> None:
+    def test_the_builtins_weak_memfd_create_may_stay_unresolved(self) -> None:
+        # The maintainer's rule (#3444): the one weak undefined symbol the NDK's
+        # libclang_rt.builtins leaves, memfd_create, may stay unresolved at API 29.
         self.assertEqual(self._problems(weak_undefined=("memfd_create",)), [])
 
-    def test_any_other_unresolved_weak_reference_is_refused(self) -> None:
+    def test_any_other_unresolved_weak_symbol_is_refused(self) -> None:
         # A weak reference the loader leaves null is safe only where the code tests the address;
         # a project-owned weak declaration that is called would crash on an API 29 device.
         self.assertEqual(self._problems(weak_undefined=("memfd_create", "pthread_getname_np_x")),
