@@ -362,7 +362,7 @@ decoders come from FFmpeg. It is not endorsed by those upstream authors. Details
 
 ## Legal
 
-Nakagawa Recomp is an independent fan project. It is not affiliated with or endorsed by Sony Interactive
+Nakagawa Recomp is an unofficial fan project. It is not affiliated with or endorsed by Sony Interactive
 Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are trademarks of Sony Interactive
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc

@@ -736,6 +736,244 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         zulu = self.root / "prerequisites" / "msys64" / "ucrt64" / "share" / "zoneinfo" / "Zulu"
         self.assertEqual(zulu.read_bytes(), b"utc\n")
 
+    def _link_archive(self, name: str, members: list[tuple[str, str, str]]) -> Path:
+        """A tar in the test folder, one (name, kind, file text or link target) per member, in order."""
+        kinds = {"dir": tarfile.DIRTYPE, "symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE,
+                 "chr": tarfile.CHRTYPE, "blk": tarfile.BLKTYPE, "fifo": tarfile.FIFOTYPE}
+        archive = self.root / f"{name}.tar"
+        with tarfile.open(archive, "w") as package:
+            for member_name, kind, value in members:
+                info = tarfile.TarInfo(member_name)
+                if kind == "file":
+                    data = value.encode("utf-8")
+                    info.size = len(data)
+                    package.addfile(info, io.BytesIO(data))
+                else:
+                    info.type = kinds[kind]
+                    info.linkname = value
+                    package.addfile(info)
+        return archive
+
+    def _unpack_both_ways(self, name: str, members: list[tuple[str, str, str]]) -> dict[str, str]:
+        """Unpack one archive with the links the host makes, and with symlinks refused (the
+        Windows fallback, which copies a link's target). Each way's refusal, or "installed"."""
+        from nk_core import prereq_fetcher
+
+        archive = self._link_archive(name, members)
+        outcomes: dict[str, str] = {}
+        for way in ("links", "copies"):
+            root = self.root / f"{name}-{way}"
+
+            def unpack(root: Path = root) -> None:
+                prereq_fetcher._extract_tar({"id": "links-test"}, archive, root, self.root / "notices")
+
+            try:
+                if way == "copies":
+                    with patch.object(prereq_fetcher.os, "symlink",
+                                      side_effect=OSError("synthetic privilege refusal")):
+                        unpack()
+                else:
+                    unpack()
+                outcomes[way] = "installed"
+            except PrerequisiteFetchError as exc:
+                outcomes[way] = str(exc)
+        return outcomes
+
+    def test_tar_links_to_themselves_their_folder_or_above_are_refused(self) -> None:
+        # #3746: a link to "." made a link loop where links can be made, and the fallback that
+        # copies a folder copied it into itself; a hard link to a folder above it recursed
+        # until Python stopped it; a link to a path inside itself made a loop. Each is refused
+        # by name before anything is written.
+        cases = {
+            "symlink-own-folder": [("bin/tool.exe", "file", "tool"), ("bin/self", "symlink", ".")],
+            "symlink-empty-target": [("bin/tool.exe", "file", "tool"), ("bin/self", "symlink", "")],
+            "symlink-dot-dot-slash": [("bin/tool.exe", "file", "tool"), ("bin/self", "symlink", "./.")],
+            "symlink-itself": [("bin/tool.exe", "file", "tool"), ("bin/loop", "symlink", "loop")],
+            "hardlink-root": [("bin/tool.exe", "file", "tool"), ("bin/h", "hardlink", ".")],
+            "hardlink-own-folder": [("bin/sub/tool.exe", "file", "tool"), ("bin/sub/h", "hardlink", "bin/sub")],
+            "hardlink-folder-above": [("bin/sub/tool.exe", "file", "tool"), ("bin/sub/h", "hardlink", "bin")],
+            # Windows ignores letter case, so "BIN" names the folder "bin" there.
+            "hardlink-folder-above-other-case": [("bin/sub/tool.exe", "file", "tool"),
+                                                 ("bin/sub/h", "hardlink", "BIN")],
+            "symlink-inside-itself": [("bin/tool.exe", "file", "tool"), ("bin/l", "symlink", "l/x")],
+            "symlink-deep-inside-itself": [("bin/tool.exe", "file", "tool"), ("bin/l", "symlink", "l/x/y/z")],
+            "symlink-dot-inside-itself": [("bin/tool.exe", "file", "tool"), ("bin/l", "symlink", "./l/x")],
+            "symlink-inside-itself-other-case": [("bin/tool.exe", "file", "tool"), ("bin/l", "symlink", "L/x")],
+            "hardlink-inside-itself": [("bin/tool.exe", "file", "tool"), ("bin/h", "hardlink", "bin/h/x")],
+        }
+        for name, members in cases.items():
+            with self.subTest(name):
+                outcomes = self._unpack_both_ways(name, members)
+                for way, outcome in outcomes.items():
+                    self.assertTrue(outcome.startswith(
+                        "ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                        "or a folder above it"), f"{way}: {outcome}")
+                    self.assertFalse((self.root / f"{name}-{way}").exists(), way)
+
+    def _host_makes_symlinks(self) -> bool:
+        probe = self.root / "symlink-probe"
+        try:
+            os.symlink("target", probe)
+        except (OSError, NotImplementedError):
+            return False
+        probe.unlink()
+        return True
+
+    def test_tar_link_targets_are_resolved_through_the_links_already_made(self) -> None:
+        # No link below points back by name, but through another link each does: a/s is a/b, so
+        # a hard link a/b/h to a/s copied a/b into itself; two symlinks that name each other, or
+        # one that names a path inside the other, made a loop where links can be made. Where they
+        # cannot, a hard link through the copied a/s names a folder, and a link whose target never
+        # appears is unresolved. The check after every link is made is set aside, so this pins the
+        # one made before each link.
+        from nk_core import prereq_fetcher
+
+        loops_back = ("ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                      "or a folder above it.")
+        folder = "ARCHIVE_LINK_REJECTED: package hard link names a folder."
+        unresolved = "ARCHIVE_LINK_UNRESOLVED: package link target is missing."
+        cases = {
+            "hardlink-through-symlink": ([("a/b/f", "file", "f"), ("a/s", "symlink", "b"),
+                                          ("a/b/h", "hardlink", "a/s")], loops_back, folder),
+            "hardlink-before-its-symlink": ([("a/b/f", "file", "f"), ("a/b/h", "hardlink", "a/s"),
+                                             ("a/s", "symlink", "b")], loops_back, folder),
+            "symlinks-naming-each-other": ([("a/f", "file", "f"), ("a/l1", "symlink", "l2"),
+                                            ("a/l2", "symlink", "l1")], loops_back, unresolved),
+            "symlink-inside-the-other": ([("a/f", "file", "f"), ("a/l1", "symlink", "l2/x"),
+                                          ("a/l2", "symlink", "l1")], loops_back, unresolved),
+            "symlink-two-levels-inside-the-other": ([("a/f", "file", "f"), ("a/l1", "symlink", "l2/x/y"),
+                                                     ("a/l2", "symlink", "l1")], loops_back, unresolved),
+        }
+        host_links = self._host_makes_symlinks()
+        for name, (members, with_links, with_copies) in cases.items():
+            with self.subTest(name), patch.object(prereq_fetcher, "_refuse_symlink_loops"):
+                outcomes = self._unpack_both_ways(name, members)
+                self.assertEqual(outcomes["links"], with_links if host_links else with_copies)
+                self.assertEqual(outcomes["copies"], with_copies)
+
+    def test_tar_hard_links_name_files_not_folders(self) -> None:
+        # os.link cannot link a folder, and the copy that replaced it duplicated the folder.
+        cases = {
+            "hardlink-sibling-folder": [("a/f", "file", "f"), ("c/d/f", "file", "f"), ("a/h", "hardlink", "c")],
+            "hardlink-folder-member": [("a/f", "file", "f"), ("c", "dir", ""), ("a/h", "hardlink", "c")],
+        }
+        for name, members in cases.items():
+            with self.subTest(name):
+                for way, outcome in self._unpack_both_ways(name, members).items():
+                    self.assertTrue(outcome.startswith("ARCHIVE_LINK_REJECTED: package hard link names a folder"),
+                                    f"{way}: {outcome}")
+                    self.assertFalse((self.root / f"{name}-{way}").exists(), way)
+
+    def test_tar_links_that_share_a_path_with_another_member_are_refused(self) -> None:
+        # Links are made after every file and folder, so a later member never writes through one.
+        # A link with another member's name, or with a member inside it, was merged with that
+        # member, overwrote it with the link's target, or stopped the unpack with an unnamed error.
+        cases = {
+            "link-then-file": [("a/y", "file", "y"), ("a/x", "symlink", "y"), ("a/x", "file", "later")],
+            "file-then-link": [("a/y", "file", "y"), ("a/x", "file", "first"), ("a/x", "symlink", "y")],
+            "hardlink-then-file": [("a/y", "file", "y"), ("a/x", "hardlink", "a/y"), ("a/x", "file", "later")],
+            "member-inside-folder-link": [("a/real/f", "file", "f"), ("a/x", "symlink", "real"),
+                                          ("a/x/g", "file", "g")],
+            "member-inside-file-link": [("a/y", "file", "y"), ("a/x", "symlink", "y"), ("a/x/g", "file", "g")],
+            "member-two-levels-inside-link": [("a/real/y/f", "file", "f"), ("a/x", "symlink", "real"),
+                                              ("a/x/y/g", "file", "g")],
+            "names-differing-in-case": [("a/y", "file", "y"), ("a/X", "symlink", "y"), ("a/x", "file", "x")],
+        }
+        for name, members in cases.items():
+            with self.subTest(name):
+                for way, outcome in self._unpack_both_ways(name, members).items():
+                    self.assertTrue(outcome.startswith(
+                        "ARCHIVE_LINK_REJECTED: package link has the same name as another member, "
+                        "or another member is inside it"), f"{way}: {outcome}")
+                    self.assertFalse((self.root / f"{name}-{way}").exists(), way)
+
+    def test_a_link_is_never_made_where_a_path_already_exists(self) -> None:
+        # Links are made after every member, so a path that exists is another member's. On
+        # Windows an 8.3 alias (LONGFO~1 for a folder longfoldername) reaches a member that the
+        # folded names do not match. This host makes no such alias, so the name rule is set aside
+        # to put a member in the link's way: the link is refused and the member is kept.
+        from nk_core import prereq_fetcher
+
+        cases = {
+            "existing-path-symlink": [("a/y", "file", "y"), ("a/x", "file", "first"), ("a/x", "symlink", "y")],
+            "existing-path-hardlink": [("a/y", "file", "y"), ("a/x", "file", "first"), ("a/x", "hardlink", "a/y")],
+        }
+        for name, members in cases.items():
+            with self.subTest(name), patch.object(prereq_fetcher, "_check_tar_link_layout"):
+                for way, outcome in self._unpack_both_ways(name, members).items():
+                    self.assertEqual(outcome, "ARCHIVE_LINK_REJECTED: package link has the same name as "
+                                              "another member, or another member is inside it.", way)
+                    self.assertEqual((self.root / f"{name}-{way}" / "a" / "x").read_bytes(), b"first", way)
+
+    def test_a_cycle_of_three_symlinks_through_a_path_inside_is_refused(self) -> None:
+        # a/l1 to l2/x, a/l2 to l3, a/l3 to l1: Linux sees the loop before l3 is made; Windows'
+        # non-strict resolve() stops at the first missing part, so there only the check after every
+        # link is made sees it. Either way it is refused and no link is left in a loop.
+        members = [("a/f", "file", "f"), ("a/l1", "symlink", "l2/x"), ("a/l2", "symlink", "l3"),
+                   ("a/l3", "symlink", "l1")]
+        loops_back = ("ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                      "or a folder above it.")
+        unresolved = "ARCHIVE_LINK_UNRESOLVED: package link target is missing."
+        outcomes = self._unpack_both_ways("three-link-cycle", members)
+        self.assertEqual(outcomes["links"], loops_back if self._host_makes_symlinks() else unresolved)
+        self.assertEqual(outcomes["copies"], unresolved)
+
+    def test_a_symlink_loop_left_after_every_link_is_made_is_refused(self) -> None:
+        # On Windows a non-strict resolve() stops reading links at the first missing part, so a
+        # loop can pass the check made before each link. Setting that check aside stands in for it
+        # here: once every link is made the loop is complete, the archive is refused, and no
+        # link is left behind.
+        from nk_core import prereq_fetcher
+
+        members = [("a/f", "file", "f"), ("a/l1", "symlink", "l2/x"), ("a/l2", "symlink", "l3"),
+                   ("a/l3", "symlink", "l1")]
+        loops_back = ("ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                      "or a folder above it.")
+        unresolved = "ARCHIVE_LINK_UNRESOLVED: package link target is missing."
+        with patch.object(prereq_fetcher, "_check_resolved_link"):
+            outcomes = self._unpack_both_ways("loop-after-links", members)
+        self.assertEqual(outcomes["links"], loops_back if self._host_makes_symlinks() else unresolved)
+        self.assertEqual(outcomes["copies"], unresolved)
+        for way in outcomes:
+            root = self.root / f"loop-after-links-{way}"
+            self.assertEqual([path for path in root.rglob("*") if path.is_symlink()], [], way)
+
+    @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: an 8.3 short name is a Windows volume's alias")
+    def test_a_symlink_into_its_own_short_name_is_refused(self) -> None:
+        # No name comparison sees that LONGLI~1 is longlinkname itself; following the link does.
+        probe = self.root / "longlinkprobe"
+        probe.write_bytes(b"")
+        if not (self.root / "LONGLI~1").exists():
+            self.skipTest("WINDOWS_ONLY: this volume makes no 8.3 short names")
+        probe.unlink()
+        loops_back = ("ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                      "or a folder above it.")
+        unresolved = "ARCHIVE_LINK_UNRESOLVED: package link target is missing."
+        for name, target in (("short-name-inside", "LONGLI~1/x"), ("short-name-itself", "LONGLI~1")):
+            with self.subTest(name):
+                outcomes = self._unpack_both_ways(name, [("longlinkname", "symlink", target)])
+                self.assertEqual(outcomes["links"], loops_back if self._host_makes_symlinks() else unresolved)
+                self.assertEqual(outcomes["copies"], unresolved)
+
+    def test_tar_absolute_and_parent_link_targets_and_special_files_stay_refused(self) -> None:
+        cases = {
+            "absolute-symlink": ([("a/s", "symlink", "/synthetic-root/file")], "ARCHIVE_LINK_REJECTED"),
+            "absolute-hardlink": ([("a/h", "hardlink", "/synthetic-root/file")], "ARCHIVE_LINK_REJECTED"),
+            "parent-chain": ([("a/b/s", "symlink", "../../../synthetic")], "ARCHIVE_LINK_REJECTED"),
+            "parent-chain-down-and-up": ([("a/b/s", "symlink", "c/../../../synthetic")], "ARCHIVE_LINK_REJECTED"),
+            # A ".." that stays inside is refused too: no pinned package needs one.
+            "parent-inside": ([("a/f", "file", "f"), ("a/b/s", "symlink", "../f")], "ARCHIVE_LINK_REJECTED"),
+            "hardlink-parent": ([("a/f", "file", "f"), ("a/h", "hardlink", "a/../a/f")], "ARCHIVE_LINK_REJECTED"),
+            "character-device": ([("a/dev", "chr", "")], "ARCHIVE_SPECIAL_FILE_REJECTED"),
+            "block-device": ([("a/dev", "blk", "")], "ARCHIVE_SPECIAL_FILE_REJECTED"),
+            "fifo": ([("a/pipe", "fifo", "")], "ARCHIVE_SPECIAL_FILE_REJECTED"),
+        }
+        for name, (members, code) in cases.items():
+            with self.subTest(name):
+                for way, outcome in self._unpack_both_ways(name, members).items():
+                    self.assertTrue(outcome.startswith(f"{code}: "), f"{way}: {outcome}")
+                    self.assertFalse((self.root / f"{name}-{way}").exists(), way)
+
     def test_ordinary_member_names_beside_the_refused_ones_still_install(self) -> None:
         # Names close to the refused ones that Windows stores as written.
         names = ("bin/console.dll", "bin/nuls/x", "bin/com10.txt", "bin/.hidden", "bin/a.b.c",

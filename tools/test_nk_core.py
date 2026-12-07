@@ -340,6 +340,9 @@ class NkCoreTests(unittest.TestCase):
         decrypt = summary("GUEST_MODULE_DECRYPTION_REQUIRED")
         self.assertNotIn("does not decrypt", decrypt)
         self.assertIn("--user-data-root", decrypt)
+        # Both name the flag that runs the disc check here, so the player is not needed.
+        self.assertIn("--decrypt-with-disc-check", summary("EXECUTABLE_UNSUPPORTED"))
+        self.assertIn("--decrypt-with-disc-check", decrypt)
         running = summary("LAUNCH_TIMEOUT", reached_stage="launch",
                           presentation={"frame_submissions": 310})
         self.assertIn("still running", running)
