@@ -11,6 +11,8 @@ Vulkan object handles (VK_NULL_HANDLE) or produce nondeterministic output.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -82,6 +84,129 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(pi.classify_file("mk/rules.mk"), ("TOOLS", "BUILD_TOOL_ONLY"))
         self.assertEqual(pi.classify_file(".github/workflows/ci.yml"), ("TOOLS", "BUILD_TOOL_ONLY"))
 
+    def test_core_headers_and_ge_sources_are_semantic_core(self) -> None:
+        """Non-HLE semantic core sources and headers must surface as semantic core, not fall into the src/rt backend default."""
+        for path in ("src/rt/ge.c", "src/rt/savedata.c", "src/rt/recomp.h", "src/rt/sr_coro.h"):
+            with self.subTest(path=path):
+                self.assertEqual(pi.classify_file(path), ("CORE", "SEMANTIC_CORE_CONTAMINATION"))
+
+    def test_backend_headers_classify_as_backend_regardless_of_dir(self) -> None:
+        """Explicit backend API headers stay in BACKEND even when referenced outside src/rt."""
+        self.assertEqual(pi.classify_file("pgd_api.h"), ("BACKEND", "BACKEND_EXPECTED"))
+        self.assertEqual(pi.classify_file("src/core/pgf_api.h"), ("BACKEND", "BACKEND_EXPECTED"))
+
+    def test_ref_non_selftest_and_general_selftest_names(self) -> None:
+        """Reference sources classify under REF and any filename containing selftest classifies as TEST_ONLY."""
+        self.assertEqual(pi.classify_file("src/ref/ref_decoder.cpp"), ("REF", "BACKEND_EXPECTED"))
+        self.assertEqual(pi.classify_file("tests/selftest_audio.py"), ("TESTS", "TEST_ONLY"))
+
+    def test_manager_scripts_and_interface_dashboard_areas(self) -> None:
+        """nk_safety.ps1 is a canonical manager, other tools/*.ps1 stay in MANAGER/BUILD_TOOL_ONLY, and interface/ is DASH."""
+        self.assertEqual(pi.classify_file("tools/nk_safety.ps1"), ("MANAGER", "CANONICAL_MANAGER"))
+        self.assertEqual(pi.classify_file("tools/helper.ps1"), ("MANAGER", "BUILD_TOOL_ONLY"))
+        self.assertEqual(pi.classify_file("interface/app.py"), ("DASH", "BUILD_TOOL_ONLY"))
+
+
+class PatternTests(unittest.TestCase):
+    def test_windows_header_match_is_case_insensitive(self) -> None:
+        """Win32 builds on case-insensitive filesystems include <Windows.h> in mixed or upper case."""
+        for line in ('#include <Windows.h>\n', '#include "WINDOWS.H"\n'):
+            with self.subTest(line=line):
+                hits = pi.scan_text(line, pi.PATTERNS)
+                self.assertTrue(any(h["label"] == "windows_header" for h in hits))
+
+    def test_win32_runtime_api_patterns_are_detected(self) -> None:
+        """Portability reports must flag Win32 fibers, Sleep, Media Foundation, and CRT aliases."""
+        cases = (
+            ("CreateFiber(0, fn, arg);\n", "win32_fiber"),
+            ("Sleep(10);\n", "sleep"),
+            ("MFStartup(MF_VERSION);\n", "media_foundation"),
+            ("if (_stricmp(a, b) == 0) {}\n", "win32_crt_alias"),
+        )
+        for text, expected_label in cases:
+            with self.subTest(label=expected_label):
+                hits = pi.scan_text(text, pi.PATTERNS)
+                self.assertTrue(any(h["label"] == expected_label for h in hits))
+
+    def test_win32_path_patterns_are_detected(self) -> None:
+        """Hardcoded Windows drive-letter paths and Win32 device paths must be flagged as host dependencies."""
+        drive_hits = pi.scan_text('const char *p = "C:\\Library\\x";\n', pi.PATTERNS)
+        self.assertTrue(any(h["label"] == "drive_letter_path" for h in drive_hits))
+        device_hits = pi.scan_text('const char *p = "\\\\\\\\.\\\\pipe";\n', pi.PATTERNS)
+        self.assertTrue(any(h["label"] == "device_path" for h in device_hits))
+
+
+class ScanTextTests(unittest.TestCase):
+    def test_scan_text_uses_one_based_lines_and_strips_snippets(self) -> None:
+        """Reported line numbers must match editor 1-based lines and strip surrounding indentation."""
+        hits = pi.scan_text("int x = 0;\n    #ifdef _WIN32   \n", pi.PATTERNS)
+        self.assertEqual(hits, [{"line": 2, "label": "win32_define", "text": "#ifdef _WIN32"}])
+
+    def test_scan_text_truncates_only_lines_over_120_chars(self) -> None:
+        """Snippets up to 120 characters stay intact; lines over 120 characters truncate with ellipsis."""
+        prefix = "#ifdef _WIN32 // "
+        exact_120 = prefix + ("a" * (120 - len(prefix)))
+        over_120 = exact_120 + "b"
+        self.assertEqual(len(exact_120), 120)
+        self.assertEqual(len(over_120), 121)
+
+        hits_120 = pi.scan_text(exact_120 + "\n", pi.PATTERNS)
+        self.assertEqual(hits_120[0]["text"], exact_120)
+
+        hits_121 = pi.scan_text(over_120 + "\n", pi.PATTERNS)
+        self.assertEqual(hits_121[0]["text"], over_120[:120] + "...")
+
+
+class ScanFileTests(unittest.TestCase):
+    def test_scan_file_filters_extensions_but_allows_makefile(self) -> None:
+        """Non-source text files are skipped while extensionless Makefiles are still scanned."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "notes.txt"
+            notes.write_text("_WIN32\n", encoding="utf-8")
+            makefile = root / "Makefile"
+            makefile.write_text("MAKE := mingw32-make\n", encoding="utf-8")
+            with mock.patch.object(pi, "ROOT", root):
+                self.assertIsNone(pi.scan_file(notes))
+                rec = pi.scan_file(makefile)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["path"], "Makefile")
+        self.assertEqual(rec["area"], "TOOLS")
+        self.assertEqual(rec["class"], "BUILD_TOOL_ONLY")
+        self.assertTrue(any(h["label"] == "msys_mingw" for h in rec["hits"]))
+
+    def test_scan_file_returns_none_for_missing_file(self) -> None:
+        """A tracked path missing on disk must be skipped cleanly rather than crashing the inventory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.c"
+            self.assertIsNone(pi.scan_file(missing))
+
+    def test_scan_file_handles_paths_outside_root(self) -> None:
+        """Direct callers passing a file outside ROOT still receive a normalized record without ValueError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "probe.c"
+            outside.write_text("#ifdef _WIN32\n#endif\n", encoding="utf-8")
+            rec = pi.scan_file(outside)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertNotIn("\\", rec["path"])
+        self.assertTrue(rec["path"].endswith("/probe.c"))
+
+    def test_scan_file_deduplicates_repeated_label_on_same_line(self) -> None:
+        """Repeated matches of the same pattern on one line produce a single inventory entry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "tools" / "dup.c"
+            src.parent.mkdir()
+            src.write_text("#if defined(_WIN32) || defined(_WIN32)\n#endif\n", encoding="utf-8")
+            with mock.patch.object(pi, "ROOT", root):
+                rec = pi.scan_file(src)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(len(rec["hits"]), 1)
+        self.assertEqual(rec["hits"][0]["label"], "win32_define")
+
 
 class ScanTests(unittest.TestCase):
     def test_scan_reads_only_tracked_files(self) -> None:
@@ -126,6 +251,82 @@ class ScanTests(unittest.TestCase):
         a = json.dumps(pi.scan(), sort_keys=True)
         b = json.dumps(pi.scan(), sort_keys=True)
         self.assertEqual(a, b)
+
+    def test_tracked_files_includes_nk_ps1(self) -> None:
+        """Top-level nk.ps1 must be part of the tracked scan scope so manager hits are inventoried."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "nk.ps1").write_text('Write-Host "ok"\n', encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "nk.ps1"], check=True)
+            with mock.patch.object(pi, "ROOT", root):
+                tracked = [p.relative_to(root).as_posix() for p in pi.tracked_files()]
+                scanned = pi.scan()
+        self.assertEqual(tracked, ["nk.ps1"])
+        self.assertEqual(len(scanned), 1)
+        self.assertEqual(scanned[0]["class"], "manager")
+
+    def test_scan_maps_unclassified_to_other_and_sorts_by_path(self) -> None:
+        """Unclassified areas must report as class 'other' and scan output must be path-sorted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            area = root / "src" / "newarea"
+            area.mkdir(parents=True)
+            z_file = area / "z.c"
+            a_file = area / "a.c"
+            z_file.write_text("#ifdef _WIN32\n#endif\n", encoding="utf-8")
+            a_file.write_text("#ifdef _WIN32\n#endif\n", encoding="utf-8")
+            with mock.patch.object(pi, "ROOT", root), mock.patch.object(
+                pi, "tracked_files", return_value=[z_file, a_file]
+            ):
+                scanned = pi.scan()
+        self.assertEqual([r["path"] for r in scanned], ["src/newarea/a.c", "src/newarea/z.c"])
+        self.assertEqual([r["class"] for r in scanned], ["other", "other"])
+
+
+class MainCliTests(unittest.TestCase):
+    def test_main_writes_schema_counts_hit_total_and_trailing_newline(self) -> None:
+        """CLI must create missing output directories, report exact hit totals and schema, and end JSON with LF."""
+        fake_files = [
+            {
+                "path": "src/rt/ge.c",
+                "area": "CORE",
+                "class": "semantic_core",
+                "hits": [
+                    {"line": 1, "label": "win32_define", "text": "#ifdef _WIN32"},
+                    {"line": 2, "label": "sleep", "text": "Sleep(1);"},
+                ],
+            },
+            {
+                "path": "src/rt/gui.c",
+                "area": "BACKEND",
+                "class": "backend",
+                "hits": [
+                    {"line": 3, "label": "hwnd", "text": "HWND w;"},
+                ],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "nested" / "dir" / "inventory.json"
+            buf = io.StringIO()
+            with mock.patch.object(pi, "scan", return_value=fake_files), contextlib.redirect_stdout(buf):
+                rc = pi.main(["--out", str(out_path)])
+            raw = out_path.read_bytes()
+        self.assertEqual(rc, 0)
+        self.assertTrue(raw.endswith(b"\n"))
+        self.assertNotIn(b"\r\n", raw)
+        doc = json.loads(raw.decode("ascii"))
+        self.assertEqual(doc["schema"], pi.SCHEMA)
+        self.assertEqual(doc["hit_total"], 3)
+        self.assertEqual(doc["counts"], {
+            "semantic_core": 1,
+            "backend": 1,
+            "build": 0,
+            "tests": 0,
+            "manager": 0,
+            "other": 0,
+        })
+        self.assertEqual(doc["files"], fake_files)
 
 
 if __name__ == "__main__":
