@@ -8,7 +8,10 @@ the two showcase demos without a screen. To play a game you own, start with
 
 ## Prerequisites
 
-Everything a new Windows machine needs, in one list. The versions are floors; the
+**Using the release ZIP?** It carries the build tools, so you need only item 1 and item 7 of this list. Go to
+[Install, update and uninstall](#install-update-and-uninstall-windows).
+
+Everything a new Windows machine needs to build from source, in one list. The versions are floors; the
 [supported baseline](#supported-development-baseline) says what is tested.
 
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
@@ -57,38 +60,24 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
 
 - **Memory.** Building a game is the heavy part. The translated game code is compiled in
   parts of about 4 MB of C each, and one compiler process peaked at about 530 MB on such a
-  part. BUILD PACKAGE budgets 200 bytes of memory for each byte of C in a part, at least
-  768 MB (a 4 MB part gets 768 MB), keeps 2 GB of the available memory free for everything
-  else, and runs one compile job for each further 768 MB. With 4.2 GB available it runs
-  two jobs, with 5 GB four and with 7 GB six, so an 8 GB PC compiles several parts at once
-  depending on what else is running. A part larger than the usual size is budgeted at 256
-  bytes per byte, so a build that contains one runs fewer jobs. If less than 2.75 GB is
-  available, one job runs and the compiler may fail when memory runs out. If Windows gives
-  no memory reading, the build runs two jobs (one on a PC with a single processor). The
-  figures are in GB as Windows reports them (1024 x 1024 x 1024 bytes). The compiler is the
-  measured limit; the other build steps and the final link are not measured separately.
-  Playing a built game needs far less.
-- **Disk space.** Each game keeps three things in the player's data folder: its imported disc
-  image (about 1.4 GB for Hot Shots Tennis), the built game (about 470 MB) and the build cache
-  (about 400 MB). If the player downloads the build tools, they add a 102 MB download, and
-  more once unpacked.
+  part. With a positive chunk target, the planner budgets 200 bytes of memory per target byte per job,
+  clamped to 768 MiB–3 GiB. When the largest generated unit exceeds 125% of that target, the compile
+  estimate can rise to 256 bytes per byte of that unit. Without a job override, the planner subtracts
+  a 2 GiB reserve from available memory when sizing the job count. With at least six logical CPUs and
+  a 768 MiB estimate per job, Balanced selects two jobs at 4.2 GiB available, four at 5 GiB and six at 7 GiB.
+  Below 2.75 GiB available, even a 768 MiB job exceeds the budget beside the reserve, and the compiler may run
+  out of memory. Playing a built game needs far less.
+- **Disk space.** The player reads an uncompressed ISO from the path you picked. Expanded and converted
+  disc images, built games, build caches and downloaded tools use space in the player data folder.
 - **SSD.** Builds read and write thousands of small files, so a hard disk makes them much
   slower. Keep the player's data folder on an SSD if you can.
-- **Processor.** Settings > Build tools and cache > Build speed sets how much of the PC a
-  build takes. Balanced, the default, runs up to eight compile jobs at a time, one per logical
-  processor, as far as memory allows. Background runs at most two, with the whole build at low
-  priority, so a game you play meanwhile stays smooth and the build takes longer. Fastest runs
-  one per logical processor, as far as memory allows. No speed runs more jobs than the free
-  memory allows. The build screen names the speed, the job count and what limited it, and counts
-  the parts as they finish; the build log names them too. When free memory, a single processor
-  or `NK_PACKAGE_JOBS` limits it to one job, the build screen says so and warns that the build will
-  take longer. If Windows gives no memory reading, every speed runs two jobs (one on a PC with a
-  single processor). If the PC does not report its processor count, every speed runs one job
-  and the build screen says nothing about processors. A first build takes several minutes. To
-  choose the job count yourself, set the `NK_PACKAGE_JOBS` environment variable to a number from
-  1 to 8 before starting the player: it replaces the speed's job count (a Background build stays
-  at low priority), and the build log and screen say so. `nk_cli.py build-package` takes the
-  same speeds as `--build-speed`.
+- **Processor.** Settings > Build tools and cache > Build speed helps size the compile job count. With known
+  memory and CPU counts and no job override, Balanced, the default, caps the plan at eight jobs, Background at two,
+  and Fastest uses the CPU and memory limits alone. Background also requests low priority. The planner selects at least one
+  job even if none fit beside the memory reserve. Without a memory reading it selects two jobs, or one if
+  the logical CPU count is one or unknown. An unknown CPU count gives one job even when memory is known.
+  Set `NK_PACKAGE_JOBS` before starting the player to override those job limits. The planner clamps an integer
+  override to 1–8. `nk_cli.py build-package` accepts the same speeds with `--build-speed`.
 - **Enhanced options page.** The shared Graphics preset and Play mode stay above six tabs: Picture, Motion, Sound,
   Controls, On-screen and Advanced. The same tabs appear on the library and each game's Enhanced options page. Each
   option is one row with all of its values. Up and Down move from row to row, Left and Right change the focused
@@ -217,11 +206,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   recording keeps the game's copy. The sound plays 1.6 ms later, and the limiter runs on every sound the game
   plays. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1022-unclipped-sas-mixes-through-a-true-peak-limiter-peaklimit).
-- **Where your data lives.** Imported discs, built games, saves and settings are in the per-user data
-  folder (`%LOCALAPPDATA%\Nakagawa\data`, [below](#2-supply-local-game-inputs)), never inside the unpacked
-  release. An update unpacks into a new folder and leaves the data folder alone, so deleting an old release
-  folder deletes no games or saves. A fresh install keeps its settings, data and saves in one `Nakagawa`
-  folder: `%LOCALAPPDATA%\Nakagawa` on Windows, `$XDG_DATA_HOME/Nakagawa` (else
+- **Where your data lives.** By default, expanded and converted discs and built games are in the per-user data folder
+  (`%LOCALAPPDATA%\Nakagawa\data` on Windows), with saves and settings in sibling folders. An update unpacks into
+  a new folder and leaves these folders alone. If you use [portable mode](#portable-mode-portabletxt), follow the
+  copy and verification steps there before removing the old release. A fresh install keeps its settings, data and saves
+  in one `Nakagawa` folder: `%LOCALAPPDATA%\Nakagawa` on Windows, `$XDG_DATA_HOME/Nakagawa` (else
   `~/.local/share/Nakagawa`) on Linux, and `~/Library/Application Support/Nakagawa` on macOS. Linux keeps
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
@@ -318,8 +307,7 @@ Two known limits:
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
-carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.3 is the ZIP only, and the installer
-is planned for v0.1.0. The unpacked folder, or the installed
+carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. The unpacked folder, or the installed
 program, holds nothing you create, so installing and removing it never touches your games or saves.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
@@ -369,29 +357,32 @@ rather than silently overwritten unless explicitly replaced, and every written p
 picture cannot be written after the list changed, the list is put back and the failure is named; if the list cannot be
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
-**Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy of the development version (`main`), **CHECK FOR UPDATES** only looks for a newer release; downloading its ZIP and installing it are two more clicks. Installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
-one. Your data is in the per-user folders below, so the new version finds it. Delete the old folder when you
+**Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, **CHECK FOR UPDATES** only looks for a newer release. A build that carries an update-signing key ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)) can then download its ZIP and install it, two more clicks; installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
+one. No release and no build of `main` carries that key yet, so the player says it doesn't download updates itself and links to the release page: unpack the new ZIP into a new folder yourself. Your data is in the per-user folders below, so the new version finds it. Delete the old folder when you
 are done with it.
 
 **Uninstall the program.**
 
-- A ZIP you unpacked: close the player and delete its folder. Nothing was written anywhere else, except any
-  shortcut you made yourself.
+- A ZIP you unpacked: close the player and delete its folder to remove the program. For portable mode, move or
+  copy the data folder out first if you want to keep it. Per-user data and shortcuts outside the ZIP's folder stay in place.
 - A folder made by `tools/stage_install.py --dest`: run
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
-  `bin\`, `source\`, the icon, the install marker and the shortcuts and desktop entries it recorded, and it
-  skips any recorded path it would not have written itself. It never reads or deletes the per-user folders,
-  and a file you added to the install folder stays.
-- Portable mode ([below](#portable-mode-portabletxt)): the `data` folder beside the executable is your data. The
-  uninstall keeps `bin\data` and `bin\portable.txt`; delete the folder yourself when you want it gone.
+  managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
+  record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
+  with a portable marker, the uninstaller keeps `data` and `portable.txt`. It also keeps entries with those
+  names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
+  without regard to letter case. On Linux the names must match exactly. The install marker stays when any
+  portable entries are kept.
 
-**What stays after an uninstall, and how to remove it.** Everything the player writes is under
-`%LOCALAPPDATA%\Nakagawa` (or the `data` folder in portable mode, or the folder given with `--user-data-root`):
+**What stays after an uninstall, and how to remove it.** The table shows the default Windows layout under
+`%LOCALAPPDATA%\Nakagawa`. In portable mode or with `--user-data-root`, the chosen folder is the data root
+itself, with `cache`, `saves`, `config` and `logs` inside it. In every layout, **Settings > Build tools and cache**
+can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 
 | Folder | Holds | To remove it |
 | --- | --- | --- |
-| `data/` | the library, built games and their build cache, imported discs and decrypted files (`titles\<DISC_ID>`, `discs\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
-| `cache/` | the platform cache folder | **Settings > Build tools and cache** deletes the shared library cache; or delete the folder |
+| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
+| `cache/` | the platform cache folder | Close the player and delete the folder |
 | `saves/` | each game's Memory Stick folder | **Remove from library** keeps it unless you tick the saves (it backs them up first); otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
@@ -399,6 +390,10 @@ are done with it.
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+
+**Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
+real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
+card, keep a backup of your PSP's saves on your PC.
 
 ## Wine and Proton
 
@@ -547,7 +542,11 @@ python tools/nk_doctor.py --scope build
 ```
 
 For the Vulkan SDK, discovery is explicit and fail-closed: `-VulkanSdk` wins first, then
-`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. A usable
+`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. With none
+of those, the MSYS2 UCRT64 `vulkan-headers` and `vulkan-loader` packages of
+[section 1](#1-install-the-core-toolchain) are used, from the first usable prefix among a `ucrt64\bin`
+already on `PATH`, `MSYS_PATH` and `C:\msys64\ucrt64`. An explicit path or `VULKAN_SDK` that is not
+usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
@@ -610,7 +609,8 @@ developer's machine layout. The conventions in force are:
 - `C:\msys64\ucrt64\bin` — the MSYS2 UCRT64 install root used above. Tools accept
   an explicit location first (`-MsysPath`, `MSYS_PATH`, or a `gcc` already on
   `PATH`) and otherwise assume this default install.
-- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`.
+- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`; the
+  MSYS2 UCRT64 prefix above is tried after it.
 - `C:\Windows` — the Windows system directory, used only when `WINDIR` is unset
   (system font discovery).
 
@@ -698,8 +698,10 @@ For automated or pre-loaded runs that require installed game data:
   `memstick/PSP/SAVEDATA/<game><save>/` tree.
 - Ordinary guest `sceIoOpen("ms0:...")` calls and utility savedata share one
   canonical host Memory Stick root (`SR_MEMSTICK`, default `memstick/`) and
-  one path resolver. Title-specific cached assets and save identities are
-  private inputs; this public guide deliberately does not enumerate them.
+  one path resolver. Point `SR_MEMSTICK` at a folder on the computer, never at
+  a real Memory Stick, an SD card or a network drive. Title-specific cached
+  assets and save identities are private inputs; this public guide
+  deliberately does not enumerate them.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified
   root, but write/create never creates under `fs/`.
@@ -756,7 +758,7 @@ Git history.
 ### Per-title decrypted input folder (standalone player and CLI)
 
 For the standalone player (`nakagawa_player.exe`) and `tools/nk_cli.py`:
-When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (the command-line tools decrypt nothing themselves):
+When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (those two decrypt nothing themselves). `nk_cli bringup --decrypt-with-disc-check` runs the same disc check first, with the same engine and the same refusals, into that folder of the data folder the bring-up builds into; a file the check refuses is named and stays encrypted:
 
 ```text
 <user data>/titles/<DISC_ID>/decrypted/
@@ -847,15 +849,19 @@ For titles requiring a title manifest overlay, place the manifest JSON files in:
 └── <manifest_name>.json
 ```
 
-On start-up, `nakagawa_player.exe` automatically scans `<user data>/manifests` and loads every `*.json` file as an overlay in alphabetical filename order (via `nk_title_manifest_load_overlay_dir`, capped at `NK_MANIFEST_MAX_OVERLAYS` = 8). Any malformed or skipped files are reported to stderr.
+At startup, `nakagawa_player.exe` scans `<user data>/manifests` in filename order and loads up to eight valid overlays.
+The player matches the `.json` extension case-insensitively.
+The stderr report can truncate or omit diagnostics when its buffer fills.
 
-Similarly, `python tools/nk_cli.py build-package` searches `assets/titles` first and then `<user data>/manifests`, resolving title manifests identically to the native player so user-configured titles build without command-line overlay arguments.
+For non-experimental library entries, `python tools/nk_cli.py build-package` searches for `*.json` in
+`assets/titles` before `<user data>/manifests`, with no eight-overlay cap. Use lowercase `.json` so both tools
+can find the file on case-sensitive systems. Experimental entries require the manifest from their saved profile.
 
 ### Windows installer (`Setup.exe`)
 
 A release can also carry `nakagawa-recomp-<version>-windows-x64-setup.exe`
 ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)), a per-user installer with the same files as the
-ZIP. v0.0.3 does not carry it: the installer is planned for v0.1.0. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
+ZIP. v0.0.3 and v0.0.4 do not carry it. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
 folder). It adds a Start-menu entry and, if you tick it, a Desktop one, both with the player's taskbar identity, and
 an entry under Apps & features. It makes no network call.
 
@@ -881,8 +887,8 @@ an entry under Apps & features. It makes no network call.
 
 ### Portable mode (`portable.txt`)
 
-By default every per-user folder lives under the per-user data root (on Windows,
-`%LOCALAPPDATA%\Nakagawa\data`). To keep the library, saves, settings, logs, cache and downloads
+By default on Windows, `config`, `saves`, `cache` and `logs` are siblings of `data` under
+`%LOCALAPPDATA%\Nakagawa`. To keep the library, saves, settings, logs, cache and downloads
 beside the program instead, for a USB stick, a handheld PC or two versions that must not share
 settings, create an empty file named `portable.txt` in the same folder as `nakagawa_player.exe`.
 
@@ -899,8 +905,12 @@ settings, create an empty file named `portable.txt` in the same folder as `nakag
   `portable.txt` to go back to the per-user root; the two data folders are separate and neither is
   moved or deleted.
 - **About** shows the data folder in use and says when it is the portable one.
-- Updating: unpack the new version, then copy `portable.txt` and the `data` folder beside the new
-  program. Nakagawa does not move or delete the old folder.
+- When updating, unpack the new version and copy `portable.txt` and `data` beside the new program.
+  The copied library can still point into the old install. Re-add affected images from the paths you plan to
+  keep. If re-adding a supported disc preserves its old staging path, run
+  `nakagawa_player.exe --stage-only --iso="<retained image>" --user-data-root="<new data root>"` from the new
+  install and check that the printed `STAGED_ROOT` is under the new data folder. Keep the old install until you
+  verify that both disc images and staged inputs resolve outside it.
 
 ### Start a game from another launcher
 
@@ -912,22 +922,29 @@ for supported contracts and how changes are announced.
 - **Program:** `bin\nakagawa_player.exe` inside the unpacked release ZIP
   (`nakagawa-recomp-<version>-windows-x64.zip`).
 - **A game already in your library:** `nakagawa_player.exe --launch-title=<disc ID>`, for example
-  `--launch-title=ULUS10041` (or `<disc ID>:<SHA-1>` to name one disc image). No launcher window opens; the player
-  waits for the game and passes its exit code on. **Add to Steam** writes this form for you.
-- **A disc image the front-end hands over:** `nakagawa_player.exe --iso=<path> --launch-now`. The player adds the
-  image to your library if it is not there and starts the game. Without `--launch-now` the launcher window opens
-  instead (`--stage` adds the image first; `--stage-only` adds it and exits).
+  `--launch-title=ULUS10041`. If several images share the disc ID, the player refuses a bare ID. The
+  `<disc ID>:<SHA-1>` form and **Add to Steam** both require the library entry's stored SHA-1 in that case.
+  The player runs without opening its library window and waits for any game it starts.
+- **A disc image the front-end hands over:** use `nakagawa_player.exe --iso=<path> --launch-now` to stage and
+  launch a supported disc with a usable runtime. This route refuses experimental discs. For supported discs,
+  `--stage` opens the staging wizard and `--stage-only` runs staging and exits.
 - **Spaces in a path:** quote the whole path in the front-end's template, as in `--iso "<path>"` or
   `"--iso=<path>"`. Every option that takes a value accepts `--name=value` or `--name value`, so either
   spelling works; a value cannot itself start with `--`.
-- **Nothing is ignored.** An unknown option, a game path without `--iso`, an option missing its value, or a value
-  given to a switch is refused: the player names the problem on standard error (and in `player-output.txt` in the
-  logs folder when it has no console), shows no window and exits with code 2. `nakagawa_player.exe --help` lists
-  the options and `--version` prints `Nakagawa Recomp v<version> (commit <hash>)` on one line and exits 0.
+- **Nothing is ignored in silence.** An option missing its value, or a value given to a switch, is refused: the
+  player names the problem on standard error (and in `player-output.txt` in the logs folder when it has no
+  console), shows no window and exits with code 2. An unknown option or a game path without `--iso` is refused the
+  same way beside an option that runs without the launcher window (`--launch-now`, `--launch-title`,
+  `--launch-index`, `--stage-only`, `--prepare`, `--expect-disc`, `--screenshot`, the `--headless-*` options,
+  `--help` and `--version`), so a front-end template with a typo fails loudly. Otherwise, as when a disc image is
+  dragged onto `nakagawa_player.exe` or opened with it, the launcher opens and its library names what it ignored
+  (a path by its file name only), and so does the log; add the game with `O` or by dropping it on the window.
+  `nakagawa_player.exe --help` lists the options and `--version` prints
+  `Nakagawa Recomp v<version> (commit <hash>)` on one line and exits 0.
 - **Where the data lives:** per user by default (`%LOCALAPPDATA%\Nakagawa\data`). An empty `portable.txt` beside
   `nakagawa_player.exe` (see Portable mode above; Quiver can add one from its Manage menu) moves it to
   `<program folder>\data`, and `--user-data-root=<folder>` wins over both. A launcher that backs up saves reads
-  them from the saves folder inside that data root.
+  them from `%LOCALAPPDATA%\Nakagawa\saves` by default, or from `saves` inside the portable or explicit data root.
 - **One launcher per data folder.** If Nakagawa Recomp is already open on the same data folder, a second start
   brings that window forward, starts nothing, says so on standard error and exits with code 0. Runs with
   `--screenshot`, `--view`, `--stage-only`, `--headless-launch` and the test harness
@@ -1008,31 +1025,47 @@ Fonts must come only from your own device. The project provides no download link
 
 The fonts are optional. Without them, games still run, and their text uses the project's own open fonts, which look different from the PSP's.
 
-The font files live in the PSP's system storage, `flash0:/font/`. They are plain files, not encrypted, but the PSP's official firmware doesn't show its system storage to a PC: on a PSP with official firmware only, there is no way to copy them yet. A PSP with custom firmware can show it as a read-only USB drive. These steps are for ARK (ARK-4 or ARK-5); the PSP only reads, and nothing on it changes:
+The font files live in the PSP's system storage, `flash0:/font/`. They are plain files, not encrypted, but the PSP's official firmware doesn't show its system storage to a PC: on a PSP with official firmware only, there is no way to copy them yet. With custom firmware there are three ways. Use the first one that works for you; they are listed safest first:
+
+1. **A folder you copied before.** If your PSP's `font` folder is already on your PC, open **Settings**, then **PSP FONTS** in the player, choose **CHOOSE FONT FILES** and pick its `.pgf` files. The PSP isn't needed at all.
+2. **Nakagawa Font Copy** ([below](#nakagawa-font-copy)). A small PSP app copies the fonts to your Memory Stick, and **GET FONTS FROM MY PSP** in the player imports them from there. The PC only sees your Memory Stick, never the PSP's system storage.
+3. **The PSP's system storage as a USB drive** ([below](#the-psps-system-storage-as-a-usb-drive)). Use it only when you can't use the first two.
+
+##### Nakagawa Font Copy
+
+Nakagawa Font Copy is a small PSP app built from this project's source in `src/psp_companion/` (#737). It reads the PSP's font files, decrypts nothing and changes nothing on the PSP. It writes only to its own folder, `NAKAGAWA/fonts`, on the Memory Stick, or on a PSP Go's internal storage when you start it from there.
+
+Before you connect the PSP by USB for any step below, make sure your firmware's USB device setting (if it has one) is on **Memory Stick**.
+
+1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
+2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
+3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive. If the drive shows folders such as `font`, `kd` and `vsh` instead of `PSP`, it is the PSP's system storage, not the Memory Stick: don't change anything on it. Eject it, press **O** on the PSP, and set the USB device setting back to **Memory Stick**.
+4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
+5. When the import is done, eject the drive on the PC (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then press **O** on the PSP to end the USB connection.
+
+The app only lists `flash0:/font` and opens its files read-only. If the PSP does not let it list the folder, it opens the eighteen firmware font files (`jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` to `ltn15.pgf`) by name instead. Its build pins the file calls it may make, so no remove, rename or file-control call can be in it. The copy code is the hardware oracle's `font-files` case ([`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md)), and `tools/test_psp_oracle.py` checks which files the app selects and that it writes only inside its folder.
+
+##### The PSP's system storage as a USB drive
+
+Some custom firmware can show the PSP's system storage to the PC as a USB drive.
+
+> [!WARNING]
+> The system storage holds the files your PSP needs to start. If anything on that drive is changed, the PSP may not start again. Use this route only if your firmware's menu has a read-only option for USB, and turn it on. If it has none, use [Nakagawa Font Copy](#nakagawa-font-copy) instead. Only copy from the drive: never move, rename, delete or add anything on it. If Windows offers to scan, fix or format the drive, choose **Cancel** or **Continue without scanning**.
+
+These steps are for ARK (ARK-4 or ARK-5), whose menu has a **USB Read-Only** setting:
 
 1. On the PSP, open **Settings > Custom Firmware Settings**.
-2. Set **USB Device** to **Flash 0**, and **USB Read-Only** to **On**.
-3. Connect the PSP to your PC with a USB cable, then open **Settings > USB Connection** and press **X**. A new drive appears on the PC. It holds the PSP's system files (folders such as `font`, `kd` and `vsh`), not your Memory Stick. If it shows your Memory Stick's folders (`PSP`, `ISO`) instead, end the connection and check step 2 again.
-4. On the PC, copy the drive's `font` folder to a folder of your own, for example `Documents\PSP fonts`. Copy only: don't delete, rename or add anything on that drive.
-5. On the PSP, press **O** to end the USB connection. In **Custom Firmware Settings**, set **USB Device** back to **Memory Stick**.
-6. In the player, open **Settings**, then **PSP FONTS**, choose **CHOOSE FONT FILES**, and pick the `.pgf` files in the folder you copied. The page then says how many fonts it imported and lists where each font comes from. You can also skip step 4: while the PSP's drive is still connected, choose **GET FONTS FROM MY PSP**, and the player finds the drive and imports its `font` folder itself.
+2. Set **USB Read-Only** to **On**, then set **USB Device** to **Flash 0**. Don't skip the read-only setting. If your menu has no **USB Read-Only** setting, leave **USB Device** on **Memory Stick** and use [Nakagawa Font Copy](#nakagawa-font-copy) instead.
+3. Connect the PSP to your PC with a USB cable, then open **Settings > USB Connection** and press **X**. A new drive appears on the PC. It holds the PSP's system files (folders such as `font`, `kd` and `vsh`), not your Memory Stick. If it shows your Memory Stick's folders (`PSP`, `ISO`) instead, end the connection and check step 2 again. If Windows offers to scan, fix or format the drive, choose **Cancel** or **Continue without scanning**.
+4. Copy the fonts in one of two ways. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the drive and imports its `font` folder itself, only reading it. Or, on the PC, copy the drive's `font` folder to a folder of your own, for example `Documents\PSP fonts`. Copy, never move: don't delete, rename or add anything on that drive.
+5. On the PC, eject the drive (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then, on the PSP, press **O** to end the USB connection. In **Custom Firmware Settings**, set **USB Device** back to **Memory Stick**.
+6. If you copied the folder in step 4, open **Settings**, then **PSP FONTS** in the player, choose **CHOOSE FONT FILES**, and pick the `.pgf` files in the folder you copied. The page then says how many fonts it imported and lists where each font comes from.
 
-On PRO or LME custom firmware, the VSH menu (press **SELECT** in the XMB) has the same **USB DEVICE** setting: choose **Flash 0**, then follow steps 3 to 6, setting it back to **Memory Stick** afterwards.
+On PRO or LME custom firmware, open the VSH menu (press **SELECT** in the XMB) and look for a read-only option for USB before you change anything. If it has none, leave **USB DEVICE** on **Memory Stick** and use [Nakagawa Font Copy](#nakagawa-font-copy) instead. If it has one, turn it on, set **USB DEVICE** to **Flash 0**, and follow steps 3 to 6 above: copy only, eject the drive, end the USB connection, and set **USB DEVICE** back to **Memory Stick**.
 
 If no drive appears at all, a plugin that uses the USB port, such as PSPLink, is probably running. Turn it off in **Settings > Plugins**, restart the PSP, check step 2 again (after a restart **USB Device** can be back on **Memory Stick**), and repeat from step 3. Turn the plugin back on when you're done.
 
 You can copy the whole `font` folder. The import reads only the `.pgf` files in it: `gb3s1518.bwfon` and `imagefont.bin` are not read, and `arib.pgf` is listed as refused because no game font slot uses it. The sixteen Latin fonts (`ltn0.pgf` to `ltn15.pgf`), the Japanese font `jpn0.pgf` and the Korean font `kr0.pgf` are all used exactly, so all 18 game font slots come from your own PSP ([#1536](https://github.com/Jstar269/nakagawa-recomp/pull/1536)). If you imported fonts with an older build, import them again to pick up the Japanese and Korean ones.
-
-##### Without a Flash 0 USB setting: Nakagawa Font Copy
-
-If your custom firmware has no Flash 0 USB setting, use Nakagawa Font Copy, a small PSP app built from this project's source in `src/psp_companion/` (#737). It reads the PSP's font files, decrypts nothing and changes nothing on the PSP. It writes only to its own folder, `NAKAGAWA/fonts`, on the Memory Stick, or on a PSP Go's internal storage when you start it from there.
-
-1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
-2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
-3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive.
-4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
-
-The app only lists `flash0:/font` and opens its files read-only. If the PSP does not let it list the folder, it opens the eighteen firmware font files (`jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` to `ltn15.pgf`) by name instead. Its build pins the file calls it may make, so no remove, rename or file-control call can be in it. The copy code is the hardware oracle's `font-files` case ([`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md)), and `tools/test_psp_oracle.py` checks which files the app selects and that it writes only inside its folder.
 
 #### Importing fonts
 
@@ -1232,11 +1265,9 @@ captures for duration-limited runs; `0` disables periodic dumps.
 When `SR_FPS_CAP` is unset or `native`, the runtime caps host presentation to the PSP's
 60000/1001 Hz display scanout, so repeated guest framebuffer submissions within one
 scanout do no extra GPU/WSI work. The scheduler and PSP vblank continue at that rate,
-and scenes below the cap are not delayed. The launchers use the same scanout pacing by
-default: the native player and `nk_launch`, `python tools/nk_cli.py launch` and
-`tools/nk_core/launcher.py` export `SR_FPS_CAP=native`. Set `SR_FPS_CAP=0` for
-uncapped diagnostics or A/B measurement; a positive value selects that explicit host
-presentation cap.
+and scenes below the cap are not delayed. `python tools/nk_cli.py launch` prints its planned cap and defaults
+to `native`. Set `SR_FPS_CAP=0` for uncapped diagnostics or A/B measurement. A positive integer selects a host
+presentation cap in frames per second. The runtime caps values above 240 at 240.
 
 Output slots sit one cap period apart on the host clock, and a submission takes the slot
 nearest to it: one that arrives up to half a period early is still presented. A guest that
@@ -1344,8 +1375,41 @@ Online and developer options > **Cheat database** fills it in either of two ways
   checks it the same way without a download pin.
 
 Any downloaded or imported database that contains an enabled code is refused by name
-(`CHEAT_DB_NOT_A_DATABASE`). Turning a code on later means changing its `_C0` to `_C1` in
-the file, or copying the game's section into its own `<DISC_ID>.ini` and editing that.
+(`CHEAT_DB_NOT_A_DATABASE`). Every code in a database starts off; the
+[Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+
+#### The Cheats panel
+
+**Cheats** on a game's page lists the cheats a start would read for that game, from its own
+`<DISC_ID>.ini` or, without one, from its section of the database, four to a page. Each cheat
+shows On or Off and has **Turn on** or **Turn off**. A cheat that cannot run says so and gives
+the reason with the file's line (an unsupported code type, for example); its **Turn on** is off,
+so it is never applied in part. The panel's own **Cheats: On / Off** is the same setting as the
+one in Settings, and a line says what a start will apply: nothing while the setting is off, or
+how many cheats while it is on. A change applies the next time the game starts.
+
+What you choose is remembered for that game in a small text file beside the cheat files, and
+your cheat file is never rewritten:
+
+```text
+<user data>/cheats/<DISC_ID>.choices      for example  <user data>/cheats/ULUS12345.choices
+```
+
+- Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
+  and `_C1` decide, as described under **The file** below.
+- Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
+  choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
+  new cheat and starts off. Delete the file to go back to the cheat file's own `_C` lines.
+- The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
+  choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
+  rather than guess which were on; the panel says so and saves new choices at your next change.
+- A package built before the panel existed would ignore your choices, so the launcher refuses to
+  start it with cheats on and choices saved, and says to rebuild the package.
+- `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
+
+The panel checks each cheat for a PSP's memory layout. Two refusals are known only to a running
+game and appear in its window's marker and its log, not in the panel: a write into code the
+recompiler translated, and an address in a game whose image is not where a PSP has it.
 
 **Turning them on.** Either of:
 
@@ -1354,9 +1418,10 @@ the file, or copying the game's section into its own `<DISC_ID>.ini` and editing
 - `nakagawa_player --cheats`, for that session only, or `nakagawa_player --cheats-file=<path>`
   to read one file you name instead of the game's own (the file must exist). Neither is saved.
 
-The launcher then starts the game with `SR_CHEATS=1` and `SR_CHEATS_FILE=<the file>`. It
-exports both for every game it starts (`SR_CHEATS=0` and an empty file name while cheats are off),
-so a value left in your environment never turns cheats on. With cheats off the runtime opens no
+The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>` and
+`SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
+game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
+environment never turns cheats on. With cheats off the runtime opens no
 cheat file and writes nothing.
 
 **The file.**
@@ -1374,8 +1439,9 @@ _L 0x10001238 0x00000063
 no `_S` line is for the game it is read for, and cheats under another disc's `_S` are counted
 and left out). `_G` is the game's name and is not read. `_C0` starts a cheat that is off and
 `_C1` one that is on; each `_L` line under it is one code line of two hexadecimal words. `//`
-and `#` start a comment. To turn a cheat on or off, change its `_C0` or `_C1` and start the
-game again. A `_C0` or `_C1` line with no name after it starts no cheat, as in PPSSPP: the log
+and `#` start a comment. To turn a cheat on or off, use the [Cheats panel](#the-cheats-panel),
+or change its `_C0` or `_C1` (which decides while the panel has saved no choices for the game)
+and start the game again. A `_C0` or `_C1` line with no name after it starts no cheat, as in PPSSPP: the log
 notes it, and the `_L` lines after it stay with the cheat before it.
 
 **While a cheat is on** the game's window shows a marker at its top left, `Cheats on: 2`, or
@@ -1562,7 +1628,7 @@ its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → About & Licenses** then lists the
+PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
 touches `prereqs/`.
 
@@ -1609,8 +1675,13 @@ install with `MANIFEST_INVALID`; an absolute path, a `..` part, a colon (a
 drive-relative `a/D:x.dll` or a data stream), a character Windows refuses
 (`<>"|?*` or a control character), a trailing dot or space, or a device name
 such as `NUL` or `COM1.txt` stops it with `ARCHIVE_PATH_REJECTED`. A tar link
-whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`.
-Nothing is kept from a refused archive.
+whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`, and
+so does a link that points at itself, inside itself, its own folder or a folder
+above it (also through other links of the archive, checked before each link is
+made and again by following every link once all are made), a hard link to a
+folder, and a link with another member's name or with a member inside it (also
+where the path already exists, as a Windows 8.3 alias can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
+kept from a refused archive.
 
 Downloaded tools, verified archives, and extracted licence texts live under the
 current user's Nakagawa data folder in `prerequisites/`. **Settings → About &
@@ -1792,11 +1863,10 @@ or a build with no signing key gets no download from the player: the Updates pag
 page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.
-Your library, saves and settings stay in Nakagawa's data folders, outside the install folder, so the new
-version finds them. There are no retries and no background checks: a failure shows one "Couldn't Reach
-GitHub" card, and a failed check at start stays in the developer log. The release ZIP has no
-build-provenance attestation of its own yet; the signed checksum is what ties the download to the
-project.
+The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
+follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
+The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
+errors. Failures returned by the startup check worker go to the developer log.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
@@ -1833,17 +1903,19 @@ the allowlist test. Anything outside this checklist needs a maintainer decision.
 
 The build system provides scoped and explicit cleanup targets:
 
-- `mingw32-make clean`: removes all build outputs for the current target (`build/$(GAME_NAME)`).
+- `mingw32-make clean`: deletes `BUILD_DIR` (`build/$(GAME_NAME)` by default).
 - `mingw32-make clean-fixtures`: removes temporary smoke test, cosimulation, and oracle build artifacts (`build/production-smoke`, `build/cosim`, etc.).
 - `mingw32-make tidy` (or `distclean`): removes intermediate object files (`.o`, `.d`, profile manifests) and ephemeral build logs while preserving linked binaries (`.exe`, `.pdb`) for debugging.
-- `mingw32-make clean-all`: comprehensively removes all subdirectories under `build/` and ephemeral build logs under `logs/`.
+- `mingw32-make clean-all`: runs `clean` and `clean-fixtures`, empties `BUILD_ROOT` (`build/` by default),
+  and removes the named ephemeral build logs from `LOG_DIR` (`logs/` by default).
 
-These targets strictly operate within `build/` and transient log paths, never deleting protected directories (`place_game_here/`, `memstick/`, `keys/`, `oracle/`, `assets/`, `tests/fixtures/`, `docs/`, `src/`, `tools/`).
+With the defaults, these targets remove build outputs under `build/` and named transient logs under `logs/`.
+Before running cleanup with overrides, check that `BUILD_DIR` and `BUILD_ROOT` point to disposable build outputs
+and `LOG_DIR` points to the intended log directory.
 
-Two variables relocate everything these targets touch. `BUILD_ROOT` (default `build`) holds the
-default per-title `BUILD_DIR` (`$(BUILD_ROOT)/$(GAME_NAME)`), the shared fixture trees
-`clean-fixtures` removes, and the SDL3 discovery cache; `clean-all` empties it. `LOG_DIR` (default
-`logs`) holds the ephemeral logs `distclean` and `clean-all` remove; every other log there is kept.
+`BUILD_ROOT` (default `build`) holds the default per-title `BUILD_DIR` (`$(BUILD_ROOT)/$(GAME_NAME)`),
+the shared fixture trees `clean-fixtures` removes, and the SDL3 discovery cache. `clean-all` empties it.
+`LOG_DIR` (default `logs`) holds the ephemeral logs `distclean` and `clean-all` remove; every other log there is kept.
 For example, `mingw32-make clean-all BUILD_ROOT=../scratch/build LOG_DIR=../scratch/logs` cleans
 only that scratch tree beside the checkout, which is how the Python suite exercises these targets
 without touching your real `build/` and `logs/`. An overridden `BUILD_ROOT` must be the checkout's
@@ -1915,7 +1987,11 @@ python -m pre_commit run --all-files
 `install` sets up both the commit and the push hook (`default_install_hook_types` in
 `.pre-commit-config.yaml`). The publication audit runs at both stages on purpose: the push stage
 audits the index, not each pushed commit, and a pushed branch is public, so only the commit stage
-checks every commit before it can leave the machine.
+checks every commit before it can leave the machine. A file the branch adds that the maintainer has
+not admitted yet gets an `ADMISSION_PENDING` warning there, not a failure. The two publication hooks
+run verbose, so pre-commit prints their output on every run, the warning included. The hosted
+**Hygiene and security** job runs the same hooks without this relief and fails such a file until the
+admission ([Pushing before admission](PUBLICATION_READINESS.md#pushing-before-admission)).
 
 Invoked as `python -m pre_commit` rather than the bare `pre-commit` console script: pip
 installs that script into a user `Scripts/` directory that is frequently absent from `PATH` on

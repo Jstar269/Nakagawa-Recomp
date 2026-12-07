@@ -64,8 +64,13 @@
 #include <sys/stat.h>
 #include <windows.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -1420,6 +1425,30 @@ static void test_import_expecting_a_disc(void) {
         write_bytes(src, image.data, image.len);
         expect_refusal_leaves_nothing(src, root, NULL, "DISC_IMAGE_EXPANDED_INVALID");
         expect_refusal_leaves_nothing(src, root, "UCUS98701", "DISC_IMAGE_EXPANDED_INVALID");
+    }
+    /* ... and one with a PSP_GAME folder but no PARAM.SFO: a readable PSP disc image that
+       names no disc ID at all, so the import stops at its own ID check
+       (DISC_IMAGE_ID_MISSING, #3299) and leaves nothing behind. The SFO's record is
+       renamed (same length) and its sector cleared, so no ID is left in the image. */
+    {
+        static uint8_t no_sfo[ISO_BYTES];
+        uint8_t *game = no_sfo + 19u * SECTOR;
+        uint8_t *name = NULL;
+        memcpy(no_sfo, g_iso, ISO_BYTES);
+        for (size_t i = 0; i + 11u <= SECTOR; i++) {
+            if (memcmp(game + i, "PARAM.SFO;1", 11) == 0) {
+                name = game + i;
+                break;
+            }
+        }
+        CHECK(name != NULL);
+        if (name) memcpy(name, "README.TXT;", 11);
+        memset(no_sfo + 20u * SECTOR, 0, SECTOR);
+        path_in(src, sizeof(src), "expect-no-sfo.cso");
+        build_ciso(&image, "CISO", 1, 0, no_sfo, ISO_BYTES, cso_v1_kind);
+        write_bytes(src, image.data, image.len);
+        expect_refusal_leaves_nothing(src, root, NULL, NK_DISC_ID_MISSING);
+        expect_refusal_leaves_nothing(src, root, "UCUS98701", NK_DISC_ID_MISSING);
     }
     path_in(src, sizeof(src), "expect.cso");
     build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
@@ -2983,6 +3012,237 @@ static void test_lock_file_deleted_while_held(void) {
            gone_at_once ? "the name went at once" : "the name went at the release");
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #3299: a waiter blocked on a lock file that its holder unlinks, or replaces with another
+   file of the same name, must not take the lock on the old file when the holder releases it.
+   nk_platform_file_lock_acquire's re-check drops that lock and opens the name again, so the
+   waiter ends up holding the file the name opens and a later caller is refused. The waiter is
+   a child process (flock locks belong to the open file, not the process), so no thread
+   library is needed. It waits up to 10 s; the holder waits 300 ms before it changes the name,
+   long enough for the waiter to have opened the old file. A slower waiter opens the new file
+   at once and the test still passes, only without exercising the re-check. */
+static bool sleep_ms(long ms) {
+    struct timespec pause = {ms / 1000L, (ms % 1000L) * 1000000L};
+    while (nanosleep(&pause, &pause) != 0) {
+        if (errno != EINTR) return false;
+    }
+    return true;
+}
+
+static void lock_waiter_sees_replaced_name(bool keep_old_file) {
+    char path[NATIVE_TEST_PATH_MAX];
+    char kept[NATIVE_TEST_PATH_MAX];
+    char fresh[NATIVE_TEST_PATH_MAX];
+    int report[2];
+    int finish[2];
+    char got = 0;
+    char done = 'q';
+    int child_status = 0;
+    NkFileLock holder;
+    NkFileLock later;
+    pid_t child;
+    path_in(path, sizeof(path), keep_old_file ? "replaced-under-waiter.lock"
+                                              : "unlinked-under-waiter.lock");
+    path_in(kept, sizeof(kept), "replaced-under-waiter.kept");
+    path_in(fresh, sizeof(fresh), "replaced-under-waiter.new");
+    CHECK(nk_platform_file_lock_acquire(&holder, path, 0u));
+    CHECK(pipe(report) == 0);
+    CHECK(pipe(finish) == 0);
+    fflush(NULL);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        NkFileLock waiter;
+        char answer;
+        close(report[0]);
+        close(finish[1]);
+        answer = nk_platform_file_lock_acquire(&waiter, path, 10000u) ? 'y' : 'n';
+        if (write(report[1], &answer, 1) != 1) _exit(2);
+        /* Held until the parent has tried the name itself. */
+        if (read(finish[0], &answer, 1) != 1) _exit(3);
+        nk_platform_file_lock_release(&waiter);
+        _exit(0);
+    }
+    close(report[1]);
+    close(finish[0]);
+    CHECK(sleep_ms(300));
+    if (keep_old_file) {
+        /* The old file keeps a link, so only the identity comparison sees the change. */
+        CHECK(link(path, kept) == 0);
+        write_bytes(fresh, (const uint8_t *)"", 0);
+        CHECK(rename(fresh, path) == 0);
+    } else {
+        CHECK(nk_remove_utf8(path) == 0);
+    }
+    nk_platform_file_lock_release(&holder);
+    CHECK(read(report[0], &got, 1) == 1);
+    CHECK(got == 'y');
+    /* The waiter holds the file the name opens now, so the name stays locked. */
+    CHECK(!nk_platform_file_lock_acquire(&later, path, 0u));
+    CHECK(write(finish[1], &done, 1) == 1);
+    CHECK(waitpid(child, &child_status, 0) == child);
+    CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+    close(report[0]);
+    close(finish[1]);
+    CHECK(nk_platform_file_lock_acquire(&later, path, 0u));
+    nk_platform_file_lock_release(&later);
+    CHECK(nk_remove_utf8(path) == 0);
+    if (keep_old_file) CHECK(nk_remove_utf8(kept) == 0);
+}
+
+static void test_lock_waiter_after_name_changes(void) {
+    lock_waiter_sees_replaced_name(false);
+    lock_waiter_sees_replaced_name(true);
+    printf("PASS a waiter never locks a file its name no longer opens (deleted, replaced)\n");
+}
+
+/* #3299: four threads contend on one lock path while each holder unlinks the file before
+   releasing it (as a failed disc import does). Without nk_platform_file_lock_acquire's
+   inode/link re-check, a waiter that opened the old inode before the unlink acquires flock
+   on the unlinked inode while another thread locks a newly created inode of the same name,
+   producing concurrent holders (double_holders > 0). */
+typedef struct {
+    const char *path;
+    struct timespec deadline;
+    pthread_mutex_t mu;
+    int active;
+    unsigned long long total_locks;
+    unsigned long long double_holders;
+    unsigned long long acquire_failures;
+} LockStressState;
+
+static bool monotonic_before(const struct timespec *deadline) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec < deadline->tv_sec ||
+           (now.tv_sec == deadline->tv_sec && now.tv_nsec < deadline->tv_nsec);
+}
+
+static void *lock_stress_worker(void *arg) {
+    LockStressState *st = (LockStressState *)arg;
+    while (monotonic_before(&st->deadline)) {
+        NkFileLock lock;
+        bool stop = false;
+        if (!nk_platform_file_lock_acquire(&lock, st->path, 5000u)) {
+            pthread_mutex_lock(&st->mu);
+            st->acquire_failures++;
+            pthread_mutex_unlock(&st->mu);
+            break;
+        }
+        pthread_mutex_lock(&st->mu);
+        st->active++;
+        if (st->active > 1) st->double_holders++;
+        st->total_locks++;
+        stop = st->double_holders > 0u;
+        pthread_mutex_unlock(&st->mu);
+
+        /* Yield while holding the lock so any thread holding a stale inode overlaps here. */
+        sched_yield();
+
+        /* Leave the critical section before unlinking the lock name (just as a failed
+           disc import finishes cleanup before removing its lock file): once the name is
+           gone, another thread may legitimately create and lock the new inode. */
+        pthread_mutex_lock(&st->mu);
+        st->active--;
+        pthread_mutex_unlock(&st->mu);
+
+        (void)nk_remove_utf8(st->path);
+        nk_platform_file_lock_release(&lock);
+        if (stop) break;
+    }
+    return NULL;
+}
+
+static void test_lock_acquire_threaded_stress(void) {
+    char path[NATIVE_TEST_PATH_MAX];
+    LockStressState st;
+    pthread_t threads[4];
+    int i;
+    path_in(path, sizeof(path), "stress-recheck.lock");
+    memset(&st, 0, sizeof(st));
+    st.path = path;
+    CHECK(pthread_mutex_init(&st.mu, NULL) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &st.deadline);
+    st.deadline.tv_sec += 2;
+
+    for (i = 0; i < 4; i++) {
+        CHECK(pthread_create(&threads[i], NULL, lock_stress_worker, &st) == 0);
+    }
+    for (i = 0; i < 4; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+    }
+    pthread_mutex_destroy(&st.mu);
+    (void)nk_remove_utf8(path);
+
+    CHECK(st.total_locks > 0u);
+    CHECK(st.acquire_failures == 0u);
+    CHECK(st.double_holders == 0u);
+    printf("PASS threaded lock stress: 0 double holders in %llu locks\n",
+           st.total_locks);
+}
+
+/* #3299: when the re-check drops a lock taken on an unlinked file after timeout_ms has
+   already elapsed, nk_platform_file_lock_acquire must return false instead of reopening
+   the name and ignoring the timeout. */
+typedef struct {
+    const char *path;
+    unsigned timeout_ms;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool started;
+    bool acquired;
+} ReopenTimeoutState;
+
+static void *reopen_timeout_waiter(void *arg) {
+    ReopenTimeoutState *st = (ReopenTimeoutState *)arg;
+    NkFileLock waiter;
+    pthread_mutex_lock(&st->mu);
+    st->started = true;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+
+    st->acquired = nk_platform_file_lock_acquire(&waiter, st->path, st->timeout_ms);
+    if (st->acquired) nk_platform_file_lock_release(&waiter);
+    return NULL;
+}
+
+static void test_lock_acquire_reopen_respects_timeout(void) {
+    char path[NATIVE_TEST_PATH_MAX];
+    NkFileLock holder;
+    ReopenTimeoutState st;
+    pthread_t thread;
+    path_in(path, sizeof(path), "reopen-timeout.lock");
+    CHECK(nk_platform_file_lock_acquire(&holder, path, 0u));
+
+    memset(&st, 0, sizeof(st));
+    st.path = path;
+    /* Shorter than nk_platform_posix.c's 50 ms EWOULDBLOCK backoff: the waiter's first
+       wakeup lands past timeout_ms, where flock succeeds on the unlinked fd and hits
+       the reopen path. */
+    st.timeout_ms = 40u;
+    CHECK(pthread_mutex_init(&st.mu, NULL) == 0);
+    CHECK(pthread_cond_init(&st.cv, NULL) == 0);
+    CHECK(pthread_create(&thread, NULL, reopen_timeout_waiter, &st) == 0);
+
+    pthread_mutex_lock(&st.mu);
+    while (!st.started) pthread_cond_wait(&st.cv, &st.mu);
+    pthread_mutex_unlock(&st.mu);
+
+    /* Unlink and release while the waiter is inside its 50 ms backoff on the old fd. */
+    CHECK(sleep_ms(25));
+    CHECK(nk_remove_utf8(path) == 0);
+    nk_platform_file_lock_release(&holder);
+
+    CHECK(pthread_join(thread, NULL) == 0);
+    pthread_cond_destroy(&st.cv);
+    pthread_mutex_destroy(&st.mu);
+    (void)nk_remove_utf8(path);
+
+    CHECK(!st.acquired);
+    printf("PASS lock acquire reopen path honours timeout\n");
+}
+#endif
+
 /* Review S2 of PR #2855: the folder a moved expansion leaves is removed by one
    call that refuses a folder holding anything, so a file another import places
    there at that moment is never removed with it. */
@@ -3101,6 +3361,14 @@ int main(void) {
     test_import_name_collision();
     test_import_busy();
     test_lock_file_deleted_while_held();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_lock_waiter_after_name_changes();
+    test_lock_acquire_threaded_stress();
+    test_lock_acquire_reopen_respects_timeout();
+#else
+    printf("SKIP threaded lock stress and reopen timeout (#3299): POSIX flock tests; "
+           "Windows has no test of its re-check\n");
+#endif
     test_remove_empty_dir();
     test_remove_empty_dir_refuses_a_link();
     if (g_link_legs_not_run > 0) {

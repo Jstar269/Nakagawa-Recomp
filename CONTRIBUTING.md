@@ -100,19 +100,13 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` against `origin/main` (override with
-`CONTRIB_BASE`, as with `contrib-check`). It keeps the claim already recorded for each changed path,
-prints `claim kept <path>` for each, writes both files and stages them; for an ordinary change neither
-file's bytes change. Add `CONTRIB_REFRESH_CHECK=--check` to see what would change without writing
-anything.
+`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
+`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
+`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
+regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
-This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
-historical frozen debt or a changed executable path with no public entry, and it never invents a
-claim. The maintainer's **Trusted provenance attestation** re-derives both files from the private
-authority at landing, and that re-derivation — not this target — is what admits your change. If
-**Trusted provenance attestation** or the publication-safety step in **Hygiene and security**
-reports a provenance mismatch the refresh did not resolve, a maintainer refreshes those files on
-your branch.
+The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
+authority records to verify the public provenance controls for the exact candidate.
 
 ### New test files
 
@@ -209,7 +203,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
 | Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>` |
-| Python tooling gates (0–3) | The `tools/` unit tests, split into four shards | Run the failing test module with `python -m unittest tools.<module>` |
+| Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Windows runtime compile gate (smoke-ladder-fuzz, player, homebrew, routes, cosim, selftests) | The runtime builds with MSYS2 UCRT64 on Windows; each of the six jobs runs its parts one after another | Check Windows-only APIs and headers; the failing step names the part |
 | Trusted provenance attestation | Your change against the private trusted ledger | Provenance mismatches are handled by a maintainer |
@@ -321,10 +315,12 @@ make contrib-check          # Linux
 mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-check` looks at the files your branch changed against `origin/main` and runs only the
-gates that apply to them — Ruff, the Python test modules matching the changed `tools/` modules, a
-strict `-Werror` C compile of the changed C, markdownlint and the documentation-freshness lint for
-changed Markdown, and the publication-safety audit. A changed C file that a vendored folder's
+`contrib-check` uses changes since the merge base with `origin/main` and local edits to select
+gates. It skips staged and unstaged deletions when reading local status. A deletion in the
+committed diff can select gates that check the remaining files. The available gates include Ruff,
+Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
+markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
+A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
 subsets under `src/rt/` or in libchdr) is compiled with the flags the build uses for that folder
 instead, so upstream's own warnings do not fail it; project files in those folders keep the strict
@@ -395,8 +391,8 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 
-Path routing is `tools/ci_paths.py`, the same classifier the hosted workflow uses, so the local
-selection cannot drift from the hosted one. Set `CONTRIB_BASE` to measure against a different base
+The helper uses the hosted classifier in `tools/ci_paths.py` and selects its own local gates and Python
+test modules. Set `CONTRIB_BASE` to measure against a different base
 (`CONTRIB_BASE=upstream/main make contrib-check`).
 
 ### The full gates
@@ -489,8 +485,12 @@ tool checks the new files against the whitespace, end-of-file, line-ending and b
 refuses if a hook would change a byte. Run `python -m pre_commit run --files <new files>` and commit what it
 changes before asking for admission. The
 maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
-attestation** check stays red until the admission, which is expected: a pull request that is otherwise green with
-only this check red is ready for review. Edits to existing files need no admission.
+attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
+that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
+the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
+warning for each new file (the two publication hooks run verbose, so pre-commit shows their output on every run);
+every other finding still stops them. Hosted CI switches this off and still fails a new file until the admission
+([Pushing before admission](docs/PUBLICATION_READINESS.md#pushing-before-admission)).
 
 ## Governance and roles
 

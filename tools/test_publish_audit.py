@@ -2,6 +2,7 @@
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
 import contextlib
+import gzip
 import io
 import json
 from pathlib import Path, PurePath
@@ -13,6 +14,7 @@ from typing import Literal
 import hashlib
 import os
 import random
+import tarfile
 import unittest
 from unittest import mock
 import zipfile
@@ -119,6 +121,159 @@ class ReleaseArtifactTests(unittest.TestCase):
             with self.subTest(byte_order=byte_order):
                 files = self._reference({**self.members, "source/test-header.txt": elf(byte_order, 62)})
                 self.assertEqual(self._audit(self._zip(files))[0], 0)
+
+    _TAR_ROOT = "nakagawa-recomp-0.0.2-linux-x64"
+
+    def _tar(self, files: dict[str, bytes], *, extra: tuple[tarfile.TarInfo, ...] = (),
+             root: str | None = None, tar_format: int = tarfile.PAX_FORMAT,
+             modes: dict[str, int] | None = None) -> Path:
+        """The Linux archive form: every member under one folder named after the archive (#306).
+
+        Folders are 0755 and files 0644 unless ``modes`` names one (``""`` is the folder itself).
+        """
+        root = self._TAR_ROOT if root is None else root
+        modes = modes or {}
+        out = self.root / f"{self._TAR_ROOT}.tar.gz"
+        out.unlink(missing_ok=True)
+
+        def folder(name: str) -> tarfile.TarInfo:
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = tarfile.DIRTYPE, modes.get(name.removeprefix(root).lstrip("/"), 0o755)
+            return info
+
+        with tarfile.open(out, "w:gz", format=tar_format) as archive:
+            for name in (root, f"{root}/bin", f"{root}/bin/empty", f"{root}/docs", f"{root}/source"):
+                archive.addfile(folder(name))
+            for name, data in files.items():
+                info = tarfile.TarInfo(f"{root}/{name}")
+                info.size, info.mode = len(data), modes.get(name, 0o644)
+                archive.addfile(info, io.BytesIO(data))
+            for info in extra:
+                archive.addfile(info, io.BytesIO(bytes(info.size)) if info.isreg() else None)
+        return out
+
+    def test_linux_archive_matches_the_same_approved_bytes_as_the_zip(self):
+        files = self._reference(self.members)
+        zip_report = self._audit(self._zip(files))
+        self.assertEqual(zip_report[0], 0)
+        self.assertEqual(self._audit(self._tar(files)), zip_report)
+        # A closed archive under a temporary name is read by its gzip magic, with the folder given.
+        partial = self.root / "out.tar.gz.part"
+        self._tar(files).rename(partial)
+        reference = publish_audit.load_artifact_reference(self.pins)
+        publish_audit.audit_artifact(partial, reference, tar_root=self._TAR_ROOT)
+        with self.assertRaisesRegex(publish_audit.ArtifactAuditError, "ARTIFACT_TAR_OUTSIDE_ROOT"):
+            publish_audit.audit_artifact(partial, reference, tar_root="another-root")
+
+    def test_linux_archive_refuses_altered_extra_and_unsafe_members(self):
+        files = self._reference(self.members)
+
+        def member(name: str, kind: bytes = tarfile.REGTYPE, *, size: int = 0, link: str = "",
+                   mode: int = 0o644) -> tarfile.TarInfo:
+            info = tarfile.TarInfo(name)
+            info.type, info.size, info.linkname, info.mode = kind, size, link, mode
+            return info
+
+        root = self._TAR_ROOT
+
+        def tar(*args, **kwargs) -> bytes:
+            return self._tar(*args, **kwargs).read_bytes()
+
+        long_escape = member("short-name", size=1)
+        long_escape.pax_headers = {"path": "../" + "x" * 120}
+        cases = (
+            (tar({**files, "source/README.md": b"Original source bytes"}), "ARTIFACT_MEMBER_DIGEST: source/README.md"),
+            (tar({**files, "docs/surprise.txt": b"extra"}), "ARTIFACT_MEMBER_UNEXPECTED: docs/surprise.txt"),
+            (tar({n: b for n, b in files.items() if n != "toolchain.json"}), "ARTIFACT_MEMBER_MISSING: toolchain.json"),
+            (tar(files, extra=(member(f"{root}/docs/link.md", tarfile.SYMTYPE, link="../../etc/passwd"),)),
+             "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member(f"{root}/docs/hard.md", tarfile.LNKTYPE, link=f"{root}/docs/SETUP.md"),)),
+             "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member(f"{root}/docs/tty", tarfile.CHRTYPE),)), "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member(f"{root}/docs/fifo", tarfile.FIFOTYPE),)), "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member("outside.txt", size=1),)), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+            (tar(files, extra=(member("/etc/evil", size=1),)), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+            (tar(files, extra=(member(f"{root}/../evil", size=1),)), "ARTIFACT_MEMBER_PATH"),
+            (tar(files, extra=(member(f"{root}/docs/SETUP.md", size=1),)), "ARTIFACT_MEMBER_DUPLICATE"),
+            (tar(files, extra=(member(f"{root}/docs/run", size=1, mode=0o4755),)), "ARTIFACT_MEMBER_MODE"),
+            (tar(files, extra=(long_escape,)), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+            (tar(files, extra=(member(f"{root}/" + "d" * 120 + "/../../escape", size=1),),
+                       tar_format=tarfile.GNU_FORMAT), "ARTIFACT_MEMBER_PATH"),
+            (tar(files, root="another-root"), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+        )
+        for artifact_bytes, code in cases:
+            with self.subTest(code=code):
+                artifact = self.root / f"{self._TAR_ROOT}.tar.gz"
+                artifact.write_bytes(artifact_bytes)
+                status, problem = self._audit(artifact)
+                self.assertEqual(status, 1)
+                self.assertIn(code, problem)
+
+    def test_linux_archive_member_modes_are_the_ones_the_writer_gives(self):
+        """Failing-before: the audit dropped the mode bits, so a player at 0644 passed (#306)."""
+        player = b"\x7fELF\x02\x01\x01" + bytes(9) + (2).to_bytes(2, "little") + (62).to_bytes(2, "little")
+        files = self._reference({**self.members, "bin/nakagawa_player": player})
+        runs = {"bin/nakagawa_player": 0o755}
+        self.assertEqual(self._audit(self._tar(files, modes=runs))[0], 0)
+        self.assertEqual(self._audit(self._tar(files, modes={**runs, "docs/SETUP.md": 0o755}))[0], 0)
+        cases = (
+            ({"bin/nakagawa_player": 0o644}, "bin/nakagawa_player is a program and must be 0755, not 0644"),
+            ({"bin/nakagawa_player": 0o700}, "has mode 0700; a file must be 0644 or 0755"),
+            ({**runs, "docs/SETUP.md": 0o600}, "has mode 0600; a file must be 0644 or 0755"),
+            ({**runs, "docs/SETUP.md": 0o664}, "has mode 0664; a file must be 0644 or 0755"),
+            ({**runs, "docs/SETUP.md": 0o777}, "has mode 0777; a file must be 0644 or 0755"),
+            ({**runs, "docs": 0o700}, "has mode 0700; a folder must be 0755"),
+            ({**runs, "docs": 0o775}, "has mode 0775; a folder must be 0755"),
+            ({**runs, "": 0o750}, "has mode 0750; a folder must be 0755"),
+        )
+        for modes, message in cases:
+            with self.subTest(modes=modes):
+                status, problem = self._audit(self._tar(files, modes=modes))
+                self.assertEqual(status, 1)
+                self.assertIn("ARTIFACT_MEMBER_MODE", problem)
+                self.assertIn(message, problem)
+
+    def test_linux_archive_gzip_stream_is_read_through_its_trailer(self):
+        """Failing-before: the tar reader stopped at the end marker, so a changed CRC-32 passed (#306)."""
+        files = self._reference(self.members)
+        good = self._tar(files).read_bytes()
+        self.assertEqual(self._audit(self._tar(files))[0], 0)
+        crc, length = bytearray(good), bytearray(good)
+        crc[-8] ^= 0x01
+        length[-1] ^= 0x01
+        cases = (
+            (bytes(crc), "incorrect data check"),
+            (bytes(length), "incorrect length check"),
+            (good[:-4], "ends before its CRC-32 and length trailer"),
+            (good + b"\0", "data follows the archive's one gzip stream"),
+            (good + gzip.compress(b"", mtime=0), "data follows the archive's one gzip stream"),
+        )
+        for artifact_bytes, message in cases:
+            with self.subTest(message=message, size=len(artifact_bytes)):
+                artifact = self.root / f"{self._TAR_ROOT}.tar.gz"
+                artifact.write_bytes(artifact_bytes)
+                status, problem = self._audit(artifact)
+                self.assertEqual(status, 1)
+                self.assertIn("ARTIFACT_TAR_GZIP", problem)
+                self.assertIn(message, problem)
+
+    def test_linux_archive_without_its_folder_entry_or_name_is_refused(self):
+        files = self._reference(self.members)
+        out = self.root / f"{self._TAR_ROOT}.tar.gz"
+        with tarfile.open(out, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+            for name, data in files.items():
+                info = tarfile.TarInfo(f"{self._TAR_ROOT}/{name}")
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        status, problem = self._audit(out)
+        self.assertEqual(status, 1)
+        self.assertIn("ARTIFACT_TAR_ROOT_MISSING", problem)
+        good = self._tar(files)
+        renamed = self.root / "package.gz"
+        renamed.write_bytes(good.read_bytes())
+        status, problem = self._audit(renamed)
+        self.assertEqual(status, 1)
+        self.assertIn("ARTIFACT_TAR_NAME", problem)
 
     def test_toolchain_file_must_identify_the_reference_commit(self):
         files = self._reference({**self.members, "toolchain.json": b'{"candidate":{"commit":"other"}}'})
@@ -2373,6 +2528,166 @@ class TestVerifyWorktreeTruth(unittest.TestCase):
 
     def test_worktree_and_candidate_root_are_mutually_exclusive(self):
         self.assertEqual(publish_audit.main(["--worktree", "--candidate-root", str(publish_audit.ROOT)]), 2)
+
+
+class AdmissionPendingTests(unittest.TestCase):
+    """The local hooks let a branch with an unadmitted new path be pushed; nothing else gets through.
+
+    Owner decision 2026-12-01 (rules relief, change 1). Failing-before: the commit and push hooks refused
+    a tree whose only findings were ``POLICY_UNCLASSIFIED`` and ``UNRESOLVED_PUBLIC`` for a file the
+    branch adds, so a pull request could not be opened before the maintainer's admission.
+    """
+
+    HOOK = ["--tracked-only", "--public-scope", "--provenance-self-consistency"]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        # A hosted runner switches the option off; these tests choose the environment themselves.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("GITHUB_ACTIONS", None)
+        _make_publication_fixture_repo(self.repo)
+        run_git(["commit", "-qm", "base"], cwd=self.repo, check=True, capture_output=True)
+        self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
+                            text=True).stdout.strip()
+
+    def add(self, path: str, data: bytes) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        run_git(["add", "-f", "--", path], cwd=self.repo, check=True, capture_output=True)
+
+    def audit(self, *extra: str) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(publish_audit, "ROOT", self.repo), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = publish_audit.main([*self.HOOK, *extra])
+        return code, out.getvalue() + err.getvalue()
+
+    def pending(self, *extra: str) -> tuple[int, str]:
+        return self.audit("--admission-pending-base", self.base, *extra)
+
+    def test_a_new_path_the_branch_adds_warns_and_the_push_passes(self) -> None:
+        self.add("docs/new_page.md", b"# New page\n\nPlain text.\n")
+        self.add("src/new_helper.py", SAFE_SOURCE.encode("utf-8"))
+        code, text = self.audit()
+        self.assertEqual(code, 1, text)
+        self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", text)
+        code, text = self.pending()
+        self.assertEqual(code, 0, text)
+        for path in ("docs/new_page.md", "src/new_helper.py"):
+            self.assertIn(f"ADMISSION_PENDING (warning): {path}: POLICY_UNCLASSIFIED, UNRESOLVED_PUBLIC", text)
+        self.assertIn("not admitted it yet", text)
+        self.assertIn("2 new path(s) awaiting admission", text)
+        code, text = self.pending("--json")
+        self.assertEqual(code, 0, text)
+        report, _ = json.JSONDecoder().raw_decode(text, text.index("{"))
+        self.assertEqual(report["findings"], [])
+        self.assertEqual({item["path"] for item in report["admission_pending"]},
+                         {"docs/new_page.md", "src/new_helper.py"})
+
+    def test_a_hosted_runner_ignores_the_option_and_fails_the_new_path(self) -> None:
+        """The hosted hygiene job runs ``pre-commit run --all-files`` with ``origin/main`` fetched, so it runs
+        this hook entry, ``--admission-pending-base origin/main`` included. Failing-before: with
+        ``GITHUB_ACTIONS=true`` the new path was only a warning there and the required check passed."""
+        self.add("docs/new_page.md", b"# New page\n\nPlain text.\n")
+        for value, expected in (("true", 1), ("TRUE", 1), ("false", 0)):
+            with self.subTest(GITHUB_ACTIONS=value), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": value}):
+                code, text = self.pending()
+                self.assertEqual(code, expected, text)
+                if expected:
+                    self.assertIn("ignored on a hosted runner (GITHUB_ACTIONS=true); every finding stays fatal", text)
+                    self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", text)
+                    self.assertNotIn("ADMISSION_PENDING", text)
+                else:
+                    self.assertIn("ADMISSION_PENDING (warning): docs/new_page.md", text)
+
+    def test_game_data_and_private_paths_still_fail(self) -> None:
+        cases = {
+            "EBOOT.PBP": b"\x00PBP\x00\x00\x01\x00" + bytes(64),   # game-data shaped: name, magic, extension
+            "assets/disc.iso": b"CD001" + bytes(64),
+            "keys/console.txt": b"not a key\n",                   # a private input directory
+            "src/leak.py": UNSAFE_SOURCE.encode("utf-8"),         # a private local path in the bytes
+            "tools/token_cache.py": SAFE_SOURCE.encode("utf-8"),  # a high-risk name, nothing else wrong
+        }
+        for path, data in cases.items():
+            with self.subTest(path=path):
+                self.add(path, data)
+                code, text = self.pending()
+                self.assertEqual(code, 1, text)
+                self.assertIn(f"POLICY_UNCLASSIFIED: {path}:", text)
+                self.assertNotIn(f"ADMISSION_PENDING (warning): {path}:", text)
+                run_git(["rm", "-q", "--cached", "--", path], cwd=self.repo, check=True, capture_output=True)
+                (self.repo / path).unlink()
+
+    def test_an_unclassified_path_the_base_already_carries_stays_fatal(self) -> None:
+        self.add("docs/old_page.md", b"# Old page\n")
+        run_git(["commit", "-qm", "an unclassified path on main"], cwd=self.repo, check=True, capture_output=True)
+        self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
+                            text=True).stdout.strip()
+        code, text = self.pending()
+        self.assertEqual(code, 1, text)
+        self.assertIn("POLICY_UNCLASSIFIED: docs/old_page.md", text)
+
+    def test_a_base_that_cannot_be_read_fails_closed(self) -> None:
+        self.add("docs/new_page.md", b"# New page\n")
+        for ref in ("refs/heads/no-such-branch", "-x", ""):
+            with self.subTest(ref=ref):
+                code, text = self.audit(f"--admission-pending-base={ref}")
+                self.assertEqual(code, 1, text)
+                self.assertIn("every finding stays fatal", text)
+                self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", text)
+
+    def test_the_hosted_audit_refuses_the_option_and_still_fails_the_same_tree(self) -> None:
+        """The attest job's command (provenance-attestation.yml, "Audit the candidate tree with the trusted
+        publication audit") fails the head that the hooks let through, and refuses the option outright."""
+        self.add("docs/new_page.md", b"# New page\n\nPlain text.\n")
+        run_git(["commit", "-qm", "head"], cwd=self.repo, check=True, capture_output=True)
+        self.assertEqual(self.pending()[0], 0)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        profile = Path(scratch.name) / "candidate.profile.json"
+        profile.write_bytes((self.repo / "assets" / "public_source_profile.json").read_bytes())
+        hosted = ["--repo-root", str(self.repo), "--committed-tree", "HEAD", "--trusted-base", self.base,
+                  "--policy", str(profile), "--public-scope", "--provenance-self-consistency"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(publish_audit.main(hosted), 1)
+            self.assertEqual(publish_audit.main([*hosted, "--admission-pending-base", self.base]), 2)
+            self.assertEqual(publish_audit.main(["--candidate-root", str(self.repo),
+                                                 "--admission-pending-base", self.base]), 2)
+        self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", err.getvalue())
+        self.assertIn("for the local hooks only", err.getvalue())
+
+    def test_only_the_admission_findings_of_a_new_path_are_pending(self) -> None:
+        """Every other finding code the audit can raise stays fatal, and takes the path's admission findings
+        with it; ``UNRESOLVED_PUBLIC`` is pending only beside the ``POLICY_UNCLASSIFIED`` that causes it."""
+        source = Path(publish_audit.__file__).read_text(encoding="utf-8")
+        codes = set(re.findall(r'Finding\(\s*"([A-Z_]+)"', source))
+        self.assertLessEqual(publish_audit.ADMISSION_PENDING_CODES, codes)
+        self.assertGreater(len(codes - publish_audit.ADMISSION_PENDING_CODES), 40)
+        new = "docs/new_page.md"
+        F = publish_audit.Finding
+        for code in sorted(codes - publish_audit.ADMISSION_PENDING_CODES):
+            with self.subTest(code=code):
+                findings = [F("POLICY_UNCLASSIFIED", new, "x"), F("UNRESOLVED_PUBLIC", new, "x"), F(code, new, "x")]
+                self.assertEqual(publish_audit.split_admission_pending(findings, frozenset()), (findings, []))
+        for found, pending in (
+            ({"POLICY_UNCLASSIFIED", "UNRESOLVED_PUBLIC"}, True),
+            ({"POLICY_UNCLASSIFIED"}, True),
+            ({"PROVENANCE_MISSING"}, True),   # the profile lists the path, the ledger does not yet
+            ({"UNRESOLVED_PUBLIC"}, False),   # unresolved for a reason other than the missing classification
+            ({"UNRESOLVED_PUBLIC", "PROVENANCE_MISSING"}, False),
+        ):
+            with self.subTest(found=sorted(found)):
+                findings = [F(code, new, "x") for code in sorted(found)]
+                fatal, waiting = publish_audit.split_admission_pending(findings, frozenset())
+                self.assertEqual((fatal, waiting), ([], findings) if pending else (findings, []))
+                # The same findings on a path the base carries are never pending.
+                self.assertEqual(publish_audit.split_admission_pending(findings, frozenset({new})), (findings, []))
 
 
 class TextHygieneTests(unittest.TestCase):

@@ -404,6 +404,56 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(self._diff("", ""), (3, "NOT_RUN no-checkpoints a=0 b=0"))
         self.assertEqual(self._diff("NKCKPT v=1 frame=0 n=1\n", "")[0], 3)
 
+    def test_different_frames_take_precedence_over_digest_differences(self) -> None:
+        # The recorded scheduler digest includes the VBLANK as well as virtual time.
+        baseline = _line(42, [("sched", struct.pack("<QII", 700_000, 42, 0))])
+        candidate = _line(43, [("sched", struct.pack("<QII", 716_667, 43, 0))])
+        self.assertEqual(self._diff(baseline, candidate),
+                         (1, "MISMATCH frame=42 index=0 kind=frame digest=-"))
+
+    def test_extra_digest_after_the_shared_prefix_does_not_match(self) -> None:
+        # Standalone checkpoints exercise the format's variable-length named digest list.
+        short = _line(42, [("cpu.00000001", b"same")])
+        long = _line(42, [("cpu.00000001", b"same"), ("cpu.00000002", b"extra")])
+        for a, b in ((short, long), (long, short)):
+            with self.subTest(extra_on_baseline=a == long):
+                self.assertEqual(self._diff(a, b), (1, "MISMATCH frame=42 index=0 kind=names digest=cpu.00000002"))
+
+    def test_equal_checkpoints_above_the_digest_limit_are_malformed(self) -> None:
+        digests = [(f"cpu.{uid:08x}", b"same") for uid in range(1, 1025)]
+        at_limit = _line(42, digests)
+        over_limit = _line(42, digests + [("sched", b"extra")])
+        self.assertEqual(self._diff(at_limit, at_limit), (0, "MATCH checkpoints=1"))
+        rc, out = self._diff(over_limit, over_limit)
+        self.assertEqual(rc, 3)
+        self.assertEqual(out.split()[:2], ["NOT_RUN", "malformed"], out)
+
+    def test_malformed_checkpoint_after_matching_prefix_is_not_run(self) -> None:
+        good = _line(42, [("sched", b"same")])
+        bad = good + "NKCKPT v=1 frame=43 n=1\n"
+        for a, b in ((good, bad), (bad, good)):
+            with self.subTest(malformed_on_baseline=a == bad):
+                rc, out = self._diff(a, b)
+                self.assertEqual(rc, 3)
+                self.assertEqual(out.split()[:2], ["NOT_RUN", "malformed"], out)
+
+    def test_missing_settings_on_one_side_prevent_comparison(self) -> None:
+        bare = _line(42, [("sched", b"same")])
+        recorded = "NKCKPT_RUN v=1 every=60 clock=deterministic\n" + bare
+        for a, b in ((bare, recorded), (recorded, bare)):
+            with self.subTest(bare_baseline=a == bare):
+                rc, out = self._diff(a, b)
+                self.assertEqual(rc, 3)
+                self.assertEqual(out.split()[:2], ["NOT_RUN", "different-settings"], out)
+
+    def test_a_later_header_in_a_conflicting_stream_cannot_produce_a_match(self) -> None:
+        checkpoint = _line(42, [("sched", b"same")])
+        deterministic = "NKCKPT_RUN v=1 every=60 clock=deterministic\n"
+        paced = "NKCKPT_RUN v=1 every=60 clock=host\n"
+        rc, out = self._diff(deterministic + checkpoint, paced + checkpoint + deterministic)
+        self.assertEqual(rc, 3)
+        self.assertEqual(out.split()[:1], ["NOT_RUN"], out)
+
     def test_ckpt_diff_splits_unicode_line_separators_like_splitlines(self) -> None:
         base_lines = [_line(f, [("sched", b"%d" % f)]).rstrip("\n") for f in range(3)]
         clean = "\n".join(base_lines) + "\n"

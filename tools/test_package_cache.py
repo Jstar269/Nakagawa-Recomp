@@ -825,6 +825,24 @@ class PackageCacheTests(unittest.TestCase):
             [("controlled_unsupported", 1), ("missing", 3)],
         )
 
+    def test_folding_keeps_imports_apart_that_differ_in_library_or_name(self) -> None:
+        # A NID is only unique inside its library, and a name the readers show is part of
+        # what a row says, so neither may be folded into another library's or name's row.
+        row = _per_module_import_rows(1, 1, name="sceSyntheticName")[0]
+        rows = [
+            row,
+            {**row, "module": "other.bin", "library": "sceOther",
+             "boundary": "PSP import sceOther:0x00200000"},
+            {**row, "module": "renamed.bin", "name": "sceSyntheticRename"},
+        ]
+        listed, distinct = title_codegen_plan._fold_unsupported_imports(rows)
+        self.assertEqual(distinct, 3)
+        self.assertEqual(
+            sorted((entry["library"], entry["name"], entry["module_count"]) for entry in listed),
+            [("main", "sceSyntheticName", 1), ("main", "sceSyntheticRename", 1),
+             ("sceOther", "sceSyntheticName", 1)],
+        )
+
     def test_the_import_list_is_cut_at_its_cap_and_still_fits_the_reader(self) -> None:
         cap = title_codegen_plan.MAX_REPORT_IMPORT_ROWS
         rows = _per_module_import_rows(1, cap + 500, name="sceLongestSyntheticImportName" * 2)

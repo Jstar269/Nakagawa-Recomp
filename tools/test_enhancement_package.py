@@ -147,6 +147,13 @@ class TestSubprocessBound(unittest.TestCase):
 class TestEnhancementPackageSchema(unittest.TestCase):
     """Test enhancement package schema validation and fail-closed rules."""
 
+    def test_non_utf8_package_has_a_named_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "malformed.json"
+            path.write_bytes(b'{"id":"\xff"}')
+            with self.assertRaisesRegex(EnhancementPackageError, "Package JSON is not valid UTF-8"):
+                load_package(path)
+
     def setUp(self) -> None:
         self.valid_presentation_pkg: dict[str, Any] = {
             "schema_version": 1,
@@ -2615,6 +2622,36 @@ class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
             codegen.ENHANCEMENT_APPLIED.clear()
 
 
+# A placeholder string in a package that _refusal_of_raw_value() replaces with raw JSON text, and the
+# two list values json.dumps cannot write or that make a long repr: nested 20000 deep (its repr
+# raises RecursionError) and 5000 elements long.
+_RAW_VALUE = "__raw_json_value__"
+_RAW_LISTS = {"20000 deep": "[" * 20000 + "]" * 20000, "5000 long": "[" + ",".join(["7"] * 5000) + "]"}
+_SHORT_REFUSAL = 200
+_MIB_STRING = "x" * (1 << 20)
+
+
+def _long_refusal(prefix: str, suffix: str) -> str:
+    """The refusal for the one-mebibyte string: the string's first QUOTED_VALUE_MAX characters quoted, then
+    how many were left out."""
+    kept = enhancement_package.QUOTED_VALUE_MAX
+    return f"{prefix}{_MIB_STRING[:kept]!r}... ({len(_MIB_STRING) - kept} more characters omitted){suffix}"
+
+
+def _refusal_of_raw_value(test: unittest.TestCase, pkg: dict[str, Any], raw: str) -> str:
+    """Write ``pkg`` to a file with its one ``_RAW_VALUE`` string replaced by the JSON text ``raw``, and
+    return the refusal load_and_validate_package() raises for that file."""
+    text = json.dumps(pkg)
+    placeholder = json.dumps(_RAW_VALUE)
+    test.assertEqual(text.count(placeholder), 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "package.json"
+        path.write_text(text.replace(placeholder, raw), encoding="utf-8")
+        with test.assertRaises(EnhancementPackageError) as ctx:
+            enhancement_package.load_and_validate_package(path)
+    return str(ctx.exception)
+
+
 class TestEnhancementDataTransforms(unittest.TestCase):
     """Data values and CSV cells rescale exactly or refuse."""
 
@@ -2684,6 +2721,16 @@ class TestEnhancementDataTransforms(unittest.TestCase):
     def _csv_entry(self, csv: bytes, cells: list[dict[str, Any]]) -> dict[str, Any]:
         return {"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
                 "format": "csv", "header_row": 0, "first_data_row": 1, "cells": cells}
+
+    def test_csv_rescales_small_float32_values_to_plain_decimals(self) -> None:
+        for value in (1e-20, 2**-148, -(2**-148)):
+            with self.subTest(value=value):
+                csv = f"V\n{value:.60f}\n".encode("ascii")
+                entry = self._csv_entry(csv, [{"column": "V", "type": "f32", "transform": "step_x0.5"}])
+                _, cell = transform_data_file(entry, csv).splitlines()
+                self.assertRegex(cell, rb"^-?0\.[0-9]+$")
+                stock = struct.unpack("<f", struct.pack("<f", value))[0]
+                self.assertEqual(struct.pack("<f", float(cell)), struct.pack("<f", stock / 2))
 
     def test_csv_cells(self) -> None:
         csv = b"Key,A,B\nx,3,0.1\ny,10,2.50\n\n"
@@ -2788,6 +2835,75 @@ class TestEnhancementDataTransforms(unittest.TestCase):
         disjoint["data_files"][0]["cells"] = [{"column_index": 1, "transform": "count_x2", "rows": [0]},
                                               {"column_index": 1, "transform": "step_x0.5", "rows": [1]}]
         validate_package(disjoint)
+
+    def test_a_data_file_format_or_cell_type_of_another_json_type_has_a_named_refusal(self) -> None:
+        csv = b"V\n5\n"
+        values: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
+        for value in values:
+            name = type(value).__name__
+            with self.subTest(format=value):
+                entry = self._csv_entry(csv, [{"column": "V", "transform": "count_x2"}])
+                entry["format"] = value
+                with self.assertRaisesRegex(
+                        EnhancementPackageError, rf"^data_files\[0\]\.format: format must be a string, got {name}\Z"):
+                    _validate_data_files([entry])
+            with self.subTest(type=value):
+                cell: dict[str, Any] = {"column": "V", "type": value, "transform": "count_x2"}
+                with self.assertRaisesRegex(
+                        EnhancementPackageError,
+                        rf"^data_files\[0\]\.cells\[0\]\.type: type must be a string, got {name}\Z"):
+                    _validate_data_files([self._csv_entry(csv, [cell])])
+
+    def test_a_deep_or_long_data_file_format_or_cell_type_is_refused_by_its_type_name(self) -> None:
+        """A list nested 20000 deep, or one of 5000 elements, as a data file format or a cell type is
+        refused by name through load_and_validate_package(), with a short message that names the
+        type and does not echo the value (a repr of the deep list raises RecursionError)."""
+        csv = b"V\n5\n"
+        pkg: dict[str, Any] = {
+            "schema_version": 1, "id": "synth.data", "display_name": "Synthetic data", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0,
+                       "stock_digest": "b" * 64, "transform": "count_x2"}],
+            "data_files": [self._csv_entry(csv, [{"column": "V", "type": "u16", "transform": "count_x2"}])],
+        }
+        validate_package(copy.deepcopy(pkg))
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(format=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["format"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "data_files[0].format: format must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
+            with self.subTest(type=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["cells"][0]["type"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "data_files[0].cells[0].type: type must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
+
+    def test_a_one_mebibyte_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
+        """An unknown string is quoted up to a fixed length and the refusal says how many characters it
+        left out, so the refusal stays short however long the package's string is."""
+        csv = b"V\n5\n"
+        entry = self._csv_entry(csv, [{"column": "V", "transform": "count_x2"}])
+        entry["format"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            _validate_data_files([entry])
+        self.assertEqual(str(ctx.exception), _long_refusal("data_files[0].format: Unknown data file format ",
+                                                           "; must be one of ['csv']"))
+        cell: dict[str, Any] = {"column": "V", "type": _MIB_STRING, "transform": "count_x2"}
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            _validate_data_files([self._csv_entry(csv, [cell])])
+        self.assertTrue(str(ctx.exception).startswith("data_files[0].cells[0].type: Unknown data type 'xxx"))
+        self.assertIn(f"({len(_MIB_STRING) - enhancement_package.QUOTED_VALUE_MAX} more characters omitted)",
+                      str(ctx.exception))
+        self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL * 2)
+        # A short unknown string is still quoted whole.
+        cell = {"column": "V", "type": "f64", "transform": "count_x2"}
+        with self.assertRaisesRegex(EnhancementPackageError, "Unknown data type 'f64'; must be one of"):
+            _validate_data_files([self._csv_entry(csv, [cell])])
 
     def test_find_data_file_matches_path_without_case_and_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -2936,6 +3052,46 @@ class TestEnhancementPhysicsAndOffsetTransforms(unittest.TestCase):
         self.assertEqual(struct.unpack(">d", bytes.fromhex("4021000000000000"))[0], 8.5)
         with self.assertRaises(EnhancementPackageError):
             self._plan("decay_k_to_1-sqrt(1-k)", 0x3C043FE0, operand="f64_high")
+
+    def test_a_site_operand_of_another_json_type_has_a_named_refusal(self) -> None:
+        pkg: dict[str, Any] = {
+            "schema_version": 1, "id": "synth.operand", "display_name": "Synthetic operand", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0, "stock_digest": "b" * 64,
+                       "transform": "count_x2", "operand": "f64_high"}],
+        }
+        validate_package(copy.deepcopy(pkg))
+        operands: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
+        for operand in operands:
+            with self.subTest(operand=operand):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][0]["operand"] = operand
+                with self.assertRaisesRegex(
+                        EnhancementPackageError,
+                        rf"^sites\[0\]\.operand: operand must be a string, got {type(operand).__name__}\Z"):
+                    validate_package(bad)
+        bad = copy.deepcopy(pkg)
+        bad["sites"][0]["operand"] = "f64_low"
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.operand: Unknown operand 'f64_low'; "):
+            validate_package(bad)
+        # A list nested 20000 deep (its repr raises RecursionError) or 5000 long is refused by its type
+        # name through load_and_validate_package(), with a short message that does not echo it.
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(operand=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][0]["operand"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "sites[0].operand: operand must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
+        # A one-mebibyte unknown string is quoted in part, with the count of characters left out.
+        bad = copy.deepcopy(pkg)
+        bad["sites"][0]["operand"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal("sites[0].operand: Unknown operand ",
+                                                           f"; must be one of {sorted(enhancement_package.SITE_OPERANDS)}"))
 
     def test_launch_velocity_matches_the_30hz_arc_every_second_update(self) -> None:
         """v0' = v0/2 + g/8 with g' = g/4 puts a semi-implicit Euler arc on the same points."""
@@ -8763,11 +8919,33 @@ class TestAcePartsLoad(_AcePartsFixture):
             tmp = Path(tmp_dir)
             rc, output, files = self._codegen(tmp, "ace", self.package(), self.symbols())
             self.assertEqual(rc, 0, output)
-            lines = "\n".join(files.values()).split("\n")
-            at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.loader + 8:08x}u" in line)
-            gate = lines.index(f'    if (!nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT", 0x{self.loader + 8:08x}u)) {{')
-            self.assertEqual(lines[gate + 2], "    }")
-            statement = "\n".join(lines[at:gate + 3])
+            source = files["out_0.c"]
+
+            def marker(address: int, text: str) -> re.Match[str]:
+                pattern = re.compile(
+                    rf"\bsr_begin\s*\(\s*s\s*,\s*(?:\(\s*)*"
+                    rf"(?P<pc>0x{address:08x}u)(?:\s*\))*\s*,",
+                    re.IGNORECASE,
+                )
+                matches = list(pattern.finditer(text))
+                self.assertEqual(len(matches), 1, f"expected one sr_begin marker for 0x{address:08x}")
+                return matches[0]
+
+            def fragment(text: str) -> str:
+                at = marker(self.loader + 8, text).start()
+                after = marker(self.loader + 16, text).start()
+                self.assertLess(at, after)
+                return text[text.rfind("\n", 0, at) + 1:text.rfind("\n", 0, after) + 1]
+
+            statement = fragment(source)
+            # Parentheses and newlines do not change the generated C. Exercise both
+            # boundary searches and run the equivalent statement as well as the original.
+            formatted = source
+            for address in (self.loader + 8, self.loader + 16):
+                match = marker(address, formatted)
+                start, end = match.span("pc")
+                formatted = formatted[:start] + f"(\n  {match.group('pc')}\n )" + formatted[end:]
+            formatted_statement = fragment(formatted)
             stub = f"f_{self.stub_wait:08x}"
             harness = tmp / "gate.c"
             harness.write_text(
@@ -8784,12 +8962,16 @@ class TestAcePartsLoad(_AcePartsFixture):
                 "}\n"
                 f"static void {stub}(CpuState *s) {{ waited++; s->r[2] = 0x5au; }}\n"
                 f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                f"static void formatted_site(CpuState *s) {{\n{formatted_statement}\n}}\n"
                 "int main(void) {\n"
+                "  for (int variant = 0; variant < 2; variant++) {\n"
                 "    for (skip = 0; skip < 2; skip++) {\n"
                 "        CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
-                "        s->r[2] = 0xdeadu; asked = waited = 0; site(s);\n"
+                "        s->r[2] = 0xdeadu; asked = waited = 0;\n"
+                "        if (variant) formatted_site(s); else site(s);\n"
                 "        printf(\"%d %u %u %u 0x%x 0x%08x\\n\", skip, asked, waited, s->r[4], s->r[2], s->r[31]);\n"
                 "    }\n"
+                "  }\n"
                 "    return 0;\n"
                 "}\n",
                 encoding="utf-8",
@@ -8805,7 +8987,7 @@ class TestAcePartsLoad(_AcePartsFixture):
         ra = f"0x{self.loader + 16:08x}"
         # Off: the stock call runs once and its $v0 stands. On: it never runs and $v0 is 0. Either
         # way the runtime is asked once, the delay slot ran once (a0 += 7) and $ra = site + 8.
-        self.assertEqual(run.stdout.split("\n")[:2], [f"0 1 1 7 0x5a {ra}", f"1 1 0 7 0x0 {ra}"])
+        self.assertEqual(run.stdout.splitlines(), [f"0 1 1 7 0x5a {ra}", f"1 1 0 7 0x0 {ra}"] * 2)
 
     def test_codegen_refuses_a_jal_to_anything_but_the_wait(self) -> None:
         cases = (
@@ -9359,8 +9541,14 @@ class TestReplayAtOddUpdateCount(_SynthTimingElfFixture):
                 "    }\n"
                 "    if (visits) putchar('|');\n"
                 "}\n"
-                "int main(void) {\n"
+                "int main(int argc, char **argv) {\n"
+                "    (void)argv;\n"
                 "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                "    if (argc > 1) {\n"
+                "        site(s); site(s);  /* the first update is still zero */\n"
+                "        ++nk_enhancement_updates; site(s);\n"
+                "        return 0;\n"
+                "    }\n"
                 f"    segment(s, {self.REPLAY}u, 1);   /* the recording, from count 0 */\n"
                 "    segment(s, 7u, 0);   /* replay 1 starts after 19 updates */\n"
                 f"    segment(s, {self.REPLAY + 1}u, 1);   /* odd length: it ends on a stock call */\n"
@@ -9389,6 +9577,9 @@ class TestReplayAtOddUpdateCount(_SynthTimingElfFixture):
             even = "SAB" * (self.REPLAY // 2)
             odd = even + "S"
             self.assertEqual(out, "|".join([even, odd, odd, even]) + "|")
+
+            at_zero = _run([str(exe), "zero"], check=True, capture_output=True, text=True).stdout
+            self.assertEqual(at_zero, "SSAB")
 
 
 class TestExecutableReaderBounds(_SynthTimingElfFixture):
@@ -9695,6 +9886,75 @@ class TestFormatVersion2(unittest.TestCase):
         del racer["logic"]["intervals"][0]["boundary"]
         racer["tier"] = "scaffold"
         validate_package(racer)
+
+    def test_a_site_operand_of_another_json_type_is_refused_by_name_on_the_version_1_view(self) -> None:
+        """A version 2 site reaches the version 1 operand rule through its version 1 view (#3521)."""
+        pkg = self._towers()
+        self.assertEqual(pkg["sites"][1]["id"], "S1")
+        operands: tuple[Any, ...] = ([], {}, 7, None, True)
+        for operand in operands:
+            with self.subTest(operand=operand):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][1]["operand"] = operand
+                self._refused(bad, rf"^sites\[1\]\.operand: operand must be a string, got {type(operand).__name__}\Z")
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(operand=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][1]["operand"] = _RAW_VALUE
+                self.assertEqual(_refusal_of_raw_value(self, bad, raw),
+                                 "sites[1].operand: operand must be a string, got list")
+        bad = copy.deepcopy(pkg)
+        bad["sites"][1]["operand"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal("sites[1].operand: Unknown operand ",
+                                                           f"; must be one of {sorted(enhancement_package.SITE_OPERANDS)}"))
+
+    def test_a_version_2_data_file_format_of_another_json_type_is_refused_by_name(self) -> None:
+        """A version 2 data file format is checked for its type before it is looked up or quoted, so a list
+        nested 20000 deep (its repr raises RecursionError) or of 5000 elements gets a short named refusal."""
+        pkg = self._towers()
+        pkg["data_files"] = [
+            {"id": "stage", "path": "USRDIR/STAGE/S01.BIN", "sha256": "3" * 64, "format": "binary",
+             "cells": [{"offset": 16, "type": "u16", "transform": "step"}]}]
+        validate_package(copy.deepcopy(pkg))
+        values: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
+        for value in values:
+            with self.subTest(format=value):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["format"] = value
+                self._refused(bad, rf"^data_files\[0\]\.format: format must be a string, got {type(value).__name__}\Z")
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(format=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["format"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "data_files[0].format: format must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
+
+    def test_a_one_mebibyte_version_2_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
+        pkg = self._towers()
+        pkg["data_files"] = [
+            {"id": "stage", "path": "USRDIR/STAGE/S01.BIN", "sha256": "3" * 64, "format": "binary",
+             "cells": [{"offset": 16, "type": "u16", "transform": "step"}]}]
+        validate_package(copy.deepcopy(pkg))
+        bad = copy.deepcopy(pkg)
+        bad["data_files"][0]["format"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal("data_files[0].format: Unknown data file format ",
+                                                           "; must be one of ['binary', 'csv']"))
+        bad = copy.deepcopy(pkg)
+        bad["data_files"] = [
+            {"id": "waves", "path": "USRDIR/WAVES.CSV", "sha256": "4" * 64, "format": "csv",
+             "header_row": 0, "first_data_row": 1,
+             "cells": [{"column": "delay", "type": _MIB_STRING, "transform": "retention"}]}]
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        message = str(ctx.exception)
+        self.assertIn("data_files[0].cells[0].type: Unknown data type 'xxx", message)
+        self.assertIn(f"({len(_MIB_STRING) - enhancement_package.QUOTED_VALUE_MAX} more characters omitted)", message)
+        self.assertLess(len(message), _SHORT_REFUSAL * 2)
 
     def test_a_version_this_build_does_not_know_is_refused_with_the_sentence(self) -> None:
         for version in (3, 0, -1, True, "2", 2.0, None):

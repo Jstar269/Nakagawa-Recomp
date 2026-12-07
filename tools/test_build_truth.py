@@ -1971,14 +1971,18 @@ class GuestInputTransportTests(unittest.TestCase):
         VER_OUTPUT,                          # cmd.exe ran `ver`
         "is not recognized as an internal",  # cmd.exe tried to resolve a fragment
     )
-    # POSIX shells (dash, bash, sh) report an attempted `ver` execution on a line
-    # ending in `ver: not found` or `ver: command not found`. Under `&`, two
-    # background shells share stderr, so `/bin/sh: 1: ` can interleave onto an
-    # earlier line and leave `ver: not found` at column 0. Requiring line start,
-    # `:`, or horizontal whitespace before `ver:` rejects lookalikes such as
-    # `server: not found` and echoed path fragments such as `split&ver: not found`.
+    # POSIX shells (dash, bash, sh) report an attempted `ver` execution as
+    # `ver: not found` or `ver: command not found`. Under `&`, the background `ver`
+    # shell and the foreground `tail.elf` one share stderr, and dash writes an
+    # error's `/bin/sh: 1: ` prefix, its message and its newline separately, so the
+    # two errors interleave at those writes: `ver: not found` can land at column 0,
+    # right after the other shell's `not found` with no newline between, or before
+    # the other shell's prefix on its own line. Requiring line start, `:`,
+    # horizontal whitespace or another error's `not found` before `ver:` rejects
+    # lookalikes such as `server: not found` and echoed path fragments such as
+    # `split&ver: not found`; what follows it may be the other shell's output.
     POSIX_VER_NOT_FOUND_RE = re.compile(
-        r"(?:^|[: \t])(ver: (?:command )?not found)[ \t\r]*$",
+        r"(?:^|[: \t]|not found)(ver: (?:command )?not found)",
         re.MULTILINE,
     )
 
@@ -1997,6 +2001,13 @@ class GuestInputTransportTests(unittest.TestCase):
         positives = (
             ("interleaved_dash", "/bin/sh: 1: /bin/sh: 1: tail.elf: not found\nver: not found\n"),
             ("interleaved_bash", "bash: line 1: bash: line 1: tail.elf: command not found\nver: command not found\n"),
+            # The other shell's newline written after `ver`'s message, as a loaded
+            # host produced on 2026-12-02 (dash 0.5.12).
+            ("glued_after_dash", "/bin/sh: 1: /bin/sh: 1: tail.elf: not foundver: not found\n"),
+            ("glued_after_bash",
+             "bash: line 1: bash: line 1: tail.elf: command not foundver: command not found\n"),
+            ("glued_before_dash", "/bin/sh: 1: /bin/sh: 1: ver: not foundtail.elf: not found\n\n"),
+            ("prefix_after_dash", "/bin/sh: 1: ver: not found/bin/sh: 1: \ntail.elf: not found\n"),
             ("normal_dash", "/bin/sh: 1: ver: not found\n"),
             ("bash_command_not_found", "bash: line 1: ver: command not found\n"),
             ("windows_ver_output", "Microsoft Windows [Version 10.0.26100.1]\n"),
@@ -2020,6 +2031,8 @@ class GuestInputTransportTests(unittest.TestCase):
             ("word_ending_in_ver_bash", "bash: line 1: server: command not found\n"),
             ("amp_attached_ver_not_found", "split&ver: not found\n"),
             ("path_attached_ver_not_found", "build/dir/ver: not found\n"),
+            ("word_ending_in_ver_after_not_found", "/bin/sh: 1: tail.elf: not foundserver: not found\n"),
+            ("amp_attached_after_not_found", "/bin/sh: 1: tail.elf: not foundsplit&ver: not found\n"),
         )
         for label, sample in negatives:
             with self.subTest(kind="negative", case=label):

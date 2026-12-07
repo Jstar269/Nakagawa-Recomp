@@ -8,6 +8,13 @@
    Run with --write-goldens after an intended change and say in the pull request why
    the golden moved. */
 
+/* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
+ * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
+ * once this file has already pulled the headers in. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "nk_overlay.h"
 #include "../../src/rt/ace.h" /* every part on, for the pause caption; ace.c is included at the end */
 #include "nk_ui_draw.h"

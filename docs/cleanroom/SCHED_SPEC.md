@@ -289,6 +289,15 @@ never re-increments the counter [C1]. Vblank-only waits are not deadlocks
 and unwakeable vblank states are reported, not hung [C5]. Enabled-but-starved
 multi-period servicing stays corroborative-only until measured [C9].
 
+The Lite presenter may reuse an exact comparison of an unchanged software
+scanout, or an accepted snapshot, during the same VBLANK service batch.
+Guest handlers, VBLANK host hooks, auto-load processing, pending GE finish
+callbacks, and active cheat applications invalidate the observation before
+they can write guest memory. The scheduler clears it when the batch ends.
+Each delivered VBLANK still services its interrupts, callbacks, and display.
+Changes between delivered episodes can still produce distinct pictures. This
+is a host optimization and applies only to Lite and the HLE test fixture.
+
 ### 3.8 Callbacks
 
 Callback functions take (notify count, notify argument, registered common
@@ -496,6 +505,9 @@ rationale, per the reading rule in §0.
 | `sched_guest_stack_overlaps` | §3.1 | 1 when a live thread-stack reservation, an arena range or a partition block, overlaps `[base, end)`, else 0; a range that only adjoins one is 0. The HLE user partition asks it before it carves a High request from a freed block, so the request is refused rather than placed over a live stack. It changes no state. Project decision: a read-only view of the reservations with no PSP semantics of its own. |
 | `sched_set_arena_release_hook` | §3.1 | Installs the HLE user partition's callback for a thread-stack arena range whose owner gave it back: a deleted thread's stack or a freed High block, called after the range rejoins the arena's free ranges. The partition returns to its free list the part of that range that lies at or above its heap base and below its bump pointer and that no partition block or free entry already holds, each piece starting 256-byte aligned, so a sliver under 256 bytes stays out. A range a create took and then refused never had an owner and is not reported. With none installed (standalone scheduler fixtures) nothing is told. Project decision: keeps the partition's free list and the arena consistent when a stack the partition skipped over is freed; no PSP measurement. |
 | `sched_set_vblank_host` | §3.7 | Installs one host function called after each delivered VBLANK's `sr_vblank_tick`, on the runtime thread, before the pause script is checked; guest execution does not resume until it returns. `src/rt/gui.c` installs it only when the player opened a guest-memory channel for RetroAchievements (#1316), whose function lets the player read guest memory for that frame and waits for its answer. With none installed nothing is called, and VBLANK delivery is unchanged. Project decision: the achievements are evaluated once per guest frame on the game's own clock, as rcheevos requires; no PSP measurement. |
+| `sched_scanout_batch_clean` | §3.7 | Reports whether the current service batch holds an exact, still valid observation of the unchanged software scanout. Project decision. |
+| `sched_scanout_mark_clean` | §3.7 | Records an exact comparison or accepted software scanout snapshot for remaining episodes of this batch. Leaves reuse disabled when no episode remains. Project decision. |
+| `sched_scanout_invalidate` | §3.7 | Clears a batch observation before code can write guest memory, or before the scheduler leaves the batch. Project decision. |
 | `sched_stack_arena_free_at` | §3.1 | Whether the thread-stack arena holds `addr` free: 1 with `*end_out` the end of the free range that holds it, 0 when a live thread stack or High block holds it, with `*end_out` the start of the next free range above it (the arena ceiling when none). Below the arena floor it answers 1 up to the floor, at or above the ceiling 1 to `UINT32_MAX`. The HLE user partition asks it before it returns a gap its bump pointer skipped to its free list, so the pieces exclude live stacks and High blocks. Apart from setting up the arena on first use, it changes no state. Project decision: a read-only view of the arena with no PSP semantics of its own. |
 | `sched_thread_info` | §3.1 | Fills `SrThreadInfo` for a UID and returns zero. Returns nonzero when the UID cannot be queried, which the thread handler reports as UNKNOWN_THID [C6]. |
 | `sched_current_thread_stack_range` | §3.1 | The calling thread's own stack reservation, base and size, for `sceKernelCheckThreadStack` [C6]. Returns zero, and writes nothing, with no current thread or a thread without a stack reservation [C5]. |

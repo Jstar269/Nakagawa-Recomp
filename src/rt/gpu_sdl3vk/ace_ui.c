@@ -545,7 +545,6 @@ static const char *message_line(NkUi *ui, const char **rest, const NkUiTextStyle
     if (after == text + end && after[0] == '\n') after++;
     if (last && after[0]) {
         strcat(run, ellipsis);
-        after = "";
     }
     *rest = after;
     /* An empty line keeps its height: a no-break space. */
@@ -576,11 +575,11 @@ static float dialog_panel_width(float logical_w) {
 /* The message dialog: an optional heading (the save a question is about), the message wrapped
  * to at most ACE_UI_DIALOG_LINES lines, OK alone or Yes and No with the cursor's highlighted,
  * and the controls. An error dialog shows its code. */
-static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
-                          const char *head, float logical_w, int high_contrast) {
+static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
+                         const char *head, float logical_w, int high_contrast) {
     const float panel_w = dialog_panel_width(logical_w);
     const float inner = panel_w - 2.0f * NK_UI_SPACE_5;
-    if (!dialog_panel_begin(ui, theme, ACE_UI_ID_DIALOG, panel_w, high_contrast)) return;
+    if (!dialog_panel_begin(ui, theme, ACE_UI_ID_DIALOG, panel_w, high_contrast)) return 0;
 
     if (head && head[0]) {
         NkUiTextStyle head_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
@@ -643,6 +642,7 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
                                              &hint, inner, 1)),
                &hint);
     nk_ui_end_container(ui);
+    return !rest[0];
 }
 
 /* `text` as one run no wider than `width`, measured as it is drawn (its spaces no-break): cut
@@ -765,8 +765,14 @@ void ace_ui_viewport(const AceUiFrame *f, NkUiViewport *vp) {
     vp->min_logical_h = ACE_UI_MIN_LOGICAL_H;
 }
 
-void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
-    if (!ui || !f) return;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* Omit only the confirmation panel, while the real renderer still draws the scrim. */
+static int s_test_scrim_only;
+void ace_ui_test_scrim_only(int enabled) { s_test_scrim_only = enabled; }
+#endif
+
+static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
+    if (!ui || !f) return 0;
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiViewport vp;
     ace_ui_viewport(f, &vp);
@@ -781,7 +787,8 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
     NkUiStyle scrim;
     memset(&scrim, 0, sizeof(scrim));
     scrim.fill_rgba = theme->scrim;
-    if (!nk_ui_begin_container(ui, ACE_UI_ID_ROOT, &root, modal ? &scrim : NULL)) return;
+    if (!nk_ui_begin_container(ui, ACE_UI_ID_ROOT, &root, modal ? &scrim : NULL)) return 0;
+    int message_complete = 1;
 
     int show_readout = f->readout && f->readout[0];
     int show_logic = f->logic_notice && f->logic_notice[0];
@@ -876,9 +883,12 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
                                  sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_DIALOG_FILL_TOP, &fill, NULL)) nk_ui_end_container(ui);
         if (dialog_open(f)) {
-            dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
+            message_complete = dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
         } else if (f->save_list->status == SAVELIST_OVERLAY_CONFIRM) {
             const SaveListOverlay *l = f->save_list;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+            if (!s_test_scrim_only)
+#endif
             dialog_layout(ui, theme, &l->confirm, save_list_title(&l->rows[l->cursor]),
                           scale.logical_w, f->high_contrast);
         } else {
@@ -894,7 +904,10 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
         host_notice_layout(ui, theme, f, scale.logical_w);
     }
     nk_ui_end_container(ui);
+    return message_complete;
 }
+
+void ace_ui_layout(NkUi *ui, const AceUiFrame *f) { (void)ace_ui_layout_frame(ui, f); }
 
 int ace_ui_frame_wants(const AceUiFrame *f) {
     if (!f || f->pixel_w <= 0 || f->pixel_h <= 0) return 0;
@@ -1112,7 +1125,35 @@ void ace_ui_destroy(AceUi *ui) {
     free(ui);
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
+/* What a present must draw to count as showing the open dialog. OK-only notices and save lists
+ * count when their panels draw. Yes/No messages (#3714) and save-list confirmations (#3507) need
+ * the question and both labels, with no character omitted by a missing glyph. A save-list
+ * confirmation also needs the save's title. The scrim, panel and hint do not count. */
+#if ACE_UI_DIALOG_LINES - 1 > NK_UI_VK_TRACK_MAX || NK_UI_VK_TRACK_MAX < 4
+#error "a question's lines and labels must fit one NkUiVkTrack"
+#endif
+static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
+    memset(track, 0, sizeof(*track));
+    const int message = dialog_open(f);
+    const int save_confirm = !message && save_list_open(f) && f->save_list->status == SAVELIST_OVERLAY_CONFIRM;
+    if ((message && f->dialog->yesno) || save_confirm) {
+        const MsgDialogOverlay *q = message ? f->dialog : &f->save_list->confirm;
+        if (save_confirm) track->required[track->required_count++] = ACE_UI_ID_DIALOG_HEAD;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_TEXT;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 1u;
+        if (q->yesno) track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 3u;
+        /* The lines after the first are drawn when the question wraps onto them. */
+        for (NkUiId line = 1; line < ACE_UI_DIALOG_LINES; line++)
+            track->optional[track->optional_count++] = ACE_UI_ID_DIALOG_TEXT + line;
+    } else if (message) {
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG;
+    } else if (save_list_open(f)) {
+        track->required[track->required_count++] = ACE_UI_ID_SAVE_LIST;
+    }
+}
+
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+    if (dialog_drawn) *dialog_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1130,19 +1171,25 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
     nk_ui_set_viewport(ui->ui, &vp);
     nk_ui_vk_set_scale(ui->vk, scale.density);
     nk_ui_begin(ui->ui, f->now_s);
-    ace_ui_layout(ui->ui, &frame);
+    const int message_complete = ace_ui_layout_frame(ui->ui, &frame);
     const NkUiDrawList *list = nk_ui_end(ui->ui);
     if (!list) return 0;
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
-    if (!nk_ui_vk_prepare(ui->vk, list, cmd, t->frame_slot)) return 0;
+    NkUiVkTrack track;
+    dialog_track(f, &track);
+    if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = ui->pass;
     rbi.framebuffer = ui->fbs[t->image_index];
     rbi.renderArea.extent = t->extent;
+    NkUiVkDrawResult result;
     ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    int drew = nk_ui_vk_render(ui->vk, list, cmd, t->extent.width, t->extent.height) ? 1 : 0;
+    nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height, &result);
     ui->CmdEndRenderPass(t->cmd);
-    return drew;
+    if (dialog_drawn) {
+        *dialog_drawn = result.tracked && (message_complete || !dialog_open(f) || !f->dialog->yesno);
+    }
+    return result.any;
 }
