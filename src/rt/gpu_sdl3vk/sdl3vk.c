@@ -224,9 +224,24 @@ int sdl3vk_renderer_terminal(void) {
     return s_renderer_terminal;
 }
 
+typedef struct {
+    const char *title;
+    const char *message;
+    int shown;
+} ErrorBox;
+
+/* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the box is shown
+ * through Java. */
+static void error_box_on_this_stack(void *arg) {
+    ErrorBox *box = (ErrorBox *)arg;
+    box->shown = SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, box->title, box->message, s_win);
+}
+
 int sdl3vk_show_error_box(const char *title, const char *message) {
     if (!title || !message) return 0;
-    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message, s_win)) {
+    ErrorBox box = { title, message, 0 };
+    sr_coro_call_on_thread_stack(error_box_on_this_stack, &box);
+    if (!box.shown) {
         fprintf(stderr, "sdl3vk: the message box could not be shown: %s\n", SDL_GetError());
         return 0;
     }
