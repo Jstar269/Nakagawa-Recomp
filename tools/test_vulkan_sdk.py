@@ -12,11 +12,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from vulkan_sdk import VulkanSdkError, discover_vulkan_sdk, is_usable_vulkan_sdk
+import vulkan_sdk  # noqa: E402
+from vulkan_sdk import (  # noqa: E402
+    VulkanSdkError, default_ucrt64_prefixes, discover_vulkan_sdk, discover_vulkan_sdk_source,
+    is_usable_vulkan_sdk,
+)
 from makefile_text import read_makefile  # noqa: E402
 
 try:
@@ -88,7 +93,7 @@ class VulkanSdkDiscoveryTests(unittest.TestCase):
             self.make_sdk(root, "garbage")
             self.assertFalse(is_usable_vulkan_sdk(incomplete))
             with self.assertRaisesRegex(VulkanSdkError, "No usable Vulkan SDK"):
-                discover_vulkan_sdk(environment="", install_root=root)
+                discover_vulkan_sdk(environment="", install_root=root, ucrt64_prefixes=())
 
     def test_msys2_ucrt64_vulkan_import_archive_is_usable(self) -> None:
         """The pinned UCRT64 loader package provides a GCC import archive, not .lib."""
@@ -100,6 +105,94 @@ class VulkanSdkDiscoveryTests(unittest.TestCase):
             (root / "lib" / "libvulkan-1.dll.a").write_bytes(b"synthetic import archive")
             self.assertTrue(is_usable_vulkan_sdk(root))
             self.assertEqual(discover_vulkan_sdk(root), root.resolve())
+
+    @staticmethod
+    def make_ucrt64(root: Path, name: str = "ucrt64") -> Path:
+        prefix = root / name
+        (prefix / "include" / "vulkan").mkdir(parents=True)
+        (prefix / "include" / "vulkan" / "vulkan.h").write_text("// fixture\n", encoding="ascii")
+        (prefix / "lib").mkdir()
+        (prefix / "lib" / "libvulkan-1.dll.a").write_bytes(b"synthetic import archive")
+        (prefix / "bin").mkdir()
+        return prefix
+
+    def test_ucrt64_packages_are_found_after_the_install_root(self) -> None:
+        # Failing before: the UCRT64 loader package was accepted only as an explicit path,
+        # so a machine set up as docs/SETUP.md says, with no Vulkan SDK install, had none.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installs = root / "VulkanSDK"
+            installs.mkdir()
+            prefix = self.make_ucrt64(root)
+            prefixes = [root / "absent" / "ucrt64", prefix, self.make_ucrt64(root, "later")]
+            self.assertEqual(
+                discover_vulkan_sdk_source(environment="", install_root=installs,
+                                           ucrt64_prefixes=prefixes),
+                (prefix.resolve(), vulkan_sdk.SOURCE_UCRT64),
+            )
+            self.assertEqual(
+                discover_vulkan_sdk(environment="", install_root=installs,
+                                    ucrt64_prefixes=prefixes),
+                prefix.resolve(),
+            )
+            # An installed SDK still wins, and each earlier place names itself.
+            installed = self.make_sdk(installs, "1.9.0.0")
+            self.assertEqual(
+                discover_vulkan_sdk_source(environment="", install_root=installs,
+                                           ucrt64_prefixes=prefixes),
+                (installed.resolve(), vulkan_sdk.SOURCE_INSTALL_ROOT),
+            )
+            self.assertEqual(
+                discover_vulkan_sdk_source(environment=str(installed), install_root=installs,
+                                           ucrt64_prefixes=prefixes)[1],
+                vulkan_sdk.SOURCE_ENVIRONMENT,
+            )
+            self.assertEqual(
+                discover_vulkan_sdk_source(installed, environment="", install_root=installs,
+                                           ucrt64_prefixes=prefixes)[1],
+                vulkan_sdk.SOURCE_EXPLICIT,
+            )
+
+    def test_unusable_explicit_or_environment_never_falls_back_to_ucrt64(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefixes = [self.make_ucrt64(root)]
+            with self.assertRaisesRegex(VulkanSdkError, "VULKAN_SDK points to an unusable"):
+                discover_vulkan_sdk(environment=str(root / "missing"), install_root=root,
+                                    ucrt64_prefixes=prefixes)
+            with self.assertRaisesRegex(VulkanSdkError, "Explicit -vulkan-sdk path is not usable"):
+                discover_vulkan_sdk(root / "missing", environment="", install_root=root,
+                                    ucrt64_prefixes=prefixes)
+
+    def test_default_ucrt64_prefixes_follow_the_toolchain_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            on_path = self.make_ucrt64(root / "path-install")
+            from_msys_path = self.make_ucrt64(root / "msys-path-install")
+            path = os.pathsep.join([
+                str(root / "other" / "mingw64" / "bin"), str(root / "ucrt64"),
+                f'"{on_path / "bin"}"', str(root / "tools" / "bin"),
+            ])
+            environment = {"PATH": path, "MSYS_PATH": str(from_msys_path / "bin")}
+            with mock.patch.dict(os.environ, environment):
+                prefixes = default_ucrt64_prefixes()
+                if os.name != "nt":
+                    # No SDK folder by default off Windows: the headers are system headers.
+                    self.assertEqual(prefixes, [])
+                    return
+                self.assertEqual(prefixes[:2], [on_path, from_msys_path])
+                self.assertEqual(len(prefixes), 3)
+                self.assertEqual(prefixes[2].name, "ucrt64")
+                # The production default: no prefix is passed, the environment names it.
+                installs = root / "VulkanSDK"
+                installs.mkdir()
+                self.assertEqual(
+                    discover_vulkan_sdk_source(environment="", install_root=installs),
+                    (on_path.resolve(), vulkan_sdk.SOURCE_UCRT64),
+                )
+            with mock.patch.dict(os.environ, {"PATH": str(root / "tools" / "bin"),
+                                              "MSYS_PATH": str(from_msys_path)}):
+                self.assertEqual(default_ucrt64_prefixes()[0], from_msys_path)
 
     def test_invalid_environment_fails_with_actionable_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,7 +212,7 @@ class VulkanSdkDiscoveryTests(unittest.TestCase):
             missing = Path(tmp) / "does-not-exist"
             self.assertFalse(missing.is_dir())
             with self.assertRaises(VulkanSdkError) as ctx:
-                discover_vulkan_sdk(environment="", install_root=missing)
+                discover_vulkan_sdk(environment="", install_root=missing, ucrt64_prefixes=())
             self.assertNotIsInstance(ctx.exception.__cause__, FileNotFoundError)
             self.assertNotIsInstance(ctx.exception.__cause__, OSError)
             self.assertIn("No usable Vulkan SDK", str(ctx.exception))
@@ -143,15 +236,18 @@ class VulkanSdkPowerShellParityTests(unittest.TestCase):
         self.assertEqual(self._ps1_list("headers"), ["\\".join(p) for p in vulkan_sdk.HEADER_CANDIDATES])
         self.assertEqual(self._ps1_list("libraries"), ["\\".join(p) for p in vulkan_sdk.LIBRARY_CANDIDATES])
 
-    def _resolve(self, environment: str, install_root: str) -> subprocess.CompletedProcess[str]:
+    def _resolve(self, environment: str, install_root: str, extra: str = "",
+                 overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         shell = shutil.which("pwsh")
         if shell is None:
             self.skipTest("PowerShell 7.6+ (pwsh) is required")
         script = (
             f". '{self.PS1}'; "
             f"Resolve-VulkanSdk -EnvironmentPath '{environment}' -InstallRoot '{install_root}'"
+            f"{extra}"
         )
         env = {k: v for k, v in os.environ.items() if k != "VULKAN_SDK"}
+        env.update(overrides or {})
         return subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, timeout=120, env=env,
@@ -168,6 +264,63 @@ class VulkanSdkPowerShellParityTests(unittest.TestCase):
             done = self._resolve(str(root), str(Path(tmp) / "none"))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(Path(done.stdout.strip()).resolve(), root.resolve())
+
+    def test_manager_falls_back_to_ucrt64_like_the_python_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installs = root / "VulkanSDK"
+            installs.mkdir()
+            prefix = VulkanSdkDiscoveryTests.make_ucrt64(root)
+            absent = root / "absent" / "ucrt64"
+            expected = discover_vulkan_sdk(environment="", install_root=installs,
+                                           ucrt64_prefixes=[absent, prefix])
+            done = self._resolve("", str(installs), f" -Ucrt64Prefix '{absent}','{prefix}'")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(Path(done.stdout.strip()).resolve(), expected)
+            # No prefix at all is the old result: nothing usable, by name.
+            done = self._resolve("", str(installs), " -Ucrt64Prefix @()")
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("No usable Vulkan SDK found", done.stderr)
+            # An unusable VULKAN_SDK is an error before any fallback.
+            done = self._resolve(str(root / "missing"), str(installs), f" -Ucrt64Prefix '{prefix}'")
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("VULKAN_SDK points to an unusable", done.stderr)
+            # An installed SDK wins over the prefix.
+            installed = VulkanSdkDiscoveryTests().make_sdk(installs, "1.9.0.0")
+            done = self._resolve("", str(installs), f" -Ucrt64Prefix '{prefix}'")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(Path(done.stdout.strip()).resolve(), installed.resolve())
+
+    @unittest.skipUnless(os.name == "nt", "the MSYS2 UCRT64 prefixes exist only on Windows")
+    def test_manager_default_ucrt64_prefixes_match_the_python_discovery(self) -> None:
+        shell = shutil.which("pwsh")
+        if shell is None:
+            self.skipTest("PowerShell 7.6+ (pwsh) is required")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            on_path = VulkanSdkDiscoveryTests.make_ucrt64(root / "path-install")
+            from_msys_path = VulkanSdkDiscoveryTests.make_ucrt64(root / "msys-path-install")
+            overrides = {
+                "PATH": os.pathsep.join([str(root / "ucrt64"), f"{on_path / 'bin'}{os.sep}",
+                                         str(root / "tools" / "bin")]),
+                "MSYS_PATH": str(from_msys_path),
+            }
+            with mock.patch.dict(os.environ, overrides):
+                expected = [str(prefix) for prefix in default_ucrt64_prefixes()]
+                listed = subprocess.run(
+                    [shell, "-NoProfile", "-NonInteractive", "-Command",
+                     f". '{self.PS1}'; Get-DefaultUcrt64Prefix"],
+                    capture_output=True, text=True, timeout=120, env=dict(os.environ),
+                )
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertEqual(listed.stdout.split(), expected)
+            self.assertEqual(expected[:2], [str(on_path), str(from_msys_path)])
+            # With nothing installed, the manager resolves the prefix PATH names.
+            installs = root / "VulkanSDK"
+            installs.mkdir()
+            done = self._resolve("", str(installs), overrides=overrides)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(Path(done.stdout.strip()).resolve(), on_path.resolve())
 
     def test_manager_scan_orders_versions_like_the_python_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
