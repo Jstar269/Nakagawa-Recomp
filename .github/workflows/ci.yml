@@ -1003,9 +1003,10 @@ jobs:
       # install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
+        shell: bash
         run: |
-          SDL3_VERSION=3.4.20
-          SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
           {
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
@@ -2014,9 +2015,10 @@ jobs:
       # install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
+        shell: bash
         run: |
-          SDL3_VERSION=3.4.20
-          SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
           {
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
