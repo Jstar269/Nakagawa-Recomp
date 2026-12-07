@@ -16,6 +16,15 @@
 #include "cheats.h"            /* the user's cheats at each VBLANK (#2639) */
 #include <time.h>
 
+#if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+#include "ge_renderer.h"
+#define DISPLAY_SYNC_GUEST_FB(desc) ge_renderer_get()->sync_guest_fb(desc)
+#define DISPLAY_NOTE_GUEST_FLIP() ge_renderer_get()->note_guest_flip()
+#else
+#define DISPLAY_SYNC_GUEST_FB(desc) gegpu_sync_guest_fb(desc)
+#define DISPLAY_NOTE_GUEST_FLIP() gegpu_note_guest_flip()
+#endif
+
 #ifdef _WIN32
 uint64_t sr_host_monotonic_ms(void) { return GetTickCount64(); }
 #else
@@ -145,7 +154,7 @@ static uint32_t display_setframebuf_reject(uint32_t err, uint32_t addr, int32_t 
  * current. NO_TARGET is a validated answer: it means guest memory is authoritative. */
 static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, const char *what) {
     GeGpuFbDescriptor d = { fbaddr, fmt, stride, 480u, 272u };
-    int rc = gegpu_sync_guest_fb(&d);
+    int rc = DISPLAY_SYNC_GUEST_FB(&d);
     if (rc == GEGPU_SYNC_OK || rc == GEGPU_SYNC_NO_TARGET) return 1;
     fprintf(stderr,
             "%s: snapshot synchronisation FAILED (rc=%d) for addr=0x%08x fmt=%u stride=%u "
@@ -156,7 +165,7 @@ static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, cons
 static int display_address_valid(uint32_t addr) {
     uint32_t phys = (uint32_t)SR_PHYS(addr);
     return (phys >= 0x04000000u && phys < 0x04200000u) ||
-           (phys >= 0x08000000u && phys < 0x0c000000u);
+           (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END);
 }
 
 /* Validate the complete host-read span before the presenter dereferences it.
@@ -181,8 +190,8 @@ static int display_host_span_valid(const DisplayFrameState *fb) {
     if (!sr_size_add_ok(phys, bytes - 1u, &last)) return 0;
     if (phys >= 0x04000000u && phys < 0x04200000u)
         if (last >= 0x04200000u) return 0;
-    if (phys >= 0x08000000u && phys < 0x0c000000u)
-        if (last >= 0x0c000000u) return 0;
+    if (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END)
+        if (last >= SR_GUEST_RAM_END) return 0;
     return sr_guest_span_readable(fb->addr, bytes);
 }
 
@@ -201,6 +210,22 @@ void sr_display_note_gpu_present(void) {
     s_present_used_gpu = 1;
 }
 
+#if defined(__3DS__) && defined(__arm__) && !defined(__thumb__)
+/* Both rows were validated by the display path and live in separate allocations.
+ * The caller checks 4-byte alignment and whole 32-byte blocks. */
+static void display_copy_aligned_row(uint8_t *dst, const uint8_t *src, size_t bytes) {
+    const uint8_t *end = src + bytes;
+    __asm__ volatile (
+        "1: ldmia %[src]!, {r4-r11}\n\t"
+        "stmia %[dst]!, {r4-r11}\n\t"
+        "cmp %[src], %[end]\n\t"
+        "bne 1b"
+        : [dst] "+&r" (dst), [src] "+&r" (src)
+        : [end] "r" (end)
+        : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "memory", "cc");
+}
+#endif
+
 static void display_remember_scanout(void) {
     const int previous_gpu = s_shown_scanout.gpu;
     const uint32_t bpp = s_display_active.fmt == 3 ? 4u : 2u;
@@ -218,8 +243,19 @@ static void display_remember_scanout(void) {
     }
     if (previous_gpu) ge_watch_cpu_scanout(0, 0, 0, 0);
     const uint8_t *src = SR_HOST_LINEAR(s_display_active.addr);
-    for (unsigned row = 0; row < SCANOUT_HEIGHT; row++)
-        memcpy(s_shown_scanout.pixels[row], src + row * pitch, row_bytes);
+#if defined(__3DS__) && defined(__arm__) && !defined(__thumb__)
+    if ((((uintptr_t)s_shown_scanout.pixels | (uintptr_t)src | pitch) & 3u) == 0u && row_bytes % 32u == 0u) {
+        for (unsigned row = 0; row < SCANOUT_HEIGHT; row++)
+            display_copy_aligned_row(s_shown_scanout.pixels[row], src + row * pitch, row_bytes);
+    } else
+#endif
+    {
+        for (unsigned row = 0; row < SCANOUT_HEIGHT; row++)
+            memcpy(s_shown_scanout.pixels[row], src + row * pitch, row_bytes);
+    }
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+    sched_scanout_mark_clean();
+#endif
 }
 
 static int display_scanout_matches(void) {
@@ -228,20 +264,87 @@ static int display_scanout_matches(void) {
     return fb->addr == shown->addr && fb->fmt == shown->fmt && fb->stride == shown->stride;
 }
 
+#ifdef __3DS__
+/* Full visible-row equality. The fallback also handles unaligned guest
+ * backing and any size that would leave a partial eight-word block. */
+typedef uint32_t ScanoutWord __attribute__((may_alias));
+
+static int display_scanout_row_differs(const uint8_t *shown, const uint8_t *src, size_t bytes) {
+    if (!bytes || (((uintptr_t)shown | (uintptr_t)src) & 3u) != 0u || bytes % 32u != 0u)
+        return memcmp(shown, src, bytes) != 0;
+#if defined(__arm__) && !defined(__thumb__)
+    const uint8_t *end = shown + bytes;
+    uint32_t different;
+    __asm__ volatile (
+        "1: ldmia %[a]!, {r4-r7}\n\t"
+        "ldmia %[b]!, {r8-r11}\n\t"
+        /* Once a lane differs, the later conditional tests preserve Z. */
+        "teq r4, r8\n\t"
+        "teqeq r5, r9\n\t"
+        "teqeq r6, r10\n\t"
+        "teqeq r7, r11\n\t"
+        /* The second half is inside the validated 32-byte block. */
+        "ldmeq %[a]!, {r4-r7}\n\t"
+        "ldmeq %[b]!, {r8-r11}\n\t"
+        "teqeq r4, r8\n\t"
+        "teqeq r5, r9\n\t"
+        "teqeq r6, r10\n\t"
+        "teqeq r7, r11\n\t"
+        "bne 2f\n\t"
+        "cmp %[a], %[end]\n\t"
+        "bne 1b\n\t"
+        "mov %[different], #0\n\t"
+        "b 3f\n\t"
+        "2: mov %[different], #1\n\t"
+        "3:\n\t"
+        : [a] "+&r" (shown), [b] "+&r" (src), [different] "=&r" (different)
+        : [end] "r" (end)
+        : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "memory", "cc");
+    return different != 0;
+#else
+    const ScanoutWord *a = (const ScanoutWord *)(const void *)shown;
+    const ScanoutWord *b = (const ScanoutWord *)(const void *)src;
+    for (const ScanoutWord *end = a + bytes / sizeof *a; a != end; a += 8, b += 8) {
+        if (((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) |
+             (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]) | (a[7] ^ b[7])) != 0u)
+            return 1;
+    }
+    return 0;
+#endif
+}
+#endif
+
+#ifdef SR_HLE_THREAD_SELFTEST
+unsigned sr_test_scanout_comparisons;
+#endif
+
 static int display_static_scanout_changed(void) {
     const DisplayFrameState *fb = &s_display_active;
     if (!s_display_configured || !fb->addr || !display_scanout_matches() || !gui_on())
         return 0;
     if (s_shown_scanout.gpu)
         return ge_scanout_cpu_written();
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+    if (sched_scanout_batch_clean()) return 0;
+#endif
+#ifdef SR_HLE_THREAD_SELFTEST
+    sr_test_scanout_comparisons++;
+#endif
     /* The exact descriptor passed the host-read span check at presentation.
      * Check guest backing bytes, without syncing or changing GE ownership. */
     const uint32_t bpp = fb->fmt == 3 ? 4u : 2u;
     const size_t pitch = (size_t)fb->stride * bpp;
     const uint8_t *src = SR_HOST_LINEAR(fb->addr);
     for (unsigned row = 0; row < SCANOUT_HEIGHT; row++)
+#ifdef __3DS__
+        if (display_scanout_row_differs(s_shown_scanout.pixels[row], src + row * pitch, SCANOUT_WIDTH * bpp))
+#else
         if (memcmp(s_shown_scanout.pixels[row], src + row * pitch, SCANOUT_WIDTH * bpp) != 0)
+#endif
             return 1;
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+    sched_scanout_mark_clean();
+#endif
     return 0;
 }
 
@@ -368,7 +471,7 @@ static void display_present_active(int guest_flip) {
         /* The recording and host mip-chain windows count the guest's flips
          * before the presenter's slot rule can drop any. */
         sr_videorec_guest_flip();
-        gegpu_note_guest_flip();
+        DISPLAY_NOTE_GUEST_FLIP();
     }
     display_present_frame();
     sr_capture_cancel();
@@ -422,7 +525,7 @@ static void fb_decode_px(uint32_t fbaddr, int fmt, uint32_t stride, int x, int y
 static int route_sync_fb(void) {
     GeGpuFbDescriptor d = { s_display_active.addr, (uint32_t)s_display_active.fmt,
                             (uint32_t)s_display_active.stride, 480u, 272u };
-    int rc = gegpu_sync_guest_fb(&d);
+    int rc = DISPLAY_SYNC_GUEST_FB(&d);
     if (rc == GEGPU_SYNC_OK || rc == GEGPU_SYNC_NO_TARGET) return 1;
     static int warned = 0;
     if (warned < 3) {
@@ -1264,6 +1367,13 @@ void sr_vblank_tick(void) {
     /* The user's cheats (cheats.h, #2639), after the latch so a button condition reads this
      * VBLANK's sample. Off, it is one branch and touches nothing. */
     sr_cheats_vblank();
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+    {
+        SrCheatsStatus cheats;
+        sr_cheats_status(&cheats);
+        if (cheats.applying) sched_scanout_invalidate();
+    }
+#endif
     /* No-frame watchdog: vblanks keep being delivered even when every game thread is
      * blocked, so a stretch with no new sceDisplaySetFrameBuf is a NO-NEW-FLIP
      * observation. It is not by itself a hang, scheduler-stall, or scene-transition
@@ -1376,6 +1486,9 @@ void sr_vblank_tick(void) {
      * Exit status 0 -- reaching the requested vblank is success, unlike the watchdog abort. */
     hle_state_sample_vblank(s_vcount);
     hle_enhancement_speed_vblank(s_vcount);
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+    if (ge_finish_masked_pending()) sched_scanout_invalidate();
+#endif
     {
         static uint32_t exit_at = 0; static int exit_init = 0;
         if (!exit_init) {

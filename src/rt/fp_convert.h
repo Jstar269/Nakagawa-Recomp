@@ -215,6 +215,189 @@ static inline int32_t sr_u32_as_s32(uint32_t bits) {
  * (tools/codegen.py, cfc1). */
 #define SR_FCR0_FIR 0x00003351u
 
+/* VFP11 needs privileged support code for gradual underflow and NaN inputs
+ * even with exception traps disabled (Arm DDI 0274H, section 5.2.1). Use
+ * integer significands for compact ARMv6K. Float arguments/results only move
+ * bits, so FPSCR rounding, traps, sticky flags and FZ are left untouched. */
+#if defined(__ARM_ARCH_6K__) && defined(SR_LITE_COMPACT_MEMORY)
+#define SR_FPU_ARM_WORD_ARITHMETIC 1
+#endif
+
+#if defined(SR_FPU_ARM_WORD_ARITHMETIC) || defined(SR_FPU_TEST_WORD_ARITHMETIC)
+static inline float sr_fpu_word_result(uint32_t bits) {
+    float v;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+/* Preserve whether any discarded bit was nonzero. The trailing three bits
+ * of a normalized significand represent guard, round and sticky. */
+static inline uint64_t sr_fpu_shift_sticky(uint64_t value, unsigned shift) {
+    if (!shift) return value;
+    if (shift >= 64) return value != 0;
+    return (value >> shift) | ((value << (64 - shift)) != 0);
+}
+
+/* A nonzero finite magnitude = significand * 2^(exponent-23). */
+static inline uint32_t sr_fpu_unpack_word(uint32_t magnitude, int *exponent) {
+    *exponent = (int)(magnitude >> 23) - 127;
+    if (*exponent >= -126) return (magnitude & 0x7fffffu) | 0x800000u;
+    unsigned shift = (unsigned)__builtin_clz(magnitude) - 8;
+    *exponent = -126 - (int)shift;
+    return magnitude << shift;
+}
+
+static inline uint32_t sr_fpu_round_word(uint32_t sig, uint32_t sign, unsigned mode) {
+    uint32_t low = sig & 7u;
+    uint32_t kept = sig >> 3;
+    if (mode == SR_FP_ROUND_NEAREST_EVEN)
+        return kept + (low > 4u || (low == 4u && (kept & 1u)));
+    return kept + (low && mode == (sign ? SR_FP_ROUND_NEGATIVE : SR_FP_ROUND_POSITIVE));
+}
+
+/* Input has its leading one at bit 26. FS tests tininess at full 24-bit
+ * precision, before reducing precision to fit the subnormal exponent. */
+static inline uint32_t sr_fpu_pack_word(uint32_t sign, int exponent, uint32_t sig, uint32_t fcr31) {
+    unsigned mode = fcr31 & SR_FCR31_RM_MASK;
+    uint32_t rounded = sr_fpu_round_word(sig, sign, mode);
+    if (exponent < -126) {
+        if ((fcr31 & SR_FCR31_FS) && (exponent < -127 || rounded < 0x1000000u))
+            return sign;
+        sig = (uint32_t)sr_fpu_shift_sticky(sig, (unsigned)(-126 - exponent));
+        return sign | sr_fpu_round_word(sig, sign, mode);
+    }
+    if (rounded == 0x1000000u) {
+        rounded >>= 1;
+        exponent++;
+    }
+    if (exponent > 127) {
+        int inf = mode == SR_FP_ROUND_NEAREST_EVEN ||
+                  mode == (sign ? SR_FP_ROUND_NEGATIVE : SR_FP_ROUND_POSITIVE);
+        return sign | (inf ? 0x7f800000u : 0x7f7fffffu);
+    }
+    return sign | ((uint32_t)(exponent + 127) << 23) | (rounded & 0x7fffffu);
+}
+
+static inline uint32_t sr_fpu_sum_words(uint32_t a, uint32_t b, int subtract, uint32_t fcr31) {
+    uint32_t am = a & 0x7fffffffu, bm = b & 0x7fffffffu;
+    if (am > 0x7f800000u) return a | 0x400000u;
+    if (bm > 0x7f800000u) return b | 0x400000u;
+    if (subtract) b ^= 0x80000000u;
+    /* Order by magnitude so differences are unsigned and keep a's sign. */
+    if (am < bm) {
+        uint32_t tmp = a;
+        a = b;
+        b = tmp;
+        tmp = am;
+        am = bm;
+        bm = tmp;
+    }
+    uint32_t sign = a & 0x80000000u;
+    int opposite = ((a ^ b) >> 31) != 0;
+    if (am == 0x7f800000u)
+        return opposite && am == bm ? 0x7fc00000u : a;
+    if (am == bm && opposite)
+        return (fcr31 & SR_FCR31_RM_MASK) == SR_FP_ROUND_NEGATIVE ? 0x80000000u : 0;
+    if (!am) return a;
+    int ae, be;
+    uint32_t as = sr_fpu_unpack_word(am, &ae) << 3;
+    if (!bm) return sr_fpu_pack_word(sign, ae, as, fcr31);
+    uint32_t bs = sr_fpu_unpack_word(bm, &be) << 3;
+    bs = (uint32_t)sr_fpu_shift_sticky(bs, (unsigned)(ae - be));
+    uint32_t sig = opposite ? as - bs : as + bs;
+    if (sig >= (1u << 27)) {
+        sig = (uint32_t)sr_fpu_shift_sticky(sig, 1);
+        ae++;
+    } else {
+        unsigned shift = (unsigned)__builtin_clz(sig) - 5;
+        sig <<= shift;
+        ae -= (int)shift;
+    }
+    return sr_fpu_pack_word(sign, ae, sig, fcr31);
+}
+
+static inline uint32_t sr_fpu_product_words(uint32_t a, uint32_t b, int divide, uint32_t fcr31) {
+    uint32_t am = a & 0x7fffffffu, bm = b & 0x7fffffffu;
+    uint32_t sign = (a ^ b) & 0x80000000u;
+    if (am > 0x7f800000u) return a | 0x400000u;
+    if (bm > 0x7f800000u) return b | 0x400000u;
+    if (divide) {
+        if (am == bm && (am == 0 || am == 0x7f800000u)) return 0x7fc00000u;
+        if (!bm || am == 0x7f800000u) return sign | 0x7f800000u;
+        if (!am || bm == 0x7f800000u) return sign;
+    } else {
+        if (am == 0x7f800000u || bm == 0x7f800000u)
+            return !am || !bm ? 0x7fc00000u : sign | 0x7f800000u;
+        if (!am || !bm) return sign;
+    }
+    int ae, be;
+    uint32_t as = sr_fpu_unpack_word(am, &ae);
+    uint32_t bs = sr_fpu_unpack_word(bm, &be);
+    if (divide) {
+        unsigned extra = as < bs;
+        uint64_t numerator = (uint64_t)as << (26 + extra);
+        uint32_t sig = (uint32_t)(numerator / bs) | (numerator % bs != 0);
+        return sr_fpu_pack_word(sign, ae - be - (int)extra, sig, fcr31);
+    }
+    uint64_t product = (uint64_t)as * bs;
+    unsigned extra = (unsigned)(product >> 47);
+    uint32_t sig = (uint32_t)sr_fpu_shift_sticky(product, 20 + extra);
+    return sr_fpu_pack_word(sign, ae + be + (int)extra, sig, fcr31);
+}
+
+static inline uint32_t sr_fpu_sqrt_word(uint32_t a, uint32_t fcr31) {
+    uint32_t magnitude = a & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return a | 0x400000u;
+    if (!magnitude) return a;
+    if (a >> 31) return 0x7fc00000u;
+    if (magnitude == 0x7f800000u) return a;
+    int exponent;
+    uint32_t sig = sr_fpu_unpack_word(magnitude, &exponent);
+    unsigned odd = (unsigned)exponent & 1u;
+    uint64_t radicand = (uint64_t)sig << (29 + odd);
+    /* Determine the 27-bit root one bit at a time. The exact remainder
+     * distinguishes an exact square from a value above the retained bits. */
+    uint32_t root = 0;
+    for (uint32_t bit = 1u << 26; bit; bit >>= 1) {
+        uint32_t trial = root | bit;
+        if ((uint64_t)trial * trial <= radicand) root = trial;
+    }
+    uint32_t sticky = (uint64_t)root * root != radicand;
+    return sr_fpu_pack_word(0, (exponent - (int)odd) / 2, root | sticky, fcr31);
+}
+
+static inline uint32_t sr_fpu_from_s32_word(int32_t v, uint32_t fcr31) {
+    if (!v) return 0;
+    uint32_t magnitude = v < 0 ? 0u - (uint32_t)v : (uint32_t)v;
+    int exponent = 31 - __builtin_clz(magnitude);
+    uint32_t sig = exponent > 26
+        ? (uint32_t)sr_fpu_shift_sticky(magnitude, (unsigned)(exponent - 26))
+        : magnitude << (26 - exponent);
+    return sr_fpu_pack_word(v < 0 ? 0x80000000u : 0, exponent, sig, fcr31);
+}
+#endif
+
+#ifdef SR_FPU_ARM_WORD_ARITHMETIC
+static inline float sr_fpu_add_s(float a, float b, uint32_t fcr31) {
+    return sr_fpu_word_result(sr_fpu_sum_words(sr_float_bits(a), sr_float_bits(b), 0, fcr31));
+}
+static inline float sr_fpu_sub_s(float a, float b, uint32_t fcr31) {
+    return sr_fpu_word_result(sr_fpu_sum_words(sr_float_bits(a), sr_float_bits(b), 1, fcr31));
+}
+static inline float sr_fpu_mul_s(float a, float b, uint32_t fcr31) {
+    return sr_fpu_word_result(sr_fpu_product_words(sr_float_bits(a), sr_float_bits(b), 0, fcr31));
+}
+static inline float sr_fpu_div_s(float a, float b, uint32_t fcr31) {
+    return sr_fpu_word_result(sr_fpu_product_words(sr_float_bits(a), sr_float_bits(b), 1, fcr31));
+}
+static inline float sr_fpu_sqrt_s(float a, uint32_t fcr31) {
+    return sr_fpu_word_result(sr_fpu_sqrt_word(sr_float_bits(a), fcr31));
+}
+static inline float sr_fpu_cvt_s_w(int32_t value, uint32_t fcr31) {
+    return sr_fpu_word_result(sr_fpu_from_s32_word(value, fcr31));
+}
+#else
+
 /* The MXCSR backend needs the float arithmetic itself to run on SSE: GCC and Clang define
  * __SSE_MATH__ only then. An x86 build whose float math runs on the x87 unit (the 32-bit GCC
  * default, -mfpmath=387, or no SSE2) would set MXCSR while add/sub/mul/div run on the x87 unit under its own control word and
@@ -561,6 +744,8 @@ static inline float sr_fpu_cvt_s_w(int32_t value, uint32_t fcr31) {
     sr_fpu_env_restore(saved);
     return vr;
 }
+
+#endif /* SR_FPU_ARM_WORD_ARITHMETIC */
 
 /* MIPS32 C.cond.fmt needs raw-word ordering: a host comparison can apply DAZ to
  * a denormal before the predicate sees it. The reference lane is independent of

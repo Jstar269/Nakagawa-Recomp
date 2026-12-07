@@ -1973,9 +1973,17 @@ class TestPresenterContract(unittest.TestCase):
         self.assertLess(present.index("wide_compose(t, fbaddr"), present.index("sdl3vk_present_image_ex("))
         self.assertLess(present.index("sdl3vk_present_image_ex("), present.index("ge_wide_shown(fbaddr)"))
         self.assertIn("    if (pr == -1) return GEGPU_PRESENT_TARGET_FAILED;\n    return pr;\n}", present)
-        # Only the two intended returns carry the code: the unprepared target and the failed present.
-        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 2)
+        # Only the three intended returns carry the code: the unprepared target, the failed present,
+        # and a display buffer near the end of VRAM whose GPU-valid target could not be written back
+        # (#3693). That buffer is presented by the CPU from guest VRAM, so a failed write-back leaves
+        # the newest pixels only in the image: the gui.c branch above then declines the frame, since
+        # its guest sync refuses rows past the end of VRAM (coherence case near-end-present).
+        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 3)
         self.assertIn("if (!target_prepare_present(t)) return GEGPU_PRESENT_TARGET_FAILED;", present)
+        self.assertIn(
+            "if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;",
+            present,
+        )
         self.assertIn("if (!is_vram(fbaddr)) { s_cnt_present_cpu++; return GEGPU_PRESENT_NOT_RESIDENT; }", present)
         # The GE selftest drives the present-failure path through the existing fault seam.
         selftest = (root / "gpu_sdl3vk" / "ge_gpu_selftest.inc").read_text(encoding="utf-8")
@@ -5593,6 +5601,45 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+
+    def test_the_stall_is_the_encoders_own_count_not_the_recorders_write_time(self):
+        """#3481: the videorec step proves its encoder stalled from the encoder's report.
+
+        The old bound on encoder_write_ms (half the stalls' time) failed on a loaded host with
+        nothing wrong; 1568 ms for 111 frames is one of #3481's runs. A Linux pipe holds less than
+        the rest of a 480x272 frame, so every stall held the recorder and its write time must cover
+        the stalls; a pipe that holds the frame (Windows) holds it in none.
+        """
+        g = display_generator
+        frame_bytes = 480 * 272 * 4
+        stalled_us = 111 * g.VIDEOREC_STALL_MS * 1000 + 4321
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / "stalls.txt"
+
+            def check(text, write_ms, pipe_bytes):
+                if text is None:
+                    report.unlink(missing_ok=True)
+                else:
+                    report.write_text(text, encoding="ascii")
+                with mock.patch.object(g, "_new_pipe_bytes", return_value=pipe_bytes):
+                    return g._videorec_stalls(report, 111, frame_bytes, write_ms)
+
+            held_all = f"stalls=111 held=111 stalled_us={stalled_us}\n"
+            held_none = f"stalls=111 held=0 stalled_us={stalled_us}\n"
+            self.assertEqual(check(held_all, 4500, 65536), (111, 111, stalled_us // 1000))
+            self.assertEqual(check(held_none, 1568, 0), (111, 0, stalled_us // 1000))
+            failures = (
+                (None, 4500, 65536, "wrote no stall report"),
+                ("stalls=111 held=111\n", 4500, 65536, "is not 'stalls=N held=N stalled_us=N'"),
+                (f"stalls=110 held=110 stalled_us={stalled_us}\n", 4500, 65536, "stalled 110 times"),
+                ("stalls=111 held=111 stalled_us=4439999\n", 4500, 65536, "the stall did not happen"),
+                (held_none, 4500, 65536, "0 of the fake encoder's 111 stalls held the recorder"),
+                (held_all, 4500, 0, "111 of the fake encoder's 111 stalls held the recorder"),
+                (held_all, 1568, 65536, "encoder writes took 1568 ms, though the encoder held them"),
+            )
+            for text, write_ms, pipe_bytes, message in failures:
+                with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    check(text, write_ms, pipe_bytes)
 
 
 class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
