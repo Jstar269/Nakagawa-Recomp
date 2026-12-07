@@ -24461,6 +24461,130 @@ int main(int argc, char **argv) {
         assert(test_remove_tree(root));
         printf("[PLAYER_STATE_TEST] factory reset refuses an unverified rooted layout PASSED\n");
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        /* #3761 review: the move plan nests folders by their names. A cache base that is a
+           link to the data folder puts the cache inside the data under an unrelated name, so
+           the plan would move the data and then the cache again from inside the moved data.
+           Refused at the confirmation and at the reset, with both folders left in place.
+           Failing before: the names did not nest, so the confirmation opened and the plan
+           listed the cache beside the data. */
+        char data[NK_MAX_PATH];
+        char link[NK_MAX_PATH];
+        char cache[NK_MAX_PATH];
+        char data_mark[NK_MAX_PATH + 32];
+        char cache_mark[NK_MAX_PATH + 32];
+        char data_backup[NK_MAX_PATH + 32];
+        char kept_cache_home[NK_MAX_PATH];
+        const char *cache_home = getenv("XDG_CACHE_HOME");
+        bool had_cache_home = cache_home != NULL;
+        snprintf(kept_cache_home, sizeof(kept_cache_home), "%s", had_cache_home ? cache_home : "");
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        snprintf(link, sizeof(link), "%.*s/reset-cache-alias", NK_MAX_PATH - 32,
+                 native_test_get_root());
+        assert(symlink(data, link) == 0);
+        set_environment_value("XDG_CACHE_HOME", link);
+        assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+        assert(!native_test_path_within(cache, data) && !native_test_path_within(data, cache));
+        snprintf(data_mark, sizeof(data_mark), "%.*s/reset-alias-mark.txt", NK_MAX_PATH - 1, data);
+        snprintf(cache_mark, sizeof(cache_mark), "%.*s/reset-alias-mark.txt", NK_MAX_PATH - 1, cache);
+        snprintf(data_backup, sizeof(data_backup), "%.*s-backup-20261207-010203", NK_MAX_PATH - 1, data);
+        write_text_file(data_mark, "data\n");
+        write_text_file(cache_mark, "cache\n");
+
+        PlayerApp *aliased = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(aliased != NULL);
+        player_app_open_factory_reset(aliased);
+        assert(aliased->active_view == VIEW_ERROR);
+        assert(strcmp(aliased->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(player_app_factory_reset_folders(aliased, NULL, PLAYER_FACTORY_RESET_FOLDERS) == 0u);
+        memset(&aliased->last_error, 0, sizeof(aliased->last_error));
+        assert(!player_app_factory_reset(aliased, "20261207-010203"));
+        assert(strcmp(aliased->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(!aliased->factory_reset_done && !aliased->should_quit);
+        assert(nk_platform_file_exists(data_mark) && nk_platform_file_exists(cache_mark));
+        assert(!nk_platform_dir_exists(data_backup));
+
+        /* The same folders without the alias are a layout the reset accepts. */
+        assert(remove(cache_mark) == 0);
+        assert(test_remove_tree(cache));
+        restore_environment_value("XDG_CACHE_HOME", kept_cache_home, had_cache_home);
+        assert(unlink(link) == 0);
+        aliased->active_view = VIEW_SETTINGS;
+        player_app_open_factory_reset(aliased);
+        assert(aliased->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        assert(remove(data_mark) == 0);
+        free(aliased);
+        printf("[PLAYER_STATE_TEST] factory reset refuses a folder linked inside another PASSED\n");
+    }
+    {
+        /* #3761 review: the one collocated layout the reset accepts, the legacy Linux
+           defaults with the config and data homes the same folder, confirms and moves
+           that folder aside; the same layout reached through a link to its homes is
+           refused, with nothing moved. Synthetic homes in this test's root. */
+        static const char *const homes[] = {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"};
+        char kept_home[3][NK_MAX_PATH];
+        bool had_home[3];
+        for (size_t i = 0; i < 3u; ++i) {
+            const char *value = getenv(homes[i]);
+            had_home[i] = value != NULL;
+            snprintf(kept_home[i], sizeof(kept_home[i]), "%s", value ? value : "");
+        }
+        char xdg[NK_MAX_PATH];
+        char xdg_link[NK_MAX_PATH];
+        char cache_home[NK_MAX_PATH];
+        char legacy[NK_MAX_PATH + 32];
+        char legacy_mark[NK_MAX_PATH + 64];
+        char legacy_backup[NK_MAX_PATH + 64];
+        char moved_mark[NK_MAX_PATH + 128];
+        snprintf(xdg, sizeof(xdg), "%.*s/legacy-xdg", NK_MAX_PATH - 32, native_test_get_root());
+        snprintf(xdg_link, sizeof(xdg_link), "%.*s/legacy-xdg-link", NK_MAX_PATH - 32,
+                 native_test_get_root());
+        snprintf(cache_home, sizeof(cache_home), "%.*s/legacy-xdg-cache", NK_MAX_PATH - 32,
+                 native_test_get_root());
+        snprintf(legacy, sizeof(legacy), "%s/nakagawa-recomp", xdg);
+        snprintf(legacy_mark, sizeof(legacy_mark), "%s/library.json", legacy);
+        assert(nk_platform_mkdir_p(legacy) && nk_platform_mkdir_p(cache_home));
+        write_text_file(legacy_mark, "{\"games\": []}\n");
+        assert(symlink(xdg, xdg_link) == 0);
+        set_environment_value("XDG_CACHE_HOME", cache_home);
+
+        /* Through the link: the legacy folder's name is not where it is on disk. */
+        set_environment_value("XDG_DATA_HOME", xdg_link);
+        set_environment_value("XDG_CONFIG_HOME", xdg_link);
+        PlayerApp *legacy_app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(legacy_app != NULL);
+        player_app_open_factory_reset(legacy_app);
+        assert(legacy_app->active_view == VIEW_ERROR);
+        assert(strcmp(legacy_app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(!player_app_factory_reset(legacy_app, "20261207-010204"));
+        assert(!legacy_app->factory_reset_done && nk_platform_file_exists(legacy_mark));
+
+        /* Named directly: confirmed, and the whole legacy folder moves aside. */
+        set_environment_value("XDG_DATA_HOME", xdg);
+        set_environment_value("XDG_CONFIG_HOME", xdg);
+        memset(&legacy_app->last_error, 0, sizeof(legacy_app->last_error));
+        legacy_app->active_view = VIEW_SETTINGS;
+        player_app_open_factory_reset(legacy_app);
+        assert(legacy_app->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+        size_t folder_count =
+            player_app_factory_reset_folders(legacy_app, folders, PLAYER_FACTORY_RESET_FOLDERS);
+        assert(folder_count >= 1u && strcmp(folders[0], legacy) == 0);
+        assert(player_app_factory_reset(legacy_app, "20261207-010205"));
+        assert(legacy_app->factory_reset_done);
+        snprintf(legacy_backup, sizeof(legacy_backup), "%s-backup-20261207-010205", legacy);
+        snprintf(moved_mark, sizeof(moved_mark), "%s/library.json", legacy_backup);
+        assert(!nk_platform_dir_exists(legacy) && nk_platform_file_exists(moved_mark));
+
+        for (size_t i = 0; i < 3u; ++i)
+            restore_environment_value(homes[i], kept_home[i], had_home[i]);
+        assert(unlink(xdg_link) == 0);
+        assert(test_remove_tree(xdg) && test_remove_tree(cache_home));
+        free(legacy_app);
+        printf("[PLAYER_STATE_TEST] factory reset moves the collocated legacy folder, not a link to it PASSED\n");
+    }
+#endif
 
     /* 25. The file pickers (owner, 2026-10-29): a first run opens them at the
        Desktop, not at the folder Windows last remembered for this program (on

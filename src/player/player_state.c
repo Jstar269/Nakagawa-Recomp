@@ -8648,12 +8648,52 @@ static bool player_path_within(const char *path, const char *root) {
     return path[n] == '\0' || path[n] == '/' || path[n] == '\\';
 }
 
+/* The folders a reset may move that exist now, resolved and never created (looking does
+   not make a folder to move). */
+static size_t player_factory_reset_candidates(char found[][NK_MAX_PATH]) {
+    static const NkPathType types[] = {
+        NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
+    };
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        if (nk_platform_resolve_path(types[i], found[count], NK_MAX_PATH) &&
+            nk_platform_dir_exists(found[count])) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/* The move plan is built from the folders' names: one named inside another goes with it,
+   and the rest move one by one. That holds only when each pair of folders nests on disk
+   exactly as their names do. A link or junction in a folder or one of its parents can put a
+   folder inside another under an unrelated name, or make two names one folder; a reset
+   would then move a folder again inside an earlier move. False then, or when a folder's
+   place on disk cannot be read. */
+static bool player_factory_reset_nesting_matches_disk(void) {
+    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    size_t count = player_factory_reset_candidates(found);
+    for (size_t i = 0; i < count; ++i) {
+        if (!nk_platform_real_path(found[i], real[i], sizeof(real[i]))) return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = 0; j < count; ++j) {
+            if (i != j && player_path_within(found[i], found[j]) !=
+                              player_path_within(real[i], real[j]))
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool player_factory_reset_known_layout(void) {
     char data[NK_MAX_PATH];
     char config[NK_MAX_PATH];
     if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) ||
         !nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) ||
         strcmp(data, "/") == 0 || strcmp(config, "/") == 0) return false;
+    if (!player_factory_reset_nesting_matches_disk()) return false;
     if (!player_path_within(config, data) && !player_path_within(data, config)) return true;
     if (strcmp(data, config) != 0) return false;
 
@@ -8685,18 +8725,8 @@ void player_app_open_factory_reset(PlayerApp *app) {
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap) {
     if (!player_factory_reset_known_layout()) return 0;
-    static const NkPathType types[] = {
-        NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
-    };
     char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
-    size_t count = 0;
-    /* Resolved, never created: looking does not make a folder to move. */
-    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        if (nk_platform_resolve_path(types[i], found[count], sizeof(found[count])) &&
-            nk_platform_dir_exists(found[count])) {
-            ++count;
-        }
-    }
+    size_t count = player_factory_reset_candidates(found);
     /* A runtime root (--runtime-root) is not one of them: it can be a checkout or an
        install folder, whose own files a reset must never move. One inside these
        folders goes with them (audit 2026-11-17). */
