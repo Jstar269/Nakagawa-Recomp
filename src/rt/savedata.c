@@ -1612,6 +1612,11 @@ enum { SD_LOCK_HELD = 1, SD_LOCK_NONE = 0, SD_LOCK_BUSY = -1 };
 /* create: make PSP/SAVEDATA first when it is missing (a SAVE); otherwise a missing PSP/SAVEDATA
  * means there is no save data at all and nothing to lock (SD_LOCK_NONE). */
 static int savedata_lock(int create) {
+#ifdef SR_CD_BACKEND_3DS
+    (void)create;
+    fprintf(stderr, "SAVEDATA_LOCK_UNAVAILABLE: %s\n", sr_cd_backend_name());
+    return SD_LOCK_BUSY;
+#else
     char root[PATH_MAX];
     snprintf(root, sizeof(root), "%s/PSP/SAVEDATA", ms_root());
     if (!dir_exists(root)) {
@@ -1666,6 +1671,7 @@ static int savedata_lock(int create) {
     return SD_LOCK_BUSY;
 #endif
     return SD_LOCK_HELD;
+#endif
 }
 
 static void savedata_unlock(int held) {

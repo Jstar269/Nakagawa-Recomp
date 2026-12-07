@@ -977,6 +977,20 @@ presets leave it to the library.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
+A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
+fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
+(`src/rt/ace.h`) sets each variable that decides how an Authentic launch plays to the value that launch exports:
+`SR_ACE=off` and the other play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native
+resolution and frame rate with vblank pacing on (`SR_NOVBPACE` removed, as a normal launch removes it), both
+upscalers off, the retired part switches empty, and online play, cheats and developer mode off. It also clears
+`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`. A variable the environment set to another value
+is replaced, and one `LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line
+follows. A Lite run is therefore Authentic whatever it inherits. The rest of what the launcher exports is left as
+inherited: host preferences, the console's nickname and time zone, the online-play and cheat details the fixed
+switches make inert, the game's paths, and the routes only a launcher has. `tools/test_lite_profile.py` fails on a
+variable the launcher writes that is in neither the table nor that named list, and keeps the values the launcher
+spells out for an Authentic launch equal to the table's, with every retired switch in it.
+
 ### 10.2. Authentic Is Untouched
 
 With `SR_ACE=off` (the default: players opt in) every Ace branch sits behind one switch that stays false: the Vulkan
@@ -2789,6 +2803,15 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   `software_ge`. An explicitly selected GDI or software GE path alone does not trigger the notice.
   The notice shares the player's "Drawn in software" heading and explains why the game may run slower and
   how to hide the notice.
+- **Device features in the player.** The same event can append `missing_features`, a list of Vulkan
+  capabilities the run requested but its device lacks. It leaves the existing presenter, GE and fallback
+  values unchanged, so an older player still reads the path. The game page names the missing features and can
+  also explain that Vulkan is running on the CPU. The library card shows a Graphics Note indicator without
+  changing its size. Graphics notices are separate from package status. Hide keeps the recorded status and
+  hides the named features for this game during the player session. If a later launch reports a newly missing
+  feature alongside hidden ones, the game page names the new feature and keeps the others hidden. Each launch
+  reads a fresh status. A record without the optional field has no feature list. The feature list is not
+  added to the in-window overlay.
 - **Not in the window.** An effect the GPU renderer hands to the software rasterizer while the game runs (a
   `render_fallback` event) is named on the game's page in the player, not over the picture: the in-game UI is made
   at start so that no present pays for it, an authentic run with nothing to say at start makes none, and the notice

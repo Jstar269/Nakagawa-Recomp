@@ -1065,6 +1065,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 UnlockFileEx(handle, 0, 1, 0, &at_zero);
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
+                if (GetTickCount64() - start >= timeout_ms) return false;
                 continue;
             }
             break;

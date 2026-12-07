@@ -384,6 +384,7 @@ def template_words() -> frozenset[str]:
     summary = summarize(sample, codes)
     text = render_markdown(summary, "2000-01-01") + json.dumps(summary)
     text += " ".join(code.replace("_", " ") for code in codes)
+    text += " " + " ".join(CAUSE_NOTES.values())
     no_list = dict(summary, datafile={"version": None, "discs": None, "serials": None})
     text += render_markdown(no_list, "2000-01-01")
     return frozenset(_words(text))

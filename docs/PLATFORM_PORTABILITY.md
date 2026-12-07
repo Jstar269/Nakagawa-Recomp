@@ -25,10 +25,10 @@ Host behaviour goes through one seam, so a new host (Android
 [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)) changes the backends and not every
 caller:
 
-- `src/core/nk_platform.h`, with `nk_platform_win32.c` and `nk_platform_posix.c`, owns paths and
-  the per-user folders, file primitives, process spawn and window fronting, the executable path,
-  UTF-8 `main` arguments, the GUI program's standard streams, the system UI font, the SDL3_ttf
-  library names, path-name comparison, and `nk_platform_host_kind()`.
+- `src/core/nk_platform.h`, with `nk_platform_win32.c`, `nk_platform_posix.c` and, on the New 3DS,
+  `nk_platform_n3ds.c`, owns paths and the per-user folders, file primitives, process spawn and
+  window fronting, the executable path, UTF-8 `main` arguments, the GUI program's standard streams,
+  the system UI font, the SDL3_ttf library names, path-name comparison, and `nk_platform_host_kind()`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
@@ -100,6 +100,80 @@ to supply platform graphics, input, audio, storage, timing, and coroutine backen
 changing guest semantics. Vulkan cannot be assumed. Any port must follow the target platform's
 SDK, distribution, and homebrew or licensed-development rules; do not place proprietary SDK
 material in this repository.
+
+The opt-in Lite guest-memory layout (`SR_LITE_COMPACT_MEMORY`) packs 32 MiB of RAM, 2 MiB of
+physical VRAM and 16 KiB of scratchpad into one host allocation. The CPU can address VRAM
+through all four PSP views. To exercise this layout on a Linux PC, use a separate build root
+for the compact objects. The guest-memory suite builds its fixture for both layouts.
+
+```bash
+python3 -m unittest -v tools.test_guestmem_c tools.test_native_driver_hardening
+compact=(CC=gcc LITE_COMPACT_MEMORY=1 GAME_NAME=ci BUILD_ROOT=build/lite-memory-pc)
+make -j4 "${compact[@]}" videocodec-selftest hle-thread-selftest-build
+build/lite-memory-pc/ci/hle_thread_selftest.exe --display-static-scanout
+build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-exit-dump
+build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-partition-bounds
+```
+
+The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer
+identity check, the following runs on Mesa's software Vulkan driver with an Xvfb display.
+Set the driver path to the location of the installed Lavapipe manifest on your system.
+
+```bash
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SR_WINDOW_HIDDEN=1 \
+    xvfb-run -a make -j4 "${compact[@]}" vram-view-identity-selftest
+```
+
+A driver built with this option accepts a standalone ELF or a relocated flat image.
+Run the driver compiled for that guest program. For an image, use its actual base and entry
+addresses in place of the example values. The two `none` arguments disable trace input and output.
+
+```bash
+./driver program.elf none none
+./driver --image program.bin 0x08800000 0x08800000 none none
+```
+
+Leave `PSP_ISO` unset. Place the original `PARAM.SFO` beside a flat image so the loader
+can check its memory declaration. A standalone ELF may omit the sidecar. When a sidecar
+is present, an absent or zero integer `MEMSIZE` allows the loader to continue. A nonzero
+`MEMSIZE`, or a program span or entry requiring the upper 32 MiB of PSP RAM, stops with
+`LITE_64M_RAM_REQUIRED`. A malformed memory declaration or a missing required sidecar stops
+with `LITE_METADATA_UNREADABLE`.
+
+### Building the New 3DS homebrew cube
+
+The Lite bring-up target compiles the pinned PSPSDK `gu-cube` sample to native ARMv6K and
+uses the software GE for the top screen. The sample source and its lock are described in
+[Homebrew corpus](COMPATIBILITY.md#homebrew-corpus). Build from the repository root in a
+POSIX shell with devkitARM, 3dstools and the pinned PSPDEV installed. The Make variables
+`LITE_CTRU` and `LITE_SDL_PREFIX` select the target SDK libraries. This build uses libctru
+2.7.1 and the 3DS build of SDL 3.4.20. Both prefixes need their `include` and `lib`
+directories. The libctru prefix also supplies the SMDH icon.
+
+```sh
+make -j4 -f mk/lite_3ds.mk lite-3ds
+```
+
+The PC scaler, button mapping and frame-log tests run with `python3 -m unittest tools.test_lite_3ds`.
+The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
+file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
+start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.
+The display journal separates swaps the presenter queues from swaps it observes GSP complete.
+`LITE_SCANOUT accepted=1` samples the queued picture. Frame intervals and `LITE_EXIT frames`
+count swaps once the pending flag clears. `LITE_PRESENT_COUNTS` also names accepted swaps whose
+completion was unconfirmed at exit. The interval uses the time the application observed
+completion. It does not measure when a pixel became visible on the physical display.
+
+The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle pad
+drives the PSP analog stick. Audio uses the existing null output.
+
+The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
+available memory and writes frame windows and first-seen HID inputs on exit. Each window
+covers up to 60 observed completions, separating presentation work from any deferred
+display VBlank wait (`wait_avg_ms`). The `vb*` counts use top-screen GSP events between
+completion observations and flag intervals spanning APT suspend separately.
+The exit record includes the frame total, reason and observed stack use. Return the log
+to qualify the device run.
 
 ## Renderer seam (#3493)
 

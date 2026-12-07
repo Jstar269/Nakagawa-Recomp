@@ -947,6 +947,11 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
 
+/* The SR_GPU_GE value a title gets when its launch names none: what in-app Play sets
+   (nk_launch_start), and what a title started straight through Android's TitleActivity gets as its
+   default (nk_android_title.c), so the two launch paths pick the same GE. */
+#define NK_PLAY_GPU_GE "1"
+
 /* Process start, for hosts whose application model needs it. Android: copy stdout and stderr to
    the system log under log_tag (and to NK_ANDROID_LOG_FILE when set), and make the folder the app
    unpacked its bundled files to (NK_ANDROID_APP_DIR) the working directory, which is where
