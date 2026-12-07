@@ -442,14 +442,17 @@ static bool launch_cut_to_parent(char *path) {
     return true;
 }
 
-static const char *launch_memstick_verdict_code(NkMemstickRootVerdict verdict) {
+/* The reason= word of the MEMSTICK_ROOT_REFUSED log line. Lowercase like the player's other
+ * reason= values: these words name a log detail, not a problem-report code, and an uppercase
+ * literal in this file is read as one (tools/test_failure_codes.py). */
+static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict) {
     switch (verdict) {
-        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:  return "VOLUME_ROOT";
-        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:    return "REMOVABLE";
-        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:       return "REMOTE";
-        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME: return "OTHER_VOLUME";
-        case NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED:   return "UNRESOLVED";
-        default:                                    return "ALLOWED";
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:  return "volume_root";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:    return "removable";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:       return "remote";
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME: return "other_volume";
+        case NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED:   return "unresolved";
+        default:                                    return "allowed";
     }
 }
 
@@ -521,7 +524,7 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
              candidate, what, where, fix);
     fprintf(stderr, "[LAUNCH] MEMSTICK_ROOT_REFUSED reason=%s origin=%s path=%.600s "
                     "resolved=%.600s\n",
-            launch_memstick_verdict_code(verdict), named ? "SR_MEMSTICK" : "derived",
+            launch_memstick_verdict_reason(verdict), named ? "SR_MEMSTICK" : "derived",
             candidate, found ? resolved : "(none)");
     return false;
 }
