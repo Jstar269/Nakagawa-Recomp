@@ -481,6 +481,20 @@ def _exec_quote(value: str) -> str:
     return '"' + escaped.replace("%", "%%") + '"'
 
 
+def check_desktop_entry_values(**values: str) -> None:
+    """Refuse a value the desktop entry would have to hold with a line break in it.
+
+    Each entry key is one line, and the Exec quoting does not escape a line break, so such a
+    value would end the key early and leave a broken entry behind a successful install.
+    """
+    for name, value in values.items():
+        if "\n" in value or "\r" in value:
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_LINE_BREAK: the {name} {value!r} contains a line break, "
+                "which a desktop entry cannot hold; choose a name without one"
+            )
+
+
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
                         player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
@@ -489,6 +503,8 @@ def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
     entry = data / "applications" / DESKTOP_ENTRY_NAME
     icon = data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME
     player = dest / "bin" / player_name
+    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
+                                  "player arguments": arguments, "data folder": str(data)})
     lines = [
         "[Desktop Entry]",
         "Type=Application",
@@ -1577,6 +1593,12 @@ def main(argv=None) -> int:
             # nothing half done.
             for shortcut in shortcuts:
                 _check_shortcut_not_another_copys(shortcut, args.dest.resolve())
+        elif args.desktop_shortcut or args.start_menu_shortcut:
+            # Before staging, so a name the entry cannot hold leaves nothing half done.
+            check_desktop_entry_values(**{"install folder": str(args.dest.resolve()),
+                                          # The staged name, which follows a link.
+                                          "player name": args.player.resolve().name,
+                                          "player arguments": args.arguments})
         record = stage_install(
             args.dest, args.player, revision=args.revision,
             allow_player_source_mismatch=args.allow_player_source_mismatch,

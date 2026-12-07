@@ -687,6 +687,41 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(shlex.split(section["Exec"]), [str(staged)])
         self.assertEqual(section["TryExec"], str(staged))
 
+    def test_a_player_name_with_a_line_break_is_refused_before_staging(self):
+        """A line break would end the Exec and TryExec keys early: refuse it, stage nothing."""
+        dest = self.root / "custom install"
+        player = self.root / "custom\nplayer"
+        if os.name != "nt":  # Windows file names cannot hold a line break; the refusal comes first.
+            player.write_bytes(b"player")
+        real_stage = stage_install.stage_install
+        staged = []
+
+        def stage_with_fixture(target, source, **kwargs):
+            staged.append(source)
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            status = stage_install.main(["--dest", str(dest), "--player", str(player),
+                                         "--desktop-shortcut"])
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_LINE_BREAK", err.getvalue())
+        self.assertIn("player name", err.getvalue())
+        self.assertEqual(staged, [])
+        self.assertFalse(dest.exists())
+        self.assertFalse((self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME).exists())
+
+    def test_the_entry_writer_refuses_a_line_break_in_any_value(self):
+        dest = self.root / "install"
+        for kwargs in ({"player_name": "a\rb"}, {"arguments": "--x\n--y"}):
+            with self.subTest(**kwargs), self.assertRaisesRegex(
+                    stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINE_BREAK"):
+                stage_install.write_desktop_entry(dest, **kwargs)
+        with self.assertRaisesRegex(stage_install.InstallError, "install folder"):
+            stage_install.write_desktop_entry(self.root / "in\nstall")
+        self.assertFalse((self.data / "applications").exists())
+
     def test_desktop_icon_is_a_256_pixel_png(self):
         _, icon = stage_install.write_desktop_entry(self.root / "install")
         data = icon.read_bytes()

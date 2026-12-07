@@ -654,6 +654,10 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(valid, reason)
         other = self.key(compiler="gcc:other")
         self.assertNotEqual(other, key)
+        # Both manifests agree, so only the caller-key guard can refuse a caller that wants another key.
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=other)
+        self.assertFalse(valid)
+        self.assertEqual(reason, "package cache key does not match the expected key")
         package_cache.write_completion_manifest(package_dir, other)
         for expected in (None, other):
             with self.subTest(expected_key="none" if expected is None else "completion manifest's"):
