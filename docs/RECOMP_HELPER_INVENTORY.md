@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **563** (declared in `recomp.h`: 478)
-- reach class: emitter-reached 93, production-runtime-only 429, selftest-only 0, address-only 7, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 481
+- helpers: **566** (declared in `recomp.h`: 481)
+- reach class: emitter-reached 93, production-runtime-only 432, selftest-only 0, address-only 7, none 34
+- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 484
 
 ## Helpers
 
@@ -208,6 +208,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_root_uid` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_rotate_thread_ready_queue` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_run` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_scanout_batch_clean` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_scanout_invalidate` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_scanout_mark_clean` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_service_kick` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_service_wait` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_servicing_interrupts` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |

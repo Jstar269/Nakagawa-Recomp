@@ -2193,8 +2193,13 @@ static inline void sr_resume_unpark(CpuState *s) {
  * guest out of frames the chain entered before it, so its record releases them
  * (SR_TAIL_RELEASES) with a bound, `release_sp`: a load below where $sp was (a switch) leaves
  * every frame, and one at or above the body's entry $sp leaves those whose restore is at or
- * below the $sp it loaded. A load that stays inside an earlier body's frame, such as an
- * alloca free in a piece of it, keeps that body's restore. At the load, a switch to a stack
+ * below the $sp it loaded. A write of $sp from two other registers gets the same verdict as a
+ * load. One that moves $sp by a register (`addu sp, sp, reg`) leaves only at or above the
+ * entry SP, as eh_return's `addu sp, sp, v1` does (#3576), with the $sp it landed on as the
+ * bound; moving down, an alloca by a negative size, it stays. An alloca's
+ * `subu sp, sp, reg` is an ordinary frame adjustment and keeps the restore. A load that
+ * stays inside an earlier body's frame, such as an alloca free in a piece of it, keeps that
+ * body's restore. At the load, a switch to a stack
  * that itself lies inside that frame (a coroutine stack in a caller's locals) looks the same,
  * so it also keeps the restore, and the chain ends at that body's entry SP instead of on the
  * switched stack; that case stays open (#1935). A voided restore is no longer the
@@ -2976,6 +2981,12 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+/* Exact software scanout observation within the current VBLANK service batch. */
+int      sched_scanout_batch_clean(void);
+void     sched_scanout_mark_clean(void);
+void     sched_scanout_invalidate(void);
+#endif
 /* The buttons of the newest pad sample (hle_input.c): the state latched at the last VBLANK,
  * which every sample the guest reads until the next one carries, unless late pad sampling
  * (ace.h, pad=late) has refreshed that sample since (ctrl_refresh_newest). The cheats read it at

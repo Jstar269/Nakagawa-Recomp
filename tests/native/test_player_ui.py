@@ -1567,6 +1567,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
+        extra_args: tuple[str, ...] = (),
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -1893,6 +1894,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
 
+            # Arguments a shortcut, "Open with" or a dragged file put on the command line.
+            args.extend(extra_args)
             effective_timeout = compute_effective_timeout(event_script, timeout)
 
             started = time.perf_counter()
@@ -2776,8 +2779,9 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_removed_ui_switch_is_named_not_fatal(self) -> None:
         """Shortcuts made before the old renderer went still pass --ui=next. The
         switch is gone, so the player says it ignores it, then starts the launcher
-        as usual. (Any other option it does not know is refused: see
-        test_command_line_refuses_what_it_does_not_understand.)"""
+        as usual. (Any other option it does not know is named in the launcher, or refused
+        beside an unattended option: see test_interactive_start_ignores_a_dragged_disc_image
+        and test_command_line_refuses_what_it_does_not_understand.)"""
         default_ui = self.run_player("empty")
         self.assert_next_ui_active(default_ui["stdout"])
         # The harness's own --ui-test-* options are taken first: none is unknown.
@@ -2831,11 +2835,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertTrue(data.is_dir(), "--user-data-root was not applied: " + completed.stderr)
                 self.assertNotIn("nknown", completed.stderr)
 
+    # Each option that runs without the launcher window (k_player_cli_options' unattended rows),
+    # with a value that passes the parser: a script or launcher that passes a wrong option beside
+    # one of these is refused with exit code 2 and never gets a window.
+    UNATTENDED_OPTIONS = (
+        ("--help",), ("--version",), ("--stage-only",), ("--prepare",),
+        ("--expect-disc=UCUS98701",), ("--launch-now",), ("--launch-title=UCUS98701",),
+        ("--launch-index=0",), ("--screenshot=never-written.bmp",), ("--headless-launch",),
+        ("--headless-accept-presented-frames=1",), ("--headless-timeout-ms=1",),
+    )
+
     def test_command_line_refuses_what_it_does_not_understand(self) -> None:
-        """An unknown option, a stray argument, a value option with no value and a value on a
-        switch are each refused by name with exit code 2, and nothing starts."""
-        cases = (
-            (("--no-such-option",), "Unknown option: --no-such-option"),
+        """A value option with no value and a value on a switch are each refused by name with
+        exit code 2, and nothing starts. So are an unknown option and a stray argument beside an
+        unattended option, before it or after it."""
+        cases: list[tuple[tuple[str, ...], str]] = []
+        for unattended in self.UNATTENDED_OPTIONS:
+            cases.append(((*unattended, "--no-such-option"), "Unknown option: --no-such-option"))
+            cases.append((("game.iso", *unattended), "Unexpected argument 'game.iso'"))
+        cases += [
             (("--iso", "--stage-only"), "--iso needs a value"),
             (("--iso=",), "--iso needs a value"),
             (("--launch-title",), "--launch-title needs a value"),
@@ -2844,8 +2862,9 @@ class NativePlayerUiTests(unittest.TestCase):
             (("--prepare=yes",), "--prepare takes no value"),
             (("--expect-disc",), "--expect-disc needs a value"),
             (("--game",), "--game needs a value"),
-            (("game.iso",), "Unexpected argument 'game.iso'"),
-        )
+            # A missing value stays fatal in a start that would open the launcher.
+            (("game.iso", "--user-data-root"), "--user-data-root needs a value"),
+        ]
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
             for args, message in cases:
@@ -2854,6 +2873,84 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
                     self.assertIn(message, completed.stderr)
                     self.assertIn("--help", completed.stderr)
+                    self.assertNotIn("[PLAYER_UI_TEST] frame=", completed.stdout)
+
+    @staticmethod
+    def library_notices(stdout: object) -> list[str]:
+        """The library's notice line, word for word, each time a frame drew a new one."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] library_notice frame=\d+ text=(.*)$",
+                          str(stdout), re.M)
+
+    def test_interactive_start_ignores_a_dragged_disc_image(self) -> None:
+        """A disc image dragged onto the player, or passed by "Open with", is a bare path. A
+        start that opens the launcher ignores it as v0.0.3 did, and does not import it: the
+        launcher opens on its first frame with no input, and the library's notice line says in
+        words what was ignored, by its file name only, and the way to add a game (O, or a drop
+        on the window). The same words are in the log, where a screen reader can read them, since
+        the launcher has no accessibility tree (ACCESSIBILITY.md)."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            folder = Path(tmp) / "Private Folder Name"
+            folder.mkdir()
+            disc = folder / "My Game (USA).iso"
+            disc.write_bytes(b"synthetic disc image bytes\n" * 64)
+            run = self.run_player("empty", extra_args=(str(disc),))
+        self.assert_next_ui_active(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["view"], "library", frames[0])
+        notices = self.library_notices(run["stdout"])
+        self.assertTrue(notices, run["stdout"])
+        expected = ("Nakagawa did not use what it was started with: 'My Game (USA).iso'. "
+                    "To add a game, press O or drag its disc image onto this window.")
+        self.assertEqual(notices[0], expected)
+        # Shown on the first frame, before any input: nothing needs focus, a pointer or a key.
+        self.assertIn(f"library_notice frame={frames[0]['frame']} ", str(run["stdout"]))
+        self.assertEqual(notices[-1], expected)  # and kept for the whole run
+        for output in (str(run["stdout"]), str(run["stderr"])):
+            self.assertNotIn("Private Folder Name", output)
+        self.assertIn("[PLAYER] Ignoring what this player does not use: 'My Game (USA).iso'.",
+                      str(run["stderr"]))
+        self.assertIsNone(run["library"], "the dragged image is not imported")
+
+    def test_interactive_start_ignores_an_unknown_option(self) -> None:
+        """An old or wrong option in a shortcut, in a start that opens the launcher: named in
+        the library's notice line by its name only (never its value) and in the log, then
+        ignored; the launcher opens as v0.0.3 did."""
+        run = self.run_player("empty",
+                              extra_args=("--no-such-option", "--old-switch=C:/secret/value",
+                                          "--old-token", "SECRET-VALUE-123"))
+        self.assert_next_ui_active(run["stdout"])
+        notices = self.library_notices(run["stdout"])
+        expected = ("Nakagawa did not use what it was started with: '--no-such-option', "
+                    "'--old-switch', '--old-token'. Check the shortcut that starts it "
+                    "(nakagawa_player --help lists the options).")
+        self.assertEqual(notices, [expected], run["stdout"])
+        self.assertIn("[PLAYER] Ignoring what this player does not use: '--no-such-option', "
+                      "'--old-switch', '--old-token'.", str(run["stderr"]))
+        # Neither value is shown, in the `=` form or the space form.
+        for value in ("secret", "SECRET-VALUE-123"):
+            self.assertNotIn(value, str(run["stdout"]) + str(run["stderr"]))
+
+    def test_a_long_unbroken_ignored_name_wraps_inside_the_window(self) -> None:
+        """A dragged file's name with no space to wrap at, at text size 150 %: the library's
+        notice breaks the word inside the page instead of widening the page past the window,
+        which would push the empty library's card and the prompt bar out of view for the whole
+        run (the notice stays)."""
+        name = "UCUS98701_" + "Long_Unbroken_Disc_Image_Name_" * 6 + "USA.iso"
+        self.assertGreater(len(name), 190)
+        self.assertNotIn(" ", name)
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            disc = Path(tmp) / name
+            disc.write_bytes(b"synthetic disc image bytes\n")
+            run = self.run_player("empty", ("WAIT_MS=200",), extra_args=(str(disc),),
+                                  settings={"text_size": 150})
+        self.assert_next_ui_active(run["stdout"])
+        self.assertIn(name, self.library_notices(run["stdout"])[-1])
+        fits = re.findall(r"^\[PLAYER_UI_TEST\] library_notice_fit frame=\d+ right=([0-9.]+) "
+                          r"width=([0-9.]+)$", str(run["stdout"]), re.M)
+        self.assertTrue(fits, run["stdout"])
+        for right, width in fits:
+            self.assertLessEqual(float(right), float(width) + 0.5, fits)
 
     def test_prepare_refuses_a_command_line_it_cannot_finish(self) -> None:
         """--prepare is a launcher's headless setup step (RecompLauncher's prepare): it needs a
@@ -4177,10 +4274,13 @@ class NativePlayerUiTests(unittest.TestCase):
     TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 17), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
+    # A game's page declares SAVES, CHEATS (a user's own game, #2639) and BACK before the
+    # ENHANCEMENTS card, and Tab goes by that declared order at every text size: four stops
+    # from where the page opens to the card's Play mode. One more is Enhanced options.
+    TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
-    # what it would launch. Tab goes by the page's declared order at every text size: three
-    # stops to Play mode, which steps Authentic, Enhanced, Ace (as the Enhanced walks do).
-    OPEN_TITLE_ACE = (*OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3),
+    # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
+    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE,
                       *(("KEY_RETURN", "WAIT_MS=120") * 3), "WAIT_MS=200")
 
     @staticmethod
@@ -5014,12 +5114,12 @@ class NativePlayerUiTests(unittest.TestCase):
             **library_settings,
             "title_play": {"TEST00005": {"mode": "enhanced"}},
         }
-        # The way to a game's Enhanced page is by Tab, which goes by the order the page declares
-        # its controls in whatever the text size: three stops to the ENHANCEMENTS card's Play
-        # mode, one more to Enhanced options. The arrows go by position there, and at Larger
-        # text the card stacks its buttons: Down from PLAY lands on Enhanced options, past Play
-        # mode, and Right from Enhanced options on Back.
-        to_play_mode = ("KEY_TAB", "WAIT_MS=80") * 3
+        # The way to a game's Enhanced page is by Tab (TITLE_TO_PLAY_MODE), which goes by the
+        # order the page declares its controls in whatever the text size, then one stop more to
+        # Enhanced options. The arrows go by position there, and at Larger text the card stacks
+        # its buttons: Down from PLAY lands on Enhanced options, past Play mode, and Right from
+        # Enhanced options on Back.
+        to_play_mode = self.TITLE_TO_PLAY_MODE
         to_play_options = ("KEY_TAB", "WAIT_MS=80")
         title_open = (*self.OPEN_FIRST, *to_play_mode, *to_play_options,
                       "KEY_RETURN", "WAIT_MS=250")
@@ -5096,7 +5196,7 @@ class NativePlayerUiTests(unittest.TestCase):
                  "enhanced": {"default": "enhanced", "cull": "off"},
                  "title_play": {"TEST00005": {"mode": "enhanced"}}}
         down = ("PAD_DPAD_DOWN", "WAIT_MS=50")
-        to_play_mode = ("KEY_TAB", "WAIT_MS=80") * 3
+        to_play_mode = self.TITLE_TO_PLAY_MODE
         title_open = (*self.OPEN_FIRST, *to_play_mode, "KEY_TAB", "WAIT_MS=80",
                       "KEY_RETURN", "WAIT_MS=250")
         # From Graphics preset: Play mode, the tab, then the tab's rows from the top.
@@ -5286,7 +5386,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
-        title_open = (*self.OPEN_FIRST, *(("KEY_TAB", "WAIT_MS=80") * 4),
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                       "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
         # Down from Graphics preset: Play mode, the Picture tab, then its rows to the pack's.
@@ -8689,10 +8789,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # fps_cap marks the file as the settings the run reads back, changed or not.
         settings = {**self.LIBRARY_ENHANCED, "fps_cap": -1,
                     "title_play": {"TEST00005": {"mode": "ace"}}}
-        # By Tab, which goes by the order the title page declares its controls in: three stops
-        # to the ENHANCEMENTS card's Play mode, one more to Enhanced options (the card lays its
-        # buttons out otherwise for a saved Ace with no package).
-        to_mode = (*self.OPEN_FIRST, *(("KEY_TAB", "WAIT_MS=80") * 4),
+        # By Tab (TITLE_TO_PLAY_MODE) to the ENHANCEMENTS card's Play mode, one more to
+        # Enhanced options (the card lays its buttons out otherwise for a saved Ace with no
+        # package).
+        to_mode = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                    "KEY_RETURN", "WAIT_MS=250", "KEY_DOWN", "WAIT_MS=80")
         leave = ("KEY_ESCAPE", "WAIT_MS=150")
         for step, mode, saved in (("KEY_RIGHT", "Library (Enhanced)", "library"),

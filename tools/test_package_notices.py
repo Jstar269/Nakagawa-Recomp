@@ -270,6 +270,7 @@ class TestPackageNotices(unittest.TestCase):
         self.assertIn("FFmpeg ATRAC3+", relink_text)
         self.assertIn("LGPL-2.1", relink_text)
         self.assertIn("runtime-objects", relink_text)
+        self.assertNotRegex(relink_text, r"(?i)\b[a-z]:[\\/]")
         self.assertNotIn("atrac3p-objects", relink_text)
         self.assertIn("compile", relink_text)
         self.assertIn("atrac3p_bridge.o", relink_text)

@@ -590,6 +590,13 @@ bool nk_platform_guest_memory_channel_read_notification(NkGuestMemoryChannel *ch
     return false;
 }
 
+static long long posix_elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)(now.tv_sec - start->tv_sec) * 1000LL +
+           (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms) {
     if (!lock) return false;
     memset(lock, 0, sizeof(*lock));
@@ -622,17 +629,14 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 flock(fd, LOCK_UN);
                 close(fd);
                 fd = -1;
+                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) return false;
                 continue;
             }
             break;
         }
         int error = errno;
         if (error == EINTR) continue;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long elapsed_ms = (long long)(now.tv_sec - start.tv_sec) * 1000LL +
-                               (now.tv_nsec - start.tv_nsec) / 1000000L;
-        if (error != EWOULDBLOCK || elapsed_ms >= (long long)timeout_ms) {
+        if (error != EWOULDBLOCK || posix_elapsed_ms(&start) >= (long long)timeout_ms) {
             close(fd);
             return false;
         }

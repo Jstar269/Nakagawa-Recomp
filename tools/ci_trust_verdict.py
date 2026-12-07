@@ -216,6 +216,7 @@ GITHUB_ACTIONS_APP_ID = 15368
 WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 API_ROOT = "https://api.github.com"
 _SHA = re.compile(r"[0-9a-f]{40}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 DIGEST_VERSION = "nk-ci-approval-digest-v1"
 # The approval record: the name of a successful job of the verdict workflow. v1 is written in a pull_request_target
 # run at the approved head; v2 by a dispatch from the default branch that names the pull request and the head.
@@ -417,6 +418,66 @@ def _pr_numbers(raw: list[dict] | None) -> list[int]:
     return [int(item["number"]) for item in raw or [] if "number" in item]
 
 
+_DISPATCH_DIAG_KEYS = (
+    "runs_listed",
+    "dropped_title",
+    "dropped_workflow",
+    "dropped_event",
+    "dropped_branch",
+    "dropped_created",
+    "dropped_definition",
+    "dropped_actor",
+    "runs_read",
+    "runs_without_record",
+    "jobs_ignored",
+)
+_HEAD_DIAG_KEYS = (
+    "runs_listed",
+    "dropped_base",
+    "dropped_pr",
+    "runs_read",
+    "runs_without_record",
+    "jobs_ignored",
+)
+_DISPATCH_DROP_LABELS: tuple[tuple[str, str], ...] = (
+    ("dropped_title", "title/pr"),
+    ("dropped_workflow", "workflow"),
+    ("dropped_event", "event"),
+    ("dropped_branch", "branch"),
+    ("dropped_created", "created"),
+    ("dropped_definition", "definition"),
+    ("dropped_actor", "actor"),
+)
+_HEAD_DROP_LABELS: tuple[tuple[str, str], ...] = (
+    ("dropped_base", "base"),
+    ("dropped_pr", "pr"),
+)
+
+
+def _normalise_approval_diagnostics(raw_diag: object) -> dict[str, dict[str, Any]] | None:
+    """Keep only known non-negative integer counts and run IDs from approval diagnostics."""
+    if not isinstance(raw_diag, dict):
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for section, keys in (("dispatch", _DISPATCH_DIAG_KEYS), ("head", _HEAD_DIAG_KEYS)):
+        block = raw_diag.get(section)
+        if not isinstance(block, dict):
+            continue
+        clean: dict[str, Any] = {
+            key: block[key]
+            for key in keys
+            if isinstance(block.get(key), int) and not isinstance(block.get(key), bool) and block[key] >= 0
+        }
+        if section == "dispatch" and isinstance(block.get("trusted_run_ids"), list):
+            clean["trusted_run_ids"] = [
+                item for item in block["trusted_run_ids"]
+                if isinstance(item, int) and not isinstance(item, bool) and item >= 0
+            ]
+        if clean:
+            out[section] = clean
+    return out or None
+
+
 def normalise(raw: dict) -> dict:
     """Reduce raw GitHub API payloads to the fields the rules read.
 
@@ -486,6 +547,7 @@ def normalise(raw: dict) -> dict:
             key=lambda record: (record["recorded_at"], str(record["digest"]), str(record["route"])),
         ),
         "approval_list_truncated": raw.get("approval_list_truncated") is True,
+        "approval_diagnostics": _normalise_approval_diagnostics(raw.get("approval_diagnostics")),
         "retargeted": bool(retargets),
         # When each retarget happened; a head-attached run created before the newest proves nothing about the
         # current base (``RUN_BEFORE_RETARGET``). A missing time stays an empty string, which proves nothing.
@@ -573,6 +635,65 @@ def under_label(record: dict, labelled: datetime | None) -> bool:
             and created >= labelled and written > labelled)
 
 
+def _approval_diagnostic(
+    digest: str | None,
+    records_read: int,
+    digest_mismatch: int,
+    before_label: int,
+    retargeted_head: int,
+    diag: dict[str, Any] | None,
+) -> str:
+    """Short, safe diagnostic for an unapproved CI change: integer counts, run IDs, our own digest prefix, and
+    fixed labels only; never echoes untrusted text from GitHub or a pull request."""
+    digest_note = (f"head digest {digest[:12]}"
+                   if isinstance(digest, str) and _DIGEST.fullmatch(digest)
+                   else "head digest none")
+    record_drops = []
+    if digest_mismatch:
+        record_drops.append(f"digest mismatch={digest_mismatch}")
+    if before_label:
+        record_drops.append(f"before label={before_label}")
+    if retargeted_head:
+        record_drops.append(f"retargeted head route={retargeted_head}")
+    records_note = f"records read={records_read}"
+    if record_drops:
+        records_note += f" ({', '.join(record_drops)})"
+    parts = [digest_note, records_note]
+    if isinstance(diag, dict):
+        dispatch = diag.get("dispatch")
+        if isinstance(dispatch, dict):
+            d_parts = [
+                f"listed={dispatch.get('runs_listed', 0)}",
+                f"read={dispatch.get('runs_read', 0)}",
+            ]
+            run_ids = dispatch.get("trusted_run_ids") or []
+            if run_ids:
+                d_parts[-1] += f" (ids: {', '.join(str(rid) for rid in run_ids)})"
+            d_drops = [f"{label}={dispatch[key]}" for key, label in _DISPATCH_DROP_LABELS if dispatch.get(key)]
+            if d_drops:
+                d_parts.append("dropped: " + ", ".join(d_drops))
+            if dispatch.get("runs_without_record"):
+                d_parts.append(f"without v2 record={dispatch['runs_without_record']}")
+            if dispatch.get("jobs_ignored"):
+                d_parts.append(f"non-matching jobs={dispatch['jobs_ignored']}")
+            parts.append("dispatch runs: " + ", ".join(d_parts))
+        head = diag.get("head")
+        if isinstance(head, dict) and head.get("runs_listed"):
+            h_parts = [
+                f"listed={head.get('runs_listed', 0)}",
+                f"read={head.get('runs_read', 0)}",
+            ]
+            h_drops = [f"{label}={head[key]}" for key, label in _HEAD_DROP_LABELS if head.get(key)]
+            if h_drops:
+                h_parts.append("dropped: " + ", ".join(h_drops))
+            if head.get("runs_without_record"):
+                h_parts.append(f"without v1 record={head['runs_without_record']}")
+            if head.get("jobs_ignored"):
+                h_parts.append(f"non-matching jobs={head['jobs_ignored']}")
+            parts.append("head verdict runs: " + ", ".join(h_parts))
+    return " [" + "; ".join(parts) + "]"
+
+
 def _approval(snapshot: dict) -> tuple[bool, str]:
     pr = snapshot["pull_request"] or {}
     if APPROVAL_LABEL not in pr.get("labels", []):
@@ -588,8 +709,16 @@ def _approval(snapshot: dict) -> tuple[bool, str]:
     # ran proves nothing: a pull request can be pushed back to a commit that ran before the label.
     labelled = _when(event["created_at"])
     digest = snapshot["head_digest"]
-    for record in snapshot["approval_records"] if digest else []:
-        if record["digest"] != digest or not under_label(record, labelled):
+    records = snapshot["approval_records"]
+    digest_mismatch = 0
+    before_label = 0
+    retargeted_head = 0
+    for record in records if digest else []:
+        if record["digest"] != digest:
+            digest_mismatch += 1
+            continue
+        if not under_label(record, labelled):
+            before_label += 1
             continue
         if record["route"] == "dispatch":
             return True, (f"{APPROVAL_LABEL!r} applied by {event['actor']!r}; {record['actor']!r} recorded the "
@@ -597,15 +726,19 @@ def _approval(snapshot: dict) -> tuple[bool, str]:
                           f"{record['head_sha'][:12]}")
         # A pull_request_target run takes its workflow from the pull request's base branch, which was not the
         # default branch for all of a retargeted pull request's life.
-        if record["route"] == "head" and not snapshot["retargeted"]:
-            return True, (f"{APPROVAL_LABEL!r} applied by {event['actor']!r} and recorded at this head: its "
-                          f"protected content is byte-identical to the approved head's (digest {digest[:12]})")
+        if record["route"] == "head":
+            if not snapshot["retargeted"]:
+                return True, (f"{APPROVAL_LABEL!r} applied by {event['actor']!r} and recorded at this head: its "
+                              f"protected content is byte-identical to the approved head's (digest {digest[:12]})")
+            retargeted_head += 1
     reason = (f"{APPROVAL_LABEL!r} is on the pull request, but no approval record written after it matches "
               "this head's protected content; review this head and record the approval for it")
     if snapshot["approval_list_truncated"]:
         reason += (f" (GitHub's list of approval dispatches since the label is incomplete: it holds at most "
                    f"{RUN_LIST_LIMIT}, or came without a count, so an older record cannot be seen; dispatch the "
                    "approval again)")
+    reason += _approval_diagnostic(digest, len(records), digest_mismatch, before_label, retargeted_head,
+                                   snapshot.get("approval_diagnostics"))
     return False, reason
 
 
@@ -1249,7 +1382,8 @@ class GitHub:
         return note
 
 
-def head_records(runs: list[dict], jobs_of, head_sha: str, number: int, default_branch: str) -> list[dict]:
+def head_records(runs: list[dict], jobs_of, head_sha: str, number: int, default_branch: str,
+                 diag: dict[str, int] | None = None) -> list[dict]:
     """Records at ``head_sha`` for pull request ``number``: successful ``CI approval record v1 pr<N> <digest>``
     jobs of this workflow, each with its digest and when its job completed.
 
@@ -1263,15 +1397,28 @@ def head_records(runs: list[dict], jobs_of, head_sha: str, number: int, default_
     a pull request that was ever retargeted. ``jobs_of(run_id)`` returns that run's jobs.
     """
     found: list[dict] = []
+    counts = {
+        "runs_listed": 0,
+        "dropped_base": 0,
+        "dropped_pr": 0,
+        "runs_read": 0,
+        "runs_without_record": 0,
+        "jobs_ignored": 0,
+    }
     for run in runs:
         if (run.get("path") != VERDICT_WORKFLOW or run.get("event") != "pull_request_target"
                 or run.get("head_sha") != head_sha):
             continue
+        counts["runs_listed"] += 1
         reported = run.get("pull_requests") or []
         if any((item.get("base") or {}).get("ref") != default_branch for item in reported):
+            counts["dropped_base"] += 1
             continue
         if reported and number not in {item.get("number") for item in reported}:
+            counts["dropped_pr"] += 1
             continue
+        counts["runs_read"] += 1
+        matched_in_run = 0
         for job in jobs_of(int(run["id"])):
             match = _APPROVAL_RECORD.fullmatch(job.get("name") or "")
             if (match and int(match.group(1)) == number and job.get("head_sha") == head_sha
@@ -1279,6 +1426,13 @@ def head_records(runs: list[dict], jobs_of, head_sha: str, number: int, default_
                 found.append({"digest": match.group(2), "recorded_at": job.get("completed_at") or "",
                               "run_created_at": run.get("created_at") or "",
                               "route": "head", "head_sha": head_sha, "actor": None})
+                matched_in_run += 1
+            else:
+                counts["jobs_ignored"] += 1
+        if matched_in_run == 0:
+            counts["runs_without_record"] += 1
+    if diag is not None:
+        diag.update(counts)
     return found
 
 
@@ -1307,7 +1461,7 @@ def _has_write(gh: "GitHub", login: str, known: dict[str, bool]) -> bool:
 
 
 def dispatched_records(gh: "GitHub", repo: Path, number: int, default_branch: str,
-                       since: str) -> tuple[list[dict], bool]:
+                       since: str, diag: dict[str, Any] | None = None) -> tuple[list[dict], bool]:
     """Records for pull request ``number`` written by a dispatch of the verdict workflow created since ``since``,
     and whether GitHub's list of those dispatches came back truncated.
 
@@ -1328,17 +1482,49 @@ def dispatched_records(gh: "GitHub", repo: Path, number: int, default_branch: st
     found: list[dict] = []
     permissions: dict[str, bool] = {}
     runs, total = gh.counted(f"actions/workflows/{workflow}/runs?{query}", "workflow_runs")
+    counts: dict[str, Any] = {
+        "runs_listed": len(runs),
+        "dropped_title": 0,
+        "dropped_workflow": 0,
+        "dropped_event": 0,
+        "dropped_branch": 0,
+        "dropped_created": 0,
+        "dropped_definition": 0,
+        "dropped_actor": 0,
+        "runs_read": 0,
+        "runs_without_record": 0,
+        "jobs_ignored": 0,
+        "trusted_run_ids": [],
+    }
     for run in runs:
         title = _APPROVAL_RUN_TITLE.fullmatch(run.get("display_title") or "")
-        if (title is None or int(title.group(1)) != number or run.get("path") != VERDICT_WORKFLOW
-                or run.get("event") != "workflow_dispatch" or run.get("head_branch") != default_branch
-                or (run.get("created_at") or "") < since
-                or not default_definition(repo, run.get("head_sha") or "", VERDICT_WORKFLOW)):
+        if title is None or int(title.group(1)) != number:
+            counts["dropped_title"] += 1
+            continue
+        if run.get("path") != VERDICT_WORKFLOW:
+            counts["dropped_workflow"] += 1
+            continue
+        if run.get("event") != "workflow_dispatch":
+            counts["dropped_event"] += 1
+            continue
+        if run.get("head_branch") != default_branch:
+            counts["dropped_branch"] += 1
+            continue
+        if (run.get("created_at") or "") < since:
+            counts["dropped_created"] += 1
+            continue
+        if not default_definition(repo, run.get("head_sha") or "", VERDICT_WORKFLOW):
+            counts["dropped_definition"] += 1
             continue
         actors = {(run.get(role) or {}).get("login") for role in ("actor", "triggering_actor") if run.get(role)}
         if not actors or not all(login and _has_write(gh, login, permissions) for login in actors):
+            counts["dropped_actor"] += 1
             continue
-        for job in _jobs_of(gh)(int(run["id"])):
+        run_id = int(run["id"])
+        counts["runs_read"] += 1
+        counts["trusted_run_ids"].append(run_id)
+        matched_in_run = 0
+        for job in _jobs_of(gh)(run_id):
             match = _APPROVAL_RECORD_V2.fullmatch(job.get("name") or "")
             if (match and int(match.group(1)) == number and match.group(2) == title.group(2)
                     and job.get("status") == "completed" and job.get("conclusion") == "success"):
@@ -1346,6 +1532,13 @@ def dispatched_records(gh: "GitHub", repo: Path, number: int, default_branch: st
                               "run_created_at": run.get("created_at") or "",
                               "route": "dispatch", "head_sha": match.group(2),
                               "actor": (run.get("triggering_actor") or run.get("actor") or {}).get("login")})
+                matched_in_run += 1
+            else:
+                counts["jobs_ignored"] += 1
+        if matched_in_run == 0:
+            counts["runs_without_record"] += 1
+    if diag is not None:
+        diag.update(counts)
     return found, list_cut(runs, total)
 
 
@@ -1543,13 +1736,20 @@ def collect(
     if labelled and any(change["kind"] != "behind" for change in facts["protected_changes"]):
         try:
             raw["head_digest"] = approval_digest(repo, head_sha, view)
-            records = head_records(workflow_runs, _jobs_of(gh), head_sha, number, default_branch)
+            head_diag: dict[str, int] = {}
+            records = head_records(workflow_runs, _jobs_of(gh), head_sha, number, default_branch, diag=head_diag)
+            diag: dict[str, Any] = {"head": head_diag}
             # A dispatched record counts only when written after the label, so only runs since then are listed.
             if last_label.get("event") == "labeled" and last_label.get("created_at"):
-                dispatched, cut = dispatched_records(gh, repo, number, default_branch, last_label["created_at"])
+                dispatch_diag: dict[str, Any] = {}
+                dispatched, cut = dispatched_records(
+                    gh, repo, number, default_branch, last_label["created_at"], diag=dispatch_diag,
+                )
                 records += dispatched
                 raw["approval_list_truncated"] = cut
+                diag["dispatch"] = dispatch_diag
             raw["approval_records"] = records
+            raw["approval_diagnostics"] = diag
         except (subprocess.CalledProcessError, urllib.error.URLError, KeyError, ValueError) as error:
             print(f"approval records unavailable ({type(error).__name__}); this head is not approved",
                   file=sys.stderr)
