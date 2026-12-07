@@ -365,6 +365,130 @@ class PngCmpTests(unittest.TestCase):
             self.compare(a, a, "--crop", "2,2,2,2")
         self.assertIn("empty crop", str(ctx.exception))
 
+    def write_png(self, name, w, h, idat, *, before_idat=(), after_idat=(), ihdr=None):
+        ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) if ihdr is None else ihdr
+        path = self.dir / (name + ".png")
+        path.write_bytes(pngcmp.PNG_SIGNATURE + ihdr + b"".join(before_idat)
+                         + b"".join(chunk(b"IDAT", part) for part in idat)
+                         + b"".join(after_idat) + chunk(b"IEND", b""))
+        return path
+
+    def test_png_refusals_name_the_file_and_the_reason(self):
+        """A bad file must stop with a message naming why, never a raw traceback from struct or zlib."""
+        ok = zlib.compress(b"\x00" + bytes(3))
+        data = make_png()
+        cases = {
+            "truncated in the IHDR CRC": (data[:30], "truncated PNG chunk"),
+            "truncated in the IDAT body": (data[:45], "truncated PNG chunk"),
+            "first chunk is not IHDR": (
+                pngcmp.PNG_SIGNATURE + chunk(b"IDAT", ok) + chunk(b"IEND", b""),
+                "missing or invalid initial IHDR"),
+            "13-byte first chunk that is not IHDR": (
+                pngcmp.PNG_SIGNATURE + chunk(b"IDAT", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + chunk(b"IEND", b""),
+                "missing or invalid initial IHDR"),
+            "IHDR of the wrong length": (
+                pngcmp.PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0) + b"\x00"),
+                "missing or invalid initial IHDR"),
+            "zero width": (self.write_png("zw", 0, 1, [ok]).read_bytes(), "empty image"),
+            "zero height": (self.write_png("zh", 1, 0, [ok]).read_bytes(), "empty image"),
+            "second IHDR": (
+                self.write_png("dup", 1, 1, [ok], before_idat=[chunk(
+                    b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))]).read_bytes(),
+                "duplicate PNG IHDR"),
+            "IEND with a body": (
+                pngcmp.PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", ok) + chunk(b"IEND", b"x"),
+                "invalid PNG IEND"),
+            "IDAT that is not zlib": (
+                self.write_png("junk", 1, 1, [b"this is not a zlib stream"]).read_bytes(),
+                "invalid PNG image data"),
+            "filter byte on a later row": (
+                self.write_png("f1", 1, 2, [zlib.compress(b"\x00" + bytes(3) + b"\x01" + bytes(3))]).read_bytes(),
+                "row 1 uses filter 1"),
+        }
+        for name, (blob, message) in cases.items():
+            with self.subTest(name):
+                path = self.dir / "case.png"
+                path.write_bytes(blob)
+                with self.assertRaises(SystemExit) as ctx:
+                    pngcmp.decode(path)
+                self.assertIn(str(path), str(ctx.exception))
+                self.assertRegex(str(ctx.exception), message)
+
+    def test_the_last_valid_height_is_accepted(self):
+        """A 1x8192 image sits exactly on the axis limit and must still decode."""
+        rows = zlib.compress(b"\x00\x01\x02\x03" * 8192)
+        w, h, decoded = pngcmp.decode(self.write_png("tall", 1, 8192, [rows]))
+        self.assertEqual((w, h, len(decoded)), (1, 8192, 8192))
+
+    def test_ancillary_chunks_are_skipped_not_inflated(self):
+        """Text and other ancillary chunks sit around real captures; their bytes are not image data."""
+        extra = [chunk(b"tEXt", b"Software\x00synthetic"), chunk(b"zTXt", b"k\x00\x00" + zlib.compress(b"v"))]
+        path = self.write_png("ancillary", W, H, [zlib.compress(
+            b"".join(b"\x00" + base_pixels()[y * W * 3:(y + 1) * W * 3] for y in range(H)))],
+            before_idat=extra, after_idat=extra)
+        w, h, rows = pngcmp.decode(path)
+        self.assertEqual((w, h, b"".join(rows)), (W, H, base_pixels()))
+
+    def test_decode_pixels_returns_pixels_and_reports_every_encoded_byte(self):
+        """Callers hash the encoded bytes while decoding, so the observer must see all of them in order."""
+        data = make_png(split_idat=True)
+        seen = []
+        body = io.BytesIO(data[len(pngcmp.PNG_SIGNATURE):])
+        w, h, pixels = pngcmp.decode_pixels(body, "synthetic.png", seen.append)
+        self.assertEqual((w, h, pixels), (W, H, base_pixels()))
+        self.assertEqual(b"".join(seen), data[len(pngcmp.PNG_SIGNATURE):])
+        w, h, pixels = pngcmp.decode_pixels(io.BytesIO(data[len(pngcmp.PNG_SIGNATURE):]), "synthetic.png")
+        self.assertEqual(pixels, base_pixels())
+
+    def test_default_tolerance_is_exact_and_is_echoed(self):
+        """Without --tolerance a one-level difference is a difference; the summary states the tolerance used."""
+        base = base_pixels()
+        px = bytearray(base)
+        px[2] = base[2] + 1 if base[2] < 255 else base[2] - 1  # blue channel only
+        a = self.convert("a", base)
+        b = self.convert("b", bytes(px))
+        _, text = self.compare(a, b)
+        self.assertIn("pixels=12 identical=11", text)
+        self.assertIn("worst_channel_delta=1 tolerance=0", text)
+        self.assertIn("worst_channel_delta=1 tolerance=3", self.compare(a, b, "--tolerance", "3")[1])
+
+    def test_size_mismatch_in_either_axis_is_refused(self):
+        a = self.convert("a", base_pixels())
+        for name, (w, h) in {"narrower": (W - 1, H), "shorter": (W, H - 1)}.items():
+            with self.subTest(name):
+                b = self.convert(name, bytes(w * h * 3), w, h)
+                with self.assertRaisesRegex(SystemExit, "size mismatch"):
+                    self.compare(a, b)
+
+    def test_crop_is_clamped_to_the_image(self):
+        """A crop reaching outside the image compares the overlap, not wrapped or missing pixels."""
+        a = self.convert("a", base_pixels())
+        self.assertIn("region=(0,0)-(4,3) pixels=12", self.compare(a, a, "--crop", "-2,-2,100,100")[1])
+        self.assertIn("region=(0,0)-(4,3) pixels=12", self.compare(a, a, "--crop", "-2,0,4,3")[1])
+        self.assertIn("region=(0,0)-(4,3) pixels=12", self.compare(a, a, "--crop", "0,-2,4,3")[1])
+        self.assertIn("region=(1,1)-(4,3) pixels=6", self.compare(a, a, "--crop", "1,1,100,3")[1])
+        self.assertIn("region=(1,1)-(4,3) pixels=6", self.compare(a, a, "--crop", "1,1,4,100")[1])
+
+    def test_a_crop_empty_in_one_axis_is_refused(self):
+        a = self.convert("a", base_pixels())
+        for crop in ("2,0,2,3", "0,2,4,2"):
+            with self.subTest(crop=crop), self.assertRaisesRegex(SystemExit, "empty crop"):
+                self.compare(a, a, "--crop", crop)
+
+    def test_every_channel_counts_toward_the_delta(self):
+        """A change in only the red, green or blue channel is a difference."""
+        base = base_pixels()
+        a = self.convert("a", base)
+        for channel in range(3):
+            px = bytearray(base)
+            px[channel] = base[channel] + 9 if base[channel] < 200 else base[channel] - 9
+            b = self.convert(f"c{channel}", bytes(px))
+            with self.subTest(channel=channel):
+                self.assertIn("identical=11", self.compare(a, b)[1])
+                self.assertIn("worst_channel_delta=9", self.compare(a, b)[1])
+
 
 if __name__ == "__main__":
     unittest.main()

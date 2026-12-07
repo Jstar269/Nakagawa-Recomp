@@ -128,6 +128,30 @@ bool nk_platform_sync_dir(const char *dir);
  * opened or read here; on Win32, a drive with no medium does not raise a system dialog while fn
  * runs. */
 void nk_platform_list_drive_roots(NkDirFileFn fn, void *ctx);
+/* What kind of storage a folder is on (nk_platform_volume_info). */
+typedef enum {
+    /* A disk inside this computer: Win32 DRIVE_FIXED or DRIVE_RAMDISK. */
+    NK_VOLUME_FIXED = 0,
+    /* Win32 DRIVE_REMOVABLE: a USB stick, or a card (SD, Memory Stick) in a reader. */
+    NK_VOLUME_REMOVABLE,
+    /* Win32 DRIVE_REMOTE: a network share or a mapped network drive. */
+    NK_VOLUME_REMOTE,
+    /* A CD or DVD drive, or a drive whose type Windows could not tell. */
+    NK_VOLUME_OTHER,
+    /* This host does not tell removable or network storage apart (POSIX). */
+    NK_VOLUME_NOT_CHECKED
+} NkVolumeKind;
+/* For the existing file or folder at `path`: where it really is (nk_platform_real_path, so a
+ * symlink, junction or subst drive is followed to its target) in `resolved`, the kind of volume
+ * that is on, and whether it is the top folder of that volume. Win32: the volume is the one
+ * GetVolumePathNameW names for the resolved path (a drive root, a share root, or a folder
+ * another volume is mounted on), its kind comes from GetDriveTypeW, the same query the drive
+ * scan makes, and an empty card reader raises no system dialog. POSIX: the kind is
+ * NK_VOLUME_NOT_CHECKED, and a folder is a volume's top folder when it is "/" or a mount point
+ * (its device differs from its parent's). False, with nothing set, when the path does not
+ * exist or cannot be resolved. */
+bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
+                             char *resolved, size_t resolved_size);
 /* The bytes of every regular file under path (path itself when it is a file),
  * without following a symlink, junction or other reparse point: one counts as
  * nothing. A top-level child of path named skip_child (NULL for none) is left
@@ -552,6 +576,9 @@ typedef enum {
  * folder. */
 bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t max_len);
 #if defined(_WIN32) || defined(_WIN64)
+/* The NkVolumeKind of a GetDriveTypeW result (DRIVE_FIXED and so on), as
+ * nk_platform_volume_info reports it. Unit-testable without the drive itself. */
+NkVolumeKind nk_platform_volume_kind_from_drive_type(unsigned int drive_type);
 /* Unit-testable Windows base selection: LOCALAPPDATA, Known Folder, APPDATA.
  * USERPROFILE is deliberately not a candidate. */
 bool nk_platform_resolve_windows_data_base(
@@ -769,6 +796,10 @@ bool nk_platform_spawn_tool_at_priority(
  * was loaded from, which is the APK's native library folder. False on hosts that bundle no
  * tools there (the desktop finds its tools on PATH or in the prerequisites folder). */
 bool nk_platform_get_tool_dir(char *out_path, size_t max_len);
+
+/* App-specific external package inbox on arm64 Android, or NULL when unavailable.
+ * The launcher activity sets this environment value before starting the player. */
+const char *nk_platform_android_package_inbox(void);
 
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
