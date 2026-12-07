@@ -13,6 +13,7 @@ printing game bytes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import BinaryIO, cast
 from unittest import mock
@@ -27,6 +29,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decompme_export as dx  # noqa: E402
 import analyze  # noqa: E402
+from imports import ImportTableError  # noqa: E402
 from test_analyzer_span_scope import write_elf  # noqa: E402
 
 REPO = dx.REPO
@@ -85,6 +88,62 @@ class TestMinMipsElfObject(unittest.TestCase):
         self.assertEqual(p["text"], body)
         self.assertEqual(p["st_size"], 3)
 
+    def test_object_header_carries_mips_abi_flags(self):
+        """An ELF reader needs the default MIPS32/O32 ABI and any caller override."""
+        default = dx.min_mips_elf_object(b"\x00" * 4)
+        custom = dx.min_mips_elf_object(b"\x00" * 4, e_flags=0x50001001)
+        self.assertEqual(struct.unpack_from("<I", default, 36)[0], 0x50001000)
+        self.assertEqual(struct.unpack_from("<I", custom, 36)[0], 0x50001001)
+
+    def test_object_symbol_name_replaces_non_ascii(self):
+        """An ASCII symbol reader can still identify the target by its substituted name."""
+        obj = dx.min_mips_elf_object(b"\x00" * 4, name="entr\u00e9e")
+        self.assertEqual(_parse_min_obj(obj)["symname"], "entr?e")
+
+    def test_object_symbol_table_is_aligned_and_links_to_function_name(self):
+        """An ELF consumer can read the aligned global function symbol and resolve its name."""
+        obj = dx.min_mips_elf_object(b"\x00" * 3, name="entry")
+        section_offset = struct.unpack_from("<I", obj, 32)[0]
+        symtab = struct.unpack_from("<10I", obj, section_offset + 3 * 40)
+        sym_offset, string_index, alignment, entry_size = (
+            symtab[4], symtab[6], symtab[8], symtab[9])
+        self.assertEqual(alignment, 4)
+        self.assertEqual(sym_offset % alignment, 0)
+        name_offset, _, _, info, _, _ = struct.unpack_from(
+            "<IIIBBH", obj, sym_offset + entry_size)
+        self.assertEqual(info, 0x12, "STB_GLOBAL | STT_FUNC")
+        strings = struct.unpack_from("<10I", obj, section_offset + string_index * 40)
+        self.assertEqual(strings[1], 3, "SHT_STRTAB")
+        table = obj[strings[4]:strings[4] + strings[5]]
+        self.assertEqual(table[name_offset:].split(b"\x00", 1)[0], b"entry")
+
+
+class TestHashAndGitProvenance(unittest.TestCase):
+    def test_file_digest_honors_explicit_read_size(self):
+        """A caller with a tighter read budget gets the full digest in bounded reads."""
+        body = b"0123456789"
+        stream = BytesIO(body)
+        with mock.patch.object(Path, "open", return_value=stream), \
+                mock.patch.object(stream, "read", wraps=stream.read) as read:
+            self.assertEqual(dx.sha256_file_hex("synthetic.elf", chunk_bytes=4),
+                             hashlib.sha256(body).hexdigest())
+        self.assertEqual(read.call_args_list, [mock.call(4)] * 4)
+
+    def test_git_commit_records_only_a_successful_revision(self):
+        """Bundle provenance gets a bare revision on success and no revision on failure."""
+        revision = "ab" * 20
+        for status, expected in ((0, revision), (1, None)):
+            with self.subTest(status=status), mock.patch.object(
+                dx.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], status, stdout=revision + "\n"),
+            ):
+                self.assertEqual(dx.git_commit(), expected)
+
+    def test_git_commit_is_optional_when_git_is_unavailable(self):
+        """Export can proceed with no revision when the Git executable is absent."""
+        with mock.patch.object(dx.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(dx.git_commit())
+
 
 class TestContextAndExtent(unittest.TestCase):
     def test_context_has_base_typedefs(self):
@@ -104,6 +163,14 @@ class TestContextAndExtent(unittest.TestCase):
 
     def test_func_extent_out_of_range(self):
         self.assertIsNone(dx.func_extent(0x500, {0x1000}, [(0x1000, 0x2000)]))
+
+    def test_context_preserves_signed_16_bit_type(self):
+        """Source compiled with the context needs s16 to support negative values."""
+        self.assertIn("typedef signed short s16;", " ".join(dx.gen_context_c().split()))
+
+    def test_func_extent_excludes_the_end_of_an_executable_range(self):
+        """A start exactly at the end of executable memory cannot be exported."""
+        self.assertIsNone(dx.func_extent(0x2000, {0x2000}, [(0x1000, 0x2000)]))
 
 
 class TestFunctionCfg(unittest.TestCase):
@@ -402,6 +469,149 @@ class TestFunctionCfg(unittest.TestCase):
             meta = dx.export_function(str(self.elf_path), 0x1000, 0, out, "entry")
         self.assertEqual(meta["source_input_sha256"], expected_sha)
         self.assertTrue(requested and all(0 < size <= 1024 * 1024 for size in requested), requested)
+
+    def test_cfg_rejects_empty_or_reversed_extent(self):
+        """Consumers should never receive a valid-looking view for a nonpositive extent."""
+        report = self.report([0x03E00008, 0], [0x1000])
+        for end in (0x1000, 0x0ffc):
+            with self.subTest(end=end), self.assertRaisesRegex(
+                ValueError, "DECOMP_CFG_INVALID: selected extent requires a known entry",
+            ):
+                dx.function_cfg_view(report, 0x1000, end)
+
+    def test_cfg_rejects_a_non_entry_instruction(self):
+        """CFG consumers may select a function entry but not its delay-slot address."""
+        report = self.report([0x03E00008, 0], [0x1000])
+        with self.assertRaisesRegex(
+            ValueError, "DECOMP_CFG_INVALID: selected extent requires a known entry",
+        ):
+            dx.function_cfg_view(report, 0x1004, 0x1008)
+
+    def test_cfg_view_versions_and_interior_entries(self):
+        """CFG readers can identify the schema and see only the selected interior entries."""
+        report = self.report([
+            0x0C000404, 0,  # call to 0x1010; continuation at 0x1008
+            0x03E00008, 0,
+            0x03E00008, 0,
+        ], [0x1000, 0x1008, 0x1010])
+        view = dx.function_cfg_view(report, 0x1000, 0x1010)
+        self.assertEqual(view["schema_version"], 1)
+        self.assertEqual(view["cfg_schema_version"], report["schema_version"])
+        self.assertEqual([row["address"] for row in view["interior_entries"]], [0x1008])
+        callee = dx.function_cfg_view(report, 0x1010, 0x1018)
+        self.assertEqual(callee["interior_entries"], [])
+
+
+class TestExportBundle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.elf_path = self.root / "synthetic.elf"
+        self.outdir = self.root / "bundle"
+        env = mock.patch.dict(os.environ, {"NK_TITLE_EXTRA_EXEC_SPAN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        write_elf(self.elf_path, words=[0x03E00008, 0, 0x03E00008, 0])
+
+    def export(self, addr=0x1000, **options):
+        return dx.export_function(str(self.elf_path), addr, 0, self.outdir, "entry", **options)
+
+    def test_export_reports_named_analyzer_failure(self):
+        """A caller sees the named import boundary and no partial bundle."""
+        error = ImportTableError("ANALYZER_TEST_CODE", "synthetic import rejected")
+        with mock.patch.object(analyze, "analyze", side_effect=error), \
+                self.assertRaisesRegex(SystemExit, "^ANALYZER_TEST_CODE: synthetic import rejected$"):
+            self.export()
+        self.assertFalse(self.outdir.exists())
+
+    def test_export_rejects_non_entry_and_hints_at_the_distance_boundary(self):
+        """An unknown entry is refused and starts exactly 0x400 bytes away are suggested."""
+        with mock.patch.object(analyze, "analyze", return_value=(
+            [0x1000, 0x1804], [(0x1000, 0x1900)],
+        )), self.assertRaisesRegex(
+            SystemExit, r"^0x1400 is not a known function start \(nearby starts: 0x1000\)$",
+        ):
+            self.export(0x1400)
+        self.assertFalse(self.outdir.exists())
+
+    def test_export_distinguishes_known_entry_without_executable_range(self):
+        """An entry outside executable memory gets a range diagnostic and no bundle."""
+        with mock.patch.object(analyze, "analyze", return_value=([0x1000], [])), \
+                self.assertRaisesRegex(SystemExit, "^0x1000 is not in any executable range$"):
+            self.export()
+        self.assertFalse(self.outdir.exists())
+
+    def test_export_rejects_missing_or_short_function_bytes(self):
+        """A readable prefix cannot be passed off as the full target function."""
+        with mock.patch.object(analyze, "analyze", return_value=([0x1000], [(0x1000, 0x1008)])):
+            for body in (None, b"\x00" * 4):
+                with self.subTest(body=body), \
+                        mock.patch.object(analyze.Elf, "read_at_vaddr", return_value=body), \
+                        self.assertRaisesRegex(SystemExit, "^could not read 8 bytes of function at 0x1000$"):
+                    self.export()
+                self.assertFalse(self.outdir.exists())
+
+    def test_bundle_binds_function_source_and_cfg_bytes(self):
+        """A bundle reader can independently identify each artifact and its provenance."""
+        meta = self.export(with_cfg=True)
+        self.assertEqual(meta, json.loads((self.outdir / "metadata.json").read_text()))
+        body = struct.pack("<4I", 0x03E00008, 0, 0x03E00008, 0)
+        self.assertEqual((self.outdir / "function.bin").read_bytes(), body)
+        self.assertEqual(meta["address"], "0x00001000")
+        self.assertEqual(meta["size"], len(body))
+        self.assertEqual(meta["sha256"], hashlib.sha256(body).hexdigest())
+        self.assertEqual(meta["source_input_sha256"], hashlib.sha256(self.elf_path.read_bytes()).hexdigest())
+        self.assertEqual(meta["cfg"]["file"], "cfg.json")
+        self.assertEqual(meta["cfg"]["sha256"],
+                         hashlib.sha256((self.outdir / "cfg.json").read_bytes()).hexdigest())
+
+    def test_unusable_objdump_output_keeps_stderr_and_object(self):
+        """Empty or failed disassembly leaves the target object and an explanatory note."""
+        for status, output in ((0, ""), (1, "partial disassembly\n")):
+            result = subprocess.CompletedProcess([], status, stdout=output, stderr="decode failed\n")
+            with self.subTest(status=status), \
+                    mock.patch.object(dx, "git_commit", return_value=None), \
+                    mock.patch.object(dx.subprocess, "run", return_value=result):
+                self.export(objdump="synthetic-objdump")
+                self.assertFalse((self.outdir / "target.s").exists())
+                note = (self.outdir / "target.s.note").read_text()
+                self.assertIn("use target.o", note)
+                self.assertIn("decode failed", note)
+                self.assertTrue((self.outdir / "target.o").is_file())
+
+    def test_objdump_launch_failure_keeps_the_reason(self):
+        """A missing disassembler leaves a usable object and an actionable diagnostic."""
+        with mock.patch.object(dx, "git_commit", return_value=None), mock.patch.object(
+            dx.subprocess, "run", side_effect=FileNotFoundError("synthetic objdump not found"),
+        ):
+            self.export(objdump="synthetic-objdump")
+        self.assertFalse((self.outdir / "target.s").exists())
+        self.assertIn("objdump unavailable: synthetic objdump not found",
+                      (self.outdir / "target.s.note").read_text())
+        self.assertTrue((self.outdir / "target.o").is_file())
+
+    def test_cli_uses_game_directory_address_symbol_and_requested_objdump(self):
+        """A CLI caller can locate the named target and request assembly in the same bundle."""
+        outdir = self.root / "build" / "synthetic" / "decompme" / "f_00001000"
+        listing = "synthetic disassembly\n"
+        result = subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
+        with mock.patch.object(dx, "REPO", self.root), \
+                mock.patch.object(dx, "git_commit", return_value=None), \
+                mock.patch.object(dx.subprocess, "run", return_value=result) as run, \
+                mock.patch("sys.stdout", new_callable=StringIO) as stdout, \
+                mock.patch("sys.stderr", new_callable=StringIO):
+            self.assertEqual(dx.main([
+                str(self.elf_path), "--function", "0x1000", "--game", "synthetic",
+                "--objdump", "synthetic-objdump",
+            ]), 0)
+        self.assertIn(str(outdir), stdout.getvalue())
+        target = outdir / "target.o"
+        self.assertEqual(_parse_min_obj(target.read_bytes())["symname"], "f_00001000")
+        self.assertEqual((outdir / "target.s").read_text(), listing)
+        self.assertFalse((outdir / "target.s.note").exists())
+        self.assertEqual(run.call_args.args[0][0], "synthetic-objdump")
+        self.assertEqual(Path(run.call_args.args[0][-1]), target)
 
 
 @unittest.skipUnless(
