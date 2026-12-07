@@ -38,7 +38,7 @@ MUTATED_SOURCES = {
     "guest_interp.c": ROOT / "src" / "rt" / "guest_interp.c",
 }
 
-_A1, _A2, _T8, _T9, _SP, _V0, _RA = 5, 6, 24, 25, 29, 2, 31
+_A1, _A2, _S0, _T8, _T9, _SP, _V0, _RA = 5, 6, 16, 24, 25, 29, 2, 31
 _NOP = 0
 _PROBE_SP = boundary._PROBE_SP
 _SWITCHED = _PROBE_SP - 0x60   # the other stack's $sp each switch below loads
@@ -100,6 +100,45 @@ def _an_alloca_through_a_register_that_held_a_loaded_word() -> tuple[int, ...]:
         boundary._addiu(_A1, _SP, -0x40),       # ... and then another value: $sp - 0x40
         boundary._addu(_SP, _A1, 0),            # move sp, a1: the alloca
         boundary._j(t), _NOP,
+    ])
+    assert at == t, "the fixture's labels moved"
+    return words
+
+
+def _an_alloca_whose_arithmetic_equals_the_loaded_word() -> tuple[int, ...]:
+    """The fixture above with one change: the word F loads into a1 is exactly the value its
+    alloca arithmetic computes next (review of #3700 at c26ef2850). The `addiu` still writes a1,
+    so a1 holds no loaded word and the move into $sp is an alloca: v1 = _PROBE_SP in every tier.
+    """
+    t = 0x1034
+    words, at = _with_t([
+        boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),        # 0x1010 F
+        boundary._addiu(_T8, _SP, -0x40), boundary._sw(_T8, 0x18, _SP),
+        boundary._lw(_A1, 0x18, _SP),           # a1 = $sp - 0x40, loaded
+        boundary._addiu(_A1, _SP, -0x40),       # the same value, now computed
+        boundary._addu(_SP, _A1, 0),            # move sp, a1: the alloca
+        boundary._j(t), _NOP,
+    ])
+    assert at == t, "the fixture's labels moved"
+    return words
+
+
+def _a_loaded_word_held_across_a_call(held: int) -> tuple[int, ...]:
+    """F loads the other stack's pointer into ``held`` (through a copy of $sp, so the walk knows
+    no offset for it), calls G, which writes nothing, reloads $ra and moves ``held`` into $sp
+    before `j T`. A callee-saved register (s0) still holds the loaded word after the call: a
+    switch, v1 = _SWITCHED. A register a callee may change (t9) holds no loaded word after it,
+    whatever G did: an alloca-like move F owes its entry $sp for, v1 = _PROBE_SP.
+    """
+    t, g = 0x1048, 0x1040
+    words, at = _with_t([
+        boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),        # 0x1010 F
+        boundary._addiu(_T8, _SP, -0x40), boundary._ori(_A1, _SP, 0),
+        boundary._sw(_T8, 0x10, _A1), boundary._lw(held, 0x10, _A1),          # the loaded word
+        boundary._jal(g), _NOP,
+        boundary._lw(_RA, 0x1C, _SP), boundary._addu(_SP, held, 0),           # move sp, held
+        boundary._j(t), _NOP,
+        boundary._jr(_RA), _NOP,                                              # 0x1040 G
     ])
     assert at == t, "the fixture's labels moved"
     return words
@@ -210,9 +249,45 @@ class TwoStepSpLoadTests(unittest.TestCase):
         self._assert_mutant_fails(
             "I2-a-loaded-mark-survives-an-overwrite", words,
             {"guest_interp.c": (
-                "if ((words->mask >> r & 1u) != 0u && s->r[r] != words->value[r])",
-                "if ((words->mask >> r & 1u) != 0u && 0)")},
+                "((written >> r & 1u) != 0u || s->r[r] != words->value[r]))",
+                "0)")},
             _PROBE_SP - 0x60, codegen_args=(_F,))
+
+    def test_a_register_overwritten_with_the_word_it_loaded_holds_no_loaded_word(self) -> None:
+        # The write decides, not the value: an `addiu` that computes the very word the load gave
+        # still makes a1 an alloca's register, native and interpreted (review of #3700 at
+        # c26ef2850: before, the interpreter kept the mark and left F's caller 0x60 low).
+        words = _an_alloca_whose_arithmetic_equals_the_loaded_word()
+        self._assert_tiers(words, ((), (_F,)), _PROBE_SP)
+        # I5: the interpreter drops a mark only when the register's value changes.
+        self._assert_mutant_fails(
+            "I5-an-interpreted-equal-value-write-keeps-the-loaded-mark", words,
+            {"guest_interp.c": ("((written >> r & 1u) != 0u || s->r[r] != words->value[r]))",
+                                "(s->r[r] != words->value[r]))")},
+            _PROBE_SP - 0x60, codegen_args=(_F,))
+
+    def test_a_callee_saved_register_keeps_its_loaded_word_across_a_call(self) -> None:
+        # `lw s0; jal G; move sp, s0`: a callee preserves s0, so the move is still a switch.
+        words = _a_loaded_word_held_across_a_call(_S0)
+        self._assert_tiers(words, ((), (_F,)), _SWITCHED)
+        # X3: a call in generated code drops the loaded marks of callee-saved registers too.
+        self._assert_mutant_fails(
+            "X3-a-call-drops-callee-saved-loaded-marks", words,
+            {"codegen.py": ("                    or k - _LOADED in _CALL_SAVED_GPRS}",
+                            "                    }")},
+            _PROBE_SP)
+
+    def test_a_caller_saved_register_holds_no_loaded_word_after_a_call(self) -> None:
+        # `lw t9; jal G; move sp, t9`: a callee may change t9, so after the call it holds no
+        # loaded word in either tier, even though this G leaves it as it was.
+        words = _a_loaded_word_held_across_a_call(_T9)
+        self._assert_tiers(words, ((), (_F,)), _PROBE_SP)
+        # I6: the interpreter keeps every loaded mark across a native call.
+        self._assert_mutant_fails(
+            "I6-an-interpreted-call-keeps-caller-saved-loaded-marks", words,
+            {"guest_interp.c": ("                loaded_words.mask &= ~SR_LOADED_CALL_CLOBBERED;\n",
+                                "")},
+            _SWITCHED, codegen_args=(_F,))
 
     def test_a_link_write_replaces_the_loaded_word_before_its_delay_slot(self) -> None:
         # F saves its caller's link in a2. The PC-reading JAL overwrites the loaded

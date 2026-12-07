@@ -1739,10 +1739,12 @@ static int sp_load_leaves_frame(int loads, uint32_t before, uint32_t after,
 }
 
 /* The words a run holds in registers that it loaded from memory, or copies of them, each with
- * the value it had: a write of any other value to the register ends it. A move of one into
- * $sp (`lw a1, 0(t9); move sp, a1`) is a load of $sp in two steps, as a stack-swapping
- * switch makes it; generated code counts it the same way (_moves_into_sp in
- * tools/codegen.py). */
+ * the value it had. Any write to the register ends it, whatever the value written (an
+ * `addiu a1, sp, -0x40` after `lw a1` is an alloca's arithmetic even when it computes the word
+ * the load gave), and so does a call for every register the callee need not preserve: the same
+ * rule as generated code's walk (_frame_step and the call branch in tools/codegen.py). A move of
+ * one into $sp (`lw a1, 0(t9); move sp, a1`) is a load of $sp in two steps, as a stack-swapping
+ * switch makes it; generated code counts it the same way (_moves_into_sp in tools/codegen.py). */
 typedef struct SrLoadedWords {
     uint32_t mask;          /* bit r: GPR r holds a loaded word */
     uint32_t value[32];
@@ -1763,6 +1765,48 @@ static uint32_t copy_source(uint32_t opcode, uint32_t *dest) {
     return 0u;
 }
 
+/* The GPRs `opcode` writes, as a mask, read as generated code's walk reads them
+ * (_gpr_writes in tools/analyze.py, and _frame_step's answer for an encoding it does not
+ * classify): mfv and mfvc write rt, the other VFPU encodings no GPR, and any other encoding the
+ * decoder leaves out, or a transfer stepped as a delay slot, every GPR. */
+static uint32_t gpr_writes_mask(uint32_t opcode) {
+    const uint32_t op = opcode >> 26, fn = opcode & 0x3Fu;
+    const uint32_t rs = (opcode >> 21) & 31u, rt = (opcode >> 16) & 31u, rd = (opcode >> 11) & 31u;
+    const uint32_t every = 0xFFFFFFFFu;
+    if (op == 0x01u) {   /* tgei, tgeiu, tlti, tltiu, teqi, tnei trap; the rest are transfers */
+        return rt == 0x08u || rt == 0x09u || rt == 0x0Au || rt == 0x0Bu || rt == 0x0Cu ||
+               rt == 0x0Eu ? 0u : every;
+    }
+    if (op == 0x00u) {
+        if (fn == 0x08u || fn == 0x09u) return every;   /* jr, jalr */
+        if (fn == 0x0Cu || fn == 0x0Du || fn == 0x0Fu || fn == 0x11u || fn == 0x13u ||
+            (fn >= 0x18u && fn <= 0x1Fu))
+            return 0u;   /* syscall, break, sync, mthi, mtlo, mult, div, madd, msub */
+        return 1u << rd;
+    }
+    if ((op >= 0x02u && op <= 0x07u) || (op >= 0x14u && op <= 0x17u)) return every;
+    if ((op >= 0x08u && op <= 0x0Fu) || (op >= 0x20u && op <= 0x26u) || op == 0x30u || op == 0x38u)
+        return 1u << rt;   /* ALU immediates, loads, ll, sc */
+    if ((op >= 0x28u && op <= 0x2Fu) || op == 0x31u || op == 0x32u || op == 0x35u ||
+        op == 0x36u || op == 0x39u || op == 0x3Au || op == 0x3Du || op == 0x3Eu)
+        return 0u;   /* stores, cache, FPU and VFPU loads and stores */
+    if (op == 0x11u) {
+        if (rs == 0x08u) return every;   /* bc1 */
+        return rs == 0x00u || rs == 0x02u ? 1u << rt : 0u;   /* mfc1, cfc1 */
+    }
+    if (op == 0x1Fu && (fn == 0x00u || fn == 0x04u)) return 1u << rt;   /* ext, ins */
+    if (op == 0x1Fu && fn == 0x20u) return 1u << rd;   /* seb, seh, wsbh, bitrev */
+    if (op == 0x12u) return 1u << rt;
+    if (op == 0x18u || op == 0x19u || op == 0x1Bu || op == 0x34u || op == 0x36u || op == 0x37u ||
+        op == 0x3Cu || op == 0x3Fu)
+        return 0u;
+    return every;
+}
+
+/* The registers a callee may leave changed: all but s0..s7, $sp and $fp (_CALL_SAVED_GPRS in
+ * tools/codegen.py). */
+#define SR_LOADED_CALL_CLOBBERED (~((0xFFu << 16) | (1u << 29) | (1u << 30)))
+
 /* Whether `opcode`, executed with `words` as they were before it, loads $sp: `lw sp`, or a
  * move into $sp of a loaded word (the two-step load). */
 static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
@@ -1772,13 +1816,16 @@ static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
     return dest == 29u && source != 0u && source != 29u && (words->mask >> source & 1u) != 0u;
 }
 
-/* After `opcode` ran: drop each loaded word whose register now holds another value, then
- * add the word a `lw` loaded and a copy of a loaded word. `source_was_loaded` is whether
- * the copy's source held one before `opcode` ran. */
+/* After `opcode` ran: drop each loaded word whose register it wrote, then add the word a `lw`
+ * loaded and a copy of a loaded word. `source_was_loaded` is whether the copy's source held
+ * one before `opcode` ran. A register that holds another value than its word is dropped too:
+ * only a write the decoder above did not name could change it, and that is no loaded word. */
 static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t opcode,
                               int source_was_loaded) {
+    const uint32_t written = gpr_writes_mask(opcode);
     for (uint32_t r = 1u; r < 32u && words->mask >> r != 0u; r++) {
-        if ((words->mask >> r & 1u) != 0u && s->r[r] != words->value[r])
+        if ((words->mask >> r & 1u) != 0u &&
+            ((written >> r & 1u) != 0u || s->r[r] != words->value[r]))
             words->mask &= ~(1u << r);
     }
     uint32_t dest = 0u;
@@ -2143,6 +2190,9 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                      * entry (#2196). */
                     return map_flow_result(s, -1, fault, pc, opcode);
                 }
+                /* The callee may have written every register it need not preserve, so none
+                 * of them holds a loaded word any more, as after a call in generated code. */
+                loaded_words.mask &= ~SR_LOADED_CALL_CLOBBERED;
                 pc = resume_pc;
                 reached_by_computed = 0;
                 s->pc = pc;
