@@ -52,6 +52,7 @@ void *SDL_GetAndroidJNIEnv(void);
 #include <unistd.h>
 
 int main(int argc, char **argv);   /* src/rt/driver.c */
+void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg);   /* src/rt/sr_coro.h */
 
 void __real__exit(int status) __attribute__((noreturn));
 void __real__Exit(int status) __attribute__((noreturn));
@@ -96,6 +97,17 @@ static void write_number_file(const char *env_name, long value) {
     if (written == (ssize_t)length) (void)rename(temp, path);
 }
 
+/* Sets NAME only when the launch did not (setenv with overwrite 0). setenv is POSIX: MinGW, which
+   contrib-check's strict syntax check also builds this Android-only file with, has none. */
+static void set_env_default(const char *name, const char *value) {
+#if defined(_WIN32)
+    (void)name;
+    (void)value;
+#else
+    (void)setenv(name, value, 0);
+#endif
+}
+
 /* The last step before the process ends: the log is drained first, so the launcher, which takes
    the exit file as the end of the run, has every line by then. Called with s_exit_lock held. */
 static void finish_process(int status) {
@@ -118,11 +130,20 @@ int __wrap_atexit(void (*handler)(void)) {
     return 0;
 }
 
+/* Each handler is taken off the table before it runs, so a handler that calls exit() goes on
+   from the next one and never runs one twice. */
+static void run_exit_handlers(void *unused) {
+    (void)unused;
+    while (s_exit_handler_count > 0) s_exit_handlers[--s_exit_handler_count]();
+}
+
 __attribute__((noreturn)) void __wrap_exit(int status) {
     lock_exit();   /* never released: the process ends below */
-    /* Each handler is taken off the table before it runs, so a handler that calls exit() goes on
-       from the next one and never runs one twice. */
-    while (s_exit_handler_count > 0) s_exit_handlers[--s_exit_handler_count]();
+    /* A guest thread ends the run from its coroutine (sceKernelExitGame, a named stop), and the
+       handlers close the window and the audio device, which reaches Java: the JVM takes a call
+       from a coroutine's stack for a stack overflow. So they run on the thread's own stack
+       (src/rt/sr_coro.h); a handler's own exit() is already there and runs in place. */
+    sr_coro_call_on_thread_stack(run_exit_handlers, NULL);
     finish_process(status);
     __real__exit(status);
 }
@@ -148,6 +169,11 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
        the launcher then still reports the missing pid and boot event. */
     (void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());
     write_number_file("NK_ANDROID_PID_FILE", (long)getpid());
+    /* The GE the in-app Play path asks for (NK_PLAY_GPU_GE, which nk_launch_start sets), so a title
+       started straight through TitleActivity (a kit's start-title.py, adb am start) does not fall
+       back to the runtime's software default. It fills in only a value neither the process nor the
+       import set: any explicit value, 0 or empty (both the software GE) included, is kept. */
+    set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);
     (void)nk_platform_host_startup("nakagawa-title");
     __wrap_exit(main(argc, argv));
 }

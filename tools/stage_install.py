@@ -1373,6 +1373,8 @@ def plan_uninstall(dest: Path) -> dict:
     record = _read_marker(dest)
     remove: list[Path] = []
     keep: list[Path] = []
+    # Use the host's name comparison for paths the player opens by their lowercase names.
+    portable_names = (PORTABLE_DATA_LEAF, PORTABLE_MARKER)
     portable = (dest / "bin" / PORTABLE_MARKER).is_file()
     for name in OWNED_ENTRIES:
         entry = dest / name
@@ -1381,7 +1383,7 @@ def plan_uninstall(dest: Path) -> dict:
         if name == "bin" and portable and entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
             # Portable mode: the program goes, the user's data and their marker stay.
             for child in sorted(entry.iterdir()):
-                if child.name in (PORTABLE_DATA_LEAF, PORTABLE_MARKER):
+                if os.path.normcase(child.name) in portable_names:
                     keep.append(child)
                 else:
                     remove.append(child)
@@ -1395,9 +1397,9 @@ def plan_uninstall(dest: Path) -> dict:
                 and not child.is_junction()):
             # A crashed update can leave the previous bin/, with the user's portable data in it.
             inner = sorted(child.iterdir())
-            if any(item.name in (PORTABLE_DATA_LEAF, PORTABLE_MARKER) for item in inner):
+            if any(os.path.normcase(item.name) in portable_names for item in inner):
                 for item in inner:
-                    (keep if item.name in (PORTABLE_DATA_LEAF, PORTABLE_MARKER) else remove).append(item)
+                    (keep if os.path.normcase(item.name) in portable_names else remove).append(item)
             else:
                 remove.append(child)
         elif child.name.startswith(".staging-") or child.name in leftovers:

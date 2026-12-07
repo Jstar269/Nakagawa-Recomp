@@ -8,7 +8,10 @@ the two showcase demos without a screen. To play a game you own, start with
 
 ## Prerequisites
 
-Everything a new Windows machine needs, in one list. The versions are floors; the
+**Using the release ZIP?** It carries the build tools, so you need only item 1 and item 7 of this list. Go to
+[Install, update and uninstall](#install-update-and-uninstall-windows).
+
+Everything a new Windows machine needs to build from source, in one list. The versions are floors; the
 [supported baseline](#supported-development-baseline) says what is tested.
 
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
@@ -366,10 +369,10 @@ are done with it.
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
   managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
   record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
-  with a portable marker, the keep list matches the names `data` and `portable.txt` exactly. It uses the same
-  exact names in a regular `bin.old` directory. The player can use other capitalizations on case-insensitive
-  Windows filesystems. If `--dry-run` lists portable data for removal, move it out of the install folder or back
-  it up before uninstalling. The install marker stays when any of those entries are kept.
+  with a portable marker, the uninstaller keeps `data` and `portable.txt`. It also keeps entries with those
+  names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
+  without regard to letter case. On Linux the names must match exactly. The install marker stays when any
+  portable entries are kept.
 
 **What stays after an uninstall, and how to remove it.** The table shows the default Windows layout under
 `%LOCALAPPDATA%\Nakagawa`. In portable mode or with `--user-data-root`, the chosen folder is the data root
@@ -539,7 +542,11 @@ python tools/nk_doctor.py --scope build
 ```
 
 For the Vulkan SDK, discovery is explicit and fail-closed: `-VulkanSdk` wins first, then
-`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. A usable
+`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. With none
+of those, the MSYS2 UCRT64 `vulkan-headers` and `vulkan-loader` packages of
+[section 1](#1-install-the-core-toolchain) are used, from the first usable prefix among a `ucrt64\bin`
+already on `PATH`, `MSYS_PATH` and `C:\msys64\ucrt64`. An explicit path or `VULKAN_SDK` that is not
+usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
@@ -602,7 +609,8 @@ developer's machine layout. The conventions in force are:
 - `C:\msys64\ucrt64\bin` — the MSYS2 UCRT64 install root used above. Tools accept
   an explicit location first (`-MsysPath`, `MSYS_PATH`, or a `gcc` already on
   `PATH`) and otherwise assume this default install.
-- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`.
+- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`; the
+  MSYS2 UCRT64 prefix above is tried after it.
 - `C:\Windows` — the Windows system directory, used only when `WINDIR` is unset
   (system font discovery).
 
@@ -750,7 +758,7 @@ Git history.
 ### Per-title decrypted input folder (standalone player and CLI)
 
 For the standalone player (`nakagawa_player.exe`) and `tools/nk_cli.py`:
-When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (the command-line tools decrypt nothing themselves):
+When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (those two decrypt nothing themselves). `nk_cli bringup --decrypt-with-disc-check` runs the same disc check first, with the same engine and the same refusals, into that folder of the data folder the bring-up builds into; a file the check refuses is named and stays encrypted:
 
 ```text
 <user data>/titles/<DISC_ID>/decrypted/
@@ -1620,7 +1628,7 @@ its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → About & Licenses** then lists the
+PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
 touches `prereqs/`.
 
@@ -1667,8 +1675,13 @@ install with `MANIFEST_INVALID`; an absolute path, a `..` part, a colon (a
 drive-relative `a/D:x.dll` or a data stream), a character Windows refuses
 (`<>"|?*` or a control character), a trailing dot or space, or a device name
 such as `NUL` or `COM1.txt` stops it with `ARCHIVE_PATH_REJECTED`. A tar link
-whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`.
-Nothing is kept from a refused archive.
+whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`, and
+so does a link that points at itself, inside itself, its own folder or a folder
+above it (also through other links of the archive, checked before each link is
+made and again by following every link once all are made), a hard link to a
+folder, and a link with another member's name or with a member inside it (also
+where the path already exists, as a Windows 8.3 alias can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
+kept from a refused archive.
 
 Downloaded tools, verified archives, and extracted licence texts live under the
 current user's Nakagawa data folder in `prerequisites/`. **Settings → About &

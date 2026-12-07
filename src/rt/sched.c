@@ -598,6 +598,20 @@ static void vtime_refresh(void);
 static uint32_t s_pending_vblanks;
 /* Undelivered episodes in the batch detached by scheduler_service_pending. */
 static uint32_t s_vblank_batch_remaining;
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+/* The software scanout snapshot is repeated within a detached VBLANK batch.
+ * Reuse its exact observation until a guest interrupt or a host writer can
+ * run. Reset at the batch boundary before resuming any guest thread. */
+static int s_scanout_batch_clean;
+
+int sched_scanout_batch_clean(void) { return s_scanout_batch_clean; }
+
+void sched_scanout_mark_clean(void) {
+    s_scanout_batch_clean = s_vblank_batch_remaining != 0u;
+}
+
+void sched_scanout_invalidate(void) { s_scanout_batch_clean = 0; }
+#endif
 /* Readout-only prefix of service episodes owed under a previous pace.
  * It can include episodes in the batch currently being serviced. */
 static uint64_t s_readout_old_vblanks;
@@ -1814,6 +1828,9 @@ static int sched_auto_load_manual_requested(void) {
 
 static void sched_auto_load_vblank(void) {
     if (!sched_auto_load_enabled()) return;
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+    sched_scanout_invalidate();
+#endif
     if (!s_auto_load_checked) {
         s_auto_load_checked = 1;
         pace_setup();
@@ -2404,6 +2421,9 @@ static void deliver_vblank(void) {
         int sub = sr_vblank_subintr(no, &h, &arg);
         if (sub < 0) break;
         if (sub == 0) continue;
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+        sched_scanout_invalidate();
+#endif
         /* An interrupt frame is a nested call on the interrupted register file,
          * not a zeroed synthetic process. Set only the ABI fields owned by the
          * handler; the complete frame is restored after the last handler returns. */
@@ -2463,7 +2483,12 @@ static void deliver_vblank(void) {
      * can be deferred until the guest reads it and queues its audio stimulus. */
     sr_vblank_tick();
     if (s_det_clock && s_savestate_host_paced) det_host_pace();
-    if (s_vblank_host) s_vblank_host();
+    if (s_vblank_host) {
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+        sched_scanout_invalidate();
+#endif
+        s_vblank_host();
+    }
     sched_pause_script_maybe_request();
 }
 
@@ -2935,6 +2960,9 @@ static void scheduler_service_pending(void) {
             }
         }
         s_vblank_batch_remaining = 0u;
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+        sched_scanout_invalidate();
+#endif
         sr_perf_vblank_service(episodes);
     }
     s_servicing_interrupts = 0;

@@ -1005,7 +1005,10 @@ for the drawing), and a person answers them:
   Circle (Esc, Z) answers No. The cursor starts on the game's default button. A dialog with OK
   alone is confirmed with Cross and cannot be cancelled. An error dialog shows `Game error 0x...`
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
-  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP).
+  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP). A Yes/No
+  question only takes input after a frame records its message and both labels and presents
+  successfully. The text check rejects missing glyphs and truncated messages. A partially
+  clipped draw can still count as recorded. Input from before presentation is discarded.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
@@ -1030,6 +1033,9 @@ save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
+If creating or drawing the UI fails, the current and later cancellable Yes/No questions answer
+No, like Circle. That host fallback is unmeasured on PSP. OK-only and no-cancel dialogs keep
+their default answer.
 
 ### Scripted keyboard answers
 
@@ -2908,7 +2914,10 @@ retail title is private: keep it out of the repository and every upload.
    software-drawn picture. `software_ge` means `SR_GPU_GE` asked for the GPU renderer and `gegpu_init` failed.
    `vulkan_cpu` means the selected Vulkan device runs on the CPU, regardless of the GE renderer in use. The
    `ge` field still records which GE renderer started. An explicitly selected GDI or software GE path alone
-   gives `fallback=none`. The native player names a fallback
+   gives `fallback=none`. When the Vulkan presenter started and the GPU GE was asked for, the line can end
+   with a `missing_features=<names>` field, the requested device capabilities the device lacks, comma-separated
+   (the names and when each is reported: [`src/rt/gpu_sdl3vk/README.md`](../src/rt/gpu_sdl3vk/README.md));
+   a run that lacks none writes the line without the field. The native player names a fallback
    on the game's page, with Hide for the rest of its session. The game window names it too, over the picture, in
    every play mode (the [render notice](ENHANCEMENT_CONTRACT.md#1024-the-render-notice)): a chip at the bottom left
    that any pause hides for the rest of the run, or, in the GDI window, a band of text that F1 hides. Such a run

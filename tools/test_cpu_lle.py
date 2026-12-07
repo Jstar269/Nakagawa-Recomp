@@ -299,6 +299,21 @@ LLSC_MEASURED_SEQUENCE = (
 )
 
 
+def _emit_access_and_delay_fixture():
+    generated = []
+    cases = (
+        (0x08810D00, (0x8CA8FFF4, JR_RA, 0x00A63821)),  # lw t0,-12(a1); jr ra; addu a3,a1,a2
+        (0x08810D20, (0x11090002, SYSCALL, JR_RA, NOP)),
+        (0x08810D40, (0x11090002, BREAK, JR_RA, NOP)),
+    )
+    for entry, words in cases:
+        image = {entry + 4 * i: word for i, word in enumerate(words)}
+        generated.extend(codegen.emit_function(
+            FakeElf(image), entry, [(entry, entry + 4 * len(words))], {entry},
+            options=codegen.CodegenOptions(lle_cpu=True)))
+    return "\n".join(generated)
+
+
 def _emit_llsc_parity_fixture():
     """Emit the LL/SC sequences in both CPU lanes for the native parity test."""
     generated = []
@@ -1696,6 +1711,8 @@ if __name__ == "__main__":
             generated_file.write(_emit_intc_cause_parity_fixture())
             generated_file.write("\n")
             generated_file.write(_emit_intc_delivery_parity_fixture())
+            generated_file.write("\n")
+            generated_file.write(_emit_access_and_delay_fixture())
             generated_file.write("\n")
     elif len(sys.argv) == 1:
         unittest.main()
