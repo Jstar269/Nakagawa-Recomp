@@ -115,8 +115,9 @@ void ace_ui_destroy(AceUi *ui);
 int ace_ui_frame_wants(const AceUiFrame *frame);
 /* Records the frame into target->cmd: the backend's uploads, then one render pass that loads
  * the image and draws over it. Returns 1 when it drew, 0 when there was nothing to draw or it
- * could not (then nothing that draws was recorded). */
-int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame);
+ * could not. If supplied, dialog_drawn reports whether this frame's dialog drew. */
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
+                  int *dialog_drawn);
 
 /* The frame's viewport: its window at its display scale, with a smallest layout of
  * ACE_UI_MIN_LOGICAL_W x ACE_UI_MIN_LOGICAL_H, so in a small window (a 480 x 272 game window)

@@ -459,7 +459,7 @@ static const char *const k_render_fallback_names[NK_RENDER_FALLBACK_COUNT] = {
 
 NkRenderPath nk_render_path_from_init(bool vulkan_asked, bool vulkan_started,
                                       bool gpu_ge_asked, bool gpu_ge_started, bool vulkan_cpu) {
-    NkRenderPath path;
+    NkRenderPath path = {0};
     /* The GPU GE renderer draws only into the Vulkan presenter. */
     path.vulkan = vulkan_asked && vulkan_started;
     path.gpu_ge = path.vulkan && gpu_ge_asked && gpu_ge_started;
@@ -480,15 +480,50 @@ const char *nk_render_fallback_name(NkRenderFallback fallback) {
                                                           : NULL;
 }
 
-int nk_render_path_event_format(const NkRenderPath *path, char *out, size_t out_capacity) {
-    const char *fallback = path ? nk_render_fallback_name(path->fallback) : NULL;
+const char *nk_render_feature_name(NkRenderFeature feature) {
+    static const char *const names[NK_RENDER_FEATURE_COUNT] = {
+        "samplerAnisotropy", "maxSamplerAnisotropy", "VK_KHR_shader_float_controls",
+        "shaderDenormPreserveFloat32", "VK_EXT_fragment_shader_interlock",
+        "fragmentShaderPixelInterlock", "fragmentStoresAndAtomics", "rgba8StorageImage"
+    };
+    return (unsigned)feature < NK_RENDER_FEATURE_COUNT ? names[feature] : NULL;
+}
+
+int nk_render_features_format(uint32_t features, char *out, size_t out_capacity) {
+    size_t used = 0u;
     if (!out || out_capacity == 0u) return 0;
     out[0] = '\0';
-    if (!fallback) return 0;
+    if (features & ~((1u << NK_RENDER_FEATURE_COUNT) - 1u)) return 0;
+    if (features == 0u) {
+        if (out_capacity < sizeof("none")) return 0;
+        memcpy(out, "none", sizeof("none"));
+        return 4;
+    }
+    for (int i = 0; i < NK_RENDER_FEATURE_COUNT; ++i) {
+        if (!(features & (1u << i))) continue;
+        int n = snprintf(out + used, out_capacity - used, "%s%s", used ? "," : "",
+                         nk_render_feature_name((NkRenderFeature)i));
+        if (n <= 0 || (size_t)n >= out_capacity - used) {
+            out[0] = '\0';
+            return 0;
+        }
+        used += (size_t)n;
+    }
+    return (int)used;
+}
+
+int nk_render_path_event_format(const NkRenderPath *path, char *out, size_t out_capacity) {
+    const char *fallback = path ? nk_render_fallback_name(path->fallback) : NULL;
+    char features[384];
+    if (!out || out_capacity == 0u) return 0;
+    out[0] = '\0';
+    if (!fallback || !nk_render_features_format(path->missing_features, features,
+                                                sizeof(features))) return 0;
     int written = snprintf(out, out_capacity,
-                           "BOOT_EVENT phase=render_path presenter=%s ge=%s fallback=%s",
+                           "BOOT_EVENT phase=render_path presenter=%s ge=%s fallback=%s%s%s",
                            path->vulkan ? "vulkan" : "gdi", path->gpu_ge ? "gpu" : "software",
-                           fallback);
+                           fallback, path->missing_features ? " missing_features=" : "",
+                           path->missing_features ? features : "");
     if (written <= 0 || (size_t)written >= out_capacity) {
         out[0] = '\0';
         return 0;
@@ -517,7 +552,7 @@ bool nk_render_path_event_parse(const char *line, NkRenderPath *out) {
     static const char prefix[] = "BOOT_EVENT phase=render_path ";
     const char *value;
     size_t length;
-    NkRenderPath path;
+    NkRenderPath path = {0};
     if (!line || !out || strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
     if (!event_value(line, "presenter", &value, &length)) return false;
     if (event_value_is(value, length, "vulkan")) {
@@ -543,6 +578,26 @@ bool nk_render_path_event_parse(const char *line, NkRenderPath *out) {
         }
     }
     if (path.fallback == NK_RENDER_FALLBACK_COUNT) return false;
+    if (event_value(line, "missing_features", &value, &length)) {
+        if (length == 0u) return false;
+        if (!event_value_is(value, length, "none")) {
+            size_t at = 0u;
+            while (at < length) {
+                size_t end = at;
+                while (end < length && value[end] != ',') ++end;
+                if (end == at || event_value_is(value + at, end - at, "none")) return false;
+                for (int i = 0; i < NK_RENDER_FEATURE_COUNT; ++i) {
+                    if (event_value_is(value + at, end - at,
+                                       nk_render_feature_name((NkRenderFeature)i))) {
+                        path.missing_features |= 1u << i;
+                    }
+                }
+                if (end == length) break;
+                at = end + 1u;
+                if (at == length) return false;
+            }
+        }
+    }
     *out = path;
     return true;
 }

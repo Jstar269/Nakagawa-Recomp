@@ -3,7 +3,8 @@
 
 /* Unit tests for the cheat database download and import (src/player/cheat_db.c, #2639).
  * Every HTTP exchange goes through an in-memory fake transport; no test here touches the
- * internet (AGENTS.md section 5), and the database is a synthetic one written here. */
+ * internet (AGENTS.md section 5), and the database is a synthetic one written here. The Cheats
+ * panel's list and its saved choices (cheat_db.h) are tested here too, on synthetic files. */
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
@@ -461,6 +462,150 @@ static void test_import(const char *root) {
     assert(remove(mine) == 0 && remove(dest) == 0);
 }
 
+static void put_text(const char *path, const char *text) {
+    FILE *f = nk_fopen_utf8(path, "wb");
+    assert(f && fwrite(text, 1u, strlen(text), f) == strlen(text));
+    assert(fclose(f) == 0);
+}
+
+static NkCheatState panel_state(const NkCheatPanel *panel, size_t index) {
+    NkCheatInfo info;
+    assert(nk_cheats_info(panel->set, index, &info));
+    return info.state;
+}
+
+/* The Cheats panel (cheat_db.h): the list a launch would read for one game, one cheat turned on
+ * and off, the choices file beside the user's cheat file, and every way the list or a choice
+ * can be refused. The cheat files are synthetic, written here for made-up disc IDs. */
+static void test_panel(const char *root) {
+    static const char own_file[] =
+        "_S TEST-00006\n"
+        "_G A synthetic game\n"
+        "_C0 First\n"
+        "_L 0x00001000 0x00000001\n"
+        "_C1 Second, on in the file\n"
+        "_L 0x10001002 0x00000002\n"
+        "_C0 Third, cannot run\n"
+        "_L 0xB0000000 0x00000000\n";          /* code type 0xB: refused by name */
+    static const char database_file[] =
+        "_S TEST-00006\n"
+        "_C0 From the database\n"
+        "_L 0x00001004 0x00000004\n"
+        "_S TEST-00007\n"
+        "_C0 Another game's\n"
+        "_L 0x00001005 0x00000005\n";
+    const char sep = nk_platform_path_separator();
+    NkCheatPanel panel;
+    NkCheatInfo info;
+    char cheats_dir[NK_MAX_PATH];
+    char own[NK_MAX_PATH + 32];
+    char database[NK_MAX_PATH];
+    char error[384];
+    char *before;
+    char *choices;
+    size_t before_size, choices_size;
+    uint32_t on, refused;
+    assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", root, sep) < (int)sizeof(cheats_dir));
+    assert(snprintf(own, sizeof(own), "%s%cTEST00006.ini", cheats_dir, sep) < (int)sizeof(own));
+    assert(nk_cheat_db_path(root, database, sizeof(database)));
+    assert(nk_platform_mkdir_p(cheats_dir));
+
+    /* Without a data folder or a PSP disc ID there is no list to open. The player passes the
+       disc ID as PARAM.SFO and the library spell it, TEST00006; the database's section
+       spelling with a hyphen is not a disc ID. */
+    assert(!nk_cheat_panel_open(&panel, "", "TEST00006") && !panel.set && panel.file[0] == '\0');
+    assert(!nk_cheat_panel_open(&panel, root, "") && !panel.set);
+    assert(!nk_cheat_panel_open(&panel, root, "TEST-00006") && !panel.set);
+    nk_cheat_panel_close(&panel);
+
+    /* A game with no cheat file: an empty list, and where its own file would go. */
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(!panel.has_file && !panel.set && panel.count == 0u && !panel.database && panel.problem[0] == '\0');
+    assert(strcmp(panel.file, own) == 0);
+    assert(!nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)) && strstr(error, "not in the list"));
+    nk_cheat_panel_close(&panel);
+
+    /* A database alone: this disc's section, every cheat off, and one turned on by a choice.
+       The database is not rewritten. */
+    put_text(database, database_file);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.has_file && panel.database && panel.count == 1u && !panel.chosen && panel.on[0] == 0u);
+    assert(strcmp(panel.file, database) == 0);
+    assert(!nk_platform_file_exists(panel.choices));
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)) && error[0] == '\0');
+    assert(panel.chosen && panel.on[0] == 1u && panel_state(&panel, 0u) == NK_CHEAT_ON);
+    nk_cheat_panel_counts(&panel, &on, &refused);
+    assert(on == 1u && refused == 0u);
+    before = read_all(database, &before_size);
+    assert(before && before_size == sizeof(database_file) - 1u && memcmp(before, database_file, before_size) == 0);
+    free(before);
+    nk_cheat_panel_close(&panel);
+    /* The choice is remembered: a panel opened again reads it. */
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.chosen && panel.count == 1u && panel.on[0] == 1u);
+    /* Another game has no choices of its own, and its cheats stay off. */
+    {
+        NkCheatPanel other;
+        assert(nk_cheat_panel_open(&other, root, "TEST00007"));
+        assert(other.count == 1u && !other.chosen && other.on[0] == 0u);
+        assert(strcmp(other.choices, panel.choices) != 0);
+        nk_cheat_panel_close(&other);
+    }
+    assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)) && panel.on[0] == 0u && panel.chosen);
+    nk_cheat_panel_close(&panel);
+
+    /* The game's own file wins over the database. Its _C lines decide until a choice is made,
+       and the choices saved for the database's cheat name no cheat here. */
+    put_text(own, own_file);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.has_file && !panel.database && strcmp(panel.file, own) == 0 && panel.count == 3u);
+    assert(panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(!panel.chosen && panel.on[0] == 0u && panel.on[1] == 1u && panel.on[2] == 0u);
+    nk_cheat_panel_counts(&panel, &on, &refused);
+    assert(on == 1u && refused == 0u);
+
+    /* A cheat that cannot run is named, with its line, and is never turned on; nothing is
+       written for the attempt. */
+    assert(nk_cheats_info(panel.set, 2u, &info) && info.state == NK_CHEAT_OFF && info.refused_line == 8u &&
+           strstr(info.reason, "0xB") != NULL);
+    assert(!nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+    assert(strstr(error, "cannot run") && strstr(error, "line 8") && strstr(error, "0xB"));
+    assert(panel.on[2] == 0u && !panel.chosen && !nk_platform_file_exists(panel.choices));
+    assert(!nk_cheat_panel_set(&panel, 3u, true, error, sizeof(error)) && strstr(error, "not in the list"));
+
+    /* Turning the first on keeps the second as the file had it, and the user's file is as it
+       was, byte for byte. */
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    assert(panel.chosen && panel.on[0] == 1u && panel.on[1] == 1u && panel.on[2] == 0u);
+    assert(nk_cheat_panel_set(&panel, 1u, false, error, sizeof(error)));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel_state(&panel, 1u) == NK_CHEAT_OFF);
+    before = read_all(own, &before_size);
+    assert(before && before_size == sizeof(own_file) - 1u && memcmp(before, own_file, before_size) == 0);
+    free(before);
+    choices = read_all(panel.choices, &choices_size);
+    assert(choices && strstr(choices, NK_CHEATS_CHOICES_HEADER "\n") != NULL && strstr(choices, " First\n") != NULL &&
+           strstr(choices, "Second") == NULL);
+    free(choices);
+    nk_cheat_panel_close(&panel);
+
+    /* Choices that are not a text this version reads: the panel says so, shows the file's own
+       list, and the next change saves choices that load again. */
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    put_text(panel.choices, "nakagawa-cheat-choices 9\non 0000000000000000\n");
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(strstr(panel.problem, "cannot be used") && strstr(panel.problem, "applies no cheats"));
+    assert(!panel.chosen && panel.count == 3u && panel.on[1] == 1u);
+    assert(nk_cheat_panel_set(&panel, 1u, false, error, sizeof(error)));
+    assert(panel.problem[0] == '\0' && panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0 && remove(database) == 0);
+}
+
 int main(void) {
     char root[NK_MAX_PATH];
     native_test_create_root("test_cheat_db");
@@ -476,6 +621,7 @@ int main(void) {
     test_fetch_sources();
     test_download(root);
     test_import(root);
+    test_panel(root);
     printf("test_cheat_db: all passed\n");
     return 0;
 }

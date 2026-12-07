@@ -33,6 +33,13 @@
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
 #include "nk_zip.h"
+/* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
+ * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
+ * once this file has already pulled the headers in. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "native_test_isolation.h"
 #include "nk_psp_builtin_keys.h"
 #include "nk_psp_keystore.h"
@@ -4365,30 +4372,53 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
     assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit") != NULL);
     {
-        /* The log's path as Copy details shows it: an absolute build root (CMake's binary tree, or
-           a BUILD_ROOT under the profile) goes through the same "~" and "<user>" rewrite. */
+        /* The real run log is the one place this fixture can show a drive path. */
+        const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+        char profile[MAX_PATH_LEN];
+        char user[256];
         char shown_home[NATIVE_TEST_PATH_MAX + 128];
         char shown[NATIVE_TEST_PATH_MAX + 128];
         char expected[NATIVE_TEST_PATH_MAX + 160];
-        (void)player_display_text_with_home(report_run_log, nk_platform_env_home_dir(), shown_home,
+        if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
+            profile[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
+            user[0] = '\0';
+        (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, nk_platform_env_user_name(), shown,
-                                     sizeof(shown)));
+        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
-        assert(strstr(report, expected) != NULL);
-        assert(strstr(report, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        char *log_line = strstr(report, "\nLog file: ");
+        assert(log_line != NULL);
+        assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
+        /* Start at the checked line's trailing newline to include the next line. */
+        const char *log_end = log_line + strlen(expected);
+        assert(strstr(log_end, "\nLog file: ") == NULL);
+        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
+
+        /* Keep rejecting unrelated Windows paths before and after the checked line. */
+        *log_line = '\0';
+        assert(strchr(report, '\\') == NULL && strchr(log_end, '\\') == NULL);
+        assert(strstr(report, ":/") == NULL && strstr(log_end, ":/") == NULL);
+        *log_line = '\n';
     }
     assert(strstr(report, "Last boot events:\n"
                           "  BOOT_EVENT phase=boot reason=entry entry=0x08804000\n"
                           "  BOOT_EVENT phase=stop") != NULL);
     assert(strstr(report, "0x08a9c92c") == NULL);
     assert(strstr(report, "synthetic runtime output") == NULL);
-    /* Only the user's own log location: no other path, no profile folder. */
-    assert(strchr(report, '\\') == NULL);
-    assert(strstr(report, ":/") == NULL);
-    const char *profile = getenv("USERPROFILE");
-    if (!profile || !profile[0]) profile = getenv("HOME");
-    if (profile && strlen(profile) > 3) assert(strstr(report, profile) == NULL);
+    {
+        /* Check both replacements without relying on the build root or the host identity. */
+        static const char profile[] = "C:" "/nk-fixture-profile";
+        static const char user[] = "nk-fixture-user";
+        snprintf(app->last_error.details, sizeof(app->last_error.details),
+                 "Opened %s/cache for %s", profile, user);
+        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user,
+                                                  report, sizeof(report)) > 0);
+        assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, user) == NULL);
+    }
     remove(report_run_log);
 
     /* Restart game asks the main loop to relaunch the same game off the UI
@@ -23383,6 +23413,126 @@ int main(int argc, char **argv) {
                    !rep->render_notice_hidden[NK_RENDER_FALLBACK_SOFTWARE_GE]);
             assert(dev_log_contains(rep, "render path: presenter=gdi ge=software "
                                          "fallback=gdi_presenter"));
+        }
+
+        /* #2151: extended records travel through the real session event reader. These use
+           the existing APIs and literal wire records: the missing-feature case must gain a
+           notice, and a CPU device must keep both its CPU fact and its missing features. */
+        {
+            static const char *const records[] = {
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy,fragmentStoresAndAtomics t_ns=77\n",
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,shaderDenormPreserveFloat32,"
+                "fragmentStoresAndAtomics t_ns=77\n"
+            };
+            for (size_t f = 0u; f < sizeof(records) / sizeof(records[0]); ++f) {
+                const char *heading = NULL;
+                const char *text = NULL;
+                char status[512];
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, 0) && rep->is_game_running);
+                (void)player_app_monitor_game_session(rep, 96000 + (uint64_t)f * 1000);
+                assert(!rep->render_path_known);
+                assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                assert(append_runtime_event(rep->boot_event_file_path, records[f]));
+                (void)player_app_monitor_game_session(rep, 96500 + (uint64_t)f * 1000);
+                bool shown = player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text);
+                assert(shown && heading != NULL && text != NULL);
+                assert(strstr(text, "anisotropic filtering") != NULL);
+                assert(strstr(text, "fragment storage") != NULL);
+                if (f == 1u) {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
+                    assert(strstr(text, "Vulkan is running on the CPU") != NULL);
+                    assert(strstr(text, "precise shader maths") != NULL);
+                } else {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
+                    assert(strcmp(heading, "Graphics features unavailable") == 0);
+                }
+                assert(nk_render_path_event_format(&rep->render_path, status, sizeof(status)) > 0);
+                assert(strstr(status, "missing_features=samplerAnisotropy") != NULL);
+                assert(strstr(status, "fragmentStoresAndAtomics") != NULL);
+                assert(rep->game_count > 1);
+                assert(!player_app_render_notice(rep, rep->games[1].disc_id, &heading, &text));
+                if (f == 1u) {
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                    assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+                    char after_hide[512];
+                    assert(nk_render_path_event_format(&rep->render_path, after_hide,
+                                                       sizeof(after_hide)) > 0);
+                    assert(strcmp(status, after_hide) == 0);  /* Hide keeps the reported facts. */
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+            /* A new feature shows without reviving the hidden feature or CPU warning. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 98000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,maxSamplerAnisotropy t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 98500);
+            const char *heading = NULL;
+            const char *text = NULL;
+            assert(player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(strcmp(heading, "Graphics features unavailable") == 0);
+            assert(strstr(text, "requested filtering level") != NULL);
+            assert(strstr(text, "Vulkan is running on the CPU") == NULL);
+            assert(strstr(text, "anisotropic filtering") == NULL);
+            assert(player_app_render_card_notice(rep, rep->games[0].disc_id));
+            assert(!player_app_render_card_notice(rep, rep->games[1].disc_id));
+            char mixed_status[512];
+            assert(nk_render_path_event_format(&rep->render_path, mixed_status,
+                                               sizeof(mixed_status)) > 0);
+            assert(strstr(mixed_status, "missing_features=samplerAnisotropy,maxSamplerAnisotropy")
+                   != NULL);
+            player_app_hide_render_notice(rep);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+
+            /* Dismissing the same feature on a second title must leave the first title's
+               dismissal intact. The second title still sees it until it uses Hide. */
+            static const char shared_feature[] =
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy t_ns=77\n";
+            const int titles[] = {second_index, first_index};
+            for (size_t i = 0u; i < sizeof(titles) / sizeof(titles[0]); ++i) {
+                const char *disc = i == 0u ? disc2 : disc_id;
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, titles[i]));
+                assert(append_runtime_event(rep->boot_event_file_path, shared_feature));
+                (void)player_app_monitor_game_session(rep, 98700 + (uint64_t)i * 100);
+                assert(rep->render_path_known);
+                const bool show_notice = i == 0u;
+                assert(player_app_render_notice(rep, disc, &heading, &text) == show_notice);
+                assert((player_app_render_card_notice(rep, disc) != NULL) == show_notice);
+                if (show_notice) {
+                    assert(strstr(text, "anisotropic filtering") != NULL);
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_card_notice(rep, disc));
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+
+            /* A legacy healthy launch must not inherit the preceding device's feature list. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 99000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 99500);
+            assert(rep->render_path_known);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            char legacy[512];
+            assert(nk_render_path_event_format(&rep->render_path, legacy, sizeof(legacy)) > 0);
+            assert(strstr(legacy, "missing_features=") == NULL);
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
         }
 
         /* #2151: while the GPU renderer draws, the runtime reports each effect it hands to the

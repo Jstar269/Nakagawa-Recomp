@@ -72,6 +72,13 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "osk_text_entry.h"     /* the keyboard's text-entry seam, stubbed below */
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
 #include "dialog_ui.h"          /* the in-window message dialog and save list (#3389) */
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
+#include "gpu_sdl3vk/sdl3vk.h"
+#include "nk_ui_text.h"
+#include <vulkan/vulkan.h>
+#endif
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
@@ -206,11 +213,37 @@ extern void sr_watchdog_test_state(unsigned long *fires, uint32_t *vblanks_since
 static unsigned long s_gpu_dirty_calls;
 static uint32_t s_gpu_dirty_addr;
 static uint32_t s_gpu_dirty_bytes;
+/* Every span since the last reset, for a notice made of more than one call. */
+#define SELFTEST_GPU_DIRTY_SPANS 8u
+static uint32_t s_gpu_dirty_span_addr[SELFTEST_GPU_DIRTY_SPANS];
+static uint32_t s_gpu_dirty_span_bytes[SELFTEST_GPU_DIRTY_SPANS];
 
 static void selftest_vram_dirty_hook(uint32_t addr, uint32_t bytes) {
+    if (s_gpu_dirty_calls < SELFTEST_GPU_DIRTY_SPANS) {
+        s_gpu_dirty_span_addr[s_gpu_dirty_calls] = addr;
+        s_gpu_dirty_span_bytes[s_gpu_dirty_calls] = bytes;
+    }
     s_gpu_dirty_calls++;
     s_gpu_dirty_addr = addr;
     s_gpu_dirty_bytes = bytes;
+}
+
+/* Whether one recorded span holds every byte of [lo, hi). */
+static int gpu_dirty_covers(uint64_t lo, uint64_t hi) {
+    for (unsigned long i = 0; i < s_gpu_dirty_calls && i < SELFTEST_GPU_DIRTY_SPANS; i++) {
+        const uint64_t a = s_gpu_dirty_span_addr[i], b = a + s_gpu_dirty_span_bytes[i];
+        if (a <= lo && hi <= b) return 1;
+    }
+    return 0;
+}
+
+/* Whether any recorded span shares a byte with [lo, hi). */
+static int gpu_dirty_touches(uint64_t lo, uint64_t hi) {
+    for (unsigned long i = 0; i < s_gpu_dirty_calls && i < SELFTEST_GPU_DIRTY_SPANS; i++) {
+        const uint64_t a = s_gpu_dirty_span_addr[i], b = a + s_gpu_dirty_span_bytes[i];
+        if (a < hi && lo < b) return 1;
+    }
+    return 0;
 }
 
 static const GeGpuHooks s_selftest_gpu_hooks = {
@@ -221,6 +254,8 @@ static void gpu_dirty_reset(void) {
     s_gpu_dirty_calls = 0;
     s_gpu_dirty_addr = 0;
     s_gpu_dirty_bytes = 0;
+    memset(s_gpu_dirty_span_addr, 0, sizeof(s_gpu_dirty_span_addr));
+    memset(s_gpu_dirty_span_bytes, 0, sizeof(s_gpu_dirty_span_bytes));
     ge_set_gpu_hooks(&s_selftest_gpu_hooks);
 }
 
@@ -854,6 +889,7 @@ const GeRendererOps *ge_renderer_get(void) {
 #endif
 void sr_profile_dump(void) {}
 void sr_profile_dump_final(void) {}
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 uint64_t SDL_GetTicksNS(void) { return 0; }
 int sr_capture_arm(const char *path) {
     s_cap_arm_calls++;
@@ -899,6 +935,7 @@ int sr_picture_watch_collect(SrPictureWatch *w, int block, uint32_t *brightest) 
 int sdl3vk_renderer_terminal(void) { return 0; }
 const char *sr_capture_source_label(void) { return ""; }
 int sdl3vk_validation_error_count(void) { return 0; }
+#endif
 unsigned long g_mpeg_put;
 unsigned long g_mpeg_getavc;
 unsigned long g_mpeg_avcdec;
@@ -1011,6 +1048,39 @@ void sr_perf_vulkan_wait(uint64_t started_ns, int readback) { (void)started_ns; 
 void sr_perf_vulkan_pipeline(uint64_t started_ns) { (void)started_ns; }
 void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+void sr_perf_enable_counters(void) {}
+int sr_perf_gpu_timestamps_requested(void) { return 0; }
+void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
+const SrPerfHistory *sr_perf_history(void) { return NULL; }
+const SrPerfLiveInterval *sr_perf_history_at(const SrPerfHistory *history, unsigned age) {
+    (void)history;
+    (void)age;
+    return NULL;
+}
+unsigned sr_perf_live_rows(const SrPerfLiveInterval *interval, SrPerfLiveRow *rows, unsigned cap) {
+    (void)interval;
+    (void)rows;
+    (void)cap;
+    return 0;
+}
+unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned max) {
+    (void)direction;
+    (void)out;
+    (void)max;
+    return 0;
+}
+void sr_perf_get_hud_metrics(double *fps, double *frame_ms, double *vblank_hz) {
+    *fps = *frame_ms = *vblank_hz = 0.0;
+}
+void sr_perf_get_hud_frames(double *game_fps, double *vblanks_per_frame) {
+    *game_fps = *vblanks_per_frame = 0.0;
+}
+void sr_perf_present_wait(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_submit(void) {}
+void sr_perf_present_done(uint64_t started_ns, int result) { (void)started_ns; (void)result; }
+#endif
 void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) { (void)buffer; (void)bytes; (void)vcount; }
 void sr_perf_note_render(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
 void sr_perf_texture_decode(uint64_t started_ns, uint32_t bytes) { (void)started_ns; (void)bytes; }
@@ -16968,9 +17038,9 @@ static void test_utility_dialog_single_slot(void) {
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
-        /* Gamedata and sharing get no Update here (the gamedata work creates memory-stick
-         * directories; test_game_sharing_dialog_refused covers sharing's): the test reset frees
-         * their slot. */
+        /* Gamedata and sharing get no Update here (test_gamedata_install_declines_and_run_goes_on
+         * covers the gamedata install's, test_game_sharing_dialog_refused sharing's): the test
+         * reset frees their slot. */
         if (init != NID_NETCONF_DIALOG_INIT) {
             sr_hle_test_osk_slot_reset();
             continue;
@@ -17388,8 +17458,8 @@ static void test_msg_dialog_abort_without_update(void) {
  * sharing in any state are UNMEASURED. The dialog keeps the slot and moves on as before: no other
  * InitStart takes the slot, and a dialog that does its work runs to FINISHED, shuts down, and the
  * next InitStart of its type starts from INIT with a cleared result word. Gamedata and sharing get
- * no Update (the gamedata work creates memory-stick directories), so the test reset frees their
- * slot. */
+ * no Update (their own tests cover it: test_gamedata_install_declines_and_run_goes_on,
+ * test_game_sharing_dialog_refused), so the test reset frees their slot. */
 static void test_utility_dialog_refused_cancel(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilitySavedata", NID_SAVEDATA_DIALOG_INIT, NID_SAVEDATA_DIALOG_UPDATE,
@@ -17554,6 +17624,10 @@ static void test_msg_dialog_in_window(void) {
     expect(view->yesno == 1 && view->cursor == 0 && view->error_mode == 0 && view->len == 17 &&
                view->text[0] == 'D' && view->text[16] == '?',
            "the window shows the title's message with Yes and No, the cursor on Yes");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 0x5a5a5a5au,
+           "Cross before the first message frame writes no answer");
+    sr_dialog_ui_drawn(1);
     int left_running = 0;
     for (int frame = 0; frame < 300; frame++)
         if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
@@ -17574,6 +17648,7 @@ static void test_msg_dialog_in_window(void) {
     /* 2. Default No puts the cursor on No, and Circle answers No. */
     msg_ui_block(0x2c4u, 0x110u, "Overwrite?");
     expect(msg_ui_open(&cpu) == 2u && view->cursor == 1, "options 0x110: the cursor starts on No");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
            "Circle answers a yes/no dialog No");
@@ -17582,7 +17657,9 @@ static void test_msg_dialog_in_window(void) {
     /* 3. Option 0x80 on a 708-byte block takes Circle away (PPSSPP-derived, not PSP-measured);
      * a 580-byte block does not carry the rule. */
     msg_ui_block(0x2c4u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the no-cancel V3 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
            "option 0x80 on a V3 block: Circle does not cancel the dialog");
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
@@ -17590,7 +17667,9 @@ static void test_msg_dialog_in_window(void) {
            "the person still answers it with Cross: Yes");
     sr_hle_test_osk_slot_reset();
     msg_ui_block(0x244u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the V2 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "option 0x80 on a V2 block is not that rule: Circle answers No");
     sr_hle_test_osk_slot_reset();
@@ -17674,6 +17753,7 @@ static void test_msg_dialog_in_window(void) {
     expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u &&
                sr_msgdialog_overlay_active() && !sr_savelist_overlay_active(),
            "a savedata InitStart is refused while the message dialog is open, which stays open");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "the person's answer to the first dialog is still taken after the refusals");
@@ -17744,8 +17824,7 @@ static void test_utility_dialog_status_sequence(void) {
     sr_hle_test_osk_slot_reset();
 
     /* Update during INIT is refused and moves nothing: the next GetStatus still reports INIT,
-     * and RUNNING follows without an Update. (The test reset frees the slot afterwards; the
-     * gamedata work would create memory-stick directories.) */
+     * and RUNNING follows without an Update. (The test reset frees the slot afterwards.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -17886,7 +17965,7 @@ static void test_utility_dialog_frame_driven_status(void) {
 
     /* Start-up: INIT for every poll in the InitStart's frame, RUNNING after its vblank with no
      * poll in between, so the next Update is accepted. (The gamedata and sharing Updates are not
-     * made: the gamedata work would create memory-stick directories.) */
+     * made here: their own tests cover them.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -18943,6 +19022,7 @@ static uint32_t sd_ui_frame(CpuState *cpu, uint32_t pad) {
     s_osk_test_pulse = pad;
     sr_ctrl_sample();
     (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    if (s_test_dialog_host && sr_dialog_ui_active()) sr_dialog_ui_drawn(1);
     return utility_status(cpu, NID_SAVEDATA_DIALOG_STATUS);
 }
 
@@ -19086,6 +19166,388 @@ static void test_savedata_list_in_window(void) {
     sr_hle_test_osk_slot_reset();
     sdt_root_end(root, old);
 }
+
+static int dialog_draw_fail_pause_busy_reason(void) {
+    return sr_dialog_ui_active() ? SR_PAUSE_REFUSED_DIALOG : 0;
+}
+
+static void dialog_draw_fail_clear_pause(void) {
+    s_pause_requested = 0;
+    s_pause_source = (SrPauseSource)0;
+}
+
+/* ---- undrawable utility dialogs must not hold the pad or refuse the pause (#3507) ------------
+ * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
+ * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
+ * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
+ * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * CANCEL for a save list),
+ * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
+static void test_dialog_draw_failure_releases_pad_and_pause(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_draw_fail";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    static const SrPauseHost pause_host = {
+        .busy_reason = dialog_draw_fail_pause_busy_reason,
+    };
+    char *old = sdt_root_begin(root);
+    char slot1[600];
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_osk_test_pulse = 0u;
+    s_test_gui_on = 1;
+    s_test_gui_buttons = 0u;
+    s_test_gui_pulse = 0u;
+    sr_sched_pause_host = &pause_host;
+    dialog_draw_fail_clear_pause();
+    snprintf(slot1, sizeof(slot1), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "draw-fail test: synthetic saves planted");
+
+    /* 1. Message dialog (V3 block with option 0x80 no-cancel and default No = 0x190):
+     * while open it holds the pad and refuses pause; a failed draw releases both at once and
+     * finishes the dialog with its default button (No = 2) on the following Updates. */
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x190u, "Cannot cancel me.");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_msgdialog_overlay_active(),
+           "draw-fail: no-cancel message dialog opens and stays RUNNING");
+    sr_dialog_ui_drawn(1);
+    expect(sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
+           "draw-fail: a successful draw keeps the message dialog open");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: while open the dialog holds the pad");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "draw-fail: while open the dialog refuses pause");
+
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_msgdialog_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail: failed draw abandons the open message dialog and latches draw_failed");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "draw-fail: pause is accepted once the undrawable message dialog is abandoned");
+    dialog_draw_fail_clear_pause();
+    sr_ctrl_sample();
+    expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+           "draw-fail: pad reaches the title again after message dialog draw failure");
+    s_test_gui_buttons = 0u;
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u,
+           "draw-fail: next Update writes the default button (No = 2) to buttonPressed");
+    expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           "draw-fail: following Update finishes the message dialog with result 0");
+    /* Slot ownership (#1386) stays intact until ShutdownStart -> NONE. */
+    utility_savedata_block();
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u,
+           "draw-fail: utility slot stays owned by message dialog until shutdown");
+    expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 0u,
+           "draw-fail: message dialog shuts down cleanly to NONE");
+    sr_hle_test_osk_slot_reset();
+
+    /* Later message dialog in the same run answers at once even though host is still 1. */
+    msg_ui_block(0x2c4u, 0x10u, "Second question?");
+    expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
+               msg_ui_frame(&cpu, 0u) == 3u,
+           "draw-fail: later cancellable question returns No even if Yes is its default");
+    sr_hle_test_osk_slot_reset();
+
+    /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
+     * while open it holds the pad and refuses pause; a failed draw releases both at once, cancels
+     * the list without deleting anything, and later list dialogs answer at once. */
+    sr_dialog_ui_reset_draw_failed();
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_savelist_overlay_active(),
+           "draw-fail: LISTDELETE list opens and stays RUNNING");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+               osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: LISTDELETE enters confirm prompt while holding the pad");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "draw-fail: while save list is open pause is refused");
+
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail: failed draw abandons the open save list and latches draw_failed");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "draw-fail: pause is accepted once the undrawable save list is abandoned");
+    dialog_draw_fail_clear_pause();
+    sr_ctrl_sample();
+    expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+           "draw-fail: pad reaches the title again after save list draw failure");
+    s_test_gui_buttons = 0u;
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "draw-fail: abandoned LISTDELETE finishes CANCELLED (result 1) and deletes nothing");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u,
+           "draw-fail: savedata dialog shuts down cleanly to NONE");
+    sr_hle_test_osk_slot_reset();
+
+    /* Later LISTLOAD in the same run runs at once (focus row) without opening an overlay. */
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && !strcmp(sdt_loaded(), "ONE") &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "draw-fail: later LISTLOAD answers at once without opening an overlay");
+    sr_hle_test_osk_slot_reset();
+
+    /* 3. Blind-delete regression (#3507): a keyboard burst (Select, Left, Select) queued before
+     * any confirmation frame is presented must not transition LISTDELETE to CHOSEN; an injected
+     * draw failure must still abandon the list, finish CANCELLED (result 1), and leave the save
+     * intact on disk. */
+    sr_dialog_ui_reset_draw_failed();
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_savelist_overlay_active(),
+           "draw-fail blind-delete: LISTDELETE opens");
+    sr_dialog_ui_drawn(1); /* presents OPEN only, before entering CONFIRM */
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    expect(sr_savelist_overlay_active() &&
+               sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+               sr_savelist_overlay_view()->confirm.cursor == 1,
+           "draw-fail blind-delete: queued Select/Left/Select before confirm frame does not commit Yes");
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail blind-delete: draw failure abandons the unconfirmed LISTDELETE");
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "draw-fail blind-delete: LISTDELETE finishes CANCELLED (result 1) and the synthetic save survives");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u,
+           "draw-fail blind-delete: savedata dialog shuts down cleanly to NONE");
+
+    sr_dialog_ui_reset_draw_failed();
+    dialog_draw_fail_clear_pause();
+    sr_sched_pause_host = NULL;
+    s_test_gui_on = 0;
+    s_test_gui_buttons = 0u;
+    s_test_gui_pulse = 0u;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+int gui_dialog_render_test_start(const NkUiTextBackend *text);
+void gui_dialog_render_test_keys(void);
+void gui_dialog_render_test_stop(void);
+void ace_ui_test_scrim_only(int enabled);
+void sdl3vk_dialog_test_fail_submit(void);
+
+static void dialog_render_key(SDL_Keycode key) {
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.key = key;
+    ev.key.scancode = SDL_GetScancodeFromKey(key, NULL);
+    expect(SDL_PushEvent(&ev), "renderer dialog: key queued");
+}
+
+static void dialog_render_drain_keys(void) {
+    expect(sdl3vk_poll(), "renderer dialog: poll the live window");
+    gui_dialog_render_test_keys();
+}
+
+/* Fixed metrics keep the test independent of font files. Supply a real coverage
+ * bitmap so the Vulkan backend has glyph quads to record. */
+static int s_msg_render_enqueue_return;
+static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
+                                 NkUiGlyphBitmap *out) {
+    static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
+    (void)user;
+    (void)font;
+    (void)px;
+    if (s_msg_render_enqueue_return) {
+        s_msg_render_enqueue_return = 0;
+        dialog_render_key(SDLK_RETURN);
+    }
+    if (glyph == ' ') return false;
+    *out = (NkUiGlyphBitmap){
+        .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
+    };
+    return true;
+}
+
+/* A text engine that can rasterise the question mark alone (#3507 review): the confirmation
+ * draws one glyph of its question and none of the save's title or the Yes and No labels. */
+static bool dialog_render_raster_question_mark(void *user, int font, int px, uint32_t glyph,
+                                               NkUiGlyphBitmap *out) {
+    if (glyph != '?') return false;
+    return dialog_render_raster(user, font, px, glyph, out);
+}
+
+/* Use the actual queue and present path, including input polled by the first present and
+ * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
+static int test_message_dialog_renderer(const char *which) {
+    static uint32_t pixels[480u * 272u];
+    const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
+    const int truncated = strcmp(which, "msg-truncated") == 0;
+    const int complete = strcmp(which, "msg-success") == 0;
+    if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
+    if (!sdl3vk_init("Synthetic message dialog")) {
+        fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x10u, truncated ? "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nHidden question?"
+                                           : "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
+           "renderer message: a default-Yes question opens");
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    s_msg_render_enqueue_return = complete;
+    expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    if (complete) {
+        expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
+        dialog_render_drain_keys();
+        expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
+                   msg_ui_pressed() == 0x5a5a5a5au,
+               "renderer message: keys queued before and during the first complete present are discarded");
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    } else {
+        gui_dialog_render_test_keys();
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer message: an unreadable question is abandoned");
+        expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer message: unreadable question releases the pad");
+    }
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == (complete ? 1u : 2u) &&
+               msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           complete ? "renderer message: a fresh Return after the full present answers Yes"
+                    : "renderer message: the unreadable question returns No like Circle");
+    sr_hle_test_osk_slot_reset();
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
+/* Real SDL queue -> GUI -> Ace UI/Vulkan -> present_common -> utility Update.
+ * All cases begin with the destructive answer queued before its confirmation. */
+static int test_dialog_renderer(const char *which) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_renderer";
+    static const char *const listed[] = { "SLOT1", NULL };
+    static uint32_t pixels[480u * 272u];
+    const int scrim_only = strcmp(which, "scrim-only") == 0;
+    const int no_glyphs = strcmp(which, "no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "partial-glyphs") == 0;
+    const int terminal_present = strcmp(which, "terminal-present") == 0;
+    const int terminal_submit = strcmp(which, "terminal-submit") == 0;
+    const int terminal = terminal_present || terminal_submit;
+    const int recover = strcmp(which, "recover") == 0;
+    const int deletes = recover || strcmp(which, "success") == 0;
+    if (!scrim_only && !no_glyphs && !partial_glyphs && !terminal && !deletes) return 2;
+    if (!sdl3vk_init("Synthetic utility dialog")) {
+        fprintf(stderr, "SKIP dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    char *old = sdt_root_begin(root);
+    char slot[600], data[5];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000),
+           "renderer dialog: synthetic save planted");
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(),
+           "renderer dialog: LISTDELETE opens");
+    /* Poll once to claim keyboard text before sending events. */
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_key(SDLK_LEFT);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    const SaveListOverlay *list = sr_savelist_overlay_view();
+    expect(list->status == SAVELIST_OVERLAY_CONFIRM && list->confirm.cursor == 1 &&
+               nk_platform_file_exists(slot),
+           "renderer dialog: queued burst leaves the unseen question on No");
+    expect(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG,
+           "renderer dialog: open confirmation owns pause");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u, "renderer dialog: open confirmation owns the pad");
+
+    ace_ui_test_scrim_only(scrim_only);
+    if (recover) sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_DATE_KHR);
+    if (terminal_present) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+    if (terminal_submit) sdl3vk_dialog_test_fail_submit();
+    expect(sdl3vk_present_rgba(pixels) == (terminal || recover ? -1 : 1),
+           "renderer dialog: real presenter reports the requested case");
+    expect(sdl3vk_renderer_terminal() == terminal, "renderer dialog: renderer terminal verdict");
+
+    /* The events are dispatched after present as in the game window. */
+    dialog_render_key(SDLK_LEFT);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    if (recover) {
+        const int retrying = list->status == SAVELIST_OVERLAY_CONFIRM &&
+                             list->confirm.cursor == 1 && !sr_dialog_ui_draw_failed();
+        const uint32_t status = sd_ui_frame(&cpu, 0u);
+        expect(retrying && status == 2u && nk_platform_file_exists(slot),
+               "renderer dialog: failed present cannot acknowledge or commit and stays retryable");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer dialog: retry presents the question");
+        dialog_render_key(SDLK_LEFT);
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    }
+    if (!deletes) {
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer dialog: losing the confirmation abandons the dialog");
+        expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
+               "renderer dialog: pause reports the renderer stop after terminal loss");
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer dialog: abandoned confirmation gives the pad back");
+    }
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u,
+           "renderer dialog: following Updates finish");
+    expect(MEM_R32(SDT_PARAM + 0x1cu) == (deletes ? 0u : 1u) &&
+               (deletes ? !nk_platform_file_exists(slot)
+                        : sdt_read(slot, data, sizeof(data)) && !strcmp(data, "ONE")),
+           deletes ? "renderer dialog: presented confirmation permits deletion"
+                   : "renderer dialog: cancelled confirmation preserves the save on disk");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+#endif
 
 /* ---- the list acts on what it showed (#3389): the block the game rewrites, and the cancels ------
  * The list stays open while the game runs, so a choice is carried out from the list as it was
@@ -20374,13 +20836,15 @@ static void test_osk_nested_ranges(void) {
  * and sharing have no capture of their own (PSPAutotests utility/dialog measures message and
  * savedata, #363 the OSK); each refuses Update and ShutdownStart at NONE and a repeated
  * ShutdownStart, as every measured type does. Their refusals during INIT and RUNNING are
- * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install never
- * reaches FINISHED: its first Update while RUNNING stops the run by name
- * (test_gamedata_install_update_stops_by_name, #3387). */
+ * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install runs to
+ * FINISHED again: it declines the install it cannot perform and finishes CANCELLED, writing
+ * nothing to the Memory Stick (test_gamedata_install_declines_and_run_goes_on, #3387). */
 static void test_utility_dialog_wrong_states_unmeasured_types(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilityNetconf", NID_NETCONF_DIALOG_INIT, NID_NETCONF_DIALOG_UPDATE,
           NID_NETCONF_DIALOG_STATUS, NID_NETCONF_DIALOG_SHUTDOWN },
+        { "sceUtilityGamedataInstall", NID_GAMEDATA_DIALOG_INIT, NID_GAMEDATA_DIALOG_UPDATE,
+          NID_GAMEDATA_DIALOG_STATUS, NID_GAMEDATA_DIALOG_SHUTDOWN },
         { "sceUtilityGameSharing", NID_SHARING_DIALOG_INIT, NID_SHARING_DIALOG_UPDATE,
           NID_SHARING_DIALOG_STATUS, NID_SHARING_DIALOG_SHUTDOWN },
     };
@@ -45253,8 +45717,23 @@ static void test_dcache_maintenance_notifies_renderer(void) {
         gpu_dirty_reset();
         uint32_t rv = sr_syscall(&cpu, all_ops[i].nid);
         snprintf(msg, sizeof(msg), "%s tells the renderer all of main RAM changed", all_ops[i].name);
-        expect(rv == 0u && s_gpu_dirty_calls == 1u && s_gpu_dirty_addr == 0x08000000u &&
-                   s_gpu_dirty_bytes == SR_GUEST_RAM_SIZE, msg);
+        expect(rv == 0u && s_gpu_dirty_calls >= 1u &&
+                   gpu_dirty_covers(SR_RAM_BASE, (uint64_t)SR_RAM_BASE + SR_GUEST_RAM_SIZE), msg);
+#ifndef SR_LITE_COMPACT_MEMORY
+        /* An executable linked at address zero keeps its RAM textures below the VRAM window:
+         * Hot Shots Tennis copies its glyph atlas there with its own copy routine and then writes
+         * the whole cache back. A notice naming main RAM only left that atlas cached with new
+         * glyphs missing. 0x00400000 stands for any such texture (synthetic, 64 KiB). */
+        snprintf(msg, sizeof(msg), "%s tells the renderer the low-arena RAM of a zero-based image "
+                 "changed", all_ops[i].name);
+        expect(gpu_dirty_covers(0x00400000u, 0x00400000u + 0x10000u) &&
+                   gpu_dirty_covers(SR_PSP_UNMAPPED_END, SR_VRAM_CPU_BASE), msg);
+#endif
+        /* The renderer reads every 0x04xxxxxx address as VRAM (ge_gpu.c is_vram), so a notice
+         * anywhere from the VRAM window up to main RAM would mark its render targets CPU-written. */
+        snprintf(msg, sizeof(msg), "%s leaves VRAM to the per-store path and names nothing between "
+                 "VRAM and main RAM", all_ops[i].name);
+        expect(!gpu_dirty_touches(SR_VRAM_CPU_BASE, SR_RAM_BASE), msg);
     }
     ge_set_gpu_hooks(NULL);
 }
@@ -46860,6 +47339,118 @@ static void test_display_static_scanout(void) {
     expect(s_test_gui_present_calls == presents, "writing a retired display buffer does not refresh it");
     s_test_gui_sample_pixel = 0;
     s_test_gui_on = 0;
+}
+
+/* An interrupt handler can change a single-buffered image and restore it at
+ * the next owed VBLANK. Both guest handler executions and both host pictures
+ * must survive even when the scheduler services the edges back to back. */
+static unsigned s_test_scanout_handler_calls;
+
+static void test_scanout_changing_handler(CpuState *cpu) {
+    const uint32_t pixel = ++s_test_scanout_handler_calls == 1 ? 0xffabcdefu : 0xff123456u;
+    MEM_W32(cpu->r[5], pixel);
+    cpu->r[2] = 0u;
+}
+
+extern unsigned sr_test_scanout_comparisons;
+
+static void test_display_static_scanout_clean_batch(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_interrupts_enabled = 1;
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: accept the original frame");
+    sr_test_scanout_comparisons = 0u;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 4u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_vbl_count == delivered + 4u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: deliver four edges and do not repeat a picture");
+    expect(sr_test_scanout_comparisons == 1u,
+           "stable batch scanout: clean observation reused after the first exact compare");
+    MEM_W32(vram, 0xff765432u);
+    s_pending_vblanks = 1u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_gui_present_calls == 2u,
+           "stable batch scanout: a guest write after one batch refreshes the next");
+    s_test_gui_on = 0;
+}
+
+static unsigned s_test_scanout_host_calls;
+
+static void test_scanout_host_writer(void) {
+    if (s_test_scanout_host_calls++ == 0u)
+        MEM_W32(0x04000000u, 0xff0c0b0au);
+}
+
+static void test_display_static_scanout_host_hook(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    s_interrupts_enabled = 1;
+    s_test_scanout_host_calls = 0;
+    MEM_W32(vram, 0xff010203u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff010203u,
+           "host hook scanout: accept the original picture");
+    sched_set_vblank_host(test_scanout_host_writer);
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    sched_set_vblank_host(NULL);
+    expect(s_test_scanout_host_calls == 2u && s_test_gui_present_calls == 2u &&
+               s_test_gui_first_pixel == 0xff0c0b0au,
+           "host hook scanout: write between two episodes refreshes the second picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+}
+
+static void test_display_static_scanout_transient_interrupt(void) {
+    const uint32_t vram = 0x04000000u;
+    const uint32_t entry = 0x08804140u;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(entry, test_scanout_changing_handler);
+    s_vbl_next_us = UINT64_MAX;
+    s_interrupts_enabled = 1;
+    s_test_scanout_handler_calls = 0;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    MEM_W32(vram, 0xff123456u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: the original picture was accepted");
+
+    CpuState cpu = {0};
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = entry;
+    cpu.r[7] = vram;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_REGISTER_SUBINTR) == 0u,
+           "transient scanout: register VBLANK handler");
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_ENABLE_SUBINTR) == 0u,
+           "transient scanout: enable VBLANK handler");
+    const unsigned long presents = s_test_gui_present_calls;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_scanout_handler_calls == 2u && s_vbl_count == delivered + 2u,
+           "transient scanout: both owed VBLANK episodes and handlers run");
+    expect(s_test_gui_present_calls == presents + 2u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: show the changed picture and then the restored picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+    sr_test_guest_fn_reset();
 }
 
 static void test_display_gpu_scanout_cpu_writes(void) {
@@ -75196,6 +75787,7 @@ static void test_callback_object_cells(void) {
  * VBLANKs through sr_vblank_tick. What it asserts is guest memory, the marker and the named
  * refusals. The disc ID and every address are made up; no game is involved. */
 #include "cheats.h"
+#include "../core/nk_cheats.h"
 #include <stdarg.h>
 
 #define CHEAT_BASE 0x08800000u
@@ -76025,6 +76617,100 @@ static void cheats_text_addf(char *text, size_t cap, size_t *used, const char *f
     *used += strlen(text + *used);
 }
 
+/* The Cheats panel's saved choices at the VBLANK seam (cheats.h, "Which cheats are on"): the
+ * launcher names the choices file in SR_CHEATS_CHOICES, and then a cheat is on only when the
+ * choices name it, whatever its _C line says. An empty value leaves the file's _C lines in
+ * charge, and a choices file that cannot be read whole refuses every cheat by name. */
+static void test_cheats_follow_the_panels_saved_choices(void) {
+    static const char text[] =
+        "_S TEST-00001\n"
+        "_C1 On in the file\n"
+        "_L 0x00000120 0x000000A1\n"
+        "_C0 Off in the file\n"
+        "_L 0x00000121 0x000000B2\n";
+    static const uint8_t chosen[2] = { 0u, 1u };   /* the panel turned the first off, the second on */
+    char path[MAX_PATH];
+    char choices_path[MAX_PATH + 16];
+    char choices[512];
+    char error[128];
+    NkCheatConfig config;
+    NkCheatSet *set;
+    SrCheatsStatus status;
+    FILE *f;
+    reset_fixture();
+    expect(cheats_file_write(path, sizeof(path), "choices", text), "cheat choices: the cheat file is written");
+    expect(snprintf(choices_path, sizeof(choices_path), "%s.choices", path) < (int)sizeof(choices_path),
+           "cheat choices: the choices file path fits");
+    memset(&config, 0, sizeof(config));
+    config.disc_id = "TEST-00001";
+    config.user_base = CHEAT_BASE;
+    config.user_end = CHEAT_BASE + 0x10000u;
+    set = nk_cheats_load(text, strlen(text), &config, NULL, error, sizeof(error));
+    expect(set != NULL && nk_cheats_choices_text(set, chosen, 2u, choices, sizeof(choices)) < sizeof(choices),
+           "cheat choices: the text the panel saves is made");
+    nk_cheats_free(set);
+
+    /* The launcher's export for a game with no saved choices: the file's _C lines decide. */
+    hle_test_setenv("SR_CHEATS_CHOICES", "");
+    cheats_start("1", path);
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0xA1u && MEM_R8(CHEAT_BASE + 0x121u) == 0u &&
+           cheats_marker_is("Cheats on: 1"),
+           "cheat choices: with none named, the cheat file's own _C lines decide");
+    sr_cheats_reset();
+    MEM_W8(CHEAT_BASE + 0x120u, 0u);
+
+    /* The panel's choices: the cheat the file has on is off, the one it has off is on. */
+    f = fopen(choices_path, "wb");
+    expect(f != NULL && fwrite(choices, 1u, strlen(choices), f) == strlen(choices) && fclose(f) == 0,
+           "cheat choices: the choices file is written");
+    hle_test_setenv("SR_CHEATS_CHOICES", choices_path);
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(status.applying && status.on == 1u && status.off == 1u && status.refused == 0u &&
+           cheats_marker_is("Cheats on: 1") && strstr(s_cheat_log, "saved choices say which cheats are on") != NULL,
+           "cheat choices: the start says the saved choices decide, and counts what they turn on");
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0xB2u,
+           "cheat choices: only the chosen cheat is applied, though the file's _C lines say the reverse");
+    sr_cheats_reset();
+    MEM_W8(CHEAT_BASE + 0x121u, 0u);
+
+    /* A choices text that is not one: every cheat is refused, by name, and nothing is written. */
+    f = fopen(choices_path, "wb");
+    expect(f != NULL && fputs("on 0123456789abcdef\n", f) >= 0 && fclose(f) == 0,
+           "cheat choices: a choices file without its header is written");
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(!status.applying && status.on == 0u && cheats_marker_is(NULL) &&
+           strstr(s_cheat_log, "the saved cheat choices do not start with") != NULL &&
+           strstr(s_cheat_log, "nothing is applied") != NULL,
+           "cheat choices: a choices file that is not one refuses every cheat by name");
+    cheats_tick(2);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0u,
+           "cheat choices: nothing is written while the choices cannot be read");
+    sr_cheats_reset();
+
+    /* A choices file that is named and is not there: the same, never the file's own _C lines. */
+    remove(choices_path);
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(!status.applying && !status.file_opened && cheats_marker_is(NULL) &&
+           strstr(s_cheat_log, "refused: the saved cheat choices") != NULL &&
+           strstr(s_cheat_log, "cannot be read") != NULL,
+           "cheat choices: a named choices file that cannot be opened refuses every cheat by name");
+    cheats_tick(2);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0u,
+           "cheat choices: the file's own _C1 cheat is not applied in place of the choices");
+
+    /* With the switch off the choices file is never asked for. */
+    hle_test_setenv("SR_CHEATS_CHOICES", choices_path);
+    cheats_start("0", path);
+    expect(s_cheat_log[0] == '\0', "cheat choices: with cheats off the start says nothing about them");
+    hle_test_setenv("SR_CHEATS_CHOICES", NULL);
+    cheats_end(path);
+}
+
 static void test_cheats_bounds_and_late_code(void) {
     static char text[8192];
     char path[MAX_PATH];
@@ -76123,7 +76809,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1], "--psp-oracle") == 0 ||
                      strcmp(argv[1], "--exit-game-poisoned") == 0))
         return hle_selftest_main(argc, argv);
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    static const char scratch_rel[] = HLE_BUILD_ROOT "/hle_dialog_render_cwd";
+#else
     static const char scratch_rel[] = HLE_BUILD_ROOT "/hle_selftest_cwd";
+#endif
     char original[MAX_PATH];
     if (!getcwd(original, sizeof(original))) {
         fprintf(stderr, "hle_thread_selftest: cannot read the working directory\n");
@@ -76620,12 +77310,29 @@ static void texdump_stop_probe(void) {
     fclose(f);
 }
 
-/* The gamedata route's run-end probe: the result word of the dialog's block when the run ended. */
-static void gamedata_stop_probe(void) {
-    FILE *f = fopen(s_texdump_probe, "wb");
-    if (!f) return;
-    fprintf(f, "result=0x%08x\n", (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
-    fclose(f);
+/* #3387: a gamedata install block (0x590 or 0x598 bytes) whose every word after the size holds
+ * a pattern unique to its offset, so a write the declined install makes anywhere in it shows. */
+static uint32_t gamedata_block_word(uint32_t off) { return 0xa5000000u | off; }
+static void gamedata_block_fill(uint32_t addr, uint32_t size) {
+    MEM_W32(addr, size);
+    for (uint32_t off = 4u; off < size; off += 4u) MEM_W32(addr + off, gamedata_block_word(off));
+}
+/* The words of the block other than the common result word (+0x1c) that no longer hold what
+ * gamedata_block_fill wrote (the size word included). Only +0x1c may change: InitStart clears it and FINISHED writes the result
+ * there. A PSP's cancel writes nothing else that any source records: PPSSPP's Abort writes only
+ * common.result (PSPGamedataInstallDialog::Abort, rev 22ceb12c0afa); its install writes the
+ * progress and file-count words (+0x55c, +0x560, +0x564), which a declined install must not. The
+ * first changed offset goes to *first. */
+static unsigned gamedata_block_changed(uint32_t addr, uint32_t size, uint32_t *first) {
+    unsigned changed = 0u;
+    *first = 0u;
+    for (uint32_t off = 0u; off < size; off += 4u) {
+        const uint32_t want = off ? gamedata_block_word(off) : size;
+        if (off == 0x1cu || MEM_R32(addr + off) == want) continue;
+        if (!changed) *first = off;
+        changed++;
+    }
+    return changed;
 }
 
 static int run_texdump_stop_child(const char *arg) {
@@ -76717,8 +77424,9 @@ static int run_texdump_stop_child(const char *arg) {
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
     } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
-        /* #3387: let a vblank end INIT, then exercise both GetStatus-first and Update-first
-         * polling. The parent prepared the Memory Stick. */
+        /* #3387: two gamedata install dialogs, each run as a title runs it: a vblank ends INIT,
+         * then GetStatus-first or Update-first polling to FINISHED, ShutdownStart and the frames
+         * back to NONE. The parent prepared the Memory Stick and reads what the child reports. */
         char ms[MAX_PATH], events[MAX_PATH];
         const char *root = colon + 1;
         if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
@@ -76727,29 +77435,46 @@ static int run_texdump_stop_child(const char *arg) {
             return 96;
         hle_test_setenv("SR_MEMSTICK", ms);
         hle_test_setenv("SR_BOOT_EVENT_FILE", events);
-        sr_texdump_exit_hook(gamedata_stop_probe);
         CpuState cpu;
-        utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
-        if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
-            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u)
-            return 95;
-        /* utility_status delivered the vblank. Only the GetStatus-first route polls again. */
-        if (strcmp(route, "gamedata") == 0 &&
-            utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
-            return 95;
-        /* InitStart cleared the result word; any later write by the dialog replaces this. */
-        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
-        const uint32_t update = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
-        /* Reached only when the Update came back: poll as a title does and report what it reads. */
-        uint32_t status = 2u;
-        for (int k = 0; k < 8 && status == 2u; k++) {
-            (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
-            status = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+        for (int dialog = 1; dialog <= 2; dialog++) {
+            char seen[64];
+            size_t used = 0;
+            uint32_t last = 0xffffffffu;
+            const uint32_t size = dialog == 1 ? 0x590u : 0x598u;   /* both block versions */
+            gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, size);
+            if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u)
+                return 95;
+            /* InitStart cleared the result word; any later write by the dialog replaces this. */
+            MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+            uint32_t update = 0xffffffffu, shutdown = 0xffffffffu;
+            for (int frame = 0; frame < 16; frame++) {
+                const int update_first = strcmp(route, "gamedata-update") == 0 && frame > 0;
+                if (update_first && last == 2u) {
+                    const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+                    if (update == 0xffffffffu) update = u;
+                }
+                const uint32_t st = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+                if (st != last && used + 4u < sizeof(seen))
+                    used += (size_t)snprintf(seen + used, sizeof(seen) - used, "%s%u",
+                                             used ? "," : "", (unsigned)st);
+                last = st;
+                if (st == 2u && !update_first) {
+                    const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+                    if (update == 0xffffffffu) update = u;
+                }
+                if (st == 3u && shutdown == 0xffffffffu)
+                    shutdown = utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u);
+                if (st == 0u) break;
+            }
+            uint32_t first = 0u;
+            const unsigned changed = gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, size, &first);
+            fprintf(stderr, "GAMEDATA_DIALOG %d update=0x%08x statuses=%s result=0x%08x "
+                    "shutdown=0x%08x size=0x%03x changed=%u first=0x%03x\n", dialog,
+                    (unsigned)update, seen, (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu),
+                    (unsigned)shutdown, (unsigned)size, changed, (unsigned)first);
         }
-        fprintf(stderr, "GAMEDATA_UPDATE_RETURNED update=0x%08x status=%u result=0x%08x\n",
-                (unsigned)update, (unsigned)status,
-                (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
         fflush(stderr);
+        return 0;   /* the run goes on: no stop ended it */
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -76913,23 +77638,26 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
     closedir(d);
 }
 
-/* #3387: sceUtilityGamedataInstall no longer reports an install it did not perform. A gamedata
- * install dialog that reached RUNNING used to finish with result 0 at its next Updates, after
- * creating PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR. Now the Update that would
- * start the install stops the run by name (status 7) on the production NID path: the guest never
- * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
- * it was, and the named line and the semantic-boundary event appear once each. */
-static void test_gamedata_install_update_stops_by_name(const char *self, const char *route) {
+/* #3387: sceUtilityGamedataInstall neither reports an install it did not perform nor stops the
+ * run. A gamedata install dialog that reached RUNNING used to finish with result 0 after creating
+ * PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR (fake success), and then stopped
+ * the run by name at that Update (GAMEDATA_INSTALL_UNMEASURED, status 7), which ended a game whose
+ * player chose to install. Now the install is declined on the production NID path, with the
+ * scheduler on: each dialog goes INIT, RUNNING, FINISHED, SHUTDOWN, NONE with result 1 (CANCEL,
+ * PPSSPP-derived, not PSP-measured) in the common result word, the child carries on to a second
+ * dialog and exits normally, each decline is named once, the emulator-derived result once per
+ * run, no stop event is written, and the Memory Stick is byte for byte as it was. */
+static void test_gamedata_install_declines_and_run_goes_on(const char *self, const char *route) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
-        log[MAX_PATH], leftover[MAX_PATH];
+        log[MAX_PATH], leftover[MAX_PATH], what[256];
     if (!hle_scratch_root(root, sizeof(root)) ||
         snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
         snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
         snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
             (int)sizeof(events) ||
         !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
-        expect(0, "gamedata install stop: the selftest knows its scratch root");
+        expect(0, "gamedata install decline: the selftest knows its scratch root");
         return;
     }
     /* A Memory Stick holding one file, and nothing left from an earlier run. */
@@ -76949,29 +77677,137 @@ static void test_gamedata_install_update_stops_by_name(const char *self, const c
 
     const int status = run_end_child(self, root, route, text, sizeof(text));
     gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
-    char probed[256], logged[1024];
-    (void)run_end_read_file(probe, probed, sizeof(probed));
+    char logged[1024];
     (void)run_end_read_file(events, logged, sizeof(logged));
 
     expect(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
-           "gamedata install stop: the Memory Stick fixture holds its one file");
-    expect(status == 7,
-           "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) instead of "
-           "reporting an install it did not perform");
-    expect(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
-           "the guest never gets an answer from the install Update: no FINISHED, no result");
-    expect(strcmp(probed, "result=0xdeadbeef\n") == 0,
-           "the gamedata block's result word is never written: no success (0) reaches the guest");
+           "gamedata install decline: the Memory Stick fixture holds its one file");
+    snprintf(what, sizeof(what), "%s: the install Update does not stop the run: the child runs "
+             "both dialogs and exits 0", route);
+    expect(status == 0, what);
+    for (int dialog = 1; dialog <= 2; dialog++) {
+        char line[200];
+        snprintf(line, sizeof(line), "GAMEDATA_DIALOG %d update=0x00000000 statuses=1,2,3,4,0 "
+                 "result=0x00000001 shutdown=0x00000000 size=0x%03x changed=0 first=0x000",
+                 dialog, dialog == 1 ? 0x590u : 0x598u);   /* stderr is text mode: no newline */
+        snprintf(what, sizeof(what), "%s dialog %d: Update returns 0, GetStatus goes INIT, "
+                 "RUNNING, FINISHED, SHUTDOWN, NONE, the result word is 1 (CANCEL), never 0, "
+                 "ShutdownStart from FINISHED is accepted, and no other word of the block changed",
+                 route, dialog);
+        expect(strstr(text, line) != NULL, what);
+    }
     expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
-                                   "would install PSP_GAME/INSDIR") == 1,
-           "the refused install is named once in the log");
-    expect(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                                     "boundary=gamedata-install-unmeasured issue=3387\n") == 1,
-           "the stop writes the player's semantic-boundary event line once");
+                                   "declined the install of PSP_GAME/INSDIR") == 2,
+           "each declined install is named in the log, once per dialog");
+    expect(count_occurrences(text, "CANCEL), PPSSPP-derived, not PSP-measured") == 1,
+           "the emulator-derived result is named once per run");
+    expect(strstr(text, "nobody at the window to tell, no notice shown") != NULL,
+           "with nobody at the window the log says no notice was shown");
+    expect(strstr(logged, "phase=stop") == NULL && strstr(text, "stopped the run") == NULL,
+           "no stop event and no stop line: the run is not ended by the install");
     expect(strcmp(before, after) == 0,
-           "the gamedata install stop leaves the Memory Stick byte for byte unchanged: no "
+           "the declined install leaves the Memory Stick byte for byte unchanged: no "
            "PSP/SAVEDATA directory, no PARAM.SFO, no file");
     remove(events);
+}
+
+/* #3387: with a person at the window the declined install says so there, on the message dialog
+ * the utility dialogs draw (#3389), an OK notice in plain words, and the gamedata dialog stays
+ * RUNNING until the person confirms it; it then finishes CANCELLED, writing nothing but the
+ * common result word: the whole block is compared (gamedata_block_changed). With nobody there the same dialog finishes at the next Update. */
+static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_ctrl_sample();
+    (void)utility_call(cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS);
+}
+static void test_gamedata_install_notice_in_window(void) {
+    static const char notice[] = "This game asked to install data to the Memory Stick. Installing "
+                                 "game data is not supported yet. The game was told the install was "
+                                 "cancelled.";
+    CpuState cpu;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;                /* a person is at a window that draws the dialog */
+    uint32_t first = 0u;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u,
+           "a gamedata install dialog starts and reaches RUNNING");
+    expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
+           "its first Update opens the notice in the window and the dialog stays RUNNING");
+    int same = view->len == (int)(sizeof(notice) - 1u) && view->yesno == 0 && view->error_mode == 0;
+    for (int i = 0; same && notice[i]; i++)
+        if (view->text[i] != (uint16_t)(unsigned char)notice[i]) same = 0;
+    expect(same, "the window shows the plain notice, as an OK dialog, not an error code");
+    int left_running = 0;
+    for (int frame = 0; frame < 120; frame++)
+        if (gamedata_ui_frame(&cpu, frame == 10 ? NK_PSP_BTN_CIRCLE_BIT : 0u) != 2u) left_running++;
+    expect(left_running == 0 && sr_msgdialog_overlay_active() &&
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u,
+           "the notice waits for the person (Circle does not close an OK notice); no result yet");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active(),
+           "Cross confirms the notice");
+    expect(gamedata_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "the confirmed dialog is FINISHED with result 1 (CANCEL)");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x598u, &first) == 0u,
+           "confirming the notice writes no other word of the block: no button answer at +0x240, "
+           "no progress or file count");
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0u,
+           "it shuts down to NONE as every dialog does");
+
+    /* With nobody at the window: no notice, FINISHED with CANCEL at the next Update. */
+    s_test_dialog_host = 0;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u &&
+               gamedata_ui_frame(&cpu, 0u) == 2u && !sr_msgdialog_overlay_active() &&
+               gamedata_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "with nobody at the window nothing opens and the dialog finishes CANCELLED at once");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "with nobody at the window no other word of the block is written either");
+    sr_hle_test_osk_slot_reset();
+
+    /* A person is at the window but another request holds the dialog there: the notice cannot
+     * open, the log says that (not "nobody at the window"), the open request is left alone, and
+     * the dialog finishes CANCELLED at the next Update. */
+    static const uint16_t busy_text[] = {'B', 'u', 's', 'y', 0};
+    static char logged[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    s_test_dialog_host = 1;
+    sr_msgdialog_overlay_set_host(1);
+    const int busy = sr_msgdialog_overlay_open_request(busy_text, 0, 0u, 0u);
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const int started = utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u;
+    const uint32_t declined = gamedata_ui_frame(&cpu, 0u);
+    const uint32_t finished = gamedata_ui_frame(&cpu, 0u);
+    logged[0] = '\0';
+    if (capturing) (void)hle_data_stderr_capture_end(capture, saved_fd, logged, sizeof(logged));
+    fputs(logged, stderr);
+    expect(busy && capturing && started, "a gamedata dialog starts while another request is open");
+    expect(declined == 2u && finished == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
+               gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "the notice cannot open: the dialog finishes CANCELLED at once and writes nothing else");
+    expect(sr_msgdialog_overlay_active() && view->len == 4 && view->text[0] == 'B',
+           "the request already open stays as it was");
+    expect(strstr(logged, "the window could not open the notice (another dialog is open), no "
+                          "notice shown") != NULL &&
+               strstr(logged, "nobody at the window") == NULL,
+           "the log says the window could not open the notice, not that nobody is there");
+    sr_msgdialog_overlay_abandon();
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
 }
 
 static void test_texdump_finished_by_run_stops(const char *self) {
@@ -77110,6 +77946,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_static_scanout_clean_batch();
+        test_display_static_scanout_host_hook();
+        test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -77123,6 +77962,15 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
+        const int result = strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
+                                                          : test_dialog_renderer(argv[2]);
+        free(g_mem_base);
+        return result;
+    }
+#endif
 
     if (argc > 1 && strcmp(argv[1], "--utility-usb") == 0) {
         test_utility_usb_module_state();
@@ -77455,6 +78303,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_older_parameter_versions();
     test_msg_dialog_answer_field();
     test_msg_dialog_in_window();
+    test_gamedata_install_notice_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
     test_io_devctl_memory_stick();
@@ -77462,6 +78311,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
+    test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
@@ -77603,6 +78453,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_static_scanout_clean_batch();
+    test_display_static_scanout_host_hook();
+    test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
     test_display_narrow_stride_span();
     test_display_get_mode_span();
@@ -77761,8 +78614,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata");
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata-update");
+    test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata");
+    test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata-update");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();
@@ -77897,6 +78750,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_cheats_stop_when_the_marker_stops_being_drawn();
     test_cheats_button_condition_reads_the_vblank_latch();
     test_cheats_bounds_and_late_code();
+    test_cheats_follow_the_panels_saved_choices();
     test_cheats_counts_at_exit_game(argc > 0 ? argv[0] : NULL);
     test_pad_vblank_deadline();
     test_pad_late_through_the_boundary();

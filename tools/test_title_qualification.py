@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
+import hashlib
 import inspect
 import io
 import json
@@ -775,6 +776,637 @@ class SmokeRouteRefusalTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             status = tq.main(["validate"])
         self.assertEqual(status, 0, output.getvalue())
+
+
+class InputProfileBoundaryTests(unittest.TestCase):
+    """Limits and shapes of the public input profile that a user's own profile edit can hit."""
+
+    valid: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.valid = tq.load_public_json(PROFILE)
+
+    def _doc(self) -> dict:
+        return copy.deepcopy(self.valid)
+
+    def _refused(self, document: dict, fragment: str):
+        with self.assertRaises(tq.QualificationError) as raised:
+            tq.validate_input_profile(document)
+        self.assertIn(fragment, str(raised.exception))
+
+    def test_device_guid_and_name_hint_length_limits_are_inclusive(self):
+        """A profile written by a tool may use the full documented lengths; one more character is refused."""
+        doc = self._doc()
+        doc["device"]["guid"] = "g" * tq.INPUT_GUID_MAX_LENGTH
+        doc["device"]["name_hint"] = "n" * tq.INPUT_NAME_HINT_MAX_LENGTH
+        tq.validate_input_profile(doc)
+        doc["device"]["guid"] = "g" * (tq.INPUT_GUID_MAX_LENGTH + 1)
+        self._refused(doc, "$.device.guid")
+        doc["device"]["guid"] = "g"
+        doc["device"]["name_hint"] = "n" * (tq.INPUT_NAME_HINT_MAX_LENGTH + 1)
+        self._refused(doc, "$.device.name_hint")
+        doc["device"]["name_hint"] = 5
+        self._refused(doc, "$.device.name_hint")
+
+    def test_unknown_calibration_field_is_refused(self):
+        """A misspelt calibration field is named instead of silently ignored."""
+        doc = self._doc()
+        doc["calibration"]["trigger_treshold"] = 10
+        self._refused(doc, "trigger_treshold")
+
+    def test_trigger_rest_and_extreme_are_range_checked_when_present(self):
+        """The optional trigger calibration values must fit the signed 16-bit range the runtime reads."""
+        for key, bad in (("trigger_rest", 40000), ("trigger_extreme", -40000)):
+            with self.subTest(key=key):
+                doc = self._doc()
+                doc["calibration"][key] = bad
+                self._refused(doc, key)
+                doc["calibration"][key] = tq.INT16_MAX
+                tq.validate_input_profile(doc)
+
+    def test_both_analog_axes_are_required(self):
+        """A profile without one stick axis is a named refusal, never an unhandled lookup error."""
+        for axis in tq.PSP_AXES:
+            with self.subTest(axis=axis):
+                doc = self._doc()
+                del doc["calibration"][axis]
+                self._refused(doc, f"$.calibration.{axis}")
+
+    def test_numbers_must_be_real_integers_not_booleans_or_floats(self):
+        """JSON true and 2.0 compare equal to integers in Python, but the runtime parses neither as one."""
+        doc = self._doc()
+        doc["calibration"]["trigger_threshold"] = True
+        self._refused(doc, "trigger_threshold")
+        for bad in (2.0, True):
+            with self.subTest(schema_version=bad):
+                doc = self._doc()
+                doc["schema_version"] = bad
+                self._refused(doc, "schema_version 2")
+
+    def test_axis_deadzones_must_not_be_negative(self):
+        """A negative deadzone is outside the runtime's accepted range."""
+        for key in ("deadzone_inner", "deadzone_outer"):
+            with self.subTest(key=key):
+                doc = self._doc()
+                doc["calibration"]["analog_x"][key] = -1
+                self._refused(doc, key)
+
+    def test_axis_rest_may_sit_on_either_calibrated_end(self):
+        """A stick whose resting value is its minimum or maximum (a trigger-like axis) is valid."""
+        for rest in (-1000, 1000):
+            with self.subTest(rest=rest):
+                doc = self._doc()
+                axis = doc["calibration"]["analog_x"]
+                axis.update({"min_val": -1000, "max_val": 1000, "rest": rest})
+                tq.validate_input_profile(doc)
+
+    def test_binding_entry_with_an_unknown_field_is_refused(self):
+        """Only control/action, primary and secondary exist; anything else is a typo to report."""
+        doc = self._doc()
+        doc["psp_bindings"][10]["tertiary"] = "none"
+        self._refused(doc, "tertiary")
+
+    def test_none_is_accepted_in_any_letter_case(self):
+        """The runtime compares "none" case-insensitively, so the validator must too."""
+        doc = self._doc()
+        doc["psp_bindings"][12]["primary"] = "NONE"
+        doc["psp_bindings"][13]["primary"] = "None"
+        tq.validate_input_profile(doc)
+
+    def test_threshold_digits_must_be_ascii(self):
+        """Full-width digits satisfy str.isdigit and int(), but the runtime parser reads ASCII digits only."""
+        doc = self._doc()
+        doc["psp_bindings"][2]["secondary"] = "+rightx@\uff12\uff10"
+        self._refused(doc, "needs a threshold")
+
+    def test_stick_directions_are_distinct_sources_but_thresholds_share_one(self):
+        """+rightx and -rightx may drive different controls; -rightx@N and -rightx are the same source."""
+        doc = self._doc()
+        doc["psp_bindings"][2]["secondary"] = "+rightx"
+        doc["psp_bindings"][3]["secondary"] = "-rightx"
+        tq.validate_input_profile(doc)
+        doc["psp_bindings"][2]["secondary"] = "-rightx@100"
+        self._refused(doc, "bound to both 'up' and 'right'")
+
+    def test_one_control_may_repeat_its_own_source_in_both_slots(self):
+        """Primary and secondary of the same control naming one input is not a two-owner conflict."""
+        doc = self._doc()
+        doc["psp_bindings"][10]["secondary"] = doc["psp_bindings"][10]["primary"]
+        tq.validate_input_profile(doc)
+
+
+class StagingContractTests(unittest.TestCase):
+    """Manifest and staging checks that a title author relies on to learn what is missing."""
+
+    def test_schema_contract_problems_are_reported(self):
+        """A schema that drifts from the validator is named, for each of the three comparisons."""
+        schema = tq.load_public_json(tq.MANIFEST_SCHEMA)
+        cases = {
+            "requires a key": {**schema, "required": [*schema.get("required", []), "bogus_key"]},
+            "does not admit every public manifest kind": {
+                **schema, "properties": {**schema["properties"], "kind": {"enum": ["retail"]}}},
+            "properties differ": {**schema, "properties": {**schema["properties"], "extra": {}}},
+        }
+        for fragment, drifted in cases.items():
+            with self.subTest(fragment=fragment), mock.patch.object(tq, "load_public_json", return_value=drifted):
+                problems = tq.manifest_schema_problems()
+                self.assertTrue(any(fragment in problem for problem in problems), problems)
+
+    def test_guest_prx_module_needs_a_module_dir(self):
+        """A declared guest module with nowhere to load it from is refused before any build."""
+        manifest = _public_manifest()
+        manifest["modules"] = [{"role": "guest-prx"}]
+        self.assertTrue(any("module_dir" in p for p in tq.declared_path_problems(manifest)))
+        manifest["filesystem"]["module_dir"] = "tests/fixtures/display_smoke"
+        self.assertEqual(tq.declared_path_problems(manifest), [])
+
+    def test_staged_executable_prefers_the_platform_name(self):
+        """The Windows player probes <id>.exe and the POSIX player <id>; the report names the file looked for."""
+        with tempfile.TemporaryDirectory(prefix="tq-staged-") as temp:
+            root = Path(temp)
+            base = root / TITLE_ID / TITLE_ID
+            base.parent.mkdir(parents=True)
+            with mock.patch.object(tq.os, "name", "nt"):
+                self.assertEqual(tq.staged_executable(root, TITLE_ID).name, TITLE_ID + ".exe")
+                base.with_name(TITLE_ID + ".exe").write_bytes(b"x")
+                self.assertEqual(tq.staged_executable(root, TITLE_ID), base.with_name(TITLE_ID + ".exe"))
+            with mock.patch.object(tq.os, "name", "posix"):
+                self.assertEqual(tq.staged_executable(root, TITLE_ID), base)
+
+    def test_required_build_names_each_missing_declared_input(self):
+        """With a build required, a missing data directory, module directory, header or executable is named."""
+        manifest = {"id": TITLE_ID, "filesystem": {
+            "data_root": "data", "module_dir": "mods", "psp_header": "hdr.bin", "executable": "game.elf"}}
+        with tempfile.TemporaryDirectory(prefix="tq-declared-") as temp:
+            root = Path(temp)
+            build_root = root / "build"
+            problems = tq.staging_problems(manifest, runtime_root=root, build_root=build_root, require_build=True)
+            for key in ("data_root", "module_dir", "psp_header", "executable"):
+                self.assertTrue(any(f"filesystem.{key}" in p for p in problems), (key, problems))
+            self.assertTrue(any("not a directory" in p and "data_root" in p for p in problems), problems)
+            self.assertTrue(any("is missing" in p and "executable" in p for p in problems), problems)
+            self.assertEqual(tq.staging_problems(
+                manifest, runtime_root=root, build_root=build_root, require_build=False), [])
+
+    def test_public_json_larger_than_the_limit_is_refused(self):
+        """A public document over the size limit is refused, however well-formed."""
+        with tempfile.TemporaryDirectory(prefix="tq-big-") as temp:
+            path = Path(temp) / "big.json"
+            path.write_text(json.dumps({"pad": "x" * (title_manifest.PUBLIC_MANIFEST_MAX_BYTES + 1)}), encoding="utf-8")
+            with self.assertRaises(tq.QualificationError) as raised:
+                tq.load_public_json(path)
+        self.assertIn("limit", str(raised.exception))
+
+    def test_only_a_retail_kind_counts_as_a_checked_in_retail_manifest(self):
+        """The default validate run skips exactly the retail manifests, and nothing unreadable."""
+        with tempfile.TemporaryDirectory(prefix="tq-kind-") as temp:
+            root = Path(temp)
+            cases = {"retail": True, "homebrew": False, "synthetic": False}
+            for kind, expected in cases.items():
+                path = root / f"{kind}.json"
+                path.write_text(json.dumps({"kind": kind}), encoding="utf-8")
+                self.assertIs(tq._is_checked_in_retail(path), expected, kind)
+            (root / "list.json").write_text("[]", encoding="utf-8")
+            (root / "bad.json").write_text("{", encoding="utf-8")
+            for name in ("list.json", "bad.json", "absent.json"):
+                self.assertIs(tq._is_checked_in_retail(root / name), False, name)
+
+
+class SpawnedRuntimeTests(unittest.TestCase):
+    """The launch passes only for the title the player says it spawned, so the parse must not guess."""
+
+    def test_spawned_title_is_the_directory_that_matches_its_executable_stem(self):
+        line = "[PLAYER] Spawning runtime: "
+        cases = (
+            (line + "C:\\path\\build\\t1\\t1.exe (ISO: x)", "t1"),
+            (line + "/path/build/t1/t1", "t1"),
+            (line + "/path/build/T1/T1.EXE", "T1"),
+            (line + "/path/build/t1/other.exe", None),
+            (line + "t1.exe", None),
+            ("log noise " + line + "/path/build/t1/t1", None),
+            ("no spawn line here", None),
+        )
+        for output, expected in cases:
+            with self.subTest(output=output):
+                self.assertEqual(tq._spawned_runtime_title(output), expected)
+
+
+class FailureReportDetailTests(unittest.TestCase):
+    """Report fields that sweeps and triage read: classes, issue links and measured durations."""
+
+    def _report(self, output: str, returncode: int | None = 0, **kwargs) -> dict:
+        report: dict = tq.launch_report(
+            title=_public_manifest(), output=output, returncode=returncode,
+            timed_out=kwargs.pop("timed_out", False), duration_ms=kwargs.pop("duration_ms", 10), **kwargs)
+        return report
+
+    def test_every_launch_failure_links_the_bringup_issue(self):
+        """Triage follows issue_numbers from a failed launch to the tracking issue."""
+        reports = {
+            "timeout": self._report("", None, timed_out=True),
+            "nonzero": self._report(_pass_output(exit_code=3), 3),
+            "no-frames": self._report(_pass_output(submissions=0)),
+            "staging": tq.staging_failure_report(),
+        }
+        for name, report in reports.items():
+            with self.subTest(name=name):
+                self.assertEqual(report["issue_numbers"], [308])
+
+    def test_nonzero_exit_failure_classes_follow_the_output_kind(self):
+        """A video-less host and an uncompiled entry are told apart from a plain launch failure."""
+        cases = (
+            ("No available video device\n", "HEADLESS_UNAVAILABLE"),
+            ("no recompiled function at entry 0x08810000\n", "ENTRY_NOT_COMPILED"),
+            ("something else\n", "LAUNCH_FAILED"),
+        )
+        for output, failure in cases:
+            with self.subTest(failure=failure):
+                report = self._report(output, 1)
+                nk_cli.validate_bringup_report(report)
+                self.assertEqual(report["failure_class"], failure)
+
+    def test_inspect_duration_is_recorded_in_launch_and_staging_reports(self):
+        self.assertEqual(self._report(_pass_output(), inspect_duration_ms=7)["stages"]["inspect"],
+                         {"status": "PASS", "duration_ms": 7})
+        self.assertEqual(tq.staging_failure_report(inspect_duration_ms=7)["stages"]["inspect"],
+                         {"status": "FAIL", "duration_ms": 7})
+
+    def test_a_report_the_schema_rejects_is_not_written(self):
+        """write_report refuses a malformed report and leaves no file for a later run to trust."""
+        report = nk_cli.new_bringup_report()
+        report["failure_class"] = "NOT_A_FAILURE_CLASS"
+        with tempfile.TemporaryDirectory(prefix="tq-write-") as temp:
+            path = Path(temp) / "sub" / tq.REPORT_NAME
+            with self.assertRaises(ValueError):
+                tq.write_report(report, path)
+            self.assertFalse(path.exists())
+
+
+class ChildProcessSandboxTests(unittest.TestCase):
+    """What the launched player sees: its command line, environment and captured output."""
+
+    def test_child_environment_drops_every_flight_variable_and_sets_present_trace(self):
+        base = {"SR_FLIGHT_OUTPUT": "C:/out", "SR_FLIGHT_RECORDER": "1", "KEEP": "yes"}
+        with tempfile.TemporaryDirectory(prefix="tq-env2-") as temp:
+            env = tq.child_environment(base, Path(temp))
+        self.assertNotIn("SR_FLIGHT_OUTPUT", env)
+        self.assertNotIn("SR_FLIGHT_RECORDER", env)
+        self.assertEqual(env["KEEP"], "yes")
+        self.assertEqual(env["SR_PRESENT_TRACE"], "1")
+
+    def test_launch_command_carries_runtime_root_and_launch_index(self):
+        """The player resolves the staged title from --runtime-root and the sample from --launch-index."""
+        with tempfile.TemporaryDirectory(prefix="tq-cmd2-") as temp:
+            command = tq.launch_command(Path("player"), Path(temp), Path(temp) / "rt", 7)
+        self.assertIn(f"--runtime-root={Path(temp) / 'rt'}", command)
+        self.assertIn("--launch-index=7", command)
+        self.assertEqual(command[0], "player")
+
+    def _run(self, code: str, sandbox: Path):
+        with mock.patch.object(tq, "launch_command", return_value=[sys.executable, "-c", code]):
+            return tq.run_player(Path(sys.executable), sandbox, ROOT, 1, timeout_seconds=30)
+
+    def test_player_runs_in_the_sandboxed_environment_and_output_merges_stderr(self):
+        """The real child gets the sandbox environment, and its error output is kept with its output."""
+        code = ("import os, sys; print(os.environ['LOCALAPPDATA']); print(os.environ['SR_VIDEO']); "
+                "print('ERRTEXT', file=sys.stderr)")
+        with tempfile.TemporaryDirectory(prefix="tq-run-") as temp:
+            returncode, output, timed_out, _ = self._run(code, Path(temp))
+            self.assertIn(str(Path(temp) / "localappdata"), output)
+        self.assertEqual(returncode, 0)
+        self.assertFalse(timed_out)
+        self.assertIn("offscreen", output)
+        self.assertIn("ERRTEXT", output)
+
+    def test_undecodable_player_output_is_kept_not_fatal(self):
+        """A player that prints a stray non-UTF-8 byte must still produce a report."""
+        code = "import sys; sys.stdout.buffer.write(b'before\\xffafter\\n')"
+        with tempfile.TemporaryDirectory(prefix="tq-bytes-") as temp:
+            returncode, output, _, _ = self._run(code, Path(temp))
+        self.assertEqual(returncode, 0)
+        self.assertIn("before", output)
+        self.assertIn("after", output)
+
+    def test_output_is_still_collected_for_a_bounded_time_after_the_tree_is_stopped(self):
+        fake = mock.Mock(pid=4242, returncode=None)
+        fake.communicate.side_effect = [
+            tq.subprocess.TimeoutExpired(cmd="player", timeout=2), ("tail", None)]
+        with tempfile.TemporaryDirectory(prefix="tq-drain-") as temp, \
+                mock.patch.object(tq.subprocess, "Popen", return_value=fake), \
+                mock.patch.object(tq, "_stop_process_tree"):
+            _, output, timed_out, _ = tq.run_player(Path("player"), Path(temp), ROOT, 1, timeout_seconds=2)
+        self.assertEqual(output, "tail")
+        self.assertTrue(timed_out)
+        first, drain = fake.communicate.call_args_list
+        self.assertEqual(first, mock.call(timeout=2))
+        # The drain after the stop is bounded; its exact length is not a contract.
+        self.assertGreater(drain.kwargs.get("timeout") or 0, 0)
+
+
+class BuildEvidenceFieldTests(unittest.TestCase):
+    """Every field of the recorded build evidence is checked, so a hand-edited report cannot pass."""
+
+    def _tree(self, temp: str):
+        root = Path(temp)
+        artifact = tq.staged_executable(root, TITLE_ID)
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"fresh build")
+        report = tq.staging_failure_report()
+        report["build_evidence"] = tq.build_evidence(root, TITLE_ID, "gcc:" + "b" * 64, "a" * 40)
+        report["stages"]["compile"] = {"status": "PASS", "duration_ms": 1}
+        return root, report
+
+    def test_build_evidence_requires_an_artifact(self):
+        with tempfile.TemporaryDirectory(prefix="tq-noart-") as temp:
+            with self.assertRaises(tq.QualificationError) as raised:
+                tq.build_evidence(Path(temp), TITLE_ID, "gcc:" + "b" * 64, "a" * 40)
+        self.assertIn("BUILD_ARTIFACT_MISSING", str(raised.exception))
+
+    def test_evidence_records_the_artifact_digest(self):
+        with tempfile.TemporaryDirectory(prefix="tq-digest-") as temp:
+            _, report = self._tree(temp)
+        self.assertEqual(report["build_evidence"]["artifact_sha256"], hashlib.sha256(b"fresh build").hexdigest())
+
+    def test_each_evidence_field_is_checked(self):
+        mutations = {
+            "command": lambda r: r["build_evidence"].update(command="make display-smoke player"),
+            "title_id": lambda r: r["build_evidence"].update(title_id="other-v1"),
+            "short revision": lambda r: r["build_evidence"].update(source_revision="a" * 39),
+            "long revision": lambda r: r["build_evidence"].update(source_revision="a" * 65),
+            "uppercase revision": lambda r: r["build_evidence"].update(source_revision="A" * 40),
+            "compiler without name": lambda r: r["build_evidence"].update(compiler_identity=":" + "b" * 64),
+            "compiler with extra colon": lambda r: r["build_evidence"].update(compiler_identity="a:b:" + "b" * 64),
+            "compile result": lambda r: r["build_evidence"].update(compile_result="FAIL"),
+            "compile stage": lambda r: r["stages"].update(compile={"status": "NOT_RUN", "duration_ms": 0}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="tq-field-") as temp:
+                root, report = self._tree(temp)
+                mutate(report)
+                with self.assertRaises(tq.QualificationError) as raised:
+                    tq.verify_build_evidence(report, root)
+                self.assertIn("BUILD_EVIDENCE_INVALID", str(raised.exception))
+
+    def test_a_sha256_repository_revision_is_accepted(self):
+        with tempfile.TemporaryDirectory(prefix="tq-sha256-") as temp:
+            root, report = self._tree(temp)
+            report["build_evidence"]["source_revision"] = "a" * 64
+            tq.verify_build_evidence(report, root)
+
+    def test_missing_evidence_and_artifact_are_named(self):
+        with tempfile.TemporaryDirectory(prefix="tq-named-") as temp:
+            root, report = self._tree(temp)
+            del report["build_evidence"]
+            with self.assertRaises(tq.QualificationError) as raised:
+                tq.verify_build_evidence(report, root)
+            self.assertIn("BUILD_EVIDENCE_MISSING", str(raised.exception))
+        with tempfile.TemporaryDirectory(prefix="tq-named2-") as temp:
+            root, report = self._tree(temp)
+            tq.staged_executable(root, TITLE_ID).unlink()
+            with self.assertRaises(tq.QualificationError) as raised:
+                tq.verify_build_evidence(report, root)
+            self.assertIn("BUILD_ARTIFACT_MISSING", str(raised.exception))
+        with tempfile.TemporaryDirectory(prefix="tq-named3-") as temp:
+            root, report = self._tree(temp)
+            tq.staged_executable(root, TITLE_ID).write_bytes(b"swapped")
+            with self.assertRaises(tq.QualificationError) as raised:
+                tq.verify_build_evidence(report, root)
+            self.assertIn("BUILD_ARTIFACT_MISMATCH", str(raised.exception))
+
+
+class RunSmokeStepTests(unittest.TestCase):
+    """The order and effects of run_smoke's steps: what is refused first, what is written, what is checked."""
+
+    def _staged(self, temp: str):
+        build_root = Path(temp) / "build"
+        candidate = tq.staged_executable(build_root, TITLE_ID)
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(b"staged artifact")
+        player = Path(temp) / "player"
+        player.write_bytes(b"player")
+        return build_root, player
+
+    def test_an_invalid_input_profile_is_refused_before_launch(self):
+        with tempfile.TemporaryDirectory(prefix="tq-badprof-") as temp:
+            build_root, player = self._staged(temp)
+            profile = tq.load_public_json(PROFILE)
+            profile["schema_version"] = 1
+            bad = Path(temp) / "profile.json"
+            bad.write_text(json.dumps(profile), encoding="utf-8")
+            with mock.patch.object(tq, "run_player") as run_player:
+                with self.assertRaises(tq.QualificationError) as raised:
+                    tq.run_smoke(DISPLAY_SMOKE, build_root=build_root, input_profile=bad, player=player)
+            run_player.assert_not_called()
+        self.assertIn("schema_version", str(raised.exception))
+
+    def test_a_declared_disc_image_is_refused_before_launch(self):
+        manifest = _public_manifest()
+        manifest["filesystem"]["disc_image"] = "GAME.ISO"
+        with tempfile.TemporaryDirectory(prefix="tq-disc-") as temp:
+            build_root, player = self._staged(temp)
+            with mock.patch.object(tq, "load_public_manifest", return_value=manifest), \
+                    mock.patch.object(tq, "run_player") as run_player:
+                with self.assertRaises(tq.QualificationError) as raised:
+                    tq.run_smoke(DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE, player=player)
+            run_player.assert_not_called()
+        self.assertIn("disc_image", str(raised.exception))
+
+    def test_a_missing_native_player_is_refused_without_a_report(self):
+        with tempfile.TemporaryDirectory(prefix="tq-noplayer-") as temp:
+            build_root, _ = self._staged(temp)
+            with self.assertRaises(tq.QualificationError) as raised:
+                tq.run_smoke(DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE,
+                             player=Path(temp) / "absent-player")
+            self.assertFalse((build_root / TITLE_ID / "title-qualification" / tq.REPORT_NAME).exists())
+        self.assertIn("native player is not built", str(raised.exception))
+
+    def test_the_run_launches_the_surface_index_and_keeps_the_player_output(self):
+        with tempfile.TemporaryDirectory(prefix="tq-log-") as temp:
+            build_root, player = self._staged(temp)
+            output = _pass_output()
+            with mock.patch.object(tq, "run_player", return_value=(0, output, False, 5)) as run_player:
+                tq.run_smoke(DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE, player=player)
+            log = build_root / TITLE_ID / "title-qualification" / tq.OUTPUT_LOG_NAME
+            self.assertEqual(log.read_text(encoding="utf-8"), output)
+        self.assertEqual(run_player.call_args.args[3], tq.PUBLIC_LAUNCH_SURFACES[TITLE_ID]["launch_index"])
+        self.assertEqual(run_player.call_args.args[3], 1)
+
+    def test_a_failed_launch_exits_one_with_its_report(self):
+        with tempfile.TemporaryDirectory(prefix="tq-failrun-") as temp:
+            build_root, player = self._staged(temp)
+            with mock.patch.object(tq, "run_player", return_value=(3, _pass_output(exit_code=3), False, 5)):
+                status, report_path, report = tq.run_smoke(
+                    DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE, player=player)
+            self.assertTrue(report_path.is_file())
+        self.assertEqual(status, 1)
+        self.assertEqual(report["failure_class"], "LAUNCH_FAILED")
+
+    def test_build_evidence_is_recorded_with_the_compile_duration_and_verified(self):
+        with tempfile.TemporaryDirectory(prefix="tq-evid-") as temp:
+            build_root, player = self._staged(temp)
+            evidence = tq.build_evidence(build_root, TITLE_ID, "gcc:" + "b" * 64, "a" * 40)
+            with mock.patch.object(tq, "run_player", return_value=(0, _pass_output(), False, 5)):
+                status, report_path, report = tq.run_smoke(
+                    DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE, player=player,
+                    evidence=evidence, compile_duration_ms=42)
+            written = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(status, 0)
+        self.assertEqual(written["stages"]["compile"], {"status": "PASS", "duration_ms": 42})
+        self.assertEqual(written["build_evidence"], evidence)
+        self.assertEqual(report["build_evidence"], evidence)
+
+    def test_tampered_evidence_stops_the_run_before_any_report_is_written(self):
+        with tempfile.TemporaryDirectory(prefix="tq-tamper-") as temp:
+            build_root, player = self._staged(temp)
+            evidence = tq.build_evidence(build_root, TITLE_ID, "gcc:" + "b" * 64, "a" * 40)
+            evidence["artifact_sha256"] = "0" * 64
+            with mock.patch.object(tq, "run_player", return_value=(0, _pass_output(), False, 5)):
+                with self.assertRaises(tq.QualificationError) as raised:
+                    tq.run_smoke(DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE,
+                                 player=player, evidence=evidence)
+            self.assertFalse((build_root / TITLE_ID / "title-qualification" / tq.REPORT_NAME).exists())
+        self.assertIn("BUILD_ARTIFACT_MISMATCH", str(raised.exception))
+
+
+class BuildSmokeStepTests(unittest.TestCase):
+    """The build-smoke refusals and the stale-artifact cleanup that make its evidence trustworthy."""
+
+    def _args(self, root: Path):
+        player = root / "player"
+        player.write_bytes(b"player")
+        return tq.build_parser().parse_args(["--build-root", str(root), "build-smoke", "--player", str(player)])
+
+    @staticmethod
+    def _git(cmd, **kwargs):
+        return "" if "status" in cmd else "a" * 40
+
+    def test_unavailable_compiler_is_refused_before_building(self):
+        with tempfile.TemporaryDirectory(prefix="tq-nocc-") as temp:
+            args = self._args(Path(temp))
+            out = io.StringIO()
+            with mock.patch.object(tq.subprocess, "check_output", side_effect=self._git), \
+                    mock.patch.object(tq.subprocess, "run") as run, \
+                    mock.patch.object(tq, "compiler_identity", return_value="gcc:unavailable"), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(tq.cmd_build_smoke(args), 2)
+            run.assert_not_called()
+        self.assertIn("BUILD_COMPILER_UNAVAILABLE", out.getvalue())
+
+    def test_failed_make_is_refused_with_its_exit_code(self):
+        with tempfile.TemporaryDirectory(prefix="tq-makefail-") as temp:
+            args = self._args(Path(temp))
+            out = io.StringIO()
+            with mock.patch.object(tq.subprocess, "check_output", side_effect=self._git), \
+                    mock.patch.object(tq.subprocess, "run", return_value=mock.Mock(returncode=2)), \
+                    mock.patch.object(tq, "compiler_identity", return_value="gcc:" + "b" * 64), \
+                    mock.patch.object(tq, "run_player") as run_player, \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(tq.cmd_build_smoke(args), 2)
+            run_player.assert_not_called()
+        self.assertIn("BUILD_FAILED: exit 2", out.getvalue())
+
+    def test_both_stale_artifact_names_are_removed_before_the_build(self):
+        """A leftover <id> or <id>.exe from an earlier build must not be mistaken for the fresh one."""
+        with tempfile.TemporaryDirectory(prefix="tq-stale-") as temp:
+            root = Path(temp)
+            base = root / TITLE_ID / TITLE_ID
+            base.parent.mkdir(parents=True)
+            base.write_bytes(b"stale")
+            base.with_name(TITLE_ID + ".exe").write_bytes(b"stale")
+            args = self._args(root)
+            seen = []
+
+            def compile_fixture(*a, **kw):
+                seen.append((base.exists(), base.with_name(TITLE_ID + ".exe").exists()))
+                tq.staged_executable(root, TITLE_ID).write_bytes(b"fresh")
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(tq.subprocess, "check_output", side_effect=self._git), \
+                    mock.patch.object(tq.subprocess, "run", side_effect=compile_fixture), \
+                    mock.patch.object(tq, "compiler_identity", return_value="gcc:" + "b" * 64), \
+                    mock.patch.object(tq, "run_player", return_value=(0, _pass_output(), False, 1)):
+                self.assertEqual(tq.cmd_build_smoke(args), 0)
+        self.assertEqual(seen, [(False, False)])
+
+
+class CommandOutputTests(unittest.TestCase):
+    """What the validate and smoke commands print and return for the people and scripts reading them."""
+
+    def test_smoke_line_shows_a_checkout_relative_report_path_and_the_checkpoint(self):
+        failed = tq.launch_report(
+            title=_public_manifest(), output=_pass_output(submissions=0), returncode=0,
+            timed_out=False, duration_ms=1)
+        passed = tq.launch_report(
+            title=_public_manifest(), output=_pass_output(), returncode=0, timed_out=False, duration_ms=1)
+        inside = ROOT / "build" / "x" / tq.REPORT_NAME
+        with tempfile.TemporaryDirectory(prefix="tq-line-") as temp:
+            outside = Path(temp) / tq.REPORT_NAME
+            cases = ((1, inside, failed, "first_checkpoint=no", f"report=build/x/{tq.REPORT_NAME}"),
+                     (0, outside, passed, "first_checkpoint=yes", f"report={outside}"))
+            for status, path, report, checkpoint, location in cases:
+                with self.subTest(checkpoint=checkpoint):
+                    args = tq.build_parser().parse_args(["smoke", "--manifest", str(DISPLAY_SMOKE)])
+                    out = io.StringIO()
+                    with mock.patch.object(tq, "run_smoke", return_value=(status, path, report)), \
+                            contextlib.redirect_stdout(out):
+                        self.assertEqual(tq.cmd_smoke(args), status)
+                    self.assertIn(checkpoint, out.getvalue())
+                    self.assertIn(location, out.getvalue())
+                    self.assertIn("status=" + ("PASS" if status == 0 else "FAIL"), out.getvalue())
+
+    def test_main_resolves_the_build_root_to_an_absolute_path(self):
+        seen = []
+
+        def capture(args):
+            seen.append(args.build_root)
+            return 0
+
+        with mock.patch.object(tq, "cmd_validate", side_effect=capture):
+            self.assertEqual(tq.main(["--build-root", "relative-build", "validate"]), 0)
+        self.assertEqual(seen, [(Path.cwd() / "relative-build").resolve()])
+
+    def test_validate_checks_the_default_input_profiles(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = tq.main(["validate", "--manifest", str(DISPLAY_SMOKE)])
+        self.assertEqual(status, 0, out.getvalue())
+        self.assertIn("OK   input profile standard-gamepad.json", out.getvalue())
+
+    def test_validate_prints_every_problem_of_a_failing_candidate(self):
+        manifest = json.loads(DISPLAY_SMOKE.read_text(encoding="utf-8"))
+        manifest["filesystem"]["data_root"] = "no/such/dir"
+        with tempfile.TemporaryDirectory(prefix="tq-problems-") as temp:
+            path = Path(temp) / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = tq.main(["--build-root", str(Path(temp) / "build"), "validate",
+                                  "--manifest", str(path), "--input-profile", str(PROFILE), "--require-build"])
+        self.assertEqual(status, 2)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(any(line.startswith("FAIL manifest manifest.json") and "data_root" in line
+                            for line in lines), lines)
+        self.assertTrue(any(line.startswith("     ") and "not built" in line for line in lines), lines)
+
+    def test_validate_reports_bad_and_unverified_reports_without_crashing(self):
+        """A hand-edited report fails validation by name: no evidence, or a schema-invalid document."""
+        with tempfile.TemporaryDirectory(prefix="tq-reports-") as temp:
+            no_evidence = Path(temp) / "no-evidence.json"
+            tq.write_report(tq.staging_failure_report(), no_evidence)
+            invalid = Path(temp) / "invalid.json"
+            broken = nk_cli.new_bringup_report()
+            broken["failure_class"] = "NOT_A_FAILURE_CLASS"
+            invalid.write_text(json.dumps(broken), encoding="utf-8")
+            for path, fragment in ((no_evidence, "BUILD_EVIDENCE_MISSING"), (invalid, "failure_class")):
+                with self.subTest(report=path.name):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        status = tq.main(["--build-root", temp, "validate", "--manifest", str(DISPLAY_SMOKE),
+                                          "--input-profile", str(PROFILE), "--report", str(path)])
+                    self.assertEqual(status, 2, out.getvalue())
+                    self.assertIn(f"FAIL report {path.name}", out.getvalue())
+                    self.assertIn(fragment, out.getvalue())
 
 
 _BUILT_FIXTURE = any(

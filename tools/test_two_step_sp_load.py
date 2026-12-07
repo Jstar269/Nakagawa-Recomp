@@ -214,6 +214,29 @@ class TwoStepSpLoadTests(unittest.TestCase):
                 "if ((words->mask >> r & 1u) != 0u && 0)")},
             _PROBE_SP - 0x60, codegen_args=(_F,))
 
+    def test_a_link_write_replaces_the_loaded_word_before_its_delay_slot(self) -> None:
+        # F saves its caller's link in a2. The PC-reading JAL overwrites the loaded
+        # $ra before the move in its slot, so the slot does not load a foreign stack.
+        link, tail = 0x1028, 0x1034
+        words, at = _with_t([
+            boundary._addiu(_SP, _SP, -0x20), boundary._addu(_A2, _RA, 0),
+            boundary._sw(_RA, 0x1C, _SP), boundary._lw(_RA, 0x1C, _SP),
+            boundary._jal(link), boundary._addu(_SP, _RA, 0),
+            boundary._addu(_RA, _A2, 0), boundary._j(tail), _NOP,
+        ])
+        self.assertEqual(at, tail)
+        self._assert_tiers(words, ((), (_F,)), _PROBE_SP)
+        self._assert_mutant_fails(
+            "M9-a-link-in-generated-code-preserves-the-loaded-mark", words,
+            {"codegen.py": ("if link_reg and _LOADED + link_reg in regs:",
+                            "if False and link_reg and _LOADED + link_reg in regs:")},
+            link)
+        self._assert_mutant_fails(
+            "I4-an-interpreted-link-preserves-the-loaded-mark", words,
+            {"guest_interp.c": ("loaded_words.mask &= ~(1u << link_reg);",
+                               "(void)link_reg;")},
+            link, codegen_args=(_F,))
+
 
 if __name__ == "__main__":
     unittest.main()

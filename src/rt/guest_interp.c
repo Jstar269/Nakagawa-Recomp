@@ -2064,7 +2064,9 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * lanes produce byte-comparable instruction traces. */
             sr_begin(s, pc, opcode);
             if (transfer.link_register >= 0) {
-                write_gpr(s, (uint32_t)transfer.link_register, pc + 8u);
+                const uint32_t link_reg = (uint32_t)transfer.link_register;
+                write_gpr(s, link_reg, pc + 8u);
+                loaded_words.mask &= ~(1u << link_reg);
                 s->r[0] = 0u;
             }
             sr_end(s, 0u, 0);

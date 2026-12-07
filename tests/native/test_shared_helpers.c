@@ -438,7 +438,7 @@ static void test_render_path(void) {
                                                      cases[i].gpu_ge_asked,
                                                      cases[i].gpu_ge_started,
                                                      cases[i].vulkan_cpu);
-        NkRenderPath read = {false, false, NK_RENDER_FALLBACK_COUNT};
+        NkRenderPath read = {false, false, NK_RENDER_FALLBACK_COUNT, 0u};
         char line[128];
         char timed[160];
         CHECK(path.vulkan == cases[i].vulkan && path.gpu_ge == cases[i].gpu_ge &&
@@ -454,13 +454,13 @@ static void test_render_path(void) {
               "render path event reads back as the path, timestamp and line end included");
     }
     for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); ++i) {
-        NkRenderPath read = {true, true, NK_RENDER_FALLBACK_SOFTWARE_GE};
+        NkRenderPath read = {true, true, NK_RENDER_FALLBACK_SOFTWARE_GE, 0u};
         CHECK(!nk_render_path_event_parse(refused[i], &read) && read.vulkan && read.gpu_ge &&
                   read.fallback == NK_RENDER_FALLBACK_SOFTWARE_GE,
               "another line or an unknown value is not a render path");
     }
     {
-        NkRenderPath path = {true, true, NK_RENDER_FALLBACK_NONE};
+        NkRenderPath path = {true, true, NK_RENDER_FALLBACK_NONE, 0u};
         char small[16] = "old";
         CHECK(nk_render_path_event_format(&path, small, sizeof(small)) == 0 && small[0] == '\0',
               "render path event formatter clears an output too small for it");
@@ -471,6 +471,77 @@ static void test_render_path(void) {
 
 /* The render_fallback event (#2151): every reason's name, a round trip through the line the
  * runtime writes, and the lines the player must not take for one. */
+/* #2151: these regressions use the pre-existing parser/formatter APIs. An old reader accepts
+   the appended field but loses it on formatting, including on a CPU Vulkan device. */
+static void test_render_missing_features(void) {
+    static const char *const lines[] = {
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+        "missing_features=samplerAnisotropy",
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+        "missing_features=shaderDenormPreserveFloat32,fragmentStoresAndAtomics",
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+        "missing_features=samplerAnisotropy,maxSamplerAnisotropy,VK_KHR_shader_float_controls,"
+        "shaderDenormPreserveFloat32,VK_EXT_fragment_shader_interlock,"
+        "fragmentShaderPixelInterlock,fragmentStoresAndAtomics,rgba8StorageImage"
+    };
+    static const char legacy[] =
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu";
+    static const char *const malformed[] = {"", ",samplerAnisotropy", "samplerAnisotropy,",
+                                           "samplerAnisotropy,,rgba8StorageImage", "none,samplerAnisotropy"};
+    for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        NkRenderPath path = nk_render_path_from_init(true, true, true, true, false);
+        char timed[512];
+        char formatted[512];
+        snprintf(timed, sizeof(timed), "%s t_ns=77\r\n", lines[i]);
+        CHECK(nk_render_path_event_parse(timed, &path), "read a device-feature render event");
+        CHECK(nk_render_path_event_format(&path, formatted, sizeof(formatted)) > 0 &&
+                  strcmp(formatted, lines[i]) == 0,
+              "missing features survive the status record and BOOT_EVENT round trip");
+        /* The real event writer must preserve the complete list and its timestamp. */
+        FILE *stream = tmpfile();
+        CHECK(stream != NULL, "create a render-event stream");
+        if (stream) {
+            clear_boot_event_path();
+            emit_boot_event(stream, 77u, "%s", formatted);
+            rewind(stream);
+            char emitted[512];
+            CHECK(fgets(emitted, sizeof(emitted), stream) != NULL &&
+                      strstr(emitted, "missing_features=") != NULL &&
+                      strstr(emitted, " t_ns=77\n") != NULL,
+                  "the runtime writer carries device features with the boot timestamp");
+            fclose(stream);
+        }
+        CHECK(nk_render_path_event_parse(legacy, &path) &&
+                  path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU &&
+                  nk_render_path_event_format(&path, formatted, sizeof(formatted)) > 0 &&
+                  strcmp(formatted, legacy) == 0,
+              "a legacy CPU record clears the preceding feature list and keeps its fallback");
+    }
+    {
+        NkRenderPath path = nk_render_path_from_init(true, true, true, true, true);
+        char formatted[512];
+        CHECK(nk_render_path_event_parse(
+                  "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                  "future_key=1 missing_features=futureFeature,samplerAnisotropy", &path) &&
+                  path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU &&
+                  nk_render_path_event_format(&path, formatted, sizeof(formatted)) > 0 &&
+                  strstr(formatted, "missing_features=samplerAnisotropy") != NULL,
+              "future feature names do not discard known features or the CPU fallback");
+        for (size_t i = 0u; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+            char line[512];
+            char after[512];
+            snprintf(line, sizeof(line), "%s missing_features=%s", legacy, malformed[i]);
+            CHECK(!nk_render_path_event_parse(line, &path) &&
+                      nk_render_path_event_format(&path, after, sizeof(after)) > 0 &&
+                      strcmp(after, formatted) == 0,
+                  "a malformed feature list leaves the previous status untouched");
+        }
+        char small[96];
+        CHECK(nk_render_path_event_format(&path, small, sizeof(small)) == 0 && small[0] == '\0',
+              "a record that fits only without its features is refused, not truncated");
+    }
+}
+
 static void test_render_fallback_event(void) {
     static const char *const names[NK_RENDER_EFFECT_COUNT] = {
         "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips",
@@ -1092,6 +1163,7 @@ int main(void) {
     test_size_format();
     test_boot_events();
     test_render_path();
+    test_render_missing_features();
     test_render_fallback_event();
     test_render_fallback_window();
     test_hex_helpers();

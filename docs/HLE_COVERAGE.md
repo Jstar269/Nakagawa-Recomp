@@ -24,9 +24,9 @@ Classes are listed strongest first. A path takes the first class whose source na
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 196 | 88 |
+| `ppsspp-derived` | 197 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 403 | 187 |
+| `synthetic` | 402 | 187 |
 | `unverified` | 62 | 22 |
 | total | 725 | 374 |
 
@@ -303,7 +303,7 @@ a title that translates none has generated code unchanged.
 | `0x4a9e5e29` | `sceUmdWaitDriveStatCB` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x4aa9ead6` | `__sceSasSetVoiceATRAC3` | audio | `unverified` | no recorded evidence |
 | `0x4ac57943` | `sceKernelRegisterExitCallback` | kernel_module | `synthetic` | HLE selftest dispatch |
-| `0x4aecd179` | `sceUtilityGamedataInstallUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x4aecd179` | `sceUtilityGamedataInstallUpdate` | utility | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x4b1b5e82` | `sceRtcCheckValid` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x4b85c861` | `sceUtilityOskUpdate` | utility | `synthetic` | HLE selftest dispatch |
 | `0x4c06e472` | `sceGeContinue` | ge | `hardware-measured` | PSP oracle PSP-GE-CONTROL-001 |

@@ -130,6 +130,21 @@ public class TitleActivity extends SDLActivity {
         System.exit(status);
     }
 
+    /**
+     * The orientations SDL may turn a title's window to: both landscapes, never portrait. SDL
+     * asks the activity for a rotation each time it creates a resizable window (the runtime's
+     * game window is one), and with no list of orientations it asks for every rotation, which
+     * would override the manifest's sensorLandscape and let a phone turned upright show the
+     * title's 480x272 picture sideways.
+     */
+    static final String LANDSCAPE_ORIENTATIONS = "LandscapeLeft LandscapeRight";
+
+    /** SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}. */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
+    }
+
     /** SDL3 always; a library the APK ships by name, while SDL dlopen()s a built one by path. */
     /** SDL's surface, without its accelerometer request on a device that has none. */
     @Override
