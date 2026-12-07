@@ -434,6 +434,15 @@ class AndroidAppContractTests(unittest.TestCase):
             text = manifest.read_text(encoding="utf-8")
             self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
 
+    def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
+        """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
+        Leanback launcher entry without one is an error. The entry was dropped until TV support
+        (#3897) adds the banner with it."""
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
+            text = manifest.read_text(encoding="utf-8")
+            if "android.intent.category.LEANBACK_LAUNCHER" in text:
+                self.assertTrue("android:banner=" in text, f"{manifest} has a TV launcher entry without a banner")
+
     def test_the_activities_have_no_title_bar(self) -> None:
         """The activities show only SDL's surface: the default theme's ActionBar put a separate
         "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
