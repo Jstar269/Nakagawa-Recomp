@@ -399,9 +399,10 @@ are done with it.
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
-In portable mode or with `--user-data-root`, the reset moves that whole folder aside, so it does so only when the
-folder holds nothing but Nakagawa's own files and folders. When it holds anything else, the reset names the entry,
-moves nothing and stops with `FACTORY_RESET_FOREIGN_ENTRY`: move your own files out first, then reset again.
+Factory reset requires separate config and data folders. In portable mode, with `--user-data-root`, or on Android,
+the data folder includes the config folder. Nakagawa cannot verify which files belong to it in that layout, so the
+reset stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the folder in place. On desktop, you can start with a
+fresh profile by closing the player and launching it with `--user-data-root` set to a new empty folder.
 
 ## Wine and Proton
 

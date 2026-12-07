@@ -2425,7 +2425,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             break;
         case PLAYER_UI_SETTINGS_REMOVE_TOOLS: player_app_remove_prerequisites(app); break;
         case PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET:
-            player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+            player_app_open_factory_reset(app);
             break;
         /* The event loop runs the reset: it owns the background jobs. */
         case PLAYER_UI_SETTINGS_FACTORY_RESET: app->request_factory_reset = true; break;

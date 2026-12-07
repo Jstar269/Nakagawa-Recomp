@@ -1324,7 +1324,7 @@
         "player"
       ]
     },
-    "FACTORY_RESET_FOREIGN_ENTRY": {
+    "FACTORY_RESET_UNVERIFIED_ROOT": {
       "stage": "host",
       "in": [
         "player"

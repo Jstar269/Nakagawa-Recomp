@@ -296,7 +296,7 @@ The **Where** column of each table names the places a code can appear:
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
-| `FACTORY_RESET_FOREIGN_ENTRY` | player | Factory reset found a file or folder Nakagawa did not create in a data folder given with `--user-data-root` (or portable mode), so nothing was moved. |
+| `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
 | `HASH_UNAVAILABLE` | player | A download's hash could not be computed. |
