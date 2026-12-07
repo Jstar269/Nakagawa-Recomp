@@ -3073,6 +3073,14 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertTrue(after.startswith(before), (before, after))
         self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
 
+    def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
+        refused = self.run_player("factory-reset", dedicated_data_root=True)
+        frames = refused["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["view"], "error")
+        self.assertEqual(frames[0]["error"], "FACTORY_RESET_UNVERIFIED_ROOT")
+        self.assertNotIn("Factory reset: moved", refused["stdout"])
+
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
         click = self.run_player("library", ("MOUSE_MOVE=794,257", "MOUSE_DOWN", "MOUSE_UP"))
         self.assert_next_ui_active(click["stdout"])

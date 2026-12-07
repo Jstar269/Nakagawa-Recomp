@@ -22,6 +22,7 @@
 #include "nk_font.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_data_migrate.h"
 #include "nk_shared_helpers.h"
 #include "nk_psp_container.h"
 #include "nk_psp_keystore.h"
@@ -8647,22 +8648,30 @@ static bool player_path_within(const char *path, const char *root) {
     return path[n] == '\0' || path[n] == '/' || path[n] == '\\';
 }
 
-/* #3742: a rooted layout can point at any writable folder. Names inside it do
-   not establish ownership, even when every name matches a player file or folder. */
-static bool player_factory_reset_split_layout(void) {
+static bool player_factory_reset_known_layout(void) {
     char data[NK_MAX_PATH];
     char config[NK_MAX_PATH];
-    return nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) &&
-           nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) &&
-           strcmp(data, "/") != 0 && strcmp(config, "/") != 0 &&
-           !player_path_within(config, data) && !player_path_within(data, config);
+    if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) ||
+        !nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) ||
+        strcmp(data, "/") == 0 || strcmp(config, "/") == 0) return false;
+    if (!player_path_within(config, data) && !player_path_within(data, config)) return true;
+    if (strcmp(data, config) != 0) return false;
+
+    /* Collocated legacy Linux XDG defaults still name a platform-derived Nakagawa
+       directory. An override, a portable root or Android cannot report that layout. */
+    NkUserDataLayout layout;
+    char real_data[NK_MAX_PATH];
+    return nk_platform_user_data_layout(&layout) && layout.old_in_use &&
+           strcmp(data, layout.old_layout.path[NK_PATH_DATA]) == 0 &&
+           strcmp(config, layout.old_layout.path[NK_PATH_CONFIG]) == 0 &&
+           nk_platform_dir_exists(data) && nk_platform_real_path(data, real_data, sizeof(real_data)) &&
+           strcmp(data, real_data) == 0;
 }
 
 static bool player_factory_reset_check_root(PlayerApp *app) {
-    if (player_factory_reset_split_layout()) return true;
-    player_app_set_error(app, "FACTORY_RESET_UNVERIFIED_ROOT", "Factory reset needs a separate data folder",
-                         "Factory reset requires separate config and data folders. Nakagawa cannot "
-                         "verify which files belong to it here. Nothing was moved.",
+    if (player_factory_reset_known_layout()) return true;
+    player_app_set_error(app, "FACTORY_RESET_UNVERIFIED_ROOT", "Factory reset can't verify this data folder",
+                         "Nakagawa cannot verify that it can safely move the folders in use here. Nothing was moved.",
                          "Back to settings", VIEW_SETTINGS);
     return false;
 }
@@ -8675,7 +8684,7 @@ void player_app_open_factory_reset(PlayerApp *app) {
 
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap) {
-    if (!player_factory_reset_split_layout()) return 0;
+    if (!player_factory_reset_known_layout()) return 0;
     static const NkPathType types[] = {
         NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
     };

@@ -7487,7 +7487,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
         } else if (strcmp(test_view, "updates") == 0) {
             player_app_set_view(app, VIEW_UPDATES);
         } else if (strcmp(test_view, "factory-reset") == 0) {
-            player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+            player_app_open_factory_reset(app);
         } else if (strcmp(test_view, "psp-fonts") == 0) {
             player_app_refresh_font_status(app);
             player_app_set_view(app, VIEW_PSP_FONTS);
