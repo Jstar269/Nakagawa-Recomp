@@ -310,12 +310,14 @@ add_executable(test_player_state
     src/player/iso_reader.c
     src/player/package_builder.c
     src/player/setup_staging.c
-    # The white-box seams (subtest 19b, the member-path and whole-backup tests) are compiled into
-    # this test's own copies of the two core files that hold them, as the Makefile's
-    # PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here first, so the static
-    # nakagawa_core never contributes its seam-free copies of these two objects.
+    # The white-box seams (subtest 19b, the member-path and whole-backup tests, the platform
+    # that cannot hand the stick lock to the title) are compiled into this test's own copies
+    # of the three core files that hold them, as the Makefile's PLAYER_STATE_TEST_BIN_CMD does.
+    # Their symbols resolve here first, so the static nakagawa_core never contributes its
+    # seam-free copies of these three objects.
     src/core/nk_title_manifest.c
     src/core/nk_zip.c
+    src/core/nk_launch.c
 )
 target_include_directories(test_player_state PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
