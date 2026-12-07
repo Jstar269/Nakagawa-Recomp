@@ -16045,10 +16045,18 @@ int sr_osk_input(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int 
 /* 1: the presenter draws the keyboard, so the field is answered by the real in-window overlay
  * (src/rt/osk_overlay.c) that the integration test drives through the HLE path. */
 static int s_osk_overlay_mode;
+/* 1: the host can show no keyboard at all (Linux or macOS with no SDL3 keyboard): the real seam
+ * (osk_text_entry.c, osk_win.c) answers SR_OSK_TEXT_UNAVAILABLE at once, leaving `out` alone. */
+static int s_osk_host_unavailable;
+static int s_osk_unavailable_polls;
 
 int sr_osk_text_entry_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap,
                            uint32_t input_type) {
     if (s_osk_overlay_mode) return sr_osk_overlay_poll(desc, initial, out, cap, input_type);
+    if (s_osk_host_unavailable) {
+        s_osk_unavailable_polls++;
+        return SR_OSK_TEXT_UNAVAILABLE;
+    }
     (void)desc;
     (void)initial;
     (void)input_type;
@@ -16079,6 +16087,8 @@ static void osk_person_reset(void) {
     s_osk_request_open = 0;
     s_osk_person_typing = 0;
     s_osk_native_answer = 1;
+    s_osk_host_unavailable = 0;
+    s_osk_unavailable_polls = 0;
 }
 
 #define OSK_PARAM_ADDR  0x09030000u
@@ -77383,6 +77393,75 @@ static int run_texdump_stop_child(const char *arg) {
         }
         fflush(stderr);
         return 0;   /* the run goes on: no stop ended it */
+    } else if (strcmp(route, "osk-unavailable") == 0 || strcmp(route, "osk-notice") == 0) {
+        /* #306: a host that can show no keyboard (osk-unavailable: nobody at a window;
+         * osk-notice: a person at a window that draws the message dialog). Two keyboards of two
+         * fields each run their whole lifecycle through the production NIDs, with the scheduler
+         * on; each reports what the guest saw. A stop ends the child before any report. */
+        const int window = strcmp(route, "osk-notice") == 0;
+        char events[MAX_PATH];
+        if (snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", colon + 1, route) >=
+            (int)sizeof(events))
+            return 96;
+        hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+        osk_env("SR_OSK_SCRIPT", NULL);
+        osk_env("SR_OSK_TEXT", NULL);
+        sr_hle_test_osk_slot_reset();
+        osk_person_reset();
+        s_osk_host_unavailable = 1;
+        s_test_dialog_host = window;
+        const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+        for (int k = 0; k < 2; k++) {
+            CpuState cpu;
+            char seq[64] = "";
+            size_t len = 0u;
+            uint32_t status = 0xffffffffu, last = 0xffffffffu;
+            int visible = 0, notice = 0;
+            osk_guest_build(2, 16u, 0u);
+            for (int f = 0; f < 2; f++)                    /* past the initial text: a sentinel */
+                for (uint32_t u = 4u; u < 16u; u++) MEM_W16(osk_out_addr(f) + u * 2u, 0x5a5au);
+            MEM_W32(OSK_PARAM_ADDR + 0x1cu, 0xdeadbeefu);
+            s_osk_unavailable_polls = 0;
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = OSK_PARAM_ADDR;
+            if (sr_syscall(&cpu, NID_OSK_INIT) != 0u) return 95;
+            for (int frame = 0; frame < 400 && status != 3u; frame++) {
+                if (window && visible == 150) {              /* the person closes the notice */
+                    s_osk_test_pulse = NK_PSP_BTN_CROSS_BIT;
+                    sr_ctrl_sample();
+                }
+                status = osk_poll(&cpu);
+                if (status == 2u) visible++;
+                if (sr_msgdialog_overlay_active() && view->len > 0 && view->text[0] == 'T') notice = 1;
+                if (status != last && len + 4u < sizeof(seq))
+                    len += (size_t)snprintf(seq + len, sizeof(seq) - len, "%s%u", len ? "," : "",
+                                            (unsigned)status);
+                last = status;
+            }
+            memset(&cpu, 0, sizeof(cpu));
+            const uint32_t down = sr_syscall(&cpu, NID_OSK_SHUTDOWN);
+            for (int frame = 0; frame < 2; frame++) {
+                status = osk_poll(&cpu);
+                if (len + 4u < sizeof(seq))
+                    len += (size_t)snprintf(seq + len, sizeof(seq) - len, ",%u", (unsigned)status);
+            }
+            static const uint16_t old[] = { 'o', 'l', 'd' };
+            fprintf(stderr,
+                    "OSK_ROUTE keyboard=%d statuses=%s shutdown=0x%08x visible_polls=%s "
+                    "fields=%u,%u common=0x%08x out=%s,%s tail=%04x,%04x host_polls=%d notice=%d\n",
+                    k, seq, (unsigned)down,
+                    window ? (visible > 150 ? "held" : "short") : (visible == 1 ? "1" : "many"),
+                    (unsigned)MEM_R32(OSK_FIELDS_ADDR + 0x2cu),
+                    (unsigned)MEM_R32(OSK_FIELDS_ADDR + 0x34u + 0x2cu),
+                    (unsigned)MEM_R32(OSK_PARAM_ADDR + 0x1cu),
+                    osk_guest_out_is(0, old, 3) ? "old" : "other",
+                    osk_guest_out_is(1, old, 3) ? "old" : "other",
+                    (unsigned)MEM_R16(osk_out_addr(0) + 8u), (unsigned)MEM_R16(osk_out_addr(1) + 8u),
+                    s_osk_unavailable_polls, notice);
+        }
+        s_test_dialog_host = 0;
+        fflush(stderr);
+        return 0;
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -77716,6 +77795,57 @@ static void test_gamedata_install_notice_in_window(void) {
     sr_msgdialog_overlay_abandon();
     s_test_dialog_host = 0;
     sr_hle_test_osk_slot_reset();
+}
+
+/* #306 (a regression against v0.0.3): on a host that can show no on-screen keyboard (Linux or
+ * macOS without the SDL3 keyboard), the keyboard used to stop the run (status 7). It now declines
+ * each field as a person's cancel does and the run goes on: the guest sees the normal status
+ * sequence, each field CANCELLED (1) with its own initial text and nothing written past it, the
+ * common result 0, and no text it did not have. Every declined field is named on stderr; a person
+ * at a window that draws the message dialog is told, and the keyboard waits for them. */
+static void test_osk_host_unavailable_declines(const char *self, const char *route) {
+    static char text[65536];
+    char root[MAX_PATH], events[MAX_PATH], logged[1024];
+    const int window = strcmp(route, "osk-notice") == 0;
+    if (!hle_scratch_root(root, sizeof(root)) ||
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+            (int)sizeof(events)) {
+        expect(0, "OSK host unavailable: the selftest knows its scratch root");
+        return;
+    }
+    remove(events);
+    const int status = run_end_child(self, root, route, text, sizeof(text));
+    logged[0] = '\0';
+    (void)run_end_read_file(events, logged, sizeof(logged));
+    expect(status == 0 && strstr(text, "OSK_HOST_UNAVAILABLE stopped the run") == NULL,
+           window ? "a keyboard the host cannot show, with a person at the window, does not stop "
+                    "the run"
+                  : "a keyboard the host cannot show does not stop the run (v0.0.3 went on)");
+    char want[512];
+    for (int k = 0; k < 2; k++) {
+        snprintf(want, sizeof(want),
+                 "OSK_ROUTE keyboard=%d statuses=1,2,3,4,0 shutdown=0x00000000 visible_polls=%s "
+                 "fields=1,1 common=0x00000000 out=old,old tail=5a5a,5a5a host_polls=2 notice=%d",
+                 k, window ? "held" : "1", window);
+        expect(strstr(text, want) != NULL,
+               window ? "with a person at the window the keyboard stays VISIBLE under the notice "
+                        "until they close it, then QUIT, FINISHED and NONE; each field CANCELLED "
+                        "with its initial text and nothing past it, the common result 0"
+                      : "the declined keyboard goes VISIBLE, QUIT on that poll, then FINISHED and "
+                        "NONE after ShutdownStart; each field CANCELLED (1, never CHANGED) with "
+                        "its initial text and nothing past it, the common result 0");
+    }
+    expect(count_occurrences(text, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a "
+                                   "live on-screen keyboard on this host; field ") == 4,
+           "every declined field is named on stderr (two fields, two keyboards)");
+    expect(count_occurrences(text, window ? "OSK_HOST_UNAVAILABLE: the window tells the person"
+                                          : "OSK_HOST_UNAVAILABLE: nobody at the window to tell, "
+                                            "no notice shown") == 2,
+           window ? "the window tells the person once per keyboard"
+                  : "with nobody at the window no notice is shown, and the log says so");
+    expect(strstr(logged, "phase=stop") == NULL,
+           "no stop event is written for a declined keyboard");
+    remove(events);
 }
 
 static void test_texdump_finished_by_run_stops(const char *self) {
@@ -78524,6 +78654,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
     test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata");
     test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata-update");
+    test_osk_host_unavailable_declines(argc > 0 ? argv[0] : NULL, "osk-unavailable");
+    test_osk_host_unavailable_declines(argc > 0 ? argv[0] : NULL, "osk-notice");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();
