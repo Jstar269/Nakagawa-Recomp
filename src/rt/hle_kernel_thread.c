@@ -283,37 +283,56 @@ static uint32_t h_RotateThreadReadyQueue(CpuState *s) {
  * - sceKernelTerminateDeleteThread has no interrupt check: it refuses thread 0 with ILLEGAL_THID,
  *   answers CAN_NOT_WAIT with dispatch disabled and SDK 3.08 or later, and otherwise stops and
  *   deletes the target.
- * Each answer is logged once per run. Two cells stay named stops. The handler runs on the
- * interrupted thread's own host coroutine, so that thread cannot be torn down from inside it:
+ * The first answer of each call from an interrupt handler, an error included, is logged with
+ * the import, the thread and the result (terminate_intr_answer); later ones are not. Two cells
+ * stay named stops. The handler runs on the interrupted thread's own host coroutine, so that
+ * thread cannot be torn down from inside it:
  * the scheduler refuses it (sched_terminate_thread answers ILLEGAL_CONTEXT for exactly that
  * target in interrupt context), and PPSSPP, which switches the thread off the CPU before a
  * handler runs, is no reference for it. TerminateDeleteThread with SDK 3.08 or later and
  * dispatch disabled stops too: the thread-context handlers do not model that check either. */
 #define TERMINATE_IN_INTERRUPT_MIN_SDK 0x03080000u
 static int s_terminate_intr_noted;
-static int s_terminate_intr_target_noted;
+static int s_terminate_intr_answer_noted[2];   /* [0] TerminateThread, [1] TerminateDeleteThread */
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_reset_terminate_intr_notes(void) {
+    s_terminate_intr_noted = 0;
+    s_terminate_intr_answer_noted[0] = s_terminate_intr_answer_noted[1] = 0;
+}
+#endif
+/* Every PPSSPP-derived answer of terminate_from_interrupt passes here, so the first one of
+ * each call is logged whichever it is (an error, a stop, a deletion), as the second-tier rule
+ * of docs/ARCHITECTURE.md requires. The named stops log themselves. */
+static uint32_t terminate_intr_answer(const char *import_name, uint32_t uid, int delete_after,
+                                      uint32_t result) {
+    int *noted = &s_terminate_intr_answer_noted[delete_after ? 1 : 0];
+    if (!*noted) {
+        *noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: %s of thread 0x%x from an "
+                        "interrupt handler answers 0x%08x%s; later answers of this call from an "
+                        "interrupt handler are not logged\n",
+                import_name, uid, result,
+                result != 0u ? "" : delete_after ? " (stopped and deleted)" : " (stopped)");
+    }
+    return result;
+}
 static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, int delete_after) {
-    if (uid == 0u) return SCE_KERNEL_ERROR_ILLEGAL_THID;
+    if (uid == 0u)
+        return terminate_intr_answer(import_name, uid, delete_after, SCE_KERNEL_ERROR_ILLEGAL_THID);
     if (delete_after && g_sdk_version >= TERMINATE_IN_INTERRUPT_MIN_SDK &&
         !sched_dispatch_enabled())
         return hle_unmodelled_stop(import_name, "of thread 0x%x from an interrupt handler with "
                                    "dispatch disabled is not modelled", uid);
-    if (!delete_after && sched_is_dormant(uid)) return SCE_KERNEL_ERROR_DORMANT;
+    if (!delete_after && sched_is_dormant(uid))
+        return terminate_intr_answer(import_name, uid, delete_after, SCE_KERNEL_ERROR_DORMANT);
     uint32_t result = sched_terminate_thread(uid);
     if (result == SCE_KERNEL_ERROR_ILLEGAL_CONTEXT)
         return hle_unmodelled_stop(import_name, "of thread 0x%x from the interrupt handler that "
                                    "interrupted it is not modelled", uid);
-    if (result != 0u) return result;
-    if (delete_after) result = sched_delete_thread(uid);
-    if (!s_terminate_intr_target_noted) {
-        s_terminate_intr_target_noted = 1;
-        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelTerminateThread "
-                        "(SDK before 3.08) and sceKernelTerminateDeleteThread from an interrupt "
-                        "handler stop (and delete) a thread the handler did not interrupt\n");
-    }
+    if (result == 0u && delete_after) result = sched_delete_thread(uid);
     /* No dispatch here: the interrupted thread resumes when the handler returns, and the
      * scheduler boundary after the episode picks any thread the termination readied. */
-    return result;
+    return terminate_intr_answer(import_name, uid, delete_after, result);
 }
 static uint32_t h_TerminateDeleteThread(CpuState *s) {
     if (sched_servicing_interrupts())

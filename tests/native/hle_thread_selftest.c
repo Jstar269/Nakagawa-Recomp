@@ -31010,6 +31010,62 @@ static void test_terminate_from_interrupt_handler(void) {
     g_sdk_version = saved_sdk;
 }
 
+/* ---- The first answer from an interrupt handler is logged, an error included ---------
+ * docs/ARCHITECTURE.md: a PPSSPP-derived (second-tier) answer logs its first use. In a run
+ * whose first TerminateThread from an interrupt handler (SDK 3.07) answers ILLEGAL_THID for
+ * thread 0, that answer is the logged one, naming the import and the result; the second, DORMANT
+ * for a stopped thread, logs nothing more; TerminateDeleteThread's first answer, ILLEGAL_THID
+ * too, logs its own line. No call here succeeds, so no success-path note can stand in.
+ * MUTANT: answer thread 0 before terminate_intr_answer -- the first capture holds no note. */
+extern void sr_hle_test_reset_terminate_intr_notes(void);
+static void test_terminate_from_interrupt_logs_first_error(void) {
+    const uint32_t saved_sdk = g_sdk_version;
+    char log[1024];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    TCB *self = wsv_begin();
+    const int self_idx = s_cur;
+    TCB *dormant = fixture_thread(0x1e7u, TH_DORMANT, 40);
+    dormant->started = 0;
+    g_sdk_version = 0x03070000u;
+    sr_hle_test_reset_terminate_intr_notes();
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    static const struct { uint32_t nid; int zero; uint32_t want; const char *note; } calls[] = {
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 1, 0x80020197u,
+          "PPSSPP-derived, not PSP-measured: sceKernelTerminateThread of thread 0x0 from an "
+          "interrupt handler answers 0x80020197" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0, 0x800201a2u, NULL },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 1, 0x80020197u,
+          "PPSSPP-derived, not PSP-measured: sceKernelTerminateDeleteThread of thread 0x0 from "
+          "an interrupt handler answers 0x80020197" },
+    };
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        char msg[256];
+        log[0] = '\0';
+        s_cur = -1;                     /* as deliver_vblank leaves it */
+        s_servicing_interrupts = 1;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t rc = b1_call(calls[i].nid, calls[i].zero ? 0u : dormant->uid, 0u, 0u, 0u);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        s_servicing_interrupts = 0;
+        s_cur = self_idx;
+        snprintf(msg, sizeof msg, "interrupt-context answer %u is 0x%08x (got 0x%08x)", (unsigned)i,
+                 calls[i].want, rc);
+        expect(rc == calls[i].want, msg);
+        snprintf(msg, sizeof msg, "interrupt-context answer %u %s", (unsigned)i,
+                 calls[i].note ? "is the first of its call and is logged with its result"
+                               : "repeats its call and logs nothing more");
+        expect(capturing && (calls[i].note ? strstr(log, calls[i].note) != NULL
+                                           : strstr(log, "PPSSPP-derived") == NULL),
+               msg);
+    }
+    expect(sr_hle_test_unmodelled_stops() == stops_before && dormant->state == TH_DORMANT &&
+               !dormant->deleted && self->state == TH_RUNNING,
+           "the error answers stop nothing by name and leave both threads as they were");
+    g_sdk_version = saved_sdk;
+    s_cur = -1;
+}
+
 /* ---- The thread an interrupt handler interrupted cannot be terminated from it -------
  * The handler runs on that thread's own host coroutine with s_cur at -1. Terminating or
  * deleting it there would destroy the running stack (v0.0.3 did), so every SDK version of
@@ -77819,6 +77875,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_hle_liveness_queue_full_empty();
     test_cancel_release_wake_results();
     test_terminate_from_interrupt_handler();
+    test_terminate_from_interrupt_logs_first_error();
     test_terminate_interrupted_thread_from_its_handler();
     test_terminate_delete_waiter_from_interrupt_leaves_nothing();
     test_sema_timed_wait_writes_time_left();
