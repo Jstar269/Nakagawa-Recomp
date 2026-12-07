@@ -8826,6 +8826,19 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
                                    "XABC01234", NULL);
     assert(strstr(app->last_error.message, "ad hoc wireless play") != NULL);
     assert(strstr(app->last_error.boundary_text, "unsupported-import-scenetadhocinit") != NULL);
+
+    /* #3741: the runtime's stop for a lost graphics device names the device, never a feature
+       the game needed, and still offers Restart game and a report. */
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "graphics-device-lost", 0u,
+                                   0, 9000u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.title, "Graphics device lost") == 0);
+    assert(strstr(app->last_error.message, "graphics device stopped working") != NULL);
+    assert(strstr(app->last_error.message, "can't run yet") == NULL);
+    assert(strstr(app->last_error.boundary_text, "graphics-device-lost") != NULL);
+    assert(strstr(app->last_error.boundary_text, "not supported yet") == NULL);
+    assert(strcmp(app->last_error.stop_boundary, "graphics-device-lost") == 0);
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
+    assert(player_error_offers_report(&app->last_error));
     free(app);
 }
 

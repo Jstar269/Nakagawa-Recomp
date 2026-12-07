@@ -342,6 +342,10 @@ int  sdl3vk_wait_image(void *vk_image);
  * armed for a refused present resolves as failed. A lost window surface is not terminal: it is
  * replaced (#360), and only a replacement that fails in the foreground is. */
 int  sdl3vk_renderer_terminal(void);
+/* Shows the person a system message box over the game's window (SDL_ShowSimpleMessageBox),
+ * which needs no Vulkan, so it still shows once the renderer is terminal (#3741). It waits
+ * until the person closes it. 1 when it was shown. */
+int  sdl3vk_show_error_box(const char *title, const char *message);
 
 /* A guest present's result when the presentation engine cannot take a frame now: every
  * swapchain image, or the present frame it would reuse, is still held by the display. The frame

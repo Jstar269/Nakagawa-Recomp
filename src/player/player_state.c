@@ -6589,7 +6589,20 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         "Anything since your last in-game save is lost; saves the game finished writing are kept.";
     const char *where = boundary && boundary[0] ? boundary : "an unnamed boundary";
     char message[512];
-    if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0) {
+    if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0 && boundary != NULL &&
+        strcmp(boundary, "graphics-device-lost") == 0) {
+        /* The runtime's renderer turned terminal (#3741, gui.c gui_renderer_lost_check): the
+           graphics device was lost, not a feature the game needed. */
+        snprintf(message, sizeof(message),
+                 "The graphics device stopped working while the game was running (the graphics "
+                 "driver may have reset), so the game was stopped. %s Press Restart game to "
+                 "play again.",
+                 progress);
+        player_app_set_error(app, code, "Graphics device lost", message,
+                             "Back to library", VIEW_LIBRARY);
+        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                 "Stopped at %s: the renderer could show no more frames.", where);
+    } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0) {
         if (boundary != NULL && strcmp(boundary, "target-not-executable") == 0 &&
             nk_disc_id_is_non_retail_key(disc_id)) {
             /* A homebrew program or unofficial disc jumped outside the code the analyzer found.

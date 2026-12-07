@@ -224,6 +224,15 @@ int sdl3vk_renderer_terminal(void) {
     return s_renderer_terminal;
 }
 
+int sdl3vk_show_error_box(const char *title, const char *message) {
+    if (!title || !message) return 0;
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message, s_win)) {
+        fprintf(stderr, "sdl3vk: the message box could not be shown: %s\n", SDL_GetError());
+        return 0;
+    }
+    return 1;
+}
+
 /* Prints a line ending "; the renderer is terminal" and records that the transition is named.
  * The step that failed (a fence wait, a swapchain rebuild) prints its own line with its
  * VkResult; present_common's exit prints one only when no step below it named the transition,
