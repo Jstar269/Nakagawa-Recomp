@@ -1502,9 +1502,11 @@ def android_package_manifest_problems(package_dir: Path) -> list[str]:
 def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _ET_DYN,
                    needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
                    undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = (),
-                   load_segment: bool = True, dynamic_segment: bool = True) -> Path:
+                   load_segment: bool = True, dynamic_segments: int = 1,
+                   dynamic_segment_at_strtab: bool = False) -> Path:
     """An ELF64 shared object with the given dynamic records, for the checker's cases: one PT_LOAD
-    over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves either out."""
+    over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves out the PT_LOAD, gives
+    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead."""
     strtab = bytearray(b"\0")
 
     def intern(text: str) -> int:
@@ -1517,7 +1519,7 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
         for name in names:
             symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
     dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
-    phnum = int(load_segment) + int(dynamic_segment)
+    phnum = int(load_segment) + dynamic_segments
     strtab_off = 64 + 56 * phnum
     dynsym_off = strtab_off + len(strtab)
     dynamic_off = dynsym_off + len(symbols)
@@ -1530,8 +1532,9 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
     program = b""
     if load_segment:
         program += struct.pack("<IIQQQQQQ", _PT_LOAD, 4, 0, 0, 0, file_size, file_size, 0x1000)
-    if dynamic_segment:
-        program += struct.pack("<IIQQQQQQ", _PT_DYNAMIC, 6, dynamic_off, dynamic_off, dynamic_off,
+    segment_off = strtab_off if dynamic_segment_at_strtab else dynamic_off
+    for _ in range(dynamic_segments):
+        program += struct.pack("<IIQQQQQQ", _PT_DYNAMIC, 6, segment_off, segment_off, segment_off,
                                len(dynamic), len(dynamic), 8)
     sections = bytes(64)
     sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
@@ -1576,7 +1579,18 @@ class AndroidTitleLibraryCheckTests(unittest.TestCase):
         # headers, so a library needs a PT_LOAD and its PT_DYNAMIC.
         self.assertEqual(self._problems(load_segment=False),
                          ["libgame.so: has no PT_LOAD segment, so the loader maps nothing"])
-        problems = self._problems(dynamic_segment=False)
+        problems = self._problems(dynamic_segments=0)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_second_pt_dynamic_segment_is_refused(self) -> None:
+        problems = self._problems(dynamic_segments=2)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_pt_dynamic_segment_away_from_the_dynamic_section_is_refused(self) -> None:
+        # The loader reads the dynamic records where PT_DYNAMIC points, not where .dynamic is.
+        problems = self._problems(dynamic_segment_at_strtab=True)
         self.assertEqual(len(problems), 1)
         self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
 
