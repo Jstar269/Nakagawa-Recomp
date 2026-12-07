@@ -399,6 +399,144 @@ static bool launch_store_writable_dir(const char *candidate, char *out_path,
     return true;
 }
 
+NkMemstickRootVerdict nk_launch_memstick_root_verdict(NkMemstickRootOrigin origin, bool resolved,
+                                                      NkVolumeKind kind, bool is_volume_root) {
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    if (!resolved) return named ? NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED : NK_MEMSTICK_ROOT_ALLOWED;
+    if (is_volume_root) return NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT;
+    if (!named) return NK_MEMSTICK_ROOT_ALLOWED;
+    switch (kind) {
+        case NK_VOLUME_FIXED:
+        case NK_VOLUME_NOT_CHECKED: return NK_MEMSTICK_ROOT_ALLOWED;
+        case NK_VOLUME_REMOVABLE:   return NK_MEMSTICK_ROOT_REFUSED_REMOVABLE;
+        case NK_VOLUME_REMOTE:      return NK_MEMSTICK_ROOT_REFUSED_REMOTE;
+        default:                    return NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME;
+    }
+}
+
+/* Cuts `path` back to its parent folder, in place. A root stays whole ("/", "C:\", "\\?\C:\"),
+ * a UNC or extended path ends at its share or drive, and a lone relative name becomes ".".
+ * False when there is no parent left to try. */
+static bool launch_cut_to_parent(char *path) {
+    const size_t length = strlen(path);
+    size_t end = length;
+    while (end > 1u && nk_platform_is_path_separator(path[end - 1u])) end--;
+    size_t cut = end;
+    while (cut > 0u && !nk_platform_is_path_separator(path[cut - 1u])) cut--;
+    if (cut == 0u) {
+        if ((end == 1u && path[0] == '.') || memchr(path, ':', end) != NULL) return false;
+        path[0] = '.';
+        path[1] = '\0';
+        return true;
+    }
+    size_t keep = cut - 1u;
+    while (keep > 0u && nk_platform_is_path_separator(path[keep - 1u])) keep--;
+    if (keep == 0u || path[keep - 1u] == ':') keep = cut;
+    if (keep >= length) return false;
+    path[keep] = '\0';
+    if (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1])) {
+        const char *rest = path + 2;
+        while (*rest && !nk_platform_is_path_separator(*rest)) rest++;
+        if (*rest == '\0') return false; /* "\\server", "\\?" or "\\": no folder */
+    }
+    return true;
+}
+
+static const char *launch_memstick_verdict_code(NkMemstickRootVerdict verdict) {
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:  return "VOLUME_ROOT";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:    return "REMOVABLE";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:       return "REMOTE";
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME: return "OTHER_VOLUME";
+        case NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED:   return "UNRESOLVED";
+        default:                                    return "ALLOWED";
+    }
+}
+
+/* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
+ * created or written through it (#3739). A candidate that does not exist yet is judged by its
+ * nearest existing folder, resolved through links, junctions and subst drives. On refusal
+ * last_error tells the user what to choose instead, a MEMSTICK_ROOT_REFUSED line goes to the
+ * log, and false is returned. */
+static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *candidate,
+                                         NkMemstickRootOrigin origin) {
+    char probe[NK_MAX_PATH * 2];
+    char resolved[NK_MAX_PATH * 2];
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    bool found = false;
+    bool is_candidate = true;
+    resolved[0] = '\0';
+    if (!nk_platform_absolute_path(candidate, probe, sizeof(probe))) {
+        size_t length = strlen(candidate);
+        if (length >= sizeof(probe)) length = 0u;
+        memcpy(probe, candidate, length);
+        probe[length] = '\0';
+    }
+    while (probe[0] != '\0') {
+        if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
+            found = true;
+            break;
+        }
+        if (!launch_cut_to_parent(probe)) break;
+        is_candidate = false;
+    }
+    /* A folder still to be made below an existing one is never a volume's top folder. */
+    const NkMemstickRootVerdict verdict = nk_launch_memstick_root_verdict(
+        origin, found, kind, found && is_candidate && is_root);
+    if (verdict == NK_MEMSTICK_ROOT_ALLOWED) return true;
+
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    const char *what = named ? "SR_MEMSTICK names" : "The save folder Nakagawa chose for this game is";
+    const char *fix = named
+        ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+          "this computer's own disk, such as a new folder in your Documents."
+        : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
+          "own on this computer's own disk and start the game again.";
+    const char *where = "";
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:
+            where = "the top folder of a whole drive or volume, not a folder of its own";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:
+            where = "a folder on a removable drive: a USB stick, or a card such as a PSP Memory "
+                    "Stick or an SD card. Nakagawa never uses a real card as its emulated Memory "
+                    "Stick";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:
+            where = "a folder on a network drive or share. Nakagawa keeps its emulated Memory "
+                    "Stick on this computer";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME:
+            where = "a folder on a drive that is not this computer's own disk (a CD or DVD "
+                    "drive, or a drive whose type Windows could not tell)";
+            break;
+        default:
+            where = "a folder whose drive could not be checked: no part of its path could be "
+                    "found";
+            break;
+    }
+    snprintf(session->last_error, sizeof(session->last_error),
+             "Emulated Memory Stick folder refused: %.600s. %s %s. %s",
+             candidate, what, where, fix);
+    fprintf(stderr, "[LAUNCH] MEMSTICK_ROOT_REFUSED reason=%s origin=%s path=%.600s "
+                    "resolved=%.600s\n",
+            launch_memstick_verdict_code(verdict), named ? "SR_MEMSTICK" : "derived",
+            candidate, found ? resolved : "(none)");
+    return false;
+}
+
+/* A Memory Stick root candidate inside Nakagawa's own folders: checked
+ * (NK_MEMSTICK_ROOT_DERIVED), then stored when it is writable. False only when the check
+ * refuses it, with last_error set; an unwritable candidate leaves memstick_root empty for the
+ * next one. */
+static bool launch_store_derived_memstick(NkLaunchSession *session, const char *candidate) {
+    if (!launch_memstick_root_allowed(session, candidate, NK_MEMSTICK_ROOT_DERIVED)) return false;
+    (void)launch_store_writable_dir(candidate, session->memstick_root,
+                                    sizeof(session->memstick_root));
+    return true;
+}
+
 /* #366: nk_launch.c binds the shared contract's name sources onto the
  * validated catalog entry through GENERATED index macros only
  * (NK_LAUNCH_NAME_SOURCE_<SOURCE>_INDEX, emitted by title_catalog_codegen.py
@@ -1659,6 +1797,13 @@ NkResult nk_launch_prepare_session_with_declarations(
                 nk_title_catalog_snapshot_release(&title_snapshot);
                 return NK_ERROR_IO;
             }
+            /* A real card, a network share or a drive's top folder is refused before any
+               folder or probe file is made there (#3739). */
+            if (forced_state > 0 &&
+                !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
                                            sizeof(session->memstick_root))) {
@@ -1675,8 +1820,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(game->prepared_root, "memstick",
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     }
     if (!session->package_launch && session->memstick_root[0] == 0 &&
@@ -1684,8 +1831,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(session->working_directory, entry->memory_stick_root,
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     }
     if (session->memstick_root[0] == 0) {
@@ -1695,8 +1844,10 @@ NkResult nk_launch_prepare_session_with_declarations(
                              : (session->title_id[0] ? session->title_id : "unidentified");
             char cand_ms[NK_MAX_PATH * 2];
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
-                (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                                sizeof(session->memstick_root));
+                if (!launch_store_derived_memstick(session, cand_ms)) {
+                    nk_title_catalog_snapshot_release(&title_snapshot);
+                    return NK_ERROR_IO;
+                }
             }
         }
     }
