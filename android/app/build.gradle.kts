@@ -146,6 +146,12 @@ val demoPackages: List<DemoPackage> = (findProperty("nk.demos") as String?)?.let
 val demos: File? = (findProperty("nk.demos") as String?)?.let { File(it) }
 val nativeTargets: List<String> =
     listOf("nakagawa_player", "SDL3-shared", "SDL3_ttf-shared") + titles.map { "nk_title_${it.id}" }
+// NK_ANDROID_TITLES for CMakeLists.txt: one <title-id>=<code-name>=<package-dir> entry per title,
+// as a CMake list; empty without nk.titles. Joined here, outside the cmake { } block, so the call
+// has no DSL receiver around it.
+val nativeTitleEntries: String = titles.joinToString(";") {
+    "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}"
+}
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
     require(File(dir, "toolchain-manifest.json").isFile) {
@@ -237,9 +243,7 @@ android {
             cmake {
                 arguments += listOf(
                     "-DNK_ANDROID_DEPS_DIR=$depsDir",
-                    "-DNK_ANDROID_TITLES=" + titles.joinToString(";") {
-                        "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}"
-                    },
+                    "-DNK_ANDROID_TITLES=$nativeTitleEntries",
                     // SDL3's HID layer and HarfBuzz are C++; each library links the static
                     // runtime, and no C++ type crosses a library boundary.
                     "-DANDROID_STL=c++_static",

@@ -155,6 +155,24 @@ Generation adds to an existing file, so the second host adds only what it alone 
 the diff: every changed entry should belong to a dependency the change moved. Never commit a
 `lenient` or `off` verification mode, or a `trusted-artifacts` rule.
 
+### Android Studio's native model
+
+Android Studio opens `android/` as the project, and its Gradle sync configures
+`android/app/CMakeLists.txt` with the properties it is given, usually none. `NK_ANDROID_TITLES` is
+then empty, so no `nk_title_<id>` target exists. `android/app/src/main/cpp/nk_android_title.c` is
+compiled only for those targets (the loop over `NK_ANDROID_TITLES`) and by the Makefile for
+`NK_TARGET=android`, so after such a sync the IDE has no compile command for it. It then reports
+the file's headers, the C library's included, as not found, and the `getenv` call as an integer
+converted to a pointer, because `getenv` has no declaration without `<stdlib.h>`. These are not
+build errors.
+
+The launcher's native code (`libmain.so`, the `nakagawa_player` target) is compiled from the
+repository's `src/` folder, outside `android/`. Android Studio reports
+`LauncherActivity.nativeImportEnvironment` as a JNI function it cannot resolve, saying it found
+no C or C++ source files in the project. The function is
+`Java_io_github_jstar269_nakagawa_LauncherActivity_nativeImportEnvironment` in
+`src/core/nk_platform_posix.c`, which `libmain.so` links through `nakagawa_core` and exports.
+
 ### A title library from the package route
 
 The Makefile builds a title for Android when `NK_TARGET=android`. The compile goal then links
