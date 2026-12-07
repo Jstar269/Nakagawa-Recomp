@@ -1334,12 +1334,14 @@ int sr_replay_osk_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out
         s_osk_live = 1; /* used up: the person answers from here */
     }
     const int answer = live(desc, initial, out, cap, input_type);
-    /* Host failure is not a guest answer and must never be serialized as CANCEL. */
-    if (!recording() || answer == SR_OSK_TEXT_UNAVAILABLE) return answer;
+    if (!recording()) return answer;
     if (answer == SR_OSK_TEXT_PENDING) {
         s_osk_pending++;
         return answer;
     }
+    /* A host that cannot show the keyboard declines the field, and the guest is told it was
+     * cancelled (hle_utility.c, osk_decline_field): that is the answer the recording keeps, so a
+     * replay serves the same cancel. The caller still gets SR_OSK_TEXT_UNAVAILABLE, to name it. */
     record_answer(s_osk_request, s_osk_pending, answer == 1 ? ANSW_OK : ANSW_CANCEL, out, cap);
     s_osk_request++;
     s_osk_pending = 0;

@@ -36,10 +36,12 @@ Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the ga
   from a local folder as they are and decrypts nothing. The project
   doesn't include, share or upload them. Connect your PSP by USB as [Copying the fonts from your PSP](SETUP.md#copying-the-fonts-from-your-psp)
   describes and choose **GET FONTS FROM MY PSP** in **Settings > PSP FONTS**, or
-  copy them to a folder and run `python tools/nk_cli.py fonts import <folder>`.
-  If two files cover the same slot, pick one with `--choose <slot>=<file>`
-  (slots: `japanese`, `latin`, `korean`). Check the result with
-  `python tools/nk_cli.py fonts status`. Without them, Nakagawa uses open
+  copy them to a folder and choose **CHOOSE FONT FILES** there. From a source
+  checkout, `python tools/nk_cli.py fonts import <folder>` does the same; the
+  release ZIP has no `python` on `PATH`, so use the Settings page there.
+  If two files cover the same slot, the command takes `--choose <slot>=<file>`
+  (slots: `japanese`, `latin`, `korean`), and
+  `python tools/nk_cli.py fonts status` shows the result. Without them, Nakagawa uses open
   replacement fonts that the project builds with its own converter
   (`tools/ttf2pgf.py`, [#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)).
 
@@ -511,7 +513,7 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). |
+| `bringup <iso> --work-dir DIR --report FILE [--decrypt-with-disc-check] [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). With `--decrypt-with-disc-check`, it first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli). |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary
