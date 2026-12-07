@@ -5796,6 +5796,177 @@ static void test_launch_allows_windows_device_names_on_posix(const char *root1,
 }
 #endif
 
+/* #3739: which Memory Stick roots a launch may use. A volume's top folder is refused from any
+ * origin; an explicit SR_MEMSTICK is refused on a removable, network or other volume and when it
+ * cannot be resolved; Nakagawa's own derived folders stay usable on any volume, so a portable
+ * copy run from a USB stick keeps its saves. */
+static void test_memstick_root_verdict_table(void) {
+    printf("[LAUNCH_TEST] Memory Stick root verdicts\n");
+    fflush(stdout);
+    static const struct {
+        NkMemstickRootOrigin origin;
+        bool resolved;
+        NkVolumeKind kind;
+        bool is_root;
+        NkMemstickRootVerdict expected;
+        const char *label;
+    } cases[] = {
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_FIXED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "SR_MEMSTICK: a folder on this computer's disk" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOVABLE, false,
+          NK_MEMSTICK_ROOT_REFUSED_REMOVABLE, "SR_MEMSTICK: a folder on a card or USB stick" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOTE, false,
+          NK_MEMSTICK_ROOT_REFUSED_REMOTE, "SR_MEMSTICK: a folder on a network share" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_OTHER, false,
+          NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME, "SR_MEMSTICK: a CD or an unknown drive" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_FIXED, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK: a fixed drive's top folder" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOVABLE, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK: a card's top folder" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_NOT_CHECKED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "SR_MEMSTICK on POSIX: a folder below a mount point" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_NOT_CHECKED, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK on POSIX: / or a mount point" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, false, NK_VOLUME_FIXED, false,
+          NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED, "SR_MEMSTICK: nothing on the path resolves" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_FIXED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: the per-user data folder" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOVABLE, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: a portable copy run from a USB stick" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOTE, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: a data folder on a network share" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOVABLE, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "default: a derived folder that is a drive root" },
+        { NK_MEMSTICK_ROOT_DERIVED, false, NK_VOLUME_OTHER, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: the writability check decides an unresolved derived folder" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        NkMemstickRootVerdict actual = nk_launch_memstick_root_verdict(
+            cases[i].origin, cases[i].resolved, cases[i].kind, cases[i].is_root);
+        if (actual != cases[i].expected) {
+            printf("[LAUNCH_TEST] verdict %zu (%s): expected %d, got %d\n", i, cases[i].label,
+                   (int)cases[i].expected, (int)actual);
+        }
+        assert(actual == cases[i].expected);
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The drive types GetDriveTypeW reports, as the drive scan reads them. */
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_FIXED) == NK_VOLUME_FIXED);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_RAMDISK) == NK_VOLUME_FIXED);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_REMOVABLE) == NK_VOLUME_REMOVABLE);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_REMOTE) == NK_VOLUME_REMOTE);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_CDROM) == NK_VOLUME_OTHER);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_UNKNOWN) == NK_VOLUME_OTHER);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_NO_ROOT_DIR) == NK_VOLUME_OTHER);
+#endif
+}
+
+/* Removes a folder link made by make_folder_link as itself, never what it leads to. */
+static void remove_folder_link(const char *link_path) {
+#if defined(_WIN32) || defined(_WIN64)
+    assert(test_rmdir(link_path) == 0);
+#else
+    assert(unlink(link_path) == 0);
+#endif
+}
+
+/* #3739 on the launch path: an SR_MEMSTICK that is, or links to, the top folder of the fixture's
+ * own drive is refused by name before any folder or probe file is made through it, and a link to
+ * an ordinary folder is judged by where it leads. A removable or network drive cannot be made by
+ * a test; the verdict table above covers those kinds, and this leg shows the kind and the top
+ * folder are read from the link's target, not from the link. */
+static void test_memstick_root_guard(const char *root1, const char *good_iso) {
+    printf("[LAUNCH_TEST] Memory Stick root guard on the launch path\n");
+    fflush(stdout);
+    char sep = nk_platform_path_separator();
+    NkGameEntry game;
+    static NkLaunchSession session;
+    make_game(&game, good_iso);
+    char absolute_root[NK_MAX_PATH];
+    assert(nk_platform_absolute_path(root1, absolute_root, sizeof(absolute_root)));
+
+    /* The top folder of the fixture's volume, as the host spells it. */
+    char volume_top[NK_MAX_PATH];
+#if defined(_WIN32) || defined(_WIN64)
+    if (!(absolute_root[1] == ':' && (absolute_root[2] == '\\' || absolute_root[2] == '/'))) {
+        printf("[LAUNCH_TEST] NOT_RUN: the fixture is not on a drive letter (%s)\n",
+               absolute_root);
+        s_link_legs_not_run++;
+        return;
+    }
+    snprintf(volume_top, sizeof(volume_top), "%c:\\", absolute_root[0]);
+#else
+    snprintf(volume_top, sizeof(volume_top), "/");
+#endif
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    char resolved[NK_MAX_PATH * 2];
+    assert(nk_platform_volume_info(volume_top, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(is_root);
+    assert(nk_platform_volume_info(absolute_root, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(!is_root);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(kind == NK_VOLUME_FIXED);
+#else
+    assert(kind == NK_VOLUME_NOT_CHECKED);
+#endif
+
+    /* The drive's top folder named directly is refused before a probe file is written. */
+    char probe[NK_MAX_PATH * 2];
+    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_IO);
+    printf("[LAUNCH_TEST] top folder refused: %s\n", session.last_error);
+    assert(strstr(session.last_error, "Emulated Memory Stick folder refused") != NULL);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+    assert(strstr(session.last_error, "Unset SR_MEMSTICK") != NULL);
+    assert(session.memstick_root[0] == '\0');
+#if defined(_WIN32) || defined(_WIN64)
+    /* Its extended-length spelling is the same folder. */
+    char extended_top[NK_MAX_PATH + 8];
+    prefix_path(extended_top, sizeof(extended_top), "\\\\?\\", volume_top);
+    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_IO);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+#endif
+
+    /* A link to the drive's top folder is followed: refused, and nothing is made through it. */
+    char top_link[NK_MAX_PATH + 32];
+    launch_join_path(top_link, sizeof(top_link), root1, sep, "stick-to-top");
+    if (!make_folder_link(top_link, volume_top)) {
+        printf("[LAUNCH_TEST] NOT_RUN: this host cannot make a folder link\n");
+        s_link_legs_not_run++;
+        return;
+    }
+    assert(nk_platform_volume_info(top_link, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(is_root);
+    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_IO);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+    assert(strstr(session.last_error, "stick-to-top") != NULL);
+    assert(session.memstick_root[0] == '\0');
+    launch_join_path(probe, sizeof(probe), top_link, sep, ".nk_write_probe");
+    assert(!nk_platform_file_exists(probe));
+    remove_folder_link(top_link);
+
+    /* A link to an ordinary folder on this computer's disk is judged by its target, and used. */
+    char target[NK_MAX_PATH + 32];
+    char folder_link[NK_MAX_PATH + 32];
+    launch_join_path(target, sizeof(target), root1, sep, "stick-target");
+    launch_join_path(folder_link, sizeof(folder_link), root1, sep, "stick-link");
+    assert(nk_platform_mkdir_p(target));
+    assert(make_folder_link(folder_link, target));
+    char target_real[NK_MAX_PATH * 2];
+    assert(nk_platform_real_path(target, target_real, sizeof(target_real)));
+    assert(nk_platform_volume_info(folder_link, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(!is_root);
+    assert(strcmp(resolved, target_real) == 0);
+    assert(prepare_with_memstick(&session, &game, root1, folder_link) == NK_OK);
+    assert(session.memstick_root[0] != '\0');
+    /* A folder still to be made below the link is judged by the link's target and made. */
+    char new_child[NK_MAX_PATH + 64];
+    launch_join_path(new_child, sizeof(new_child), folder_link, sep, "new-stick");
+    assert(prepare_with_memstick(&session, &game, root1, new_child) == NK_OK);
+    assert(nk_platform_dir_exists(session.memstick_root));
+    remove_folder_link(folder_link);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -5892,6 +6063,8 @@ int main(int argc, char **argv) {
 #else
     test_launch_allows_windows_device_names_on_posix(root1, iso_path);
 #endif
+    test_memstick_root_verdict_table();
+    test_memstick_root_guard(root1, iso_path);
 
     /* 2. A writable, title-specific memory stick root must be resolved.
      *
