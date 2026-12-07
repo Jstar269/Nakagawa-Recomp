@@ -1377,6 +1377,16 @@ struct PlayerApp {
     NkRenderPath render_path;
     char render_path_disc[MAX_DISC_ID_LEN];
     bool render_notice_hidden[NK_RENDER_FALLBACK_COUNT];
+    /* Missing device features appear on the page and trigger the library indicator.
+       Hide remembers each disc's dismissed features for this player session. */
+    char render_features_text[512];
+    char render_notice_with_features[1024];
+    char render_card_text[640];
+    struct {
+        char disc_id[MAX_DISC_ID_LEN];
+        uint32_t features;
+    } render_feature_dismissals[MAX_LIBRARY_GAMES];
+    int render_feature_dismissal_count;
     /* What the GPU renderer of the latest launch hands to the software renderer for long
        enough to slow the game, from its render_fallback boot events (#2151): one bit per
        NkRenderEffect, and the sentence that names them. Cleared by each launch. Hide on the
@@ -2391,9 +2401,13 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity);
 /* The notice for disc_id's page when the latest launch started this disc and its render_path
    event has been read: its start-up fallback, or else, while the GPU renderer draws, the
-   effects it hands to the software renderer (render_fallback events), unless hidden. */
+   effects it hands to the software renderer (render_fallback events), plus requested device
+   features that are missing, unless hidden. A CPU fallback does not suppress the feature list. */
 bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
                               const char **text);
+/* The same visible facts in short form for the library card; NULL unless this disc has a
+   notice. Package status stays separate. */
+const char *player_app_render_card_notice(const PlayerApp *app, const char *disc_id);
 /* Hide: the notice shown stays hidden for the rest of this player session. */
 void player_app_hide_render_notice(PlayerApp *app);
 

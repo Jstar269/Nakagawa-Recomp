@@ -16,6 +16,12 @@
  * as it is: the launcher and the player refuse that combination before a run starts, and the
  * runtime refuses it here for a run started by hand or by a tool.
  *
+ * Which cheats are on. The cheat file's _C lines say so (_C0 off, _C1 on), unless the player's
+ * Cheats panel saved choices for the game: then SR_CHEATS_CHOICES names that file and a cheat is
+ * on only when the choices name it (nk_cheats.h, "Saved choices"). The launcher exports the
+ * variable for every game it starts, empty when the game has no choices. A choices file that
+ * is named and cannot be read whole refuses every cheat by name: nothing is applied.
+ *
  * When they apply. sr_vblank_tick (hle_display.c) calls sr_cheats_vblank once per delivered
  * VBLANK, on the scheduler's thread, after that VBLANK's handlers have returned and its pad
  * sample is latched: no guest thread is running, so guest memory is written between two guest

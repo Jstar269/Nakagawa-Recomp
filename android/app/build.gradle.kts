@@ -161,14 +161,33 @@ val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
     commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", "-P", File(projectDir, "deps.cmake").path)
 }
 
+// The runtime's VFPU lookup tables. A Sync skips a missing source without an error, and a title
+// without its tables stops at its first transcendental VFPU instruction, so check them here.
+val vfpuTables = File(repoRoot, "assets/vfpu")
+require(File(vfpuTables, "PROVENANCE.json").isFile) {
+    "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
+}
+
 // The files the app unpacks on first start (LauncherActivity): the UI fonts, the launcher music's
-// track (#2207), the bundled Redump PSP list the disc check reads, and for each bundled title its
-// flat image and package description.
+// track (#2207), the bundled Redump PSP list the disc check reads, the runtime's VFPU lookup
+// tables (assets/vfpu, with their PROVENANCE.json), and for each bundled title its flat image and
+// package description.
 val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
+    // The licence texts below are read from the pinned checkout the native build compiles.
+    dependsOn(fetchNativeDeps)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK ships their
+    // licence texts, the same texts the pinned checkout holds. The fonts' own OFL texts sit beside them.
+    from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
+    // TitleActivity runs from the app files directory. The runtime loads these
+    // tables there, including when the PC-built library lives in a package.
+    from(vfpuTables) { into("app/assets/vfpu") }
     for (title in titles) {
         from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }
         from(File(title.dir, "package.json")) { into("app/titles/${title.id}") }

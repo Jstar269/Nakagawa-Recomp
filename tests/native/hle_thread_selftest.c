@@ -17624,6 +17624,10 @@ static void test_msg_dialog_in_window(void) {
     expect(view->yesno == 1 && view->cursor == 0 && view->error_mode == 0 && view->len == 17 &&
                view->text[0] == 'D' && view->text[16] == '?',
            "the window shows the title's message with Yes and No, the cursor on Yes");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 0x5a5a5a5au,
+           "Cross before the first message frame writes no answer");
+    sr_dialog_ui_drawn(1);
     int left_running = 0;
     for (int frame = 0; frame < 300; frame++)
         if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
@@ -17644,6 +17648,7 @@ static void test_msg_dialog_in_window(void) {
     /* 2. Default No puts the cursor on No, and Circle answers No. */
     msg_ui_block(0x2c4u, 0x110u, "Overwrite?");
     expect(msg_ui_open(&cpu) == 2u && view->cursor == 1, "options 0x110: the cursor starts on No");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
            "Circle answers a yes/no dialog No");
@@ -17652,7 +17657,9 @@ static void test_msg_dialog_in_window(void) {
     /* 3. Option 0x80 on a 708-byte block takes Circle away (PPSSPP-derived, not PSP-measured);
      * a 580-byte block does not carry the rule. */
     msg_ui_block(0x2c4u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the no-cancel V3 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
            "option 0x80 on a V3 block: Circle does not cancel the dialog");
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
@@ -17660,7 +17667,9 @@ static void test_msg_dialog_in_window(void) {
            "the person still answers it with Cross: Yes");
     sr_hle_test_osk_slot_reset();
     msg_ui_block(0x244u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the V2 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "option 0x80 on a V2 block is not that rule: Circle answers No");
     sr_hle_test_osk_slot_reset();
@@ -17744,6 +17753,7 @@ static void test_msg_dialog_in_window(void) {
     expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u &&
                sr_msgdialog_overlay_active() && !sr_savelist_overlay_active(),
            "a savedata InitStart is refused while the message dialog is open, which stays open");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "the person's answer to the first dialog is still taken after the refusals");
@@ -19170,7 +19180,8 @@ static void dialog_draw_fail_clear_pause(void) {
  * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
  * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
  * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
- * finishes on its following Updates (default button for a message dialog; CANCEL for a save list),
+ * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * CANCEL for a save list),
  * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
 static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_dialog_draw_fail";
@@ -19237,10 +19248,10 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     sr_hle_test_osk_slot_reset();
 
     /* Later message dialog in the same run answers at once even though host is still 1. */
-    msg_ui_block(0x2c4u, 0x110u, "Second question?");
+    msg_ui_block(0x2c4u, 0x10u, "Second question?");
     expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
-           "draw-fail: later message dialog answers at once without opening an overlay");
+           "draw-fail: later cancellable question returns No even if Yes is its default");
     sr_hle_test_osk_slot_reset();
 
     /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
@@ -19344,12 +19355,17 @@ static void dialog_render_drain_keys(void) {
 
 /* Fixed metrics keep the test independent of font files. Supply a real coverage
  * bitmap so the Vulkan backend has glyph quads to record. */
+static int s_msg_render_enqueue_return;
 static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
                                  NkUiGlyphBitmap *out) {
     static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
     (void)user;
     (void)font;
     (void)px;
+    if (s_msg_render_enqueue_return) {
+        s_msg_render_enqueue_return = 0;
+        dialog_render_key(SDLK_RETURN);
+    }
     if (glyph == ' ') return false;
     *out = (NkUiGlyphBitmap){
         .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
@@ -19363,6 +19379,69 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
                                                NkUiGlyphBitmap *out) {
     if (glyph != '?') return false;
     return dialog_render_raster(user, font, px, glyph, out);
+}
+
+/* Use the actual queue and present path, including input polled by the first present and
+ * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
+static int test_message_dialog_renderer(const char *which) {
+    static uint32_t pixels[480u * 272u];
+    const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
+    const int truncated = strcmp(which, "msg-truncated") == 0;
+    const int complete = strcmp(which, "msg-success") == 0;
+    if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
+    if (!sdl3vk_init("Synthetic message dialog")) {
+        fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x10u, truncated ? "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nHidden question?"
+                                           : "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
+           "renderer message: a default-Yes question opens");
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    s_msg_render_enqueue_return = complete;
+    expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    if (complete) {
+        expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
+        dialog_render_drain_keys();
+        expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
+                   msg_ui_pressed() == 0x5a5a5a5au,
+               "renderer message: keys queued before and during the first complete present are discarded");
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    } else {
+        gui_dialog_render_test_keys();
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer message: an unreadable question is abandoned");
+        expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer message: unreadable question releases the pad");
+    }
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == (complete ? 1u : 2u) &&
+               msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           complete ? "renderer message: a fresh Return after the full present answers Yes"
+                    : "renderer message: the unreadable question returns No like Circle");
+    sr_hle_test_osk_slot_reset();
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
 }
 
 /* Real SDL queue -> GUI -> Ace UI/Vulkan -> present_common -> utility Update.
@@ -47260,6 +47339,118 @@ static void test_display_static_scanout(void) {
     expect(s_test_gui_present_calls == presents, "writing a retired display buffer does not refresh it");
     s_test_gui_sample_pixel = 0;
     s_test_gui_on = 0;
+}
+
+/* An interrupt handler can change a single-buffered image and restore it at
+ * the next owed VBLANK. Both guest handler executions and both host pictures
+ * must survive even when the scheduler services the edges back to back. */
+static unsigned s_test_scanout_handler_calls;
+
+static void test_scanout_changing_handler(CpuState *cpu) {
+    const uint32_t pixel = ++s_test_scanout_handler_calls == 1 ? 0xffabcdefu : 0xff123456u;
+    MEM_W32(cpu->r[5], pixel);
+    cpu->r[2] = 0u;
+}
+
+extern unsigned sr_test_scanout_comparisons;
+
+static void test_display_static_scanout_clean_batch(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_interrupts_enabled = 1;
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: accept the original frame");
+    sr_test_scanout_comparisons = 0u;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 4u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_vbl_count == delivered + 4u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: deliver four edges and do not repeat a picture");
+    expect(sr_test_scanout_comparisons == 1u,
+           "stable batch scanout: clean observation reused after the first exact compare");
+    MEM_W32(vram, 0xff765432u);
+    s_pending_vblanks = 1u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_gui_present_calls == 2u,
+           "stable batch scanout: a guest write after one batch refreshes the next");
+    s_test_gui_on = 0;
+}
+
+static unsigned s_test_scanout_host_calls;
+
+static void test_scanout_host_writer(void) {
+    if (s_test_scanout_host_calls++ == 0u)
+        MEM_W32(0x04000000u, 0xff0c0b0au);
+}
+
+static void test_display_static_scanout_host_hook(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    s_interrupts_enabled = 1;
+    s_test_scanout_host_calls = 0;
+    MEM_W32(vram, 0xff010203u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff010203u,
+           "host hook scanout: accept the original picture");
+    sched_set_vblank_host(test_scanout_host_writer);
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    sched_set_vblank_host(NULL);
+    expect(s_test_scanout_host_calls == 2u && s_test_gui_present_calls == 2u &&
+               s_test_gui_first_pixel == 0xff0c0b0au,
+           "host hook scanout: write between two episodes refreshes the second picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+}
+
+static void test_display_static_scanout_transient_interrupt(void) {
+    const uint32_t vram = 0x04000000u;
+    const uint32_t entry = 0x08804140u;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(entry, test_scanout_changing_handler);
+    s_vbl_next_us = UINT64_MAX;
+    s_interrupts_enabled = 1;
+    s_test_scanout_handler_calls = 0;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    MEM_W32(vram, 0xff123456u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: the original picture was accepted");
+
+    CpuState cpu = {0};
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = entry;
+    cpu.r[7] = vram;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_REGISTER_SUBINTR) == 0u,
+           "transient scanout: register VBLANK handler");
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_ENABLE_SUBINTR) == 0u,
+           "transient scanout: enable VBLANK handler");
+    const unsigned long presents = s_test_gui_present_calls;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_scanout_handler_calls == 2u && s_vbl_count == delivered + 2u,
+           "transient scanout: both owed VBLANK episodes and handlers run");
+    expect(s_test_gui_present_calls == presents + 2u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: show the changed picture and then the restored picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+    sr_test_guest_fn_reset();
 }
 
 static void test_display_gpu_scanout_cpu_writes(void) {
@@ -75504,6 +75695,7 @@ static void test_callback_object_cells(void) {
  * VBLANKs through sr_vblank_tick. What it asserts is guest memory, the marker and the named
  * refusals. The disc ID and every address are made up; no game is involved. */
 #include "cheats.h"
+#include "../core/nk_cheats.h"
 #include <stdarg.h>
 
 #define CHEAT_BASE 0x08800000u
@@ -76331,6 +76523,100 @@ static void cheats_text_addf(char *text, size_t cap, size_t *used, const char *f
     if (wrote < 0) text[*used] = '\0';
     if (wrote < 0 || (size_t)wrote > room) expect(0, "cheats: the test's file text fits its buffer");
     *used += strlen(text + *used);
+}
+
+/* The Cheats panel's saved choices at the VBLANK seam (cheats.h, "Which cheats are on"): the
+ * launcher names the choices file in SR_CHEATS_CHOICES, and then a cheat is on only when the
+ * choices name it, whatever its _C line says. An empty value leaves the file's _C lines in
+ * charge, and a choices file that cannot be read whole refuses every cheat by name. */
+static void test_cheats_follow_the_panels_saved_choices(void) {
+    static const char text[] =
+        "_S TEST-00001\n"
+        "_C1 On in the file\n"
+        "_L 0x00000120 0x000000A1\n"
+        "_C0 Off in the file\n"
+        "_L 0x00000121 0x000000B2\n";
+    static const uint8_t chosen[2] = { 0u, 1u };   /* the panel turned the first off, the second on */
+    char path[MAX_PATH];
+    char choices_path[MAX_PATH + 16];
+    char choices[512];
+    char error[128];
+    NkCheatConfig config;
+    NkCheatSet *set;
+    SrCheatsStatus status;
+    FILE *f;
+    reset_fixture();
+    expect(cheats_file_write(path, sizeof(path), "choices", text), "cheat choices: the cheat file is written");
+    expect(snprintf(choices_path, sizeof(choices_path), "%s.choices", path) < (int)sizeof(choices_path),
+           "cheat choices: the choices file path fits");
+    memset(&config, 0, sizeof(config));
+    config.disc_id = "TEST-00001";
+    config.user_base = CHEAT_BASE;
+    config.user_end = CHEAT_BASE + 0x10000u;
+    set = nk_cheats_load(text, strlen(text), &config, NULL, error, sizeof(error));
+    expect(set != NULL && nk_cheats_choices_text(set, chosen, 2u, choices, sizeof(choices)) < sizeof(choices),
+           "cheat choices: the text the panel saves is made");
+    nk_cheats_free(set);
+
+    /* The launcher's export for a game with no saved choices: the file's _C lines decide. */
+    hle_test_setenv("SR_CHEATS_CHOICES", "");
+    cheats_start("1", path);
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0xA1u && MEM_R8(CHEAT_BASE + 0x121u) == 0u &&
+           cheats_marker_is("Cheats on: 1"),
+           "cheat choices: with none named, the cheat file's own _C lines decide");
+    sr_cheats_reset();
+    MEM_W8(CHEAT_BASE + 0x120u, 0u);
+
+    /* The panel's choices: the cheat the file has on is off, the one it has off is on. */
+    f = fopen(choices_path, "wb");
+    expect(f != NULL && fwrite(choices, 1u, strlen(choices), f) == strlen(choices) && fclose(f) == 0,
+           "cheat choices: the choices file is written");
+    hle_test_setenv("SR_CHEATS_CHOICES", choices_path);
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(status.applying && status.on == 1u && status.off == 1u && status.refused == 0u &&
+           cheats_marker_is("Cheats on: 1") && strstr(s_cheat_log, "saved choices say which cheats are on") != NULL,
+           "cheat choices: the start says the saved choices decide, and counts what they turn on");
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0xB2u,
+           "cheat choices: only the chosen cheat is applied, though the file's _C lines say the reverse");
+    sr_cheats_reset();
+    MEM_W8(CHEAT_BASE + 0x121u, 0u);
+
+    /* A choices text that is not one: every cheat is refused, by name, and nothing is written. */
+    f = fopen(choices_path, "wb");
+    expect(f != NULL && fputs("on 0123456789abcdef\n", f) >= 0 && fclose(f) == 0,
+           "cheat choices: a choices file without its header is written");
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(!status.applying && status.on == 0u && cheats_marker_is(NULL) &&
+           strstr(s_cheat_log, "the saved cheat choices do not start with") != NULL &&
+           strstr(s_cheat_log, "nothing is applied") != NULL,
+           "cheat choices: a choices file that is not one refuses every cheat by name");
+    cheats_tick(2);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0u,
+           "cheat choices: nothing is written while the choices cannot be read");
+    sr_cheats_reset();
+
+    /* A choices file that is named and is not there: the same, never the file's own _C lines. */
+    remove(choices_path);
+    cheats_start("1", path);
+    sr_cheats_status(&status);
+    expect(!status.applying && !status.file_opened && cheats_marker_is(NULL) &&
+           strstr(s_cheat_log, "refused: the saved cheat choices") != NULL &&
+           strstr(s_cheat_log, "cannot be read") != NULL,
+           "cheat choices: a named choices file that cannot be opened refuses every cheat by name");
+    cheats_tick(2);
+    expect(MEM_R8(CHEAT_BASE + 0x120u) == 0u && MEM_R8(CHEAT_BASE + 0x121u) == 0u,
+           "cheat choices: the file's own _C1 cheat is not applied in place of the choices");
+
+    /* With the switch off the choices file is never asked for. */
+    hle_test_setenv("SR_CHEATS_CHOICES", choices_path);
+    cheats_start("0", path);
+    expect(s_cheat_log[0] == '\0', "cheat choices: with cheats off the start says nothing about them");
+    hle_test_setenv("SR_CHEATS_CHOICES", NULL);
+    cheats_end(path);
 }
 
 static void test_cheats_bounds_and_late_code(void) {
@@ -77568,6 +77854,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_static_scanout_clean_batch();
+        test_display_static_scanout_host_hook();
+        test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -77584,7 +77873,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
     if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
-        const int result = test_dialog_renderer(argv[2]);
+        const int result = strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
+                                                          : test_dialog_renderer(argv[2]);
         free(g_mem_base);
         return result;
     }
@@ -78071,6 +78361,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_static_scanout_clean_batch();
+    test_display_static_scanout_host_hook();
+    test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
     test_display_narrow_stride_span();
     test_display_get_mode_span();
@@ -78365,6 +78658,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_cheats_stop_when_the_marker_stops_being_drawn();
     test_cheats_button_condition_reads_the_vblank_latch();
     test_cheats_bounds_and_late_code();
+    test_cheats_follow_the_panels_saved_choices();
     test_cheats_counts_at_exit_game(argc > 0 ? argv[0] : NULL);
     test_pad_vblank_deadline();
     test_pad_late_through_the_boundary();

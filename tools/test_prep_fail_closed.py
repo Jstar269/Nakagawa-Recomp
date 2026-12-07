@@ -404,6 +404,168 @@ class NativeStagingRouteTests(PreparationFailClosedCase):
              self.temp_dir / "release" / "bin" / PLAYER_EXECUTABLE],
         )
 
+    def test_concurrent_native_preparations_do_not_collide_on_build_record(self) -> None:
+        """Two native preparations of one title never write build.json at once (#3646).\n\n        The per-title lock makes the second one busy while the first replaces the\n        record; the writer still gives every call its own temporary name.\n        """
+        iso_file = self.temp_dir / "claphanz.iso"
+        _create_mock_iso(iso_file, disc_id=CLAPHANZ_ISO)
+        prepared = self.temp_dir / "user" / "games" / CLAPHANZ_ISO
+        prepared.mkdir(parents=True)
+
+        def stage(iso: Path, disc_id: str, progress) -> PreparationResult:
+            del iso, progress
+            return PreparationResult(success=True, disc_id=disc_id, prepared_root=prepared)
+
+        engine = self._native_engine(stage)
+        real_replace = os.replace
+        build_target = prepared / prep_engine.BUILD_RECORD_NAME
+        interleaved = False
+        second_results: list[PreparationResult] = []
+        seen_temps: list[Path] = []
+
+        def interleaving_replace(src, dst) -> None:
+            nonlocal interleaved
+            dst_path = Path(dst)
+            if dst_path == build_target:
+                seen_temps.append(Path(src))
+                if not interleaved:
+                    interleaved = True
+                    second_results.append(engine.prepare_game(iso_file))
+            real_replace(src, dst)
+
+        with mock.patch.object(prep_engine.os, "replace", side_effect=interleaving_replace):
+            first_result = engine.prepare_game(iso_file)
+
+        self.assertTrue(interleaved)
+        self.assertEqual(len(second_results), 1)
+        self.assertFalse(second_results[0].success)
+        self.assertEqual(second_results[0].error_code, "PREPARATION_BUSY")
+        self.assertTrue(first_result.success, first_result.error_message)
+        self.assertEqual(len(seen_temps), 1)
+        self.assertEqual(seen_temps[0].parent, prepared)
+        record = json.loads(build_target.read_text(encoding="utf-8"))
+        self.assertEqual(record, first_result.build)
+        self.assertEqual(list(prepared.glob("build.json*.tmp")), [])
+
+        # A failed replace removes its temporary file and never emits READY.
+        failure_events: list[ProgressEvent] = []
+        with mock.patch.object(
+            prep_engine.os, "replace", side_effect=OSError("synthetic replace failure")
+        ):
+            failed_result = engine.prepare_game(iso_file, on_progress=failure_events.append)
+
+        self.assertFalse(failed_result.success)
+        self.assertEqual(failed_result.error_code, "PREPARATION_FAILED")
+        self.assertNotIn("READY", [event.stage.value for event in failure_events])
+        self.assertEqual(failure_events[-1].stage.value, "FAILED")
+        self.assertEqual(list(prepared.glob("build.json*.tmp")), [])
+
+
+    def test_build_record_temporaries_are_unique_per_write(self) -> None:
+        """Two overlapping writers of one directory never share a temporary (#3646)."""
+        real_replace = os.replace
+        seen: list[Path] = []
+        nested = False
+
+        def nesting_replace(src, dst) -> None:
+            nonlocal nested
+            seen.append(Path(src))
+            if not nested:
+                nested = True
+                prep_engine._write_build_record(self.temp_dir, {"status": "inner"})
+            real_replace(src, dst)
+
+        with mock.patch.object(prep_engine.os, "replace", nesting_replace):
+            prep_engine._write_build_record(self.temp_dir, {"status": "outer"})
+
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(list(self.temp_dir.glob("build.json.*.tmp")), [])
+    def test_busy_title_lock_blocks_build_record_write_in_native_route(self) -> None:
+        """A held per-title lock makes the native route busy, not failed (#3646)."""
+        iso_file = self.temp_dir / "claphanz.iso"
+        _create_mock_iso(iso_file, disc_id=CLAPHANZ_ISO)
+        games_root = self.temp_dir / "games"
+        prepared = games_root / CLAPHANZ_ISO
+
+        def make_stager() -> _RecordingStager:
+            prepared.mkdir(parents=True, exist_ok=True)
+            return _RecordingStager(
+                PreparationResult(success=True, disc_id=CLAPHANZ_ISO, prepared_root=prepared)
+            )
+
+        games_root.mkdir(parents=True)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, pathlib;"
+                "sys.path.insert(0, sys.argv[1]);"
+                "from nk_core.prep_engine import _promotion_lock;"
+                "cm = _promotion_lock(pathlib.Path(sys.argv[2]), sys.argv[3]);"
+                "cm.__enter__();"
+                "print('locked', flush=True);"
+                "sys.stdin.readline()",
+                str(Path(__file__).resolve().parent),
+                str(games_root),
+                CLAPHANZ_ISO,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout is not None
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            events: list[ProgressEvent] = []
+            busy = self._native_engine(make_stager()).prepare_game(
+                iso_file, on_progress=events.append
+            )
+
+            self.assertFalse(busy.success)
+            self.assertEqual(busy.error_code, "PREPARATION_BUSY")
+            self.assertTrue(busy.error_message.endswith("Try again when it finishes."))
+            self.assertEqual(events[-1].stage.value, "FAILED")
+            self.assertEqual(list(prepared.glob("build.json*")), [])
+            self.assertEqual(list(games_root.glob(".staging_*")), [])
+
+            assert holder.stdin is not None
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.wait(timeout=30)
+
+            done = self._native_engine(make_stager()).prepare_game(iso_file)
+            self.assertTrue(done.success, done.error_message)
+            self.assertTrue((prepared / "build.json").is_file())
+            self.assertEqual(list(prepared.glob("build.json.*.tmp")), [])
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+            holder.wait(timeout=30)
+            for stream in (holder.stdin, holder.stdout):
+                if stream is not None:
+                    stream.close()
+
+    def test_build_record_is_synced_before_it_replaces_the_target(self) -> None:
+        calls: list[tuple[str, str]] = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def recording_fsync(fd: int) -> None:
+            calls.append(("fsync", ""))
+            real_fsync(fd)
+
+        def recording_replace(source, destination) -> None:
+            calls.append(("replace", Path(source).name))
+            real_replace(source, destination)
+
+        with mock.patch.object(prep_engine.os, "fsync", recording_fsync), mock.patch.object(
+            prep_engine.os, "replace", recording_replace
+        ):
+            prep_engine._write_build_record(self.temp_dir, {"status": "untracked"})
+
+        self.assertEqual([name for name, _ in calls], ["fsync", "replace"])
+        self.assertTrue(calls[1][1].startswith("build.json."))
+        self.assertTrue((self.temp_dir / "build.json").is_file())
 
 class PrepPreflightSideEffectTests(PreparationFailClosedCase):
     """Compatibility selection must never write beside the ISO."""
@@ -571,6 +733,120 @@ class TransactionHardeningTests(PreparationFailClosedCase):
         self.assertFalse(result.success)
         self.assertEqual(result.error_code, "PREPARATION_FAILED")
         self._assert_previous_install_intact(RAW_ISO, marker, manifest_bytes)
+
+    def test_concurrent_promotions_do_not_interleave_or_orphan_retired_install(self) -> None:
+        """Two preparations of one title must not interleave retire-and-promote (#3645)."""
+        self._seed_previous_install(RAW_ISO)
+        iso_file = self.temp_dir / "raw.iso"
+        _create_mock_iso(iso_file, disc_id=RAW_ISO)
+        engine = self._engine(claphanz=False)
+
+        original_rename = Path.rename
+        target_dir = self.dest_root / RAW_ISO
+        interleaved = False
+        second_results: list[PreparationResult] = []
+        second_events: list[ProgressEvent] = []
+
+        def interleaving_rename(path_self: Path, target: Path) -> Path:
+            nonlocal interleaved
+            moved = original_rename(path_self, target)
+            if (
+                not interleaved
+                and path_self == target_dir
+                and ".retired-" in Path(target).name
+            ):
+                interleaved = True
+                second_results.append(
+                    engine.prepare_game(
+                        iso_file,
+                        on_progress=second_events.append,
+                        destination_root=self.dest_root,
+                    )
+                )
+            return moved
+
+        with mock.patch.object(Path, "rename", interleaving_rename):
+            first_result = engine.prepare_game(
+                iso_file,
+                destination_root=self.dest_root,
+            )
+
+        self.assertTrue(interleaved)
+        self.assertEqual(len(second_results), 1)
+        self.assertTrue(first_result.success, first_result.error_message)
+        self.assertFalse(second_results[0].success)
+        self.assertEqual(second_results[0].error_code, "PREPARATION_BUSY")
+        self.assertNotIn("READY", [event.stage.value for event in second_events])
+        self.assertEqual(second_events[-1].stage.value, "FAILED")
+
+        manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["disc_id"], RAW_ISO)
+        self.assertEqual(manifest["iso_path"], str(iso_file.resolve()))
+        self.assertFalse((target_dir / "marker.bin").exists())
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
+        lock_file = self.dest_root / f".promote_{RAW_ISO}.lock"
+        self.assertTrue(lock_file.is_file())
+
+        # After the first promotion finishes, its OS lock is released so the
+        # retained lock file does not block a subsequent run.
+        third_result = engine.prepare_game(iso_file, destination_root=self.dest_root)
+        self.assertTrue(third_result.success, third_result.error_message)
+        self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
+        self.assertTrue(lock_file.is_file())
+
+    def test_lock_is_held_through_staging_to_target_rename(self) -> None:
+        """A second preparation started inside the final rename is busy (#3645)."""
+        self._seed_previous_install(RAW_ISO)
+        iso_file = self.temp_dir / "raw.iso"
+        _create_mock_iso(iso_file, disc_id=RAW_ISO)
+        engine = self._engine(claphanz=False)
+
+        original_rename = Path.rename
+        target_dir = self.dest_root / RAW_ISO
+        second_results: list[PreparationResult] = []
+
+        def interleaving_rename(path_self: Path, target: Path) -> Path:
+            if (
+                not second_results
+                and path_self.name.startswith(".staging_")
+                and Path(target) == target_dir
+            ):
+                second_results.append(
+                    engine.prepare_game(iso_file, destination_root=self.dest_root)
+                )
+            return original_rename(path_self, target)
+
+        with mock.patch.object(Path, "rename", interleaving_rename):
+            first_result = engine.prepare_game(iso_file, destination_root=self.dest_root)
+
+        self.assertEqual(len(second_results), 1)
+        self.assertTrue(first_result.success, first_result.error_message)
+        self.assertFalse(second_results[0].success)
+        self.assertEqual(second_results[0].error_code, "PREPARATION_BUSY")
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
+        self.assertFalse((target_dir / "marker.bin").exists())
+    def test_leftover_unlocked_promotion_lock_file_does_not_block_preparation(self) -> None:
+        """A leftover .promote_<disc_id>.lock file from a crashed run must not block (#3645)."""
+        self.dest_root.mkdir(parents=True, exist_ok=True)
+        stale_lock = self.dest_root / f".promote_{RAW_ISO}.lock"
+        stale_lock.write_bytes(b"\0")
+
+        iso_file = self.temp_dir / "raw.iso"
+        _create_mock_iso(iso_file, disc_id=RAW_ISO)
+
+        result = self._engine(claphanz=False).prepare_game(
+            iso_file,
+            destination_root=self.dest_root,
+        )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.disc_id, RAW_ISO)
+        self.assertIsNotNone(result.prepared_root)
+        self.assertTrue(stale_lock.is_file())
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
 
     def test_cso_preparation_uses_the_expanded_iso_for_identity_and_staging(self) -> None:
         from test_disc_expand import build_cso
