@@ -5851,6 +5851,46 @@ class GuestModuleElfRuleTests(unittest.TestCase):
         ]
         self.assertEqual(walked, ["PSP_GAME/USRDIR/X/M.PRX", "PSP_GAME/USRDIR/Y/M.PRX"])
 
+    def test_module_walk_refuses_a_module_root_naming_an_ancestors_extent(self) -> None:
+        # A module root whose extent is the disc root's or PSP_GAME's is a cycle at the root
+        # itself (#3425): it is refused before it is listed, by its own name.
+        for name, lba in (("the disc root's", 18), ("PSP_GAME's", 19)):
+            with self.subTest(extent=name):
+                iso = self.temp_dir / f"cyclic-module-root-{lba}.iso"
+                _write_directory_image(iso, 21, {
+                    18: [_dir_record(b"\0", 18, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                         _dir_record(b"PSP_GAME", 19, 2048, True)],
+                    19: [_dir_record(b"\0", 19, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                         _dir_record(b"SYSDIR", lba, 2048, True)],
+                })
+                with self.assertRaisesRegex(
+                    IsoInspectionError,
+                    "DISC_MODULE_TREE_INVALID: module directory PSP_GAME/SYSDIR could not be "
+                    r"listed safely: ISO directory extent is one of its ancestors' \(a cycle\)",
+                ):
+                    list(iso_inspect.walk_disc_module_entries(iso))
+
+    def test_module_walk_refuses_a_directory_naming_its_grandparents_extent(self) -> None:
+        # The cycle may close more than one level up: USRDIR/X/Y names USRDIR's own extent, so
+        # each queued child carries every ancestor's extent, its parent's included (#3425).
+        iso = self.temp_dir / "cyclic-module-grandparent.iso"
+        _write_directory_image(iso, 23, {
+            18: [_dir_record(b"\0", 18, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"PSP_GAME", 19, 2048, True)],
+            19: [_dir_record(b"\0", 19, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"USRDIR", 20, 2048, True)],
+            20: [_dir_record(b"\0", 20, 2048, True), _dir_record(b"\1", 19, 2048, True),
+                 _dir_record(b"X", 21, 2048, True)],
+            21: [_dir_record(b"\0", 21, 2048, True), _dir_record(b"\1", 20, 2048, True),
+                 _dir_record(b"Y", 20, 2048, True)],
+        })
+        with self.assertRaisesRegex(
+            IsoInspectionError,
+            "DISC_MODULE_TREE_INVALID: module directory PSP_GAME/USRDIR/X/Y could not be listed "
+            r"safely: ISO directory extent is one of its ancestors' \(a cycle\)",
+        ):
+            list(iso_inspect.walk_disc_module_entries(iso))
+
     def test_module_walk_reads_each_directory_from_one_open_iso_stream(self) -> None:
         iso = self.temp_dir / "single-stream-module-walk.iso"
         create_test_iso_with_module_tree(iso, {

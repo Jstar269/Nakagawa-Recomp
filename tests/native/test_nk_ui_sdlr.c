@@ -12,11 +12,13 @@
 
 #include "nk_ui.h"
 #include "nk_ui_draw.h"
+#include "nk_ui_image.h"
 #include "nk_ui_theme.h"
 #include "nk_ui_waves.h"
 #include "backend/nk_ui_sdlr.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef SR_SELFTEST_BUILD_ROOT
@@ -843,24 +845,57 @@ static int test_image_commands(void) {
 
 /* SDL's allocator, wrapped so a test can make every allocation of a page's size
    fail (a texture SDL cannot create) and then let them through again. Each call
-   goes to SDL's own functions, so memory allocated before the wrap frees alike. */
+   goes to SDL's own functions, so memory allocated before the wrap frees alike.
+
+   The wrap also refuses, always, any one allocation past OVERSIZE_ALLOCATION and
+   counts it, and main fails the test that asked by name. Nothing these tests draw
+   needs that much; a request past it is a draw handed to SDL bigger than its
+   target, like the 500,000,000 px box that asked SDL's software renderer for
+   128 GB (#3538). Refusing it here keeps such a request from ever reaching a host
+   whose kernel would commit it, where it was killed instead (exit 137). */
 #define LARGE_ALLOCATION ((size_t)1024u * 1024u)
+#define OVERSIZE_ALLOCATION ((size_t)256u * 1024u * 1024u)
 static bool g_fail_large_allocations;
+static size_t g_oversize_requests;
+static size_t g_oversize_largest;
 static SDL_malloc_func g_sdl_malloc;
 static SDL_calloc_func g_sdl_calloc;
 static SDL_realloc_func g_sdl_realloc;
 static SDL_free_func g_sdl_free;
 
+/* True (and counted) when one allocation of count x size bytes is past the ceiling. */
+static bool oversize(size_t count, size_t size) {
+    if (size != 0u && count > OVERSIZE_ALLOCATION / size) {
+        ++g_oversize_requests;
+        if (count > SIZE_MAX / size) {
+            g_oversize_largest = SIZE_MAX;
+        } else if (count * size > g_oversize_largest) {
+            g_oversize_largest = count * size;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void *SDLCALL test_malloc(size_t size) {
+    if (oversize(1u, size)) {
+        return NULL;
+    }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_malloc(size);
 }
 
 static void *SDLCALL test_calloc(size_t count, size_t size) {
+    if (oversize(count, size)) {
+        return NULL;
+    }
     return g_fail_large_allocations && size != 0u && count >= LARGE_ALLOCATION / size
         ? NULL : g_sdl_calloc(count, size);
 }
 
 static void *SDLCALL test_realloc(void *memory, size_t size) {
+    if (oversize(1u, size)) {
+        return NULL;
+    }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_realloc(memory, size);
 }
 
@@ -1066,7 +1101,11 @@ static int test_image_shrinks_per_axis(void) {
     /* An image drawn narrower than itself but far taller is shrunk across only:
        the texture is never taller than the image, so a tall box needs no texture
        past the renderer's limit. Box sides past INT_MAX / 5 compare without
-       overflowing and are drawn at the image's own size. */
+       overflowing and are drawn at the image's own size
+       (test_image_upload_size_arithmetic checks that size directly). The wide box
+       is cut to the target before SDL sees it: uncut, SDL's software renderer
+       asked for a 500,000,000 x 64 buffer, 128 GB, and the allocator wrap fails
+       this test by name (#3538). */
     static uint8_t big[64u * 64u * 4u];
     NkUiImage image = {64u, 64u, big, 0x5EED0101ull};
     Target target;
@@ -1135,6 +1174,342 @@ static int test_tall_waves_fit_the_renderer(void) {
     nk_ui_sdlr_get_stats(backend, &stats);
     CHECK(stats.waves_drawn == 1u, "the tall waves are drawn");
     CHECK(target_pixel(&target, 9, 9) == 0xFF0000FFu, "and so is what follows them");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+/* ---- draws bigger than the target (#3538) ---- */
+
+static int test_image_upload_size_arithmetic(void) {
+    /* The upload size, checked without a renderer. The box is measured in 64
+       bits: at 500,000,000 x 60 a 32-bit `box_w * 5` wraps negative, and the
+       60 px side, shrunk by less than a quarter, would be shrunk anyway. */
+    int w = 0;
+    int h = 0;
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 64, 64}, &w, &h) &&
+          w == 64 && h == 64, "an image drawn at its own size keeps it");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 24, 24}, &w, &h) &&
+          w == 24 && h == 24, "shrunk by more than a quarter, it takes the drawn size");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 60, 60}, &w, &h) &&
+          w == 64 && h == 64, "shrunk by less than a quarter, it keeps its own size");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 30, 40000}, &w, &h) &&
+          w == 30 && h == 64, "a narrow, very tall box shrinks it across only");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 500000000, 60}, &w, &h) &&
+          w == 64 && h == 64, "a side past INT_MAX / 5 compares without overflowing");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){INT_MIN, 0, INT_MAX, 60}, &w, &h) &&
+          w == 64 && h == 64, "so does a side spanning the whole int range");
+    CHECK(!nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){10, 0, 10, 64}, &w, &h) &&
+          !nk_ui_sdlr_image_upload_size(0u, 64u, (const int[4]){0, 0, 64, 64}, &w, &h) &&
+          !nk_ui_sdlr_image_upload_size(64u, 64u, NULL, &w, &h),
+          "an empty box, an empty image and no box are refused");
+    return 1;
+}
+
+/* The uncut SDL copy is the pixel reference for sizes SDL can scale safely.
+   Also check against bilinear sampling at each destination pixel center. */
+static double sample_channel(const uint8_t *pixels, int w, int h, double x, double y,
+                             int channel) {
+    x = fmin(fmax(x, 0.0), (double)(w - 1));
+    y = fmin(fmax(y, 0.0), (double)(h - 1));
+    int x0 = (int)x;
+    int y0 = (int)y;
+    int x1 = x0 + (x0 < w - 1);
+    int y1 = y0 + (y0 < h - 1);
+    const uint8_t *top = pixels + ((size_t)y0 * (size_t)w * 4u) + channel;
+    const uint8_t *bottom = pixels + ((size_t)y1 * (size_t)w * 4u) + channel;
+    double a = top[x0 * 4] + (x - x0) * (top[x1 * 4] - top[x0 * 4]);
+    double b = bottom[x0 * 4] + (x - x0) * (bottom[x1 * 4] - bottom[x0 * 4]);
+    return a + (y - y0) * (b - a);
+}
+
+static bool draw_uncut_image(SDL_Renderer *renderer, SDL_Texture *texture, const SDL_FRect *dst) {
+    const float x1 = dst->x + dst->w;
+    const float y1 = dst->y + dst->h;
+    const SDL_Vertex quad[4] = {
+        {{dst->x, dst->y}, {1, 1, 1, 1}, {0, 0}},
+        {{x1, dst->y},     {1, 1, 1, 1}, {1, 0}},
+        {{x1, y1},         {1, 1, 1, 1}, {1, 1}},
+        {{dst->x, y1},     {1, 1, 1, 1}, {0, 1}},
+    };
+    const int indices[6] = {0, 1, 2, 0, 2, 3};
+    return SDL_RenderGeometry(renderer, texture, quad, 4, indices, 6);
+}
+
+static int check_uncut_pixels(const char *name, int tw, int th, NkUiPixelRect box,
+                              int w, int h, const NkUiWavesCommand *waves) {
+    static uint8_t pixels[480u * 272u * 4u];
+    uint8_t reduced[64u * 64u * 4u];
+    const uint8_t *source = pixels;
+    const uint32_t black = 0x000000FFu;
+    NkUiImage image = {(uint32_t)w, (uint32_t)h, pixels, 0u};
+    NkUiDrawBuffer buffer = {0};
+    SDL_FRect dst = {(float)box.x0, (float)box.y0, (float)(box.x1 - box.x0),
+                     (float)(box.y1 - box.y0)};
+    Target actual;
+    Target reference;
+    NkUiSdlr *backend;
+    SDL_Texture *texture;
+    double error[2][3] = {{0}};
+    double max_error[2] = {0};
+    int max_delta = 0;
+    unsigned differing = 0;
+    unsigned drawn = 0;
+    if (waves != NULL) {
+        CHECK(nk_ui_waves_render_command(waves, image.width, image.height, pixels,
+                                         (size_t)w * 4u), "generate the uncut waves texture");
+    } else {
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                uint8_t *p = pixels + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+                p[0] = (uint8_t)(4 * (63 - abs(x % 126 - 63)));
+                p[1] = (uint8_t)(4 * (63 - abs(y % 126 - 63)));
+                p[2] = 92u;
+                p[3] = 255u;
+            }
+        }
+    }
+    CHECK(target_open(&actual, tw, th) && target_open(&reference, tw, th), "open software targets");
+    backend = nk_ui_sdlr_create(actual.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    if (waves != NULL) {
+        CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, waves, box, 1u), "queue waves");
+    } else {
+        CHECK(nk_ui_draw_add_image(&buffer, &image, box, 0xFFFFFFFFu, 1u), "queue an image");
+    }
+    target_clear(&actual, black);
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render through the public draw list");
+    if (waves == NULL) {
+        const int bounds[4] = {box.x0, box.y0, box.x1, box.y1};
+        CHECK(nk_ui_sdlr_image_upload_size(image.width, image.height, bounds, &w, &h),
+              "get the size of the source texture");
+        if (w != (int)image.width || h != (int)image.height) {
+            CHECK((size_t)w * (size_t)h * 4u <= sizeof(reduced) &&
+                  nk_ui_image_resample(&image, (uint32_t)w, (uint32_t)h, reduced),
+                  "area-average the shrinking axis for the reference");
+            source = reduced;
+        }
+    }
+    target_clear(&reference, black);
+    texture = SDL_CreateTexture(reference.renderer, SDL_PIXELFORMAT_RGBA32,
+                                SDL_TEXTUREACCESS_STATIC, w, h);
+    CHECK(texture != NULL && SDL_UpdateTexture(texture, NULL, source, w * 4) &&
+          SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) &&
+          SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND_PREMULTIPLIED),
+          "upload the reference texture");
+    CHECK(waves != NULL ? SDL_RenderTexture(reference.renderer, texture, NULL, &dst)
+                        : draw_uncut_image(reference.renderer, texture, &dst),
+          "render the uncut reference");
+    CHECK(SDL_FlushRenderer(actual.renderer) && SDL_FlushRenderer(reference.renderer),
+          "flush the software targets");
+    for (int y = 0; y < th; ++y) {
+        const uint8_t *a = (const uint8_t *)actual.surface->pixels + (size_t)y * actual.surface->pitch;
+        const uint8_t *b = (const uint8_t *)reference.surface->pixels + (size_t)y * reference.surface->pitch;
+        for (int x = 0; x < tw; ++x, a += 4, b += 4) {
+            differing += memcmp(a, b, 4u) != 0;
+            if (x < box.x0 || x >= box.x1 || y < box.y0 || y >= box.y1) {
+                continue;
+            }
+            ++drawn;
+            for (int c = 0; c < 3; ++c) {
+                int delta = abs(a[c] - b[c]);
+                double sx = (x + 0.5 - box.x0) * w / dst.w - 0.5;
+                double sy = (y + 0.5 - box.y0) * h / dst.h - 0.5;
+                double expected = sample_channel(source, w, h, sx, sy, c);
+                double ref_error = fabs(b[c] - expected);
+                double actual_error = fabs(a[c] - expected);
+                error[0][c] += ref_error;
+                error[1][c] += actual_error;
+                max_error[0] = fmax(max_error[0], ref_error);
+                max_error[1] = fmax(max_error[1], actual_error);
+                if (delta > max_delta) max_delta = delta;
+            }
+        }
+    }
+    printf("mapping %s: %u/%u pixels differ; mean error %.3f / %.3f %s; "
+           "max channel error %.3f / %.3f (uncut / public); max difference %d\n",
+           name, differing, drawn,
+           fmax(error[0][0], fmax(error[0][1], error[0][2])) / drawn / (waves ? 1.0 : 4.0),
+           fmax(error[1][0], fmax(error[1][1], error[1][2])) / drawn / (waves ? 1.0 : 4.0),
+           waves ? "channel levels" : "texels", max_error[0], max_error[1], max_delta);
+    SDL_DestroyTexture(texture);
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&reference);
+    target_close(&actual);
+    CHECK(differing == 0u, "every pixel matches the uncut draw, including the cropped edges");
+    return 1;
+}
+
+static int test_image_preserves_uncut_pixels(void) {
+    int ok = 1;
+    ok &= check_uncut_pixels("image control", 64, 64, (NkUiPixelRect){0, 0, 64, 64}, 64, 64, NULL);
+    ok &= check_uncut_pixels("image 64x64 A", 64, 64, (NkUiPixelRect){-37, -11, 101, 90}, 64, 64, NULL);
+    ok &= check_uncut_pixels("image 64x64 B", 64, 64, (NkUiPixelRect){-300, 10, 70, 50}, 64, 64, NULL);
+    ok &= check_uncut_pixels("image 61x47", 61, 47, (NkUiPixelRect){-50, -50, 111, 97}, 64, 64, NULL);
+    ok &= check_uncut_pixels("image 64x64 C", 64, 64, (NkUiPixelRect){-400, -333, 371, 440}, 64, 64, NULL);
+    ok &= check_uncut_pixels("backdrop 1280x720", 1280, 720, (NkUiPixelRect){0, -3, 1280, 722}, 480, 272, NULL);
+    ok &= check_uncut_pixels("backdrop 1366x768", 1366, 768, (NkUiPixelRect){0, -3, 1366, 771}, 480, 272, NULL);
+    return ok;
+}
+
+static int test_waves_preserve_uncut_pixels(void) {
+    NkUiWavePalette palette;
+    NkUiWavesCommand waves;
+    int ok = 1;
+    CHECK(nk_ui_waves_palette(0u, &palette), "base wave palette");
+    nk_ui_waves_command(37.0, 48.0f, 32.0f, &palette, &waves);
+    ok &= check_uncut_pixels("waves control", 48, 32, (NkUiPixelRect){0, 0, 48, 32}, 16, 10, &waves);
+    nk_ui_waves_command(37.0, 300.0f, 32.0f, &palette, &waves);
+    ok &= check_uncut_pixels("waves 48x32", 48, 32, (NkUiPixelRect){-100, 0, 200, 32}, 100, 10, &waves);
+    return ok;
+}
+
+static int test_oversized_image_is_cut_to_the_target(void) {
+    /* The first box exceeds the scaled-surface budget even though each side
+       fits SDL's scaler. The second spans the whole int range on one axis.
+       Sample every pixel, including the last column and row of an inset viewport. */
+    static const NkUiPixelRect boxes[] = {
+        {-16000, -17000, 17000, 16000},
+        {INT_MIN, -40000, INT_MAX, 40000},
+    };
+    static uint8_t pixels[64u * 64u * 4u];
+    NkUiImage image = {64u, 64u, pixels, 0x5EED0201ull};
+    const uint32_t black = 0x000000FFu;
+    const SDL_Rect view = {8, 7, 64, 47};
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer = {0};
+    unsigned mismatches = 0;
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            uint8_t *p = pixels + (y * 64 + x) * 4;
+            p[0] = (uint8_t)(4 * x);
+            p[1] = (uint8_t)(4 * y);
+            p[2] = 92u;
+            p[3] = 255u;
+        }
+    }
+    CHECK(target_open(&target, 80, 70), "open a software target");
+    CHECK(SDL_SetRenderViewport(target.renderer, &view), "inset the renderer's viewport");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    for (size_t i = 0; i < sizeof(boxes) / sizeof(boxes[0]); ++i) {
+        NkUiPixelRect box = boxes[i];
+        unsigned wrong = 0;
+        double max_error = 0.0;
+        nk_ui_draw_buffer_reset(&buffer);
+        CHECK(nk_ui_draw_add_image(&buffer, &image, box, 0xFFFFFFFFu, 2u),
+              "queue the oversized image");
+        target_clear(&target, black);
+        CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the oversized image");
+        for (int y = 0; y < target.surface->h; ++y) {
+            for (int x = 0; x < target.surface->w; ++x) {
+                uint32_t p = target_pixel(&target, x, y);
+                int vx = x - view.x;
+                int vy = y - view.y;
+                if (vx < 0 || vx >= view.w || vy < 0 || vy >= view.h) {
+                    wrong += p != black;
+                } else {
+                    double sx = (vx + 0.5 - box.x0) * 64.0 / ((double)box.x1 - box.x0) - 0.5;
+                    double sy = (vy + 0.5 - box.y0) * 64.0 / ((double)box.y1 - box.y0) - 0.5;
+                    double error = fmax(fabs((double)(p >> 24) - sx * 4.0),
+                                        fabs((double)((p >> 16) & 255u) - sy * 4.0));
+                    max_error = fmax(max_error, error);
+                    wrong += error > 0.5 || (p & 0xFFFFu) != 0x5CFFu;
+                }
+            }
+        }
+        printf("mapping oversized image %zu: %u/%d incorrect; max ramp error %.3f channel levels\n",
+               i + 1u, wrong, target.surface->w * target.surface->h, max_error);
+        mismatches += wrong;
+    }
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.images_drawn == 2u && stats.images_failed == 0u, "both images are drawn");
+    nk_ui_draw_buffer_reset(&buffer);
+    CHECK(nk_ui_draw_add_image(&buffer, &image, (NkUiPixelRect){100, 0, 500000000, 64}, 0xFFFFFFFFu,
+                               3u), "queue an oversized image entirely outside the viewport");
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the offscreen list");
+    {
+        NkUiSdlrStats after;
+        nk_ui_sdlr_get_stats(backend, &after);
+        CHECK(after.images_drawn == stats.images_drawn && after.image_uploads == stats.image_uploads &&
+              after.images_failed == 0u, "the offscreen image is neither drawn nor uploaded");
+    }
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    CHECK(mismatches == 0u, "every visible pixel matches the original mapping to the nearest byte");
+    return 1;
+}
+
+static int test_oversized_waves_are_cut_to_the_target(void) {
+    /* Waves in a box far longer than the target are cut to it like images.
+       Uncut, SDL's software renderer would first scale them into a
+       3 x 300,000,000 buffer, 3.6 GB (#3538). */
+    NkUiWavesCommand waves;
+    NkUiWavePalette palette;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(nk_ui_waves_palette(0u, &palette), "base wave palette");
+    nk_ui_waves_command(37.0, 3.0f, 300000000.0f, &palette, &waves);
+    CHECK(target_open(&target, 16, 16), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves,
+                                (NkUiPixelRect){0, 0, 3, 300000000}, 1u), "a very tall waves box");
+    CHECK(nk_ui_draw_add_rect(&buffer, (NkUiRect){8.0f, 8.0f, 4.0f, 4.0f}, 1.0f, 0.0f,
+                              0xFF0000FFu, 2u), "a rectangle after the waves");
+    target_clear(&target, 0x000000FFu);
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the tall waves");
+    CHECK(target_pixel(&target, 9, 9) == 0xFF0000FFu, "what follows them is drawn");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.waves_drawn == 1u, "the tall waves are drawn");
+    nk_ui_draw_buffer_reset(&buffer);
+    CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves,
+                                (NkUiPixelRect){0, 100, 3, 300000000}, 3u),
+          "a very tall waves box below the target");
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render it");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.waves_drawn == 1u, "nothing of it is on the target, so it is not drawn");
+    {
+        /* The viewport is less than a texel wide in each axis. It straddles
+           rows 10 and 11 of the pattern, where the ribbons change sharply. */
+        static uint8_t pixels[480u * 16u * 4u];
+        const NkUiPixelRect box = {0, -6812500, 300000000, 3187500};
+        unsigned wrong = 0;
+        double max_error = 0.0;
+        nk_ui_draw_buffer_reset(&buffer);
+        nk_ui_waves_command(37.0, 300000000.0f, 10000000.0f, &palette, &waves);
+        CHECK(nk_ui_waves_render_command(&waves, 480u, 16u, pixels, 480u * 4u),
+              "generate the uncropped waves pattern");
+        CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves, box, 4u),
+              "queue the oversized pattern");
+        target_clear(&target, 0x000000FFu);
+        CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the oversized pattern");
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                uint32_t p = target_pixel(&target, x, y);
+                double sx = (x + 0.5) * 480.0 / 300000000.0 - 0.5;
+                double sy = (y + 0.5 - box.y0) * 16.0 / 10000000.0 - 0.5;
+                double error = 0.0;
+                for (int c = 0; c < 3; ++c) {
+                    double want = sample_channel(pixels, 480, 16, sx, sy, c);
+                    error = fmax(error, fabs((double)((p >> (24 - c * 8)) & 255u) - want));
+                }
+                max_error = fmax(max_error, error);
+                wrong += error > 0.5 || (p & 255u) != 255u;
+            }
+        }
+        printf("mapping oversized waves: %u/256 incorrect; max error %.3f channel levels\n",
+               wrong, max_error);
+        CHECK(wrong == 0u, "the entire visible waves pattern matches bilinear sampling");
+    }
     nk_ui_draw_buffer_destroy(&buffer);
     nk_ui_sdlr_destroy(backend);
     target_close(&target);
@@ -1363,6 +1738,9 @@ int main(void) {
     if (!test_default_candidates_are_beside_the_executable_then_the_soname()) return 1;
     printf("PASS test_default_candidates_are_beside_the_executable_then_the_soname\n");
 #endif
+    /* Nor for the draw arithmetic. */
+    if (!test_image_upload_size_arithmetic()) return 1;
+    printf("PASS test_image_upload_size_arithmetic\n");
     g_ttf = nk_ui_ttf_create(NULL, 0);
     if (g_ttf == NULL) {
         printf("SKIP nk_ui_sdlr: SDL3_ttf is not usable here: %s\n", nk_ui_ttf_last_error());
@@ -1377,10 +1755,21 @@ int main(void) {
         nk_ui_ttf_destroy(g_ttf);
         return 1;
     }
+    /* A test that asked SDL for one allocation past the ceiling fails by name,
+       whatever it checked itself (see OVERSIZE_ALLOCATION). */
 #define RUN(test) \
     do { \
+        size_t oversize_before = g_oversize_requests; \
+        int ok; \
+        g_oversize_largest = 0u; \
+        ok = test(); \
         ++total; \
-        if (test()) { \
+        if (g_oversize_requests != oversize_before) { \
+            printf("FAIL %s: SDL was asked for %zu bytes in one allocation, past the %zu-byte " \
+                   "ceiling: a draw bigger than its target (#3538)\n", \
+                   #test, g_oversize_largest, OVERSIZE_ALLOCATION); \
+            ++g_failures; \
+        } else if (ok) { \
             ++passed; \
             printf("PASS %s\n", #test); \
         } \
@@ -1402,10 +1791,19 @@ int main(void) {
     RUN(test_shape_count_is_clamped);
     RUN(test_image_shrinks_per_axis);
     RUN(test_tall_waves_fit_the_renderer);
+    RUN(test_image_preserves_uncut_pixels);
+    RUN(test_waves_preserve_uncut_pixels);
+    RUN(test_oversized_image_is_cut_to_the_target);
+    RUN(test_oversized_waves_are_cut_to_the_target);
     RUN(test_unbalanced_scissor_end_is_malformed);
     RUN(test_geometry_failure_fails_the_render);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);
+    if (g_oversize_requests != 0u && g_failures == 0) {
+        printf("FAIL SDL was asked %zu time(s), outside any test, for one allocation past the "
+               "%zu-byte ceiling\n", g_oversize_requests, OVERSIZE_ALLOCATION);
+        ++g_failures;
+    }
     printf("nk_ui_sdlr: %d of %d tests passed\n", passed, total);
     return g_failures == 0 && passed == total ? 0 : 1;
 }

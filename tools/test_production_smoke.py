@@ -1973,9 +1973,17 @@ class TestPresenterContract(unittest.TestCase):
         self.assertLess(present.index("wide_compose(t, fbaddr"), present.index("sdl3vk_present_image_ex("))
         self.assertLess(present.index("sdl3vk_present_image_ex("), present.index("ge_wide_shown(fbaddr)"))
         self.assertIn("    if (pr == -1) return GEGPU_PRESENT_TARGET_FAILED;\n    return pr;\n}", present)
-        # Only the two intended returns carry the code: the unprepared target and the failed present.
-        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 2)
+        # Only the three intended returns carry the code: the unprepared target, the failed present,
+        # and a display buffer near the end of VRAM whose GPU-valid target could not be written back
+        # (#3693). That buffer is presented by the CPU from guest VRAM, so a failed write-back leaves
+        # the newest pixels only in the image: the gui.c branch above then declines the frame, since
+        # its guest sync refuses rows past the end of VRAM (coherence case near-end-present).
+        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 3)
         self.assertIn("if (!target_prepare_present(t)) return GEGPU_PRESENT_TARGET_FAILED;", present)
+        self.assertIn(
+            "if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;",
+            present,
+        )
         self.assertIn("if (!is_vram(fbaddr)) { s_cnt_present_cpu++; return GEGPU_PRESENT_NOT_RESIDENT; }", present)
         # The GE selftest drives the present-failure path through the existing fault seam.
         selftest = (root / "gpu_sdl3vk" / "ge_gpu_selftest.inc").read_text(encoding="utf-8")
@@ -3281,6 +3289,8 @@ class TestSanitizedBringup(unittest.TestCase):
         native_stager=None,
         package_build=None,
         data_root: Path | None = None,
+        decrypt_with_disc_check: bool = False,
+        printed: list[str] | None = None,
     ):
         work_dir = work_root / "work"
         report_path = work_root / "bringup.json"
@@ -3308,6 +3318,8 @@ class TestSanitizedBringup(unittest.TestCase):
         )
         if data_root is not None:
             args.user_data_root = str(data_root)
+        if decrypt_with_disc_check:
+            args.decrypt_with_disc_check = True
 
         class FakeProcess:
             returncode = 0
@@ -3321,6 +3333,15 @@ class TestSanitizedBringup(unittest.TestCase):
 
             def wait(self, timeout=None):
                 return self.returncode
+
+        real_run, real_popen = subprocess.run, subprocess.Popen
+
+        def run_only_the_decryption_boundary(command, *run_args, **run_kwargs):
+            # The disc check's engine is the real one; every other child stays synthetic.
+            if Path(str(command[0])).stem == "nk_decrypt":
+                with mock.patch.object(subprocess, "Popen", real_popen):
+                    return real_run(command, *run_args, **run_kwargs)
+            return completed
 
         def fake_package_build(build_args, stage_observer=None):
             self.last_build_module_dir = build_args.module_dir
@@ -3384,9 +3405,14 @@ class TestSanitizedBringup(unittest.TestCase):
                     nk_cli, "_find_public_manifest",
                     return_value=(self.root / "synthetic-manifest.json", catalog_manifest),
                 ))
-            stack.enter_context(mock.patch.object(
-                nk_cli.subprocess, "run", return_value=completed
-            ))
+            if decrypt_with_disc_check:
+                stack.enter_context(mock.patch.object(
+                    nk_cli.subprocess, "run", side_effect=run_only_the_decryption_boundary
+                ))
+            else:
+                stack.enter_context(mock.patch.object(
+                    nk_cli.subprocess, "run", return_value=completed
+                ))
             stack.enter_context(mock.patch.object(
                 nk_cli.subprocess, "Popen", side_effect=fake_popen
             ))
@@ -3402,10 +3428,12 @@ class TestSanitizedBringup(unittest.TestCase):
                 stack.enter_context(mock.patch.object(
                     nk_cli, "NativeTitleStager", side_effect=native_stager
                 ))
-            with mock.patch("builtins.print"):
-                return nk_cli.cmd_bringup(args), json.loads(
-                    report_path.read_text(encoding="utf-8")
-                )
+            with mock.patch("builtins.print") as print_mock:
+                status = nk_cli.cmd_bringup(args)
+            if printed is not None:
+                printed.extend(" ".join(str(part) for part in call.args)
+                               for call in print_mock.call_args_list)
+            return status, json.loads(report_path.read_text(encoding="utf-8"))
 
     def test_multi_module_iso_modules_are_placed_by_the_guest_allocator(self):
         work_root = self.root / "multi-module-case"
@@ -3599,6 +3627,99 @@ class TestSanitizedBringup(unittest.TestCase):
         )
         self.assertEqual(report["stages"]["inspect"]["status"], "PASS", report)
         self.assertNotEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED", report)
+
+    def _sealed_disc(self, work_root: Path, *, eboot_tag: int | None = None):
+        """A synthetic disc whose program and one module are sealed for the built-in table.
+
+        Returns the image, the plain program and the plain module. The sealing recipe is
+        read at run time from the public table (test_psp_decrypt.seal_with_builtin_table);
+        no sealed bytes are stored. ``eboot_tag`` makes the program claim another tag.
+        """
+        from test_psp_decrypt import CC, seal_with_builtin_table
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        nk_cli.decrypt_tool.find_or_build_tool(nk_cli.ROOT)
+        work_root.mkdir(parents=True)
+        program = bytes(build_synthetic_iso_elf())
+        module = bytes(build_synthetic_decrypted_prx())
+        sealed_program = (seal_with_builtin_table(program) if eboot_tag is None
+                          else seal_with_builtin_table(program, header_tag=eboot_tag))
+        iso_path = work_root / "sealed.iso"
+        create_test_iso_with_modules(
+            iso_path, sealed_program,
+            sysdir_modules={"sealed.prx": seal_with_builtin_table(module)},
+            usrdir_modules={"plain.elf": module},
+            disc_id="ULUS99998", title="Synthetic Sealed Disc",
+        )
+        return iso_path, program, module
+
+    def test_bringup_disc_check_decrypts_the_disc_and_continues(self):
+        """--decrypt-with-disc-check runs the player's disc check, then the bring-up goes on.
+
+        Failing before: bring-up had no disc check, so an encrypted disc stopped at inspect
+        with advice to open it in the player first, which a launcher driving nk_cli had to
+        reimplement. The engine here is the real nk_decrypt; only the package build and the
+        launch are synthetic."""
+        iso_path, program, module = self._sealed_disc(self.root / "disc-check-case")
+        disc_folder = sorted(path.name for path in iso_path.parent.iterdir())
+
+        status, report = self._run_module_fixture(iso_path, self.root / "disc-check-off")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
+        self.assertIn("--decrypt-with-disc-check", nk_cli._bringup_human_summary(report))
+
+        printed: list[str] = []
+        work_root = self.root / "disc-check-on"
+        status, report = self._run_module_fixture(
+            iso_path, work_root, decrypt_with_disc_check=True, printed=printed,
+        )
+        self.assertEqual(status, 0, (report, printed))
+        self.assertEqual(report["reached_stage"], "launch")
+        self.assertEqual(report["failure_class"], "NONE")
+        self.assertEqual(report["counts"]["encrypted_modules"], 1)
+        # The decrypted files are in this run's own per-title folder and nowhere else.
+        decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program)
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
+                         ["EBOOT.elf", "sealed.prx"])
+        self.assertEqual(self.last_build_module_files["sealed.prx"], module)
+        self.assertEqual(sorted(path.name for path in iso_path.parent.iterdir()), disc_folder)
+        self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.", printed)
+        nk_cli.validate_bringup_report(report)
+        # The command line reaches that route by the documented flag, and only by it.
+        command = ["nk_cli.py", "bringup", str(iso_path), "--work-dir", str(work_root),
+                   "--report", str(work_root / "bringup.json")]
+        for extra, expected in ((["--decrypt-with-disc-check"], True), ([], False)):
+            with mock.patch.object(sys, "argv", command + extra), \
+                    mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
+                self.assertEqual(nk_cli.main(), 0)
+            self.assertIs(bringup.call_args.args[0].decrypt_with_disc_check, expected)
+
+    def test_bringup_disc_check_names_a_refusal_and_stops_at_the_boundary(self):
+        """A file the decryption boundary refuses stays encrypted and is named.
+
+        The program claims a system-software tag, so the boundary refuses it as
+        FIRMWARE_OUT_OF_SCOPE before any key is read; the bring-up then stops at its own
+        boundary for an encrypted program and decrypts nothing itself."""
+        iso_path, _program, module = self._sealed_disc(
+            self.root / "disc-check-refusal-case", eboot_tag=0x380290F0)
+        printed: list[str] = []
+        work_root = self.root / "disc-check-refusal"
+        status, report = self._run_module_fixture(
+            iso_path, work_root, decrypt_with_disc_check=True, printed=printed,
+        )
+        self.assertEqual(status, 1, (report, printed))
+        self.assertEqual(report["reached_stage"], "inspect")
+        self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
+        refusals = [line for line in printed if line.startswith("The disc check did not decrypt")]
+        self.assertEqual(len(refusals), 1, printed)
+        self.assertIn("EBOOT.elf [FIRMWARE_OUT_OF_SCOPE]", refusals[0])
+        self.assertIn("The disc check decrypted 1 of 2 encrypted file(s) on this disc.", printed)
+        decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual(sorted(path.name for path in decrypted.iterdir()), ["sealed.prx"])
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        nk_cli.validate_bringup_report(report)
 
     def test_cfw_loader_uses_user_original_and_excludes_patch_module(self):
         work_root = self.root / "cfw-loader-original-case"
@@ -4070,6 +4191,22 @@ class TestSanitizedBringup(unittest.TestCase):
             at = command.index("--python-command") if "--python-command" in command else len(command)
             self.assertEqual(command[at:at + 2], expected, command)
         nk_cli.validate_bringup_report(report)
+
+    def test_the_planner_python_command_is_this_interpreter_off_windows_only(self):
+        """#3505: off Windows the planner is handed the interpreter running the build; on
+        Windows, or when Python cannot name its own interpreter, the planner keeps its default
+        rather than being handed an empty command."""
+        with mock.patch.object(nk_cli.sys, "executable", "/opt/python3.15/bin/python3.15"):
+            with mock.patch.object(nk_cli.os, "name", "posix"):
+                self.assertEqual(nk_cli._planner_python_args(),
+                                 ["--python-command", "/opt/python3.15/bin/python3.15"])
+            with mock.patch.object(nk_cli.os, "name", "nt"):
+                self.assertEqual(nk_cli._planner_python_args(), [])
+        for executable in ("", None):
+            with self.subTest(executable=executable), \
+                    mock.patch.object(nk_cli.sys, "executable", executable), \
+                    mock.patch.object(nk_cli.os, "name", "posix"):
+                self.assertEqual(nk_cli._planner_python_args(), [])
 
     def test_archive_disc_staging_failure_is_a_named_bringup_boundary(self):
         from nk_core import PreparationResult
@@ -4569,6 +4706,20 @@ class TestSanitizedBringup(unittest.TestCase):
                          {"state": "PRESENTING", "frame_window_seconds": 10.0,
                           "seconds_since_last_frame": 0.1})
 
+    def test_a_wait_on_a_uid_with_no_kernel_object_reads_as_an_unknown_object(self):
+        """#3551: the runtime prints a wait on a uid no kernel object has as `on uid 0x...`;
+        that is an unknown object, not a kind of object called "uid"."""
+        threads, omitted = nk_cli._runtime_thread_waits([
+            "--- threads (1) cur=0 tick=1 ---",
+            "uid=0x117 entry=0x08804000 pc=0x08804000 WAIT_OBJ   pri=32 wait_obj=0x117 wake=0 "
+            "why=object in=INF cb=0 wakeups=0 join=0x0 susp=0 deleted=0",
+            "uid=0x117 waits on uid 0x117 (no kernel object has this uid) in sceKernelWaitSema; "
+            "no import returned yet",
+        ])
+        self.assertEqual(omitted, 0)
+        self.assertEqual([(t["waits_on"], t["blocked_in"]) for t in threads],
+                         [("unknown object", "sceKernelWaitSema")])
+
     _TIME_LIMIT_FRAME_LINES = (
         "BOOT_EVENT phase=frame_present backend=offscreen frame={n}\n"
         "HOST_PRESENT_SUBMITTED f={n} buf=0x04000000 fmt=3 stride=512\n"
@@ -4619,6 +4770,124 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(record["watchdog"]["no_frame_vblanks"], 1200)
         self.assertEqual(record["watchdog"]["busy_import"], "sceKernelDelayThread")
         self.assertEqual(record["watchdog"]["busy_repeats"], 1624)
+
+    @staticmethod
+    def _time_limit_thread_row(uid: int, why: str = "object", deadline: str = "INF") -> str:
+        state = "WAIT_DELAY" if why == "delay" else "WAIT_OBJ"
+        return (f"  uid=0x{uid:x} entry=0x08804000 pc=0x08804000 {state}   pri=32 wait_obj=0x0 "
+                f"wake=0 why={why} in={deadline} cb=0 wakeups=0 join=0x0 susp=0 deleted=0\n")
+
+    def test_a_frame_exactly_one_window_old_is_still_presenting(self):
+        """The window is the last `window_seconds` of the launch, its far end included."""
+        frame = self._TIME_LIMIT_FRAME_LINES.format(n=1)
+        self.assertEqual(nk_cli.bringup_time_limit_record(frame, 10.0, 10.0, True)["state"],
+                         "PRESENTING")
+        self.assertEqual(nk_cli.bringup_time_limit_record(frame, 10.05, 10.0, True)["state"],
+                         "NO_NEW_FRAMES")
+
+    def test_a_busy_import_that_is_not_an_import_name_is_left_out(self):
+        """The watchdog's busy import is kept only when it reads as an import's name or NID:
+        anything else is not named, nor its result or repeat count."""
+        stall = self._time_limit_stall(600, "Private'Name", 812)
+        record = nk_cli.bringup_time_limit_record(stall, None, 10.0, False)
+        self.assertEqual(record["watchdog"]["no_frame_vblanks"], 600)
+        self.assertIsNone(record["watchdog"]["busy_import"])
+        self.assertIsNone(record["watchdog"]["busy_import_result"])
+        self.assertIsNone(record["watchdog"]["busy_repeats"])
+        self.assertNotIn("Private", json.dumps(record))
+
+    def test_a_time_limit_record_keeps_the_first_sixteen_threads_and_counts_the_rest(self):
+        table = ("--- threads (17) cur=-1 tick=99 ---\n"
+                 + "".join(self._time_limit_thread_row(0x100 + n) for n in range(17)))
+        record = nk_cli.bringup_time_limit_record(
+            self._time_limit_stall(600, "sceKernelDelayThread", 1) + table, None, 10.0, False)
+        self.assertEqual([thread["uid"] for thread in record["threads"]],
+                         [f"0x{0x100 + n:x}" for n in range(nk_cli.BRINGUP_TIME_LIMIT_THREADS_MAX)])
+        self.assertEqual(record["threads_omitted"], 17 - nk_cli.BRINGUP_TIME_LIMIT_THREADS_MAX)
+
+    def test_a_thread_table_ends_at_its_first_line_that_is_not_its_own(self):
+        """The table's rows, their detail lines and its `live` register lines belong to it; the
+        first other line ends it, and a row-shaped line after that is not one of its threads."""
+        output = (self._time_limit_stall(600, "sceKernelDelayThread", 1)
+                  + "--- threads (1) cur=0 tick=99 ---\n"
+                  + "  live uid=0x110 pc=0x08804000 ra=0x08804008 sp=0x09ff0000 a0=0x00000000 "
+                    "a1=0x00000000 a2=0x00000000 a3=0x00000000\n"
+                  + self._time_limit_thread_row(0x110)
+                  + "WATCHDOG_MPEG: put=0 getavc=0 avcdec=0 nodata=0\n"
+                  + self._time_limit_thread_row(0x200))
+        record = nk_cli.bringup_time_limit_record(output, None, 10.0, False)
+        self.assertEqual([thread["uid"] for thread in record["threads"]], ["0x110"])
+        self.assertEqual(record["threads_omitted"], 0)
+
+    def test_a_time_limit_summary_names_four_waits_says_which_are_timed_and_counts_the_rest(self):
+        table = ("--- threads (6) cur=-1 tick=99 ---\n"
+                 + self._time_limit_thread_row(0x110, why="-", deadline="-")
+                 + self._time_limit_thread_row(0x111, why="delay", deadline="82236us")
+                 + "".join(self._time_limit_thread_row(0x112 + n) for n in range(4)))
+        record = nk_cli.bringup_time_limit_record(
+            self._time_limit_stall(600, "sceKernelDelayThread", 1) + table, None, 10.0, False)
+        words = nk_cli._time_limit_stall_words(record)
+        self.assertIn("; waiting: 0x111 delay (timed); 0x112 object; 0x113 object; "
+                      "0x114 object; 1 more", words)
+        self.assertNotIn("0x115", words)
+        self.assertNotIn("0x110", words)
+
+    def test_a_watchdog_record_whose_table_lists_no_waiting_thread_says_so(self):
+        table = ("--- threads (1) cur=0 tick=99 ---\n"
+                 + self._time_limit_thread_row(0x110, why="-", deadline="-"))
+        record = nk_cli.bringup_time_limit_record(
+            self._time_limit_stall(600, "sceKernelDelayThread", 1) + table, None, 10.0, False)
+        self.assertTrue(nk_cli._time_limit_stall_words(record).endswith(
+            "; the runtime's thread table lists no waiting thread"))
+
+    def test_every_kind_of_runtime_refusal_is_named_after_the_last_frame(self):
+        """Each line the runtime prints when it refuses an operation or reaches a boundary names
+        it, as a time-limit record reads them."""
+        cases = (
+            ("MPEG_CONTRACT: scePsmfPlayerStart: the stream's video is not decoded yet\n",
+             "scePsmfPlayerStart"),
+            ("GUEST_MODULE_BOUNDARY: libfont-init the translated module stops here\n",
+             "libfont-init"),
+            ("UNSUPPORTED_IMPORT: sceKernelAllocMemoryBlock placement kind 1 is not supported "
+             "yet; the run stops here (#308)\n", "sceKernelAllocMemoryBlock"),
+            ("LIBFONT_STARTUP_UNAVAILABLE: the translated libfont image was refused at load; "
+             "the run stops at libfont-startup-unavailable\n", "LIBFONT_STARTUP_UNAVAILABLE"),
+        )
+        for line, name in cases:
+            with self.subTest(name=name):
+                output = self._TIME_LIMIT_FRAME_LINES.format(n=1) + line
+                record = nk_cli.bringup_time_limit_record(output, 12.0, 10.0, True)
+                self.assertEqual(record["refusal_since_last_frame"], name)
+
+    def test_the_launch_output_pump_times_frame_submissions_alone(self):
+        """Only a checked frame-submission line moves the last frame's time: the lines after it
+        do not."""
+        lines = [self._TIME_LIMIT_FRAME_LINES.format(n=1).splitlines(keepends=True)[1],
+                 "WATCHDOG: no new frame presented for 600 vblanks\n",
+                 "HOST_PRESENT_SUBMITTED f=2 buf=0x04000000 fmt=9 stride=512\n"]
+        ticks = iter(range(100, 200))
+        pump = nk_cli._LaunchOutputPump(io.StringIO("".join(lines)), clock=lambda: next(ticks))
+        self.assertEqual(pump.finish(), "".join(lines))
+        self.assertEqual(pump.last_frame_at, 100)
+
+    def test_frames_the_presentation_check_refuses_do_not_make_a_launch_presenting(self):
+        """#3382: submission lines that keep arriving without their present events are not
+        presented frames, so the limit names the launch as no longer presenting."""
+        script = self._TIME_LIMIT_FRAMES + (
+            "n = 0\n"
+            "while True:\n"
+            "    n += 1\n"
+            "    print('HOST_PRESENT_SUBMITTED f=%d buf=0x04000000 fmt=3 stride=512' % n)\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.05)\n"
+        )
+        status, report = self._run_case(case_name="time-limit-unpaired",
+                                        launch_script=script, launch_timeout=3)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
+        self.assertEqual(report["time_limit"]["state"], "NO_NEW_FRAMES")
+        self.assertLessEqual(report["time_limit"]["seconds_since_last_frame"],
+                             report["time_limit"]["frame_window_seconds"])
 
     def test_a_named_runtime_stop_is_its_own_failure_and_names_the_boundary(self):
         cases = (
@@ -5332,6 +5601,45 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+
+    def test_the_stall_is_the_encoders_own_count_not_the_recorders_write_time(self):
+        """#3481: the videorec step proves its encoder stalled from the encoder's report.
+
+        The old bound on encoder_write_ms (half the stalls' time) failed on a loaded host with
+        nothing wrong; 1568 ms for 111 frames is one of #3481's runs. A Linux pipe holds less than
+        the rest of a 480x272 frame, so every stall held the recorder and its write time must cover
+        the stalls; a pipe that holds the frame (Windows) holds it in none.
+        """
+        g = display_generator
+        frame_bytes = 480 * 272 * 4
+        stalled_us = 111 * g.VIDEOREC_STALL_MS * 1000 + 4321
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / "stalls.txt"
+
+            def check(text, write_ms, pipe_bytes):
+                if text is None:
+                    report.unlink(missing_ok=True)
+                else:
+                    report.write_text(text, encoding="ascii")
+                with mock.patch.object(g, "_new_pipe_bytes", return_value=pipe_bytes):
+                    return g._videorec_stalls(report, 111, frame_bytes, write_ms)
+
+            held_all = f"stalls=111 held=111 stalled_us={stalled_us}\n"
+            held_none = f"stalls=111 held=0 stalled_us={stalled_us}\n"
+            self.assertEqual(check(held_all, 4500, 65536), (111, 111, stalled_us // 1000))
+            self.assertEqual(check(held_none, 1568, 0), (111, 0, stalled_us // 1000))
+            failures = (
+                (None, 4500, 65536, "wrote no stall report"),
+                ("stalls=111 held=111\n", 4500, 65536, "is not 'stalls=N held=N stalled_us=N'"),
+                (f"stalls=110 held=110 stalled_us={stalled_us}\n", 4500, 65536, "stalled 110 times"),
+                ("stalls=111 held=111 stalled_us=4439999\n", 4500, 65536, "the stall did not happen"),
+                (held_none, 4500, 65536, "0 of the fake encoder's 111 stalls held the recorder"),
+                (held_all, 4500, 0, "111 of the fake encoder's 111 stalls held the recorder"),
+                (held_all, 1568, 65536, "encoder writes took 1568 ms, though the encoder held them"),
+            )
+            for text, write_ms, pipe_bytes, message in failures:
+                with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    check(text, write_ms, pipe_bytes)
 
 
 class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):

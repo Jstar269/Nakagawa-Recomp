@@ -6,6 +6,7 @@
 from pathlib import Path
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import unittest
@@ -23,6 +24,57 @@ CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shuti
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestNativeDriverHardening(unittest.TestCase):
+    def check_compact_loads(self, exe, directory, image):
+        # The launcher's entry point, with the same registration/scheduling mocks as the flat
+        # desktop tests below. A refused launch must never initialize RAM or load a segment.
+        sfo = directory / "PARAM.SFO"
+        env = dict(os.environ)
+        env.pop("PSP_ISO", None)
+
+        def launch(args, status, diagnostic):
+            mode = "compact_launch" if status == 0 else "compact_refusal"
+            result = subprocess.run([str(exe), mode, *args, "none", "none"], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn(diagnostic, result.stderr)
+
+        def write_sfo(value):
+            header = struct.pack("<8sIII", b"\0PSF\1\1\0\0", 36, 44, 1)
+            row = struct.pack("<HHIII", 0, 0x0404, 4, 4, 0)
+            sfo.write_bytes(header + row + b"MEMSIZE\0" + struct.pack("<I", value))
+
+        def write_elf(path, address, memory_size, entry=0x08000010):
+            header = bytearray(52)
+            header[:4] = b"\x7fELF"
+            struct.pack_into("<II", header, 24, entry, 52)
+            struct.pack_into("<HH", header, 42, 32, 1)
+            ph = struct.pack("<8I", 1, 84, address, address, 4, memory_size, 5, 4)
+            path.write_bytes(header + ph + bytes(4))
+
+        elf = directory / "sample.elf"
+        write_elf(elf, 0x09fffffc, 8)
+        launch([elf], 2, "LITE_64M_RAM_REQUIRED")
+        for entry, reason in ((0x0a000000, "LITE_64M_RAM_REQUIRED"),
+                              (0x06000000, "LITE_ENTRY_INVALID"),
+                              (0x08000011, "LITE_ENTRY_INVALID")):
+            write_elf(elf, 0x08000010, 32, entry)
+            launch([elf], 2, reason)
+            launch(["--image", image, "0x08000000", hex(entry)], 2, reason)
+        write_elf(elf, 0x48000010, 32)
+        launch([elf], 0, "HARNESS_LOADED_END=08000030")
+        flat = ["--image", image, "0x08000000", "0x08000010"]
+        launch(flat, 2, "LITE_METADATA_UNREADABLE")
+        launch(["--image", image, "0x49fffffc", "0x08000010"], 2, "LITE_64M_RAM_REQUIRED")
+        for value in (1, 2):
+            write_sfo(value)
+            launch([elf], 2, "LITE_64M_RAM_REQUIRED")
+            launch(flat, 2, "LITE_64M_RAM_REQUIRED")
+        write_sfo(0)
+        launch(flat, 0, "BOOT_EVENT phase=image_loaded")
+        sfo.write_bytes(sfo.read_bytes()[:-1])
+        launch([elf], 2, "LITE_METADATA_UNREADABLE")
+        sfo.unlink()
+
     def test_native_driver_malformed_inputs(self):
         assert CC is not None
 
@@ -218,7 +270,9 @@ void sr_hle_loadexec_finish(void) {{}}
 int sched_reset_for_loadexec(void) {{ return g_loadexec_armed; }}
 void sched_set_guest_process_gp(uint32_t gp) {{ (void)gp; }}
 void sr_mem_reset(void) {{}}
-void sr_loaded_end_set(uint32_t end) {{ (void)end; }}
+static uint32_t mock_loaded_end;
+uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
+void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
 static void synthetic_module_start(uint32_t args, uint32_t argp) {{
     g_module_start_arglen = args;
     g_module_start_argp = argp;
@@ -299,6 +353,15 @@ static void make_base_elf(uint8_t *elf, size_t size) {{
 int main(int argc, char **argv) {{
     if (argc < 2) return 90;
     const char *mode = argv[1];
+    if (strcmp(mode, "compact_launch") == 0 || strcmp(mode, "compact_refusal") == 0) {{
+        if (strcmp(mode, "compact_refusal") == 0) {{
+            g_check_all_or_nothing = 1;
+            atexit(check_all_or_nothing_on_exit);
+        }}
+        int status = driver_main(argc - 1, argv + 1);
+        fprintf(stderr, "HARNESS_LOADED_END=%08x\\n", mock_loaded_end);
+        return status;
+    }}
 
     if (strcmp(mode, "seed_valid") == 0) {{
         if (argc < 3) return 91;
@@ -775,15 +838,21 @@ int main(int argc, char **argv) {{
                 ),
             )
 
-            compiled = subprocess.run(
-                [CC, "-std=c11", "-O2", f"-I{RT_DIR}", f"-I{ROOT / 'src' / 'core'}",
-                 f"-I{tmpdir}", "-Wall", "-Wextra", "-Werror",
-                 str(src), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
-                 str(RT_DIR / "title_config.c"), str(RT_DIR / "perf.c"),
-                 str(RT_DIR / "ace.c"), str(RT_DIR / "videorec.c"), "-o", str(exe)],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            def build_harness(binary, flags):
+                compiled = subprocess.run(
+                    [CC, *flags, "-std=c11", "-O2", f"-I{RT_DIR}", f"-I{ROOT / 'src' / 'core'}",
+                     f"-I{tmpdir}", "-Wall", "-Wextra", "-Werror",
+                     str(src), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
+                     str(RT_DIR / "title_config.c"), str(RT_DIR / "perf.c"),
+                     str(RT_DIR / "ace.c"), str(RT_DIR / "videorec.c"), "-o", str(binary)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+            build_harness(exe, [])
+            lite = tmpdir / "lite.exe"
+            build_harness(lite, ["-DSR_LITE_COMPACT_MEMORY"])
+            self.check_compact_loads(lite, tmpdir, sample_img)
 
             # 1. Valid seed trace
             seed_valid = subprocess.run([str(exe), "seed_valid", str(valid_trace)], capture_output=True, text=True)

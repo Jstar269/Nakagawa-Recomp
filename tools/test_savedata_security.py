@@ -1290,17 +1290,23 @@ static void check_edge_cases(const char *base) {
     CHECK(is_dir(slot), "the save directory a failed DELETE leaves is still there");
 
     /* An ERASE whose file the host refuses to remove keeps it: an access error, never "no
-     * save data". */
-    snprintf(root, sizeof(root), "%s/erase", base);
-    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
-    snprintf(data, sizeof(data), "%s/DATA.BIN", slot);
-    CHECK(run_save(root, "DATA.BIN", "KEEP") == 0 && chmod(slot, 0500) == 0, "ERASE fixture");
-    result = run_mode(root, SD_ERASE, "DATA.BIN");
-    CHECK(chmod(slot, 0700) == 0, "ERASE fixture cleanup");
-    CHECK(result == 0x80110321u, "an ERASE the host refuses is RW_NO_MEMSTICK, got 0x%08x",
-          (unsigned)result);
-    CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "KEEP"),
-          "the file a refused ERASE names is kept");
+     * save data". The refusal is a read-only save directory, which root writes anyway: skipped.
+     * The DELETE case above needs no guard: unlinkat refuses its folder, and AT_REMOVEDIR the
+     * non-empty save directory, whatever the uid. */
+    if (geteuid() != 0) {
+        snprintf(root, sizeof(root), "%s/erase", base);
+        snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
+        snprintf(data, sizeof(data), "%s/DATA.BIN", slot);
+        CHECK(run_save(root, "DATA.BIN", "KEEP") == 0 && chmod(slot, 0500) == 0, "ERASE fixture");
+        result = run_mode(root, SD_ERASE, "DATA.BIN");
+        CHECK(chmod(slot, 0700) == 0, "ERASE fixture cleanup");
+        CHECK(result == 0x80110321u, "an ERASE the host refuses is RW_NO_MEMSTICK, got 0x%08x",
+              (unsigned)result);
+        CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "KEEP"),
+              "the file a refused ERASE names is kept");
+    } else {
+        printf("SKIP: read-only-directory ERASE fixture does not apply to root\n");
+    }
 #else
     (void)base;
     printf("SKIP: savedata edge cases require the POSIX descriptor backend\n");
@@ -1828,12 +1834,20 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertIsNotNone(run, "savedata edge-case selftest timed out")
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("security_selftest: OK", run.stdout)
-            self.assertNotIn("SKIP", run.stdout)
+            # A read-only save directory does not stop root, so under root the refused ERASE is
+            # the harness's one named skip, recorded here as a skipped subtest.
+            as_root = os.geteuid() == 0
+            erase_skip = "SKIP: read-only-directory ERASE fixture does not apply to root"
+            self.assertEqual([line for line in run.stdout.splitlines() if "SKIP" in line],
+                             [erase_skip] if as_root else [], run.stdout)
             # Each refused deletion is reported without SR_DLGLOG.
             backend = "[posix-descriptor-relative] failed"
             self.assertIn("savedata: DELETE PSP/SAVEDATA/ULUS99999SLOT00 " + backend, run.stderr)
-            self.assertIn("savedata: ERASE PSP/SAVEDATA/ULUS99999SLOT00/DATA.BIN " + backend,
-                          run.stderr)
+            with self.subTest("refused ERASE"):
+                if as_root:
+                    self.skipTest(erase_skip)
+                self.assertIn("savedata: ERASE PSP/SAVEDATA/ULUS99999SLOT00/DATA.BIN " + backend,
+                              run.stderr)
 
     @unittest.skipIf(os.name == "nt", "the POSIX savedata bounds cases run in the WSL POSIX lane")
     def test_guest_bounds_name_sizes_list_links_and_large_sfo(self):

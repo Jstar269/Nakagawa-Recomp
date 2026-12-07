@@ -12,6 +12,11 @@
 
 #include "hle_internal.h"
 
+#ifdef __3DS__
+#include <3ds/svc.h>
+#include <sys/time.h>
+#endif
+
 /* ---- host primitive seam -------------------------------------------------------
  * The Windows spellings below are the ORIGINAL Win32 calls, unchanged, so a
  * Windows build is byte-for-byte the build it was. Each non-Windows arm is the
@@ -40,6 +45,16 @@ uint64_t sr_host_filetime_ticks(void) {
     value.LowPart = ft.dwLowDateTime;
     value.HighPart = ft.dwHighDateTime;
     return value.QuadPart;
+}
+#elif defined(__3DS__)
+void sr_host_sleep_ms(uint32_t ms) {
+    svcSleepThread((int64_t)ms * 1000000);
+}
+
+uint64_t sr_host_filetime_ticks(void) {
+    struct timeval now;
+    if (gettimeofday(&now, NULL) != 0) return 0u;
+    return sr_unix_time_to_filetime_ticks((int64_t)now.tv_sec, now.tv_usec * 1000L);
 }
 #else
 void sr_host_sleep_ms(uint32_t ms) {
@@ -668,7 +683,19 @@ static int sr_wide_get_current_directory(wchar_t **out) {
  * \\?\ extended form and the drive-letter form of the Windows layer have no
  * counterpart on this host, so they are not defined at all -- no predicate
  * that can only ever answer "no" is compiled here. */
+#ifdef __3DS__
+/* Excluding the slash lets the POSIX component walk below operate on the
+ * path inside the mounted archive, without walking above its root. */
+static size_t lite_device_prefix(const wchar_t *path) {
+    if (wcsncmp(path, L"romfs:/", 7u) == 0) return 6u;
+    if (wcsncmp(path, L"sdmc:/", 6u) == 0) return 5u;
+    return 0u;
+}
+#endif
 static int sr_wide_is_absolute(const wchar_t *path) {
+#ifdef __3DS__
+    if (path && lite_device_prefix(path)) return 1;
+#endif
     return path && path[0] == L'/';
 }
 
@@ -705,7 +732,15 @@ static int sr_wide_lexical_canonical_alloc(const wchar_t *absolute, wchar_t **ou
     wchar_t *canonical = (wchar_t *)malloc((n + 1u) * sizeof(*canonical));
     if (!canonical) return 0;
     size_t len = 0;
+#ifdef __3DS__
+    size_t device = lite_device_prefix(absolute);
+    if (device) memcpy(canonical, absolute, device * sizeof(*canonical));
+    wchar_t *allocation = canonical;
+    canonical += device;
+    const wchar_t *p = absolute + device;
+#else
     const wchar_t *p = absolute;
+#endif
     while (*p) {
         while (*p == L'/') p++;
         const wchar_t *start = p;
@@ -723,7 +758,11 @@ static int sr_wide_lexical_canonical_alloc(const wchar_t *absolute, wchar_t **ou
     }
     if (len == 0u) canonical[len++] = L'/';
     canonical[len] = L'\0';
+#ifdef __3DS__
+    *out = allocation;
+#else
     *out = canonical;
+#endif
     return 1;
 }
 
@@ -834,7 +873,12 @@ int sr_wide_parent_alloc(const wchar_t *path, wchar_t **out) {
     size_t at = n;
     while (at > 0u && path[at - 1u] != L'/') at--;
     if (at == 0u) return 0;
+#ifdef __3DS__
+    size_t root_chars = lite_device_prefix(path) + 1u;
+    while (at > root_chars && path[at - 1u] == L'/') at--;
+#else
     while (at > 1u && path[at - 1u] == L'/') at--;    /* drop the separator itself */
+#endif
     wchar_t *parent = (wchar_t *)malloc((at + 1u) * sizeof(*parent));
     if (!parent) return 0;
     memcpy(parent, path, at * sizeof(*parent));
@@ -897,6 +941,11 @@ int sr_wide_module_dir_alloc(wchar_t **out) {
         }
         free(configured);
     }
+#ifdef __3DS__
+    /* A 3DSX ROMFS is mounted independently of the launching executable.
+     * Without an explicit module directory there is no /proc/self/exe. */
+    return 0;
+#else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
     if (n <= 0) return 0;
@@ -908,6 +957,7 @@ int sr_wide_module_dir_alloc(wchar_t **out) {
     free(full);
     *out = dir;
     return ok;
+#endif
 }
 
 int sr_wide_module_font_root(wchar_t **out) {
@@ -997,7 +1047,9 @@ uint32_t ms0_posix_psp_error(sr_cd_status status) {
 }
 
 sr_cd_status ms0_posix_root_open(sr_cd_root *root) {
+#ifndef SR_CD_BACKEND_3DS
     if (!sr_ensure_directory_utf8(sr_ms0_root())) return SR_CD_IO_ERROR;
+#endif
     return sr_cd_root_open(sr_ms0_root(), root);
 }
 
@@ -1075,7 +1127,9 @@ static int ms0_remove_import_utf8(const char *host_path) {
 char *host_path_alloc(const char *guest) {
     if (!guest || !guest[0]) return NULL;
     const char *root = sr_ms0_root();
+#ifndef SR_CD_BACKEND_3DS
     if (!sr_ensure_directory_utf8(root)) return NULL;
+#endif
     size_t root_len = strlen(root), guest_len = strlen(guest);
     if (root_len > SIZE_MAX - 2u || guest_len > SIZE_MAX - root_len - 2u) return NULL;
     size_t cap = root_len + guest_len + 2u;

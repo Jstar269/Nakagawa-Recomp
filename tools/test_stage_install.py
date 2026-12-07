@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from unittest import mock
 import unittest
@@ -1295,6 +1296,298 @@ class PortableZipTests(unittest.TestCase):
         self.assertEqual((self.root / "record.json").read_bytes(), b"keep")
 
 
+#: The Linux archive's name and its one top-level folder (#306).
+_TAR_ROOT = "nakagawa-recomp-0.0.2-linux-x64"
+_TAR_NAME = f"{_TAR_ROOT}.tar.gz"
+#: The staged files a synthetic stage marks as programs; the Linux player itself has no suffix.
+_TAR_PROGRAMS = frozenset({"bin/nakagawa_player.exe", "prereqs/msys64/ucrt64/bin/gcc.exe"})
+
+
+def _programs_by_name(stage: Path):
+    """An execute-bit reader that any host runs: the files named in _TAR_PROGRAMS are programs."""
+    return lambda path: path.relative_to(stage.resolve()).as_posix() in _TAR_PROGRAMS
+
+
+def _reference_pins(fixture: Path, pins: Path) -> Path:
+    """An independent pin map of ``fixture``, the form a separately approved reference takes."""
+    files, folders = stage_install._stage_tree(fixture)
+    pins.write_text(json.dumps({
+        "format": "nakagawa-release-artifact-reference", "schema_version": 1,
+        "source_commit": stage_install.staged_source_commit(fixture), "empty_folders": folders,
+        "files": [{"path": rel, "size": path.stat().st_size,
+                   "role": stage_install.publish_audit._artifact_role(rel),
+                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                  for rel, path in files if rel != "SHA256SUMS.txt"],
+    }), encoding="utf-8")
+    return pins
+
+
+class PortableTarTests(unittest.TestCase):
+    """--portable-tar: the Linux archive is the portable ZIP's byte-reproducible counterpart (#306)."""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _tar(self, stage: Path, name: str = _TAR_NAME, *, folder: str = "out", **kwargs) -> Path:
+        out = self.root / folder / name
+        pins = kwargs.pop("artifact_reference", None) or _reference_pins(stage, self.root / f"{folder}-pins.json")
+        stage_install.write_portable_tar(stage, out, source_date_epoch=kwargs.pop("epoch", _EPOCH),
+                                         verify_runtime=kwargs.pop("verify", _no_runtime_check),
+                                         executable=kwargs.pop("executable", _programs_by_name(stage)),
+                                         artifact_reference=pins, **kwargs)
+        return out
+
+    def _refused(self, code: str, stage: Path, out: Path, **kwargs) -> None:
+        kwargs.setdefault("verify_runtime", _no_runtime_check)
+        kwargs.setdefault("executable", _programs_by_name(stage))
+        with self.assertRaisesRegex(stage_install.InstallError, code):
+            stage_install.write_portable_tar(stage, out, source_date_epoch=_EPOCH, **kwargs)
+        self.assertFalse(out.exists() or out.with_name(out.name + ".part").exists())
+
+    def test_two_builds_of_the_same_stage_are_byte_identical(self):
+        first = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        second = _make_stage(self.root / "b", reverse=True, mtime=1_800_000_000)
+        one = self._tar(first, folder="one")
+        two = self._tar(second, folder="two")
+        self.assertEqual(one.read_bytes(), two.read_bytes())
+
+    def test_entries_sit_under_one_folder_sorted_dated_and_owned_by_nobody(self):
+        stage = _make_stage(self.root / "a", reverse=True, mtime=1_700_000_000)
+        out = self._tar(stage)
+        data = out.read_bytes()
+        # gzip: no FNAME or other optional field (FLG 0), MTIME 0.
+        self.assertEqual(data[:4], b"\x1f\x8b\x08\x00")
+        self.assertEqual(data[4:8], bytes(4))
+        folders = {"/".join(name.split("/")[:count]) for name in [*_STAGE_FILES, *_STAGE_EMPTY]
+                   for count in range(1, name.count("/") + 1)} | set(_STAGE_EMPTY)
+        expected = [_TAR_ROOT + "/"] + [f"{_TAR_ROOT}/{name}/" for name in folders] + \
+                   [f"{_TAR_ROOT}/{name}" for name in [*_STAGE_FILES, "SHA256SUMS.txt"]]
+        expected.sort(key=lambda name: name.encode("utf-8"))
+        with tarfile.open(out, "r:gz") as archive:
+            self.assertEqual(archive.format, tarfile.PAX_FORMAT)
+            infos = archive.getmembers()
+            stored = [info.name + ("/" if info.isdir() else "") for info in infos]
+            self.assertEqual(stored, expected)
+            for info in infos:
+                with self.subTest(member=info.name):
+                    self.assertTrue(info.isdir() or info.isreg())
+                    self.assertEqual((info.uid, info.gid, info.uname, info.gname), (0, 0, "", ""))
+                    self.assertEqual(info.mtime, _EPOCH)
+                    relative = info.name.removeprefix(_TAR_ROOT + "/")
+                    program = info.isdir() or relative in _TAR_PROGRAMS
+                    self.assertEqual(info.mode, 0o755 if program else 0o644)
+            self.assertEqual(archive.extractfile(f"{_TAR_ROOT}/source/fixtures/café.txt").read(),
+                             "café\n".encode())
+            sums = archive.extractfile(f"{_TAR_ROOT}/SHA256SUMS.txt").read().decode("utf-8").splitlines()
+        listed = [line.split("  ", 1)[1] for line in sums]
+        self.assertEqual(listed, sorted(_STAGE_FILES, key=lambda name: name.encode("utf-8")))
+        for line in sums:
+            digest, name = line.split("  ", 1)
+            self.assertEqual(digest, hashlib.sha256(_STAGE_FILES[name]).hexdigest())
+
+    @unittest.skipIf(os.name == "nt", "Windows keeps no execute bit, so the stage's own modes cannot be set there")
+    def test_extracted_modes_follow_the_stage_execute_bit(self):
+        stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        (stage / "bin" / "nakagawa_player").write_bytes(b"\x7fELF player")
+        for path in stage.rglob("*"):
+            if path.is_file():
+                path.chmod(0o644)
+        (stage / "bin" / "nakagawa_player").chmod(0o750)
+        (stage / "docs" / "SETUP.md").chmod(0o604)
+        out = self._tar(stage, executable=None)
+        unpacked = self.root / "unpacked"
+        with tarfile.open(out, "r:gz") as archive:
+            archive.extractall(unpacked, filter="data")
+        top = unpacked / _TAR_ROOT
+        self.assertEqual([child.name for child in unpacked.iterdir()], [_TAR_ROOT])
+        self.assertEqual((top / "bin" / "nakagawa_player").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((top / "docs" / "SETUP.md").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((top / "bin" / "SDL3.dll").stat().st_mode & 0o777, 0o644)
+
+    def test_an_output_name_that_links_to_another_name_is_refused(self):
+        """Failing-before: the folder took the link's name and the file its target's (#306)."""
+        stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        out = self.root / "out"
+        out.mkdir()
+        target = out / _TAR_NAME
+        alias = out / "alias.tar.gz"
+        try:
+            alias.symlink_to(target.name)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"this host makes no symbolic links: {exc}")
+        self._refused("PORTABLE_TAR_ALIAS", stage, alias,
+                      artifact_reference=_reference_pins(stage, self.root / "pins.json"))
+        self.assertFalse(target.exists() or target.with_name(target.name + ".part").exists())
+        # A linked folder leaves the file its own name, so the archive is written through it.
+        (self.root / "real").mkdir()
+        (self.root / "linked").symlink_to(self.root / "real", target_is_directory=True)
+        written = self._tar(stage, folder="linked")
+        self.assertTrue((self.root / "real" / _TAR_NAME).is_file())
+        with tarfile.open(written, "r:gz") as archive:
+            self.assertEqual(archive.getmembers()[0].name, _TAR_ROOT)
+
+    def test_a_host_without_execute_bits_is_refused_before_anything_is_written(self):
+        stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        out = self.root / _TAR_NAME
+        stale = (stage / "SHA256SUMS.txt").read_bytes()
+        with mock.patch.object(stage_install, "IS_WINDOWS", True):
+            self._refused("PORTABLE_TAR_MODE_UNKNOWN", stage, out, executable=None,
+                          artifact_reference=_reference_pins(stage, self.root / "pins.json"))
+        self.assertEqual((stage / "SHA256SUMS.txt").read_bytes(), stale)
+
+    def test_an_output_name_without_tar_gz_is_refused(self):
+        stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        pins = _reference_pins(stage, self.root / "pins.json")
+        for name in ("out.tgz", "out.zip", "out.tar", ".tar.gz"):
+            with self.subTest(name=name):
+                self._refused("PORTABLE_TAR_NAME", stage, self.root / name, artifact_reference=pins)
+
+    def test_every_portable_zip_refusal_has_its_tar_counterpart(self):
+        out = self.root / _TAR_NAME
+        stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        pins = _reference_pins(stage, self.root / "pins.json")
+        out.write_bytes(b"keep")
+        self._refused_existing(stage, out, pins)
+        self._refused("PORTABLE_TAR_INSIDE_STAGE", stage, stage / _TAR_NAME, artifact_reference=pins)
+        self._refused("PORTABLE_STAGE_MISSING", self.root / "no-stage", out, artifact_reference=pins)
+        self._refused("PORTABLE_ARTIFACT_REFERENCE_REQUIRED", stage, out)
+        self._refused("PORTABLE_SOURCE_COMMIT_MISMATCH", stage, out, artifact_reference=pins,
+                      expected_commit="1" * 40)
+        with mock.patch.object(stage_install.stage_runtime_dlls, "verify_runtime_manifest",
+                               side_effect=stage_runtime_dlls.StageError("RUNTIME_MANIFEST_MISSING: x")):
+            self._refused("PORTABLE_RUNTIME_UNVERIFIED: RUNTIME_MANIFEST_MISSING", stage, out,
+                          artifact_reference=pins, verify_runtime=None)
+        other = _make_stage(self.root / "other", reverse=False, mtime=1_700_000_000)
+        (other / "toolchain.json").write_text(json.dumps({"candidate": {"commit": "ab" * 20}}), encoding="utf-8")
+        self._refused("PORTABLE_ARTIFACT_REFERENCE_COMMIT", stage, out,
+                      artifact_reference=_reference_pins(other, self.root / "other-pins.json"))
+        self._refused("PORTABLE_ARTIFACT_UNVERIFIED: ARTIFACT_REFERENCE_NOT_SEPARATE", stage, out,
+                      artifact_reference=stage)
+        (stage / "toolchain.json").unlink()
+        self._refused("PORTABLE_SOURCE_COMMIT_MISSING", stage, out, artifact_reference=pins)
+
+    def _refused_existing(self, stage: Path, out: Path, pins: Path) -> None:
+        with self.assertRaisesRegex(stage_install.InstallError, "PORTABLE_TAR_EXISTS"):
+            stage_install.write_portable_tar(stage, out, source_date_epoch=_EPOCH, verify_runtime=_no_runtime_check,
+                                             executable=_programs_by_name(stage), artifact_reference=pins)
+        self.assertEqual(out.read_bytes(), b"keep")
+        out.unlink()
+
+    def test_links_special_names_and_git_metadata_in_the_stage_are_refused(self):
+        stage = _make_stage(self.root / "g", reverse=False, mtime=1_700_000_000)
+        pins = _reference_pins(stage, self.root / "pins.json")
+        (stage / "source" / ".git").mkdir()
+        (stage / "source" / ".git" / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+        self._refused("PORTABLE_STAGE_GIT_METADATA", stage, self.root / _TAR_NAME, artifact_reference=pins)
+        shutil.rmtree(stage / "source" / ".git")
+        try:
+            os.symlink(stage / "docs" / "SETUP.md", stage / "docs" / "link.md")
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"this host cannot create a symbolic link: {exc}")
+        self._refused("PORTABLE_STAGE_LINK", stage, self.root / _TAR_NAME, artifact_reference=pins)
+
+    def test_a_closed_archive_with_an_unlisted_member_is_not_promoted(self):
+        reference = _make_stage(self.root / "reference", reverse=True, mtime=1_800_000_000)
+        pins = _reference_pins(reference, self.root / "pins.json")
+        stage = self.root / "stage"
+        shutil.copytree(reference, stage)
+        (stage / "docs" / "unlisted.txt").write_bytes(b"extra")
+        self._refused("PORTABLE_ARTIFACT_UNVERIFIED: ARTIFACT_MEMBER_UNEXPECTED: docs/unlisted.txt",
+                      stage, self.root / _TAR_NAME, artifact_reference=pins)
+        (stage / "docs" / "unlisted.txt").unlink()
+        (stage / "docs" / "SETUP.md").write_bytes(b"# Setup?")
+        # The checksum list, derived from the pins, is the first member that differs.
+        self._refused("PORTABLE_ARTIFACT_UNVERIFIED: ARTIFACT_MEMBER_DIGEST: SHA256SUMS.txt",
+                      stage, self.root / _TAR_NAME, artifact_reference=pins)
+
+    def _cli(self, stage: Path, out: Path, *options: str, record: Path | None = None,
+             revision: str = "HEAD", stage_flag: str = "--archive-stage") -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(stage_install.stage_runtime_dlls, "verify_runtime_manifest", _no_runtime_check), \
+                mock.patch.object(stage_install, "_execute_bit_reader", lambda: _programs_by_name(stage)), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = stage_install.main(["--portable-tar", str(out), stage_flag, str(stage),
+                                         "--source-date-epoch", str(_EPOCH), "--revision", revision,
+                                         *(() if record is None else ("--record", str(record))),
+                                         *(options or ("--artifact-reference",
+                                                       str(_reference_pins(stage, out.parent / "pins.json"))))])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def _head_stage(self, side: str, *, reverse: bool = False, mtime: float = 1_700_000_000) -> Path:
+        stage = _make_stage(self.root / side, reverse=reverse, mtime=mtime)
+        head = stage_install.resolve_commit("HEAD")
+        (stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": head}}), encoding="utf-8")
+        return stage
+
+    def test_a_release_dry_run_gives_two_identical_records(self):
+        records = []
+        for side, reverse, mtime, flag in (("a", False, 1_700_000_000, "--archive-stage"),
+                                           ("b", True, 1_800_000_000, "--zip-stage")):
+            stage = self._head_stage(side, reverse=reverse, mtime=mtime)
+            out = self.root / f"{side}-out" / _TAR_NAME
+            out.parent.mkdir()
+            record = self.root / f"{side}-out" / "record.json"
+            status, stdout, stderr = self._cli(stage, out, record=record, stage_flag=flag)
+            self.assertEqual(status, 0, stderr)
+            report = json.loads(stdout)
+            self.assertEqual(report["event"], "portable-tar")
+            self.assertEqual(report["sha256"], hashlib.sha256(out.read_bytes()).hexdigest())
+            records.append((record.read_bytes(), out))
+        self.assertEqual(records[0][0], records[1][0])
+        self.assertEqual(records[0][1].read_bytes(), records[1][1].read_bytes())
+        record = json.loads(records[0][0])
+        self.assertEqual(record["format"], "nakagawa-portable-tar-record")
+        self.assertEqual(record["tar_name"], _TAR_NAME)
+        self.assertEqual(record["root_folder"], _TAR_ROOT)
+        self.assertEqual(record["tar_bytes"], records[0][1].stat().st_size)
+        self.assertEqual(record["source_commit"], stage_install.resolve_commit("HEAD"))
+        self.assertEqual(record["source_date_epoch"], _EPOCH)
+        self.assertEqual(record["executable_files"], len(_TAR_PROGRAMS))
+        self.assertEqual(record["files"], len(_STAGE_FILES) + 1)
+        self.assertEqual(record["empty_folders"], len(_STAGE_EMPTY))
+        self.assertIn("zlib", record)
+        self.assertNotIn("tar", record)
+        self.assertNotIn(str(self.root).replace("\\", "\\\\"), records[0][0].decode("ascii"))
+        # The produced name passes the release asset contract beside the Windows ZIP.
+        self.assertEqual(stage_install.check_release_assets(
+            _GOOD_ASSETS + [records[0][1].name, f"{records[0][1].name}.sha256"]), [])
+
+    def test_the_cli_refuses_what_the_zip_cli_refuses(self):
+        stage = self._head_stage("a")
+        out = self.root / _TAR_NAME
+        pins = _reference_pins(stage, self.root / "pins.json")
+        reference = ("--artifact-reference", str(pins))
+        cases = [
+            (out, out, "HEAD", "PORTABLE_RECORD_IS_TAR"),
+            (out, out / "record.json", "HEAD", "PORTABLE_RECORD_IS_TAR"),
+            (out, stage / "record.json", "HEAD", "PORTABLE_RECORD_INSIDE_STAGE"),
+            (out, pins, "HEAD", "PORTABLE_RECORD_OVERLAPS_REFERENCE"),
+            (out, self.root / "record.json", "no-such-revision-306", "PORTABLE_REVISION_UNRESOLVED"),
+            (self.root / "out.tgz", self.root / "record.json", "HEAD", "PORTABLE_TAR_NAME"),
+        ]
+        for tar_path, record, revision, code in cases:
+            with self.subTest(code=code, record=str(record)):
+                status, _, stderr = self._cli(stage, tar_path, *reference, record=record, revision=revision)
+                self.assertEqual(status, 1)
+                self.assertIn(code, stderr)
+                self.assertFalse(tar_path.exists() or (self.root / "record.json").exists())
+        (self.root / "record.json").write_bytes(b"keep")
+        status, _, stderr = self._cli(stage, out, *reference, record=self.root / "record.json")
+        self.assertEqual(status, 1)
+        self.assertIn("PORTABLE_RECORD_EXISTS", stderr)
+        self.assertEqual((self.root / "record.json").read_bytes(), b"keep")
+        self.assertFalse(out.exists())
+        for argv in (["--portable-tar", str(out)],
+                     ["--portable-tar", str(out), "--portable-zip", str(self.root / "x.zip"),
+                      "--archive-stage", str(stage)]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                stage_install.main(argv)
+
+
 _V = "0.0.2"
 _PLAYER = f"nakagawa-recomp-{_V}-windows-x64.zip"
 _SOURCES = f"nakagawa-recomp-{_V}-prerequisite-sources.zip"
@@ -1414,6 +1707,35 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue((self.dest / stage_install.MARKER).is_file())
         self.assertEqual(sorted(Path(kept).name for kept in summary["kept"]),
                          ["data", "portable.txt"])
+
+    def test_portable_keep_names_follow_host_case_rules(self):
+        current = self.dest / "bin"
+        old = self.dest / "bin.old"
+        old.mkdir()
+        # On POSIX, use an exact marker to enter the portable branch and exercise
+        # the data name comparison there and in the leftover directory.
+        marker_name = "PORTABLE.TXT" if os.name == "nt" else "portable.txt"
+        for folder in (current, old):
+            (folder / "Data").mkdir()
+            (folder / "Data" / "save.sav").write_bytes(b"save")
+            (folder / marker_name).write_bytes(b"marker")
+            (folder / "installed.dll").write_bytes(b"program")
+
+        summary = stage_install.uninstall(self.dest)
+
+        self.assertTrue((self.dest / stage_install.MARKER).is_file())
+        for folder in (current, old):
+            with self.subTest(bin=folder.name):
+                self.assertFalse((folder / "installed.dll").exists())
+                marker = folder / marker_name
+                data = folder / "Data"
+                self.assertIn(str(marker), summary["kept"])
+                self.assertEqual(marker.read_bytes(), b"marker")
+                if os.name == "nt":
+                    self.assertIn(str(data), summary["kept"])
+                    self.assertEqual((data / "save.sav").read_bytes(), b"save")
+                else:
+                    self.assertFalse(data.exists())
 
     def test_a_second_uninstall_of_a_finished_one_is_refused(self):
         stage_install.uninstall(self.dest)

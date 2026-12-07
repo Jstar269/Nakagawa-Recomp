@@ -434,8 +434,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "codegen-walk-every-beq-ends",
         "GENERATOR: the body walk gives every beq, not only `b`, no not-taken successor",
         [(
-            "    if not is_cond_branch(w) or branch_kind(w) != BRANCH_UNCOND:\n",
-            "    if not is_cond_branch(w) or (w >> 26) != 4:\n",
+            "            branch_kind(w) != BRANCH_UNCOND\n",
+            "            (w >> 26) != 4\n",
             1,
         )],
         target="generator",
@@ -781,12 +781,20 @@ LLVM_MUTANTS: tuple[Mutant, ...] = (
             "            if t.link_reg is not None:\n"
             "                self.W(t.link_reg, link_value)\n"
             "            self.end()\n"
-            "            self.instruction(_require_delay_slot(t))\n",
+            "            if t.slot_syscall is not None:\n"
+            "                self.call(\"sr_raw_syscall\", self.s, self.c32(t.slot_syscall),\n"
+            "                          self.c32(t.addr + 4))\n"
+            "            else:\n"
+            "                self.instruction(_require_delay_slot(t))\n",
             "            self.begin(t.addr, t.word)\n"
             "            if t.link_reg is not None:\n"
             "                self.W(t.link_reg, link_value)\n"
             "            self.end()\n"
-            "            self.instruction(_require_delay_slot(t))\n"
+            "            if t.slot_syscall is not None:\n"
+            "                self.call(\"sr_raw_syscall\", self.s, self.c32(t.slot_syscall),\n"
+            "                          self.c32(t.addr + 4))\n"
+            "            else:\n"
+            "                self.instruction(_require_delay_slot(t))\n"
             "            latched = self.latched_target(t.target_reg)\n"
             "            self.code_pointer_check(latched, t.addr)\n",
             1,

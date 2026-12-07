@@ -7,8 +7,9 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 
 | Version | Supported | Status / Support Policy |
 | :--- | :--- | :--- |
-| `main` | :white_check_mark: | Active development line, toward v0.1.0; its builds call themselves `0.1.0-dev`. Fixes for all security reports land here. |
-| `v0.0.3` | :white_check_mark: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `main` | :white_check_mark: | Active development line, toward v0.1.0. Fixes for all security reports land here. |
+| `v0.0.4` | :white_check_mark: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `v0.0.3` | :x: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Superseded by `v0.0.4`; it receives no fixes. |
 | `v0.0.2` | :x: | Second experimental release ([release notes](docs/RELEASE_NOTES_v0.0.2.md)). Superseded by `v0.0.3`; it receives no fixes. |
 | `v0.0.1` | :x: | First experimental release ([#278](https://github.com/Jstar269/nakagawa-recomp/issues/278)). Superseded by `v0.0.2`; it receives no fixes. |
 
@@ -155,6 +156,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/rt/mpeg.c` | FNV-64 | Names a decoded YCbCr picture by its plane bytes, so the `SR_MPEGAV` measurement gives a copy the player converts the picture's presentation time; computed only while `SR_MPEGAV` is on | Keep: measurement key, not integrity |
 | `src/rt/hle_mpeg.c` | FNV-64 | Matches an audio block a guest player outputs to the sceMpeg block it copied (`psmf_av_content`, `SR_MPEGAV` only) | Keep: measurement key, not integrity |
 | `src/rt/ge.c` | FNV-64 | Two uses. Says whether an `SR_VRAMDUMP` raw image read back for the VRAM viewer's Capture row is still the image this run wrote (`ge_vram_capture_digest`); a missing, resized or changed file is refused, not shown. Change detection for a decoded movie picture the media HLE noted (`sr_movie_rows_hash`, #2111): a word-wise FNV-1a fold with a high-half fold after each multiply, checked again before a GE frame is taken for a movie frame; computed only while `SR_MOVIE_UPSCALE` is on. It is probabilistic: a collision keeps a changed note and only chooses the presentation upscaler. Whether a texture is a copy of a picture is decided by comparing bytes, not by this hash. `movie_mutant_fold` is the earlier fold, built only into the movie selftest's mutant | Keep: change detectors, not integrity or security checks: the capture digest is a debugging aid's check on the run's own file, the movie hash only chooses presentation |
+| `src/core/nk_cheats.c` | FNV-64 | Names a cheat in the Cheats panel's saved choices (`cheat_key`, #2639): FNV-1a over the cheat's name and its code lines, so a saved choice finds its cheat again after the file is edited around it; a choice that names no cheat in the list is ignored | Keep: a name for a saved choice, not an integrity or security check; it gates no data, and the cheat itself is checked before it runs |
 | `src/rt/savedata.c` | FNV-64 | Content identity in a SAVE's transaction record: crash recovery deletes or restores a save file only when its size and FNV-1a 64 match the recorded previous or new content, and the record's own hash finds a torn record | Keep: matches a save's own files after a crash, not a security check |
 | `src/rt/ge.c` | FNV-32 | GE transition trace draw identity and watched-buffer hash | Keep: trace key, not integrity |
 | `src/rt/gpu_sdl3vk/ge_gpu.c` | FNV-64 | Texture cache key | Keep: cache key, not integrity |
@@ -171,6 +173,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/ui/backend/nk_ui_sdlr.c` | FNV-32 | Glyph atlas cache key | Keep: cache key, not integrity |
 | `src/ui/backend/nk_ui_vk.c` | FNV-32 | Glyph atlas cache key, as in `nk_ui_sdlr.c` | Keep: cache key, not integrity |
 | `src/ui/nk_ui_widgets.c` | FNV-32 | Picks a placeholder art tint from a key | Keep: not a digest check |
+| `src/platform/n3ds/lite_frame.h` | FNV-32 | Fingerprint of the 16 x 9 picture-centre samples of a presented New 3DS frame (`nk_lite_sample_top`), written to the `LITE_SCANOUT` device-log line so a run shows whether early frames changed | Keep: change detector in a device log, not integrity |
 
 Outside the scan: the vendored FFmpeg subset compiles its byte-identical `libavutil/sha.c`
 ([`src/rt/h264_ffmpeg_sub/PROVENANCE.md`](src/rt/h264_ffmpeg_sub/PROVENANCE.md)), used only by its own

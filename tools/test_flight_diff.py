@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import flight_diff
@@ -101,9 +102,10 @@ class ComparabilityContractTests(unittest.TestCase):
 
     def _comparable_pair(self):
         baseline = make_bundle(
-            [event(1, "sched", arg0=1, version=3),
-             event(2, "hle", arg0=2, version=3, arguments=[7, 0, 0, 0], return_value=None),
-             event(3, "prx", arg0=3, version=3)],
+            [event(1, "sched", kind=3, arg1=0x110, version=3),
+             event(2, "hle", arg0=0x293B45B8, arg1=0x110, arg2=0x08800000, arg3=0x08800008,
+                   version=3, arguments=[7, 0, 0, 0], return_value=0x110),
+             event(3, "prx", kind=6, arg0=0x08900000, arg2=0x08900100, version=3)],
             version=3,
         )
         return baseline, copy.deepcopy(baseline)
@@ -261,6 +263,25 @@ class ComparabilityContractTests(unittest.TestCase):
         candidate2["terminal"]["arg0"] = 9
         divergence = flight_diff.diff_bundles(baseline2, candidate2, "sequence")
         self.assertEqual(divergence[0], "terminal arg0")
+
+    def test_exit_after_one_more_event_diverges_at_the_terminal(self):
+        prefix = [event(1, "sched", kind=3, arg1=0x110, version=3)]
+        baseline = make_bundle(prefix, version=3)
+        candidate = make_bundle(prefix + [event(2, "sched", kind=3, arg0=0x110, arg1=0x111, version=3)], version=3)
+        for align in ("sequence", "class"):
+            with self.subTest(align=align):
+                divergence = flight_diff.diff_bundles(baseline, candidate, align)
+                self.assertIsNotNone(divergence)
+                self.assertEqual(divergence[1:], (baseline["terminal"], candidate["terminal"]))
+
+    def test_changed_hle_call_site_diverges(self):
+        baseline, candidate = self._comparable_pair()
+        candidate["events"][1]["arg2"] = 0x08800004
+        for align in ("sequence", "class"):
+            with self.subTest(align=align):
+                divergence = flight_diff.diff_bundles(baseline, candidate, align)
+                self.assertIsNotNone(divergence)
+                self.assertEqual(divergence[1:], (baseline["events"][1], candidate["events"][1]))
 
     def test_cli_names_a_terminal_divergence_without_a_traceback(self):
         # A terminal is a block, not an event: the report names the field and prints both
@@ -448,13 +469,11 @@ class ComparabilityContractTests(unittest.TestCase):
 
     def test_first_event_divergence_is_still_reported_first(self):
         baseline, candidate = self._comparable_pair()
-        candidate["events"][2]["arg0"] = 0x99
-        candidate["terminal"]["kind"] = 13  # would also diverge; events win
+        candidate["events"][2]["arg2"] = 0x08900104
+        candidate["terminal"]["arg0"] = 9  # would also diverge; events win
         divergence = flight_diff.diff_bundles(baseline, candidate, "sequence")
         self.assertIsNotNone(divergence)
-        self.assertEqual(divergence[0], "sequence 3")
-        self.assertEqual(divergence[1]["arg0"], 3)
-        self.assertEqual(divergence[2]["arg0"], 0x99)
+        self.assertEqual(divergence[1:], (baseline["events"][2], candidate["events"][2]))
 
     def test_cli_distinguishes_incomparable_from_error_and_divergence(self):
         baseline, candidate = self._comparable_pair()
@@ -581,6 +600,23 @@ class GePresentFlightTests(unittest.TestCase):
 
 
 class FlightBundleTests(unittest.TestCase):
+    def test_equal_bundles_with_impossible_history_are_rejected(self):
+        for case, record, terminal, classes, reason, fired in (
+            ("noncontiguous ring", event(2, "sched", kind=3), 2, ["sched"], "exit", 0),
+            ("unretained terminal", event(1, "sched", kind=3), 2, ["sched"], "exit", 0),
+            ("disabled class", event(1, "sched", kind=3), 1, ["hle"], "exit", 0),
+            ("fired exit", event(1, "sched", kind=3), 1, ["sched"], "exit", 1),
+            ("unfired fatal", event(1, "fatal", kind=11), 1, ["fatal"], "fatal", 0),
+        ):
+            with self.subTest(case=case):
+                bundle = make_bundle([record], terminal_reason=reason, terminal_sequence=terminal,
+                                     terminal_kind=11 if reason == "fatal" else 0)
+                bundle["recorder"]["enabled_classes"] = classes
+                bundle["recorder"]["triggers"]["fired"] = fired
+                with self.assertRaises(flight_diff.FlightDiffError) as caught:
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                self.assertNotIsInstance(caught.exception, flight_diff.BundleIncomparable)
+
     def test_schema_accepts_source_safe_bundle(self):
         bundle = make_bundle(
             [
@@ -667,14 +703,21 @@ class FlightBundleTests(unittest.TestCase):
 
     def test_schema_is_read_once_per_process(self):
         bundle = make_bundle([event(1, "sched", version=3)], version=3)
-        flight_diff.validate_bundle(bundle)
-        original = flight_diff.SCHEMA_PATH
-        flight_diff.SCHEMA_PATH = Path(tempfile.gettempdir()) / "flight-diff-missing-schema.json"
-        try:
+        candidate = make_bundle([event(1, "sched", arg0=1, version=3)], version=3)
+        with mock.patch.object(flight_diff, "_SCHEMA_CACHE", None), \
+             mock.patch.object(io, "open", wraps=io.open) as io_open, \
+             mock.patch("builtins.open", wraps=open) as builtin_open:
             flight_diff.validate_bundle(bundle)
-            flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
-        finally:
-            flight_diff.SCHEMA_PATH = original
+            self.assertIsNone(flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence"))
+            self.assertEqual(flight_diff.diff_bundles(bundle, candidate, "sequence"),
+                             ("sequence 1", bundle["events"][0], candidate["events"][0]))
+        schema_reads = [
+            call for call in [*io_open.call_args_list, *builtin_open.call_args_list]
+            if (call.args[0] if call.args else call.kwargs["file"]) in (
+                flight_diff.SCHEMA_PATH, str(flight_diff.SCHEMA_PATH)
+            )
+        ]
+        self.assertEqual(len(schema_reads), 1, "the flight schema must be read once")
 
     def test_schema_v3_rejects_compiled_clock_fields(self):
         bundle = make_bundle([event(1, "sched", version=3)], version=3)
@@ -801,6 +844,23 @@ def v5_refused(sequence, nid=REFUSED_NID, pc=0x08900100):
 
 class RefusalTerminalSchemaTests(unittest.TestCase):
     """Schema 5: a named refusal is a counted event, and the terminal is what ended the run."""
+
+    def test_inconsistent_refusal_metadata_rejects_equal_bundles(self):
+        first = dict(v5_refused(1), arg2=0x110)
+        second = dict(v5_refused(2), arg2=0x110)
+        nid = {"nid": REFUSED_NID, "count": 1}
+        cases = (
+            ("first pc without a refusal", [], dict(v5_refusals([]), first_pc=0x08900100)),
+            ("wrong first NID", [first], dict(v5_refusals([nid], first_sequence=1), first_nid=SECOND_REFUSED_NID)),
+            ("duplicate NID entries", [first, second], v5_refusals([nid, dict(nid)], first_sequence=1)),
+        )
+        for case, events, refusals in cases:
+            with self.subTest(case=case):
+                bundle = v5_bundle(events, reason="exit", refusals=refusals)
+                bundle["recorder"]["enabled_classes"] = ["unsupported"]
+                with self.assertRaises(flight_diff.FlightDiffError) as caught:
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                self.assertNotIsInstance(caught.exception, flight_diff.BundleIncomparable)
 
     def test_refusal_then_later_fatal_terminates_at_the_fatal(self):
         events = [
@@ -1342,6 +1402,16 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         return v7_bundle(events, triggers=v7_triggers("pc", pc=PC_TRIGGER, fired=1),
                          reason="trigger", sequence=3, kind=1, arg0=PC_TRIGGER)
 
+    def _checkpoint_triggered(self):
+        events = [event(1, "sched", kind=3, arg1=0x110),
+                  event(2, "sched", kind=4, arg0=0x110, arg1=0x110),
+                  event(3, "sched", kind=3, arg0=0x110, arg1=0x111),
+                  event(4, "sched", kind=4, arg0=0x111, arg1=0x111),
+                  event(5, "sched", kind=3, arg0=0x111, arg1=0x112)]
+        checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
+        return v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
+                         reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
+
     def test_untriggered_schema_7_bundle_validates(self):
         flight_diff.validate_bundle(v7_bundle([event(1, "sched", kind=3, version=7)]))
 
@@ -1392,6 +1462,35 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(flight_diff.FlightDiffError, "first event at the armed pc"):
             flight_diff.validate_bundle(late)
 
+    def test_pc_trigger_terminal_must_agree_with_the_matched_event(self):
+        for field, wrong in (("kind", 3), ("arg0", PC_TRIGGER + 4)):
+            with self.subTest(field=field):
+                bundle = self._pc_triggered()
+                bundle["terminal"][field] = wrong
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
+
+    def test_pc_trigger_rejects_the_wrong_pc_in_the_matched_event(self):
+        bundle = self._pc_triggered()
+        flight_diff.validate_bundle(bundle)
+        bundle["events"][-1]["arg2"] = PC_TRIGGER + 4
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(bundle)
+
+    def test_trigger_policy_rejects_kinds_it_cannot_record(self):
+        for case, triggers, classes in (
+            ("watch class disabled", v7_triggers("watch"), ["sched"]),
+            ("GE class disabled", v7_triggers("ge-draw", ge_draw=1), ["sched"]),
+            ("fatal checkpoint", v7_triggers("checkpoint", checkpoint={"kind": 11, "occurrence": 1, "after": 0}),
+             ["fatal"]),
+            ("checkpoint class disabled", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
+             ["hle"]),
+        ):
+            with self.subTest(case=case):
+                bundle = v7_bundle([], triggers=triggers, classes=classes)
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
+
     def test_record_freezes_at_a_non_checkpoint_trigger(self):
         bundle = self._pc_triggered()
         bundle["terminal"]["sequence"] = 2
@@ -1401,11 +1500,7 @@ class TriggerPolicySchemaTests(unittest.TestCase):
             flight_diff.validate_bundle(bundle)
 
     def test_checkpoint_window_is_bounded_by_after_and_the_limit(self):
-        events = [event(index, "sched", kind=3 if index % 2 else 4, version=7)
-                  for index in range(1, 6)]
-        checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
-        bundle = v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
-                           reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
+        bundle = self._checkpoint_triggered()
         flight_diff.validate_bundle(bundle)
         too_long = copy.deepcopy(bundle)
         too_long["recorder"]["triggers"]["checkpoint"]["after"] = 1
@@ -1424,29 +1519,20 @@ class TriggerPolicySchemaTests(unittest.TestCase):
     def test_a_shorter_checkpoint_window_is_a_divergence_not_a_match(self):
         # A run that ends inside the post-trigger window keeps the trigger terminal, so the
         # terminals agree; the event missing from the shorter window is the divergence.
-        events = [event(index, "sched", kind=3 if index % 2 else 4, version=7)
-                  for index in range(1, 6)]
-        checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
-        baseline = v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
-                             reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
-        candidate = copy.deepcopy(baseline)
-        candidate["events"].pop()
-        candidate["recorder"]["recorded"] = 4
-        flight_diff.validate_bundle(candidate)
-        divergence = flight_diff.diff_bundles(baseline, candidate, "sequence")
-        self.assertIsNotNone(divergence)
-        self.assertEqual(divergence[0], "sequence 5")
-        self.assertEqual(divergence[1]["sequence"], 5)
-        self.assertIsNone(divergence[2])
-        divergence = flight_diff.diff_bundles(baseline, candidate, "class")
-        self.assertIsNotNone(divergence)
-        self.assertEqual(divergence[0], "class sched occurrence 4")
-        self.assertIsNone(divergence[2])
+        longer = self._checkpoint_triggered()
+        shorter = copy.deepcopy(longer)
+        extra = shorter["events"].pop()
+        shorter["recorder"]["recorded"] = len(shorter["events"])
+        for align, label in (("sequence", "sequence 5"), ("class", "class sched occurrence 4")):
+            with self.subTest(align=align, extra_on="baseline"):
+                self.assertEqual(flight_diff.diff_bundles(longer, shorter, align), (label, extra, None))
+            with self.subTest(align=align, extra_on="candidate"):
+                self.assertEqual(flight_diff.diff_bundles(shorter, longer, align), (label, None, extra))
         with tempfile.TemporaryDirectory() as directory:
             left = Path(directory) / "baseline.json"
             right = Path(directory) / "candidate.json"
-            left.write_text(json.dumps(baseline), encoding="utf-8")
-            right.write_text(json.dumps(candidate), encoding="utf-8")
+            left.write_text(json.dumps(longer), encoding="utf-8")
+            right.write_text(json.dumps(shorter), encoding="utf-8")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 status = flight_diff.main([str(left), str(right)])
@@ -1486,6 +1572,54 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         no_class["terminal"]["sequence"] = 0
         with self.assertRaisesRegex(flight_diff.FlightDiffError, "exactly when the watch class is on"):
             flight_diff.validate_bundle(no_class)
+
+    def test_watch_changes_require_nonempty_overlap(self):
+        address = 0x08A00000
+        for store, width in ((address + 1, 0), (address - 4, 4)):
+            with self.subTest(store=store, width=width):
+                change = event(1, "watch", kind=31, arg0=0x08800100, arg1=store, arg2=width, arg3=1)
+                bundle = v7_bundle([change], classes=["watch"],
+                                   watch_range={"address": address, "length": 8})
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
+
+    def test_watch_trigger_names_the_first_change_and_its_store_address(self):
+        address = 0x08A00000
+        first = event(1, "watch", kind=31, arg0=0x08800100, arg1=address, arg2=4, arg3=1)
+        # The first write populated the shadow. The second changes a known byte.
+        second = event(2, "watch", kind=31, arg0=0x08800104, arg1=address, arg2=4 | (1 << 8), arg3=2)
+        for case, events, terminal_address in (
+            ("wrong store address", [first], address + 4),
+            ("late trigger", [first, second], address),
+        ):
+            with self.subTest(case=case):
+                bundle = v7_bundle(events, triggers=v7_triggers("watch", fired=1),
+                                   reason="trigger", kind=31, arg0=terminal_address,
+                                   classes=["watch"], watch_range={"address": address, "length": 8})
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
+
+    def test_checkpoint_terminal_names_the_armed_occurrence(self):
+        checkpoint = {"kind": 3, "occurrence": 1, "after": 0}
+        bundle = v7_bundle([event(1, "sched", kind=3, arg1=0x110)],
+                           triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
+                           reason="trigger", kind=3, arg0=2, classes=["sched"])
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(bundle)
+
+    def test_slid_trigger_windows_cannot_retain_more_than_the_armed_ordinal(self):
+        for events, triggers in (
+            ([event(2, "ge", kind=25, arg0=0x08900000, arg1=0x08900004, arg2=3, arg3=3),
+              event(3, "ge", kind=25, arg0=0x08900000, arg1=0x08900008, arg2=3, arg3=3)],
+             v7_triggers("ge-draw", ge_draw=1, fired=1)),
+            ([event(2, "sched", kind=3, arg1=0x110), event(3, "sched", kind=3, arg0=0x110, arg1=0x111)],
+             v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}, fired=1)),
+        ):
+            with self.subTest(mode=triggers["mode"]):
+                bundle = v7_bundle(events, triggers=triggers, reason="trigger", kind=events[-1]["kind"], arg0=1,
+                                   classes=[events[-1]["class"]], limit=2, dropped=1)
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
 
     def test_differing_trigger_parameters_or_watch_ranges_are_incomparable(self):
         baseline = self._pc_triggered()

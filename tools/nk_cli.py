@@ -76,6 +76,7 @@ from nk_core.prep_engine import (  # noqa: E402
 from nk_core.iso_inspect import iso_executable_sha256  # noqa: E402
 from nk_core.title_registry import get_default_registry  # noqa: E402
 from nk_core.launcher import psp_boot_path as _psp_boot_path  # noqa: E402
+from nk_core import decrypt_tool  # noqa: E402
 from nk_core import disc_expand_tool  # noqa: E402
 from nk_core import disc_verify  # noqa: E402
 from nk_core.library import (  # noqa: E402
@@ -5078,10 +5079,11 @@ def _bringup_stage_summary(report: dict) -> str:
                   "says why and what to do next)")
     elif report["failure_class"] == "EXECUTABLE_UNSUPPORTED":
         detail = (" (the disc's program file is not usable yet; an encrypted one is "
-                  "decrypted by the player's disc check, so open this disc in the player "
-                  "once, then run this again with --user-data-root set to the player's "
-                  "data folder: this run looks for the decrypted program only in its own "
-                  "data folder)")
+                  "decrypted by the player's disc check. Run this again with "
+                  "--decrypt-with-disc-check to run that check here; a file it refuses is "
+                  "named above. Or open this disc in the player once, then run this again "
+                  "with --user-data-root set to the player's data folder: this run looks "
+                  "for the decrypted program only in its own data folder)")
     elif report["failure_class"] == "GUEST_EXIT_REQUESTED":
         frames = (report.get("presentation") or {}).get("frame_submissions") or 0
         detail = (f" (the game asked to exit, with sceKernelExitGame, after presenting {frames} "
@@ -5138,11 +5140,12 @@ def _bringup_stage_summary(report: dict) -> str:
         )
     elif report["failure_class"] == "GUEST_MODULE_DECRYPTION_REQUIRED":
         detail = (
-            " (ENCRYPTED_MODULE: a guest module is encrypted. The player decrypts it "
-            "from your own disc when it checks the disc: open this disc in the player "
-            "once, then run this again with --user-data-root set to the player's data "
-            "folder, or place a decrypted copy from your own copy in the title's "
-            "decrypted folder)"
+            " (ENCRYPTED_MODULE: a guest module is encrypted. The player's disc check "
+            "decrypts it from your own disc: run this again with "
+            "--decrypt-with-disc-check to run that check here; a module it refuses is "
+            "named above. Or open this disc in the player once, then run this again with "
+            "--user-data-root set to the player's data folder, or place a decrypted copy "
+            "from your own copy in the title's decrypted folder)"
         )
     elif report["failure_class"] == "RUNTIME_HLE_REGISTRY_UNAVAILABLE":
         detail = (
@@ -5757,10 +5760,12 @@ def _runtime_thread_waits(lines: list[str]) -> tuple[list[dict], int]:
             if blocked := _RUNTIME_THREAD_BLOCKED_IN.search(waits):
                 row["blocked_in"] = blocked.group(1)
                 waits = waits[:blocked.start()]
-            if kind := _RUNTIME_WAIT_OBJECT_KIND.match(waits):
-                row["waits_on"] = kind.group(1)
-            elif waits.startswith(" on uid 0x"):
+            # A uid no kernel object has (src/rt/sched.c) is printed as `on uid 0x...`; checked
+            # first because the kind pattern would read it as a kind called "uid" (#3551).
+            if waits.startswith(" on uid 0x"):
                 row["waits_on"] = "unknown object"
+            elif kind := _RUNTIME_WAIT_OBJECT_KIND.match(waits):
+                row["waits_on"] = kind.group(1)
             if imported := _RUNTIME_THREAD_LAST_IMPORT.fullmatch(last):
                 row["last_import"] = imported.group(1)
                 row["last_import_result"] = imported.group(2)
@@ -6106,6 +6111,30 @@ def _bringup_expand_disc(st):
     st.iso_path = iso_path
 
 
+def _bringup_disc_check(iso_path: Path, user_root: Path, disc_id: str) -> None:
+    """Run the player's disc check here (``bringup --decrypt-with-disc-check``).
+
+    The disc's own encrypted program and modules are decrypted by the project's one
+    decryption boundary (``nk_decrypt``, through ``decrypt_tool.decrypt_disc`` as the
+    library build runs it) into ``titles/<DISC_ID>/decrypted`` of this bring-up's data
+    folder, where the inspection below looks for them. This route decides nothing about a
+    file: one the boundary refuses stays encrypted and is named here, and the bring-up
+    then stops at its own boundary for that file.
+    """
+    try:
+        rows = decrypt_tool.decrypt_disc(iso_path, user_root, disc_id,
+                                         decrypt_tool.find_or_build_tool(ROOT))
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"The disc check could not run: {exc}")
+        return
+    refused = [row for row in rows if row["status"] != 0]
+    for row in refused:
+        print(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
+    if rows:
+        print(f"The disc check decrypted {len(rows) - len(refused)} of {len(rows)} "
+              "encrypted file(s) on this disc.")
+
+
 def _bringup_inspect(st):
     """Inspect the disc and check the executable is one the route supports."""
     (fail_stage, iso_path, metadata, module_dir, preflight, report, report_path, set_stage, user_root) = (
@@ -6134,6 +6163,8 @@ def _bringup_inspect(st):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
+        if getattr(st.args, "decrypt_with_disc_check", False):
+            _bringup_disc_check(iso_path, user_root, metadata.disc_id)
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
@@ -7336,6 +7367,9 @@ def main() -> int:
     p_bringup.add_argument("--user-data-root", type=Path, default=None,
                            help="Player data folder to build into, shared with other bring-ups "
                                 "(default: <work-dir>/user-data, this run's own)")
+    p_bringup.add_argument("--decrypt-with-disc-check", action="store_true",
+                           help="Run the player's disc check first: decrypt the disc's own "
+                                "encrypted program and modules into the data folder")
     p_bringup.add_argument("--launch-timeout", type=_launch_timeout_argument,
                            default=BRINGUP_LAUNCH_TIMEOUT_DEFAULT_SECONDS,
                            help="Hard launch limit in seconds "
