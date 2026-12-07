@@ -19,7 +19,8 @@ the supported CPython executable if it differs from the test interpreter.
 from __future__ import annotations
 
 import copy
-from contextlib import suppress
+from contextlib import redirect_stderr, redirect_stdout, suppress
+import io
 import json
 import os
 from pathlib import Path
@@ -288,6 +289,217 @@ class CorpusPinTests(unittest.TestCase):
                     homebrew_corpus.build_program("gu-cube", pspdev, output)
             make.assert_not_called()
             self.assertFalse(output.exists())
+
+    def test_validate_enforces_schema_pin_formats_and_custom_lock(self) -> None:
+        """Callers rely on validate() to enforce schema version, lowercase hex pins, and lock agreement."""
+        def refused(mutate, message: str, *, lock: dict[str, object] | None = None) -> None:
+            broken = copy.deepcopy(self.corpus)
+            mutate(broken)
+            with self.assertRaisesRegex(homebrew_corpus.CorpusError, message):
+                homebrew_corpus.validate(broken, lock=lock)
+
+        refused(lambda c: c.update(schema_version=2), "schema_version must be 1")
+        refused(lambda c: c["source"].pop("license_blob_sha1"), "license_blob_sha1 is missing")
+        refused(lambda c: c["source"].update(license_blob_sha1="A" * 40), "license_blob_sha1 is missing")
+        refused(lambda c: c["source"]["delivery"].update(archive_sha256="a" * 32), "archive_sha256 is missing")
+        refused(lambda c: c["source"]["delivery"].update(release="v99990101"), "corpus delivery differs")
+        refused(lambda c: c["source"].update(license_expression="MIT"), "corpus licence differs")
+
+        custom = copy.deepcopy(self.corpus)
+        custom_commit = "1" * 40
+        custom_sha256 = "2" * 64
+        custom["source"]["commit"] = custom_commit
+        custom["source"]["license_expression"] = "MIT"
+        custom["source"]["delivery"]["release"] = "v20990101"
+        custom["source"]["delivery"]["archive_sha256"] = custom_sha256
+        custom_lock = {
+            "components": {"pspsdk": {"commit": custom_commit, "license_expression": "MIT"}},
+            "distribution": {"release": "v20990101", "archive_sha256": custom_sha256},
+        }
+        homebrew_corpus.validate(custom, lock=custom_lock)
+
+    def test_validate_enforces_program_metadata_shared_files_and_identifiers(self) -> None:
+        """Build and provenance callers rely on validate() to reject bad IDs, targets, credits, and shared_files."""
+        def refused(mutate, message: str) -> None:
+            broken = copy.deepcopy(self.corpus)
+            mutate(broken)
+            with self.assertRaisesRegex(homebrew_corpus.CorpusError, message):
+                homebrew_corpus.validate(broken)
+
+        for bad_id in ("Gu_Cube", "UPPER", ""):
+            refused(lambda c, i=bad_id: c["programs"][0].update(id=i), "malformed or repeated")
+        for bad_target in ("-cube", "_cube", "cube/evil", "cube.elf"):
+            refused(lambda c, t=bad_target: c["programs"][0].update(target=t), "plain filename stem")
+        refused(lambda c: c["programs"][0].update(copyright=[]), "title and copyright holders are required")
+        refused(lambda c: c["programs"][0].update(title=""), "title and copyright holders are required")
+        refused(lambda c: c["programs"][0]["files"][0].update(path=123), "inside the samples root")
+        refused(
+            lambda c: c["programs"][0]["shared_files"][0].update(git_blob_sha1="not-a-sha1"),
+            "40-hex git_blob_sha1",
+        )
+
+    def test_verify_sources_accepts_matching_tree_and_checks_shared_files_and_file_kind(self) -> None:
+        """verify_sources() must pass a matching tree and report shared_files, directories, and outside resolves."""
+        main_bytes = b"int main(void) { return 0; }\n"
+        shared_bytes = b"void helper(void) {}\n"
+        synthetic = {
+            "programs": [
+                {
+                    "id": "demo-app",
+                    "files": [{"path": "demo/main.c", "git_blob_sha1": homebrew_corpus.git_blob_sha1(main_bytes)}],
+                    "shared_files": [
+                        {"path": "common/helper.c", "git_blob_sha1": homebrew_corpus.git_blob_sha1(shared_bytes)},
+                    ],
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory(prefix="nk-corpus-verify-") as tmp:
+            root = Path(tmp) / "samples"
+            main_file = root / "demo" / "main.c"
+            shared_file = root / "common" / "helper.c"
+            main_file.parent.mkdir(parents=True)
+            shared_file.parent.mkdir(parents=True)
+            main_file.write_bytes(main_bytes)
+            shared_file.write_bytes(shared_bytes)
+
+            self.assertEqual(homebrew_corpus.verify_sources(synthetic, root), [])
+
+            shared_file.write_bytes(b"tampered shared file")
+            shared_diffs = homebrew_corpus.verify_sources(synthetic, root)
+            self.assertEqual(len(shared_diffs), 1, shared_diffs)
+            self.assertIn("common/helper.c", shared_diffs[0])
+            self.assertIn("pinned", shared_diffs[0])
+            shared_file.write_bytes(shared_bytes)
+
+            main_file.unlink()
+            main_file.mkdir()
+            dir_diffs = homebrew_corpus.verify_sources(synthetic, root)
+            self.assertEqual(len(dir_diffs), 1, dir_diffs)
+            self.assertIn("demo/main.c", dir_diffs[0])
+            self.assertIn("missing", dir_diffs[0])
+            main_file.rmdir()
+            main_file.write_bytes(main_bytes)
+
+            outside = Path(tmp) / "outside.c"
+            outside.write_bytes(main_bytes)
+            real_resolve = Path.resolve
+
+            def fake_resolve(path_obj: Path, strict: bool = False) -> Path:
+                if path_obj.name == "main.c":
+                    return real_resolve(outside, strict=strict)
+                return real_resolve(path_obj, strict=strict)
+
+            with patch.object(Path, "resolve", fake_resolve):
+                escape_diffs = homebrew_corpus.verify_sources(synthetic, root)
+            self.assertEqual(len(escape_diffs), 1, escape_diffs)
+            self.assertIn("resolves outside the samples root", escape_diffs[0])
+
+    def test_build_program_validates_id_toolchain_and_stages_isolated_make(self) -> None:
+        """build_program() must guard unknown IDs and missing tools, stage shared files with clean env, and not overwrite."""
+        makefile_bytes = b"all:\n"
+        shared_bytes = b"/* shared */\n"
+        synthetic_corpus = {
+            "source": {"delivery": {"samples_root": "psp/sdk/samples"}},
+            "programs": [
+                {
+                    "id": "demo-app",
+                    "sample_dir": "demo",
+                    "target": "demo",
+                    "files": [
+                        {"path": "demo/Makefile", "git_blob_sha1": homebrew_corpus.git_blob_sha1(makefile_bytes)},
+                    ],
+                    "shared_files": [
+                        {"path": "common/helper.c", "git_blob_sha1": homebrew_corpus.git_blob_sha1(shared_bytes)},
+                    ],
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory(prefix="nk-corpus-build-unit-") as tmp:
+            pspdev = Path(tmp) / "pspdev"
+            (pspdev / "bin").mkdir(parents=True)
+            samples = pspdev / "psp" / "sdk" / "samples"
+            (samples / "demo").mkdir(parents=True)
+            (samples / "common").mkdir(parents=True)
+            (samples / "demo" / "Makefile").write_bytes(makefile_bytes)
+            (samples / "common" / "helper.c").write_bytes(shared_bytes)
+            out = Path(tmp) / "out" / "demo.elf"
+
+            with (
+                patch.object(homebrew_corpus, "load_corpus", return_value=synthetic_corpus),
+                patch.object(homebrew_corpus, "validate"),
+            ):
+                with self.assertRaisesRegex(homebrew_corpus.CorpusError, "unknown corpus program"):
+                    homebrew_corpus.build_program("no-such-program", pspdev, out)
+
+                (pspdev / "bin" / "psp-gcc").touch()
+                with self.assertRaisesRegex(homebrew_corpus.CorpusError, "missing bin/psp-config"):
+                    homebrew_corpus.build_program("demo-app", pspdev, out)
+
+                (pspdev / "bin" / "psp-config").touch()
+                expected_elf = b"\x7fELF-synthetic-demo"
+                observed: dict[str, object] = {}
+
+                def fake_run(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool, timeout: int) -> None:
+                    observed["cmd"] = cmd
+                    observed["check"] = check
+                    observed["env"] = dict(env)
+                    observed["shared_staged"] = (cwd.parent / "common" / "helper.c").read_bytes()
+                    (cwd / "demo.elf").write_bytes(expected_elf)
+
+                dirty_env = {
+                    "MAKEFLAGS": "-j99",
+                    "GNUMAKEFLAGS": "-k",
+                    "MFLAGS": "-s",
+                    "MAKEFILES": "extra.mk",
+                }
+                with (
+                    patch.dict(os.environ, dirty_env, clear=False),
+                    patch.object(homebrew_corpus.subprocess, "run", side_effect=fake_run),
+                ):
+                    homebrew_corpus.build_program("demo-app", pspdev, out)
+
+                self.assertEqual(observed["cmd"], ["make", "demo.elf"])
+                self.assertIs(observed["check"], True)
+                self.assertEqual(observed["shared_staged"], shared_bytes)
+                run_env = observed["env"]
+                assert isinstance(run_env, dict)
+                resolved_pspdev = pspdev.resolve()
+                self.assertEqual(run_env.get("PSPDEV"), str(resolved_pspdev))
+                self.assertTrue(str(run_env.get("PATH", "")).startswith(str(resolved_pspdev / "bin") + os.pathsep))
+                for flag in dirty_env:
+                    self.assertNotIn(flag, run_env)
+                self.assertEqual(out.read_bytes(), expected_elf)
+
+                with (
+                    patch.object(homebrew_corpus.subprocess, "run", side_effect=fake_run),
+                    self.assertRaises(FileExistsError),
+                ):
+                    homebrew_corpus.build_program("demo-app", pspdev, out)
+
+    def test_main_cli_returns_zero_on_success_and_exits_nonzero_on_error(self) -> None:
+        """CLI callers rely on exit code 0 on build success and non-zero exit with diagnostics on failure."""
+        argv = ["homebrew_corpus.py", "build", "gu-cube", "--pspdev", "pspdev-dir", "--out", "out.elf"]
+        stdout_buf = io.StringIO()
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(homebrew_corpus, "build_program") as mock_build,
+            redirect_stdout(stdout_buf),
+        ):
+            rc = homebrew_corpus.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("Built gu-cube:", stdout_buf.getvalue())
+        mock_build.assert_called_once_with("gu-cube", Path("pspdev-dir"), Path("out.elf"))
+
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(homebrew_corpus, "build_program", side_effect=homebrew_corpus.CorpusError("bad pin")),
+            redirect_stderr(stderr_buf),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            homebrew_corpus.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("homebrew corpus: bad pin", stderr_buf.getvalue())
 
     @unittest.skipUnless(os.environ.get(REQUIRED_ENV) == "1", "NOT_RUN: corpus build was not requested")
     def test_pinned_samples_build_to_guest_elfs(self) -> None:
