@@ -7075,6 +7075,27 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(saves_test_has_text(data_bin, "added bytes"));
     app->is_game_running = false;
 
+    /* The first move to the shared stick (#2744) holds the stick lock, maybe in another window:
+       the old folder is not written under it, and Restore and Add refuse by name. */
+    {
+        char saves_real[NK_MAX_PATH];
+        NkMemstickPaths stick_paths;
+        NkFileLock mover;
+        assert(nk_platform_real_path(f.saves_root, saves_real, sizeof(saves_real)));
+        assert(nk_memstick_layout_paths(saves_real, &stick_paths));
+        assert(nk_platform_file_lock_acquire(&mover, stick_paths.lock, 0u));
+        assert(player_app_restore_saves(app, 0, list[2].path, "20261104-100650", kept,
+                                        sizeof(kept), error, sizeof(error)) ==
+               PLAYER_SAVES_FAILED);
+        assert(strstr(error, "STICK_IN_USE") != NULL && kept[0] == '\0');
+        assert(player_app_add_save(app, 0, pick, true, false, "20261104-100650", added,
+                                   sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, "STICK_IN_USE") != NULL);
+        assert(saves_test_has_text(data_bin, "added bytes"));
+        assert(player_app_list_save_backups(app, 0, list, 8, &total) == 3u);
+        nk_platform_file_lock_release(&mover);
+    }
+
     /* Remove from library with the saves box ticked backs them up first, into the
        folder the removal leaves alone. */
     assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,

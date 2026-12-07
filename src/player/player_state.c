@@ -9684,10 +9684,10 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
                             out_path_size, error, error_size);
 }
 
-PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
-                                           const char *backup_path, const char *stamp,
-                                           char *kept, size_t kept_size, char *error,
-                                           size_t error_size) {
+static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_index,
+                                                   const char *backup_path, const char *stamp,
+                                                   char *kept, size_t kept_size, char *error,
+                                                   size_t error_size) {
     char backups[NK_MAX_PATH];
     char folder[NK_MAX_PATH];
     char parent[NK_MAX_PATH];
@@ -11075,10 +11075,11 @@ done:
     return result;
 }
 
-PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char *picked_folder,
-                                      bool replace, bool other_name, const char *stamp,
-                                      char *added, size_t added_size, char *error,
-                                      size_t error_size) {
+static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
+                                               const char *picked_folder, bool replace,
+                                               bool other_name, const char *stamp, char *added,
+                                               size_t added_size, char *error,
+                                               size_t error_size) {
     char picked[NK_MAX_PATH];
     char folder[NK_MAX_PATH];
     char savedata[NK_MAX_PATH + 32];
@@ -11227,6 +11228,71 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                        picked, (unsigned long)copy.entries, (unsigned long long)copy.bytes,
                        exists ? ", replacing the one there" : "");
     return PLAYER_SAVES_DONE;
+}
+
+/* The first move to the shared stick runs under the stick lock (#2744). A write to the old
+   per-game folder holds the same lock from choosing the place to the end of the write, so a
+   first move in another window cannot retire the folder under it. True with *held when the
+   lock is held for an old-folder write; true without it when the place is no longer the old
+   folder (the action then uses the stick or refuses by its place); false with the refusal in
+   error. */
+static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const char *tail,
+                                         char *error, size_t error_size) {
+    char saves[NK_MAX_PATH];
+    char real[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    bool io = false;
+    *held = false;
+    if (player_app_saves_place(NULL) != PLAYER_SAVES_OLD_FOLDER) return true;
+    if (!nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
+        !nk_platform_mkdir_p(saves) || !nk_platform_real_path(saves, real, sizeof(real)) ||
+        !nk_memstick_layout_paths(real, &paths)) {
+        player_saves_error(error, error_size, "The save folder could not be found. %s", tail);
+        return false;
+    }
+    if (!player_stick_take_lock(&paths, lock, &io)) {
+        player_stick_lock_refusal(io, tail, error, error_size);
+        return false;
+    }
+    *held = true;
+    if (player_app_saves_place(NULL) != PLAYER_SAVES_OLD_FOLDER) {
+        nk_platform_file_lock_release(lock);
+        *held = false;
+    }
+    return true;
+}
+
+PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
+                                           const char *backup_path, const char *stamp,
+                                           char *kept, size_t kept_size, char *error,
+                                           size_t error_size) {
+    NkFileLock lock;
+    bool held = false;
+    if (error && error_size) error[0] = '\0';
+    if (kept && kept_size) kept[0] = '\0';
+    if (!player_saves_hold_old_folder(&lock, &held, "Nothing was restored.", error, error_size))
+        return PLAYER_SAVES_FAILED;
+    PlayerSavesResult result = player_saves_restore_held(app, game_index, backup_path, stamp,
+                                                         kept, kept_size, error, error_size);
+    if (held) nk_platform_file_lock_release(&lock);
+    return result;
+}
+
+PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char *picked_folder,
+                                      bool replace, bool other_name, const char *stamp,
+                                      char *added, size_t added_size, char *error,
+                                      size_t error_size) {
+    NkFileLock lock;
+    bool held = false;
+    if (error && error_size) error[0] = '\0';
+    if (added && added_size) added[0] = '\0';
+    if (!player_saves_hold_old_folder(&lock, &held, "No save was added.", error, error_size))
+        return PLAYER_SAVES_FAILED;
+    PlayerSavesResult result = player_saves_add_held(app, game_index, picked_folder, replace,
+                                                     other_name, stamp, added, added_size, error,
+                                                     error_size);
+    if (held) nk_platform_file_lock_release(&lock);
+    return result;
 }
 
 void player_app_clear_shared_library_cache(PlayerApp *app) {
