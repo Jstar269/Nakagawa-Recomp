@@ -67,7 +67,20 @@ static void dcache_range_notify_gpu(uint32_t addr, uint32_t size) {
     sr_gpu_vram_dirty(addr, size);
 }
 
+/* The whole-cache forms report every guest RAM byte the arena holds, not only main RAM at
+ * SR_RAM_BASE. An executable linked at address zero keeps its data, and with it any RAM
+ * texture it builds, in the flat arena below the VRAM window. Hot Shots Tennis is one such
+ * title: it copies its glyph atlas there and then calls sceKernelDcacheWritebackAll, and while
+ * the notice named main RAM only, new glyphs stayed blank. Nothing is mapped below
+ * SR_PSP_UNMAPPED_END. Everything from the VRAM window up to SR_RAM_BASE is skipped: VRAM for
+ * the reason the range form skips it, and the renderer reads any 0x04xxxxxx address as VRAM,
+ * so a notice past the window's end would mark every render target CPU-written and draw
+ * stale CPU bytes over the GPU's pictures. The compact arena maps only main RAM, VRAM and the
+ * scratchpad, so it has no such low data and keeps the main-RAM notice. */
 static void dcache_all_notify_gpu(void) {
+#ifndef SR_LITE_COMPACT_MEMORY
+    sr_gpu_vram_dirty(SR_PSP_UNMAPPED_END, SR_VRAM_CPU_BASE - SR_PSP_UNMAPPED_END);
+#endif
     sr_gpu_vram_dirty(SR_RAM_BASE, SR_GUEST_RAM_SIZE);
 }
 

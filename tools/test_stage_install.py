@@ -1708,6 +1708,35 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(sorted(Path(kept).name for kept in summary["kept"]),
                          ["data", "portable.txt"])
 
+    def test_portable_keep_names_follow_host_case_rules(self):
+        current = self.dest / "bin"
+        old = self.dest / "bin.old"
+        old.mkdir()
+        # On POSIX, use an exact marker to enter the portable branch and exercise
+        # the data name comparison there and in the leftover directory.
+        marker_name = "PORTABLE.TXT" if os.name == "nt" else "portable.txt"
+        for folder in (current, old):
+            (folder / "Data").mkdir()
+            (folder / "Data" / "save.sav").write_bytes(b"save")
+            (folder / marker_name).write_bytes(b"marker")
+            (folder / "installed.dll").write_bytes(b"program")
+
+        summary = stage_install.uninstall(self.dest)
+
+        self.assertTrue((self.dest / stage_install.MARKER).is_file())
+        for folder in (current, old):
+            with self.subTest(bin=folder.name):
+                self.assertFalse((folder / "installed.dll").exists())
+                marker = folder / marker_name
+                data = folder / "Data"
+                self.assertIn(str(marker), summary["kept"])
+                self.assertEqual(marker.read_bytes(), b"marker")
+                if os.name == "nt":
+                    self.assertIn(str(data), summary["kept"])
+                    self.assertEqual((data / "save.sav").read_bytes(), b"save")
+                else:
+                    self.assertFalse(data.exists())
+
     def test_a_second_uninstall_of_a_finished_one_is_refused(self):
         stage_install.uninstall(self.dest)
         with self.assertRaisesRegex(stage_install.InstallError, "INSTALL_DESTINATION_NOT_OWNED"):

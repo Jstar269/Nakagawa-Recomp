@@ -3,7 +3,7 @@
 
 """Unit tests for the private<->public drift classifier."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -174,6 +174,50 @@ class ExcludedPathLoadingTests(unittest.TestCase):
             self.assertEqual([f["category"] for f in findings
                               if f["path"] == "private[1]/notes.txt"], ["UNKNOWN"])
 
+    def test_empty_exact_list_keeps_the_recorded_globs(self):
+        """An empty excluded_paths beside recorded globs is still the manifest's answer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export, source = Path(tmp) / "export", Path(tmp) / "source"
+            _write(export, drift.EXPORT_MANIFEST, json.dumps(
+                {"excluded_paths": [], "excluded_globs": ["font/*.pgf"]}))
+            _write(source, drift.PROFILE_PATH, json.dumps(
+                {"exclude_paths": ["other.c"], "exclude_globs": ["profile/*.bin"],
+                 "exclude_prefixes": ["private[1]/"]}))
+            exact, globs = drift.load_excluded_paths(export, source_root=source)
+            self.assertEqual(exact, frozenset())
+            self.assertTrue(drift.is_excluded("font/x.pgf", exact, globs))
+            self.assertTrue(drift.is_excluded("private[1]/notes.txt", exact, globs))
+            self.assertFalse(drift.is_excluded("profile/x.bin", exact, globs))
+
+    def test_empty_exact_list_keeps_the_recorded_globs_without_a_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, drift.EXPORT_MANIFEST, json.dumps(
+                {"excluded_paths": [], "excluded_globs": ["font/*.pgf"]}))
+            exact, globs = drift.load_excluded_paths(root, source_root=root)
+            self.assertEqual((exact, globs), (frozenset(), ["font/*.pgf"]))
+
+    def test_manifest_with_nothing_recorded_still_falls_back_to_the_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export, source = Path(tmp) / "export", Path(tmp) / "source"
+            _write(export, drift.EXPORT_MANIFEST, json.dumps(
+                {"excluded_paths": [], "excluded_globs": []}))
+            _write(source, drift.PROFILE_PATH, json.dumps(
+                {"exclude_paths": ["other.c"], "exclude_globs": ["profile/*.bin"]}))
+            exact, globs = drift.load_excluded_paths(export, source_root=source)
+            self.assertIn("other.c", exact)
+            self.assertTrue(drift.is_excluded("profile/x.bin", exact, globs))
+
+    def test_manifest_that_is_not_a_json_object_is_a_named_error(self):
+        for text in ("[]", '"text"', "7", "null"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write(root, drift.EXPORT_MANIFEST, text)
+                with self.assertRaises(ValueError) as caught:
+                    drift.load_excluded_paths(root, source_root=root)
+                self.assertIn(drift.EXPORT_MANIFEST, str(caught.exception))
+                self.assertIn("not a JSON object", str(caught.exception))
+
     def test_globs_match_the_whole_path_as_the_publication_policy_does(self):
         """Policy.resolve uses fnmatchcase over the whole path, not right-anchored matching."""
         self.assertTrue(drift.is_excluded("font/ltn0.pgf", frozenset(), GLOBS))
@@ -224,6 +268,32 @@ class EndToEndTests(unittest.TestCase):
         code, result = self._run({"Makefile": "m"}, {"Makefile": "m", "build/demo/demo.exe": "bin"})
         self.assertNotIn("build/demo/demo.exe", result)
         self.assertEqual(code, 0)
+
+    def _run_with_manifest(self, manifest: str, files: dict[str, str]) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            export_root, public_root = Path(tmp) / "export", Path(tmp) / "public"
+            for root in (export_root, public_root):
+                _write(root, drift.EXPORT_MANIFEST, manifest)
+                for rel, text in files.items():
+                    _write(root, rel, text)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = drift.main(["--export-dir", str(export_root), "--public-dir", str(public_root), "--json"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_glob_excluded_font_is_a_leak_when_the_exact_list_is_empty(self):
+        """The glob is one the tracked profile does not carry, so only the manifest can supply it."""
+        manifest = json.dumps({"excluded_paths": [], "excluded_globs": ["synthetic/*.held"]})
+        code, out, _ = self._run_with_manifest(manifest, {"synthetic/x.held": "held"})
+        self.assertEqual(code, 1)
+        found = {f["path"]: f["category"] for f in json.loads(out)["findings"]}
+        self.assertEqual(found.get("synthetic/x.held"), "UNKNOWN")
+
+    def test_manifest_that_is_not_a_json_object_is_a_usage_error_not_a_traceback(self):
+        code, out, err = self._run_with_manifest("[]", {"Makefile": "m"})
+        self.assertEqual(code, 2)
+        self.assertNotIn("RESULT: OK", out)
+        self.assertIn("not a JSON object", err)
 
 
 if __name__ == "__main__":

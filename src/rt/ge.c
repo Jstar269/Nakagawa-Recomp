@@ -3964,21 +3964,7 @@ static int alpha_test(int a) {
     static int noatest = -1;
     if (noatest < 0) noatest = getenv("SR_NOATEST") ? 1 : 0;
     if (noatest) return 1;
-    int mask = (int)((ge.atest >> 16) & 0xFF);
-    int ref  = (int)((ge.atest >> 8) & 0xFF) & mask;
-    int av   = a & mask;
-    int pass;
-    switch (ge.atest & 7) {
-        case 0: pass = 0; break;
-        case 1: pass = 1; break;
-        case 2: pass = (av == ref); break;
-        case 3: pass = (av != ref); break;
-        case 4: pass = (av <  ref); break;
-        case 5: pass = (av <= ref); break;
-        case 6: pass = (av >  ref); break;
-        case 7: pass = (av >= ref); break;
-        default: pass = 1;
-    }
+    int pass = ge_alpha_test_compare(ge.atest, a);
     if (!pass) s_stat.afail++;
     return pass;
 }
@@ -4008,8 +3994,6 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
     int dbg_ta = -1;
     if (ge.tex_enable && !ge.clear && ge.tex_addr) {
         int tr, tg, tb, ta;
-        int rgba = (ge.tex_func & 0x100) != 0;
-        int dbl  = (ge.tex_func & 0x10000) != 0;
         /* With mip levels off the footprint picks the minification or magnification filter,
          * as before they were modelled. With them on, the level of detail picks it, as in
          * GL and Vulkan (above 0: minified), so a bias or a constant level moves the choice
@@ -4024,29 +4008,10 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
         }
         sample_tex_f(u, fv, minifying, level, frac, &tr, &tg, &tb, &ta);
         dbg_ta = ta;
-        switch (ge.tex_func & 7) {
-            case 1: /* decal */
-                if (rgba) {
-                    int inva=255-ta, div=dbl?128:256;
-                    r=((vr+1)*inva+(tr+1)*ta)/div; g=((vg+1)*inva+(tg+1)*ta)/div; b=((vb+1)*inva+(tb+1)*ta)/div;
-                } else { r=dbl?tr*2:tr; g=dbl?tg*2:tg; b=dbl?tb*2:tb; }
-                a=va; break;
-            case 2: { /* blend */
-                int er=ge.tex_env&0xFF, eg=(ge.tex_env>>8)&0xFF, eb=(ge.tex_env>>16)&0xFF, div=dbl?128:256;
-                r=((255-tr)*vr+tr*er+255)/div; g=((255-tg)*vg+tg*eg+255)/div; b=((255-tb)*vb+tb*eb+255)/div;
-                a=rgba?((va+1)*ta/256):va; break;
-            }
-            case 3: /* replace */
-                r=dbl?tr*2:tr; g=dbl?tg*2:tg; b=dbl?tb*2:tb; a=rgba?ta:va; break;
-            case 4: case 5: case 6: case 7: /* add */
-                r=vr+tr; g=vg+tg; b=vb+tb;
-                if (dbl){r*=2;g*=2;b*=2;}
-                a=rgba?((va+1)*ta/256):va; break;
-            case 0: default: /* modulate */
-                r=(vr+1)*(dbl?tr*2:tr)/256; g=(vg+1)*(dbl?tg*2:tg)/256; b=(vb+1)*(dbl?tb*2:tb)/256;
-                a=rgba?((va+1)*ta/256):va; break;
-        }
-        r=clamp8(r); g=clamp8(g); b=clamp8(b); a=clamp8(a);
+        const int vc[4] = { vr, vg, vb, va }, tc[4] = { tr, tg, tb, ta };
+        int fc[4];
+        ge_tex_func_apply(ge.tex_func, ge.tex_env, vc, tc, fc);
+        r = fc[0]; g = fc[1]; b = fc[2]; a = fc[3];
     } else { r=vr; g=vg; b=vb; a=va; }
     if (!ge.clear) {
         if (!alpha_test(a)) {
@@ -4102,9 +4067,9 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
              * ((c + 1) F + (fog + 1)(255 - F)) / 256 truncated (PSP-GE-RASTER-001 fog-*). */
             int fr=(int)(ge.fog_color&0xFF), fg=(int)((ge.fog_color>>8)&0xFF), fb=(int)((ge.fog_color>>16)&0xFF);
             int f = fog > 255 ? 255 : fog;
-            r = ((r + 1) * f + (fr + 1) * (255 - f)) >> 8;
-            g = ((g + 1) * f + (fg + 1) * (255 - f)) >> 8;
-            b = ((b + 1) * f + (fb + 1) * (255 - f)) >> 8;
+            r = ge_fog_mix(r, fr, f);
+            g = ge_fog_mix(g, fg, f);
+            b = ge_fog_mix(b, fb, f);
         }
         /* Fog precedes the color test on the PSP fragment pipeline. */
         if (!color_test(r,g,b)) return 0;
@@ -6994,7 +6959,7 @@ static void tnl_decline(int why) {
     s_tnl_window.why[why]++;
 }
 
-static int tnl_enabled(void) {
+int ge_tnl_enabled(void) {
     if (s_tnl_on < 0) {
         const char *on = getenv("SR_GPU_TNL");
         s_tnl_on = on && strcmp(on, "1") == 0;
@@ -7169,7 +7134,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
                            int idxfmt) {
     /* Fill's wings (wide_tri) need ge.c's own screen-space triangles, and a motion tap needs
      * its clip positions. */
-    if (!s_gpu || !s_gpu->tnl_prim || !tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
+    if (!s_gpu || !s_gpu->tnl_prim || !ge_tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
     int why = tnl_state_why(type, vf);
     if (why >= 0) { tnl_decline(why); return 0; }
     uint32_t ntri = (uint32_t)ge_time_prim_count(type, count);
