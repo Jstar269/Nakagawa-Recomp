@@ -2191,6 +2191,10 @@ bool nk_platform_can_front_process_windows(void) {
     return true;
 }
 
+const char *nk_platform_android_package_inbox(void) {
+    return NULL;
+}
+
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
 }

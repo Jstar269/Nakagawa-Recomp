@@ -775,6 +775,10 @@ bool nk_platform_spawn_tool_at_priority(
  * tools there (the desktop finds its tools on PATH or in the prerequisites folder). */
 bool nk_platform_get_tool_dir(char *out_path, size_t max_len);
 
+/* App-specific external package inbox on arm64 Android, or NULL when unavailable.
+ * The launcher activity sets this environment value before starting the player. */
+const char *nk_platform_android_package_inbox(void);
+
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
  * bundled tool folder, and its backend answers false. */
