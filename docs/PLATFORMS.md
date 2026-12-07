@@ -10,7 +10,7 @@ documents the current renderer and codec decisions.
 | Tier | Target | Scope |
 | --- | --- | --- |
 | Exists | Windows x64 | Windows 11 player and runtime. |
-| Exists | Linux x64, including Steam Deck | Runtime and development player. See the tested routes and player limits in [Linux development](LINUX_DEVELOPMENT.md). |
+| Exists | Linux x64 | Runtime and development player, built and tested in hosted CI; no Linux player release yet. See the tested routes and player limits in [Linux development](LINUX_DEVELOPMENT.md). Steam Deck runs the same Linux build but has no device result yet. |
 | In progress | Android arm64 | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
 | In progress | New Nintendo 3DS Lite | Separate static homebrew build. The initial software GE showcase has device evidence. See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
 | Planned | Linux arm64 | First target. Reuse Linux providers on Raspberry Pi 4/5 and ARM handhelds. Qualify OpenGL ES presentation independently of hardware GE. |
@@ -48,6 +48,9 @@ unavailable optional services through their existing capability or failure path.
 **No `#ifdef <platform>` in shared code outside the seam.** Select adapters
 in the build. Select device features in the corresponding backend. Legacy
 host conditionals in storage, runtime and player callers are migration work.
+`tools/test_platform_seam.py` holds each file to its recorded count; a justified
+exception raises that count in review, with its reason
+([one platform seam](PLATFORM_PORTABILITY.md#one-platform-seam)).
 
 Darwin needs native stack bounds and mapping flags, file identity and
 executable path handling, tool/linker selection, and Vulkan portability
