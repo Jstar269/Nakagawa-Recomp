@@ -1471,6 +1471,7 @@ static const NkPackageBuildIdentity *g_fixture_build_identity = NULL;
 /* Extra build-report members the next fixture package carries, each with its leading
  * comma; empty for none. */
 static const char *g_fixture_report_extra = "";
+static const char *g_fixture_guest_module_hash;
 static const char *g_fixture_runtime_extra = "";
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
@@ -1628,13 +1629,21 @@ static void write_runtime_package_fixture_variant(
                  disc_id, region);
     }
     if (!source_media_json) source_media_json = "null";
+    char identity_modules[160] = "[]", input_modules[192] = "[]";
+    if (g_fixture_guest_module_hash) {
+        snprintf(identity_modules, sizeof(identity_modules),
+                 "[{\"name\":\"fixture.prx\",\"sha256\":\"%s\"}]", g_fixture_guest_module_hash);
+        snprintf(input_modules, sizeof(input_modules),
+                 "[{\"load_address\":\"0x00000000\",\"name\":\"fixture.prx\",\"sha256\":\"%s\"}]",
+                 g_fixture_guest_module_hash);
+    }
     int identity_length = snprintf(identity_json, sizeof(identity_json),
         "{\"container\":null,\"disc\":%s,\"format\":\"nakagawa-title-input-identity\","
         "\"main_executable\":{\"name\":\"EBOOT.BIN\",\"sha256\":\"%s\"},"
         "\"manifest\":{\"id\":\"%s\",\"schema_version\":1},"
-        "\"modules\":[],\"param_sfo\":null,\"psp_header\":null,\"schema_version\":2,"
+        "\"modules\":%s,\"param_sfo\":null,\"psp_header\":null,\"schema_version\":2,"
         "\"source_media\":%s}",
-        disc_identity_json, input_executable_sha256, title_id, source_media_json);
+        disc_identity_json, input_executable_sha256, title_id, identity_modules, source_media_json);
     assert(identity_length > 0 && (size_t)identity_length < sizeof(identity_json));
     int identity_hash_length = snprintf(identity_hash_input,
         sizeof(identity_hash_input), "%s\n", identity_json);
@@ -1652,7 +1661,9 @@ static void write_runtime_package_fixture_variant(
              identity_dir, nk_platform_path_separator());
     write_text_file(identity_path, identity_json);
 
-    fixture_sha_bytes("[]\n", 3, modules_digest);
+    char modules_hash_input[sizeof(input_modules) + 2];
+    snprintf(modules_hash_input, sizeof(modules_hash_input), "%s\n", input_modules);
+    fixture_sha_bytes(modules_hash_input, strlen(modules_hash_input), modules_digest);
     int aot_components_length = snprintf(aot_components_json, sizeof(aot_components_json),
         "{\"analyzer_codegen_epoch\":\"analyzer-codegen-v1\","
         "\"analyzer_sha256\":\"%s\",\"codegen_options_sha256\":\"%s\","
@@ -1692,10 +1703,10 @@ static void write_runtime_package_fixture_variant(
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
         "\"input_hashes\":{\"manifest\":{\"sha256\":\"%064d\"},"
-        "\"executable\":{\"sha256\":\"%s\"},\"modules\":[],\"psp_header\":null},"
+        "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
-        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256,
+        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256, input_modules,
         g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
@@ -1714,7 +1725,7 @@ static void write_runtime_package_fixture_variant(
         "\"kind\":\"retail\",\"manifest_sha256\":\"%064d\","
         "\"protected_digest\":\"%064d\"},"
         "\"inputs\":{\"manifest\":{\"sha256\":\"%064d\"},"
-        "\"executable\":{\"sha256\":\"%s\"},\"modules\":[],\"psp_header\":null},"
+        "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"title_input_identity\":%s,"
         "\"runtime\":{\"abi\":\"CpuState\",\"abi_version\":%u,"
         "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x00000000\","
@@ -1723,7 +1734,7 @@ static void write_runtime_package_fixture_variant(
         "\"executable\":{\"path\":\"%s\",\"sha256\":\"%s\","
         "\"guest_entry\":\"0x00000000\"},\"generated_objects\":[],"
         "\"required_local_assets\":[],\"build_report\":\"build-report.json\"}\n",
-        cache_json, title_id, 0, 0, 0, input_executable_sha256, identity_json,
+        cache_json, title_id, 0, 0, 0, input_executable_sha256, input_modules, identity_json,
         (unsigned)abi_version, 0, g_fixture_runtime_extra, executable_relative_path,
         executable_hash);
     assert(package_length > 0 && (size_t)package_length < sizeof(package_json));
@@ -4700,6 +4711,127 @@ static const char *android_demo_skip_line(PlayerApp *app, const char *disc) {
             strstr(line, "skipped: ")) return line;
     }
     return NULL;
+}
+
+static void test_android_package_import_validates_before_publish(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *entry = &nk_title_catalog_entries[i];
+        if (entry->id && strncmp(entry->id, "showcase-", 9) == 0 &&
+            entry->primary_disc_id) title = entry;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char path[NK_MAX_PATH + 128], library[NK_MAX_PATH + 128], image[NK_MAX_PATH + 128];
+    char installed[NK_MAX_PATH + 74], identity[NK_MAX_PATH + 139], reason[512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/android-import-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/android-import-destination", root);
+    snprintf(iso, sizeof(iso), "%s/android-import.iso", root);
+    snprintf(seed, sizeof(seed), "%s/android-import.seed", root);
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    char hash[65], media[256];
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    static const char module_bytes[] = "module fixture";
+    fixture_sha_bytes(module_bytes, sizeof(module_bytes) - 1, hash);
+    g_fixture_guest_module_hash = hash;
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION,
+        ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    g_fixture_guest_module_hash = NULL;
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(path, sizeof(path), "%s/%s.exe", package, title->id);
+    snprintf(library, sizeof(library), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(path, library) == 0);
+    snprintf(path, sizeof(path), "%s/%s_image.bin", package, title->id);
+    snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(path, image) == 0);
+
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
+             destination, disc);
+    /* The package and its completion record can otherwise agree while omitting a guest module. */
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    if (!strstr(reason, "modules/fixture.prx"))
+        fprintf(stderr, "Android import omission returned an unexpected reason: %s\n", reason);
+    assert(strstr(reason, "modules/fixture.prx") && nk_platform_path_missing(installed));
+    assert(nk_platform_path_missing(identity));
+
+    /* Add the module artifact and require the importer to verify and copy it. */
+    snprintf(path, sizeof(path), "%s/modules", package);
+    assert(nk_platform_mkdir_p_private(path));
+    char module[NK_MAX_PATH + 128];
+    snprintf(module, sizeof(module), "%s/modules/fixture.prx", package);
+    write_text_file(module, module_bytes);
+    fixture_sha_file(module, hash);
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
+    char *completion = read_text_file(path);
+    assert(completion);
+    char *end = strrchr(completion, ']');
+    assert(end);
+    *end = '\0';
+    char manifest[8192];
+    int written = snprintf(manifest, sizeof(manifest),
+                           "%s,{\"path\":\"modules/fixture.prx\",\"sha256\":\"%s\"}]}\n",
+                           completion, hash);
+    assert(written > 0 && (size_t)written < sizeof(manifest));
+    write_text_file(path, manifest);
+    free(completion);
+
+    assert(nk_title_manifest_validate_aot_package(destination, disc, NULL, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+        sizeof(reason)) == NK_RUNTIME_PACKAGE_MISSING);
+    write_text_file(module, "module changed");
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(strstr(reason, "modules/fixture.prx") && nk_platform_path_missing(installed));
+    assert(nk_platform_path_missing(identity));
+
+    write_text_file(module, module_bytes);
+    char identity_parent[NK_MAX_PATH + 85];
+    snprintf(identity_parent, sizeof(identity_parent), "%s/title-input-identities/%s",
+             destination, disc);
+    assert(nk_platform_mkdir_p_private(identity_parent));
+    write_text_file(identity, "different identity");
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    char *saved = read_text_file(identity);
+    assert(saved && strcmp(saved, "different identity") == 0 && nk_platform_path_missing(installed));
+    free(saved);
+    assert(nk_remove_utf8(identity) == 0);
+    assert(nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    snprintf(path, sizeof(path), "%s/modules/fixture.prx", installed);
+    char copied_hash[65];
+    fixture_sha_file(path, copied_hash);
+    assert(strcmp(hash, copied_hash) == 0 && nk_platform_file_exists(identity));
+    assert(nk_title_manifest_validate_aot_package(destination, disc, NULL, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
@@ -17164,6 +17296,7 @@ int main(int argc, char **argv) {
     test_windows_block_cards_name_the_block();
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
+    test_android_package_import_validates_before_publish();
     test_build_outcome_is_shown_once_per_session();
     test_display_path_hides_profile_folder();
     test_report_this_game();

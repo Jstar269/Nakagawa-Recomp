@@ -7020,12 +7020,36 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     return true;
 }
 
+static const char *player_android_package_inbox(const char *root, const GameRecord *game) {
+    if (!root || !game ||
+        game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
+        game->enhancement_package_id[0]) return NULL;
+    const char *inbox = nk_platform_android_package_inbox();
+    char disc[PLAYER_DISC_ID_KEY_LEN], relative[64], path[NK_MAX_PATH];
+    if (!inbox || !player_disc_id_key(game->disc_id, disc)) return NULL;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!player_join_path(path, sizeof(path), root, relative) ||
+        !nk_platform_path_missing(path)) return NULL;
+    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
+    if (!player_join_path(path, sizeof(path), inbox, relative) ||
+        !nk_platform_file_exists(path)) return NULL;
+    return inbox;
+}
+
+bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
+    char root[NK_MAX_PATH];
+    return nk_platform_android_package_inbox() && app && !app->build_session.is_building &&
+           player_app_data_root(app, root, sizeof(root)) &&
+           player_android_package_inbox(root, game) != NULL;
+}
+
 void player_launch_work_run(PlayerLaunchWork *work) {
     if (!work) return;
     const GameRecord *game = &work->game;
     const char *root = work->has_package_root ? work->package_root : NULL;
     char default_root[NK_MAX_PATH];
     const char *package_root = root;
+    work->installed_android_package = false;
     work->failed_step = PLAYER_LAUNCH_STEP_NONE;
     work->result = NK_OK;
     if (!package_root) {
@@ -7035,6 +7059,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
             player_package_discovery_unavailable(work->package_error,
                                                  sizeof(work->package_error));
         }
+    }
+    const char *inbox = player_android_package_inbox(package_root, game);
+    if (inbox) {
+        if (!nk_launch_import_android_package(
+                inbox, package_root, game, work->package_error, sizeof(work->package_error))) {
+            work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
+            return;
+        }
+        work->installed_android_package = true;
     }
     NkRuntimePackageStatus package_status = package_root
         ? nk_launch_validate_runtime_package_for_launch(
@@ -7152,6 +7185,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
 
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
+    if (work->installed_android_package) player_app_runtime_package_cache_invalidate(app);
     int game_index = work->game_index;
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
