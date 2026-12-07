@@ -379,6 +379,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST`, shows a message at the window and stops as a closed window does. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
 | `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
