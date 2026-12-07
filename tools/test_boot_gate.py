@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
 from pathlib import Path
 import sys
@@ -43,6 +44,17 @@ class BootGateTests(unittest.TestCase):
     def ordered_prefix(self) -> list[str]:
         return [event(phase) for phase in ORDERED]
 
+    def test_each_required_phase_must_precede_the_first_frame(self) -> None:
+        frame = event("first_frame", source="cpu", nonzero_pixels=1)
+        for missing in ORDERED:
+            with self.subTest(missing=missing):
+                result = self.parse([event(phase) for phase in ORDERED if phase != missing] + [frame])
+                self.assertFalse(result["ok"])
+                self.assertIn("milestones-incomplete-or-out-of-order", result["disqualifyingReasons"])
+        result = self.parse(self.ordered_prefix()[:-1] + [frame, event("display_flip")])
+        self.assertFalse(result["ok"])
+        self.assertIn("milestones-incomplete-or-out-of-order", result["disqualifyingReasons"])
+
     def test_cpu_nonblank_ordered_fault_free_run_passes(self) -> None:
         result = self.parse(self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels="0x20")])
         self.assertTrue(result["ok"])
@@ -55,6 +67,46 @@ class BootGateTests(unittest.TestCase):
         result = self.parse(self.ordered_prefix() + [event("first_frame", source="gpu", nonzero_pixels=5)])
         self.assertTrue(result["ok"])
         self.assertEqual(result["frameEvidence"], "content-validated")
+
+    def test_invalid_pixel_count_cannot_pass_with_other_frame_evidence(self) -> None:
+        for count in (-1, "invalid"):
+            with self.subTest(nonzero_pixels=count):
+                result = self.parse(
+                    self.ordered_prefix()
+                    + [event("first_frame", source="gpu", nonzero_pixels=count),
+                       event("first_content", vblank=300, brightest=32)],
+                    allow_present_only=True,
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn("disqualifying-fault", result["disqualifyingReasons"])
+                self.assertEqual(len(result["faults"]), 1)
+
+    def test_present_only_does_not_accept_a_blank_cpu_frame(self) -> None:
+        result = self.parse(
+            self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=0)],
+            allow_present_only=True,
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("frame-content-unvalidated", result["disqualifyingReasons"])
+
+    def test_fault_markers_override_an_ordered_nonblank_frame(self) -> None:
+        for line in ("MEM OOR: synthetic access\n", "Unhandled synthetic event\n"):
+            with self.subTest(line=line):
+                result = self.parse(
+                    self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=1), line]
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn("disqualifying-fault", result["disqualifyingReasons"])
+
+    def test_corrupt_host_open_overrides_an_ordered_nonblank_frame(self) -> None:
+        for char in ("\x03", "\ufffd"):
+            with self.subTest(character=char):
+                result = self.parse(
+                    self.ordered_prefix()
+                    + [event("first_frame", source="cpu", nonzero_pixels=1), f"Open(host0:{char})\n"]
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn("malformed-host-path", result["disqualifyingReasons"])
 
     def test_offscreen_presenter_uses_window_ready_as_generic_presenter_milestone(self) -> None:
         lines = [
@@ -178,6 +230,19 @@ class BootGateTests(unittest.TestCase):
             + [
                 event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
                 event("stalled"),
+                event("first_frame", source="cpu", nonzero_pixels=1),
+            ]
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("stalled", result["disqualifyingReasons"])
+        self.assertIn("no-frame-observation", result["observations"])
+
+    def test_a_bare_stall_survives_a_later_neutral_observation(self) -> None:
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                event("stalled"),
+                event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
                 event("first_frame", source="cpu", nonzero_pixels=1),
             ]
         )
@@ -362,6 +427,219 @@ class BootGateTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(boot_gate.main([str(valid), "--json"]), 0)
             self.assertIn('"frameEvidence": "content-validated"', output.getvalue())
+
+    def test_boot_event_requires_word_boundary(self) -> None:
+        """Unrelated tokens ending in BOOT_EVENT must not forge boot milestones."""
+        result = self.parse(
+            self.ordered_prefix()
+            + ["FAKE_BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=1\n"]
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["frameEvidence"], "none")
+        self.assertIn("milestones-incomplete-or-out-of-order", result["disqualifyingReasons"])
+
+    def test_quoted_event_values_preserve_spaces_and_strip_quotes(self) -> None:
+        """Callers reading events and stops expect quoted multi-word values unquoted and intact."""
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                event("first_frame", source="cpu", nonzero_pixels=1),
+                'BOOT_EVENT phase=stop reason="semantic boundary" boundary="two words"\n',
+            ]
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stops"], ["semantic boundary:two words at line 7"])
+        stop_event = next(e for e in result["events"] if e.get("phase") == "stop")
+        self.assertEqual(stop_event["reason"], "semantic boundary")
+        self.assertEqual(stop_event["boundary"], "two words")
+
+    def test_ace_mode_and_present_upscale_banners_require_boundary_and_allow_prefix(self) -> None:
+        """Prefixed ACE_MODE banners still disqualify, while attached non-boundary tokens do not."""
+        clean_tail = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+
+        prefixed_ace = self.parse(["[00:01] ACE_MODE: on (af=16)\n"] + clean_tail)
+        self.assertFalse(prefixed_ace["ok"])
+        self.assertTrue(prefixed_ace["aceMode"])
+        self.assertEqual(prefixed_ace["disqualifyingReasons"], ["ace-mode-run"])
+
+        attached_ace = self.parse(["NOTACE_MODE: on (af=16)\n"] + clean_tail)
+        self.assertTrue(attached_ace["ok"])
+        self.assertFalse(attached_ace["aceMode"])
+
+        prefixed_upscale = self.parse(["[00:01] ACE_MODE: present upscale fsr1\n"] + clean_tail)
+        self.assertFalse(prefixed_upscale["ok"])
+        self.assertEqual(prefixed_upscale["presentUpscale"], "fsr1")
+        self.assertEqual(prefixed_upscale["disqualifyingReasons"], ["present-upscale-run"])
+
+        attached_upscale = self.parse(["NOTACE_MODE: present upscale fsr1\n"] + clean_tail)
+        self.assertTrue(attached_upscale["ok"])
+        self.assertIsNone(attached_upscale["presentUpscale"])
+
+    def test_first_frame_defaults_source_to_cpu_when_omitted(self) -> None:
+        """An omitted first_frame source defaults to cpu so blank frames cannot pass as GPU present."""
+        result = self.parse(
+            self.ordered_prefix() + [event("first_frame", nonzero_pixels=0)],
+            allow_present_only=True,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["frameSource"], "cpu")
+        self.assertEqual(result["frameEvidence"], "blank-or-unvalidated")
+
+    def test_first_frame_and_first_content_use_their_earliest_events(self) -> None:
+        """Evidence comes from the first first_frame and first_content events, not later duplicates."""
+        dup_frame = self.parse(
+            self.ordered_prefix()
+            + [
+                event("first_frame", source="cpu", nonzero_pixels=0),
+                event("first_frame", source="cpu", nonzero_pixels=50),
+            ]
+        )
+        self.assertFalse(dup_frame["ok"])
+        self.assertEqual(dup_frame["nonzeroPixels"], 0)
+        self.assertEqual(dup_frame["frameEvidence"], "blank-or-unvalidated")
+
+        dup_content = self.parse(
+            self.ordered_prefix()
+            + [
+                event("first_frame", source="cpu", nonzero_pixels=0),
+                event("first_content", vblank=300, brightest=20),
+                event("first_content", vblank=600, brightest=99),
+            ]
+        )
+        self.assertTrue(dup_content["ok"])
+        self.assertEqual(dup_content["firstContentVblank"], 300)
+        self.assertEqual(dup_content["firstContentBrightest"], 20)
+
+    def test_invalid_utf8_bytes_in_log_are_replaced_without_crashing(self) -> None:
+        """Corrupt non-UTF-8 log bytes must decode with replacement and flag malformed host opens."""
+        raw = (
+            "".join(self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=1)]).encode("utf-8")
+            + b"Open(host0:\xff)\n"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "raw.log"
+            path.write_bytes(raw)
+            result = boot_gate.parse_log(str(path))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["malformedHostPaths"], 1)
+        self.assertIn("malformed-host-path", result["disqualifyingReasons"])
+
+    def test_host_path_check_ignores_valid_opens_and_non_open_control_bytes(self) -> None:
+        """Valid host0 opens and unrelated lines with control/replacement bytes must not disqualify."""
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                "Open(host0:data/menu.bin)\n",
+                "unrelated noise \x03 and \ufffd here\n",
+                event("first_frame", source="cpu", nonzero_pixels=1),
+            ]
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["malformedHostPaths"], 0)
+
+    def test_present_upscale_keeps_first_banner_and_handles_missing_event_mode(self) -> None:
+        """The first present-upscale banner wins, and a bare present_upscale event still disqualifies."""
+        clean_tail = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+
+        multi = self.parse(
+            [
+                "ACE_MODE: present upscale fsr1\n",
+                "ACE_MODE: present upscale bilinear\n",
+                event("present_upscale", mode="event_mode"),
+            ]
+            + clean_tail
+        )
+        self.assertFalse(multi["ok"])
+        self.assertEqual(multi["presentUpscale"], "fsr1")
+
+        bare_event = self.parse([event("present_upscale")] + clean_tail)
+        self.assertFalse(bare_event["ok"])
+        self.assertEqual(bare_event["presentUpscale"], "unknown")
+        self.assertEqual(bare_event["disqualifyingReasons"], ["present-upscale-run"])
+
+    def test_missing_phase_and_empty_log_and_bare_stop_use_stable_fallbacks(self) -> None:
+        """JSON consumers rely on stable fallback names for empty logs and incomplete events."""
+        empty = self.parse([])
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["lastPhase"], "not-started")
+
+        no_phase = self.parse(["BOOT_EVENT detail=1\n"])
+        self.assertFalse(no_phase["ok"])
+        self.assertEqual(no_phase["lastPhase"], "unknown")
+
+        bare_stop = self.parse(
+            self.ordered_prefix()
+            + [event("first_frame", source="cpu", nonzero_pixels=1), event("stop")]
+        )
+        self.assertFalse(bare_stop["ok"])
+        self.assertEqual(bare_stop["stops"], ["unknown:unknown at line 7"])
+
+    def test_duplicate_neutral_stall_observations_are_deduplicated(self) -> None:
+        """Repeated identical neutral stall observations are listed only once in observations."""
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
+                event("stalled", observation="no_new_flip", no_frame_vblanks="1200", seconds="20"),
+                event("first_frame", source="cpu", nonzero_pixels=1),
+            ]
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["observations"], ["no-frame-observation"])
+
+    def test_absent_first_content_reports_none_brightest_and_faults_keep_last_twenty(self) -> None:
+        """firstContentBrightest is None without first_content, and faults retains the last 20 entries."""
+        clean = self.parse(self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=1)])
+        self.assertTrue(clean["ok"])
+        self.assertIsNone(clean["firstContentBrightest"])
+
+        many_faults = self.parse(
+            self.ordered_prefix()
+            + [event("first_frame", source="cpu", nonzero_pixels=1)]
+            + [f"ERROR: fault {i}\n" for i in range(1, 26)]
+        )
+        self.assertFalse(many_faults["ok"])
+        self.assertEqual(many_faults["faultCount"], 25)
+        self.assertEqual(len(many_faults["faults"]), 20)
+        self.assertEqual(many_faults["faults"][0], "ERROR: fault 6")
+        self.assertEqual(many_faults["faults"][-1], "ERROR: fault 25")
+
+    def test_main_cli_handles_failure_exit_allow_present_only_and_text_output(self) -> None:
+        """CLI callers depend on exit code 1 on failure, --allow-present-only, and text/JSON output."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            missing = root / "missing.log"
+
+            missing_json_out = io.StringIO()
+            with contextlib.redirect_stdout(missing_json_out):
+                self.assertEqual(boot_gate.main([str(missing), "--json"]), 2)
+            payload = json.loads(missing_json_out.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"], "log-not-found")
+
+            missing_text_out = io.StringIO()
+            with contextlib.redirect_stdout(missing_text_out):
+                self.assertEqual(boot_gate.main([str(missing)]), 2)
+            self.assertIn("BOOT GATE: log not found:", missing_text_out.getvalue())
+
+            gpu_log = root / "gpu.log"
+            gpu_log.write_text(
+                "".join(self.ordered_prefix() + [event("first_frame", source="gpu")]),
+                encoding="utf-8",
+            )
+
+            fail_out = io.StringIO()
+            with contextlib.redirect_stdout(fail_out):
+                self.assertEqual(boot_gate.main([str(gpu_log)]), 1)
+            fail_text = fail_out.getvalue()
+            self.assertIn("BOOT GATE: FAIL", fail_text)
+            self.assertIn("[x] first_frame", fail_text)
+            self.assertIn("[!] frame-content-unvalidated", fail_text)
+
+            pass_out = io.StringIO()
+            with contextlib.redirect_stdout(pass_out):
+                self.assertEqual(boot_gate.main([str(gpu_log), "--allow-present-only"]), 0)
+            self.assertIn("BOOT GATE: PASS", pass_out.getvalue())
 
 
 if __name__ == "__main__":

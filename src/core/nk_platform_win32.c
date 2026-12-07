@@ -596,7 +596,28 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     WCHAR wmode[32];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0])) ||
         !utf8_to_wide(mode, wmode, sizeof(wmode) / sizeof(wmode[0]))) return NULL;
-    return _wfopen(wpath, wmode);
+    if (!strchr(mode, 'x')) return _wfopen(wpath, wmode);
+    /* CREATE_NEW, not the CRT's "x": an older msvcrt.dll refuses that mode letter. It fails
+       when a file already answers to the name, by its long name, its 8.3 short name or any
+       letter case of either. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD why = GetLastError();
+        errno = why == ERROR_FILE_EXISTS || why == ERROR_ALREADY_EXISTS     ? EEXIST
+                : why == ERROR_ACCESS_DENIED                                ? EACCES
+                : why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ? ENOENT
+                                                                          : EIO;
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+    return file;
 }
 
 /* RtlGetVersion reports the real version; GetVersionEx reports what the program's manifest
@@ -1044,6 +1065,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 UnlockFileEx(handle, 0, 1, 0, &at_zero);
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
+                if (GetTickCount64() - start >= timeout_ms) return false;
                 continue;
             }
             break;
@@ -2167,6 +2189,10 @@ bool nk_platform_high_contrast(void) {
 
 bool nk_platform_can_front_process_windows(void) {
     return true;
+}
+
+const char *nk_platform_android_package_inbox(void) {
+    return NULL;
 }
 
 NkHostKind nk_platform_host_kind(void) {

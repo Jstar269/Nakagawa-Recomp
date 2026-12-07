@@ -24,8 +24,10 @@
 #include "nk_shared_helpers.h"
 #ifndef NK_ISO_NO_PLAYER_EXTRAS
 #include "nk_platform.h"
+#include "nk_xb.h"
 #endif
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2670,6 +2672,91 @@ static const char *nk_iso_stage_collision_kind(const char *a, const char *b) {
     return "differing only in trailing dots or spaces, possibly also in letter case";
 }
 
+/* A member's path below the staging root, for a diagnostic: "<prefix>/<name>", or the name alone
+ * under the "." root. Bytes outside printable ASCII are written as \xHH, so a name prints as
+ * the disc spells it and never as terminal control. */
+static void nk_iso_stage_member_label(const char *relative_prefix, const char *name, char *out,
+                                      size_t out_size) {
+    size_t used = 0;
+    out[0] = '\0';
+    const char *parts[3] = { relative_prefix, relative_prefix[0] ? "/" : "", name };
+    for (size_t p = 0; p < 3; p++) {
+        for (const unsigned char *c = (const unsigned char *)parts[p]; *c; c++) {
+            int written = *c >= 0x20u && *c < 0x7fu
+                ? snprintf(out + used, out_size - used, "%c", (char)*c)
+                : snprintf(out + used, out_size - used, "\\x%02X", (unsigned)*c);
+            if (written < 0 || (size_t)written >= out_size - used) return;
+            used += (size_t)written;
+        }
+    }
+}
+
+static bool nk_iso_stage_name_is_ascii(const char *name) {
+    for (const unsigned char *c = (const unsigned char *)name; *c; c++) {
+        if (*c >= 0x80u) return false;
+    }
+    return true;
+}
+
+/* bsearch over members sorted by nk_iso_stage_member_compare: any member whose host name equals
+ * the key. */
+static int nk_iso_stage_member_find(const void *key, const void *member) {
+    return nk_iso_stage_name_compare(key, ((const NkIsoStageMember *)member)->name);
+}
+
+/* Two rules that keep every member its own host file, on every host:
+ * - A member name holds only ASCII bytes, as a content root does. Hosts fold or normalize the
+ *   rest by rules of their own (NTFS upper-cases through its volume table, APFS treats NFC and
+ *   NFD spellings alike), so two such members can be one host file where the ASCII comparison
+ *   above sees two (#3421).
+ * - An XB archive unpacks into "<archive>.d" beside it (nk_xb_is_archive_name), a folder this
+ *   check would never see. A member of that host name is refused, or the folder would hold the
+ *   archive's members and the disc's own, each able to replace the other (#3422).
+ * Both name the members involved and refuse before anything is written. */
+static NkResult nk_iso_stage_check_staged_names(const char *relative_prefix,
+                                                const NkIsoStageMemberList *list) {
+    char first[2 * NK_ISO_STAGE_MAX_PATH], second[2 * NK_ISO_STAGE_MAX_PATH];
+    const NkIsoStageMember *non_ascii = NULL;
+    for (size_t i = 0; i < list->count; i++) {
+        const NkIsoStageMember *member = &list->members[i];
+        if (nk_iso_stage_name_is_ascii(member->name)) continue;
+        if (!non_ascii) {
+            non_ascii = member;
+            continue;
+        }
+        nk_iso_stage_member_label(relative_prefix, non_ascii->name, first, sizeof(first));
+        nk_iso_stage_member_label(relative_prefix, member->name, second, sizeof(second));
+        fprintf(stderr, "[STAGE_NAME_NOT_ASCII] %s and %s: staged member names hold bytes "
+                "outside ASCII, and a host may store such names as one file. Nothing was "
+                "written.\n", first, second);
+        return NK_ERROR_INVALID_ISO;
+    }
+    if (non_ascii) {
+        nk_iso_stage_member_label(relative_prefix, non_ascii->name, first, sizeof(first));
+        fprintf(stderr, "[STAGE_NAME_NOT_ASCII] %s: a staged member name holds bytes outside "
+                "ASCII, and a host may store it as another member's file. Nothing was "
+                "written.\n", first);
+        return NK_ERROR_INVALID_ISO;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        const NkIsoStageMember *archive = &list->members[i];
+        if (archive->is_directory || !nk_xb_is_archive_name(archive->name)) continue;
+        char folder[NK_ISO_STAGE_NAME_BYTES + 2u];
+        snprintf(folder, sizeof(folder), "%s.d", archive->name);
+        const NkIsoStageMember *other = (const NkIsoStageMember *)bsearch(
+            folder, list->members, list->count, sizeof(list->members[0]),
+            nk_iso_stage_member_find);
+        if (!other) continue;
+        nk_iso_stage_member_label(relative_prefix, archive->name, first, sizeof(first));
+        nk_iso_stage_member_label(relative_prefix, other->name, second, sizeof(second));
+        fprintf(stderr, "[STAGE_XB_FOLDER_COLLISION] %s and %s: the archive would unpack into "
+                "a folder with the same host name as that %s. Nothing was written.\n",
+                first, second, other->is_directory ? "directory" : "file");
+        return NK_ERROR_INVALID_ISO;
+    }
+    return NK_OK;
+}
+
 typedef struct {
     bool *drop;     /* per member in record order: a byte-identical duplicate to skip */
     size_t count;   /* members in the directory, the length of drop */
@@ -2698,6 +2785,9 @@ static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
     NkResult result = NK_OK;
     if (list.count > 1) {
         qsort(list.members, list.count, sizeof(list.members[0]), nk_iso_stage_member_compare);
+    }
+    result = nk_iso_stage_check_staged_names(relative_prefix, &list);
+    if (result == NK_OK && list.count > 1) {
         out->drop = (bool *)calloc(list.count, sizeof(bool));
         if (!out->drop) {
             result = NK_ERROR_OUT_OF_MEMORY;
@@ -2768,6 +2858,30 @@ static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
                                             uint32_t directory_size,
                                             unsigned depth);
 
+/* Names a member whose host file already exists under another of the host's names for it, and
+ * that existing file by the name the host keeps for it (its last component only, never the
+ * local path). */
+static void nk_iso_stage_report_alias(const char *child_path, const char *host_path) {
+    char label[2 * NK_ISO_STAGE_MAX_PATH];
+    nk_iso_stage_member_label("", child_path, label, sizeof(label));
+    const char *own = strrchr(child_path, '/');
+    char prefix[NK_ISO_STAGE_MAX_PATH];
+    snprintf(prefix, sizeof(prefix), "%.*s", own ? (int)(own - child_path) : 0, child_path);
+    own = own ? own + 1 : child_path;
+    char existing[NK_ISO_STAGE_MAX_PATH];
+    const char *kept = NULL;
+    if (nk_platform_real_path(host_path, existing, sizeof(existing))) {
+        kept = existing + strlen(existing);
+        while (kept > existing && kept[-1] != '/' && kept[-1] != '\\') kept--;
+        if (!kept[0] || strcmp(kept, own) == 0) kept = NULL;
+    }
+    char kept_label[2 * NK_ISO_STAGE_MAX_PATH];
+    if (kept) nk_iso_stage_member_label(prefix, kept, kept_label, sizeof(kept_label));
+    fprintf(stderr, "[STAGE_HOST_NAME_ALIAS] %s and %s: this host stores both names as one file "
+            "(an 8.3 short name or another host alias), so the earlier member was kept and "
+            "staging stopped.\n", label, kept ? kept_label : "an earlier member of its directory");
+}
+
 static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
                                        void *userdata) {
     NkIsoWalkContext *walk = (NkIsoWalkContext *)userdata;
@@ -2830,8 +2944,16 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
         return false;
     }
 
-    FILE *out = nk_platform_fopen_private(host_path, "wb");
+    /* Created only when nothing is there yet. The staging root starts empty and the checks above
+     * give every member its own host name, so a file already at this name is one the host
+     * aliases onto it, such as a Windows 8.3 short name ("LONGNA~1.BIN" for an earlier
+     * "LONGNAME1.BIN"). That file is never truncated: the member is refused by name. */
+    FILE *out = nk_platform_fopen_private(host_path, "wbx");
     if (!out) {
+        if (errno == EEXIST && !nk_platform_dir_exists(host_path)) {
+            nk_iso_stage_report_alias(child_path, host_path);
+            return false;
+        }
         stage->write_failure = nk_platform_path_exceeds_limit(host_path, false)
             ? NK_ERROR_PATH_TOO_LONG : NK_ERROR_IO;
         return false;

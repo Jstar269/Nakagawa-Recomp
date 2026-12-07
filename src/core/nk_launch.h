@@ -256,6 +256,10 @@ bool nk_launch_runtime_package_available(const char *root, const char *title_id)
  * (nk_title_manifest_enhancement_variant_valid), so no path is ever formed from it. */
 bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_size);
 
+/* Install a stock arm64 PC package for an existing library entry. */
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size);
+
 /* Validate the v1 package discovered for a concrete player library entry: the
  * authentic package, or the enhanced build game->enhancement_package_id names.
  * The root is the per-user data root (or an explicit test/user override). */
@@ -349,6 +353,23 @@ NkResult nk_launch_prepare_session_with_declarations(
  * package built before cheats existed, which nk_launch_start refuses to start with cheats on
  * instead of letting it ignore them silently. True when the file cannot be read. */
 bool nk_launch_runtime_reads_cheats(const char *executable_path);
+/* The same for the Cheats panel's saved choices: false for a package built before them, which
+ * nk_launch_start refuses to start with cheats on and choices saved for the title. */
+bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
+/* The cheat file a launch with cheats on reads for a title when the session names none:
+ * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
+ * and a database is there. The path of the title's own file is given when neither exists.
+ * False, with `out_path` empty, without a data directory or a PSP disc ID, or when the path
+ * does not fit. The Cheats panel lists this file. */
+bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
+                                 size_t out_size);
+/* Where the Cheats panel keeps a title's saved choices (src/core/nk_cheats.h):
+ * <user_data_root>/cheats/<DISC>.choices, with the disc ID as the package folders spell it
+ * (ULUS12345). A launch with cheats on names it in SR_CHEATS_CHOICES when it exists and the
+ * session names no cheat file of its own. False, with `out_path` empty, without a data
+ * directory or a PSP disc ID, or when the path does not fit. */
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
+                                  size_t out_size);
 
 /* Start the prepared session, launching the native runtime as a child process.
  * Immediately before spawn the session identity and the resolved executable

@@ -111,7 +111,8 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
  * whether the Vulkan GE renderer draws it, and the slower path taken, if any. The runtime
  * reports it once as a boot event,
  *   BOOT_EVENT phase=render_path presenter=<vulkan|gdi> ge=<gpu|software> fallback=<name>
- * and the player reads that line; both sides use the names below. */
+ * with an optional missing_features=<comma-separated names> field. Older players ignore
+ * that field; the fallback names stay unchanged. Both sides use the names below. */
 typedef enum NkRenderFallback {
     NK_RENDER_FALLBACK_NONE,           /* what was asked for is what draws */
     NK_RENDER_FALLBACK_GDI_PRESENTER,  /* Vulkan did not start: the Windows GDI window shows a
@@ -122,10 +123,27 @@ typedef enum NkRenderFallback {
     NK_RENDER_FALLBACK_COUNT
 } NkRenderFallback;
 
+/* Optional Vulkan capabilities requested by this run but unavailable on its device. One bit
+ * per value, independent of the startup fallback (a CPU device may also lack features).
+ * Extension names are reported when the extension is absent; its unqueried feature bits are
+ * not guessed. The anisotropy limit means the requested level, not the feature, is missing. */
+typedef enum NkRenderFeature {
+    NK_RENDER_FEATURE_SAMPLER_ANISOTROPY,
+    NK_RENDER_FEATURE_ANISOTROPY_LEVEL,
+    NK_RENDER_FEATURE_FLOAT_CONTROLS,
+    NK_RENDER_FEATURE_DENORM_PRESERVE_F32,
+    NK_RENDER_FEATURE_INTERLOCK,
+    NK_RENDER_FEATURE_PIXEL_INTERLOCK,
+    NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS,
+    NK_RENDER_FEATURE_RGBA8_STORAGE,
+    NK_RENDER_FEATURE_COUNT
+} NkRenderFeature;
+
 typedef struct NkRenderPath {
     bool vulkan;                /* the SDL3/Vulkan presenter shows the picture (else GDI) */
     bool gpu_ge;                /* the GPU GE renderer draws it (else the software GE) */
     NkRenderFallback fallback;
+    uint32_t missing_features;   /* one bit per NkRenderFeature; zero in a legacy record */
 } NkRenderPath;
 
 /* The path from what the runtime asked for and what started. A presenter or renderer that was
@@ -137,12 +155,20 @@ NkRenderPath nk_render_path_from_init(bool vulkan_asked, bool vulkan_started,
 /* The fallback's name in the event, or NULL when out of range. */
 const char *nk_render_fallback_name(NkRenderFallback fallback);
 
+/* Stable wire names, not user-facing text. Unknown values have no name. */
+const char *nk_render_feature_name(NkRenderFeature feature);
+/* Comma-separated names, or "none". Returns the length, or 0 with out cleared for unknown
+ * bits or insufficient space. */
+int nk_render_features_format(uint32_t features, char *out, size_t out_capacity);
+
 /* Formats the event's text (without "t_ns"); returns its length, or 0 with out cleared when it
  * does not fit. */
 int nk_render_path_event_format(const NkRenderPath *path, char *out, size_t out_capacity);
 
 /* Reads a line the runtime wrote with nk_render_path_event_format (a trailing " t_ns=" and line
- * end are allowed). False, with out untouched, for any other line or an unknown value. */
+ * end are allowed). False, with out untouched, for another line, an unknown base value or a
+ * malformed feature list. An absent list means zero; unknown feature names are ignored so a
+ * newer runtime does not hide a known fallback or known missing feature from this player. */
 bool nk_render_path_event_parse(const char *line, NkRenderPath *out);
 /* One requested FSR 1 pass could not be initialized. A supported pass that is
  * idle for an equal-size frame has no refusal. The reasons are wire tokens. */
