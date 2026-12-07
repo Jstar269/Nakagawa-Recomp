@@ -5509,9 +5509,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     # census records no restore at a TAIL, so it keeps the static verdict, except for a body
     # that moves $sp by a register (_adjusts_sp_by_register): only the run-time verdict tells
     # its alloca from eh_return's move, and the census leaves it unwrapped either way, so its
-    # TAIL records carry the restore it still owes (third review of #3589).
+    # TAIL records carry the restore it still owes (third review of #3589). A checked subu
+    # (_raises_sp_by_a_known_register) is such a move too: it may free part of an alloca and
+    # stay in the frame, as the same move written `addu` does (#3858).
     sp_kept = bool(guest_exits) and (not stack_census or any(
-        _adjusts_sp_by_register(read32(elf, a)) for a in foreign_loads))
+        _adjusts_sp_by_register(read32(elf, a)) or _subtracts_from_sp(read32(elf, a))
+        for a in foreign_loads))
     if guest_exits:
         if not ADDRESS_SPACE.runtime_module:
             GUEST_SP_ENTRIES.add(start)

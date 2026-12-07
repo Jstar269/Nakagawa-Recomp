@@ -128,7 +128,8 @@ A callable body that loads `$sp`, or writes it from two registers (#3576, as in
 negative, #3858), owns its exit `$sp`,
 so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
 `unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
-(`addu sp, sp, reg`) keeps the run-time verdict described under tail transfers, so its tail
+(`addu sp, sp, reg`, or a `subu` of a register known to be negative) keeps the run-time verdict
+described under tail transfers, so its tail
 transfers still carry the restore of an alloca by a negative size.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
@@ -800,7 +801,9 @@ bound is where it landed; a move down is an alloca by a negative size and keeps 
 An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
 restore. A `subu sp, sp, reg` whose register the frame walk knows to be negative on every path,
 set by `addiu`, `lui` and `ori` or a move, moves `$sp` up as that `addu` does, so it is a write of
-`$sp` from two registers and checked as one (#3858). The walk forgets a value at a call and does
+`$sp` from two registers and checked as one; for a move up that verdict is the `addu`'s. Under the
+census it keeps the run-time verdict as that `addu` does, so a partial alloca free written that way
+keeps the restore (#3858). The walk forgets a value at a call and does
 not follow one through memory, so a subu of a value it cannot see stays an alloca. Once a
 restore is
 void, the first restore recorded after the release is the chain's. A body that leaves that way by

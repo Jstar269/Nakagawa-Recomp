@@ -1024,6 +1024,9 @@ def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str,
     frame because it moves $sp down. "subu-stale" sets t8 to -0x10 first, then overwrites it
     with `ori t8, a0, 0x10`, a value the walk does not know (a0 is 0 here): the subu is the
     same alloca, and the -0x10 the walk knew before must not make it raise $sp (#3858).
+    "subu-free" allocates 0x20 and then frees 0x10 of it by `subu sp, sp, t8` with t8 = -0x10,
+    a move up the walk knows; "addu-free" frees it by `addu sp, sp, t8` with t8 = 0x10. Both
+    leave $sp 0x10 below F's frame, as the other forms do, and must behave alike (#3858).
 
     ``reach`` "j" hands on by `j P` with the subu in its slot; "switch" by a computed `jr`, a
     jump-table switch, with the subu before it. P frees through the $fp F bound and returns
@@ -1037,6 +1040,10 @@ def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str,
         "subu": (_subu(_SP, _SP, _T8), [_addiu(_T8, 0, 0x10)]),
         "addu": (_addu(_SP, _SP, _T8), [_addiu(_T8, 0, -0x10)]),
         "subu-stale": (_subu(_SP, _SP, _T8), [_addiu(_T8, 0, -0x10), _ori(_T8, _A0, 0x10)]),
+        "subu-free": (_subu(_SP, _SP, _T8), [_addiu(_T8, 0, 0x20), _subu(_SP, _SP, _T8),
+                                             _addiu(_T8, 0, -0x10)]),
+        "addu-free": (_addu(_SP, _SP, _T8), [_addiu(_T8, 0, 0x20), _subu(_SP, _SP, _T8),
+                                             _addiu(_T8, 0, 0x10)]),
     }[form]
     to_p = {
         "j": lambda p: [_addiu(_V0, 0, 0x57), _j(p), alloca],
@@ -2464,32 +2471,34 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # #3858: `subu sp, sp, t8` with t8 = -0x60 makes the same move as #3576's
         # `addu sp, sp, t8` with t8 = 0x60: 0x40 above F's entry $sp, then a tail into G's live
         # frame. The walk knows t8, by `addiu` or by `lui`/`ori`, so the subu is a register
-        # write of $sp, checked as a load is. Before (main 14df41b) it was read as an alloca:
-        # F owed its entry $sp and its record came first, v1 = 0x09f00020; the census wrapped
-        # F and restored its entry $sp, 0x09f00000.
-        for form in ("subu", "subu-lui"):
+        # write of $sp, checked as a load is. Before (main 14df41b) it was read as an
+        # alloca: F owed its entry $sp and its record came first, v1 = 0x09f00020; the census
+        # wrapped F and restored its entry $sp, 0x09f00000. Each form ends where the `addu`
+        # does, with and without the census, with and without an owing head.
+        for census in (False, True):
+            args = ("--stack-census",) if census else ()
             for head in ("none", "owing"):
-                with self.subTest(form=form, head=head):
-                    generated, results = self._probe(
-                        _a_register_sp_write_above_the_entry_then_a_live_frame_tail(
-                            head=head, form=form), (0,))
-                    rc, output, fields = results[0]
-                    self.assertEqual(rc, 0, output)
-                    self.assertEqual(fields.get("v0"), 0x5B, output)
-                    self.assertEqual(fields.get("v1"), _PROBE_SP + 0x40, output)
-                    f = 0x1010 if head == "none" else 0x1018
-                    body = generated[generated.index(f"void f_{f:08x}(CpuState *s) {{"):]
-                    body = body[:body.index("\n}")]
-                    self.assertIn("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {", body,
-                                  "F checks its subu as it runs")
-            # With no head the census leaves F unwrapped, as for the `addu`.
-            with self.subTest(form=form, census=True):
                 _generated, results = self._probe(
-                    _a_register_sp_write_above_the_entry_then_a_live_frame_tail(
-                        head="none", form=form), (0,), codegen_args=("--stack-census",))
-                rc, output, fields = results[0]
-                self.assertEqual(rc, 0, output)
-                self.assertEqual(fields.get("v1"), _PROBE_SP + 0x40, output)
+                    _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head=head),
+                    (0,), codegen_args=args)
+                control = results[0][2].get("v1")
+                if not census:
+                    self.assertEqual(control, _PROBE_SP + 0x40, results[0][1])
+                for form in ("subu", "subu-lui"):
+                    with self.subTest(form=form, head=head, census=census):
+                        generated, results = self._probe(
+                            _a_register_sp_write_above_the_entry_then_a_live_frame_tail(
+                                head=head, form=form), (0,), codegen_args=args)
+                        rc, output, fields = results[0]
+                        self.assertEqual(rc, 0, output)
+                        self.assertEqual(fields.get("v0"), 0x5B, output)
+                        self.assertEqual(fields.get("v1"), control, output)
+                        f = 0x1010 if head == "none" else 0x1018
+                        body = generated[generated.index(f"void f_{f:08x}(CpuState *s) {{"):]
+                        body = body[:body.index("\n}")]
+                        self.assertIn(
+                            "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {", body,
+                            "F checks its subu as it runs")
 
         def stays(r):
             return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP + 0x40
@@ -2548,6 +2557,39 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 f"K6-an-overwritten-register-keeps-its-known-value-census-{census}",
                 _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="subu-stale"),
                 (0,), stale, released, codegen_args=("--stack-census",) if census else ())
+
+    def test_a_partial_alloca_free_by_a_known_negative_subu_keeps_the_restore(self):
+        # #3858, review of 0c2b9a2: F allocates 0x20 and frees 0x10 of it, by `subu sp, sp, t8`
+        # with t8 = -0x10 or by `addu sp, sp, t8` with t8 = 0x10, then hands its frame to P.
+        # The free stays in F's frame, so F keeps its restore whichever form, direct or
+        # computed, with and without the census. At 0c2b9a2 the census kept the subu's static
+        # verdict: F was unwrapped and its TAIL recorded no restore, so the subu form ended at
+        # P's write-back, _PROBE_SP - 0x30, where the addu form ended at _PROBE_SP.
+        for census in (False, True):
+            args = ("--stack-census",) if census else ()
+            for reach in ("j", "switch"):
+                for form in ("addu-free", "subu-free"):
+                    with self.subTest(census=census, reach=reach, form=form):
+                        _generated, results = self._probe(
+                            _an_alloca_by_register_then_its_frame_handed_on(
+                                reach=reach, form=form), (0,), codegen_args=args)
+                        rc, output, fields = results[0]
+                        self.assertEqual(rc, 0, output)
+                        self.assertEqual(fields.get("v0"), 0x57, output)
+                        self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+
+        def released(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP
+
+        # K7: a checked subu keeps the census's static verdict, as at 0c2b9a2.
+        static = {"codegen.py": (
+            "_adjusts_sp_by_register(read32(elf, a)) or _subtracts_from_sp(read32(elf, a))",
+            "_adjusts_sp_by_register(read32(elf, a))")}
+        for reach in ("j", "switch"):
+            self._assert_mutant_fails(
+                f"K7-a-checked-subu-keeps-the-census-static-verdict-{reach}",
+                _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="subu-free"),
+                (0,), static, released, codegen_args=("--stack-census",))
 
     def test_a_switch_after_an_owing_head_keeps_the_stack_it_loaded(self):
         # #1949's limit 2 (#1935): H owes its entry $sp and its record comes first in the
