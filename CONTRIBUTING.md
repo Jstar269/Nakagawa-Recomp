@@ -45,8 +45,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
-7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by: <tool> (<model>)` line
-   per tool ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
+7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
+   ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
    with an AI agent, point it at [AGENTS.md](AGENTS.md): its "Where to start" section is written for your agent.
 8. **Confirm your right to submit** by ticking the box in the pull request template
    ([Contribution rights](#contribution-rights)).
@@ -240,7 +240,7 @@ Signed-off-by: Real Name <email@example.com>
 - Use `git commit -s` to automatically append this line. Only the person who wrote a commit may sign it off, and no tool or agent adds one for anyone.
 - A pull request without sign-offs is not blocked for that reason; the maintainer may merge it. The same goes for a box you forgot to tick or a disclosure you left out: the maintainer asks in review instead of closing the pull request. Of these paperwork items, only borrowed code has a firm rule, because the license requires it: name where it came from, and it must be under a GPL-compatible license.
 - Neither the confirmation nor a sign-off is a copyright assignment—you retain ownership of your original contributions.
-- Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by: <tool> (<model>)` line per tool; see [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits).
+- Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by:` line per tool, in the form [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits) describes.
 - For complete policy details and how to add sign-offs to your own open pull request, see [docs/DCO_POLICY.md](docs/DCO_POLICY.md).
 
 ## Development setup
