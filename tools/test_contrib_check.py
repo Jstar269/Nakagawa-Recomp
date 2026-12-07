@@ -509,11 +509,18 @@ class TestSourceFileTestSelection(unittest.TestCase):
         # The cheap guards that read every src/ file, and the AGENTS.md Section 5 egress scan as one
         # class of a module left to hosted CI (review of #3706).
         guards = {"tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
-                  "tools.test_prereq_fetcher.TestNetworkEgressAllowlist"}
+                  "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
+                  "tools.test_third_party_notices"}
         for path in ("src/rt/zz_new_unit.c", "src/player/zz_new.c", "src/core/sub/zz_new.h"):
             with self.subTest(path=path):
                 self.assertLessEqual(guards, set(contrib_check.python_test_modules([path])))
         self.assertFalse(guards & set(contrib_check.python_test_modules(["tests/native/zz_new_selftest.c"])))
+        # tools/test_dispatch_fatal_policy.py walks src/rt and src/core through one loop name, and names
+        # neither new file (second review of #3706: only its flat src/rt/*.c glob was seen).
+        for path in ("src/core/zz_new.c", "src/core/sub/zz_new.h", "src/rt/zz_new.h", "src/rt/sub/zz_new.c"):
+            with self.subTest(path=path):
+                self.assertIn("tools.test_dispatch_fatal_policy", contrib_check.python_test_modules([path]))
+        self.assertNotIn("tools.test_dispatch_fatal_policy", contrib_check.python_test_modules(["src/player/zz_new.c"]))
         # A class whose whole module is selected runs with it, not again on its own.
         both = contrib_check.python_test_modules(["src/rt/zz_new_unit.c", "tools/test_prereq_fetcher.py"])
         self.assertIn("tools.test_prereq_fetcher", both)
@@ -575,6 +582,12 @@ class TestSourceFileTestSelection(unittest.TestCase):
             def computed(pattern):
                 return sorted((ROOT / "src" / "player").glob(pattern))
 
+            def looped(folders):
+                for directory in (RT, ROOT / "src" / "core"):
+                    yield from directory.rglob("*.h")
+                for directory in folders:
+                    yield from directory.glob("*.inl")
+
             class T(unittest.TestCase):
                 def setUp(self):
                     self.audio = ROOT / "src" / "audio"
@@ -594,6 +607,8 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 ("src/gen", "*.c", False),        # the root with a constant pattern
                 ("src/player", "*", False),       # a computed pattern matches every file
                 ("src/audio", "*.c", True),       # self.audio (the ast.Attribute owner)
+                ("src/rt", "*.h", True),          # a loop over a written list of folders (review of #3706)
+                ("src/core", "*.h", True),        # ... each folder the loop name takes; not a parameter's
             })})
 
     def test_a_tree_built_on_a_temporary_folder_is_not_the_checkout(self) -> None:
@@ -712,6 +727,34 @@ class TestSourceFileTestSelection(unittest.TestCase):
             self.assertEqual(
                 drift(covered, {"tools.test_gone": "slow; 9 s hosted"}),
                 ["tools.test_gone is listed as a tree reader but no longer globs a src/ or tests/native/ folder"])
+
+    def test_declared_scans_are_held_to_the_keys(self) -> None:
+        """A folder that reaches a glob through a parameter the caller sets (tools/test_platform_seam.py's
+        tree_sources(scopes=("src",))) is not in the source the walk reads; its declared scans are held
+        to the keys like a found one, and a declaration whose module no longer globs is reported
+        (second review of #3706)."""
+        seam = """            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+
+            def tree_sources(root=ROOT, scopes=("src/player",)):
+                return [p for scope in scopes for p in (root / scope).rglob("*")]
+
+            X = tree_sources(scopes=("src",))
+            """
+        name = "tools.test_seam"
+        declared = {name: ((("src", "*", True),), "tree_sources() rglobs each scope its caller passes")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/player",), {"test_seam.py": seam})
+            self.assertEqual(contrib_check.tree_reading_modules(root), {})
+            self.assertEqual(contrib_check.tree_reading_modules(root, declared), {name: frozenset({("src", "*", True)})})
+            [unlisted] = contrib_check.tree_reader_drift(root, {}, {}, declared)
+            self.assertIn(f"{name} reads src (rglob '*')", unlisted)
+            self.assertIn(f"{name} lists src/zz_sub/zz_drift (('src', '*', True)); no TREE_READER_TESTS key selects it there",
+                          contrib_check.tree_reader_drift(root, {"src/*": (name,)}, {}, declared))
+            self.assertEqual(contrib_check.tree_reader_drift(root, {"src/": (name,)}, {}, declared), [])
+            gone = {"tools.test_gone": declared[name]}
+            self.assertEqual(contrib_check.tree_reader_drift(root, {}, {}, gone),
+                             ["tools.test_gone has TREE_READER_DECLARED_SCANS but no longer globs a folder"])
 
 
 class TestGateStatusVocabulary(unittest.TestCase):

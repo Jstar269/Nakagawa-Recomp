@@ -933,20 +933,33 @@ _COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7
 
 
 def _help_counts(description: str) -> list[int]:
-    """The variant counts a ``make help`` line states: ``fourteen broken``, ``builds thirteen binaries``,
-    ``twenty-eight broken`` (28, not the ``eight`` inside it).  A word before ``broken`` or ``binaries``
-    that is not a count (``linked binaries``) is no count; a hyphenated word only part of which is a
-    count word (``ninety-four``) raises, so a count this table cannot read never passes unchecked."""
+    """The variant counts a ``make help`` line states: ``fourteen broken``, ``14 broken``, ``builds
+    thirteen binaries``, ``twenty-eight broken`` (28, not the ``eight`` inside it).  A word before
+    ``binaries`` that is not a count (``linked binaries``) is no count.  A word before ``broken`` is
+    always a count, and a hyphenated word only part of which is a count word (``ninety-four``)
+    always one too, so either raises when this table cannot read it: a count this table cannot read
+    never passes unchecked (review of #3706: ``kills forty broken`` and ``13 broken`` were skipped)."""
     counts = []
-    for phrase in re.findall(r"(?<![\w-])([a-z]+(?:-[a-z]+)*) (?:broken|binaries)\b", description):
+    for phrase, noun in re.findall(r"(?<![\w-])(\d+|[a-z]+(?:-[a-z]+)*) (broken|binaries)\b", description):
+        if phrase.isdigit():
+            counts.append(int(phrase))
+            continue
         parts = phrase.split("-")
         known = [part in _COUNT_WORDS for part in parts]
-        if not any(known):
+        if not any(known) and noun == "binaries":
             continue
         if not all(known):
             raise ValueError(f"cannot read the count {phrase!r}; add its words to _COUNT_WORDS")
         counts.append(sum(_COUNT_WORDS[part] for part in parts))
     return counts
+
+
+#: The mutant targets whose ``make help`` line states how many broken variants they kill.
+_COUNTED_MUTANT_TARGETS = frozenset({
+    "ge-vertex-cache-mutants", "ge-list-window-mutants", "ge-aa-line-mutants",
+    "gpu-coherence-selftest-snapbar-mutants", "gpu-coherence-twin-mutants", "gpu-dst-read-mutants",
+    "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-line-mutants",
+})
 
 
 def _recipe_variant_count(makefile: str, target: str) -> int | None:
@@ -1031,13 +1044,21 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
                     self.assertEqual(
                         count, variants, f"make help says {target} runs {count} variants; its recipe runs {variants}")
                 checked.append(target)
-        self.assertGreaterEqual(len(checked), 5, f"expected the counted mutant targets, found {checked}")
+        # A count dropped from, or reworded out of, one of these lines would take its target out of
+        # the check above without a failure (review of #3706).
+        self.assertLessEqual(_COUNTED_MUTANT_TARGETS, set(checked),
+                             "make help no longer states a count this check reads for these targets")
 
     def test_help_counts_read_whole_count_words(self) -> None:
         """A hyphenated count is the whole number, not its last word (review of #3706: ``twenty-eight
         broken`` read as eight), and a count this table cannot read fails instead of passing."""
         self.assertEqual(_help_counts("kills fourteen broken variants (builds fourteen binaries)"), [14, 14])
         self.assertEqual(_help_counts("kills twenty-eight broken variants"), [28])
+        self.assertEqual(_help_counts("kills 13 broken textured-line variants"), [13])
+        with self.assertRaisesRegex(ValueError, "'forty'"):
+            _help_counts("kills forty broken variants")
+        with self.assertRaisesRegex(ValueError, "'kills'"):
+            _help_counts("kills broken textured-line variants")
         self.assertEqual(_help_counts("remove intermediates while preserving linked binaries"), [])
         with self.assertRaisesRegex(ValueError, "ninety-four"):
             _help_counts("kills ninety-four broken variants")

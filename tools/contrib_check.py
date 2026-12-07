@@ -497,12 +497,26 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
 #: (``TREE_READER_HOSTED_ONLY``): the AGENTS.md Section 5 egress scan of every ``src/`` file.
 TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
     "src/": ("tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
-             "tools.test_prereq_fetcher.TestNetworkEgressAllowlist"),
-    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c"),
-    "src/rt/*.c": ("tools.test_dispatch_fatal_policy", "tools.test_perf_attribution"),
+             "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
+             "tools.test_third_party_notices"),
+    "src/core/": ("tools.test_dispatch_fatal_policy",),
+    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy"),
+    "src/rt/*.c": ("tools.test_perf_attribution",),
     "src/rt/*.h": ("tools.test_perf_attribution",),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
+}
+
+#: Tree reads ``tree_reading_modules`` cannot see in a module's source, each as
+#: ``(directory, pattern, recursive)`` scans with how the module reaches the folder (review of #3706).
+#: They count as the module's scans, so ``tree_reader_drift`` holds them to the keys above, and it
+#: reports a declared module that no longer globs at all.
+TREE_READER_DECLARED_SCANS: dict[str, tuple[tuple[tuple[str, str, bool], ...], str]] = {
+    "tools.test_platform_seam": (
+        (("src", "*", True),),
+        "tree_sources() rglobs root / scope for each scope its caller passes, the default SCOPES or, "
+        "for the message-box guard, src",
+    ),
 }
 
 #: Tree readers that a ``src/`` or ``tests/native/`` change does not select locally: each heavy module
@@ -898,6 +912,42 @@ def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[
 _Scan = tuple[str, str, bool]
 
 
+def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str]) -> str | None:
+    """The ``src/`` or ``tests/native/`` folder an expression names (see ``_scan_of``), or None."""
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Attribute):
+        return env.get(_attribute_key(node.attr, anchors))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _resolve_path_div(node, env, anchors)
+    if isinstance(node, ast.Call):
+        return _resolve_path_call(node, env, anchors)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        candidate = _normalise_repo_path(node.value)
+        if candidate in {"src", "tests/native"} or candidate.startswith(SOURCE_TEST_ROOTS):
+            return candidate
+    return None
+
+
+def _loop_scans(tree: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> set[_Scan]:
+    """The scans of a loop over a written list of folders, for each folder the loop name takes
+    (``for directory in (RT, CORE): directory.rglob("*.c")``; review of #3706).  A list the module
+    computes, or a parameter, is not followed."""
+    found: set[_Scan] = set()
+    for loop in ast.walk(tree):
+        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                and isinstance(loop.iter, (ast.Tuple, ast.List))):
+            continue
+        for element in loop.iter.elts:
+            folder = _folder_of(element, env, anchors)
+            if folder is None:
+                continue
+            bound = {**env, loop.target.id: folder}
+            found.update(scan for stmt in loop.body for node in ast.walk(stmt)
+                         if (scan := _scan_of(node, bound, anchors, root)) is not None)
+    return found
+
+
 def _scan_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> _Scan | None:
     """The checkout folder a ``glob`` or ``rglob`` call *node* lists, or None.
 
@@ -911,15 +961,7 @@ def _scan_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: 
     owner = node.func.value
     first = node.args[0] if node.args else None
     pattern = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
-    directory: str | None = None
-    if isinstance(owner, ast.Name):
-        directory = env.get(owner.id)
-    elif isinstance(owner, ast.Attribute):
-        directory = env.get(_attribute_key(owner.attr, anchors))
-    elif isinstance(owner, ast.BinOp) and isinstance(owner.op, ast.Div):
-        directory = _resolve_path_div(owner, env, anchors)
-    elif isinstance(owner, ast.Call):
-        directory = _resolve_path_call(owner, env, anchors)
+    directory = _folder_of(owner, env, anchors)
     if directory is None and pattern is not None and _is_checkout_root(owner, anchors):
         # ROOT.glob("src/rt/*.c"): the pattern's leading plain folders are the directory.
         pieces = pattern.split("/")
@@ -942,7 +984,8 @@ def _module_scanned_trees(root: Path, module_path: Path, text: str) -> frozenset
     tree = ast.parse(text, filename=str(module_path))
     anchors = _root_anchors(tree)
     env = _source_path_env(tree, anchors)
-    return frozenset(scan for node in ast.walk(tree) if (scan := _scan_of(node, env, anchors, root)) is not None)
+    scans = {scan for node in ast.walk(tree) if (scan := _scan_of(node, env, anchors, root)) is not None}
+    return frozenset(scans | _loop_scans(tree, env, anchors, root))
 
 
 @lru_cache(maxsize=4)
@@ -1036,23 +1079,32 @@ def _helper_scans_used(
     return frozenset(found)
 
 
-def tree_reading_modules(root: Path | None = None) -> dict[str, frozenset[_Scan]]:
+def tree_reading_modules(
+    root: Path | None = None,
+    declared: Mapping[str, tuple[tuple[_Scan, ...], str]] | None = None,
+) -> dict[str, frozenset[_Scan]]:
     """Every ``tools/test_*.py`` module that globs a ``src/`` or ``tests/native/`` folder of the checkout,
     itself or through a tools helper, with the scans it runs (#3609).
 
     Not seen: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" / "rt" / "*.c"))``),
-    a glob of the root whose pattern the module computes, a helper loaded with ``importlib``, and a
-    helper chain: a helper that reaches the tree through another helper module or through a method of
-    one of its classes (only calls between a helper's own top-level functions are followed).  This
-    only checks ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY`` (``tree_reader_drift``); it
-    selects nothing."""
+    a glob of the root whose pattern the module computes, a folder from a parameter or a computed
+    list, a helper loaded with ``importlib``, and a helper chain: a helper that reaches the tree
+    through another helper module or through a method of one of its classes (only calls between a
+    helper's own top-level functions are followed).  *declared* (``TREE_READER_DECLARED_SCANS`` for
+    this checkout, none for another *root*) adds the scans of such a read to a module that still
+    globs.  This only checks ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY``
+    (``tree_reader_drift``); it selects nothing."""
     active_root = ROOT if root is None else root
+    if declared is None:
+        declared = TREE_READER_DECLARED_SCANS if root is None else {}
     helpers = _helper_tree_scans(active_root)
     found: dict[str, frozenset[_Scan]] = {}
     for module_name, module_path, text in _test_module_texts(active_root):
         scans = set(_module_scanned_trees(active_root, module_path, text)) if "glob(" in text else set()
         if any(helper in text for helper in helpers):
             scans |= _helper_scans_used(ast.parse(text, filename=str(module_path)), helpers)
+        if module_name in declared and "glob(" in text:
+            scans |= set(declared[module_name][0])
         if scans:
             found[module_name] = frozenset(scans)
     return found
@@ -1092,15 +1144,21 @@ def tree_reader_drift(
     root: Path | None = None,
     table: Mapping[str, tuple[str, ...]] | None = None,
     hosted_only: Mapping[str, str] | None = None,
+    declared: Mapping[str, tuple[tuple[_Scan, ...], str]] | None = None,
 ) -> list[str]:
     """Where ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY`` disagree with ``tree_reading_modules``:
     a tree reader in neither, a reader in the table whose keys miss a folder it lists, an entry that
     no longer reads a tree, and a module in both.  A ``tools.test_x.TestClass`` entry names one class
-    of a module in ``TREE_READER_HOSTED_ONLY``; the class must exist."""
+    of a module in ``TREE_READER_HOSTED_ONLY``; the class must exist.  The keys are checked against
+    sample paths, one in each folder a scan lists and, for ``rglob``, one in a subfolder, not against
+    every file a pattern matches; a class entry's keys are not checked against its module's scans
+    (the module is hosted-only), so ``tools/test_contrib_check.py`` pins what they select."""
     active_root = ROOT if root is None else root
     table = TREE_READER_TESTS if table is None else table
     hosted_only = TREE_READER_HOSTED_ONLY if hosted_only is None else hosted_only
-    readers = tree_reading_modules(active_root)
+    if declared is None:
+        declared = TREE_READER_DECLARED_SCANS if root is None else {}
+    readers = tree_reading_modules(active_root, declared)
     entries = {entry for modules in table.values() for entry in modules}
     cheap = {entry for entry in entries if entry.count(".") == 1}
     problems = [f"{module} is in both TREE_READER_TESTS and TREE_READER_HOSTED_ONLY"
@@ -1134,6 +1192,9 @@ def tree_reader_drift(
     problems.extend(
         f"{module} is listed as a tree reader but no longer globs a src/ or tests/native/ folder"
         for module in sorted(cheap | hosted_only.keys()) if module not in readers)
+    problems.extend(
+        f"{module} has TREE_READER_DECLARED_SCANS but no longer globs a folder"
+        for module in sorted(declared) if module not in readers)
     return problems
 
 
