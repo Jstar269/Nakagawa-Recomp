@@ -182,12 +182,13 @@ typedef struct {
        was named. Empty only when the platform cannot resolve a per-user directory. */
     char user_data_root[NK_MAX_PATH];
     /* Memory Stick root handed to the runtime as SR_MEMSTICK. Resolved by
-       nk_launch_prepare_session: an explicit SR_MEMSTICK, else for a package launch the shared
-       stick, <saves>/Memory Stick (#2744), which nk_launch_start makes ready under the stick
-       lock before it spawns, else a developer root known to be writable. A caller with a
-       user-configured save location may overwrite it with an absolute path before
-       nk_launch_start. Never empty after a successful prepare: the runtime must not be told
-       to write saves somewhere it cannot. */
+       nk_launch_prepare_session to a directory that is known to be writable and that
+       nk_launch_memstick_root_verdict allows: an explicit SR_MEMSTICK, else for a package
+       launch the shared stick, <saves>/Memory Stick (#2744), which nk_launch_start makes ready
+       under the stick lock before it spawns (the game's own folder where the game cannot hold
+       that lock: shared_stick_deferred), else a developer root. nk_launch_start uses it as it
+       is, so a caller does not replace it. Never empty after a successful prepare: the runtime
+       must not be told to write saves somewhere it cannot. */
     char memstick_root[NK_MAX_PATH];
     /* The shared stick's saves folder (NK_PATH_SAVES, resolved) when memstick_root is the
        shared stick, "" otherwise: only then does nk_launch_start take the stick lock, run the
@@ -379,6 +380,42 @@ NkResult nk_launch_prepare_session(
     const NkGameEntry *game,
     const char *repo_or_install_root
 );
+
+/* Where a Memory Stick root candidate came from. */
+typedef enum {
+    /* SR_MEMSTICK in the launcher's environment: a folder someone named. */
+    NK_MEMSTICK_ROOT_EXPLICIT = 0,
+    /* A folder inside Nakagawa's own folders: <data folder>/saves/<disc ID> (the per-user,
+       portable or --user-data-root data folder), a staged copy's memstick folder, or the
+       catalog's memory_stick_root under the install. */
+    NK_MEMSTICK_ROOT_DERIVED
+} NkMemstickRootOrigin;
+
+typedef enum {
+    NK_MEMSTICK_ROOT_ALLOWED = 0,
+    /* The top folder of a drive, share or mounted volume. */
+    NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT,
+    NK_MEMSTICK_ROOT_REFUSED_REMOVABLE,
+    NK_MEMSTICK_ROOT_REFUSED_REMOTE,
+    /* A CD or DVD drive, or a drive whose type the host could not tell. */
+    NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME,
+    /* No existing folder on the path could be resolved, so it could not be checked. */
+    NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED
+} NkMemstickRootVerdict;
+
+/* Whether nk_launch_prepare_session lets a Memory Stick root candidate be used, so the runtime
+ * never writes saves, its probe file, homebrew files or a game's own ms0: writes and deletes to
+ * a real card, a network share or the top of a drive (#3739). `kind` and `is_volume_root` are
+ * what nk_platform_volume_info says of the candidate (of its nearest existing folder when it
+ * does not exist yet: a folder still to be made is never a volume's top folder); `resolved` is
+ * false when nothing on its path could be resolved. A volume's top folder is refused whatever
+ * the origin. An explicit SR_MEMSTICK is also refused on a removable, network or other volume
+ * and when it cannot be resolved. A derived folder is allowed on any volume: it is a subfolder
+ * of the folder the user put Nakagawa or its data in (a portable copy on a USB stick keeps
+ * working), and the runtime's ms0: paths cannot leave it. On POSIX the kind is
+ * NK_VOLUME_NOT_CHECKED and only a volume's top folder is refused. */
+NkMemstickRootVerdict nk_launch_memstick_root_verdict(NkMemstickRootOrigin origin, bool resolved,
+                                                      NkVolumeKind kind, bool is_volume_root);
 
 /* Enhanced launches supply the same roots that were used to select the
  * declaration. Preparation copies these for the independent pre-spawn check. */
