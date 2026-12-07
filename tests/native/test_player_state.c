@@ -17331,6 +17331,46 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
 #endif
 
+    /* #3623 review: the newest snapshot is stamped ahead of the clock (a clock set back)
+       and has used its last number. The next changed launch is named a second after it,
+       is published, and only then is the older one pruned. Failing before: no free name,
+       so no new snapshot at any launch until the clock passed that stamp. */
+    {
+        write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 1}");
+        assert(player_app_load_settings(app, settings) == NK_OK);
+        write_text_file(renamed, "before the clock was set back");
+        saves_test_launch(app, saves);
+        PlayerSaveBackup newest[2];
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(newest[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
+        char future[NK_MAX_PATH + 96];
+        snprintf(future, sizeof(future), "%s%c%s-saves-29991231-235959-before-launch-999.zip", backups,
+                 nk_platform_path_separator(), app->games[0].disc_id);
+        size_t size = 0;
+        char *bytes = read_file_contents(newest[0].path, &size);
+        assert(bytes != NULL && size > 0u);
+        write_binary_file(future, (const unsigned char *)bytes, size);
+        free(bytes);
+        assert(remove(newest[0].path) == 0);
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(strcmp(newest[0].path, future) == 0 && newest[0].sequence == 999u);
+
+        write_text_file(renamed, "after the clock was set back");
+        saves_test_launch(app, saves);
+        assert(!app->save_backup_failed);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+        assert(!nk_platform_file_exists(future));
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(newest[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
+        assert(strcmp(newest[0].stamp, "30000101-000000") == 0 && newest[0].sequence == 1u);
+        write_text_file(renamed, "changed after the launch");
+        char set_aside[NK_MAX_PATH];
+        assert(player_app_restore_saves(app, 0, newest[0].path, "20260101-000002", set_aside,
+                                        sizeof(set_aside), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(saves_test_has_text(renamed, "after the clock was set back"));
+        puts("AUTO_SAVE_BACKUP clock set back past the last number PASS");
+    }
+
     char redirected[NK_MAX_PATH + 2], other_save[NK_MAX_PATH * 2];
 #if defined(_WIN32)
     removal_test_path(redirected, sizeof(redirected), scratch, "redirected-stick", NULL, NULL);

@@ -9129,6 +9129,55 @@ static int player_saves_digits(const char *s, size_t count) {
     return value;
 }
 
+/* The last number an automatic snapshot's name takes within one stamp. */
+#define PLAYER_SAVES_LAUNCH_SEQUENCE_LAST 999u
+
+/* The stamp one second after `stamp` (a valid stamp, player_saves_stamp_ok), into
+   out[16]. A stamp that is not a calendar time gets the next stamp in name order.
+   False past 99991231-235959. */
+static bool player_saves_stamp_after(const char *stamp, char out[16]) {
+    int year = player_saves_digits(stamp, 4);
+    int month = player_saves_digits(stamp + 4, 2);
+    int day = player_saves_digits(stamp + 6, 2);
+    int hour = player_saves_digits(stamp + 9, 2);
+    int minute = player_saves_digits(stamp + 11, 2);
+    int second = player_saves_digits(stamp + 13, 2);
+    static const int month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    int days = month >= 1 && month <= 12 ? month_days[month - 1] + (month == 2 && leap) : 0;
+    if (days == 0 || day < 1 || day > days || hour > 23 || minute > 59 || second > 59) {
+        snprintf(out, 16u, "%.15s", stamp);
+        for (int i = 14; i >= 0; --i) {
+            if (i == 8) continue;
+            if (out[i] < '9') {
+                ++out[i];
+                return true;
+            }
+            out[i] = '0';
+        }
+        return false;
+    }
+    if (++second > 59) {
+        second = 0;
+        if (++minute > 59) {
+            minute = 0;
+            if (++hour > 23) {
+                hour = 0;
+                if (++day > days) {
+                    day = 1;
+                    if (++month > 12) {
+                        month = 1;
+                        ++year;
+                    }
+                }
+            }
+        }
+    }
+    if (year > 9999) return false;
+    snprintf(out, 16u, "%04d%02d%02d-%02d%02d%02d", year, month, day, hour, minute, second);
+    return true;
+}
+
 /* The stamp as an MS-DOS date and time, for every entry of the backup. */
 static void player_saves_dos_time(const char *stamp, uint16_t *dos_date, uint16_t *dos_time) {
     int year = player_saves_digits(stamp, 4);
@@ -9311,7 +9360,7 @@ static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game
     }
     snprintf(base, sizeof(base), "%s%c%s-saves-%s%s", backups, nk_platform_path_separator(),
              game->disc_id, stamp, k_save_backup_suffix[kind]);
-    unsigned last_sequence = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH ? 999u : 99u;
+    unsigned last_sequence = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH ? PLAYER_SAVES_LAUNCH_SEQUENCE_LAST : 99u;
     if (!player_saves_free_path(path, sizeof(path), base, ".zip", first_sequence, last_sequence)) {
         player_saves_error(error, error_size, "No free name for a backup in %s.", backups);
         return PLAYER_SAVES_FAILED;
@@ -9423,9 +9472,21 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
     }
     if (!unchanged) {
         unsigned sequence = 1u;
+        char next_stamp[16];
         if (list.count > 0u && strcmp(stamp, saved[0].stamp) <= 0) {
             stamp = saved[0].stamp;
             sequence = saved[0].sequence + 1u;
+            if (sequence > PLAYER_SAVES_LAUNCH_SEQUENCE_LAST) {
+                /* The newest snapshot's stamp is at or ahead of the clock (a clock set
+                   back) and has no number left: name this one a second after it, so it
+                   still sorts newest and the rotation below keeps it. */
+                if (!player_saves_stamp_after(saved[0].stamp, next_stamp)) {
+                    player_saves_error(error, error_size, "No free name for an automatic save backup.");
+                    return;
+                }
+                stamp = next_stamp;
+                sequence = 1u;
+            }
         }
         PlayerSavesResult result = player_saves_zip(
             NULL, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_LAUNCH,
