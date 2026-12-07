@@ -10090,7 +10090,9 @@ static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *loc
     if (!nk_platform_path_missing(paths->lock)) {
         FILE *file = nk_platform_open_regular_file(paths->lock);
         if (!file) {
-            *io = true;
+            /* On Windows a lock file a holder has open refuses this read-only open too, so only
+               a folder in its place is an I/O failure here; anything else is a busy stick. */
+            *io = nk_platform_dir_exists(paths->lock);
             return false;
         }
         (void)fclose(file);
