@@ -1042,7 +1042,8 @@ class Lite3dsLayoutTests(unittest.TestCase):
         manifest["kind"] = "retail"
         manifest["disc"] = {"id": "TEST01234", "region": "NA", "revision_policy": "exact-disc-id"}
         manifest["executable"].update(base=base, entry=entry)
-        return title_manifest.validate_manifest(manifest)
+        validated: dict[str, Any] = title_manifest.validate_manifest(manifest)
+        return validated
 
     def test_disc_block_required(self) -> None:
         manifest = title_manifest.validate_manifest(
