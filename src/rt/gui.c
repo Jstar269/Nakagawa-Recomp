@@ -3324,6 +3324,7 @@ void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
     s_pause_open = 1;
+    sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     s_pause_resume = 0;
     s_pause_dirty = 1;
@@ -3436,6 +3437,7 @@ void gui_pause_leave(void) {
     nk_overlay_host_close(s_pause_host);
     gui_pause_free_canvas();
     s_pause_open = 0;
+    sdl3vk_set_play_paused(0);
     s_pause_resume = 0;
     s_buttons = sdl3vk_buttons();
     sdl3vk_analog(&s_lx, &s_ly);
