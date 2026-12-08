@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **565** (declared in `recomp.h`: 480)
-- reach class: emitter-reached 91, production-runtime-only 433, selftest-only 0, address-only 7, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 483
+- helpers: **568** (declared in `recomp.h`: 483)
+- reach class: emitter-reached 93, production-runtime-only 434, selftest-only 0, address-only 7, none 34
+- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 486
 
 ## Helpers
 
@@ -288,6 +288,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_aot_return_boundary_begin_at` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_aot_return_boundary_capture_resume` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_capture_return` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_aot_return_boundary_capture_tail_return` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_discard_to_floor` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_encloses_resume` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_end` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
@@ -320,6 +321,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_cpu_for_callbacks` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sr_cpu_link_clear` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_ctrl_live_buttons` | `rt/hle_input.c` | yes | production-runtime-only | `rt/hle_input.c`: upstream_derived |
+| `sr_dcache_all_notify_gpu` | `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/hle_cache_dma.c`: upstream_derived |
+| `sr_dcache_line_notify_gpu` | `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/hle_cache_dma.c`: upstream_derived |
 | `sr_display_advance_vcount` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
 | `sr_display_bounds_field` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_display_note_gpu_present` | `rt/hle_display.c` | yes | production-runtime-only | `rt/hle_display.c`: upstream_derived |

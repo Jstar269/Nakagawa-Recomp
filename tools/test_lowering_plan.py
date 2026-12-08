@@ -67,7 +67,17 @@ def plan_signature(plan: P.FunctionPlan) -> dict:
             "returns": returns, "yields": sorted(yields),
             "sv_checks": sorted((addr, reg, value) for addr, checks in plan.sv_checks.items()
                                 for reg, value in checks),
-            "cache_notes": sorted(op.addr for op in ops if op.kind == "cache_note")}
+            "cache_notes": sorted(op.addr for op in ops if op.kind == "cache_note"
+                                  or op.kind.startswith("dcache_") and op.aux),
+            "gpu_notices": sorted(_gpu_notice(op) for op in ops if op.kind.startswith("dcache_"))}
+
+
+def _gpu_notice(op) -> tuple:
+    """A data-cache op's renderer notice (#3754): its line's base register and displacement, or
+    all of RAM."""
+    if op.kind == "dcache_line":
+        return (op.addr, "line", op.src[0], op.imm)
+    return (op.addr, "all", None, None)
 
 
 def _addr(text: str) -> int:
@@ -101,12 +111,17 @@ def c_signature(text: str) -> dict:
         r"sr_sv_check\(s, (0x[0-9a-f]{8}u), (\d+), (0x[0-9a-f]{8}u)\);", text)]
     cache_notes = [_addr(pc) for pc in re.findall(
         r"sr_begin\(s, (0x[0-9a-f]{8}u), 0x[0-9a-f]{8}u\); sr_stale_note_cache_op\(", text)]
+    gpu_notices = [(_addr(pc), "line", int(reg), _addr(imm)) if kind == "line" else (_addr(pc), "all", None, None)
+                   for pc, kind, reg, imm in re.findall(
+        r"sr_begin\(s, (0x[0-9a-f]{8}u), 0x[0-9a-f]{8}u\); (?:sr_stale_note_cache_op\([^;]*\); )?"
+        r"sr_dcache_(line|all)_notify_gpu\((?:\(uint32_t\)\(s->r\[(\d+)\] \+ (0x[0-9a-f]{8}u)\))?\);", text)]
     return {"labels": sorted(int(a, 16) for a in re.findall(r"^  L_([0-9a-f]{8}): ;$", text, re.M)),
             "continuations": sorted(int(a, 16) for a in re.findall(r"^  _sr_cont_([0-9a-f]{8}): ;$",
                                                                    text, re.M)),
             "calls": sorted(calls), "dispatches": Counter(dispatches), "tails": Counter(tails),
             "returns": text.count("SR_AOT_RETURN_CAPTURE(s,"), "yields": sorted(yields),
-            "sv_checks": sorted(sv_checks), "cache_notes": sorted(cache_notes)}
+            "sv_checks": sorted(sv_checks), "cache_notes": sorted(cache_notes),
+            "gpu_notices": sorted(gpu_notices)}
 
 
 class DriftGuardTests(unittest.TestCase):
@@ -420,7 +435,7 @@ class TransferRuleTests(unittest.TestCase):
 
     def test_cache_hooks_match_the_c_emitter_in_a_body_and_a_delay_slot(self):
         # The cosimulation corpus has no `cache`, so the drift guard compares none there.
-        cache = 0x2F << 26 | 4 << 21 | 0x14 << 16 | 0x40          # cache 0x14, 0x40(r4)
+        cache = 0x2F << 26 | 4 << 21 | 0x10 << 16 | 0x40          # cache 0x10, 0x40(r4)
         words = {0x1000: cache, 0x1004: JR_RA, 0x1008: cache}
         options = codegen.CodegenOptions(stale_detect=True)
         plan, c_text = _plan_and_c(words, options=options)
@@ -431,9 +446,40 @@ class TransferRuleTests(unittest.TestCase):
         self.assertEqual(c_signature(c_text)["cache_notes"], [])
         # The address is the base register (rs, not the op in rt) plus the sign-extended
         # displacement, as codegen._effect_cache computes it.
-        back = 0x2F << 26 | 4 << 21 | 0x14 << 16 | 0xFFF8        # cache 0x14, -8(r4)
+        back = 0x2F << 26 | 4 << 21 | 0x10 << 16 | 0xFFF8        # cache 0x10, -8(r4)
         self.assertEqual(P.decode_op(0, back, stale_detect=True),
                          P.Op(0, back, "cache_note", None, (4,), 0xFFFFFFF8))
+        self.assertEqual(P.decode_op(0, back), P.Op(0, back, "nop"))
+
+    def test_data_cache_renderer_notices_match_the_c_emitter_in_a_body_and_a_delay_slot(self):
+        # #3754: a data-cache write-back or invalidate tells the renderer which RAM the GE may
+        # now read anew: the line an address names (ops 0x19, 0x1A, 0x1B) or all of it (op
+        # 0x14, which picks its line by cache index). The stale detector's hook, when on,
+        # still comes first. Every other op, 0x10 and 0x18 among them, tells it nothing.
+        cache = lambda op, imm: 0x2F << 26 | 4 << 21 | op << 16 | (imm & 0xFFFF)  # noqa: E731
+        for op, kind in ((0x19, "line"), (0x1A, "line"), (0x1B, "line"), (0x14, "all")):
+            words = {0x1000: cache(op, 0x40), 0x1004: JR_RA, 0x1008: cache(op, -8)}
+            line = kind == "line"
+            expected = [(0x1000, kind, 4 if line else None, 0x40 if line else None),
+                        (0x1008, kind, 4 if line else None, 0xFFFFFFF8 if line else None)]
+            for stale_detect in (False, True):
+                with self.subTest(op=hex(op), stale_detect=stale_detect):
+                    options = codegen.CodegenOptions(stale_detect=stale_detect)
+                    plan, c_text = _plan_and_c(words, options=options)
+                    self.assertEqual(plan_signature(plan), c_signature(c_text))
+                    self.assertEqual(plan_signature(plan)["gpu_notices"], expected)
+                    self.assertEqual(plan_signature(plan)["cache_notes"],
+                                     [0x1000, 0x1008] if stale_detect else [])
+                    self.assertEqual(P.decode_op(0, cache(op, -8), stale_detect=stale_detect),
+                                     P.Op(0, cache(op, -8), f"dcache_{kind}", None, (4,),
+                                          0xFFFFFFF8, int(stale_detect)))
+        for op in (0x08, 0x10, 0x11, 0x13, 0x18, 0x1E):
+            words = {0x1000: cache(op, 0x40), 0x1004: JR_RA, 0x1008: cache(op, -8)}
+            with self.subTest(op=hex(op)):
+                plan, c_text = _plan_and_c(words)
+                self.assertEqual(plan_signature(plan), c_signature(c_text))
+                self.assertEqual(plan_signature(plan)["gpu_notices"], [])
+                self.assertNotIn("sr_dcache_", c_text)
 
     def test_forms_outside_the_plan_are_refused_with_a_reason(self):
         with self.assertRaisesRegex(P.Unsupported, "FPU at 0x00000010"):

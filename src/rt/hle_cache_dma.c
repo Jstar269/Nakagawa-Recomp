@@ -158,6 +158,32 @@ void hle_register_dcache_handlers(void) {
     sr_hle_register(0x34b9fa9eu, "sceKernelDcacheWritebackInvalidateRange", h_DcacheWritebackInvalidateRange);
 }
 
+/* An inline data-cache `cache` instruction (#3754). The kernel's own data-cache calls are loops of
+ * these instructions, one per 64-byte line (uOFW's sysmem, src/kd/sysmem/start.S at f7b06231,
+ * behaviour reference: sceKernelDcacheWritebackRange is op 0x1A, sceKernelDcacheInvalidateRange
+ * 0x19, sceKernelDcacheWritebackInvalidateRange 0x1B, each at the line's address, and
+ * sceKernelDcacheWritebackInvalidateAll is op 0x14 over every cache index). A title that runs
+ * such a loop itself, instead of calling the kernel, gets the same renderer notice those calls
+ * give above, for what each instruction covers. Codegen emits these calls for exactly those four
+ * ops (tools/lowering_plan.py, DCACHE_GPU_NOTICES); every other `cache` function is in none of
+ * those calls and still translates to nothing. Nothing here is guest-visible: the instruction
+ * still changes no guest state, as before. */
+
+/* Ops 0x19, 0x1A and 0x1B name a guest address: the 64-byte line holding it (PPSSPP's
+ * interpreter treats the line as 0x40 bytes too, behaviour reference only). A line outside the
+ * guest arena is no guest RAM, so it reports nothing. */
+void sr_dcache_line_notify_gpu(uint32_t addr) {
+    const uint32_t line = addr & ~(SR_DCACHE_LINE_BYTES - 1u);
+    if (!sr_inrange_n(line, SR_DCACHE_LINE_BYTES)) return;
+    dcache_range_notify_gpu(line, SR_DCACHE_LINE_BYTES);
+}
+
+/* Op 0x14 picks its line by cache index, so the address does not name the memory it writes back:
+ * all of RAM, as sceKernelDcacheWritebackInvalidateAll, built from it, reports. */
+void sr_dcache_all_notify_gpu(void) {
+    dcache_all_notify_gpu();
+}
+
 void sr_stale_note_cache_op(uint32_t addr) {
     /* `cache`-op hook emitted by codegen behind --stale-detect. Single-word
      * invalidate; same gate and same abort-on-stale contract as above. */

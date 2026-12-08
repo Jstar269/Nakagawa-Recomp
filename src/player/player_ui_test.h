@@ -61,7 +61,8 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
-    PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120
+    PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
+    PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -91,11 +92,14 @@ int player_ui_test_fail_title_index(const char *disc_id);
 int player_ui_test_next_event(const char *script, size_t *cursor, SDL_Event *event);
 bool player_ui_test_start_synthetic_build(PlayerApp *app, unsigned game_index);
 const char *player_ui_test_view_name(PlayerView view);
+/* script_step is how many steps of the script the run has taken: the test harness stops a
+   run whose script stays on one step too long, however slowly its frames come. */
 void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                  SDL_Renderer *renderer, bool running,
                                  uint64_t render_elapsed_ns,
                                  uint64_t validation_calls,
-                                 const char *invalid_disc_message);
+                                 const char *invalid_disc_message,
+                                 unsigned script_step);
 
 /* One run's harness state, kept here rather than in main() locals. */
 typedef struct PlayerUiTest {
@@ -108,8 +112,14 @@ typedef struct PlayerUiTest {
     bool failed;
     bool quit_queued;
     size_t event_cursor;
+    unsigned script_step;    /* the script's steps taken so far, in every frame record */
     int frame;
     bool waiting_for_time;
+    /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
+       frame it began, for its report */
+    bool waiting_for_outdated_scan;
+    uint64_t wait_started_ms;
+    int wait_started_frame;
     bool waiting_for_view;
     bool waiting_for_package_status;
     NkRuntimePackageStatus wait_package_status_target;

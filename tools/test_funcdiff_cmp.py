@@ -282,6 +282,71 @@ class TestFuncdiffCmpFailClosed(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("MATCH: 2 steps identical", out)
 
+    def test_extra_cli_arguments_are_a_usage_error(self):
+        """Extra trailing CLI arguments must fail with a usage error instead of being ignored."""
+        t = self.path(self.steps(1))
+        rc, out = run_tool([t, t, "0", "extra"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("usage:", out)
+
+    def test_op_only_mismatch_fails_as_divergence(self):
+        """Different instruction encodings at the same pc with identical writes must diverge."""
+        oracle = self.path(["0 pc=0x00000100 op=0x00000021 r1=0x00000001"])
+        mine = self.path(["0 pc=0x00000100 op=0x00000025 r1=0x00000001"])
+        rc, out = run_tool([oracle, mine, "0"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIVERGENCE at my step 0 (oracle step 0):", out)
+
+    def test_divergence_at_nonzero_entry_reports_oracle_offset_and_side_values(self):
+        """A divergence at a nonzero entry-step must report oracle step entry+i and attribute each side's values."""
+        oracle_lines = self.steps(6)
+        oracle_lines[5] = "5 pc=0x00000105 op=0x00000021 r1=0xa005 r2=0x0001"
+        mine_lines = [
+            oracle_lines[4],
+            "5 pc=0x00000105 op=0x00000021 r1=0xb005 r2=0x0001",
+        ]
+        oracle = self.path(oracle_lines)
+        mine = self.path(mine_lines)
+        rc, out = run_tool([oracle, mine, "4"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIVERGENCE at my step 1 (oracle step 5):", out)
+        oracle_line = next(line for line in out.splitlines() if line.strip().startswith("oracle:"))
+        recomp_line = next(line for line in out.splitlines() if line.strip().startswith("recomp:"))
+        self.assertIn("0x00000105", oracle_line)
+        self.assertIn("r1=0xa005", oracle_line)
+        self.assertNotIn("r1=0xb005", oracle_line)
+        self.assertIn("r1=0xb005", recomp_line)
+        self.assertNotIn("r1=0xa005", recomp_line)
+
+    def test_errors_write_to_stderr_and_results_to_stdout(self):
+        """Error diagnostics must go to stderr and match results to stdout so callers can separate streams."""
+        t = self.path(self.steps(1))
+        err_proc = subprocess.run(
+            [sys.executable, "-I", TOOL, t, t, "-1"],
+            capture_output=True,
+            text=True,
+            cwd=TOOLS,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(err_proc.returncode, 2)
+        self.assertEqual(err_proc.stdout, "")
+        self.assertIn("entry-step must be a nonnegative integer", err_proc.stderr)
+
+        ok_proc = subprocess.run(
+            [sys.executable, "-I", TOOL, t, t, "0"],
+            capture_output=True,
+            text=True,
+            cwd=TOOLS,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(ok_proc.returncode, 0)
+        self.assertIn("MATCH: 1 steps identical", ok_proc.stdout)
+        self.assertEqual(ok_proc.stderr, "")
+
 
 class TestFuncdiffCmpContractUnit(unittest.TestCase):
     def setUp(self):
@@ -321,6 +386,43 @@ class TestFuncdiffCmpContractUnit(unittest.TestCase):
             slice_of([f"{i} pc=0x1 op=0x2" for i in range(3)], 0, 4)
         with self.assertRaises(self.m.TraceFormatError):
             slice_of(rows, 6, 1)
+
+    def test_norm_requires_hex_pc_and_op_prefixes_independently(self):
+        """norm() must reject missing or non-hex pc=0x / op=0x prefixes even when the other field is valid."""
+        for bad in (
+            "0 badpc op=0x00000021",
+            "0 pc=100 op=0x00000021",
+            "0 pc=0x00000100 op=21",
+        ):
+            with self.assertRaises(self.m.TraceFormatError):
+                self.m.norm(bad, 1, "synthetic")
+
+    def test_load_errors_report_one_based_line_numbers(self):
+        """Trace format errors must report the 1-based line number so users can locate corrupt records."""
+        with tempfile.NamedTemporaryFile("w", suffix=".trace", delete=False, newline="\n") as fh:
+            fh.write("# header\nbadline\n")
+            name = fh.name
+        self.addCleanup(os.unlink, name)
+
+        with self.assertRaises(self.m.TraceFormatError) as my_ctx:
+            self.m.load_my_trace(name)
+        self.assertIn(f"{name}:2:", str(my_ctx.exception))
+
+        with self.assertRaises(self.m.TraceFormatError) as oracle_ctx:
+            self.m.load_oracle_slice(name, 0, 1)
+        self.assertIn(f"{name}:2:", str(oracle_ctx.exception))
+
+    def test_indented_hash_lines_are_rejected_as_malformed(self):
+        """Only column-0 '#' lines are comments; indented '#' lines must fail closed instead of being skipped."""
+        with tempfile.NamedTemporaryFile("w", suffix=".trace", delete=False, newline="\n") as fh:
+            fh.write("  # indented\n0 pc=0x00000100 op=0x00000021\n")
+            name = fh.name
+        self.addCleanup(os.unlink, name)
+
+        with self.assertRaises(self.m.TraceFormatError):
+            self.m.load_my_trace(name)
+        with self.assertRaises(self.m.TraceFormatError):
+            self.m.load_oracle_slice(name, 0, 1)
 
 
 CC = shutil.which("gcc")
