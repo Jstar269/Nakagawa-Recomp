@@ -20232,44 +20232,6 @@ static int coherence_run_tile_chain_evict(void) {
     return 1;
 }
 
-/* write-back-order: two targets that share rows both drew the same guest pixel, the second one
- * later; a guest read of that pixel must see the later draw. X (0x158000) is made first and so
- * holds the lower slot; Y (0x158200) starts 128 pixels into X's 512-pixel rows. X draws at x
- * 10..17 and the guest reads it (X is clean). Y draws at its x 1..8 (X's 129..136); then X draws
- * at x 128..135 over the same bytes. Neither is written back until the guest reads X's x 130:
- * the write-backs must land oldest draw first, so the read sees X's colour, not Y's. Failing
- * before: hook_vram_read wrote them back in slot order, X then Y, and the read saw Y's colour. */
-static int coherence_run_write_back_order(void) {
-    const char *name = "write-back-order";
-    static const uint32_t fbas[2] = { 0x158000u, 0x158200u };
-    coherence_reset_targets();
-    coherence_reset_depths();
-    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
-    GeState saved = *s_ge;
-    const uint32_t x0c = tch_colour(0, 0), y0c = tch_colour(1, 0), x1c = tch_colour(0, 1);
-    const uint32_t at_x = 0x04000000u | (fbas[0] + (14u * 512u + 14u) * 4u);
-    const uint32_t at_both = 0x04000000u | (fbas[0] + (14u * 512u + 130u) * 4u);
-    int ok = tch_draw(fbas[0], 200, 126, 10, 10, x0c, ~0u) && submit_pending();
-    const uint32_t r_x = ok ? MEM_R32(at_x) : 0u;
-    ok = ok && tch_draw(fbas[1], 126, 126, 1, 10, y0c, ~0u) && submit_pending();
-    ok = ok && tch_draw(fbas[0], 200, 126, 128, 10, x1c, ~0u) && submit_pending();
-    Target *tx = ok ? target_find_by_fba(fbas[0]) : NULL, *ty = ok ? target_find_by_fba(fbas[1]) : NULL;
-    const int sx = tx ? (int)(tx - s_tgts) : -1, sy = ty ? (int)(ty - s_tgts) : -1;
-    const uint32_t r_both = ok ? MEM_R32(at_both) : 0u;
-    *s_ge = saved;
-    coherence_reset_targets();
-    coherence_reset_depths();
-    if (!ok || r_x != x0c || r_both != x1c) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, X 0x%08x (want 0x%08x), the pixel both drew "
-                "0x%08x (want X's later 0x%08x)%s; slots X %d, Y %d\n", name, ok, r_x, x0c, r_both, x1c,
-                r_both == y0c ? " -- Y's older draw was written back over X's later one" : "", sx, sy);
-        return 0;
-    }
-    printf("gpu coherence selftest: PASS %s two targets' write-backs over one pixel landed oldest draw first "
-           "(slots X %d, Y %d)\n", name, sx, sy);
-    return 1;
-}
-
 static int coherence_run_depth_view_dirty(void) {
     const char *name = "depth-view-dirty";
     const uint32_t zba = 0x00100000u;
@@ -20300,6 +20262,130 @@ static int coherence_run_depth_view_dirty(void) {
     printf("gpu coherence selftest: PASS %s CPU stores into depth through the 0x044 and 0x042 views marked "
            "the surface\n", name);
     return 1;
+}
+
+/* write-back-order (#3972): targets that share guest bytes, as tiles 128 pixels apart in one 512-pixel
+ * 8888 stride do: X at 0x158000, Y at 0x158200 (X's x 128 is Y's x 0) and Z at 0x158400 (X's x 256).
+ * Each cell runs a script of 8x8 clear-mode boxes and guest reads, then reads pixels with MEM_R32,
+ * each of which must hold the colour of the last box that covered it (or zero where none did): the
+ * rule target_claim_box keeps. Steps: 'd' draws a box and submits it, 'q' draws one and leaves it
+ * queued, 'r' is a guest read of a pixel, 'p' presents the target and lands its readback's commit. */
+typedef struct { char op; uint8_t k; int16_t x, y; uint8_t c; } WboStep;
+typedef struct { uint8_t k; int16_t x, y; uint8_t c; } WboWant;
+typedef struct { const char *name; WboStep steps[12]; WboWant want[7]; } WboCell;
+
+static const uint32_t s_wbo_fba[3] = { 0x158000u, 0x158200u, 0x158400u };
+
+static uint32_t wbo_colour(uint8_t c) { return c ? tch_colour(c, 5u) : 0u; }
+
+static uint32_t wbo_at(uint8_t k, int x, int y) {
+    return 0x04000000u | (s_wbo_fba[k] + ((uint32_t)y * 512u + (uint32_t)x) * 4u);
+}
+
+static int wbo_step(const WboStep *s) {
+    if (s->op == 'd' || s->op == 'q') {
+        ge_state_note_external_write();   /* each box's state is new, as its GE commands would say */
+        return tch_draw(s_wbo_fba[s->k], 479, 271, s->x, s->y, wbo_colour(s->c), ~0u) &&
+               (s->op == 'q' || submit_pending());
+    }
+    if (s->op == 'r') {
+        (void)MEM_R32(wbo_at(s->k, s->x, s->y));
+        return 1;
+    }
+    Target *t = target_find_by_fba(s_wbo_fba[s->k]);
+    ReadbackSlot *r = NULL;
+    if (t && target_prepare_present(t))
+        for (int i = 0; i < READBACK_FRAMES; i++)
+            if (s_readback[i].pending && s_readback[i].image == t->img && s_readback[i].commit) r = &s_readback[i];
+    return r && readback_finish(r, 1, 1) > 0 && t->clean_gen == t->render_gen;
+}
+
+static int wbo_cell(const WboCell *cell) {
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    int ok = 1, step = 0;
+    for (; ok && step < 12 && cell->steps[step].op; step++) ok = wbo_step(&cell->steps[step]);
+    int bad = 0;
+    for (int i = 0; ok && i < 7 && cell->want[i].c != 0xffu; i++) {
+        const WboWant *w = &cell->want[i];
+        const uint32_t v = MEM_R32(wbo_at(w->k, w->x, w->y));
+        if (v != wbo_colour(w->c)) {
+            fprintf(stderr, "gpu coherence selftest [write-back-order %s]: %c's pixel (%d,%d) = 0x%08x, want box %u's "
+                    "0x%08x\n", cell->name, "XYZ"[w->k], w->x, w->y, v, w->c, wbo_colour(w->c));
+            bad++;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [write-back-order %s]: FAIL step %d ('%c') did not run\n", cell->name,
+                step, cell->steps[step - 1].op);
+        return 0;
+    }
+    if (bad) {
+        fprintf(stderr, "gpu coherence selftest [write-back-order %s]: FAIL %d pixel(s) hold an older box\n",
+                cell->name, bad);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS write-back-order %s every pixel read holds the last box drawn over it\n",
+           cell->name);
+    return 1;
+}
+
+static int coherence_run_write_back_order(void) {
+    /* end of steps: op 0; end of wants: c 0xff */
+#define WBO_END { 0, 0, 0, 0, 0 }
+#define WBO_WEND { 0, 0, 0, 0xffu }
+    static const WboCell cells[] = {
+        /* #3972's reproducer: Y draws, then X over the same bytes; neither written back before the read */
+        { "issue", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 1, 10, 2 }, { 'd', 0, 128, 10, 3 },
+                     WBO_END },
+          { { 0, 130, 14, 3 }, { 0, 128, 14, 3 }, { 0, 136, 14, 2 }, { 0, 14, 14, 1 }, WBO_WEND } },
+        /* the review's case: X's box still covers P with X's older colour after Y drew P and X drew elsewhere */
+        { "stale-box", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 },
+                         { 'd', 0, 128, 10, 3 }, { 'd', 1, 1, 10, 4 }, { 'd', 0, 60, 60, 5 }, WBO_END },
+          { { 0, 130, 14, 4 }, { 0, 128, 14, 3 }, { 0, 136, 14, 4 }, { 0, 64, 64, 5 }, { 1, 34, 44, 2 },
+            { 0, 14, 14, 1 }, WBO_WEND } },
+        /* three targets over one 8x8 block (X's 258..265): X, then Z, then Y; then X elsewhere */
+        { "three", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 10, 40, 2 }, { 'r', 1, 14, 44, 0 },
+                     { 'd', 2, 10, 70, 3 }, { 'r', 2, 14, 74, 0 }, { 'd', 0, 258, 10, 4 }, { 'd', 2, 2, 10, 5 },
+                     { 'd', 1, 130, 10, 6 }, { 'd', 0, 300, 100, 7 }, WBO_END },
+          { { 0, 260, 14, 6 }, { 0, 265, 17, 6 }, { 0, 304, 104, 7 }, { 1, 14, 44, 2 }, { 2, 14, 74, 3 }, WBO_WEND } },
+        /* X's box overlaps a quarter of Y's: the overlap is X's, the rest of each is its own */
+        { "partial", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 1, 10, 2 }, { 'd', 0, 133, 14, 3 },
+                       WBO_END },
+          { { 0, 134, 15, 3 }, { 0, 136, 16, 3 }, { 0, 130, 11, 2 }, { 0, 131, 15, 2 }, { 0, 136, 12, 2 },
+            { 0, 139, 20, 3 }, WBO_WEND } },
+        /* X draws, Y over its lower rows, X again lower down: three ages in one block, nothing read between */
+        { "redrawn", { { 'd', 0, 128, 10, 1 }, { 'd', 1, 1, 10, 2 }, { 'd', 0, 128, 14, 3 }, WBO_END },
+          { { 0, 130, 11, 2 }, { 0, 128, 11, 1 }, { 0, 130, 15, 3 }, { 0, 136, 11, 2 }, { 0, 136, 15, 2 },
+            { 0, 128, 20, 3 }, WBO_WEND } },
+        /* X's box is queued over Y's when a read writes Y back: Y's pixels go in under X's queued box */
+        { "queued", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 1, 10, 2 }, { 'd', 1, 20, 10, 3 },
+                      { 'q', 0, 128, 10, 4 }, { 'r', 1, 24, 14, 0 }, WBO_END },
+          { { 0, 130, 14, 4 }, { 0, 128, 14, 4 }, { 0, 136, 14, 2 }, { 0, 152, 14, 3 }, { 1, 24, 14, 3 }, WBO_WEND } },
+        /* Y is written back by a read; X then draws either side of Y's box, so X's box spans it undrawn */
+        { "slack-read", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 1, 10, 2 }, { 'r', 1, 4, 14, 0 },
+                          { 'd', 0, 120, 10, 3 }, { 'd', 0, 140, 10, 4 }, WBO_END },
+          { { 0, 130, 14, 2 }, { 0, 136, 14, 2 }, { 0, 124, 14, 3 }, { 0, 144, 14, 4 }, WBO_WEND } },
+        /* the same, Y written back by its present's commit */
+        { "slack-present", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 1, 10, 2 }, { 'p', 1, 0, 0, 0 },
+                             { 'd', 0, 120, 10, 3 }, { 'd', 0, 140, 10, 4 }, WBO_END },
+          { { 0, 130, 14, 2 }, { 0, 136, 14, 2 }, { 0, 124, 14, 3 }, { 0, 144, 14, 4 }, WBO_WEND } },
+        /* X's box grows around Y's while Y is still to be written back */
+        { "around", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 },
+                      { 'd', 0, 120, 10, 3 }, { 'd', 1, 10, 10, 4 }, { 'd', 0, 160, 10, 5 }, WBO_END },
+          { { 0, 140, 14, 4 }, { 0, 124, 14, 3 }, { 0, 164, 14, 5 }, { 1, 34, 44, 2 }, WBO_WEND } },
+    };
+#undef WBO_END
+#undef WBO_WEND
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++)
+        if (!wbo_cell(&cells[i])) ok = 0;
+    return ok;
 }
 
 static int coherence_run_xfer_stride(void) {
@@ -20482,8 +20568,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
         if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
-        if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
+        if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
@@ -20565,8 +20651,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
     if (!coherence_run_tile_chain_evict()) ok = 0;
-    if (!coherence_run_write_back_order()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
+    if (!coherence_run_write_back_order()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;
