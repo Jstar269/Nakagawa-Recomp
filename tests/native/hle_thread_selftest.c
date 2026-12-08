@@ -59934,11 +59934,12 @@ static void test_psp_measured_partition_place_20261208(void) {
     uint32_t lo_arg = pp_alloc(0u, 0x100u, 0x1000u);
     const uint32_t lo_arg_head = pp_head(lo_arg);
     pp_release(lo_arg);
-    expect(hi_arg_head == ha && lo_arg_head == low_l,
+    expect(ha != 0u && low_l != 0u && hi_arg_head == ha && lo_arg_head == low_l,
            "partition-place pp-high-addr-arg: a 5th argument 0x1000 is ignored for High and Low");
     hi_arg = pp_alloc(1u, 0x100u, 3u);
     lo_arg = pp_alloc(0u, 0x100u, 0x60u);
-    expect(pp_head(hi_arg) == ha && pp_head(lo_arg) == low_l,
+    expect(hi_arg < 0x80000000u && lo_arg < 0x80000000u && ha != 0u && low_l != 0u &&
+               pp_head(hi_arg) == ha && pp_head(lo_arg) == low_l,
            "partition-place: a 5th argument that is no power of two is ignored for High and Low");
     pp_release(lo_arg); pp_release(hi_arg);
 
