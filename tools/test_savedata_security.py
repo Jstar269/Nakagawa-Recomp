@@ -75,6 +75,15 @@ uint32_t sr_get_ge_status(void) { return 0; }
 /* src/rt/hle.c supplies the host Memory Stick free space; these cases do not size it. */
 /* 1 GiB free, the Memory Stick in pspautotests utility/savedata/getsize.expected (2ed7c9c5). */
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes) { *free_bytes = 0x40000000ull; return 1; }
+/* src/rt/hle_io.c checks a new save file against the Memory Stick card (#3745); these cases
+ * do not fill the card, so every file fits. */
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *free_clusters) {
+    (void)old_end; (void)new_end;
+    if (need_clusters) *need_clusters = 0;
+    if (free_clusters) *free_clusters = 0;
+    return 1;
+}
 /* src/rt/hle.c supplies the guest clock and the console time zone for save times: a fixed
  * 2001-09-09 01:46:40 UTC and UTC here. */
 uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
@@ -1453,6 +1462,15 @@ atomic_int_least32_t sr_preempt_due;
 int (*sr_sched_stop_requested)(void);
 void sched_preempt_point(void) {}
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes) { *free_bytes = 0; return 0; }
+/* src/rt/hle_io.c checks a new save file against the Memory Stick card (#3745); these cases
+ * do not fill the card, so every file fits. */
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *free_clusters) {
+    (void)old_end; (void)new_end;
+    if (need_clusters) *need_clusters = 0;
+    if (free_clusters) *free_clusters = 0;
+    return 1;
+}
 uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
