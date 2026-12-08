@@ -20570,16 +20570,18 @@ static int coherence_run_depth_view_dirty(void) {
 }
 
 /* write-back-order (#3972): targets that share guest bytes, as tiles 128 pixels apart in one 512-pixel
- * 8888 stride do: X at 0x158000, Y at 0x158200 (X's x 128 is Y's x 0) and Z at 0x158400 (X's x 256).
+ * 8888 stride do: X at 0x158000, Y at 0x158200 (X's x 128 is Y's x 0) and Z at 0x158400 (X's x 256); S at
+ * 0x020000 shares no bytes with them and is only a block transfer's source.
  * Each cell runs a script of 8x8 clear-mode boxes and guest reads, then reads pixels with MEM_R32,
  * each of which must hold the colour of the last box that covered it (or zero where none did): the
  * rule target_claim_box keeps. Steps: 'd' draws a box and submits it, 'q' draws one and leaves it
- * queued, 'r' is a guest read of a pixel, 'p' presents the target and lands its readback's commit. */
+ * queued, 'r' is a guest read of a pixel, 'p' presents the target and lands its readback's commit, 'x' is a
+ * 32-bit 8x8 block transfer from S's (10,10) to the target's (x,y), which hook_xfer must take. */
 typedef struct { char op; uint8_t k; int16_t x, y; uint8_t c; } WboStep;
 typedef struct { uint8_t k; int16_t x, y; uint8_t c; } WboWant;
 typedef struct { const char *name; WboStep steps[12]; WboWant want[7]; } WboCell;
 
-static const uint32_t s_wbo_fba[3] = { 0x158000u, 0x158200u, 0x158400u };
+static const uint32_t s_wbo_fba[4] = { 0x158000u, 0x158200u, 0x158400u, 0x020000u };
 
 static uint32_t wbo_colour(uint8_t c) { return c ? tch_colour(c, 5u) : 0u; }
 
@@ -20596,6 +20598,14 @@ static int wbo_step(const WboStep *s) {
     if (s->op == 'r') {
         (void)MEM_R32(wbo_at(s->k, s->x, s->y));
         return 1;
+    }
+    if (s->op == 'x') {
+        s_ge->xf_src = s_wbo_fba[3]; s_ge->xf_srcw = 512u | (0x04u << 16);
+        s_ge->xf_dst = s_wbo_fba[s->k]; s_ge->xf_dstw = 512u | (0x04u << 16);
+        s_ge->xf_spos = 10u | (10u << 10);
+        s_ge->xf_dpos = (uint32_t)s->x | ((uint32_t)s->y << 10);
+        s_ge->xf_size = 7u | (7u << 10);
+        return hook_xfer(1u);
     }
     Target *t = target_find_by_fba(s_wbo_fba[s->k]);
     ReadbackSlot *r = NULL;
@@ -20618,7 +20628,7 @@ static int wbo_cell(const WboCell *cell) {
         const uint32_t v = MEM_R32(wbo_at(w->k, w->x, w->y));
         if (v != wbo_colour(w->c)) {
             fprintf(stderr, "gpu coherence selftest [write-back-order %s]: %c's pixel (%d,%d) = 0x%08x, want box %u's "
-                    "0x%08x\n", cell->name, "XYZ"[w->k], w->x, w->y, v, w->c, wbo_colour(w->c));
+                    "0x%08x\n", cell->name, "XYZS"[w->k], w->x, w->y, v, w->c, wbo_colour(w->c));
             bad++;
         }
     }
@@ -20684,6 +20694,17 @@ static int coherence_run_write_back_order(void) {
         { "around", { { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 }, { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 },
                       { 'd', 0, 120, 10, 3 }, { 'd', 1, 10, 10, 4 }, { 'd', 0, 160, 10, 5 }, WBO_END },
           { { 0, 140, 14, 4 }, { 0, 124, 14, 3 }, { 0, 164, 14, 5 }, { 1, 34, 44, 2 }, WBO_WEND } },
+        /* a block transfer into Y over X's dirty pixels, the newer write (Y made first, so in the lower
+         * slot: the read writes Y back first). The copy claims its box as a draw does. */
+        { "xfer", { { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 }, { 'd', 3, 10, 10, 6 }, { 'd', 0, 130, 10, 1 },
+                    { 'x', 1, 0, 10, 0 }, { 'r', 0, 132, 12, 0 }, WBO_END },
+          { { 0, 132, 12, 6 }, { 0, 128, 12, 6 }, { 0, 135, 17, 6 }, { 0, 136, 12, 1 }, { 1, 34, 44, 2 },
+            WBO_WEND } },
+        /* the same with X's box still queued at the transfer: X's batch is drawn first and claims first */
+        { "xfer-queued", { { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 }, { 'd', 3, 10, 10, 6 },
+                           { 'q', 0, 130, 10, 1 }, { 'x', 1, 0, 10, 0 }, { 'r', 0, 132, 12, 0 }, WBO_END },
+          { { 0, 132, 12, 6 }, { 0, 128, 12, 6 }, { 0, 135, 17, 6 }, { 0, 136, 12, 1 }, { 1, 34, 44, 2 },
+            WBO_WEND } },
     };
 #undef WBO_END
 #undef WBO_WEND
