@@ -1440,6 +1440,10 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
     if (next_ui != NULL && t->mode) {
         puts("[PLAYER_UI_TEST] UI_NEXT_ACTIVE");
     }
+    if (t->mode) {
+        /* Whether the launcher lets the display sleep (#3750), as SDL holds it. */
+        printf("[PLAYER_UI_TEST] display_may_sleep=%d\n", SDL_ScreenSaverEnabled() ? 1 : 0);
+    }
     if (t->mode && getenv("NK_UI_TEST_REPORT_COMPATIBILITY") != NULL) {
         player_ui_nk_test_report_compatibility();
     }
@@ -2453,25 +2457,47 @@ PackageHttpOpen player_ui_test_cheat_db_transport(void) {
     return player_cheat_db_test_open;
 }
 
-/* The key update signatures are checked with: a TEST-ONLY key from
-   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub when the test wrote one, so its
-   synthetic releases can be signed. Without that file *handled stays false and the
-   caller uses the built-in key. */
-bool player_ui_test_update_signing_key(NkMinisignKey *out, bool *handled) {
-    const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+/* One key file of NK_UI_TEST_UPDATE_DIR, read whole. False when it is absent or
+   does not fit. */
+static bool player_ui_test_read_key_file(const char *dir, const char *name, char *text,
+                                         size_t text_size, size_t *length) {
     char path[NK_MAX_PATH];
-    char text[512];
     FILE *file;
-    *handled = false;
-    if (dir && snprintf(path, sizeof(path), "%s%cupdate_signing_key.pub", dir,
-                        nk_platform_path_separator()) < (int)sizeof(path) &&
-        (file = nk_fopen_utf8(path, "rb")) != NULL) {
-        size_t length = fread(text, 1, sizeof(text), file);
-        fclose(file);
-        *handled = true;
-        return length < sizeof(text) && nk_minisign_parse_key(text, length, out);
+    if (snprintf(path, sizeof(path), "%s%c%s", dir, nk_platform_path_separator(), name) >=
+        (int)sizeof(path)) {
+        return false;
     }
-    return false;
+    file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    *length = fread(text, 1, text_size, file);
+    fclose(file);
+    return *length < text_size;
+}
+
+/* The keys update signatures are checked with: TEST-ONLY keys from
+   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub and update_signing_key_pq.pub when
+   the test wrote the first, so its synthetic releases can be signed. A missing or
+   unreadable second file then fails closed like a missing built-in key. Without the
+   first file *handled stays false and the caller uses the built-in keys. */
+bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled) {
+    const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+    char text[512];
+    size_t length = 0;
+    *handled = false;
+    memset(out, 0, sizeof(*out));
+    if (!dir || !player_ui_test_read_key_file(dir, "update_signing_key.pub", text,
+                                              sizeof(text), &length)) {
+        return false;
+    }
+    *handled = true;
+    if (!nk_minisign_parse_key(text, length, &out->classic) ||
+        !player_ui_test_read_key_file(dir, "update_signing_key_pq.pub", text, sizeof(text),
+                                      &length) ||
+        !nk_minisign2_parse_key(text, length, &out->pq)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    return true;
 }
 
 #endif /* NK_PLAYER_UI_REGRESSION_TEST */

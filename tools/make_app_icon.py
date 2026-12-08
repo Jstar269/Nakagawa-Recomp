@@ -54,6 +54,10 @@ import xml.etree.ElementTree as ET
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import build_profile  # noqa: E402
 MARK_SVG = Path("docs/images/brand/nakagawa-mark-dark.svg")
 OUTPUT = Path("assets/brand/nakagawa.ico")
 
@@ -429,7 +433,14 @@ def png_image(data: bytes, size: int) -> bytes:
 
 VERSION_HEADER = ROOT / "src" / "player" / "ui" / "player_ui_nk.h"
 
-PRODUCT_NAME = "Nakagawa Recomp"
+#: The product an executable belongs to: this build's display name (NK_APP_NAME in
+#: src/core/nk_platform.h; APP_NAME of a renamed build, which the Makefile and CMake hand to
+#: this script as NK_APP_NAME and NK_APP_ID in its environment, #3395). The company and the
+#: copyright below name the authors of the code, whatever the build is called.
+try:
+    PRODUCT_NAME = build_profile.app_identity_from_env().name
+except build_profile.AppIdentityError as _identity_error:
+    raise SystemExit(f"make_app_icon: {_identity_error}") from None
 COMPANY_NAME = "the Nakagawa Recomp authors"
 LEGAL_COPYRIGHT = "Copyright (C) 2026 the Nakagawa Recomp authors"
 

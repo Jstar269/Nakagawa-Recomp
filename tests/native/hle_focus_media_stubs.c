@@ -202,6 +202,12 @@ int sr_prx_guest_write(uint32_t guest_addr, const void *src, uint32_t n) {
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes) {
     (void)free_bytes; focus_fail("sr_hle_memstick_free_bytes", "hle_data.c"); return 0;
 }
+/* hle_io.c: savedata.c asks whether a new save file fits the card (#3745); no media test saves. */
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *avail_clusters) {
+    (void)old_end; (void)new_end; (void)need_clusters; (void)avail_clusters;
+    focus_fail("io_memstick_card_admits", "hle_io.c"); return 0;
+}
 void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';
     focus_fail("flash0_user_data_root", "hle_host.c (the screenshot key's folder)");

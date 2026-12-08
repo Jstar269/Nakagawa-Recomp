@@ -140,7 +140,8 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
     def test_old_mit_grant_is_recorded_as_mit_modern_variant(self) -> None:
         """The 'without written agreement' grant (HarfBuzz's COPYING) is SPDX MIT-Modern-Variant, not MIT.
 
-        HarfBuzz's record also ships src/ms-use/COPYING, an MIT grant, so its expression names both.
+        HarfBuzz's record also ships src/ms-use/COPYING, an MIT grant, so its expression names both. A
+        library with HarfBuzz built in (libSDL3_ttf.so.0, #306) names it among its other components.
         """
         for key, record in self.records.items():
             for entry in record.get("license_texts", []):
@@ -148,7 +149,10 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
                 if "without written agreement and without license or royalty fees" not in text:
                     continue
                 with self.subTest(component=key, text=entry["file"]):
-                    self.assertEqual(record["spdx_id"], "MIT-Modern-Variant AND MIT")
+                    if key == "native.dlls.libharfbuzz-0.dll":
+                        self.assertEqual(record["spdx_id"], "MIT-Modern-Variant AND MIT")
+                    else:
+                        self.assertIn("MIT-Modern-Variant", re.findall(r"[A-Za-z0-9.+-]+", record["spdx_id"]))
 
     def test_harfbuzz_records_the_subdirectory_licence_of_its_compiled_tables(self) -> None:
         """HarfBuzz's COPYING defers to subdirectory COPYING files; the one whose inputs are compiled in ships.
@@ -354,6 +358,25 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
         for host_dll in (d.lower() for d in self.data["native"].get("host_resolved_dlls", [])):
             if host_dll in copied:
                 self.fail(f"{host_dll} is declared both host-resolved and copied into a package")
+
+    def test_linux_library_records_name_the_commits_the_linux_build_pins(self) -> None:
+        """#306: a Linux shared library has no pacman version, so its record names the commit the hosted
+        Linux build compiles; moving that pin without the record (and its licence review) fails here."""
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for key, variable in (("libsdl3.so.0", "SDL3_COMMIT"), ("libsdl3_ttf.so.0", "SDL3_TTF_COMMIT")):
+            with self.subTest(library=key):
+                record = self.data["native"]["dlls"][key]
+                pins = set(re.findall(rf"\b{variable}=([0-9a-f]{{40}})\b", workflow))
+                self.assertEqual(pins, {record["upstream_revision"]})
+                self.assertIn(record["upstream_revision"], record["note"])
+                self.assertNotIn("pacman_package", record)
+
+    def test_linux_install_route_copies_only_recorded_libraries_and_never_a_host_one(self) -> None:
+        route = next(r for r in self.data["native"]["copy_routes"] if r["id"] == "linux-install-runtime")
+        self.assertEqual(route["copies"], ["libSDL3.so.0", "libSDL3_ttf.so.0"])
+        for name in route["copies"]:
+            with self.subTest(library=name):
+                self.assertFalse(package_notices.is_host_library(name))
 
     def test_system_dll_patterns_cover_the_measured_player_imports(self) -> None:
         """Every DLL the measured player imports is either a system library or recorded."""

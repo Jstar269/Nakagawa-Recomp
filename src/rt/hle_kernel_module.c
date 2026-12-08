@@ -2140,11 +2140,24 @@ int loadexec_manifest_file_safe(const char *file) {
     return 1;
 }
 
+/* The last component of a guest path (after the last '/', '\\' or device ':'). */
+static const char *loadexec_path_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
+    return base;
+}
+
 static uint32_t h_LoadExec(CpuState *s) {
     char guest_path[sizeof(s_loadexec_request.guest_path)];
     if (!A0 || !guest_cstr(A0, guest_path, sizeof(guest_path)))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
+    /* A program this package cannot run has no PSP result to give back: on a PSP a LoadExec that
+     * is accepted never returns, and the refused program here is one the PSP would have started.
+     * Returning an error let a title retry forever on a black screen (Mega Man: Maverick Hunter X,
+     * ULUS10068, choosing its bundled second program: 12,638 refusals), so both refusals stop the
+     * run by name, once, with the program's file name (AGENTS.md section 6). */
     const char *file = NULL;
     int required = 0;
     SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
@@ -2152,14 +2165,16 @@ static uint32_t h_LoadExec(CpuState *s) {
         !sr_title_config_guest_module(guest_path, &file, NULL, &required, &placement) ||
         !required || placement != SR_GUEST_MODULE_RUNTIME ||
         !loadexec_manifest_file_safe(file)) {
-        fprintf(stderr, "LOAD_EXEC_PACKAGE_PATH_REFUSED: sceKernelLoadExec path is not a "
-                        "required runtime program in this package's declared ms0 namespace\n");
-        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+        return hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                                   "LOAD_EXEC_PACKAGE_PATH_REFUSED: program '%.64s' is not a required "
+                                   "runtime program in this package's declared ms0 namespace",
+                                   loadexec_path_basename(guest_path));
     }
     if (!loadexec_module_file_matches_translation(file)) {
-        fprintf(stderr, "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: package module is missing, "
-                        "untranslated, or differs from the built module identity\n");
-        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+        return hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                                   "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: program '%.64s' is missing, "
+                                   "untranslated, or differs from the built module identity",
+                                   loadexec_path_basename(guest_path));
     }
     if (hle_loadexec_dialog_busy()) {
         fprintf(stderr, "LOAD_EXEC_DIALOG_ACTIVE_SYNTHETIC: refusing program replacement "
@@ -2392,6 +2407,13 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
            (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
 }
 
+/* sceKernelStartModule answers a start with the started module's UID, not 0. Measured on a
+ * PSP-3000 (PSP-HLE-SELFSTOP-001, boot 165): in each of the three forms the call returned the
+ * UID sceKernelLoadModule had returned for that module. Titles test it: Persona 3 Portable
+ * (ULUS10512) loads a module, takes a start result of 0 or less as a failure, unloads the module
+ * and tries again. Every start this handler accepts therefore returns the UID; a refusal returns
+ * its error. A start whose module_start returned a nonzero status is unmeasured and keeps the
+ * same success answer. */
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2474,7 +2496,7 @@ static uint32_t h_StartModule(CpuState *s) {
             fprintf(stderr, "sceKernelStartModule(uid=0x%x) -> unknown module path, skipping entry\n", uid);
         }
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     if (allow_entry && mod->module_start == 0 &&
@@ -2487,7 +2509,7 @@ static uint32_t h_StartModule(CpuState *s) {
         mark_module_started(mod->image_base);
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     if (allow_entry && mod->runtime_placed && mod->code &&
@@ -2524,7 +2546,7 @@ static uint32_t h_StartModule(CpuState *s) {
         }
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     /* Guest startup is unavailable: the entry is not translated, the image recorded none,
@@ -2552,7 +2574,7 @@ static uint32_t h_StartModule(CpuState *s) {
                 uid, mod->path, mod->module_start);
     }
     mod->state = MODULE_STATE_STARTED;
-    return 0;
+    return uid;
 }
 #ifdef SR_HLE_THREAD_SELFTEST
 

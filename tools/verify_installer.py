@@ -55,9 +55,12 @@ if str(TOOLS) not in sys.path:
 import build_installer  # noqa: E402
 import stage_install  # noqa: E402
 
-#: The shortcut a release installer writes (nakagawa.iss, ShortcutName).
-DEFAULT_SHORTCUT_NAME = "Nakagawa Recomp"
-APP_ID = "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02"
+#: The shortcut a release installer writes (nakagawa.iss, ShortcutName): the build's display
+#: name. APP_ID is the installer's AppId, and DATA_FOLDER the folder under %LOCALAPPDATA% the
+#: player keeps its data in; all three are the build's identity (stage_install.APP_IDENTITY, #3395).
+DEFAULT_SHORTCUT_NAME = stage_install.APP_NAME
+APP_ID = stage_install.APP_IDENTITY.installer_guid
+DATA_FOLDER = stage_install.APP_IDENTITY.data_folder
 UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{{{APP_ID}}}_is1"
 SENTINEL_NAME = "installer-verify-sentinel.txt"
 SENTINEL_BYTES = b"planted by tools/verify_installer.py; safe to delete\n"
@@ -330,7 +333,7 @@ def _cleanup_installs(folders: tuple[Path, ...], shortcut: Path, silent_uninstal
                 failures.append(f"cannot run {uninstaller}: {exc}")
             _wait_for(lambda: not _hkcu_key_exists(), 60.0)
     if _hkcu_key_exists():
-        failures.append(f"HKCU\\{UNINSTALL_KEY} is still there; uninstall Nakagawa Recomp from Settings > Apps")
+        failures.append(f"HKCU\\{UNINSTALL_KEY} is still there; uninstall {DEFAULT_SHORTCUT_NAME} from Settings > Apps")
     try:
         if shortcut.is_file() and stage_install.read_shortcut_app_id(shortcut) == stage_install.APP_USER_MODEL_ID:
             shortcut.unlink()  # the one this check made (the check refused to start with one present)
@@ -369,7 +372,7 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
         raise build_installer.InstallerError("INSTALLER_VERIFY_REFUSED: LOCALAPPDATA is not set")
     # Marker files in every per-user data folder (made if missing, removed after): a silent uninstall must keep
     # them all. With none planted the check would prove nothing, so that is a failure of its own.
-    sentinels = Sentinels(Path(local) / "Nakagawa")
+    sentinels = Sentinels(Path(local) / DATA_FOLDER)
 
     def fail(code: str, why: str):
         raise build_installer.InstallerError(f"{code}: {why}")

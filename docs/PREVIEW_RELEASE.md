@@ -329,7 +329,7 @@ Write-Output "Record: $ZipRecord"
 
 The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices/credits, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
 
-Then sign that checksum file on the offline signing machine, as [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release) describes, and attach `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig` next to it. The player's update download (v0.0.2 and later) trusts the checksum only under a valid signature from the update-signing key built into it; a release without the `.minisig` is not downloaded by the player, which offers its release page instead. Build the release only from a commit that has `assets/update_signing_key.pub`: the build then embeds the key, and `test_update_check` in `native-core-tests` checks that the embedded key reads back. A player built without the file can't download any later update itself. No release so far (v0.0.2 and v0.0.3) is built with the file, because `assets/update_signing_key.pub` does not exist yet, so each of their players links to the release page for every later version. By the owner's decision of 2026-12-04, v0.0.4 follows that v0.0.3 precedent: it is built without the file and published without a `.minisig`, so its player, too, links to the release page.
+Then sign that checksum file twice on the offline signing machine, once with each update-signing key, as [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release) describes, and attach `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig` (Ed25519) and `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig2` (post-quantum SLH-DSA) next to it. The player's update download (v0.0.2 and later) trusts the checksum only under valid signatures from the update-signing keys built into it; from v0.1.0 it needs both, so a release without the `.minisig` or the `.minisig2` is not downloaded by the player, which offers its release page instead. Build the release only from a commit that has `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`: the build then embeds both keys, and `test_update_check` in `native-core-tests` checks that the embedded keys read back. A player built without the files can't download any later update itself. No release so far (v0.0.2 and v0.0.3) is built with the file, because `assets/update_signing_key.pub` does not exist yet, so each of their players links to the release page for every later version. By the owner's decision of 2026-12-04, v0.0.4 follows that v0.0.3 precedent: it is built without the file and published without a `.minisig`, so its player, too, links to the release page.
 
 `prereqs/` carries the pinned build prerequisites from `assets/prereq_manifest.json`, CPython and the MSYS2 UCRT64 packages, unpacked in the layout the per-user download installs, plus `installed.json` and `bundle-inventory.txt` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE uses it without a consent card or a download ([`SETUP.md`](SETUP.md#player-build-package-prerequisites)). The staging step downloads each archive from its pinned host into the cache, or reuses a cached copy, checks its exact size and SHA-256, unpacks it with the per-user installer's path and link rules (a package link becomes a copy of its target, because a ZIP cannot carry links), removes the documentation folders `share/doc`, `share/info` and `share/man`, writes `notices/SOURCES.txt`, and then verifies the whole tree, file contents included. It prints the bundle's `file_count`, `unpacked_bytes` and `stripped_documentation`: record the first two in the release notes. The ZIP's own size and SHA-256 go on the release page, not in the notes, because the notes are inside the ZIP. The bundled third-party executables keep their upstream bytes and are not re-signed. From the source checkout, `python -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json --verify-bundle <extracted folder>/prereqs` repeats the full check on an extracted copy. A ZIP that contains `prereqs/` is published only together with its prerequisite source archive, in the same release ([policy below](#bundled-prerequisite-licensing-policy)).
 
@@ -562,7 +562,8 @@ name, and refuses a file whose checksum changed after it first recorded it. The 
   that carries both files, open it in a catalogue launcher that applies this contract (Quiver Launcher) and
   confirm it offers the ZIP only; if it offers the installer, publish the ZIP alone.
 - **Every other file carries a word a name filter drops**: `.sha256` (`...zip.sha256`), `.minisig`
-  (`...zip.sha256.minisig`, a signature of the checksum file, optional), and `source`
+  (`...zip.sha256.minisig` and the post-quantum `...zip.sha256.minisig2`, the two signatures of the checksum
+  file, optional), and `source`
   (`nakagawa-recomp-<version>-prerequisite-sources.zip` and its `.sha256`). The SBOMs and
   `SHA256SUMS.txt` live inside the ZIP, not beside it.
 - **One version** in every name.
@@ -583,8 +584,8 @@ With the installer, add `$SetupExe` and `"$SetupExe.sha256"` to that list. If th
 the Linux archive, add its `.tar.gz` and `.tar.gz.sha256` files as well (see
 [the Linux asset-name starter task](https://github.com/Jstar269/Nakagawa-Recomp/issues/2648)).
 
-Run it before the signature exists, and again with `"$Zip.sha256.minisig"` added, before anything is
-attached to a release. `tools/test_stage_install.py` keeps the rule from drifting.
+Run it before the signatures exist, and again with `"$Zip.sha256.minisig"` and `"$Zip.sha256.minisig2"`
+added, before anything is attached to a release. `tools/test_stage_install.py` keeps the rule from drifting.
 
 Wine and Proton: the Windows ZIP is the build used there. The smoke run and its known limits are in
 [`SETUP.md`](SETUP.md#wine-and-proton).
@@ -661,6 +662,17 @@ Steps:
 
 Report the result in the release pull request: the ZIP SHA-256, the Windows build and VM type, the GPU, the time for extraction and for BUILD PACKAGE, and `PASS`, `FAIL` or `BLOCKED` for each step. Evidence about the title stays private (AGENTS.md section 5): report the title's catalog name and the step results only, with no captures, logs or paths from the run.
 
+## Check the final Windows player with a multi-engine scanner
+
+Before publishing, look up the SHA-256 of `nakagawa_player.exe` extracted from the final release ZIP on a
+multi-engine scanner. Submit only the hash for the lookup. If a scan is needed, upload only that exact release
+binary built by the project. Keep the SHA-256, scan date, detections out of the total engines, and each detecting
+engine's name and label with the release records. Report each false positive to the vendor of the detecting engine.
+
+In the release notes, point readers who get an antivirus detection to the download's checksum and build
+attestation checks. If both checks pass, ask them to report the detection as a possible false positive to their
+antivirus vendor. [Download guidance](../README.md#download)
+
 ## Withdraw a harmful release
 
 The maintainer decides whether to withdraw a release when a confirmed regression can lose or corrupt
@@ -672,7 +684,7 @@ Only the maintainer changes GitHub releases. Contributors can draft the notice a
    stop-use notice with the affected version, symptoms, immediate action, and the safe version to use.
    Post it in a public issue or discussion. For a security issue, coordinate the notice through the
    [security advisory process](../SECURITY.md#how-reports-are-handled). If the signing key was
-   exposed, follow the [signing key replacement procedure](RELEASE_SIGNING.md#replace-the-key).
+   exposed, follow the [signing key replacement procedure](RELEASE_SIGNING.md#replace-a-key).
    Mark the version withdrawn in its `docs/RELEASE_NOTES_v<version>.md` and update the current
    release references in the [README](../README.md) and [compatibility guide](COMPATIBILITY.md).
 2. **Remove the download and verify.** Delete the affected GitHub release entry. Preserve the Git

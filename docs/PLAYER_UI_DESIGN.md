@@ -577,7 +577,7 @@ from a folder you pick." One row of buttons follows, wrapping at a larger text s
 with no saves), ADD A SAVE, OPEN SAVE FOLDER (the folder the old title-page button opened) and BACK. A `BODY_S` line
 under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
-`paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal) and its size in `DATA`
+`paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
@@ -595,8 +595,10 @@ save was not added") with the reason in plain words, and BACK returns to the car
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
 `<user data>/titles/<DISC_ID>/save-backups`, named `<DISC_ID>-saves-<date>-<time>.zip` with a `-before-restore`,
-`-before-add` or `-before-remove` ending for the automatic ones. Nothing is uploaded and nothing is deleted
-automatically. Prompt bar: MOVE, SELECT, BACK.
+`-before-add`, `-before-remove` or the `-before-launch` ending for a backup taken before Play. Settings > Game controls
+the number of Before play backups to keep (five by default, Off disables them). After verifying
+a new backup or finding that the save is unchanged, the player prunes older Before play
+backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
@@ -605,6 +607,26 @@ save of that name, its progress stays active and the older version goes to Kept 
 An interrupted copy can be confirmed again. Bring In leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
+
+On a ready shared stick the other actions work on the title's saves there, the units the
+ownership reader gives it (its own and the ones it shares with another game). Under the
+buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
+size and "shared with another game" when it is, then "and *n* more", and a `muted` line
+counts the saves that belong to no game in the library. BACK UP SAVES archives only the
+title's units, named as on the stick. RESTORE writes the backup's saves that are the
+title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+`Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
+another game uses them or they are shared. ADD A SAVE puts the save in the stick's
+`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+start with this game's ID, so it may be another game's save. Add it to the shared Memory
+Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
+or a shared one of that name is refused by name, and a save of the game's that it
+replaces goes to Kept copies. OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
+with saves deletes only the title's own units and says how many shared and unclaimed
+saves stayed. Each of these writes holds the stick lock and stops at once with
+`STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
+(`MOVING`), BACK UP SAVES and OPEN SAVE FOLDER use the old folder and the rest stop with
+`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
 
 ### Add to Steam (built)
 
@@ -697,7 +719,8 @@ it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAI
 ### Settings (C6)
 
 Built now (#1302): one page under the top bar with SETTINGS active, two cards of named rows: GAME (resolution, VSync,
-fullscreen, scaling and Play mode) and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
+fullscreen, scaling, Play mode and Auto save backups with - and + for Off or 1–20 backups per game)
+and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
 accessibility, menu sounds, controller settings, CHECK FOR UPDATES, launcher music and music volume with - and +,
 then the controller and the saves folder as captions; CHECK FOR UPDATES opens the Updates card and asks GitHub, see
 [`SETUP.md`](SETUP.md#network-use)). Under them DONE (primary: saves and returns to the Library), ONLINE AND DEVELOPER,

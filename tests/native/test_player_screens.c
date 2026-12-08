@@ -245,14 +245,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      "RETRY PACKAGE CHECK", "◆", 0xC29AF4FFu,
@@ -260,35 +260,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      "BUILD PACKAGE", "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      "Player launch stops at the package boundary.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL}
+     NULL, NULL, false, false, 0ul, 0ul}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -300,28 +300,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL}
+     NULL, NULL, false, false, 0ul, 0ul}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -332,14 +332,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL}
+     NULL, NULL, false, false, 0ul, 0ul}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -4393,6 +4393,10 @@ static void test_settings_pages(void) {
          "Back leaves Accessibility"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_SETTINGS_OPEN_ACE,
          "the one Play mode row opens Settings > Enhanced"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
+         PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN, "minus lowers the automatic save backup count"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP,
+         PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, "plus raises the automatic save backup count"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER,
          PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER, "Open data folder shows the data folder"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_LOGS, PLAYER_UI_SETTINGS_OPEN_LOGS,
@@ -10788,7 +10792,7 @@ static void test_remove_from_library(void) {
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
     CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog says how much it frees");
-    CHECK(strstr(dump, "The disc image on your PC is not touched.") != NULL,
+    CHECK(strstr(dump, "Your original disc image stays.") != NULL,
           "the dialog says the disc image stays");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
               strstr(dump, "will be deleted too") == NULL,
@@ -10869,8 +10873,22 @@ static void test_remove_from_library(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Nakagawa has not built anything for it yet.") != NULL &&
               strstr(dump, "This game has no saves.") != NULL &&
-              strstr(dump, "The disc image on your PC is not touched.") != NULL,
+              strstr(dump, "Your original disc image stays.") != NULL,
           "a game with nothing built says so and still promises the disc image");
+    remove.imported_discs[0] = "first.iso";
+    remove.imported_discs[1] = "second.iso";
+    remove.item_count = sizeof(items) / sizeof(items[0]);
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Imported disc copy to delete: first.iso") != NULL &&
+              strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
+              strstr(dump, "Your original disc image stays.") != NULL,
+          "each imported disc copy Remove deletes is named, and the original stays");
+    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
+              strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
+          "the built files and their sizes still show beside the imported disc copies");
     nk_ui_destroy(ui);
 }
 
@@ -11065,7 +11083,45 @@ static void test_saves_dialog(void) {
     CHECK(strstr(dump, "A save named ULUS99999DATA00 is already here. Replace it?") != NULL &&
               strstr(dump, "\"REPLACE\"") != NULL,
           "a save of the same name asks before it is replaced");
+    /* #2744: on the shared Memory Stick a save whose name is not the game's asks first. */
+    saves.ask = PLAYER_UI_SAVES_ASK_OTHER_NAME;
+    saves.ask_name = "FOREIGN001";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "FOREIGN001 does not start with this game's ID") != NULL &&
+              strstr(dump, "\"ADD ANYWAY\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
+          "a save named for another game asks before it goes on the shared stick, and holds the card");
+    action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
+    CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Add anyway confirms");
+    action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
+    CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the question's Cancel cancels");
     saves.ask = PLAYER_UI_SAVES_ASK_NONE;
+    {
+        static const char *const unit_lines[] = {
+            "PSP/SAVEDATA/ULUS99999DATA00 \xC2\xB7 2.0 KB",
+            "PSP/SAVEDATA/SHARED01 \xC2\xB7 1.0 KB \xC2\xB7 shared with another game"
+        };
+        saves.units = unit_lines;
+        saves.unit_count = 2u;
+        saves.units_more = 3u;
+        saves.units_note = "The shared Memory Stick also holds 2 saves that belong to no game in "
+                           "your library.";
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "PSP/SAVEDATA/ULUS99999DATA00") != NULL &&
+                  strstr(dump, "shared with another game") != NULL &&
+                  strstr(dump, "and 3 more") != NULL &&
+                  strstr(dump, "2 saves that belong to no game") != NULL,
+              "on the shared stick the card lists the game's saves and counts the unclaimed ones");
+        saves.units = NULL;
+        saves.unit_count = 0u;
+        saves.units_more = 0u;
+        saves.units_note = NULL;
+    }
     saves.blocked = "Stop the game first: it uses its save folder while it runs.";
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_saves(ui, &saves);

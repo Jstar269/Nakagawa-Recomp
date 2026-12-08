@@ -9,10 +9,12 @@
  * answer for this repository, recorded on 2026-10-28 with its author and uploader
  * objects removed.
  *
- * Signatures here are made with a TEST-ONLY key that this file derives at run
- * time from a fixed label (test_key below), so no key is stored anywhere; it is
- * not the update-signing key and verifies nothing outside this test. Real
- * minisign output is checked in tests/native/test_nk_sig.c. */
+ * Signatures here are made with TEST-ONLY keys that this file derives at run
+ * time from a fixed label (test_key below), so no key is stored anywhere: an Ed25519
+ * key for the .minisig and an SLH-DSA-SHA2-128s key for the post-quantum .minisig2
+ * (NK_SIG_TEST_SIGNER compiles in the TEST-ONLY signer). They are not the
+ * update-signing keys and verify nothing outside this test. Real minisign output and
+ * NIST's SLH-DSA vectors are checked in tests/native/test_nk_sig.c. */
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
@@ -21,8 +23,13 @@
 #include "update_check.h"
 #include "nk_platform.h"
 #include "native_test_isolation.h"
+#include "nk_shared_helpers.h"   /* NkSha256 */
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
+
+#ifndef NK_SIG_TEST_SIGNER
+#error "build this test with -DNK_SIG_TEST_SIGNER (its nk_sig.c too): it signs with TEST-ONLY keys"
+#endif
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -49,20 +56,41 @@ static const char k_recorded_checksum[] =
 /* ---- minisign signatures by a TEST-ONLY key --------------------------------------- */
 
 typedef struct {
-    NkMinisignKey key;           /* what the player is given to check with */
+    NkUpdateSigningKeys keys;    /* what the player is given to check with */
     uint8_t secret[64];          /* Monocypher's Ed25519 secret key: seed, public key */
+    uint8_t pq_secret[64];       /* SLH-DSA: SK.seed, SK.prf, PK.seed, PK.root */
 } TestSigner;
 
-/* A key pair derived from a label: BLAKE2b-256 of the label is the Ed25519 seed,
-   and the first 8 bytes of BLAKE2b-512 of it are the key ID. */
+static void sha256_of(const void *data, size_t size, uint8_t out[32]) {
+    NkSha256 sha;
+    nk_sha256_init(&sha);
+    nk_sha256_update(&sha, (const uint8_t *)data, size);
+    nk_sha256_finish(&sha, out);
+}
+
+/* Key pairs derived from a label. Ed25519: BLAKE2b-256 of the label is the seed, and
+   the first 8 bytes of BLAKE2b-512 of it are the key ID. SLH-DSA: SHA-256 of
+   "<label>|pq-seed" and the first 16 bytes of SHA-256 of "<label>|pq-seed2" are the
+   48 seed bytes, and the first 8 bytes of SHA-256 of "<label>|pq-id" the key ID. */
 static TestSigner test_key(const char *label) {
     TestSigner signer;
     uint8_t seed[32];
     uint8_t id[64];
+    uint8_t pq_seed[64];
+    char text[160];
+    memset(&signer, 0, sizeof(signer));
     crypto_blake2b(seed, sizeof(seed), (const uint8_t *)label, strlen(label));
     crypto_blake2b(id, sizeof(id), (const uint8_t *)label, strlen(label));
-    memcpy(signer.key.key_id, id, sizeof(signer.key.key_id));
-    crypto_ed25519_key_pair(signer.secret, signer.key.public_key, seed);   /* wipes seed */
+    memcpy(signer.keys.classic.key_id, id, sizeof(signer.keys.classic.key_id));
+    crypto_ed25519_key_pair(signer.secret, signer.keys.classic.public_key, seed);   /* wipes seed */
+    snprintf(text, sizeof(text), "%s|pq-seed", label);
+    sha256_of(text, strlen(text), pq_seed);
+    snprintf(text, sizeof(text), "%s|pq-seed2", label);
+    sha256_of(text, strlen(text), pq_seed + 32);
+    snprintf(text, sizeof(text), "%s|pq-id", label);
+    sha256_of(text, strlen(text), id);
+    memcpy(signer.keys.pq.key_id, id, sizeof(signer.keys.pq.key_id));
+    assert(nk_slhdsa_sha2_128s_test_keygen(pq_seed, signer.pq_secret, signer.keys.pq.public_key));
     return signer;
 }
 
@@ -94,7 +122,7 @@ static void sign_minisig(const TestSigner *signer, const char *message, size_t l
     size_t comment_length = strlen(trusted_comment);
     assert(comment_length <= 256);
     memcpy(sig, legacy ? "Ed" : "ED", 2);
-    memcpy(sig + 2, signer->key.key_id, 8);
+    memcpy(sig + 2, signer->keys.classic.key_id, 8);
     if (legacy) {
         crypto_ed25519_sign(sig + 10, signer->secret, (const uint8_t *)message, length);
     } else {
@@ -110,6 +138,72 @@ static void sign_minisig(const TestSigner *signer, const char *message, size_t l
                             "untrusted comment: signature from minisign secret key\n%s\n"
                             "trusted comment: %s\n%s\n",
                             sig_text, trusted_comment, global_text) < out_size);
+}
+
+/* The .minisig2 `minisign -S` (2.0.0, SLH-DSA key) writes for message: "SL", the key
+   ID, the signature over SHA-256(message) followed by the trusted comment, with the
+   context "minisign". A fixed TEST-ONLY hedge stands in for minisign's 16 random
+   bytes. Each signing takes a second or so, so the files are kept in a cache for the
+   whole run (freed by free_minisig2_cache); the returned text belongs to it. */
+typedef struct {
+    uint8_t digest[32];      /* SHA-256 of key ID, public key, message, NUL, comment */
+    char *text;
+} Minisig2CacheEntry;
+static Minisig2CacheEntry g_minisig2_cache[32];
+static size_t g_minisig2_cache_count = 0;
+
+static const char *sign_minisig2(const TestSigner *signer, const char *message, size_t length,
+                                 const char *trusted_comment) {
+    static const uint8_t hedge[16] = {'T', 'E', 'S', 'T', '-', 'O', 'N', 'L', 'Y', ' ',
+                                      'h', 'e', 'd', 'g', 'e', '!'};
+    uint8_t raw[2u + NK_MINISIGN_KEY_ID_BYTES + NK_SLHDSA_SIGNATURE_BYTES];
+    uint8_t digest[32];
+    uint8_t *signed_message;
+    char *text;
+    size_t comment_length = strlen(trusted_comment);
+    size_t text_size = 4u * sizeof(raw) / 3u + comment_length + 128u;
+    NkSha256 sha;
+    nk_sha256_init(&sha);
+    nk_sha256_update(&sha, signer->keys.pq.key_id, sizeof(signer->keys.pq.key_id));
+    nk_sha256_update(&sha, signer->keys.pq.public_key, sizeof(signer->keys.pq.public_key));
+    nk_sha256_update(&sha, (const uint8_t *)message, length);
+    nk_sha256_update(&sha, (const uint8_t *)"", 1);
+    nk_sha256_update(&sha, (const uint8_t *)trusted_comment, comment_length);
+    nk_sha256_finish(&sha, digest);
+    for (size_t i = 0; i < g_minisig2_cache_count; i++) {
+        if (memcmp(g_minisig2_cache[i].digest, digest, sizeof(digest)) == 0) {
+            return g_minisig2_cache[i].text;
+        }
+    }
+    assert(g_minisig2_cache_count < sizeof(g_minisig2_cache) / sizeof(g_minisig2_cache[0]));
+    signed_message = (uint8_t *)malloc(32u + comment_length);
+    text = (char *)malloc(text_size);
+    assert(signed_message && text);
+    sha256_of(message, length, signed_message);
+    memcpy(signed_message + 32, trusted_comment, comment_length);
+    memcpy(raw, "SL", 2);
+    memcpy(raw + 2, signer->keys.pq.key_id, NK_MINISIGN_KEY_ID_BYTES);
+    assert(nk_slhdsa_sha2_128s_test_sign(raw + 2 + NK_MINISIGN_KEY_ID_BYTES, signed_message,
+                                         32u + comment_length, (const uint8_t *)"minisign", 8u,
+                                         signer->pq_secret, hedge));
+    free(signed_message);
+    {
+        size_t used = (size_t)snprintf(text, text_size,
+                                       "untrusted comment: signature from minisign2 secret key\n");
+        base64(raw, sizeof(raw), text + used);
+        used += strlen(text + used);
+        assert((size_t)snprintf(text + used, text_size - used, "\ntrusted comment: %s\n",
+                                trusted_comment) < text_size - used);
+    }
+    memcpy(g_minisig2_cache[g_minisig2_cache_count].digest, digest, sizeof(digest));
+    g_minisig2_cache[g_minisig2_cache_count].text = text;
+    g_minisig2_cache_count++;
+    return text;
+}
+
+static void free_minisig2_cache(void) {
+    for (size_t i = 0; i < g_minisig2_cache_count; i++) free(g_minisig2_cache[i].text);
+    g_minisig2_cache_count = 0;
 }
 
 static const char k_good_checksum[] =   /* SHA-256 of "hello" */
@@ -131,7 +225,7 @@ typedef struct {
 } FakeAnswer;
 
 typedef struct {
-    FakeAnswer answers[4];
+    FakeAnswer answers[6];
     size_t answer_count;
     char requested[8][512];
     char hosts[8][128];
@@ -181,7 +275,9 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
 }
 
 static void add_answer(FakeNet *net, const char *url, const void *body, size_t size) {
-    FakeAnswer *answer = &net->answers[net->answer_count++];
+    FakeAnswer *answer;
+    assert(net->answer_count < sizeof(net->answers) / sizeof(net->answers[0]));
+    answer = &net->answers[net->answer_count++];
     memset(answer, 0, sizeof(*answer));
     answer->url = url;
     answer->body = (const unsigned char *)body;
@@ -283,6 +379,7 @@ static void test_recorded_release_list(void) {
     assert(release.checksum_size == 105u);
     /* v0.0.1 shipped before release signing: no signature, so no download. */
     assert(!release.has_signature && release.signature_url[0] == '\0');
+    assert(!release.has_signature_pq && release.signature_pq_url[0] == '\0');
     /* The notes are the first two paragraphs as plain text: the quoted notice
        without its [!IMPORTANT] marker, bold or link, then the first paragraph. */
     {
@@ -418,6 +515,27 @@ static void test_synthetic_release_lists(void) {
                   "330,\"browser_download_url\":\"" DOWNLOAD "v0.9.0/nakagawa-recomp-1.0.0-"
                   "windows-x64.zip.sha256.minisig\"}]}]", &release, &error));
     assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    /* The post-quantum .minisig2 beside it: read the same way, with its own larger cap
+       (an SLH-DSA-SHA2-128s signature is 7856 bytes, about 10.6 KB as minisign 2 writes
+       it). */
+    assert(parse("[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":"
+                 "[{\"name\":\"nakagawa-recomp-1.0.0-windows-x64.zip.sha256.minisig2\",\"size\":"
+                 "10650,\"browser_download_url\":\"" DOWNLOAD "v1.0.0/nakagawa-recomp-1.0.0-"
+                 "windows-x64.zip.sha256.minisig2\"}]}]", &release, &error));
+    assert(release.has_signature_pq && release.signature_pq_size == 10650u);
+    assert(!release.has_signature);
+    assert(strcmp(release.signature_pq_url, DOWNLOAD "v1.0.0/nakagawa-recomp-1.0.0-windows-x64"
+                                            ".zip.sha256.minisig2") == 0);
+    assert(!parse("[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":"
+                  "[{\"name\":\"nakagawa-recomp-1.0.0-windows-x64.zip.sha256.minisig2\",\"size\":"
+                  "20481,\"browser_download_url\":\"" DOWNLOAD "v1.0.0/nakagawa-recomp-1.0.0-"
+                  "windows-x64.zip.sha256.minisig2\"}]}]", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    assert(!parse("[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":"
+                  "[{\"name\":\"nakagawa-recomp-1.0.0-windows-x64.zip.sha256.minisig2\",\"size\":"
+                  "10650,\"browser_download_url\":\"https://example.com/nakagawa-recomp-1.0.0-"
+                  "windows-x64.zip.sha256.minisig2\"}]}]", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
     assert(!parse("[]", &release, &error) && strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
     assert(!parse("{\"message\":\"API rate limit exceeded\"}", &release, &error));
     assert(strcmp(error.code, "UPDATE_ANSWER_UNREADABLE") == 0);
@@ -476,16 +594,18 @@ static void test_short_notes(void) {
 
 /* ---- Checksums and signatures ---------------------------------------------------- */
 
-/* nk_update_expected_sha256 on checksum signed by signer (prehashed, the minisign
-   default), as a release with both files would serve them. */
+/* nk_update_expected_sha256 on checksum signed by signer both ways (the .minisig
+   prehashed, the minisign default, and the post-quantum .minisig2), as a release with
+   all three files would serve them. */
 static bool expected_signed(const NkUpdateRelease *release, const TestSigner *signer,
-                            const NkMinisignKey *key, const char *checksum, char sha[65],
+                            const NkUpdateSigningKeys *keys, const char *checksum, char sha[65],
                             NkUpdateError *error) {
     char minisig[512];
+    const char *minisig2 = sign_minisig2(signer, checksum, strlen(checksum), TEST_TRUSTED_COMMENT);
     sign_minisig(signer, checksum, strlen(checksum), false, TEST_TRUSTED_COMMENT, minisig,
                  sizeof(minisig));
-    return nk_update_expected_sha256(release, key, checksum, strlen(checksum), minisig,
-                                     strlen(minisig), sha, error);
+    return nk_update_expected_sha256(release, keys, checksum, strlen(checksum), minisig,
+                                     strlen(minisig), minisig2, strlen(minisig2), sha, error);
 }
 
 static void test_checksums(void) {
@@ -499,9 +619,10 @@ static void test_checksums(void) {
     release.has_zip = true;
     release.has_checksum = true;
     release.has_signature = true;
+    release.has_signature_pq = true;
     /* Good: the recorded file, also with an upper-case digest, a byte-order mark,
        a binary-mode star and a bare LF. */
-    assert(expected_signed(&release, &signer, &signer.key, k_recorded_checksum, sha, &error));
+    assert(expected_signed(&release, &signer, &signer.keys, k_recorded_checksum, sha, &error));
     assert(strcmp(sha, RECORDED_ZIP_SHA256) == 0);
     {
         static const char variant[] = "\xEF\xBB\xBF" "032AFCE5B9B4713E6C4FA065C299F72AB732F599"
@@ -509,15 +630,15 @@ static void test_checksums(void) {
                                       "windows-x64.zip\n";
         assert(nk_update_parse_checksum(variant, strlen(variant), name, sha, &error));
         assert(strcmp(sha, RECORDED_ZIP_SHA256) == 0);
-        assert(expected_signed(&release, &signer, &signer.key, variant, sha, &error));
+        assert(expected_signed(&release, &signer, &signer.keys, variant, sha, &error));
         assert(strcmp(sha, RECORDED_ZIP_SHA256) == 0);
     }
     /* GitHub's digest agrees: good. */
     snprintf(release.zip_digest, sizeof(release.zip_digest), "%s", RECORDED_ZIP_SHA256);
-    assert(expected_signed(&release, &signer, &signer.key, k_recorded_checksum, sha, &error));
+    assert(expected_signed(&release, &signer, &signer.keys, k_recorded_checksum, sha, &error));
     /* Bad: GitHub's digest disagrees with the signed checksum file. */
     release.zip_digest[0] = 'f';
-    assert(!expected_signed(&release, &signer, &signer.key, k_recorded_checksum, sha, &error));
+    assert(!expected_signed(&release, &signer, &signer.keys, k_recorded_checksum, sha, &error));
     assert(strcmp(error.code, "UPDATE_CHECKSUM_CONFLICT") == 0 && sha[0] == '\0');
     release.zip_digest[0] = '\0';
     /* Bad, even when validly signed: two files, a short digest, no name. */
@@ -532,7 +653,7 @@ static void test_checksums(void) {
             "",
         };
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-            assert(!expected_signed(&release, &signer, &signer.key, bad[i], sha, &error));
+            assert(!expected_signed(&release, &signer, &signer.keys, bad[i], sha, &error));
             assert(strcmp(error.code, "UPDATE_CHECKSUM_INVALID") == 0 && sha[0] == '\0');
         }
     }
@@ -544,20 +665,25 @@ static void test_checksums(void) {
     }
     /* Missing: no checksum file in the release. */
     release.has_checksum = false;
-    assert(!nk_update_expected_sha256(&release, &signer.key, NULL, 0, NULL, 0, sha, &error));
+    assert(!nk_update_expected_sha256(&release, &signer.keys, NULL, 0, NULL, 0, NULL, 0, sha,
+                                      &error));
     assert(strcmp(error.code, "UPDATE_CHECKSUM_MISSING") == 0);
     printf("[UPDATE_CHECK_TEST] checksums: PASS\n");
 }
 
-/* The signature decides before anything in the checksum file is read. */
+/* The signatures decide before anything in the checksum file is read. Both must
+   verify, each under its own key: the Ed25519 .minisig and the post-quantum .minisig2
+   (docs/RELEASE_SIGNING.md). */
 static void test_signatures(void) {
     TestSigner signer = test_key(TEST_SIGNER_LABEL);
     TestSigner stranger = test_key("another TEST-ONLY key, as a stranger would sign with");
     NkUpdateRelease release;
     NkUpdateError error;
-    NkMinisignKey key = signer.key;
+    NkUpdateSigningKeys key = signer.keys;
     char sha[65];
     char minisig[512];
+    const char *minisig2;
+    size_t minisig2_length;
     const size_t good_length = strlen(k_good_checksum);
     memset(&release, 0, sizeof(release));
     snprintf(release.tag, sizeof(release.tag), "v0.0.2");
@@ -565,13 +691,18 @@ static void test_signatures(void) {
     release.has_zip = true;
     release.has_checksum = true;
     release.has_signature = true;
+    release.has_signature_pq = true;
+    minisig2 = sign_minisig2(&signer, k_good_checksum, good_length, TEST_TRUSTED_COMMENT);
+    minisig2_length = strlen(minisig2);
 
-    /* Good: the prehashed form (minisign's default) and the legacy form. */
+    /* Good: the prehashed form (minisign's default) and the legacy form, each beside
+       the .minisig2. */
     for (int legacy = 0; legacy < 2; legacy++) {
         sign_minisig(&signer, k_good_checksum, good_length, legacy != 0, TEST_TRUSTED_COMMENT,
                      minisig, sizeof(minisig));
         assert(nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
-                                         strlen(minisig), sha, &error));
+                                         strlen(minisig), minisig2, minisig2_length, sha,
+                                         &error));
         assert(strncmp(sha, k_good_checksum, 64) == 0 && error.code[0] == '\0');
     }
     sign_minisig(&signer, k_good_checksum, good_length, false, TEST_TRUSTED_COMMENT, minisig,
@@ -583,107 +714,212 @@ static void test_signatures(void) {
         memcpy(tampered, k_good_checksum, sizeof(k_good_checksum));
         tampered[0] = '3';
         assert(!nk_update_expected_sha256(&release, &key, tampered, good_length, minisig,
-                                          strlen(minisig), sha, &error));
+                                          strlen(minisig), minisig2, minisig2_length, sha,
+                                          &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && sha[0] == '\0');
         memcpy(tampered, k_good_checksum, sizeof(k_good_checksum));
         tampered[good_length] = '\n';
         assert(!nk_update_expected_sha256(&release, &key, tampered, good_length + 1, minisig,
-                                          strlen(minisig), sha, &error));
+                                          strlen(minisig), minisig2, minisig2_length, sha,
+                                          &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0);
     }
-    /* A tampered trusted comment: the global signature no longer matches. */
+    /* A tampered trusted comment: the global signature no longer matches, and in the
+       .minisig2 the signature over the comment no longer does. */
     {
         char tampered[512];
+        char *tampered2 = (char *)malloc(minisig2_length + 1);
         char *at;
+        assert(tampered2);
         snprintf(tampered, sizeof(tampered), "%s", minisig);
         at = strstr(tampered, "0.0.2 windows");
         assert(at);
         at[4] = '3';
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, tampered,
-                                          strlen(tampered), sha, &error));
+                                          strlen(tampered), minisig2, minisig2_length, sha,
+                                          &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0);
+        memcpy(tampered2, minisig2, minisig2_length + 1);
+        at = strstr(tampered2, "0.0.2 windows");
+        assert(at);
+        at[4] = '3';
+        assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                          strlen(minisig), tampered2, minisig2_length, sha,
+                                          &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && sha[0] == '\0');
+        free(tampered2);
     }
     /* Signed by another key: its key ID is not this player's. */
     {
         char other[512];
+        const char *other2;
         sign_minisig(&stranger, k_good_checksum, good_length, false, TEST_TRUSTED_COMMENT, other,
                      sizeof(other));
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, other,
-                                          strlen(other), sha, &error));
+                                          strlen(other), minisig2, minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0);
         assert(strstr(error.message, "release page") != NULL);
-        /* The stranger copies this key's ID: the signature itself still fails. */
-        memcpy(stranger.key.key_id, signer.key.key_id, sizeof(stranger.key.key_id));
+        /* The .minisig2 alone from another key: refused the same way. */
+        other2 = sign_minisig2(&stranger, k_good_checksum, good_length, TEST_TRUSTED_COMMENT);
+        assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                          strlen(minisig), other2, strlen(other2), sha, &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && sha[0] == '\0');
+        /* The stranger copies this key's IDs: the signatures themselves still fail. */
+        memcpy(stranger.keys.classic.key_id, signer.keys.classic.key_id,
+               sizeof(stranger.keys.classic.key_id));
+        memcpy(stranger.keys.pq.key_id, signer.keys.pq.key_id, sizeof(stranger.keys.pq.key_id));
         sign_minisig(&stranger, k_good_checksum, good_length, false, TEST_TRUSTED_COMMENT, other,
                      sizeof(other));
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, other,
-                                          strlen(other), sha, &error));
+                                          strlen(other), minisig2, minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0);
-        /* The player holding another public key under the same ID: fails too. */
+        other2 = sign_minisig2(&stranger, k_good_checksum, good_length, TEST_TRUSTED_COMMENT);
+        assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                          strlen(minisig), other2, strlen(other2), sha, &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && sha[0] == '\0');
+        /* The player holding another public key under the same ID: fails too, for
+           either key. */
         {
-            NkMinisignKey wrong = key;
-            wrong.public_key[0] ^= 0x40u;
+            NkUpdateSigningKeys wrong = key;
+            wrong.classic.public_key[0] ^= 0x40u;
             assert(!nk_update_expected_sha256(&release, &wrong, k_good_checksum, good_length,
-                                              minisig, strlen(minisig), sha, &error));
+                                              minisig, strlen(minisig), minisig2,
+                                              minisig2_length, sha, &error));
             assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0);
+            wrong = key;
+            wrong.pq.public_key[31] ^= 0x01u;
+            assert(!nk_update_expected_sha256(&release, &wrong, k_good_checksum, good_length,
+                                              minisig, strlen(minisig), minisig2,
+                                              minisig2_length, sha, &error));
+            assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && sha[0] == '\0');
         }
     }
     /* Truncated or garbled signature files. */
     {
         char garbled[512];
+        char *garbled2 = (char *)malloc(minisig2_length + 1);
         size_t length = strlen(minisig);
+        assert(garbled2);
         for (size_t cut = 0; cut + 1 < length; cut += 5) {
             assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length,
-                                              minisig, cut, sha, &error));
+                                              minisig, cut, minisig2, minisig2_length, sha,
+                                              &error));
+            assert(strncmp(error.code, "UPDATE_SIGNATURE_", 17) == 0 && sha[0] == '\0');
+        }
+        for (size_t cut = 0; cut + 1 < minisig2_length; cut += 97) {
+            assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length,
+                                              minisig, strlen(minisig), minisig2, cut, sha,
+                                              &error));
             assert(strncmp(error.code, "UPDATE_SIGNATURE_", 17) == 0 && sha[0] == '\0');
         }
         snprintf(garbled, sizeof(garbled), "%s", minisig);
         garbled[strlen("untrusted comment: signature from minisign secret key\n") + 20] = '#';
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, garbled,
-                                          strlen(garbled), sha, &error));
+                                          strlen(garbled), minisig2, minisig2_length, sha,
+                                          &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0);
+        memcpy(garbled2, minisig2, minisig2_length + 1);
+        garbled2[strlen("untrusted comment: signature from minisign2 secret key\n") + 5000] = '#';
+        assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                          strlen(minisig), garbled2, minisig2_length, sha,
+                                          &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0);
+        /* One base64 character changed inside the signature: it decodes, and fails. */
+        memcpy(garbled2, minisig2, minisig2_length + 1);
+        {
+            char *line = strchr(garbled2, '\n') + 1;
+            line[5000] = line[5000] == 'A' ? 'B' : 'A';
+        }
+        assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                          strlen(minisig), garbled2, minisig2_length, sha,
+                                          &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && sha[0] == '\0');
+        free(garbled2);
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length,
-                                          k_good_checksum, good_length, sha, &error));
+                                          k_good_checksum, good_length, minisig2,
+                                          minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0);
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, "", 0,
-                                          sha, &error));
+                                          minisig2, minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0);
+        assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                          strlen(minisig), "", 0, sha, &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0 && sha[0] == '\0');
     }
-    /* No signature in the release. */
+    /* The two kinds swapped or doubled: a classic .minisig where the .minisig2 belongs
+       (a release signed only the classic way under the hybrid rule) is refused, and so
+       is a .minisig2 where the .minisig belongs. */
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                      strlen(minisig), minisig, strlen(minisig), sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0 && sha[0] == '\0');
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig2,
+                                      minisig2_length, minisig2, minisig2_length, sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_UNREADABLE") == 0 && sha[0] == '\0');
+    /* No signature in the release, or only one of the two: classic only (every release
+       signed before the post-quantum key) or post-quantum only. */
     release.has_signature = false;
-    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, NULL, 0, sha,
-                                      &error));
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, NULL, 0,
+                                      minisig2, minisig2_length, sha, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0);
     assert(strcmp(error.title, "Release not signed") == 0);
+    release.has_signature_pq = false;
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, NULL, 0, NULL,
+                                      0, sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0);
     release.has_signature = true;
-    /* A build with no key: nothing is trusted, whatever the files say. */
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                      strlen(minisig), NULL, 0, sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && sha[0] == '\0');
+    /* Even with the text at hand: a .minisig2 the release does not list is not used. */
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                      strlen(minisig), minisig2, minisig2_length, sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && sha[0] == '\0');
+    release.has_signature_pq = true;
+    /* Listed, but no text came back for one of them. */
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, NULL, 0,
+                                      minisig2, minisig2_length, sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && sha[0] == '\0');
+    assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
+                                      strlen(minisig), NULL, 0, sha, &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && sha[0] == '\0');
+    /* A build with no keys: nothing is trusted, whatever the files say. */
     assert(!nk_update_expected_sha256(&release, NULL, k_good_checksum, good_length, minisig,
-                                      strlen(minisig), sha, &error));
+                                      strlen(minisig), minisig2, minisig2_length, sha, &error));
     assert(strcmp(error.code, "UPDATE_NO_SIGNING_KEY") == 0 && sha[0] == '\0');
     assert(strstr(error.message, "release page") != NULL);
-#ifdef NK_UPDATE_SIGNING_KEY
-    /* The key the build embedded from assets/update_signing_key.pub reads back. */
-    assert(nk_update_builtin_signing_key(&key));
+#if defined(NK_UPDATE_SIGNING_KEY) && defined(NK_UPDATE_SIGNING_KEY_PQ)
+    /* The keys the build embedded from assets/update_signing_key.pub and
+       assets/update_signing_key_pq.pub read back. */
+    assert(nk_update_builtin_signing_keys(&key));
 #else
-    assert(!nk_update_builtin_signing_key(&key));
+    assert(!nk_update_builtin_signing_keys(&key));
 #endif
+    assert(!nk_update_builtin_signing_keys(NULL));
 
     /* Rollback or swap: the validly signed checksum of v0.0.1 served as v0.0.2's.
-       The signature is good, but the checksum names v0.0.1's ZIP, and the ZIP's
+       The signatures are good, but the checksum names v0.0.1's ZIP, and the ZIP's
        name is what carries the version. */
     {
+        static const char old_comment[] = "nakagawa-recomp 0.0.1 windows-x64 zip checksum";
         char old_minisig[512];
+        const char *old_minisig2 = sign_minisig2(&signer, k_recorded_checksum,
+                                                 strlen(k_recorded_checksum), old_comment);
         sign_minisig(&signer, k_recorded_checksum, strlen(k_recorded_checksum), false,
-                     "nakagawa-recomp 0.0.1 windows-x64 zip checksum", old_minisig,
-                     sizeof(old_minisig));
-        assert(!nk_update_expected_sha256(&release, &signer.key, k_recorded_checksum,
+                     old_comment, old_minisig, sizeof(old_minisig));
+        assert(!nk_update_expected_sha256(&release, &signer.keys, k_recorded_checksum,
                                           strlen(k_recorded_checksum), old_minisig,
-                                          strlen(old_minisig), sha, &error));
+                                          strlen(old_minisig), old_minisig2, strlen(old_minisig2),
+                                          sha, &error));
         assert(strcmp(error.code, "UPDATE_CHECKSUM_WRONG_FILE") == 0 && sha[0] == '\0');
-        /* Or v0.0.1's signature beside v0.0.2's checksum file: not its signature. */
-        assert(!nk_update_expected_sha256(&release, &signer.key, k_good_checksum, good_length,
-                                          old_minisig, strlen(old_minisig), sha, &error));
+        /* Or v0.0.1's signatures beside v0.0.2's checksum file: not its signatures. */
+        assert(!nk_update_expected_sha256(&release, &signer.keys, k_good_checksum, good_length,
+                                          old_minisig, strlen(old_minisig), minisig2,
+                                          minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0);
+        assert(!nk_update_expected_sha256(&release, &signer.keys, k_good_checksum, good_length,
+                                          minisig, strlen(minisig), old_minisig2,
+                                          strlen(old_minisig2), sha, &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && sha[0] == '\0');
     }
     printf("[UPDATE_CHECK_TEST] signatures: PASS\n");
 }
@@ -765,12 +1001,16 @@ static NkUpdateRelease synthetic_release(void) {
              DOWNLOAD "v0.0.2/nakagawa-recomp-0.0.2-windows-x64.zip.sha256");
     snprintf(release.signature_url, sizeof(release.signature_url),
              DOWNLOAD "v0.0.2/nakagawa-recomp-0.0.2-windows-x64.zip.sha256.minisig");
+    snprintf(release.signature_pq_url, sizeof(release.signature_pq_url),
+             DOWNLOAD "v0.0.2/nakagawa-recomp-0.0.2-windows-x64.zip.sha256.minisig2");
     release.has_zip = true;
     release.has_checksum = true;
     release.has_signature = true;
+    release.has_signature_pq = true;
     release.zip_size = 5;
     release.checksum_size = 105;
     release.signature_size = 300;
+    release.signature_pq_size = 10650;
     return release;
 }
 
@@ -798,6 +1038,8 @@ static void test_download(void) {
     NkUpdateError error;
     char good_sig[512];
     char wrong_sig[512];
+    const char *good_sig2;
+    const char *wrong_sig2;
     char downloads[NATIVE_TEST_PATH_MAX];
     char zip[NATIVE_TEST_PATH_MAX + 64];
     char expected_zip[NATIVE_TEST_PATH_MAX + 192];
@@ -806,45 +1048,56 @@ static void test_download(void) {
                  good_sig, sizeof(good_sig));
     sign_minisig(&signer, wrong, strlen(wrong), false, TEST_TRUSTED_COMMENT, wrong_sig,
                  sizeof(wrong_sig));
+    good_sig2 = sign_minisig2(&signer, k_good_checksum, strlen(k_good_checksum),
+                              TEST_TRUSTED_COMMENT);
+    wrong_sig2 = sign_minisig2(&signer, wrong, strlen(wrong), TEST_TRUSTED_COMMENT);
     snprintf(downloads, sizeof(downloads), "%s%cdownloads", native_test_get_root(),
              nk_platform_path_separator());
     snprintf(expected_zip, sizeof(expected_zip), "%s%c%s", downloads,
              nk_platform_path_separator(), release.zip_name);
 
-    /* Missing checksum file, missing signature, or a build with no key: nothing
-       is requested at all. */
+    /* Missing checksum file, either signature missing, or a build with no keys:
+       nothing is requested at all. */
     memset(&net, 0, sizeof(net));
     release.has_checksum = false;
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_CHECKSUM_MISSING") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     release.has_checksum = true;
     release.has_signature = false;
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && net.request_count == 0);
     release.has_signature = true;
+    release.has_signature_pq = false;   /* signed the classic way only */
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && net.request_count == 0);
+    assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
+    release.has_signature_pq = true;
     assert(!nk_update_download(fake_open, &net, &release, NULL, downloads, NULL, NULL, zip,
                                sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_NO_SIGNING_KEY") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
 
-    /* Good: the checksum file and its signature first, then the ZIP, all from the
-       download hosts. */
+    /* Good: the checksum file and its two signatures first, then the ZIP, all from
+       the download hosts. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
-    net.answers[2].final_url = "https://release-assets.githubusercontent.com/asset";
+    net.answers[3].final_url = "https://release-assets.githubusercontent.com/asset";
     {
-        bool ok = nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL,
+        bool ok = nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
                                      NULL, zip, sizeof(zip), &error);
-        assert(net.request_count == 3);
+        assert(net.request_count == 4);
         assert(strcmp(net.requested[0], release.checksum_url) == 0);
         assert(strcmp(net.requested[1], release.signature_url) == 0);
-        assert(strcmp(net.requested[2], release.zip_url) == 0);
-        for (size_t i = 0; i < 3; i++) {
+        assert(strcmp(net.requested[2], release.signature_pq_url) == 0);
+        assert(strcmp(net.requested[3], release.zip_url) == 0);
+        for (size_t i = 0; i < 4; i++) {
             assert(strcmp(net.hosts[i], "github.com;release-assets.githubusercontent.com") == 0);
         }
 #if defined(_WIN32) || defined(_WIN64)
@@ -868,32 +1121,56 @@ static void test_download(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, wrong, strlen(wrong));
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
-    assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 2);
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 3);
+    assert(zip[0] == '\0');
+    /* A good .minisig beside a .minisig2 over another checksum file: stop before the
+       ZIP too. Both signatures must hold. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, wrong_sig2, strlen(wrong_sig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
 
     /* Signed with another key: stop before the ZIP. */
     {
         TestSigner stranger = test_key("another TEST-ONLY key, as a stranger would sign with");
         char stranger_sig[512];
+        const char *stranger_sig2 = sign_minisig2(&stranger, k_good_checksum,
+                                                  strlen(k_good_checksum), TEST_TRUSTED_COMMENT);
         sign_minisig(&stranger, k_good_checksum, strlen(k_good_checksum), false,
                      TEST_TRUSTED_COMMENT, stranger_sig, sizeof(stranger_sig));
         memset(&net, 0, sizeof(net));
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
         add_answer(&net, release.signature_url, stranger_sig, strlen(stranger_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
-        assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                    zip, sizeof(zip), &error));
-        assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 2);
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 3);
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, stranger_sig2, strlen(stranger_sig2));
+        add_answer(&net, release.zip_url, "hello", 5);
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                                   zip, sizeof(zip), &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 3);
+        assert(zip[0] == '\0');
     }
 
     /* The .minisig listed but gone (offline at it): no ZIP is asked for. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.zip_url, "hello", 5);
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && net.request_count == 2);
 
@@ -905,9 +1182,35 @@ static void test_download(void) {
         memset(&net, 0, sizeof(net));
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
         add_answer(&net, release.signature_url, huge, size);
-        assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                    zip, sizeof(zip), &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.request_count == 2);
+        free(huge);
+    }
+
+    /* The .minisig2 listed but gone (offline at it): no ZIP is asked for. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.zip_url, "hello", 5);
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && net.request_count == 3);
+    assert(strcmp(net.requested[2], release.signature_pq_url) == 0 && zip[0] == '\0');
+
+    /* A .minisig2 larger than any post-quantum signature: refused unread. */
+    {
+        size_t size = NK_UPDATE_MAX_SIGNATURE_PQ_BYTES + 1u;
+        unsigned char *huge = (unsigned char *)calloc(size, 1);
+        assert(huge);
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, huge, size);
+        add_answer(&net, release.zip_url, "hello", 5);
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                                   zip, sizeof(zip), &error));
+        assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.request_count == 3);
         free(huge);
     }
 
@@ -916,8 +1219,9 @@ static void test_download(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, wrong, strlen(wrong));
     add_answer(&net, release.signature_url, wrong_sig, strlen(wrong_sig));
+    add_answer(&net, release.signature_pq_url, wrong_sig2, strlen(wrong_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
 #if defined(_WIN32) || defined(_WIN64)
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
@@ -935,7 +1239,7 @@ static void test_download(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     net.answers[0].final_url = "https://example.com/sums";
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 1);
     /* The signature redirected off GitHub: stop before the ZIP. */
@@ -943,9 +1247,20 @@ static void test_download(void) {
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
     net.answers[1].final_url = "https://example.com/sig";
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 2);
+    /* The .minisig2 redirected off GitHub: stop before the ZIP. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    net.answers[2].final_url = "https://example.com/sig2";
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 3);
+    assert(zip[0] == '\0');
 
     /* A redirect that names a download host as userinfo, or adds a port: refused for the
        checksum file before the signature, and for the ZIP before any byte is saved. */
@@ -958,17 +1273,18 @@ static void test_download(void) {
             memset(&net, 0, sizeof(net));
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
             net.answers[0].final_url = disguised[i];
-            assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL,
+            assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
                                        NULL, zip, sizeof(zip), &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 1);
             memset(&net, 0, sizeof(net));
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
             add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+            add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
             add_answer(&net, release.zip_url, "hello", 5);
-            net.answers[2].final_url = disguised[i];
-            assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL,
+            net.answers[3].final_url = disguised[i];
+            assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
                                        NULL, zip, sizeof(zip), &error));
-            assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 3);
+            assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 4);
             assert(zip[0] == '\0');
             assert_nothing_left(expected_zip);
         }
@@ -992,10 +1308,11 @@ static void test_download(void) {
             memset(&net, 0, sizeof(net));
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
             add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+            add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
             add_answer(&net, release.zip_url, wrong_size[i].body, wrong_size[i].size);
-            net.answers[2].misdeclared = wrong_size[i].misdeclared;
-            net.answers[2].declared_length = wrong_size[i].declared_length;
-            assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL,
+            net.answers[3].misdeclared = wrong_size[i].misdeclared;
+            net.answers[3].declared_length = wrong_size[i].declared_length;
+            assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
                                        NULL, zip, sizeof(zip), &error));
             assert(strcmp(error.code, "UPDATE_INCOMPLETE_DOWNLOAD") == 0);
             assert(strcmp(error.title, "Download incomplete") == 0);
@@ -1010,8 +1327,9 @@ static void test_download(void) {
         memset(&net, 0, sizeof(net));
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
         add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
-        assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads,
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads,
                                    stop_download, &calls, zip, sizeof(zip), &error));
         assert(calls == 1);
         assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0);
@@ -1021,7 +1339,7 @@ static void test_download(void) {
 
     /* Offline at the checksum: the clear offline card. */
     memset(&net, 0, sizeof(net));
-    assert(!nk_update_download(fake_open, &net, &release, &signer.key, downloads, NULL, NULL,
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
@@ -1405,6 +1723,7 @@ int main(void) {
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
 #endif
+    free_minisig2_cache();
     if (g_skipped) {
         printf("[UPDATE_CHECK_TEST] all others: PASS, %d case(s) SKIPPED\n", g_skipped);
         return 77;

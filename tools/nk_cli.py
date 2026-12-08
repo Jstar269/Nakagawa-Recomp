@@ -28,6 +28,7 @@ import threading
 import traceback
 import time
 from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, Protocol, cast
+import zipfile
 import zlib
 
 
@@ -1768,6 +1769,378 @@ def _windows_host() -> bool:
     return os.name == "nt"
 
 
+# Building a package for the Android app on a PC (#3956, Experimental). The package is the
+# shared library lib<disc>.so the app's TitleActivity loads; it is written to an export folder
+# laid out as the app's package inbox (docs/ANDROID_DEVELOPMENT.md, "Import a PC package"),
+# never over the PC's own package for the disc.
+ANDROID_NDK_VERSION = "30.0.16248370"  # android/app/build.gradle.kts ndkVersion
+ANDROID_TITLE_API = 29  # the app's minSdk, the API level the title library links for
+ANDROID_APK_SDL3_MEMBER = "lib/arm64-v8a/libSDL3.so"
+ANDROID_SDL3_MAX_BYTES = 64 * 1024 * 1024
+_ELF_MACHINE_AARCH64 = 183
+_ELF_TYPE_SHARED = 3
+
+
+def _package_target(args: argparse.Namespace) -> str:
+    """The system a build-package run builds for: --target, else the planner's default."""
+    from title_codegen_plan import default_package_target
+
+    target: str | None = getattr(args, "target", None)
+    return target or default_package_target()
+
+
+def _android_export_build(args: argparse.Namespace) -> bool:
+    """True when this run builds for Android on another host: its package is an export."""
+    from title_codegen_plan import default_package_target
+
+    return _package_target(args) == "android" and default_package_target() != "android"
+
+
+def android_export_root(user_root: Path, disc_id: str) -> Path:
+    """The folder an Android export of `disc_id` is written to, laid out as the app's inbox.
+
+    It holds packages/<disc>/ and title-input-identities/<disc>/, the two folders the app
+    imports from its files/package-import/ folder.
+    """
+    return user_root / "exports" / "android" / disc_id
+
+
+def _is_android_export_package(target_dir: Path) -> bool:
+    """True for <root>/exports/android/<disc>/packages/<disc>, an Android export's package."""
+    parents = target_dir.parents
+    return (len(parents) >= 4 and parents[0].name == "packages" and
+            parents[1].name == target_dir.name and parents[2].name == "android" and
+            parents[3].name == "exports")
+
+
+def _refuse_android_export_variants(args: argparse.Namespace) -> None:
+    """An export is the stock package: the app imports no enhanced or code-hook package."""
+    if (getattr(args, "enhancement_package", None) is not None or
+            getattr(args, "experimental_60hz", False) or
+            getattr(args, "code_hook_package", None) is not None or
+            getattr(args, "ace_cull", False)):
+        raise PackageBuildError(
+            "ANDROID_EXPORT_STOCK_ONLY: a build for Android makes the stock package only. "
+            "The Android app imports no enhanced or Ace package; build without "
+            "--enhancement-package, --experimental-60hz, --code-hook-package and --ace-cull."
+        )
+
+
+def _android_ndk_host_tag() -> str:
+    if sys.platform == "win32":
+        return "windows-x86_64"
+    if sys.platform == "darwin":
+        return "darwin-x86_64"
+    return "linux-x86_64"
+
+
+def _android_ndk_clang(ndk_root: Path) -> Path | None:
+    """The NDK's Clang driver for aarch64-linux-android<API>, or None when it has none.
+
+    The NDK ships the driver as a script named for the target and API (a `.cmd` beside it on
+    Windows). The name without the extension is the one Make and the cache key resolve on
+    every host, as the documented Android route uses it.
+    """
+    bin_dir = ndk_root / "toolchains" / "llvm" / "prebuilt" / _android_ndk_host_tag() / "bin"
+    driver = bin_dir / f"aarch64-linux-android{ANDROID_TITLE_API}-clang"
+    if driver.is_file() or (os.name == "nt" and driver.with_name(driver.name + ".cmd").is_file()):
+        return driver
+    return None
+
+
+def _android_sdk_roots(environ: Mapping[str, str]) -> list[Path]:
+    roots = [Path(environ[name]) for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT") if environ.get(name)]
+    if os.name == "nt":
+        if environ.get("LOCALAPPDATA"):
+            roots.append(Path(environ["LOCALAPPDATA"]) / "Android" / "Sdk")
+    elif environ.get("HOME"):
+        home = Path(environ["HOME"])
+        roots.extend((home / "Android" / "Sdk", home / "Library" / "Android" / "sdk"))
+    return roots
+
+
+def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]) -> Path:
+    """The Android Clang an export compiles with.
+
+    An NDK the command names (--android-ndk) is used as it is, any version. Otherwise
+    ANDROID_NDK_HOME or ANDROID_NDK_ROOT, then the NDK version the app's own build pins inside
+    an Android SDK (ANDROID_HOME, ANDROID_SDK_ROOT, then the SDK manager's default folder).
+    Nothing is downloaded: the user installs the NDK, under Google's terms.
+    """
+    if explicit is not None:
+        ndk_root = Path(explicit).expanduser()
+        clang = _android_ndk_clang(ndk_root)
+        if clang is None:
+            raise PackageBuildError(
+                f"ANDROID_NDK_UNUSABLE: {ndk_root} holds no aarch64-linux-android"
+                f"{ANDROID_TITLE_API}-clang under toolchains/llvm/prebuilt/"
+                f"{_android_ndk_host_tag()}/bin. Name the folder of an installed Android NDK."
+            )
+        return clang
+    candidates = [Path(environ[name]) for name in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT")
+                  if environ.get(name)]
+    candidates.extend(root / "ndk" / ANDROID_NDK_VERSION for root in _android_sdk_roots(environ))
+    for candidate in candidates:
+        clang = _android_ndk_clang(candidate.expanduser())
+        if clang is not None:
+            return clang
+    raise PackageBuildError(
+        "ANDROID_NDK_MISSING: a build for Android needs the Android NDK, which Nakagawa does "
+        f"not download. Install NDK {ANDROID_NDK_VERSION} with the Android SDK manager, or name "
+        "an installed NDK with --android-ndk (or ANDROID_NDK_HOME)."
+    )
+
+
+# The ELF64 header from e_type on (offset 16), a program header and a section header.
+_ELF64_HEADER = struct.Struct("<HHIQQQIHHHHHH")
+_ELF64_PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
+_ELF64_SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
+_ELF_PT_LOAD = 1
+_ELF_PT_DYNAMIC = 2
+_ELF_SHT_NOBITS = 8
+
+
+def _elf_span_inside(offset: int, size: int, length: int) -> bool:
+    """True when the `size` bytes at `offset` lie inside a file of `length` bytes.
+
+    Written as a comparison against what is left after `offset`, so the check holds where
+    `offset + size` would wrap in a fixed-width integer.
+    """
+    return 0 <= offset <= length and 0 <= size <= length - offset
+
+
+def _android_elf_refusal(data: bytes) -> str | None:
+    """Why `data` is not a whole 64-bit little-endian AArch64 shared library, or None.
+
+    Past the header, the program header table, the section header table, the file bytes of
+    every segment and of every section that has file bytes must lie inside `data`, so a short
+    or malformed library is refused here by name instead of inside the linker.
+    """
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return "it is not an ELF file"
+    if data[4] != 2 or data[5] != 1:
+        return "it is not a 64-bit little-endian ELF file"
+    (e_type, e_machine, _version, _entry, e_phoff, e_shoff, _flags, e_ehsize, e_phentsize,
+     e_phnum, e_shentsize, e_shnum, e_shstrndx) = _ELF64_HEADER.unpack_from(data, 16)
+    if e_machine != _ELF_MACHINE_AARCH64:
+        return f"it is built for ELF machine {e_machine}, not AArch64 ({_ELF_MACHINE_AARCH64})"
+    if e_type != _ELF_TYPE_SHARED:
+        return f"it is ELF type {e_type}, not a shared library ({_ELF_TYPE_SHARED})"
+    length = len(data)
+    truncated = f"past the end of its {length} bytes; the file is cut short or malformed"
+    if e_ehsize != 64:
+        return f"its ELF header size is {e_ehsize}, not 64"
+    if e_phnum == 0 or e_phentsize != _ELF64_PROGRAM_HEADER.size:
+        return (f"it has no program header table of {_ELF64_PROGRAM_HEADER.size}-byte entries "
+                f"({e_phnum} entries of {e_phentsize} bytes)")
+    if not _elf_span_inside(e_phoff, e_phnum * e_phentsize, length):
+        return f"its program header table ({e_phnum} entries at offset {e_phoff}) lies {truncated}"
+    loadable = dynamic = 0
+    for index in range(e_phnum):
+        p_type, _p_flags, p_offset, _vaddr, _paddr, p_filesz, p_memsz, _align = (
+            _ELF64_PROGRAM_HEADER.unpack_from(data, e_phoff + index * e_phentsize))
+        if not _elf_span_inside(p_offset, p_filesz, length):
+            return f"its segment {index} ({p_filesz} bytes at offset {p_offset}) lies {truncated}"
+        if p_type == _ELF_PT_LOAD:
+            if p_filesz > p_memsz:
+                return f"its loadable segment {index} has more file bytes than memory bytes"
+            loadable += 1
+        elif p_type == _ELF_PT_DYNAMIC:
+            dynamic += 1
+    if loadable == 0:
+        return "it has no loadable segment"
+    if dynamic != 1:
+        return f"it has {dynamic} dynamic segments, not one"
+    if e_shnum == 0 or e_shentsize != _ELF64_SECTION_HEADER.size:
+        return (f"it has no section header table of {_ELF64_SECTION_HEADER.size}-byte entries "
+                f"({e_shnum} entries of {e_shentsize} bytes)")
+    if not _elf_span_inside(e_shoff, e_shnum * e_shentsize, length):
+        return f"its section header table ({e_shnum} entries at offset {e_shoff}) lies {truncated}"
+    if e_shstrndx >= e_shnum:
+        return f"its section name table index {e_shstrndx} is not one of its {e_shnum} sections"
+    for index in range(e_shnum):
+        _name, sh_type, _sh_flags, _addr, sh_offset, sh_size, _link, _info, _align, _entsize = (
+            _ELF64_SECTION_HEADER.unpack_from(data, e_shoff + index * e_shentsize))
+        if sh_type != _ELF_SHT_NOBITS and not _elf_span_inside(sh_offset, sh_size, length):
+            return f"its section {index} ({sh_size} bytes at offset {sh_offset}) lies {truncated}"
+    return None
+
+
+def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
+    """Take the APK's arm64 libSDL3.so into the cache and return the folder that holds it.
+
+    A title library links the SDL3 of the app that loads it, so it links the libSDL3.so of
+    the APK the user installs on the device. The copy is named by its SHA-256 and checked as
+    an AArch64 shared library first.
+    """
+    apk = Path(apk).expanduser()
+    try:
+        with zipfile.ZipFile(apk) as archive:
+            try:
+                info = archive.getinfo(ANDROID_APK_SDL3_MEMBER)
+            except KeyError:
+                raise PackageBuildError(
+                    f"ANDROID_APK_UNUSABLE: {apk} holds no {ANDROID_APK_SDL3_MEMBER}. Name the "
+                    "arm64 Nakagawa APK you install on the device."
+                ) from None
+            if info.file_size > ANDROID_SDL3_MAX_BYTES:
+                raise PackageBuildError(
+                    f"ANDROID_APK_UNUSABLE: {ANDROID_APK_SDL3_MEMBER} in {apk} is "
+                    f"{info.file_size} bytes, more than the {ANDROID_SDL3_MAX_BYTES} a "
+                    "libSDL3.so can be."
+                )
+            with archive.open(info) as member:
+                data = member.read(ANDROID_SDL3_MAX_BYTES + 1)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise PackageBuildError(
+            f"ANDROID_APK_UNREADABLE: {apk} could not be read as an APK ({exc})."
+        ) from exc
+    if len(data) > ANDROID_SDL3_MAX_BYTES:
+        raise PackageBuildError(
+            f"ANDROID_APK_UNUSABLE: {ANDROID_APK_SDL3_MEMBER} in {apk} is larger than its "
+            f"recorded size and more than {ANDROID_SDL3_MAX_BYTES} bytes."
+        )
+    refusal = _android_elf_refusal(data)
+    if refusal is not None:
+        raise PackageBuildError(
+            f"ANDROID_APK_UNUSABLE: {ANDROID_APK_SDL3_MEMBER} in {apk} is unusable: {refusal}."
+        )
+    digest = hashlib.sha256(data).hexdigest()
+    cache_root = _require_child(user_root, user_root / "cache" / "android-sdl3", "SDL3 cache")
+    folder = cache_root / digest[:32]
+    library = folder / "libSDL3.so"
+    if library.is_file() and not library.is_symlink() and \
+            package_cache.sha256_file(library) == digest:
+        return folder
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _require_child(user_root, folder, "SDL3 cache")
+    staging = folder / f".libSDL3.so.{os.getpid()}.tmp"
+    staging.write_bytes(data)
+    os.replace(staging, library)
+    return folder
+
+
+# Where a Linux or macOS distribution puts SDL3's development headers.
+_SYSTEM_INCLUDE_DIRS: tuple[Path, ...] = (
+    () if os.name == "nt" else (Path("/usr/local/include"), Path("/usr/include"))
+)
+
+
+def _sdl3_include_has_headers(folder: Path) -> bool:
+    return (folder / "SDL3" / "SDL_version.h").is_file()
+
+
+def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
+    """The folder holding SDL3/SDL_version.h that an export compiles against.
+
+    SDL3's public headers are the same on every platform, so the host's own (the player's
+    toolchain, or the distribution's) serve: SDL3_DIR, then the include folder beside the gcc
+    on PATH, then the system folders.
+    """
+    candidates: list[Path] = []
+    if environ.get("SDL3_DIR"):
+        candidates.append(Path(environ["SDL3_DIR"]) / "include")
+    gcc = shutil.which("gcc", path=environ.get("PATH", ""))
+    if gcc:
+        candidates.append(Path(gcc).resolve().parent.parent / "include")
+    candidates.extend(_SYSTEM_INCLUDE_DIRS)
+    return next((folder for folder in candidates if _sdl3_include_has_headers(folder)), None)
+
+
+def _android_sdl3_header_copy(source: Path, user_root: Path) -> Path:
+    """Copy SDL3's (and SDL3_ttf's) headers out of `source` into a folder that holds only them.
+
+    A host include folder (MSYS2's ucrt64/include) also holds that host's C library
+    headers, which would shadow the NDK's on an Android compile, so the title is compiled
+    against a private copy of the two SDL folders alone. The copy is named by a digest of
+    its files and marked complete last, so a stopped copy is made again.
+    """
+    files: list[tuple[str, bytes]] = []
+    for subfolder in ("SDL3", "SDL3_ttf"):
+        if not (source / subfolder).is_dir():
+            continue
+        for header in sorted((source / subfolder).iterdir()):
+            if header.is_file() and header.suffix == ".h":
+                files.append((f"{subfolder}/{header.name}", header.read_bytes()))
+    digest = hashlib.sha256()
+    for name, data in files:
+        digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+    cache_root = _require_child(user_root, user_root / "cache" / "android-sdl3", "SDL3 cache")
+    folder = cache_root / f"include-{digest.hexdigest()[:32]}"
+    stamp = folder / ".complete"
+    if stamp.is_file():
+        return folder
+    if folder.exists():
+        shutil.rmtree(folder)
+    for name, data in files:
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target.write_bytes(data)
+    stamp.write_text(f"{len(files)} headers\n", encoding="ascii")
+    return folder
+
+
+def _android_cc_configured(environ: Mapping[str, str]) -> bool:
+    """True when CC already names a Clang for an Android target (the developer route)."""
+    if not environ.get("CC"):
+        return False
+    target = package_cache.compiler_target(dict(environ), repository_root=ROOT)
+    return re.fullmatch(r"aarch64-[a-z0-9_]*-?linux-android\d*", target) is not None
+
+
+def _android_export_environment(args: argparse.Namespace, user_root: Path,
+                                environ: Mapping[str, str]) -> dict[str, str]:
+    """The Make variables an Android export sets: CC and the SDL3 the title links.
+
+    What the command names (--android-ndk, --android-apk) comes first, then what the
+    environment already sets (CC naming an Android Clang, ANDROID_SDL3_INCLUDE,
+    ANDROID_SDL3_LIBDIR), then discovery. A missing piece stops the build by name.
+    """
+    overrides: dict[str, str] = {}
+    explicit_ndk = getattr(args, "android_ndk", None)
+    if explicit_ndk is not None or not _android_cc_configured(environ):
+        overrides["CC"] = _resolve_android_ndk_clang(explicit_ndk, environ).as_posix()
+    apk = getattr(args, "android_apk", None)
+    if apk is not None:
+        overrides["ANDROID_SDL3_LIBDIR"] = _android_sdl3_from_apk(apk, user_root).as_posix()
+    elif not (environ.get("ANDROID_SDL3_LIBDIR") and
+              (Path(environ["ANDROID_SDL3_LIBDIR"]) / "libSDL3.so").is_file()):
+        raise PackageBuildError(
+            "ANDROID_APK_REQUIRED: a build for Android links the SDL3 of the Nakagawa app that "
+            "will load it. Name the arm64 Nakagawa APK you install on the device with "
+            "--android-apk."
+        )
+    include = Path(environ["ANDROID_SDL3_INCLUDE"]) if environ.get("ANDROID_SDL3_INCLUDE") else None
+    if include is None or not _sdl3_include_has_headers(include):
+        found = _android_sdl3_include(environ)
+        if found is None:
+            raise PackageBuildError(
+                "ANDROID_SDL3_HEADERS_MISSING: SDL3's headers (SDL3/SDL_version.h) were not "
+                "found beside the build toolchain. Install the player's build tools, or name "
+                "the folder that holds SDL3/ with ANDROID_SDL3_INCLUDE."
+            )
+        include = _android_sdl3_header_copy(found, user_root)
+        overrides["ANDROID_SDL3_INCLUDE"] = include.as_posix()
+    if not environ.get("ANDROID_SDL3_TTF_INCLUDE") and (include / "SDL3_ttf" / "SDL_ttf.h").is_file():
+        overrides["ANDROID_SDL3_TTF_INCLUDE"] = include.as_posix()
+    return overrides
+
+
+@contextlib.contextmanager
+def _environment_overrides(overrides: Mapping[str, str]):
+    """Set `overrides` in os.environ for the block, then restore every value it replaced."""
+    previous = {name: os.environ.get(name) for name in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _find_sdl3_runtime_dll() -> Path | None:
     candidates: list[Path] = []
     configured_dll = os.environ.get("SDL3_DLL")
@@ -1829,7 +2202,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _stage_runtime_assets(package_dir: Path) -> None:
+def _stage_runtime_assets(package_dir: Path, *, target: str = "host") -> None:
     vfpu_source = ROOT / "assets" / "vfpu"
     if vfpu_source.is_dir():
         vfpu_target = package_dir / "assets" / "vfpu"
@@ -1842,7 +2215,9 @@ def _stage_runtime_assets(package_dir: Path) -> None:
                 f"VFPU asset staging collision: {vfpu_target} is a file, expecting a directory."
             )
         shutil.copytree(vfpu_source, vfpu_target, dirs_exist_ok=True)
-    if _windows_host() and not (package_dir / "SDL3.dll").is_file():
+    # The Windows runtime DLLs belong to a package the PC runs, not to an Android one.
+    windows_runtime = _windows_host() and target == "host"
+    if windows_runtime and not (package_dir / "SDL3.dll").is_file():
         if (package_dir / "SDL3.dll").is_dir():
             raise PackageBuildError(
                 f"SDL3.dll staging collision: {package_dir / 'SDL3.dll'} is a directory, expecting a file."
@@ -1854,7 +2229,7 @@ def _stage_runtime_assets(package_dir: Path) -> None:
                 "SDL3_DIR or the active UCRT64 toolchain PATH; retry the pinned prerequisites."
             )
         shutil.copyfile(found, package_dir / "SDL3.dll")
-    if _windows_host() and not (package_dir / "libiconv-2.dll").is_file():
+    if windows_runtime and not (package_dir / "libiconv-2.dll").is_file():
         if (package_dir / "libiconv-2.dll").is_dir():
             raise PackageBuildError(
                 f"libiconv-2.dll staging collision: {package_dir / 'libiconv-2.dll'} is a directory, expecting a file."
@@ -1866,7 +2241,7 @@ def _stage_runtime_assets(package_dir: Path) -> None:
                 "SDL3_DIR or the active UCRT64 toolchain PATH; retry the pinned prerequisites."
             )
         shutil.copyfile(found, package_dir / "libiconv-2.dll")
-    if _windows_host() and not (package_dir / "vulkan-1.dll").is_file():
+    if windows_runtime and not (package_dir / "vulkan-1.dll").is_file():
         if (package_dir / "vulkan-1.dll").is_dir():
             raise PackageBuildError(
                 f"vulkan-1.dll staging collision: {package_dir / 'vulkan-1.dll'} is a directory, expecting a file."
@@ -1878,7 +2253,7 @@ def _stage_runtime_assets(package_dir: Path) -> None:
                 "VULKAN_SDK, SDL3_DIR, or the active UCRT64 toolchain PATH; retry the pinned prerequisites."
             )
         shutil.copyfile(found, package_dir / "vulkan-1.dll")
-    if _windows_host():
+    if windows_runtime:
         # The SDL3_ttf readable-font closure (#421), through the same mechanical
         # step the Makefile's player target uses. The prerequisite installer
         # (#324) does not provide it yet, so a package without it still builds.
@@ -1914,15 +2289,19 @@ def _installed_package_cache_references(
         user_root = cache_dir.parents[2]
     except IndexError:
         return None
-    packages_root = user_root / "packages"
-    if packages_root.is_symlink():
-        return None
-    if not packages_root.is_dir():
-        return set(), set()
-    try:
-        package_dirs = list(packages_root.iterdir())
-    except OSError:
-        return None
+    # The PC's packages, and the disc's Android export, whose cache entry a PC build
+    # would otherwise prune.
+    package_dirs: list[Path] = []
+    for packages_root in (user_root / "packages",
+                          android_export_root(user_root, disc_id) / "packages"):
+        if packages_root.is_symlink():
+            return None
+        if not packages_root.is_dir():
+            continue
+        try:
+            package_dirs.extend(packages_root.iterdir())
+        except OSError:
+            return None
 
     protected_entries: set[Path] = set()
     protected_stages: set[str] = set()
@@ -2046,6 +2425,7 @@ def _current_package_cache_key(
     instruction_trace: bool = False,
     enhancement_package_path: Path | None = None,
     code_hook_package_path: Path | None = None,
+    target: str = "host",
 ) -> package_cache.PackageCacheKey:
     import title_codegen_plan
 
@@ -2082,6 +2462,8 @@ def _current_package_cache_key(
     environment.update(_package_environment(enhancement_package_path, code_hook_package_path))
     try:
         options = _package_codegen_options(manifest, environment)
+        # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
+        sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
@@ -2099,6 +2481,7 @@ def _current_package_cache_key(
             public_safe=public_safe, environment=environment
         ),
         link_flags=environment.get("LDFLAGS", ""),
+        sdl3_library_sha256=sdl3_library_sha256,
     )
 
 
@@ -2176,7 +2559,14 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
 
 
 def _swap_backup_prefix(target_dir: Path) -> str:
-    """The name prefix of the backups _swap_in_package_folder parks for target_dir."""
+    """The name prefix of the backups _swap_in_package_folder parks for target_dir.
+
+    An Android export's package has the disc's own folder name, so its backups carry an
+    `android-` mark: an interrupted export is never restored as the PC's package, nor the
+    PC's package as the export.
+    """
+    if _is_android_export_package(target_dir):
+        return f"previous-android-{target_dir.name}-"
     return f"previous-{target_dir.name}-"
 
 
@@ -3496,6 +3886,9 @@ def _package_cache_check(st):
     )
     enhancement_package_path, code_hook_package_path, target_dir = _stack_code_hook_package(
         user_root, disc_id, enhancement_package_path, code_hook_package_path, target_dir)
+    if _android_export_build(args):
+        # The stock package for the Android app, beside the PC's own, never over it.
+        target_dir = android_export_root(user_root, disc_id) / "packages" / disc_id
     _require_child(user_root, target_dir, "Package destination")
     if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
         raise PackageBuildError("Package destination is not a safe directory; refusing to replace it.")
@@ -3514,6 +3907,7 @@ def _package_cache_check(st):
         instruction_trace=bool(getattr(args, "instruction_trace", False)),
         enhancement_package_path=enhancement_package_path,
         code_hook_package_path=code_hook_package_path,
+        target=_package_target(args),
     )
     previous_key = package_cache.package_cache_key(target_dir) if target_dir.is_dir() else None
     decision = package_cache.compare_cache_keys(previous_key, cache_key)
@@ -3539,7 +3933,7 @@ def _package_cache_check(st):
         reporter.log("CACHE: unchanged key; AOT and native objects reused")
         reporter.report("compile", "PASS", "Nothing to compile: the package is already built")
         reporter.report("package", "PASS", f"Package reused: {target_dir}")
-        package_cache.write_local_title_input_identity(user_root, title_input_identity)
+        _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
         _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
         _report_reused_package_stages(stage_observer)
         reporter.close()
@@ -3569,7 +3963,7 @@ def _package_cache_check(st):
             reporter.log("CACHE: content-addressed entry reused")
             reporter.report("compile", "PASS", "Nothing to compile: this code was built before")
             reporter.report("package", "PASS", f"Package ready: {target_dir}")
-            package_cache.write_local_title_input_identity(user_root, title_input_identity)
+            _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
             _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
             _report_reused_package_stages(stage_observer)
             reporter.close()
@@ -4079,7 +4473,7 @@ def _package_validate(st):
     # What the build wrote, before anything else is staged beside it: the runtime-only
     # cleanup below removes build-only files from this set and nothing else.
     build_outputs = _package_build_output_paths(build_dir)
-    _stage_runtime_assets(build_dir)
+    _stage_runtime_assets(build_dir, target=_package_target(st.args))
     if module_dir is not None:
         # The runtime loads each guest PRX's data at run time from SR_MODULE_DIR,
         # by its manifest name. Ship the modules the build compiled against
@@ -4154,6 +4548,24 @@ def _package_validate(st):
     st.package_started = package_started
 
 
+def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                 target_dir: Path, reporter: Any) -> None:
+    """Record the title's input identity; an Android export also gets its own copy.
+
+    The app's package import reads the record from title-input-identities/<disc>/ beside
+    packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
+    """
+    package_cache.write_local_title_input_identity(user_root, identity)
+    if _is_android_export_package(target_dir):
+        export_root = target_dir.parents[1]
+        package_cache.write_local_title_input_identity(export_root, identity)
+        message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
+                   "copy both into the Nakagawa app's files/package-import/ folder")
+        if not reporter.is_json_stdout:
+            print(message)
+        reporter.log(message)
+
+
 def _package_promote(st: Any) -> int:
     """Copy the package into place and swap it in."""
     (args, build_dir, cache_dir, cache_key, disc_id, entry_root, native_only, package_started, reporter, stage_observer, target_dir, title_input_identity, user_root) = (
@@ -4171,7 +4583,8 @@ def _package_promote(st: Any) -> int:
         st.title_input_identity,
         st.user_root,
     )
-    packages_root = user_root / "packages"
+    # The folder that holds the package: packages/, or an Android export's packages/.
+    packages_root = target_dir.parent
     if packages_root.is_symlink():
         raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
     try:
@@ -4208,7 +4621,7 @@ def _package_promote(st: Any) -> int:
         if not valid_staging:
             raise PackageBuildError(f"Package staging verification failed: {staging_reason}")
         backup = _swap_in_package_folder(staging, target_dir, cache_dir)
-        package_cache.write_local_title_input_identity(user_root, title_input_identity)
+        _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
     finally:
@@ -4259,20 +4672,15 @@ def _build_package(args: argparse.Namespace, stage_observer,
     st.disc_id = disc_id
     st.register_local_identity = register_local_identity
     try:
-        _package_preflight(st)
-        _package_extract(st)
-        _package_identity(st)
-        rc: int | None = _package_cache_check(st)
-        if rc is not None:
-            return rc
-        rc = _package_codegen(st)
-        if rc is not None:
-            return rc
-        rc = _package_compile(st)
-        if rc is not None:
-            return rc
-        _package_validate(st)
-        return _package_promote(st)
+        with contextlib.ExitStack() as stack:
+            if _android_export_build(args):
+                _refuse_android_export_variants(args)
+                overrides = _android_export_environment(
+                    args, _user_data_root(args.user_data_root), os.environ)
+                for name in sorted(overrides):
+                    reporter.log(f"ANDROID_EXPORT_ENV: {name}={overrides[name]}")
+                stack.enter_context(_environment_overrides(overrides))
+            return _run_package_stages(st)
     except (PackageBuildError, OSError, ValueError, KeyError, TypeError) as exc:
         if isinstance(exc, ExperimentalProfileBuildError):
             reporter.report_failure(exc.user_message, detail=exc.detail)
@@ -4283,6 +4691,24 @@ def _build_package(args: argparse.Namespace, stage_observer,
         reporter.close()
         sys.stderr.write(f"Package build refused: {stderr_message}\n")
         return 1
+
+
+def _run_package_stages(st: Any) -> int:
+    """The stages of one package build, in order; the first that finishes the build returns."""
+    _package_preflight(st)
+    _package_extract(st)
+    _package_identity(st)
+    rc: int | None = _package_cache_check(st)
+    if rc is not None:
+        return rc
+    rc = _package_codegen(st)
+    if rc is not None:
+        return rc
+    rc = _package_compile(st)
+    if rc is not None:
+        return rc
+    _package_validate(st)
+    return _package_promote(st)
 
 
 def print_progress(event: ProgressEvent) -> None:
@@ -7667,7 +8093,18 @@ def main() -> int:
     p_build.add_argument("--target", choices=("host", "android"), default=None,
                          help="system the package runs on: host, or android for the "
                               "shared library the Android app loads (default: android "
-                              "when this runs on Android, else host)")
+                              "when this runs on Android, else host). Experimental on "
+                              "another host: the package is written to "
+                              "<user data>/exports/android/<disc id>/, laid out as the "
+                              "app's package-import folder, and the PC's own package is "
+                              "left as it is")
+    p_build.add_argument("--android-ndk", type=Path, default=None,
+                         help="with --target android: the Android NDK folder whose Clang "
+                              "compiles the package (default: ANDROID_NDK_HOME, else NDK "
+                              f"{ANDROID_NDK_VERSION} in the Android SDK)")
+    p_build.add_argument("--android-apk", type=Path, default=None,
+                         help="with --target android: the arm64 Nakagawa APK installed on the "
+                              "device; the package links its libSDL3.so")
     p_build.set_defaults(func=cmd_build_package)
 
     p_bringup = subparsers.add_parser(

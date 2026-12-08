@@ -124,10 +124,12 @@ ordinary unexplained stack delta reports `FAILED`. An unobserved workload report
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
 A callable body that loads `$sp`, or writes it from two registers (#3576, as in
-`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write), owns its exit `$sp`,
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write unless `v0` is known to be
+negative, #3858), owns its exit `$sp`,
 so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
 `unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
-(`addu sp, sp, reg`) keeps the run-time verdict described under tail transfers, so its tail
+(`addu sp, sp, reg`, or a `subu` of a register known to be negative) keeps the run-time verdict
+described under tail transfers, so its tail
 transfers still carry the restore of an alloca by a negative size.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
@@ -662,7 +664,13 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
 build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)).
+([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+(`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
+each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
+`RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
+with `-fvisibility=hidden` and link with `-Wl,-Bsymbolic`, so calls between generated bodies and
+reads of runtime globals bind inside the library instead of through the PLT and GOT
+(`tools/test_android_build.py` checks a built library).
 Runtime, generated-code, and codegen profile changes have separate content-addressed invalidation
 stamps. C objects emit `-MMD -MP` dependency files so transitive headers participate in freshness.
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and
@@ -806,10 +814,19 @@ register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
 bound is where it landed; a move down is an alloca by a negative size and keeps the restore.
 An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
-restore. Once a restore is
-void, the first restore recorded after the release is the chain's. A body that leaves that way by
-returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
-for the enclosing drain and for an interpreted caller's continuation.
+restore. A `subu sp, sp, reg` whose register the frame walk knows to hold the same negative
+value on every path, set by `addiu`, `lui` and `ori` or a move, moves `$sp` up as that `addu`
+does, so it is a write of `$sp` from two registers and checked as one; for a move up that verdict
+is the `addu`'s. Under the census it keeps the run-time verdict as that `addu` does, so a partial
+alloca free written that way keeps the restore (#3858). The walk finds those values in a pass of
+its own before it decides any write of `$sp`, so a subu where a path that gives its register
+another value joins one that gives it a negative one is an alloca, whichever path it walks
+first; a subu that is a delay slot and a branch target is decided by both ways in (review
+of #3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
+a value it cannot see stays an alloca. Once a restore is void, the first restore recorded after
+the release is the chain's. A body that leaves that way by returning tells the drain that ran it
+(`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
+interpreted caller's continuation.
 
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
@@ -1340,6 +1357,7 @@ the maintained references for exact behavior.
 | `PSP_VFPU_TABLES` | path | Override VFPU lookup-table directory |
 | `PSP_ISO` | path | Private ISO path where a route consumes it |
 | `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive |
+| `SR_SAVES_CLAIMS` | path, unset or empty | The saves claims record, `<saves>/.nakagawa-claims/<DISC_ID>.json`, set by the launcher ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The runtime records in it, names only, each savedata game name of a save the game wrote (a write mode that succeeded; never a name it only read, listed or sized) and each file it creates on `ms0:` outside `PSP/SAVEDATA`, rewriting it only when a new name appears (`src/rt/hle_data.c`, `src/core/nk_memstick_layout.h`). Unset or empty records nothing. A newer or damaged record is never replaced, and a failure is one named note on stderr (`SAVES_CLAIMS_NEWER`, `SAVES_CLAIMS_DAMAGED`, `SAVES_CLAIMS_WRITE_FAILED`, ...) that names no path or save; the guest's call returns what it would without the variable |
 | `SR_FSDIR` | path | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root (default `fs/`) |
 | `SR_HOST_TIME_ZONE` | `<minutes>,<0\|1>` | The host's standard offset from UTC and whether daylight saving is on now, set by the launcher; adopted as the console's time zone only on the first run, when the registry overlay does not exist yet or is invalid (the invalid file is moved to `system.json.corrupt`), never over an overlay that cannot be read (#1382) |
 | `SR_SYSTEM_REGISTRY` | path | Per-user overlay file of the virtual PSP system registry that `sceRegFlush*` writes (default `registry/system.json` in the per-user data directory) |

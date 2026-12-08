@@ -376,15 +376,17 @@ static bool unexpected_release(NkUpdateError *error) {
     return false;
 }
 
-/* The Windows ZIP, its checksum file and that file's signature among a release's
+/* The Windows ZIP, its checksum file and that file's two signatures among a release's
    assets. */
 static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUpdateError *error) {
     char checksum_name[160];
     char signature_name[168];
+    char signature_pq_name[176];
     snprintf(release->zip_name, sizeof(release->zip_name), "nakagawa-recomp-%s-windows-x64.zip",
              release->version);
     snprintf(checksum_name, sizeof(checksum_name), "%s.sha256", release->zip_name);
     snprintf(signature_name, sizeof(signature_name), "%s.minisig", checksum_name);
+    snprintf(signature_pq_name, sizeof(signature_pq_name), "%s.minisig2", checksum_name);
     for (size_t i = 0; i < nk_json_array_count(assets); i++) {
         const NkJsonNode *asset = nk_json_array_get(assets, i);
         const char *name = json_string(asset, "name");
@@ -393,7 +395,8 @@ static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUp
         bool is_zip = name && strcmp(name, release->zip_name) == 0;
         bool is_checksum = name && strcmp(name, checksum_name) == 0;
         bool is_signature = name && strcmp(name, signature_name) == 0;
-        if (!is_zip && !is_checksum && !is_signature) continue;
+        bool is_signature_pq = name && strcmp(name, signature_pq_name) == 0;
+        if (!is_zip && !is_checksum && !is_signature && !is_signature_pq) continue;
         if (state && strcmp(state, "uploaded") != 0) continue;
         if (!exact_url(url, NK_UPDATE_DOWNLOAD_PREFIX, release->tag, name)) {
             return unexpected_release(error);
@@ -414,6 +417,13 @@ static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUp
             }
             snprintf(release->signature_url, sizeof(release->signature_url), "%s", url);
             release->has_signature = true;
+        } else if (is_signature_pq) {
+            if (!asset_size(asset, &release->signature_pq_size) ||
+                release->signature_pq_size > NK_UPDATE_MAX_SIGNATURE_PQ_BYTES) {
+                return unexpected_release(error);
+            }
+            snprintf(release->signature_pq_url, sizeof(release->signature_pq_url), "%s", url);
+            release->has_signature_pq = true;
         } else {
             if (!asset_size(asset, &release->checksum_size) ||
                 release->checksum_size > NK_UPDATE_MAX_CHECKSUM_BYTES) {
@@ -535,19 +545,30 @@ invalid:
 
 /* ---- Signatures ----------------------------------------------------------------- */
 
-bool nk_update_builtin_signing_key(NkMinisignKey *out) {
+bool nk_update_builtin_signing_keys(NkUpdateSigningKeys *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
-#ifdef NK_UPDATE_SIGNING_KEY
+#if defined(NK_UPDATE_SIGNING_KEY) && defined(NK_UPDATE_SIGNING_KEY_PQ)
     {
-        /* The base64 line of assets/update_signing_key.pub, which the build
-           checked; parsed again here so a bad define can only fail closed. */
+        /* The base64 lines of assets/update_signing_key.pub and
+           assets/update_signing_key_pq.pub, which the build checked; parsed again here
+           so a bad define can only fail closed. */
         static const char key_line[] = NK_UPDATE_SIGNING_KEY;
-        return nk_minisign_parse_key(key_line, sizeof(key_line) - 1u, out);
+        static const char key_line_pq[] = NK_UPDATE_SIGNING_KEY_PQ;
+        if (nk_minisign_parse_key(key_line, sizeof(key_line) - 1u, &out->classic) &&
+            nk_minisign2_parse_key(key_line_pq, sizeof(key_line_pq) - 1u, &out->pq)) {
+            return true;
+        }
+        memset(out, 0, sizeof(*out));
+        return false;
     }
 #else
     return false;
 #endif
+}
+
+bool nk_update_release_signed(const NkUpdateRelease *release) {
+    return release && release->has_signature && release->has_signature_pq;
 }
 
 static void no_signing_key_error(NkUpdateError *error) {
@@ -565,12 +586,10 @@ static void signature_missing_error(NkUpdateError *error) {
               NK_UI_STR(UPDATE_SIGNATURE_MISSING_BODY));
 }
 
-/* The checksum file's bytes are trusted only when the signature verifies. */
-static bool verify_checksum_signature(const NkMinisignKey *key, const char *checksum_text,
-                                      size_t checksum_length, const char *signature_text,
-                                      size_t signature_length, NkUpdateError *error) {
-    switch (nk_minisign_verify(key, signature_text, signature_length,
-                               (const uint8_t *)checksum_text, checksum_length, NULL, NULL)) {
+/* The checksum file's bytes are trusted only when both signatures verify. Each
+   result maps to the same cards, whichever signature it came from. */
+static bool signature_result(NkMinisignResult result, NkUpdateError *error) {
+    switch (result) {
         case NK_MINISIGN_VALID:
             return true;
         case NK_MINISIGN_UNKNOWN_KEY:
@@ -590,14 +609,29 @@ static bool verify_checksum_signature(const NkMinisignKey *key, const char *chec
     }
 }
 
-bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkMinisignKey *signing_key,
+static bool verify_checksum_signatures(const NkUpdateSigningKeys *keys, const char *checksum_text,
+                                       size_t checksum_length, const char *signature_text,
+                                       size_t signature_length, const char *signature_pq_text,
+                                       size_t signature_pq_length, NkUpdateError *error) {
+    return signature_result(nk_minisign_verify(&keys->classic, signature_text, signature_length,
+                                               (const uint8_t *)checksum_text, checksum_length,
+                                               NULL, NULL),
+                            error) &&
+           signature_result(nk_minisign2_verify(&keys->pq, signature_pq_text, signature_pq_length,
+                                                (const uint8_t *)checksum_text, checksum_length,
+                                                NULL, NULL),
+                            error);
+}
+
+bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                                const char *checksum_text, size_t checksum_length,
                                const char *signature_text, size_t signature_length,
+                               const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error) {
     clear_error(error);
     if (out_sha256) out_sha256[0] = '\0';
     if (!release || !out_sha256) return false;
-    if (!signing_key) {
+    if (!keys) {
         no_signing_key_error(error);
         return false;
     }
@@ -606,7 +640,7 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkMinisignK
         checksum_missing_error(error);
         return false;
     }
-    if (!release->has_signature) {
+    if (!nk_update_release_signed(release)) {
         signature_missing_error(error);
         return false;
     }
@@ -614,12 +648,13 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkMinisignK
         checksum_missing_error(error);
         return false;
     }
-    if (!signature_text) {
+    if (!signature_text || !signature_pq_text) {
         signature_missing_error(error);
         return false;
     }
-    if (!verify_checksum_signature(signing_key, checksum_text, checksum_length, signature_text,
-                                   signature_length, error)) {
+    if (!verify_checksum_signatures(keys, checksum_text, checksum_length, signature_text,
+                                    signature_length, signature_pq_text, signature_pq_length,
+                                    error)) {
         return false;
     }
     if (!nk_update_parse_checksum(checksum_text, checksum_length, release->zip_name, out_sha256,
@@ -825,7 +860,7 @@ static void download_error(const char *code, const char *message, const char *fo
 }
 
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
-                        const NkUpdateRelease *release, const NkMinisignKey *signing_key,
+                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateError *error) {
@@ -834,6 +869,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     size_t checksum_length = 0;
     char *signature = NULL;
     size_t signature_length = 0;
+    char *signature_pq = NULL;
+    size_t signature_pq_length = 0;
     char destination[NK_MAX_PATH];
     char code[48] = "";
     char message[512] = "";
@@ -846,11 +883,11 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                   NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
         return false;
     }
-    /* Nothing is fetched that could not be checked: no key, no checksum file or
-       no signature stops here, before any request. */
+    /* Nothing is fetched that could not be checked: no keys, no checksum file or
+       either signature missing stops here, before any request. */
     memset(&item, 0, sizeof(item));
-    if (!signing_key || !release->has_checksum || !release->has_signature) {
-        return nk_update_expected_sha256(release, signing_key, NULL, 0, NULL, 0, item.sha256,
+    if (!keys || !release->has_checksum || !nk_update_release_signed(release)) {
+        return nk_update_expected_sha256(release, keys, NULL, 0, NULL, 0, NULL, 0, item.sha256,
                                          error);
     }
     transport = resolve_transport(transport, &transport_context);
@@ -866,8 +903,17 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         free(checksum);
         return false;
     }
-    trusted = nk_update_expected_sha256(release, signing_key, checksum, checksum_length,
-                                        signature, signature_length, item.sha256, error);
+    if (!fetch_text(transport, transport_context, release->signature_pq_url,
+                    NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_PQ_BYTES, &signature_pq,
+                    &signature_pq_length, error)) {
+        free(signature);
+        free(checksum);
+        return false;
+    }
+    trusted = nk_update_expected_sha256(release, keys, checksum, checksum_length, signature,
+                                        signature_length, signature_pq, signature_pq_length,
+                                        item.sha256, error);
+    free(signature_pq);
     free(signature);
     free(checksum);
     if (!trusted) return false;
