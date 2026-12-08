@@ -5915,17 +5915,18 @@ uint32_t sched_change_current_thread_attr(uint32_t clear_mask, uint32_t set_mask
  * TerminateDeleteThread handler composes them so a target is first reported as
  * terminated to existing joiners, then disappears as a kernel object. */
 uint32_t sched_terminate_thread(uint32_t uid) {
-    /* An interrupt handler (VBLANK, alarm, VTimer, GE finish) runs on the
-     * interrupted thread's own host coroutine with s_cur forced to -1, so the
-     * self check below cannot see that it would destroy the coroutine that is
-     * executing.  The scheduler refuses the call from interrupt context with
-     * ILLEGAL_CONTEXT as its own guard. The guest-visible decision is the HLE
-     * handlers': h_TerminateThread answers that code with its PPSSPP-derived note
-     * and h_TerminateDeleteThread stops by name, both before reaching here. */
-    if (s_servicing_interrupts) return 0x80020064u; /* SCE_KERNEL_ERROR_ILLEGAL_CONTEXT */
     uid = resolve_thread_uid(uid);
     TCB *t = tcb_by_uid(uid);
     if (!t) return SCE_KERNEL_ERROR_UNKNOWN_THID;
+    /* An interrupt handler (VBLANK, alarm, VTimer, GE finish) runs on the
+     * interrupted thread's own host coroutine with s_cur forced to -1, so the
+     * s_cur self check below cannot see that it would destroy the coroutine that
+     * is executing.  The scheduler refuses exactly that target from interrupt
+     * context with ILLEGAL_CONTEXT as its own guard, which the HLE handlers turn
+     * into a named stop.  Any other target is parked off the CPU and is stopped as
+     * from a thread. */
+    if (s_servicing_interrupts && t->coro && t->coro == sr_coro_current())
+        return 0x80020064u; /* SCE_KERNEL_ERROR_ILLEGAL_CONTEXT */
     if (s_cur >= 0 && s_tcb[s_cur].uid == uid) {
         return SCE_KERNEL_ERROR_ILLEGAL_THID;
     }

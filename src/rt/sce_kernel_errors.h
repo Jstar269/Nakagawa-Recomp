@@ -58,6 +58,9 @@
 #define SCE_KERNEL_ERROR_SUSPEND                    0x800201a3u
 #define SCE_KERNEL_ERROR_NOT_DORMANT                0x800201a4u
 #define SCE_KERNEL_ERROR_NOT_SUSPEND                0x800201a5u
+/* ReleaseWaitThread of a thread that is not waiting: PSPAutotests
+ * tests/threads/threads/release.expected (e614d1e0), recorded on a PSP. */
+#define SCE_KERNEL_ERROR_NOT_WAIT                   0x800201a6u
 #define SCE_KERNEL_ERROR_THREAD_TERMINATED          0x800201acu
 
 /* ---- unknown kernel-object ids ---- */
