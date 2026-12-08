@@ -3749,6 +3749,18 @@ static void test_runtime_placed_modules(void) {
                    strstr(out, "GUEST_MODULE_BOUNDARY") == NULL &&
                    sr_hle_test_started_export(RT_EXPORT_NID) == nostart_base + RT_QUERY,
                "runtime placement: a start-less module starts by linking its exports, running nothing");
+        /* PSP-HLE-MODULE-NOSTART-001 (PSP-3000 6.61): a second start of a start-less module is
+         * SCE_KERNEL_ERROR_ERROR, and an unload while it is started is NOT_REMOVABLE and leaves
+         * it loaded, its module_stop not run.
+         * MUTANT: answer the second start with ALREADY_STARTED -- the first check fails.
+         * MUTANT: refuse the started unload with ALREADY_LOADED -- the second check fails. */
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0x80020001u &&
+                   s_rt_start_calls == starts,
+               "runtime placement: a second start of a start-less module is SCE_KERNEL_ERROR_ERROR");
+        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0x80020138u &&
+                   s_rt_stop_calls == stops &&
+                   sr_module_code_is_bound(&s_rt_nostart_code, NULL),
+               "runtime placement: a started start-less module is not removable and stays loaded");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -66383,8 +66395,8 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     ret = sr_syscall(&cpu, 0x2e0911aau);
-    expect(ret == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: unload still-running module returns SCE_ERROR_MODULE_ALREADY_LOADED");
+    expect(ret == 0x80020138u,
+           "gate on: unload of a started module returns NOT_REMOVABLE (PSP-HLE-MODULE-NOSTART-001)");
 
     /* Stop the module */
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
@@ -66493,7 +66505,7 @@ static void test_real_module_start_lifecycle(void) {
            "gate on: missing module_stop is not reported as executed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_no_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
            "gate on: a module that could not stop cannot be unloaded");
 
     /* Clean up */
@@ -66553,7 +66565,7 @@ static void test_prx_stop_entry_boundaries(void) {
            "untranslated-stop: untranslated module_stop is not called");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_untranslated_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
            "untranslated-stop: module remains started after stop refusal");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");

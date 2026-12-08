@@ -1916,7 +1916,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     LoadedModule *mod = find_loaded_module(modid);
     /* libfont's translated module_start runs under the default gate (module_start_policy),
      * so its module_stop runs too. A trace-only stop here would leave the module STARTED,
-     * and sceKernelUnloadModule would refuse it with ALREADY_LOADED. */
+     * and sceKernelUnloadModule would refuse it with NOT_REMOVABLE. */
     if (!real_module_start_enabled() && mod &&
         !mod->runtime_placed && !module_path_is(mod->path, "libfont.prx") &&
         mod->state == MODULE_STATE_STARTED && mod->start_entry_ran && mod->module_stop != 0) {
@@ -2006,15 +2006,17 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     if (!mod) {
         return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
     }
-    /* The public module manager contract unloads stopped modules. A loaded module
-     * that has never started has no running guest state, so it can be released too. */
+    /* A loaded module that never started, and a stopped one, unload. A started module is
+     * refused with NOT_REMOVABLE and stays loaded, with or without a module_stop, which the
+     * refusal does not run (PSP-HLE-MODULE-NOSTART-001 nostart-unload-started,
+     * nostart-lib-unload-started and stoponly-unload-started, PSP-3000 6.61). */
     switch (mod->state) {
     case MODULE_STATE_LOADED:
     case MODULE_STATE_STOPPED:
         break;
     case MODULE_STATE_STARTED:
         return reject_module_transition("sceKernelUnloadModule", modid, mod,
-                                        SCE_ERROR_MODULE_ALREADY_LOADED);
+                                        SCE_KERNEL_ERROR_NOT_REMOVABLE);
     case MODULE_STATE_STARTING:
         return reject_module_transition("sceKernelUnloadModule", modid, mod,
                                         SCE_KERNEL_ERROR_MODULE_MGR_BUSY);
@@ -2414,6 +2416,14 @@ static uint32_t h_StartModule(CpuState *s) {
          * ran no guest code, and titles retry an unavailable startup: take the same
          * nonfatal host-skip path again rather than refusing it. */
         if (!mod->start_entry_ran) break;
+        /* A module that declares no start routine answers a second start with
+         * SCE_KERNEL_ERROR_ERROR and leaves its status word unwritten (PSP-HLE-MODULE-NOSTART-001
+         * nostart-start-twice, PSP-3000 6.61). A second start of a module that has a
+         * module_start stays the unmeasured ALREADY_STARTED below. */
+        if (mod->module_start == 0) {
+            return reject_module_transition("sceKernelStartModule", uid, mod,
+                                            SCE_KERNEL_ERROR_ERROR);
+        }
         /* One module_start per live module record: a repeated StartModule would re-run
          * the guest entry (and its one-shot init side effects) over an initialised module. */
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> already started, "
