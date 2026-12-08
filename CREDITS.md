@@ -103,6 +103,14 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   tag `v2.3` (commit `aadf3b0b8dbbabdb4d880b0fc714255fea436ff7`), kept byte-identical with its `LICENSE` in
   [`third_party/spdx/`](third_party/spdx/PROVENANCE.md); the SBOM tests check generated SPDX documents against it.
   Copyright © 2010-2022 Linux Foundation and its Contributors.
+- **NIST ACVP SLH-DSA test vectors — the National Institute of Standards and Technology** — NIST's terms in the
+  [ACVP-Server](https://github.com/usnistgov/ACVP-Server) README: software developed by NIST employees is not
+  subject to copyright protection within the United States, copies keep NIST's notice intact, modified works say
+  what changed and when, and NIST is acknowledged as the source. The SLH-DSA-SHA2-128s known answers that
+  `tests/native/test_nk_sig.c` checks the update verifier against come from revision
+  `c719d09ba78c58c8a2083f0967c23fafb2e088bc`, in
+  `gen-val/json-files/SLH-DSA-{keyGen,sigGen,sigVer}-FIPS205/internalProjection.json`. Changed 2026-12-07: a subset of cases is kept, most signatures only as their
+  SHA-256 and a modified signature as the one byte NIST changed. Nothing of it is in the player.
 - **Inno Setup 6.7.3 — Jordan Russell and Martijn Laan** — the Inno Setup License (a permissive, no-copyleft licence; text pinned by hash in [`assets/upstream/innosetup.lock.json`](assets/upstream/innosetup.lock.json)). A build tool for the Windows installer, not vendored: `tools/build_installer.py` runs the user's own pinned copy. The installer's `Setup.exe` embeds Inno's unmodified loader, whose copyright notice and web addresses stay intact.
 - **LLVM 21.1.8 — the LLVM Project** — Apache-2.0 WITH LLVM-exception. clang, lld, compiler-rt builtins, libunwind,
   libc++abi and libc++, built by `tools/android_toolchain.py` from the pinned release tarball for the on-device C

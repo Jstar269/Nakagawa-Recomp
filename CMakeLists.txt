@@ -728,12 +728,17 @@ function(nk_read_update_key file prefix out_var)
         string(STRIP "${key_line}" key_line)
         if(key_line_count EQUAL 2)
             list(GET key_lines 0 key_comment)
+            string(STRIP "${key_comment}" key_comment)
             if(NOT key_comment MATCHES "^untrusted comment: ")
                 set(key_line "")
             endif()
         endif()
     endif()
-    # Two kind letters, an 8-byte key ID and a 32-byte key: 56 base64 characters.
+    # Two kind letters, an 8-byte key ID and a 32-byte key: 42 bytes, so 56 base64
+    # characters with no padding, all of which decode. The prefix is the first three
+    # characters: two fixed by the kind letters, and a class for the third, whose high
+    # four bits finish the second letter. So this is the same check as the Makefile's
+    # base64 decode and kind compare.
     if(NOT key_line MATCHES "^${prefix}[A-Za-z0-9+/]+$")
         set(key_line "")
     endif()
@@ -753,9 +758,9 @@ if(EXISTS "${NK_UPDATE_KEY_FILE}" OR EXISTS "${NK_UPDATE_KEY_PQ_FILE}")
             "the update-signing keys ${NK_UPDATE_KEY_FILE} and ${NK_UPDATE_KEY_PQ_FILE} are "
             "committed together or not at all; see docs/RELEASE_SIGNING.md")
     endif()
-    # "Ed" encodes as "RW", "SL" as "U0".
-    nk_read_update_key("${NK_UPDATE_KEY_FILE}" "RW" NK_UPDATE_KEY_LINE)
-    nk_read_update_key("${NK_UPDATE_KEY_PQ_FILE}" "U0" NK_UPDATE_KEY_PQ_LINE)
+    # "Ed" encodes as "RW" then one of Q-T; "SL" as "U0" then one of w-z.
+    nk_read_update_key("${NK_UPDATE_KEY_FILE}" "RW[Q-T]" NK_UPDATE_KEY_LINE)
+    nk_read_update_key("${NK_UPDATE_KEY_PQ_FILE}" "U0[w-z]" NK_UPDATE_KEY_PQ_LINE)
     set(NK_UPDATE_KEY_DEFINITIONS
         "NK_UPDATE_SIGNING_KEY=\"${NK_UPDATE_KEY_LINE}\""
         "NK_UPDATE_SIGNING_KEY_PQ=\"${NK_UPDATE_KEY_PQ_LINE}\"")

@@ -380,7 +380,13 @@ static void test_minisign(void) {
  * context and message) plus SHA-256 of NIST's signature: the TEST-ONLY signer must
  * reproduce that signature exactly, which also checks the signer. A modified or resized
  * signature is given as the one byte NIST changed or added. Case 256 keeps NIST's whole
- * signature. Hex is lower case. */
+ * signature. Hex is lower case.
+ *
+ * Source: the National Institute of Standards and Technology. NIST's terms (the
+ * ACVP-Server README's License section at that revision): software developed by NIST
+ * employees is not subject to copyright protection within the United States; copies keep
+ * NIST's notice; modified works say what changed and when; NIST is acknowledged as the
+ * source. Changed 2026-12-07 as described above. CREDITS.md records it too. */
 
 typedef struct {
     int tc_id;
@@ -1118,6 +1124,33 @@ static void test_slhdsa(void) {
                                           joined, 256u, pub),
               "a 256-byte context is refused, not wrapped to an empty one", "context length");
     }
+    /* Every byte of the final root compare. The secret key carries PK.root, which H_msg
+       hashes on both sides: sign with PK.root changed in byte b and verify against that
+       same changed key, and the verifier picks the same tree, leaf and FORS indices and
+       walks the hypertree to the true root. Only the compare with PK.root can then
+       refuse, so a compare that skips byte b accepts. */
+    {
+        uint8_t seed[48];
+        uint8_t sk[64];
+        uint8_t pub[32];
+        static const uint8_t msg[] = "root compare";
+        memset(seed, 0x3c, sizeof(seed));
+        check(nk_slhdsa_sha2_128s_test_keygen(seed, sk, pub) && memcmp(sk + 32, pub, 32u) == 0,
+              "the TEST-ONLY secret key ends with PK.seed and PK.root", "root compare");
+        for (size_t b = 0; b < 16u; ++b) {
+            uint8_t changed[64];
+            char name[48];
+            memcpy(changed, sk, sizeof(changed));
+            changed[48u + b] ^= 0x01u;
+            snprintf(name, sizeof(name), "root compare, byte %u", (unsigned)b);
+            check(nk_slhdsa_sha2_128s_test_sign(sig, msg, sizeof(msg) - 1u, NULL, 0u, changed,
+                                                NULL),
+                  "the TEST-ONLY key signs with a changed PK.root", name);
+            check(!nk_slhdsa_sha2_128s_verify(sig, NK_SLHDSA_SIGNATURE_BYTES, msg,
+                                              sizeof(msg) - 1u, NULL, 0u, changed + 32),
+                  "a computed root that differs from PK.root in one byte is refused", name);
+        }
+    }
     printf("nk_sig selftest: SLH-DSA-SHA2-128s NIST ACVP vectors OK\n");
 }
 
@@ -1234,6 +1267,21 @@ static void test_minisign2(void) {
           "a minisign 2 key is not an Ed25519 key", "minisign2 key");
     check(!nk_minisign2_parse_key(raw_line, 55u, &other), "a short key line is refused",
           "minisign2 key");
+    {
+        /* After the key line only line ends may follow; a CR inside a line fails. */
+        char longer[sizeof(pub_file) + 16u];
+        snprintf(longer, sizeof(longer), "%s\r\n\n", pub_file);
+        check(nk_minisign2_parse_key(longer, strlen(longer), &other) &&
+                  memcmp(&other, &key, sizeof(key)) == 0,
+              "line ends after the key line are allowed", "minisign2 key");
+        snprintf(longer, sizeof(longer), "%sextra\n", pub_file);
+        check(!nk_minisign2_parse_key(longer, strlen(longer), &other),
+              "text after the key line is refused", "minisign2 key");
+        snprintf(longer, sizeof(longer), "%s", pub_file);
+        longer[strlen("untrusted comment: minisign2")] = '\r';
+        check(!nk_minisign2_parse_key(longer, strlen(longer), &other),
+              "a CR inside the comment line is refused", "minisign2 key");
+    }
 
     sig = minisign2_test_sign(&signer, (const uint8_t *)k_minisign_test_message, msg_length,
                               MINISIGN2_TEST_COMMENT, "\n");
@@ -1292,6 +1340,13 @@ static void test_minisign2(void) {
     check(minisign2_check(&other, sig, k_minisign_test_message, msg_length) ==
               NK_MINISIGN_UNKNOWN_KEY,
           "a signature by another key ID is refused before any check", "minisign2");
+    for (size_t b = 1; b < NK_MINISIGN_KEY_ID_BYTES; ++b) {
+        other = key;
+        other.key_id[b] ^= 0x80u;
+        check(minisign2_check(&other, sig, k_minisign_test_message, msg_length) ==
+                  NK_MINISIGN_UNKNOWN_KEY,
+              "a key ID that differs in any one byte is another key", "minisign2");
+    }
     other = key;
     other.public_key[20] ^= 0x01u;
     check(minisign2_check(&other, sig, k_minisign_test_message, msg_length) ==
@@ -1361,6 +1416,36 @@ static void test_minisign2(void) {
                       NK_MINISIGN_MALFORMED,
                   "a line after the trusted comment is refused", "minisign2");
             free(longer);
+        }
+    }
+    /* A CR inside a line fails, even in the untrusted comment the signature leaves out. */
+    bad = edited(sig, "from minisign2", "from\rminisign2");
+    check(bad != NULL && minisign2_check(&key, bad, k_minisign_test_message, msg_length) ==
+                             NK_MINISIGN_MALFORMED,
+          "a CR inside a line is refused", "minisign2");
+    free(bad);
+    /* minisign's limit: a trusted comment of 8173 bytes fits its 8192-byte line with the
+       prefix and CRLF; one byte more is refused before any check, though signed. */
+    {
+        char *comment_text = (char *)malloc(8175u);
+        if (comment_text != NULL) {
+            memset(comment_text, 'c', 8174u);
+            comment_text[8173] = '\0';
+            char *at_limit = minisign2_test_sign(&signer, (const uint8_t *)k_minisign_test_message,
+                                                 msg_length, comment_text, "\n");
+            comment_text[8173] = 'c';
+            comment_text[8174] = '\0';
+            char *over = minisign2_test_sign(&signer, (const uint8_t *)k_minisign_test_message,
+                                             msg_length, comment_text, "\n");
+            check(at_limit != NULL && minisign2_check(&key, at_limit, k_minisign_test_message,
+                                                      msg_length) == NK_MINISIGN_VALID,
+                  "a signed trusted comment of 8173 bytes verifies", "minisign2");
+            check(over != NULL && minisign2_check(&key, over, k_minisign_test_message,
+                                                  msg_length) == NK_MINISIGN_MALFORMED,
+                  "a signed trusted comment of 8174 bytes is refused", "minisign2");
+            free(at_limit);
+            free(over);
+            free(comment_text);
         }
     }
     {

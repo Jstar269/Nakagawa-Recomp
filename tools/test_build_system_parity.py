@@ -32,6 +32,41 @@ CMAKE_PLAYER_TARGET = "nakagawa_player"
 # The TEST-ONLY minisign 2 (SLH-DSA-SHA2-128s) public key line of
 # tests/native/test_nk_sig.c, which checks it; it signs nothing outside the tests.
 TEST_ONLY_MINISIGN2_PUBLIC_KEY = "U0z7SEbtFknfl8IE+9TtdBSuyfqGxBStgKIL1LMB4q7hFr5uzBzoXoJQ"
+# The TEST-ONLY minisign (Ed25519) public key line of tests/native/test_nk_sig.c; it signs
+# nothing outside the tests.
+TEST_ONLY_MINISIGN_PUBLIC_KEY = "RWSeDEzFopmm0LdwefFMjtRkQtZckksdhfycG9vMHzmHiu5pl16/wA81"
+TEST_ONLY_KEY_COMMENT = "untrusted comment: minisign public key D0A699A2C54C0C9E"
+
+
+def update_key_reader_cases() -> tuple[tuple[str, dict[str, str]], ...]:
+    """Key files and the line each build's key reader takes from them ("" stops the
+    build), per kind: "Ed" for the Ed25519 key, "SL" for the SLH-DSA one."""
+    line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
+    pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
+    cases = {
+        f"{comment}\r\n{line}\r\n": line,
+        f"{comment}\n{line}": line,
+        f"{line}\n": line,
+        f"  {comment}\n{line}\n": line,
+        f"{comment}\n": "",
+        f"{comment}\n{line[:-1]}\n": "",
+        f"{comment}\n{line}\n{line}\n": "",
+        f"another comment\n{line}\n": "",
+        f"{comment}\nRU{line[2:]}\n": "",
+        f"{comment}\n{line[:-1]}!\n": "",
+        # 56 base64 characters that decode, but to "E`" rather than "Ed".
+        f"{comment}\nRWA{line[3:]}\n": "",
+    }
+    pq_cases = {
+        f"{comment}\n{pq_line}\n": pq_line,
+        f"{pq_line}": pq_line,
+        f"{comment}\n{line}\n": "",
+        f"{comment}\n{pq_line[:-1]}\n": "",
+        f"{comment}\n{pq_line}\n{pq_line}\n": "",
+        # 56 base64 characters that decode, but to "S@" rather than "SL".
+        f"{comment}\nU0A{pq_line[3:]}\n": "",
+    }
+    return (("Ed", cases), ("SL", pq_cases))
 CMAKE_PLAYER_LIBRARIES = ("nakagawa_core", "nk_update_sig")
 # CMake adds this folder only for the generated version resource script; the Makefile
 # passes it to windres as --include-dir, not to the C compiler.
@@ -486,33 +521,11 @@ class BuildSystemParityTests(unittest.TestCase):
         python = shutil.which("python") or shutil.which("python3")
         if not python:
             self.skipTest("Python is required for the behavioural check")
-        # The TEST-ONLY minisign public key of tests/native/test_nk_sig.c; it signs
-        # nothing outside the tests.
-        line = "RWSeDEzFopmm0LdwefFMjtRkQtZckksdhfycG9vMHzmHiu5pl16/wA81"
-        comment = "untrusted comment: minisign public key D0A699A2C54C0C9E"
-        # The TEST-ONLY minisign 2 public key of tests/native/test_nk_sig.c ("SL").
+        line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
         pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
-        cases = {
-            f"{comment}\r\n{line}\r\n": line,
-            f"{comment}\n{line}": line,
-            f"{line}\n": line,
-            f"{comment}\n": "",
-            f"{comment}\n{line[:-1]}\n": "",
-            f"{comment}\n{line}\n{line}\n": "",
-            f"another comment\n{line}\n": "",
-            f"{comment}\nRU{line[2:]}\n": "",
-            f"{comment}\n{line[:-1]}!\n": "",
-        }
-        pq_cases = {
-            f"{comment}\n{pq_line}\n": pq_line,
-            f"{pq_line}": pq_line,
-            f"{comment}\n{line}\n": "",
-            f"{comment}\n{pq_line[:-1]}\n": "",
-            f"{comment}\n{pq_line}\n{pq_line}\n": "",
-        }
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "update_signing_key.pub"
-            for kind, table in (("Ed", cases), ("SL", pq_cases)):
+            for kind, table in update_key_reader_cases():
                 for content, expected in table.items():
                     with self.subTest(kind=kind, content=content):
                         path.write_bytes(content.encode("ascii"))
@@ -557,6 +570,47 @@ class BuildSystemParityTests(unittest.TestCase):
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_cmake_update_signing_key_reader_matches_the_makefile(self) -> None:
+        """CMakeLists.txt's key reader, run in CMake script mode with the prefixes its
+        own calls pass, takes the same line as the Makefile's reader from every key
+        file, and stops the configure (exit 1) where the Makefile's prints nothing."""
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("CMake is required for the behavioural check")
+        function = re.search(r"^function\(nk_read_update_key .*?^endfunction\(\)$",
+                             self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(function, "CMakeLists.txt reads the keys with one function")
+        assert function is not None
+        prefixes = {}
+        for name, kind in (("NK_UPDATE_KEY_FILE", "Ed"), ("NK_UPDATE_KEY_PQ_FILE", "SL")):
+            call = re.search(rf'nk_read_update_key\("\$\{{{name}\}}" "([^"]+)"', self.cmake_text)
+            self.assertIsNotNone(call, f"CMakeLists.txt reads {name}")
+            assert call is not None
+            prefixes[kind] = call.group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "read_key.cmake"
+            script.write_text(function.group(0) + "\n"
+                              'nk_read_update_key("${KEY_FILE}" "${KEY_PREFIX}" key)\n'
+                              'message("KEY=${key}")\n', encoding="ascii")
+            path = Path(tmp) / "update_signing_key.pub"
+            for kind, table in update_key_reader_cases():
+                for content, expected in table.items():
+                    with self.subTest(kind=kind, content=content):
+                        path.write_bytes(content.encode("ascii"))
+                        proc = subprocess.run(
+                            [cmake, f"-DKEY_FILE={path.as_posix()}",
+                             f"-DKEY_PREFIX={prefixes[kind]}", "-P", str(script)],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        if expected:
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            self.assertIn(f"KEY={expected}", proc.stderr.splitlines())
+                        else:
+                            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                            # CMake wraps its error text.
+                            self.assertIn("is not a minisign public key of its kind",
+                                          " ".join(proc.stderr.split()))
 
     def test_test_targets_parity(self) -> None:
         """Verify all native core test targets exist in both build systems."""
