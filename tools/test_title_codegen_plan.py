@@ -752,8 +752,14 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 (build / "synthetic.map").write_text("synthetic map\n", encoding="ascii")
                 return 0
 
+            # An Android build links the APK's libSDL3.so from ANDROID_SDL3_LIBDIR, and its
+            # cache key names that library (#3967).
+            sdl3 = root / "sdl3"
+            sdl3.mkdir()
+            (sdl3 / "libSDL3.so").write_bytes(b"synthetic APK SDL3")
             with mock.patch.dict(os.environ, {
                 "CC": "android-clang",
+                "ANDROID_SDL3_LIBDIR": str(sdl3),
                 title_codegen_plan.COMPILE_PROGRESS_FILE_ENV: str(root / "progress.jsonl"),
             }), \
                     mock.patch.object(title_codegen_plan, "_make_input_images",
@@ -775,6 +781,15 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     mock.patch.object(package_cache, "validate_package_cache",
                                       return_value=(True, "ok")), \
                     mock.patch("package_notices.generate_package_notices"):
+                # Without the library the build stops by name before Make runs.
+                with mock.patch.dict(os.environ, {"ANDROID_SDL3_LIBDIR": str(root)}), \
+                        self.assertRaises(title_codegen_plan.PackageRouteError) as missing:
+                    title_codegen_plan.build_package(
+                        self.synthetic, manifest_path=manifest_path, game_elf=game_elf,
+                        output_dir=output_dir, game_name="synthetic", make_command="make",
+                        target="android")
+                self.assertEqual(missing.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
+                self.assertIn("ANDROID_SDL3_LIBDIR", str(missing.exception))
                 package = title_codegen_plan.build_package(
                     self.synthetic,
                     manifest_path=manifest_path,

@@ -1479,6 +1479,11 @@ static const char *g_fixture_runtime_extra = "";
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
 static int g_fixture_generated_code_abi_epoch = NK_AOT_GENERATED_CODE_ABI_EPOCH;
+/* The native key's compiler_target, and native components after runtime_source_digest
+   (each with its leading comma, in key order; empty for none), that the next fixture
+   package records (#3967: an Android package names the libSDL3.so it links). */
+static const char *g_fixture_compiler_target = "fixture-target";
+static const char *g_fixture_native_extra = "";
 /* codegen_options the next fixture package writes as this text (any key order),
    with its digest taken over g_fixture_codegen_options_canonical, the form
    canonical_json() in tools/nk_core/package_cache.py hashes. NULL: the usual
@@ -1680,9 +1685,10 @@ static void write_runtime_package_fixture_variant(
     assert(aot_components_length > 0 && (size_t)aot_components_length < sizeof(aot_components_json));
     int native_components_length = snprintf(native_components_json, sizeof(native_components_json),
         "{\"compile_flags\":\"\",\"compiler_identity\":\"gcc-fixture\","
-        "\"compiler_target\":\"fixture-target\",\"generated_code_digest\":\"%064d\","
-        "\"link_flags\":\"\",\"runtime_abi_epoch\":%d,\"runtime_source_digest\":\"%s\"}",
-        0, NK_AOT_RUNTIME_ABI_EPOCH, runtime_source_digest);
+        "\"compiler_target\":\"%s\",\"generated_code_digest\":\"%064d\","
+        "\"link_flags\":\"\",\"runtime_abi_epoch\":%d,\"runtime_source_digest\":\"%s\"%s}",
+        g_fixture_compiler_target, 0, NK_AOT_RUNTIME_ABI_EPOCH, runtime_source_digest,
+        g_fixture_native_extra);
     assert(native_components_length > 0 && (size_t)native_components_length < sizeof(native_components_json));
     int aot_hash_length = snprintf(aot_hash_input, sizeof(aot_hash_input), "%s\n", aot_components_json);
     int native_hash_length = snprintf(native_hash_input, sizeof(native_hash_input), "%s\n", native_components_json);
@@ -16535,6 +16541,79 @@ static void test_package_cache_digest_ignores_key_order(void) {
     printf("[PLAYER_STATE_TEST] package cache digests ignore key order PASS\n");
 }
 
+/* An Android package links the libSDL3.so of the APK it was built for, so its native key
+ * names that library (sdl3_library_sha256, #3967). The validator requires the component
+ * for an Android target, where a package without it predates the key and may link another
+ * SDL3, requires it to be a SHA-256, and refuses it for any other target. */
+static void test_package_cache_android_sdl3_library(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700];
+    char disc_id[MAX_DISC_ID_LEN];
+    NkTitleEntrySnapshot snapshot = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &snapshot));
+    assert(snapshot.entry.primary_disc_id);
+    snprintf(disc_id, sizeof(disc_id), "%s", snapshot.entry.primary_disc_id);
+    nk_title_catalog_snapshot_release(&snapshot);
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%ccache_sdl3_library_probe", cache_root, sep);
+
+    NkGameEntry stock;
+    memset(&stock, 0, sizeof(stock));
+    snprintf(stock.disc_id, sizeof(stock.disc_id), "%s", disc_id);
+    snprintf(stock.title_id, sizeof(stock.title_id), "synthetic-allegrex-v1");
+    snprintf(stock.selected_executable, sizeof(stock.selected_executable), "EBOOT.BIN");
+    NkRuntimePackageInfo info;
+    char reason[1024];
+
+    static const char android[] = "aarch64-unknown-linux-android29";
+    static const char library[] =
+        ",\"sdl3_library_sha256\":\"0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef\"";
+    static const struct {
+        const char *target;
+        const char *native_extra;
+        const char *refusal; /* NULL: the package is valid */
+    } cases[] = {
+        {android, library, NULL},
+        {"aarch64-linux-android", library, NULL},
+        {android, "", "names no sdl3_library_sha256"},
+        {android, ",\"sdl3_library_sha256\":\"0123456789ABCDEF\"", "is not a SHA-256"},
+        {android, ",\"sdl3_library_sha256\":null", "is not a SHA-256"},
+        {"x86_64-w64-mingw32", library, "names sdl3_library_sha256 for a target"},
+        /* A compiler that was missing is no Android target, whatever its name says. */
+        {"aarch64-linux-android29-clang:unavailable", library,
+         "names sdl3_library_sha256 for a target"},
+        {"x86_64-w64-mingw32", "", NULL},
+        {"fixture-target", "", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        remove_runtime_package_fixture(root, disc_id, "synthetic-allegrex-v1");
+        g_fixture_compiler_target = cases[i].target;
+        g_fixture_native_extra = cases[i].native_extra;
+        write_runtime_package_fixture(root, disc_id, "synthetic-allegrex-v1",
+                                      SR_CPUSTATE_ABI_VERSION, "synthetic-allegrex-v1.exe",
+                                      FIXTURE_SHA256, NULL);
+        g_fixture_compiler_target = "fixture-target";
+        g_fixture_native_extra = "";
+        reason[0] = '\0';
+        NkRuntimePackageStatus status = nk_launch_validate_runtime_package(
+            root, &stock, &info, reason, sizeof(reason));
+        bool valid = cases[i].refusal == NULL;
+        if ((status == NK_RUNTIME_PACKAGE_OK) != valid ||
+            (!valid && strstr(reason, cases[i].refusal) == NULL)) {
+            fprintf(stderr, "target %s, native extra '%s': status=%d reason=%s\n",
+                    cases[i].target, cases[i].native_extra, (int)status, reason);
+        }
+        assert((status == NK_RUNTIME_PACKAGE_OK) == valid);
+        if (!valid) {
+            assert(strstr(reason, cases[i].refusal) != NULL);
+            assert(strstr(reason, "rebuild the package") != NULL);
+        }
+    }
+    remove_runtime_package_fixture(root, disc_id, "synthetic-allegrex-v1");
+    printf("[PLAYER_STATE_TEST] package cache Android SDL3 library component PASS\n");
+}
+
 /* On a case-sensitive file system a folder whose name differs from the package
  * folder only in letter case is another folder. A symlinked directory inside
  * the package that leads there is outside the package, so its executable and
@@ -19158,6 +19237,7 @@ int main(int argc, char **argv) {
     test_live_ace_declarations();
     test_acceptance_launch_uses_stock_package(self_executable);
     test_package_cache_digest_ignores_key_order();
+    test_package_cache_android_sdl3_library();
     test_package_case_sibling_is_outside();
     test_play_mode_settings();
     test_play_mode_settings_mapping();
