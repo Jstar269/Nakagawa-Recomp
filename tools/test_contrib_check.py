@@ -539,7 +539,7 @@ class TestClassLevelRouting(unittest.TestCase):
             for name, body in modules.items():
                 (root / "tools" / f"{name}.py").write_text(self.PREAMBLE + dedent(body), encoding="utf-8")
             with mock.patch.object(contrib_check, "ROOT", root):
-                selection = contrib_check.python_test_selection(changed)
+                selection: dict[str, tuple[str, ...] | None] = contrib_check.python_test_selection(changed)
                 self.assertEqual(sorted(selection), contrib_check.python_test_modules(changed),
                                  "class-level routing must select exactly the modules module routing selects")
                 return selection
