@@ -425,6 +425,8 @@ class ShortcutRefusalThroughMainTests(unittest.TestCase):
         status, err, staging, writer, recorder = self._run("--desktop-shortcut", "--start-menu-shortcut")
         self.assertEqual(status, 1)
         self.assertIn("INSTALL_SHORTCUT_OTHER_COPY", err)
+        # A default build says what it always said (#3395 keeps the default's wording).
+        self.assertIn("already starts another copy of Nakagawa (", err)
         staging.assert_not_called()
         writer.assert_not_called()
         recorder.assert_not_called()
@@ -517,26 +519,32 @@ class ShortcutFlagTests(unittest.TestCase):
 
 
 class AppIdentityTests(unittest.TestCase):
-    """#2006: the launcher (src/core/nk_launch.h), the game window (sdl3vk.c, which does not
-    include that header) and the shortcuts this tool writes carry one identity."""
+    """#2006: the launcher, the game window (sdl3vk.c) and the shortcuts this tool writes carry
+    one identity. #3395: all three read it from one place, the defaults block of
+    src/core/nk_platform.h (tools/test_app_identity.py covers a renamed build)."""
 
     @staticmethod
     def _defines(path: Path, prefix: str) -> dict[str, str]:
         text = path.read_text(encoding="utf-8")
         return {name: value for name, value in
-                re.findall(rf'#define {prefix}(\w+) "([^"]*)"', text)}
+                re.findall(rf'#define {prefix}(\w+) (\S+)', text)}
 
     def test_launcher_game_and_shortcuts_share_one_identity(self):
+        shared = self._defines(stage_install.ROOT / "src" / "core" / "nk_platform.h", "NK_APP_")
+        self.assertEqual({name: shared[name] for name in ("USER_MODEL_ID", "DESKTOP_ID")},
+                         {"USER_MODEL_ID": '"Nakagawa.Recomp"', "DESKTOP_ID": '"nakagawa-recomp"'})
+        self.assertIn('#define NK_APP_NAME "Nakagawa Recomp"\n',
+                      (stage_install.ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
         launcher = self._defines(stage_install.ROOT / "src" / "core" / "nk_launch.h", "NK_APP_")
+        self.assertEqual(launcher, {}, "the launcher's header defines no copy")
         game = self._defines(stage_install.ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c",
                              "SDL3VK_APP_")
-        self.assertEqual(launcher, {"USER_MODEL_ID": "Nakagawa.Recomp",
-                                    "DESKTOP_ID": "nakagawa-recomp",
-                                    "NAME": "Nakagawa Recomp"})
-        self.assertEqual(game, launcher, "the game window's copies equal the launcher's")
-        self.assertEqual(stage_install.APP_USER_MODEL_ID, launcher["USER_MODEL_ID"])
-        self.assertEqual(stage_install.APP_DESKTOP_ID, launcher["DESKTOP_ID"])
-        self.assertEqual(stage_install.DESKTOP_ENTRY_NAME, launcher["DESKTOP_ID"] + ".desktop")
+        self.assertEqual(game, {"USER_MODEL_ID": "NK_APP_USER_MODEL_ID", "DESKTOP_ID": "NK_APP_DESKTOP_ID",
+                                "NAME": "NK_APP_NAME"}, "the game window's names are the launcher's macros")
+        self.assertEqual(stage_install.APP_USER_MODEL_ID, "Nakagawa.Recomp")
+        self.assertEqual(stage_install.APP_DESKTOP_ID, "nakagawa-recomp")
+        self.assertEqual(stage_install.DESKTOP_ENTRY_NAME, "nakagawa-recomp.desktop")
+        self.assertEqual(stage_install.SHORTCUT_NAME, "Nakagawa Recomp.lnk")
 
     def test_launcher_sets_the_identity_before_anything_else_in_main(self):
         # The launcher's process takes the shared ID (player_host.c) as main()'s first act after

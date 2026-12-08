@@ -672,8 +672,11 @@ typedef enum {
     PLAYER_ERROR_RETRY_DELETE_KEPT,   /* "Delete kept copy": delete what the import of the
                                          program subject_disc_id kept after it left the
                                          library (player_app_delete_kept_homebrew) */
-    PLAYER_ERROR_RETRY_WITHOUT_PACK   /* "Play without the pack": launch subject_disc_id once with
+    PLAYER_ERROR_RETRY_WITHOUT_PACK,  /* "Play without the pack": launch subject_disc_id once with
                                          its texture pack left out; the stored choice is kept */
+    PLAYER_ERROR_RETRY_WITHOUT_SAVES  /* "Start without these saves" (#2744): launch
+                                         subject_disc_id again, leaving the old save folders the
+                                         card names (leave_out_saves) out of the first move */
 } PlayerErrorRetry;
 
 typedef struct {
@@ -709,6 +712,9 @@ typedef struct {
     bool about_launch;
     char launch_package[96];  /* the report's Package line: "ready, identity <12 hex>" */
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
+    /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
+       these saves"; "" for any other card. Folder names only, never a path. */
+    char leave_out_saves[1024];
 } ErrorState;
 
 typedef enum {
@@ -1248,6 +1254,21 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
+       request_launch and taken by that launch alone, like launch_without_pack: the game's key
+       and the old folders the user chose to leave out of the first move, one per line. */
+    char launch_leave_out_key[PLAYER_DISC_ID_KEY_LEN];
+    char launch_leave_out_saves[1024];
+    /* The player's version, recorded in the shared stick's layout record when a launch writes
+       it first (set by the event loop at start). */
+    char player_version[32];
+    /* The first move of the old save folders to the shared stick, while a launch runs it
+       (#2744): the start card shows the groups copied of all, and Cancel asks the launch to
+       stop after the group it copies (the event loop passes the request on). */
+    bool stick_move_active;
+    size_t stick_move_done;
+    size_t stick_move_total;
+    bool stick_move_cancel_requested;
     /* The pack of the title whose Enhanced page is open, read when the page opens or the pack
        changes (player_app_title_pack_info), so the page never scans a folder each frame. */
     char texpack_page_key[PLAYER_DISC_ID_KEY_LEN];
@@ -1357,6 +1378,11 @@ struct PlayerApp {
      * file handed to the program, by its file name only), for the whole run, or an empty string
      * (player_cli_notice in main.c). Shown on the Library screen with the notices above. */
     char cli_notice[640];
+    /* After a start that finished the first move to the shared stick (#2744): the saves two
+     * old folders held with different bytes, which copy is on the stick and where the other
+     * is kept, as the library shows it once. */
+    char kept_copies_notice[1024];
+    bool kept_copies_notice_visible; /* the library has shown it; leaving it clears it */
 
     /* Window & layout metrics */
     int window_width;
@@ -1556,16 +1582,25 @@ bool player_app_logs_dir(char *out, size_t out_size);
 /* Removes the title from the library and deletes what the plan lists; the
  * saves and the disc copy only when `also` names them (PLAYER_REMOVE_ALSO_*).
  * Every folder is checked again just before it goes. On failure the library
- * entry stays and error says what was left; the rest may already be deleted. */
+ * entry stays and error says what was left; the rest may already be deleted.
+ * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
+ * first and only its own are deleted, under the stick lock; the old per-game folder stays.
+ * On success error (and library_notice) then says how many of the stick's units stayed: the
+ * game's shared ones and those no game claims. While the first move runs, or with a layout
+ * record that cannot be used, a removal with the saves is refused and nothing changes. */
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size);
 
 /* ---- Saves: back up, restore, add a save (#1883) ----
  *
- * A title's saves are its Memory Stick folder, <saves>/<disc ID> (NK_PATH_SAVES): the folder
- * a package launch hands the runtime as SR_MEMSTICK (nk_launch.c) and the one Open save
- * folder shows. PSP/SAVEDATA in it holds the saves and game-data installs, and the game may
- * write anywhere else under it, so the whole folder is one backup. A backup is a store-only
+ * Every game's saves are on one shared Memory Stick, <saves>/Memory Stick (NK_PATH_SAVES,
+ * #2744): the folder a package launch with no SR_MEMSTICK hands the runtime as SR_MEMSTICK
+ * (nk_launch.c), once the first move has made it READY. A title's saves there are its units on
+ * the stick, as nk_memstick_read_game_units gives them, and the Saves page works on those
+ * (PlayerSavesPlace below). When the saves folder has
+ * no layout record, and while the first move runs, a title's saves are still its old Memory
+ * Stick folder, <saves>/<disc ID> (player_app_save_folder), and the whole folder is one backup.
+ * A backup is a store-only
  * ZIP (src/core/nk_zip.h) in <user data>/titles/<disc ID>/save-backups, a folder Remove from
  * library and a disc-copy removal leave alone; its name is
  * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove][-n].zip".
@@ -1592,20 +1627,77 @@ typedef enum {
     PLAYER_SAVES_DONE = 0,
     PLAYER_SAVES_NOTHING,   /* there are no saves to back up */
     PLAYER_SAVES_EXISTS,    /* Add a save: a save of that name is there; ask before replacing */
-    PLAYER_SAVES_FAILED     /* error says what, in plain words */
+    PLAYER_SAVES_FAILED,    /* error says what, in plain words */
+    /* Add a save on the shared stick: the save's name begins with none of the game's names, so
+       it may be another game's save; ask before adding it */
+    PLAYER_SAVES_ASK_NAME
 } PlayerSavesResult;
+
+/* Where the Saves page works (#2744), by the layout record of the saves folder
+ * (nk_memstick_layout.h):
+ * - OLD_FOLDER: there is no record. Every action works on <saves>/<slot>, as before.
+ * - MOVING: the first move to the shared stick is under way. Back up and Open save folder work
+ *   on the old folder; Restore, Add a save and Remove with saves refuse with SAVES_NOT_MOVED,
+ *   since a write there would change a folder the move has planned to copy.
+ * - SHARED_STICK: the stick is READY. The actions work on the game's units on it, as
+ *   nk_memstick_read_game_units classifies them (its own and shared units; an unclaimed unit is
+ *   no game's), and every write holds the stick lock (<saves>/.nakagawa-stick.lock) taken with
+ *   no wait: a held lock refuses at once with STICK_IN_USE.
+ *   - Back up zips the game's units, named relative to the stick, in the same folder and with
+ *     the same names as before.
+ *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
+ *     too), one at a time through a staged copy outside the stick. A unit it replaces moves
+ *     whole to Kept copies/<disc ID>-restore-<stamp>/; another game's unit and a shared one are
+ *     not written, and are named.
+ *   - Add a save copies into the stick's PSP/SAVEDATA, asks first (ASK_NAME) for a name that
+ *     begins with none of the game's names, refuses another game's or a shared save of that
+ *     name, and moves the save it replaces to Kept copies/<disc ID>-add-<stamp>/.
+ *   - Open save folder opens the stick's PSP/SAVEDATA.
+ *   - Remove from library with saves backs up the game's units, then deletes only its own.
+ *   The old per-game folders are only read in this state: nothing here changes or deletes one.
+ * - REFUSED: the record is newer, damaged or unreadable. Every action refuses with the record's
+ *   code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED, SAVES_LAYOUT_IO). */
+typedef enum {
+    PLAYER_SAVES_OLD_FOLDER = 0,
+    PLAYER_SAVES_MOVING,
+    PLAYER_SAVES_SHARED_STICK,
+    PLAYER_SAVES_REFUSED
+} PlayerSavesPlace;
+
+/* One unit of a game on the shared stick, for the Saves card. */
+typedef struct {
+    char path[NK_MAX_PATH];  /* relative to the stick, with '/': "PSP/SAVEDATA/ULUS99999DATA00" */
+    uint64_t bytes;
+    bool shared;             /* another library game claims it too */
+} PlayerSaveUnit;
+
+typedef struct {
+    PlayerSavesPlace place;
+    size_t unit_count;       /* the game's units, its own and shared */
+    size_t shared_count;     /* of them, the shared ones */
+    uint64_t bytes;          /* the size of all of them */
+    uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
+    size_t unclaimed_count;  /* units on the stick no library game claims */
+    char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
+} PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* Test seam (player-state test build only): called in player_app_monitor_game_session
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */
 extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
+/* Test seam: the first move's step callback of a start whose caller sets none (a start
+   through player_app_launch_game), so a test can change an old folder during the copy. */
+extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
 /* Test seam (player-state test build only): the nth rename the saves code makes from now
    fails, as a rename refused by the system would; 0 turns it off. */
 void player_saves_test_fail_rename(unsigned nth);
+/* The same, but the nth rename and every one after it fail, as a crash at that point would
+   leave the folders. */
+void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
@@ -1617,9 +1709,35 @@ struct NkKeystore;
    the executable is decrypted with never holds those two. False with a reason in error. */
 bool player_disc_keys_load(struct NkKeystore *keys, bool module, char *error, size_t error_size);
 
-/* The title's Memory Stick folder (not created): <saves>/<disc ID>, or the title ID or
- * "unidentified" for a record without one, as nk_launch.c chooses. */
+/* The title's old Memory Stick folder (not created): <saves>/<disc ID>, or the title ID or
+ * "unidentified" for a record without one, as nk_launch.c chooses. The Saves page works on it
+ * when the saves folder has no layout record (PLAYER_SAVES_OLD_FOLDER), and while the first move
+ * runs; Bring In reads it on a READY stick. */
 bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size);
+/* Where the Saves page works now (PlayerSavesPlace above). For REFUSED, *code (when given) is
+   the record's code; otherwise NULL. */
+PlayerSavesPlace player_app_saves_place(const char **code);
+/* The shared stick's PSP/SAVEDATA folder (not created). False when the saves folder cannot be
+   named. */
+bool player_app_shared_save_folder(char *out, size_t out_size);
+/* The folder Open save folder shows for the title, made when it is missing: the old folder
+   (while the first move runs, only one that exists), or the shared stick's PSP/SAVEDATA, made
+   under the stick lock. False with a plain sentence in error, which names the code
+   (SAVES_NOT_MOVED, STICK_IN_USE, a SAVES_LAYOUT_* code). */
+bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char *out,
+                                      size_t out_size, char *error, size_t error_size);
+/* The title's units on a READY shared stick, in stick order: up to `cap` in out, and what they
+   are in *summary (its place is set in every state; the counts only on the shared stick, and
+   problem names a reader's refusal). Only reads. Returns the number written to out. */
+size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
+                                  size_t cap, PlayerSaveUnitSummary *summary);
+/* The title's kept copies from the first move on a READY shared stick: each save of the
+   title's old folder (its disc ID or title ID) that another old folder also held with
+   different bytes, whose other copy is on the stick. Each is named relative to the saves
+   folder, with '/': "Kept copies/ULUS10001/PSP/SAVEDATA/COMMON01". Up to `cap` in out, in
+   plan order, and only those still there; *total counts all of them. Only reads. */
+size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
+                                   char (*out)[NK_MAX_PATH], size_t cap, size_t *total);
 /* The title's backup folder (not created). False without a disc ID that names a folder. */
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size);
 /* Why the title's saves can't be changed now, or NULL: a disc ID that can't name a folder,
@@ -1632,9 +1750,9 @@ NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_ind
                                               const NkMemstickPlanUnit *offer);
 /* The current local time as a backup stamp, YYYYMMDD-HHMMSS. */
 void player_app_save_stamp_now(char *out, size_t out_size);
-/* Writes a backup of the title's save folder, named with `stamp`, and reads it back whole
- * before keeping it. NOTHING when the folder is missing or empty. out_path gets the new
- * file's path. */
+/* Writes a backup of the title's save folder (on the shared stick, its units), named with
+ * `stamp`, and reads it back whole before keeping it. NOTHING when the folder is missing or
+ * empty, or the game has no units on the stick. out_path gets the new file's path. */
 PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const char *stamp,
                                            PlayerSaveBackupKind kind, char *out_path,
                                            size_t out_path_size, char *error,
@@ -1649,7 +1767,11 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
  * in `kept`, empty when there were no saves) and the new one put in its place. Any failure
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
  * puts the old folder back. A swap that cannot be confirmed on the disk afterwards still returns
- * DONE (the saves are restored, and the old ones kept), with `error` saying so. */
+ * DONE (the saves are restored, and the old ones kept), with `error` saying so.
+ * On the shared stick the archive's units are written one by one instead (PlayerSavesPlace),
+ * `kept` gets the Kept copies folder of the units it replaced (empty when none), and on DONE
+ * `error` names the units it did not write because they are another game's or shared. A unit
+ * whose write fails part way is put back; the units written before it stay restored. */
 PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
                                            const char *backup_path, const char *stamp,
                                            char *kept, size_t kept_size, char *error,
@@ -1657,10 +1779,14 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
 /* Copies the save folder the user picked (a SAVEDATA/<ID> folder holding PARAM.SFO) into the
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
- * the save's folder name. On DONE, error may hold a note about something left behind. */
+ * the save's folder name. On DONE, error may hold a note about something left behind.
+ * On the shared stick a name that begins with none of the game's names returns ASK_NAME, and
+ * nothing changes, unless `other_name` is true (the user said yes); a save of that name that is
+ * another game's or shared is refused (FAILED); the save it replaces moves to Kept copies. */
 PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char *picked_folder,
-                                      bool replace, const char *stamp, char *added,
-                                      size_t added_size, char *error, size_t error_size);
+                                      bool replace, bool other_name, const char *stamp,
+                                      char *added, size_t added_size, char *error,
+                                      size_t error_size);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
@@ -1711,6 +1837,12 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
+/* The Library screen's one notice line into out: the content import notice, the data folder
+   notice, the library file's notice, the drop summary, what the command line had that was
+   ignored (cli_notice) and the first move's kept copies (#2744), in that order, each one that
+   is set, joined by a space.
+   Empty when none is set; a notice that does not fit whole is cut at the end of out. */
+void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
 bool player_path_looks_like_disc_image(const char *path);
 
@@ -2383,6 +2515,23 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
                                               bool handoff_attempted,
                                               bool child_window_ready);
 
+/* How the launcher's loop runs one pass (#3740): whether it draws, and the longest it waits
+ * for an event before the next pass. A launcher no one can see (minimised, hidden or covered)
+ * draws nothing. One that is seen but not focused while a game runs still draws, so a notice
+ * about the game (a stall, its end) shows, but no more often than its wakes. Both wait at least
+ * PLAYER_LAUNCHER_AWAY_WAIT_MS, so neither keeps a CPU core and the GPU busy at the UI's 30 to
+ * 60 frames a second; input and worker events still wake the loop at once. A run with no
+ * interactive window (a screenshot, a UI test) keeps its pace. ui_wait_ms is the wait the UI's
+ * motion asks for. Pure, so the rule is tested without SDL. */
+#define PLAYER_LAUNCHER_AWAY_WAIT_MS 250u
+typedef struct {
+    bool draw;
+    uint32_t wait_ms;
+} PlayerLauncherPace;
+PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_seen,
+                                        bool window_focused, bool game_running,
+                                        uint32_t ui_wait_ms);
+
 /* The boot-event marker pathname the next interactive launch will use, without
  * consuming the sequence. Pure naming so tests can build a filesystem seam at
  * the exact path production will choose instead of assuming a sequence. */
@@ -2481,6 +2630,13 @@ typedef struct {
     char data_root_reason[1024];
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
+    /* The shared stick's first move (#2744): the player's version for the layout record, the
+       folders "Start without these saves" leaves out, and the step the worker calls between
+       groups (progress, and false to cancel). Copied into the session before it starts. */
+    char stick_written_by[64];
+    char stick_leave_out[1024];
+    bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
+    void *stick_move_context;
     NkLaunchSession session;
 } PlayerLaunchWork;
 

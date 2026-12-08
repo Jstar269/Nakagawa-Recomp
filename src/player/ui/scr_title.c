@@ -58,6 +58,8 @@
 #define TITLE_ID_START_NAME TITLE_ID(0x00003Au)
 #define TITLE_ID_START_TEXT TITLE_ID(0x00003Bu)
 #define TITLE_ID_START_BAR TITLE_ID(0x00003Cu)
+#define TITLE_ID_MOVE_PROGRESS TITLE_ID(0x000090u)
+#define TITLE_ID_MOVE_CANCEL TITLE_ID(0x000091u)
 #define TITLE_ID_ACHIEVEMENTS TITLE_ID(0x000080u)
 #define TITLE_ID_ACHIEVEMENTS_HEAD TITLE_ID(0x000081u)
 #define TITLE_ID_ACHIEVEMENTS_STATUS TITLE_ID(0x000082u)
@@ -928,15 +930,45 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             2.0f * NK_UI_SPACE_5;
                 char line[320];
                 NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_HEADING, theme->paper);
-                (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_STARTING_FORMAT),
-                               safe_text(title->title, NK_UI_STR(TITLE_GAME_FALLBACK)));
-                nk_ui_text(ui, TITLE_ID_START_NAME,
-                           nk_ui_text_clamp(ui, line, &name, bar, 1), &name);
-                nk_ui_text_role(ui, TITLE_ID_START_TEXT,
-                                NK_UI_STR(TITLE_STARTING_DETAIL),
-                                NK_UI_TYPE_BODY_S, theme->muted);
-                nk_ui_progress_bar(ui, TITLE_ID_START_BAR, bar > 40.0f ? bar : 40.0f,
-                                   -1.0f, model->now_s);
+                if (title->saves_move_active) {
+                    /* The first start after the update moves the old save folders to the
+                       shared Memory Stick first (#2744): how far it is, and Cancel. */
+                    float fraction = title->saves_move_total
+                        ? (float)title->saves_move_done / (float)title->saves_move_total : -1.0f;
+                    nk_ui_text(ui, TITLE_ID_START_NAME,
+                               nk_ui_text_clamp(ui, NK_UI_STR(TITLE_SAVES_MOVE_HEADING), &name,
+                                                bar, 1), &name);
+                    if (title->saves_move_total) {
+                        (void)snprintf(line, sizeof(line),
+                                       NK_UI_STR(TITLE_SAVES_MOVE_PROGRESS_FORMAT),
+                                       title->saves_move_done, title->saves_move_total);
+                        nk_ui_text_role(ui, TITLE_ID_MOVE_PROGRESS, nk_ui_frame_text(ui, line),
+                                        NK_UI_TYPE_BODY_S, theme->paper);
+                    }
+                    nk_ui_text_role(ui, TITLE_ID_START_TEXT,
+                                    title->saves_move_cancelling
+                                        ? NK_UI_STR(TITLE_SAVES_MOVE_CANCELLING)
+                                        : NK_UI_STR(TITLE_SAVES_MOVE_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->muted);
+                    nk_ui_progress_bar(ui, TITLE_ID_START_BAR, bar > 40.0f ? bar : 40.0f,
+                                       fraction, model->now_s);
+                    if (!title->saves_move_cancelling &&
+                        nk_ui_button(ui, TITLE_ID_MOVE_CANCEL, NK_UI_STR(TITLE_SAVES_MOVE_CANCEL),
+                                     0u)) {
+                        result = action(PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                } else {
+                    (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_STARTING_FORMAT),
+                                   safe_text(title->title, NK_UI_STR(TITLE_GAME_FALLBACK)));
+                    nk_ui_text(ui, TITLE_ID_START_NAME,
+                               nk_ui_text_clamp(ui, line, &name, bar, 1), &name);
+                    nk_ui_text_role(ui, TITLE_ID_START_TEXT,
+                                    NK_UI_STR(TITLE_STARTING_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->muted);
+                    nk_ui_progress_bar(ui, TITLE_ID_START_BAR, bar > 40.0f ? bar : 40.0f,
+                                       -1.0f, model->now_s);
+                }
                 nk_ui_end_container(ui);
             }
             /* The player tier, then what to expect in plain words and any

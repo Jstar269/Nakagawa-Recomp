@@ -593,7 +593,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                      "void gui_pause_leave(void) {",
                      "static void gui_quit_request(void) {",
                      "static SrPauseFrame gui_pause_quit(void) {",
-                     "int gui_stop_requested(void) {"):
+                     "int gui_stop_requested(void) {",
+                     "static void gui_renderer_lost_check(void) {"):
             body = _function_body(gui, head)
             code = [line.split("//", 1)[0] for line in body.splitlines()
                     if not line.lstrip().startswith("*")]
@@ -602,9 +603,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
             self.assertEqual(exits, [], f"{head} ends the process from inside the presenter")
         self.assertNotIn("gui_window_closed_exit", gui)
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
-        # frame (poll, present) and leave (poll), its Quit to library (#1159), and the pause's
-        # own quit helper.
+        # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
+        # quit helper, and the named stop of a renderer that turned terminal (#3741).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
+                 "GUI_RENDERER_LOST_BOUNDARY);\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
@@ -626,6 +628,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
         present = _function_body(gui, "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {")
         self.assertLess(present.index("if (s_quit_requested) {"), present.index("present_slot_due()"),
                         "a frame is presented after a quit request")
+        # A renderer that turns terminal is a named stop (#3741) on both presents: every flip ends
+        # in gui_present_end, which the selftest drives, and Ace's held frame checks after its own.
+        self.assertIn("gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));",
+                      present)
+        end = _function_body(gui, "static void gui_present_end(int accepted, int display_busy) {")
+        self.assertIn("gui_renderer_lost_check();", end)
+        held = _function_body(gui, "void gui_ace_vblank(uint32_t vcount) {")
+        self.assertIn("if (result == 0) gui_quit_request();\n    gui_renderer_lost_check();", held)
 
         shutdown = _function_body(gui, "void gui_shutdown(void) {")
         self.assertLess(shutdown.index("sr_perf_shutdown();"), shutdown.index("gui_release_presenter();"),

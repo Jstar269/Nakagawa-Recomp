@@ -15,6 +15,50 @@ else()
     add_compile_options(-Wall -Wextra -Werror)
 endif()
 
+# Application identity (#3395; docs/FORKING.md, "Give your build its own name"), as in the
+# Makefile: APP_NAME (the display name) and APP_ID (the application ID, such as Example.Port)
+# rename the build, so it installs and runs beside a Nakagawa Recomp install. With neither set
+# nothing here runs or adds a definition. tools/build_profile.py validates the two and derives
+# every definition; the defaults are the block in src/core/nk_platform.h.
+set(APP_NAME "" CACHE STRING "A renamed build's display name; empty for Nakagawa Recomp. Set APP_ID too.")
+set(APP_ID "" CACHE STRING
+    "A renamed build's application ID, such as Example.Port; empty for Nakagawa Recomp. Set APP_NAME too.")
+set(NK_APP_IDENTITY_ENV "")
+if(NOT "${APP_NAME}${APP_ID}" STREQUAL "")
+    if("${APP_NAME}${APP_ID}" MATCHES "[^A-Za-z0-9 ._+-]")
+        message(FATAL_ERROR "APP_IDENTITY_INVALID_CHARACTER: APP_NAME may hold ASCII letters, digits, "
+            "single spaces and . _ + - only, and APP_ID letters, digits and dots: "
+            "APP_NAME='${APP_NAME}' APP_ID='${APP_ID}'")
+    endif()
+    if(ANDROID)
+        message(FATAL_ERROR "APP_IDENTITY_UNSUPPORTED_TARGET: an Android build takes its identity from "
+            "the Gradle project (applicationId), which APP_NAME and APP_ID do not change")
+    endif()
+    find_package(Python3 COMPONENTS Interpreter)
+    if(NOT Python3_FOUND)
+        message(FATAL_ERROR "APP_IDENTITY_UNRESOLVED: tools/build_profile.py checks APP_NAME and APP_ID, "
+            "and no Python 3 interpreter was found; a renamed build is never built with Nakagawa "
+            "Recomp's identity instead")
+    endif()
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_profile.py"
+                app-identity --format cmake --name "${APP_NAME}" --id "${APP_ID}"
+        OUTPUT_VARIABLE NK_APP_IDENTITY_DEFINITIONS
+        ERROR_VARIABLE NK_APP_IDENTITY_ERROR
+        RESULT_VARIABLE NK_APP_IDENTITY_RESULT
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE
+    )
+    if(NOT NK_APP_IDENTITY_RESULT EQUAL 0)
+        message(FATAL_ERROR "${NK_APP_IDENTITY_ERROR}")
+    endif()
+    # Empty when the two are the upstream's own values: that is the default build.
+    if(NOT "${NK_APP_IDENTITY_DEFINITIONS}" STREQUAL "")
+        add_compile_definitions(${NK_APP_IDENTITY_DEFINITIONS})
+        # What the Python tools a build step runs read the same two values from.
+        set(NK_APP_IDENTITY_ENV "${CMAKE_COMMAND}" -E env "NK_APP_NAME=${APP_NAME}" "NK_APP_ID=${APP_ID}")
+    endif()
+endif()
+
 # -----------------------------------------------------------------------------
 # Core Recompilation & Platform Library
 # -----------------------------------------------------------------------------
@@ -310,11 +354,16 @@ add_executable(test_player_state
     src/player/iso_reader.c
     src/player/package_builder.c
     src/player/setup_staging.c
-    # Compile this test's own copies of the core files with white-box seams, as the
-    # Makefile's PLAYER_STATE_TEST_BIN_CMD does. The static nakagawa_core then supplies
-    # the remaining files without test seams.
+    # The white-box seams (subtest 19b, the member-path and whole-backup tests, the platform
+    # that cannot hand the stick lock to the title, a set-aside stopped part way, the font
+    # manifest failure) are compiled into this test's own copies of the five core files that
+    # hold them, as the Makefile's PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here
+    # first, so the static nakagawa_core never contributes its seam-free copies of these five
+    # objects.
     src/core/nk_title_manifest.c
     src/core/nk_zip.c
+    src/core/nk_launch.c
+    src/core/nk_memstick_layout.c
     src/core/nk_font.c
 )
 target_include_directories(test_player_state PRIVATE
@@ -891,12 +940,12 @@ if(BUILD_PLAYER)
     endif()
 
     if(NOT SDL3_FOUND AND NK_BOOTSTRAP_SDL3)
-        message(STATUS "System SDL3 not found; bootstrapping pinned official release SDL3 3.4.20")
+        message(STATUS "System SDL3 not found; bootstrapping pinned official release SDL3 3.4.22")
         include(FetchContent)
         FetchContent_Declare(
             SDL3
-            URL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz"
-            URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
+            URL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz"
+            URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
         )
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -1114,9 +1163,10 @@ if(BUILD_PLAYER)
             set(NK_PLAYER_RC "${CMAKE_CURRENT_BINARY_DIR}/nakagawa_icon.rc")
             add_custom_command(
                 OUTPUT "${NK_PLAYER_RC}"
-                COMMAND "${Python3_EXECUTABLE}" tools/make_app_icon.py
+                COMMAND ${NK_APP_IDENTITY_ENV} "${Python3_EXECUTABLE}" tools/make_app_icon.py
                         --version-rc "${NK_PLAYER_RC}" --original-filename nakagawa_player.exe --player
-                DEPENDS tools/make_app_icon.py src/player/ui/player_ui_nk.h
+                DEPENDS tools/make_app_icon.py tools/build_profile.py src/core/nk_platform.h
+                        src/player/ui/player_ui_nk.h
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 VERBATIM
             )
@@ -1274,6 +1324,7 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_input_profile.c
     src/core/nk_font.c
     src/core/nk_json.c
+    src/core/nk_memstick_layout.c
     src/core/nk_platform_posix.c
     src/core/nk_shared_helpers.c
 )

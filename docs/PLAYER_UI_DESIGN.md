@@ -606,6 +606,26 @@ An interrupted copy can be confirmed again. Bring In leaves the older player's f
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
+On a ready shared stick the other actions work on the title's saves there, the units the
+ownership reader gives it (its own and the ones it shares with another game). Under the
+buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
+size and "shared with another game" when it is, then "and *n* more", and a `muted` line
+counts the saves that belong to no game in the library. BACK UP SAVES archives only the
+title's units, named as on the stick. RESTORE writes the backup's saves that are the
+title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+`Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
+another game uses them or they are shared. ADD A SAVE puts the save in the stick's
+`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+start with this game's ID, so it may be another game's save. Add it to the shared Memory
+Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
+or a shared one of that name is refused by name, and a save of the game's that it
+replaces goes to Kept copies. OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
+with saves deletes only the title's own units and says how many shared and unclaimed
+saves stayed. Each of these writes holds the stick lock and stops at once with
+`STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
+(`MOVING`), BACK UP SAVES and OPEN SAVE FOLDER use the old folder and the rest stop with
+`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
+
 ### Add to Steam (built)
 
 ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). It finds Steam and its accounts on

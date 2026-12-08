@@ -188,7 +188,9 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
 /* Saves (#1883): what the title's saves are, Back up saves, Add a save and Open
    save folder, the backups a page at a time with a Restore on each, and the
    question Restore and a replacing Add ask first, which holds the card until it
-   is answered (Cancel holds its focus). A game that runs keeps every change off. */
+   is answered (Cancel holds its focus). A game that runs keeps every change off.
+   On a READY shared stick (#2744) it lists the game's saves there and asks before
+   adding a save whose name is not the game's. */
 PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
@@ -249,6 +251,12 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                            safe_text(model->bring_in_name, ""));
             confirm = NK_UI_STR(REMOVE_SAVES_BRING_IN);
             note = model->bring_in_note;
+            style = NK_UI_BUTTON_PRIMARY;
+        } else if (model->ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_OTHER_NAME_FORMAT),
+                           safe_text(model->ask_name, NK_UI_STR(REMOVE_SAVES_OTHER_NAME_FALLBACK)));
+            confirm = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_ADD);
+            note = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
         } else {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_REPLACE_FORMAT),
@@ -318,6 +326,47 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     }
     if (model->bring_in_problem != NULL && model->bring_in_problem[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_DETAILS, model->bring_in_problem, NK_UI_TYPE_BODY_S, theme->warning);
+    }
+    /* A READY shared stick: the game's saves there, then how many belong to no game. */
+    if (model->units != NULL) {
+        size_t units = model->unit_count < PLAYER_UI_SAVES_UNIT_CAP ? model->unit_count
+                                                                    : PLAYER_UI_SAVES_UNIT_CAP;
+        for (size_t i = 0u; i < units; ++i) {
+            nk_ui_text_role(ui, FLOW_ID_LOG + (NkUiId)i, safe_text(model->units[i], ""),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+        }
+        if (model->units_more > 0u) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_UNITS_MORE_FORMAT),
+                           (unsigned long)model->units_more);
+            nk_ui_text_role(ui, FLOW_ID_LOG + (NkUiId)PLAYER_UI_SAVES_UNIT_CAP,
+                            nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->muted);
+        }
+    }
+    /* The game's kept copies from the first move, under a short heading. */
+    if (model->kept != NULL && model->kept_count + model->kept_more > 0u) {
+        size_t kept = model->kept_count < PLAYER_UI_SAVES_UNIT_CAP ? model->kept_count
+                                                                   : PLAYER_UI_SAVES_UNIT_CAP;
+        const NkUiId first = FLOW_ID_LOG + (NkUiId)PLAYER_UI_SAVES_UNIT_CAP + 1u;
+        nk_ui_text_role(ui, first, NK_UI_STR(REMOVE_SAVES_KEPT_HEADING), NK_UI_TYPE_LABEL_S,
+                        theme->muted);
+        for (size_t i = 0u; i < kept; ++i) {
+            nk_ui_text_role(ui, first + 1u + (NkUiId)i, safe_text(model->kept[i], ""),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+        }
+        if (model->kept_more > 0u) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_UNITS_MORE_FORMAT),
+                           (unsigned long)model->kept_more);
+            nk_ui_text_role(ui, first + 1u + (NkUiId)PLAYER_UI_SAVES_UNIT_CAP,
+                            nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->muted);
+        }
+    }
+    if (model->units_note != NULL && model->units_note[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, model->units_note, NK_UI_TYPE_BODY_S,
+                        theme->muted);
+    }
+    if (model->units_problem != NULL && model->units_problem[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u, model->units_problem, NK_UI_TYPE_BODY_S,
+                        theme->warning);
     }
     if (model->status != NULL && model->status[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,

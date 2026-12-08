@@ -285,6 +285,18 @@ struct PlayerUiNk {
     size_t saves_ask_row;
     char saves_ask_path[NK_MAX_PATH];   /* the folder a replacing Add a save copies */
     char saves_ask_name[72];
+    bool saves_ask_other_name;          /* the save's foreign name was confirmed (#2744) */
+    PlayerSavesPlace saves_place;
+    char saves_unit_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH + 64];
+    const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
+    size_t saves_unit_count;
+    size_t saves_units_more;
+    char saves_units_note[160];
+    char saves_units_problem[256];
+    char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
+    const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
+    size_t saves_kept_count;
+    size_t saves_kept_more;
     NkMemstickPlanUnit saves_bring_in;
     char saves_bring_in_problem[160];
     char saves_status[NK_MAX_PATH + 200];
@@ -331,8 +343,10 @@ struct PlayerUiNk {
     bool rebuild_focus_pending;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* Combined import, data folder, library, drop and ignored command line notices. */
-    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 5u];
+    /* the content import notice, the data folder notice, the library file's notice, the drop
+       summary, what the command line had that was ignored (player_cli_notice) and the first
+       move's kept copies, together */
+    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 7u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -2681,11 +2695,65 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     };
     char folder[NK_MAX_PATH];
     uint64_t bytes = 0u;
+    PlayerSaveUnit units[PLAYER_UI_SAVES_UNIT_CAP];
+    PlayerSaveUnitSummary summary;
+    size_t listed;
     player->saves_has = false;
     player->saves_bytes = 0u;
-    if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
-        !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
-        bytes > 0u) {
+    player->saves_unit_count = 0u;
+    player->saves_units_more = 0u;
+    player->saves_units_note[0] = '\0';
+    player->saves_units_problem[0] = '\0';
+    player->saves_kept_count = 0u;
+    player->saves_kept_more = 0u;
+    /* A READY shared stick (#2744): the game's saves are its units there. */
+    listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
+    player->saves_place = summary.place;
+    if (summary.place == PLAYER_SAVES_SHARED_STICK) {
+        for (size_t i = 0u; i < listed; ++i) {
+            char size[24];
+            player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
+            char *text = player->saves_unit_text[i];
+            size_t cap = sizeof(player->saves_unit_text[i]);
+            int written = snprintf(text, cap, NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path,
+                                   size, units[i].shared ? NK_UI_STR(REMOVE_SAVES_UNIT_SHARED) : "");
+            /* A stick path longer than the row is cut, and says so with "...". */
+            if (written < 0) {
+                text[0] = '\0';
+            } else if ((size_t)written >= cap && cap > 4u) {
+                memcpy(text + cap - 4u, "...", 4u);
+            }
+            player->saves_units[i] = player->saves_unit_text[i];
+        }
+        player->saves_unit_count = listed;
+        player->saves_units_more = summary.unit_count > listed ? summary.unit_count - listed : 0u;
+        if (summary.unclaimed_count > 0u) {
+            (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
+                           NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT),
+                           (unsigned long)summary.unclaimed_count);
+        }
+        if (summary.problem[0] != '\0') {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        }
+        if (summary.unit_count > 0u) {
+            player->saves_has = true;
+            player->saves_bytes = summary.bytes;
+        }
+        /* The game's kept copies from the first move, under their own heading. */
+        size_t kept_total = 0u;
+        player->saves_kept_count = player_app_list_kept_copies(
+            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &kept_total);
+        for (size_t i = 0u; i < player->saves_kept_count; ++i)
+            player->saves_kept[i] = player->saves_kept_text[i];
+        player->saves_kept_more = kept_total > player->saves_kept_count
+            ? kept_total - player->saves_kept_count : 0u;
+    } else if (summary.place == PLAYER_SAVES_REFUSED) {
+        (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                       NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
+               !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
+               bytes > 0u) {
         player->saves_has = true;
         player->saves_bytes = bytes;
     }
@@ -3008,34 +3076,41 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 }
 
 /* Add a save with the folder picked: a save of that name already there asks
-   before it is replaced. */
+   before it is replaced, and on a READY shared stick a name that is not the
+   game's asks before it is added (#2744). */
 static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
-                                const char *picked, bool replace) {
+                                const char *picked, bool replace, bool other_name) {
     char stamp[24];
     char added[72];
     char error[NK_MAX_PATH + 160];
     char text[sizeof(player->saves_status)];
     PlayerSavesResult result;
+    bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
     added[0] = '\0';
     error[0] = '\0';
     player_app_save_stamp_now(stamp, sizeof(stamp));
-    result = player_app_add_save(app, index, picked, replace, stamp, added, sizeof(added), error,
-                                 sizeof(error));
-    if (result == PLAYER_SAVES_EXISTS) {
+    result = player_app_add_save(app, index, picked, replace, other_name, stamp, added,
+                                 sizeof(added), error, sizeof(error));
+    if (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME) {
         (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", picked);
         (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s", added);
-        player->saves_ask = PLAYER_UI_SAVES_ASK_REPLACE;
+        player->saves_ask_other_name = other_name;
+        player->saves_ask = result == PLAYER_SAVES_EXISTS ? PLAYER_UI_SAVES_ASK_REPLACE
+                                                          : PLAYER_UI_SAVES_ASK_OTHER_NAME;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
         return;
     }
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player->saves_ask_other_name = false;
     player->saves_focus = PLAYER_UI_ID_SAVES_ADD;
     if (result == PLAYER_SAVES_DONE) {
         player->saves_first = 0u;
         player_ui_saves_reload(player, app, index);
         (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
                        replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED) : NK_UI_STR(ADAPTER_SAVES_ADDED), added,
-                       replace ? NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP) : "",
+                       !replace ? ""
+                       : on_stick ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
+                                  : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP),
                        error[0] != '\0' ? " " : "");
         if (error[0] != '\0') {
             size_t used = strlen(text);
@@ -3156,7 +3231,11 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     } else if (op == PLAYER_UI_SAVES_CONFIRM &&
                player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE) {
         (void)snprintf(path, sizeof(path), "%s", player->saves_ask_path);
-        player_ui_saves_add(player, app, index, path, true);
+        player_ui_saves_add(player, app, index, path, true, player->saves_ask_other_name);
+    } else if (op == PLAYER_UI_SAVES_CONFIRM &&
+               player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) {
+        (void)snprintf(path, sizeof(path), "%s", player->saves_ask_path);
+        player_ui_saves_add(player, app, index, path, false, true);
     } else if (op == PLAYER_UI_SAVES_CONFIRM &&
                player->saves_ask == PLAYER_UI_SAVES_ASK_RESTORE &&
                player->saves_ask_row < player_ui_saves_page_rows(player)) {
@@ -3168,6 +3247,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         (void)snprintf(when, sizeof(when), "%s", player->saves_when[player->saves_ask_row]);
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
         player->saves_focus = PLAYER_UI_ID_SAVES_BACK_UP;
+        bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
         kept[0] = '\0';
         player_app_save_stamp_now(stamp, sizeof(stamp));
         result = player_app_restore_saves(app, index, path, stamp, kept, sizeof(kept), error,
@@ -3177,9 +3257,9 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         if (result == PLAYER_SAVES_DONE) {
             (void)snprintf(text, sizeof(text),
                            NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), when,
-                           kept[0] != '\0'
-                               ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
-                               : "",
+                           kept[0] == '\0' ? ""
+                           : on_stick      ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
+                                           : NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER),
                            error[0] != '\0' ? " " : "");
             if (error[0] != '\0') {
                 size_t used = strlen(text);
@@ -3978,6 +4058,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         ? "" : player->status_text[index];
     /* The package card's text follows the package, not the primary action
        (#1297): a ready package stays ready while its game runs. */
+    out->saves_move_active = starting && app->launch_pending && app->stick_move_active;
+    out->saves_move_cancelling = out->saves_move_active && app->stick_move_cancel_requested;
+    out->saves_move_done = out->saves_move_active ? (unsigned long)app->stick_move_done : 0ul;
+    out->saves_move_total = out->saves_move_active ? (unsigned long)app->stick_move_total : 0ul;
     if (starting) {
         out->package_state = PLAYER_UI_PACKAGE_STARTING;
     } else if (running) {
@@ -5095,19 +5179,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* Put the import notice first, followed by the data folder notice (#324), the library
-           file's notice, the drop summary (#2007) and ignored command line arguments. */
-        const char *notices[] = {
-            app->content_import_notice, app->data_folder_notice, app->library_notice,
-            app->drop_notice, app->cli_notice
-        };
-        player->library_notice[0] = '\0';
-        for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
-            if (notices[i][0] == '\0') continue;
-            size_t used = strlen(player->library_notice);
-            snprintf(player->library_notice + used, sizeof(player->library_notice) - used, "%s%s",
-                     used ? " " : "", notices[i]);
-        }
+        /* The content import notice first, then the data folder notice (#324), the library
+           file's notice, the one summary of files dropped together (#2007), what the command
+           line had that was ignored and the first move's kept copies (#2744), in that order
+           (player_state.c). */
+        player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
             (void)player_app_rebuild_banner_text(app, player->rebuild_notice,
@@ -5528,7 +5604,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->saves_waiting_pick = false;
                 player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
                 if (ours && blocked == NULL) {
-                    player_ui_saves_add(player, app, index, app->saves_picked, false);
+                    player_ui_saves_add(player, app, index, app->saves_picked, false, false);
                 }
             }
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
@@ -5554,6 +5630,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.bring_in_note = player_ui_saves_bring_in_note(player->saves_bring_in.decision);
             }
             model.bring_in_problem = player->saves_bring_in_problem;
+            if (player->saves_place == PLAYER_SAVES_SHARED_STICK) {
+                model.units = player->saves_units;
+                model.unit_count = player->saves_unit_count;
+                model.units_more = player->saves_units_more;
+                model.units_note = player->saves_units_note;
+                model.kept = player->saves_kept;
+                model.kept_count = player->saves_kept_count;
+                model.kept_more = player->saves_kept_more;
+            }
+            model.units_problem = player->saves_units_problem;
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
