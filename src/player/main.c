@@ -2425,7 +2425,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             break;
         case PLAYER_UI_SETTINGS_REMOVE_TOOLS: player_app_remove_prerequisites(app); break;
         case PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET:
-            player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+            player_app_open_factory_reset(app);
             break;
         /* The event loop runs the reset: it owns the background jobs. */
         case PLAYER_UI_SETTINGS_FACTORY_RESET: app->request_factory_reset = true; break;
@@ -7573,7 +7573,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
         } else if (strcmp(test_view, "updates") == 0) {
             player_app_set_view(app, VIEW_UPDATES);
         } else if (strcmp(test_view, "factory-reset") == 0) {
-            player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+            player_app_open_factory_reset(app);
         } else if (strcmp(test_view, "psp-fonts") == 0) {
             player_app_refresh_font_status(app);
             player_app_set_view(app, VIEW_PSP_FONTS);
