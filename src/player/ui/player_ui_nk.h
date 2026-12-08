@@ -735,6 +735,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, /* launcher background music (#2207) */
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP,
     PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, /* the open game page's SND0.AT3 clip */
     PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY,         /* opens Settings > Online play (#1139) */
     PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY,       /* Off: opens the card; On: turns it off */
@@ -862,6 +864,7 @@ typedef struct {
     bool launcher_music;
     const char *launcher_music_value;
     int music_volume;
+    int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
@@ -1487,6 +1490,8 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

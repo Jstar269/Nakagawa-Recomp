@@ -19617,8 +19617,499 @@ static void run_memstick_stock_entry(const char *self) {
            "with cancel and resume, start without saves, contention and crash release PASS\n");
 }
 
+/* The production launch route starts a synthetic child that writes to its
+   Memory Stick. Remove that child marker after each run to isolate each edit. */
+static void saves_test_launch(PlayerApp *app, const char *folder) {
+    assert(player_app_launch_game(app, 0));
+    assert(app->is_game_running);
+    assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    app->launch_time_ms = 1000;
+    assert(player_app_monitor_game_session(app, 1500));
+    assert(!app->is_game_running);
+    char marker[NK_MAX_PATH * 2];
+    removal_test_path(marker, sizeof(marker), folder, "f511_repeat.marker", NULL, NULL);
+    assert(nk_remove_utf8(marker) == 0);
+}
+
+static void test_automatic_launch_save_backups(const char *self) {
+#if !defined(NK_SAVES_TEST_SEAMS)
+    /* The game's own folder needs the launch seam (a package launch otherwise takes the shared
+       stick); test_automatic_launch_save_backups_shared_stick runs in every build. */
+    (void)self;
+    printf("SKIP automatic save backups in the game's own folder: this build has no "
+           "NK_SAVES_TEST_SEAMS\n");
+    return;
+#endif
+    char scratch[NK_MAX_PATH], iso[NK_MAX_PATH], data[NK_MAX_PATH], child_log[NK_MAX_PATH];
+    char slot[NK_MAX_PATH];
+    char settings[NK_MAX_PATH], saves[NK_MAX_PATH], backups[NK_MAX_PATH], bin[NK_MAX_PATH];
+    removal_test_path(scratch, sizeof(scratch), native_test_get_root(), "auto-save", NULL, NULL);
+    assert(nk_platform_set_app_data_dir_override(scratch));
+    assert(nk_platform_mkdir_p(scratch));
+    removal_test_path(iso, sizeof(iso), scratch, "automatic-save-test.iso", NULL, NULL);
+    removal_test_path(data, sizeof(data), scratch, "tests", "fixtures", "profile_zero");
+    assert(nk_platform_mkdir_p(data));
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    removal_test_path(child_log, sizeof(child_log), scratch, "auto-backup-child.txt", NULL, NULL);
+    removal_test_path(settings, sizeof(settings), scratch, "auto-backup-settings.json", NULL, NULL);
+
+    NkTitleEntrySnapshot title = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &title));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", title.entry.primary_disc_id);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title.entry.id);
+    snprintf(entry.title_name, sizeof(entry.title_name), "Automatic saves fixture");
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    entry.status = NK_STATUS_IDENTIFIED;
+    nk_title_catalog_snapshot_release(&title);
+    assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 1);
+    player_app_set_runtime_root(app, scratch);
+    app->launch_headless = true;
+    char source[512];
+    snprintf(source, sizeof(source),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(
+        scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, source);
+    assert(player_app_save_folder(&app->games[0], saves, sizeof(saves)));
+    assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
+    assert(native_test_path_within(saves, native_test_get_root()));
+    assert(native_test_path_within(backups, native_test_get_root()));
+    bool had_report_env, had_memstick_env;
+    char *old_report_env = capture_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", &had_report_env);
+    char *old_memstick_env = capture_environment_value("SR_MEMSTICK", &had_memstick_env);
+    set_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", child_log);
+    set_environment_value("SR_MEMSTICK", "");
+    /* The game's own save folder, as where its process cannot hold the shared stick's lock
+       (Android, #2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
+#if defined(NK_SAVES_TEST_SEAMS)
+    nk_launch_test_set_title_holds_lock(0);
+#endif
+
+    /* A settings file made before this option still gets the default. */
+    write_text_file(settings, "{\"schema_version\": 2}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 5);
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 1}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    player_app_adjust_save_backup_keep(app, -1);
+    assert(app->settings.save_backup_keep == 0);
+    player_app_adjust_save_backup_keep(app, -1);
+    assert(app->settings.save_backup_keep == 0);
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 0);
+    player_app_adjust_save_backup_keep(app, 1);
+    assert(app->settings.save_backup_keep == 1);
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 19}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    player_app_adjust_save_backup_keep(app, 1);
+    assert(app->settings.save_backup_keep == 20);
+    player_app_adjust_save_backup_keep(app, 1);
+    assert(app->settings.save_backup_keep == 20);
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 20);
+    puts("AUTO_SAVE_BACKUP setting controls and bounds PASS");
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 21}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 20);
+    saves_test_make_save(saves, "first save");
+    removal_test_path(slot, sizeof(slot), saves, "PSP", "SAVEDATA", "SVB01883DATA00");
+    removal_test_path(bin, sizeof(bin), slot, "DATA.BIN", NULL, NULL);
+    saves_test_launch(app, saves);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP clamped setting still backs up PASS");
+    PlayerSaveBackup list[8];
+    assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 1u);
+    assert(saves_test_zip_names_under(list[0].path, saves) == 5u);
+    saves_test_launch(app, saves);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP deduplication PASS");
+
+    char renamed[NK_MAX_PATH];
+    /* Keep the file ahead of PARAM.SFO and keep its bytes, so only the path
+       changes in the digest's ordered input. */
+    removal_test_path(renamed, sizeof(renamed), slot, "EDIT.BIN", NULL, NULL);
+    assert(nk_rename_utf8(bin, renamed) == 0);
+    saves_test_launch(app, saves);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    puts("AUTO_SAVE_BACKUP path-only change PASS");
+    char manual[NK_MAX_PATH], error[384];
+    assert(player_app_back_up_saves(app, 0, "20260101-000000", PLAYER_SAVE_BACKUP_MANUAL,
+                                   manual, sizeof(manual), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(player_app_back_up_saves(app, 0, "20260101-000000", PLAYER_SAVE_BACKUP_BEFORE_ADD,
+                                   NULL, 0, error, sizeof(error)) == PLAYER_SAVES_DONE);
+
+    /* Keep the last three. Keep the legacy archive types through rotation. */
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 3}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    for (int i = 0; i < 5; ++i) {
+        char version[32];
+        snprintf(version, sizeof(version), "version %d", i);
+        write_text_file(renamed, version);
+        saves_test_launch(app, saves);
+        assert(saves_test_has_text(renamed, version));
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+    }
+    assert(saves_test_entries_containing(backups, "-before-add") == 1u);
+    assert(nk_platform_file_exists(manual));
+    assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 5u);
+    puts("AUTO_SAVE_BACKUP rotation PASS");
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 0}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(player_app_save_settings(app, settings) == NK_OK);
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    write_text_file(renamed, "while disabled");
+    saves_test_launch(app, saves);
+    PlayerSaveBackup after[8];
+    assert(player_app_list_save_backups(app, 0, after, 8, NULL) == 5u);
+    assert(strcmp(list[0].path, after[0].path) == 0);
+    puts("AUTO_SAVE_BACKUP off PASS");
+
+    /* The retained newest ZIP is offered to Restore and brings its bytes back. */
+    char kept[NK_MAX_PATH];
+    assert(player_app_restore_saves(app, 0, list[0].path, "20260101-000001", kept,
+                                    sizeof(kept), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(saves_test_has_text(renamed, "version 4"));
+    puts("AUTO_SAVE_BACKUP restore PASS");
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 1}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    write_text_file(renamed, "changed before a failed backup");
+#if defined(NK_SAVES_TEST_SEAMS)
+    player_saves_test_fail_rename(1);
+    size_t failures_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+    saves_test_launch(app, saves);
+    player_saves_test_fail_rename(0);
+    assert(app->save_backup_failed);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+    assert(saves_test_entries_containing(backups, ".part") == 0u);
+    assert(saves_test_has_text(renamed, "changed before a failed backup"));
+    puts("AUTO_SAVE_BACKUP nonfatal failure PASS");
+    saves_test_launch(app, saves);
+    assert(!app->save_backup_failed);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+#endif
+
+    /* #3623 review: the newest snapshot is stamped ahead of the clock (a clock set back)
+       and has used its last number. The next changed launch is named a second after it,
+       is published, and only then is the older one pruned. Failing before: no free name,
+       so no new snapshot at any launch until the clock passed that stamp. */
+    {
+        write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 1}");
+        assert(player_app_load_settings(app, settings) == NK_OK);
+        write_text_file(renamed, "before the clock was set back");
+        saves_test_launch(app, saves);
+        PlayerSaveBackup newest[2];
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(newest[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
+        char future[NK_MAX_PATH + 96];
+        snprintf(future, sizeof(future), "%s%c%s-saves-29991231-235959-before-launch-999.zip", backups,
+                 nk_platform_path_separator(), app->games[0].disc_id);
+        size_t size = 0;
+        char *bytes = read_file_contents(newest[0].path, &size);
+        assert(bytes != NULL && size > 0u);
+        write_binary_file(future, (const unsigned char *)bytes, size);
+        free(bytes);
+        assert(remove(newest[0].path) == 0);
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(strcmp(newest[0].path, future) == 0 && newest[0].sequence == 999u);
+
+        write_text_file(renamed, "after the clock was set back");
+        saves_test_launch(app, saves);
+        assert(!app->save_backup_failed);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+        assert(!nk_platform_file_exists(future));
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(newest[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
+        assert(strcmp(newest[0].stamp, "30000101-000000") == 0 && newest[0].sequence == 1u);
+        write_text_file(renamed, "changed after the launch");
+        char set_aside[NK_MAX_PATH];
+        assert(player_app_restore_saves(app, 0, newest[0].path, "20260101-000002", set_aside,
+                                        sizeof(set_aside), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(saves_test_has_text(renamed, "after the clock was set back"));
+        puts("AUTO_SAVE_BACKUP clock set back past the last number PASS");
+
+        /* A used-up stamp that is not a calendar time (month 13) takes the next stamp in
+           name order. */
+        char odd[NK_MAX_PATH + 96];
+        snprintf(odd, sizeof(odd), "%s%c%s-saves-30001399-999999-before-launch-999.zip", backups,
+                 nk_platform_path_separator(), app->games[0].disc_id);
+        bytes = read_file_contents(newest[0].path, &size);
+        assert(bytes != NULL && size > 0u);
+        write_binary_file(odd, (const unsigned char *)bytes, size);
+        free(bytes);
+        assert(remove(newest[0].path) == 0);
+        write_text_file(renamed, "after the odd stamp");
+        saves_test_launch(app, saves);
+        assert(!app->save_backup_failed);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+        assert(!nk_platform_file_exists(odd));
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(strcmp(newest[0].stamp, "30001400-000000") == 0 && newest[0].sequence == 1u);
+        puts("AUTO_SAVE_BACKUP used-up stamp that is not a calendar time PASS");
+
+        /* The last stamp of year 9999 with its last number leaves no name: the backup fails
+           visibly, Play goes on, and nothing is pruned. */
+        char last[NK_MAX_PATH + 96];
+        snprintf(last, sizeof(last), "%s%c%s-saves-99991231-235959-before-launch-999.zip", backups,
+                 nk_platform_path_separator(), app->games[0].disc_id);
+        bytes = read_file_contents(newest[0].path, &size);
+        assert(bytes != NULL && size > 0u);
+        write_binary_file(last, (const unsigned char *)bytes, size);
+        free(bytes);
+        size_t no_name_before = dev_log_count(app, "No free name for an automatic save backup.");
+        write_text_file(renamed, "after the last stamp");
+        saves_test_launch(app, saves);
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "No free name for an automatic save backup.") == no_name_before + 1u);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+        assert(nk_platform_file_exists(last) && nk_platform_file_exists(newest[0].path));
+        assert(remove(last) == 0);
+        puts("AUTO_SAVE_BACKUP no stamp left after year 9999 PASS");
+    }
+
+    char redirected[NK_MAX_PATH + 2], other_save[NK_MAX_PATH * 2];
+#if defined(_WIN32)
+    removal_test_path(redirected, sizeof(redirected), scratch, "redirected-stick", NULL, NULL);
+#else
+    /* A backslash can end a directory name on POSIX. A sibling stick with
+       that spelling still belongs outside the game's managed restore slot. */
+    snprintf(redirected, sizeof(redirected), "%s\\", saves);
+#endif
+    assert(nk_platform_mkdir_p(redirected));
+    removal_test_path(other_save, sizeof(other_save), redirected, "OTHER.BIN", NULL, NULL);
+    write_text_file(other_save, "redirected save");
+    set_environment_value("SR_MEMSTICK", redirected);
+    size_t skipped_before = dev_log_count(app, "SAVE_BACKUP_SKIPPED");
+    size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+    saves_test_launch(app, redirected);
+    assert(dev_log_count(app, "SAVE_BACKUP_SKIPPED") == skipped_before + 1u);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before);
+    assert(!app->save_backup_failed);
+    assert(dev_log_contains(app, "different save folder"));
+    assert(saves_test_has_text(other_save, "redirected save"));
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP redirected slot PASS");
+
+#if defined(NK_SAVES_TEST_SEAMS)
+    nk_launch_test_set_title_holds_lock(-1);
+#endif
+    restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
+    restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
+    free(old_memstick_env);
+    free(old_report_env);
+    free(app);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+}
+
+/* #3951: a package launch on the shared Memory Stick backs up the title's units before Play, as
+   Back up on the Saves page takes them: a change to them makes a snapshot, an unchanged stick or
+   a change to another game's save does not, and the snapshot holds only this title's units.
+   Failing before: every launch logged SAVE_BACKUP_SKIPPED (or failed while the stick did not
+   exist yet), and no snapshot was made. */
+static void test_automatic_launch_save_backups_shared_stick(const char *self) {
+    char scratch[NK_MAX_PATH], iso[NK_MAX_PATH], data[NK_MAX_PATH], child_log[NK_MAX_PATH];
+    char saves_root[NK_MAX_PATH], old_folder[NK_MAX_PATH], backups[NK_MAX_PATH];
+    char own_unit[64], own_file[96], other_file[96];
+    removal_test_path(scratch, sizeof(scratch), native_test_get_root(), "auto-save-stick", NULL,
+                      NULL);
+    assert(nk_platform_set_app_data_dir_override(scratch));
+    assert(nk_platform_mkdir_p(scratch));
+    removal_test_path(iso, sizeof(iso), scratch, "automatic-save-stick.iso", NULL, NULL);
+    removal_test_path(data, sizeof(data), scratch, "tests", "fixtures", "profile_zero");
+    assert(nk_platform_mkdir_p(data));
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    removal_test_path(child_log, sizeof(child_log), scratch, "auto-stick-child.txt", NULL, NULL);
+
+    NkTitleEntrySnapshot title = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &title));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", title.entry.primary_disc_id);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title.entry.id);
+    snprintf(entry.title_name, sizeof(entry.title_name), "Automatic saves stick fixture");
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    entry.status = NK_STATUS_IDENTIFIED;
+    nk_title_catalog_snapshot_release(&title);
+    assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+    /* A second library game, never launched, whose save shares the stick. */
+    NkGameEntry other = entry;
+    snprintf(other.disc_id, sizeof(other.disc_id), "TEST05555");
+    snprintf(other.title_id, sizeof(other.title_id), "TEST05555");
+    snprintf(other.title_name, sizeof(other.title_name), "Other stick game");
+    removal_test_path(other.iso_path, sizeof(other.iso_path), scratch, "other-stick-game.iso",
+                      NULL, NULL);
+    assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 2);
+    /* saves_test_launch starts game 0. */
+    const int index = 0;
+    assert(strcmp(app->games[index].disc_id, entry.disc_id) == 0);
+    player_app_set_runtime_root(app, scratch);
+    app->launch_headless = true;
+    app->settings.save_backup_keep = 5;
+    char source[512];
+    snprintf(source, sizeof(source),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(
+        scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, source);
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves_root, sizeof(saves_root)));
+    assert(native_test_path_within(saves_root, native_test_get_root()));
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves_root, &paths));
+    assert(player_app_save_folder(&app->games[index], old_folder, sizeof(old_folder)));
+    assert(player_app_save_backup_folder(&app->games[index], backups, sizeof(backups)));
+    snprintf(own_unit, sizeof(own_unit), "PSP/SAVEDATA/%sSAVE01", entry.disc_id);
+    snprintf(own_file, sizeof(own_file), "%s/DATA.BIN", own_unit);
+    snprintf(other_file, sizeof(other_file), "PSP/SAVEDATA/TEST05555SAVE01/DATA.BIN");
+
+    bool had_report_env, had_memstick_env;
+    char *old_report_env = capture_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", &had_report_env);
+    char *old_memstick_env = capture_environment_value("SR_MEMSTICK", &had_memstick_env);
+    set_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", child_log);
+    set_environment_value("SR_MEMSTICK", "");
+
+    /* Before the first move the title's saves are its old folder, which is backed up as it
+       stands; that launch moves it onto the stick. */
+    stick_test_file(old_folder, own_file, "first");
+    size_t skipped_before = dev_log_count(app, "SAVE_BACKUP_SKIPPED");
+    assert(player_app_launch_game(app, index));
+    assert(app->is_game_running);
+    assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    app->launch_time_ms = 1000;
+    assert(player_app_monitor_game_session(app, 1500));
+    assert(!app->is_game_running);
+    char marker[NK_MAX_PATH * 2];
+    removal_test_path(marker, sizeof(marker), paths.stick, "f511_repeat.marker", NULL, NULL);
+    assert(nk_remove_utf8(marker) == 0);
+    assert(!app->save_backup_failed);
+    assert(player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK);
+    assert(stick_test_has_text(paths.stick, own_file, "first"));
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP shared stick: the old folder before the first move PASS");
+
+    /* On the READY stick: a change to the title's unit makes a snapshot of its units only. */
+    stick_test_file(paths.stick, own_file, "second");
+    stick_test_file(paths.stick, other_file, "other game");
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed);
+    assert(dev_log_count(app, "SAVE_BACKUP_SKIPPED") == skipped_before);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    PlayerSaveBackup list[4];
+    assert(player_app_list_save_backups(app, index, list, 4, NULL) == 2u);
+    assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
+    assert(stick_test_zip_text(list[0].path, own_file, "second"));
+    assert(stick_test_zip_count(list[0].path, "PSP/SAVEDATA/TEST05555") == 0u);
+    puts("AUTO_SAVE_BACKUP shared stick: the title's units only PASS");
+
+    /* Nothing of the title's changed: no snapshot. Another game's save changed: still none. */
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    stick_test_file(paths.stick, other_file, "other game changed");
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    puts("AUTO_SAVE_BACKUP shared stick: unchanged units and another game's change PASS");
+
+    /* A changed unit again makes one, and the snapshot restores through the Saves page. */
+    stick_test_file(paths.stick, own_file, "third");
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+    assert(player_app_list_save_backups(app, index, list, 4, NULL) == 3u);
+    stick_test_file(paths.stick, own_file, "after the launch");
+    char kept[NK_MAX_PATH], error[384];
+    assert(player_app_restore_saves(app, index, list[0].path, "20260101-000003", kept,
+                                    sizeof(kept), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(paths.stick, own_file, "third"));
+    assert(stick_test_has_text(paths.stick, other_file, "other game changed"));
+    puts("AUTO_SAVE_BACKUP shared stick: restore PASS");
+
+    /* #3623 review K3: another holder has the stick lock (a second player, or its game). The
+       backup takes the lock without waiting, so it refuses by name: no snapshot of the changed
+       unit, the launch refused too, and nothing reported as started or backed up. Failing
+       before: a backup opened without the lock archived the unit anyway. */
+    {
+        NkFileLock other;
+        assert(nk_platform_file_lock_acquire(&other, paths.lock, 0u));
+        stick_test_file(paths.stick, own_file, "while another holds the stick");
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        size_t in_use_before = dev_log_count(app, "STICK_IN_USE");
+        size_t started_before = dev_log_count(app, "started ");
+        assert(!player_app_launch_game(app, index));
+        assert(!app->is_game_running);
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(dev_log_count(app, "STICK_IN_USE") > in_use_before);
+        assert(dev_log_contains(app, "Nothing was backed up."));
+        assert(dev_log_count(app, "started ") == started_before);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+        nk_platform_file_lock_release(&other);
+        puts("AUTO_SAVE_BACKUP shared stick: another holder's lock refuses the backup PASS");
+    }
+
+    /* #3623 review K4: a layout record the player cannot read refuses the backup visibly, with
+       the refusal sentence, and makes no snapshot. Failing before: that branch could return
+       with no error and no notice. */
+    {
+        size_t record_size = 0u;
+        char *record = read_file_contents(paths.record, &record_size);
+        assert(record != NULL && record_size > 0u);
+        write_text_file(paths.record, "{ this is not a layout record");
+        const char *code = NULL;
+        assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED && code != NULL);
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        size_t refused_before = dev_log_count(app, code);
+        assert(!player_app_launch_game(app, index));
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(dev_log_count(app, code) > refused_before);
+        assert(dev_log_contains(app, "is damaged. Nothing was backed up."));
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+        write_binary_file(paths.record, (const unsigned char *)record, record_size);
+        free(record);
+        assert(player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK);
+        puts("AUTO_SAVE_BACKUP shared stick: a refused layout record fails visibly PASS");
+    }
+
+    restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
+    restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
+    free(old_memstick_env);
+    free(old_report_env);
+    free(app);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+}
+
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
+        native_test_create_root("automatic-save-backups");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_automatic_launch_save_backups(self);
+        test_automatic_launch_save_backups_shared_stick(self);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--memstick-stock-contender") == 0) {
         return memstick_stock_contender(argv[2]);
     }
@@ -19758,6 +20249,8 @@ int main(int argc, char **argv) {
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
+    test_automatic_launch_save_backups(self_executable);
+    test_automatic_launch_save_backups_shared_stick(self_executable);
     test_launch_title_names_one_game();
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();

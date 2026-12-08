@@ -3849,10 +3849,11 @@ class NativePlayerUiTests(unittest.TestCase):
         "texpack_remove": str(0x455B),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
+        "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
     }
-    # From Resolution, Down runs through the Game card's remaining rows to the button row,
-    # which it enters at Third-party notices. Graphics preset is now on Settings > Enhanced.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 5
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode and Auto save backups
+    # before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 6
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -4388,6 +4389,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(settings.get("graphics_preset"), "custom")
         self.assertEqual(settings.get("resolution_scale"), 2, "Resolution stepped from 1x to 2x")
 
+    def test_next_ui_settings_save_backup_buttons_are_saved(self) -> None:
+        """Both Auto save backups buttons update the saved count."""
+        for tabs, control, initial, expected in (
+            (5, "save_backups_down", 1, 0),
+            (6, "save_backups_up", 19, 20),
+        ):
+            with self.subTest(control=control):
+                run = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + ("KEY_TAB", "WAIT_MS=40") * tabs +
+                    ("KEY_RETURN", "WAIT_MS=100"),
+                    settings={"save_backup_keep": initial},
+                )
+                self.assertEqual(self.focus_trail(run)[-1], self.SETTINGS_FOCUS[control])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertEqual(settings.get("save_backup_keep"), expected)
+
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
         focus = self.SETTINGS_FOCUS
@@ -4580,8 +4599,8 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_TIMING_REASON = "60 FPS game logic changes the game's speed, so it earns nothing."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
-    # seventeen stops from Resolution to Online and developer.
-    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 17), "KEY_RETURN",
+    # nineteen stops from Resolution to Online and developer.
+    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 19), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # A game's page declares SAVES, CHEATS (a user's own game, #2639) and BACK before the
@@ -6531,7 +6550,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_settings_opens_controls_and_esc_returns(self) -> None:
         """Settings > Controls opens the next UI's controller page; Esc comes back.
 
-        Right from Scaling, the last GAME row, is Menu sounds beside it, and Controls is the
+        Right from Scaling is Menu sounds beside it, and Controls is the
         row under that: a settings row keeps Left and Right in its row (it reached the button
         row before). Esc on the controller page focuses Controls again."""
         focus = self.SETTINGS_FOCUS

@@ -450,6 +450,8 @@ typedef struct {
    pixels of 1x before supersampling multiplies them by 16 (contract section 10.21, Cost). */
 #define PLAYER_SSAA_GUARD_SCALE 3
 
+#define PLAYER_SAVE_BACKUP_KEEP_MAX 20
+
 typedef struct {
     int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p */
     int present_scaling;  /* NK_PRESENT_SCALING_*: how the game window scales its frames */
@@ -474,6 +476,7 @@ typedef struct {
        from the game's volume, as the menu sounds are. */
     bool launcher_music;
     int launcher_music_volume; /* 0..100 */
+    int save_backup_keep;      /* before-launch backups per title, 0 switches them off */
     /* A game's own startup clip on its page (its disc's PSP_GAME/SND0.AT3), at the
        Music volume (player_ui_snd0.h): "launcher_game_music" in settings.json, on by
        default, as a PSP's home menu plays it. */
@@ -1358,6 +1361,7 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
+    bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -1603,16 +1607,17 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
  * A backup is a store-only
  * ZIP (src/core/nk_zip.h) in <user data>/titles/<disc ID>/save-backups, a folder Remove from
  * library and a disc-copy removal leave alone; its name is
- * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove][-n].zip".
+ * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove|-before-launch][-n].zip".
  * Nothing is uploaded: saves never leave this PC (AGENTS.md section 5). */
 typedef enum {
     PLAYER_SAVE_BACKUP_MANUAL = 0,      /* Back up saves */
     PLAYER_SAVE_BACKUP_BEFORE_RESTORE,  /* the saves a restore replaced */
     PLAYER_SAVE_BACKUP_BEFORE_ADD,      /* the saves before Add a save replaced one */
-    PLAYER_SAVE_BACKUP_BEFORE_REMOVE    /* the saves Remove from library deleted */
+    PLAYER_SAVE_BACKUP_BEFORE_REMOVE,   /* the saves Remove from library deleted */
+    PLAYER_SAVE_BACKUP_BEFORE_LAUNCH   /* automatic snapshot before Play */
 } PlayerSaveBackupKind;
 
-#define PLAYER_SAVE_BACKUP_KIND_COUNT 4
+#define PLAYER_SAVE_BACKUP_KIND_COUNT 5
 
 typedef struct {
     char path[NK_MAX_PATH];
@@ -1837,10 +1842,11 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
-/* The Library screen's one notice line into out: the content import notice, the data folder
-   notice, the library file's notice, the drop summary, what the command line had that was
-   ignored (cli_notice) and the first move's kept copies (#2744), in that order, each one that
-   is set, joined by a space.
+/* The Library screen's one notice line into out: the content import notice, a failed automatic
+   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
+   library file's notice, the drop summary, what the command line had that was ignored
+   (cli_notice) and the first move's kept copies (#2744), in that order, each one that is set,
+   joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out. */
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
@@ -2472,6 +2478,7 @@ void player_app_cycle_build_speed(PlayerApp *app);
 void player_app_adjust_volume(PlayerApp *app, int delta);
 /* Steps the launcher music's level, kept within 0 to 100, and saves it. */
 void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta);
+void player_app_adjust_save_backup_keep(PlayerApp *app, int delta);
 
 /* Index of the library entry carrying this disc ID, or -1 if there is none.
    nk_library_add_or_update updates an existing record IN PLACE, so the entry
@@ -2621,6 +2628,13 @@ typedef struct {
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
+    char save_backup_stamp[16];
+    /* Every library game's disc ID, title ID and disc image, copied when the automatic save
+       backup is on: on the shared Memory Stick the title's saves are the units its ownership
+       reader gives it (#3951), and that reader weighs the whole library. Owned by the work;
+       player_app_launch_finish or player_launch_work_release frees it. */
+    struct PlayerStickLibraryGame *save_backup_library;
+    size_t save_backup_library_count;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
     PlayerLaunchStep failed_step;
@@ -2628,6 +2642,8 @@ typedef struct {
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
+    char save_backup_error[256];
+    bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the
@@ -2644,6 +2660,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
+/* Frees what player_app_launch_begin gave the work, for a work that never reaches
+   player_app_launch_finish (a launch dropped at shutdown). Safe to call twice. */
+void player_launch_work_release(PlayerLaunchWork *work);
 
 /* Ask the event loop to start game `game_index` (see request_launch). */
 void player_app_request_launch(PlayerApp *app, int game_index);
