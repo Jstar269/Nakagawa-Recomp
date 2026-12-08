@@ -17369,6 +17369,44 @@ static void test_automatic_launch_save_backups(const char *self) {
                                         sizeof(set_aside), error, sizeof(error)) == PLAYER_SAVES_DONE);
         assert(saves_test_has_text(renamed, "after the clock was set back"));
         puts("AUTO_SAVE_BACKUP clock set back past the last number PASS");
+
+        /* A used-up stamp that is not a calendar time (month 13) takes the next stamp in
+           name order. */
+        char odd[NK_MAX_PATH + 96];
+        snprintf(odd, sizeof(odd), "%s%c%s-saves-30001399-999999-before-launch-999.zip", backups,
+                 nk_platform_path_separator(), app->games[0].disc_id);
+        bytes = read_file_contents(newest[0].path, &size);
+        assert(bytes != NULL && size > 0u);
+        write_binary_file(odd, (const unsigned char *)bytes, size);
+        free(bytes);
+        assert(remove(newest[0].path) == 0);
+        write_text_file(renamed, "after the odd stamp");
+        saves_test_launch(app, saves);
+        assert(!app->save_backup_failed);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+        assert(!nk_platform_file_exists(odd));
+        assert(player_app_list_save_backups(app, 0, newest, 2, NULL) >= 1u);
+        assert(strcmp(newest[0].stamp, "30001400-000000") == 0 && newest[0].sequence == 1u);
+        puts("AUTO_SAVE_BACKUP used-up stamp that is not a calendar time PASS");
+
+        /* The last stamp of year 9999 with its last number leaves no name: the backup fails
+           visibly, Play goes on, and nothing is pruned. */
+        char last[NK_MAX_PATH + 96];
+        snprintf(last, sizeof(last), "%s%c%s-saves-99991231-235959-before-launch-999.zip", backups,
+                 nk_platform_path_separator(), app->games[0].disc_id);
+        bytes = read_file_contents(newest[0].path, &size);
+        assert(bytes != NULL && size > 0u);
+        write_binary_file(last, (const unsigned char *)bytes, size);
+        free(bytes);
+        size_t no_name_before = dev_log_count(app, "No free name for an automatic save backup.");
+        write_text_file(renamed, "after the last stamp");
+        saves_test_launch(app, saves);
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "No free name for an automatic save backup.") == no_name_before + 1u);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+        assert(nk_platform_file_exists(last) && nk_platform_file_exists(newest[0].path));
+        assert(remove(last) == 0);
+        puts("AUTO_SAVE_BACKUP no stamp left after year 9999 PASS");
     }
 
     char redirected[NK_MAX_PATH + 2], other_save[NK_MAX_PATH * 2];
