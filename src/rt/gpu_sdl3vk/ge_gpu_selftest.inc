@@ -770,12 +770,13 @@ static int coherence_run_vertex_vram_quiet(void) {
     /* 3. Only the padding over drawn pixels: a vertex whose colour and position end where the first
      * drawn row of b's drawn box starts has only its two padding bytes there. Its span is not quiet,
      * and its fields, read one at a time, read nothing back. The box's first column must be odd so
-     * that the vertex, 10 bytes before it, starts on a word. */
+     * that the vertex, 10 bytes before it, starts on a word: the sprite starts at x 13, and its box
+     * with it (verts_span). */
     if (ok) {
         coherence_reset_targets();
         memset(SR_HOST(base_b), 0, 272u * row_b);
         sr_gpu_vram_dirty(base_b, 272u * row_b);
-        ok = vq_queue_box(base_b, stride_b, 1u, 12.0f, 10.0f, 20.0f, 20.0f) && submit_pending();
+        ok = vq_queue_box(base_b, stride_b, 1u, 13.0f, 10.0f, 20.0f, 20.0f) && submit_pending();
         Target *b = target_find_by_fba(base_b & 0x00FFFFFFu);
         ok = ok && b && (b->draw_x0 & 1) && b->draw_y0 > 0 && b->clean_gen != b->render_gen;
         const uint32_t padded = ok ? base_b + (uint32_t)b->draw_y0 * row_b + (uint32_t)b->draw_x0 * 2u - 10u
