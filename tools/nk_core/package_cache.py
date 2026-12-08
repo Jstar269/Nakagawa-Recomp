@@ -2027,6 +2027,8 @@ def validate_package_cache(
     key = _key_from_document(package)
     if not isinstance(cache, dict) or key is None:
         return False, "package cache metadata is missing"
+    if expected_key is not None and expected_key != key:
+        return False, "package cache key does not match the expected key"
     if set(cache) != {"format", "schema_version", "key", "codegen_options", "runtime_abi_compatibility"}:
         return False, "package cache fields do not match the cache contract"
     if cache.get("format") != CACHE_FORMAT or cache.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -2169,7 +2171,7 @@ def validate_package_cache(
         required.add(object_path)
     valid, reason, completion = validate_completion_manifest(
         package_dir,
-        expected_key=expected_key,
+        expected_key=key,
         required_paths=required,
         file_digests=file_digests,
     )

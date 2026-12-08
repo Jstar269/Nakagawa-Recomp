@@ -10788,7 +10788,7 @@ static void test_remove_from_library(void) {
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
     CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog says how much it frees");
-    CHECK(strstr(dump, "The disc image on your PC is not touched.") != NULL,
+    CHECK(strstr(dump, "Your original disc image stays.") != NULL,
           "the dialog says the disc image stays");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
               strstr(dump, "will be deleted too") == NULL,
@@ -10869,8 +10869,22 @@ static void test_remove_from_library(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Nakagawa has not built anything for it yet.") != NULL &&
               strstr(dump, "This game has no saves.") != NULL &&
-              strstr(dump, "The disc image on your PC is not touched.") != NULL,
+              strstr(dump, "Your original disc image stays.") != NULL,
           "a game with nothing built says so and still promises the disc image");
+    remove.imported_discs[0] = "first.iso";
+    remove.imported_discs[1] = "second.iso";
+    remove.item_count = sizeof(items) / sizeof(items[0]);
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Imported disc copy to delete: first.iso") != NULL &&
+              strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
+              strstr(dump, "Your original disc image stays.") != NULL,
+          "each imported disc copy Remove deletes is named, and the original stays");
+    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
+              strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
+          "the built files and their sizes still show beside the imported disc copies");
     nk_ui_destroy(ui);
 }
 

@@ -1069,6 +1069,16 @@ static bool font_write_bytes(const char *path, const uint8_t *bytes, size_t leng
     return ok;
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static void (*s_font_manifest_stage)(const char *, void *);
+static void *s_font_manifest_stage_ctx;
+
+void nk_font_test_on_manifest_stage(void (*hook)(const char *, void *), void *ctx) {
+    s_font_manifest_stage = hook;
+    s_font_manifest_stage_ctx = ctx;
+}
+#endif
+
 /* Write the manifest for the slots marked present. An empty manifest is not written. */
 static bool font_write_manifest(const char *cache_dir, const FontManifest *manifest) {
     char path[NK_MAX_PATH * 2];
@@ -1080,7 +1090,6 @@ static bool font_write_manifest(const char *cache_dir, const FontManifest *manif
     time_t now = time(NULL);
     struct tm *utc = gmtime(&now);
     font_join(path, sizeof(path), cache_dir, NK_FONT_MANIFEST_NAME);
-    font_staging_name(tmp, sizeof(tmp), path);
     if (utc) strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", utc);
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) if (manifest->present[slot]) any = true;
     for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++)
@@ -1115,8 +1124,18 @@ static bool font_write_manifest(const char *cache_dir, const FontManifest *manif
     }
     used += (size_t)snprintf(text + used, sizeof(text) - used, "\n  }\n}\n");
     if (used >= sizeof(text)) return false;
-    if (!font_write_bytes(tmp, (const uint8_t *)text, used)) return false;
-    if (nk_rename_utf8(tmp, path) != 0) {
+    uint64_t nonce;
+    if (!nk_platform_random_bytes(&nonce, sizeof(nonce))) return false;
+    int n = snprintf(tmp, sizeof(tmp), "%s.%016llx.tmp", path, (unsigned long long)nonce);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    if (s_font_manifest_stage) s_font_manifest_stage(tmp, s_font_manifest_stage_ctx);
+#endif
+    FILE *f = nk_fopen_utf8(tmp, "wbx");
+    if (!f) return false;
+    bool written = fwrite(text, 1u, used, f) == used && nk_platform_sync_file(f);
+    if (fclose(f) != 0) written = false;
+    if (!written || nk_rename_utf8(tmp, path) != 0) {
         nk_remove_utf8(tmp);
         return false;
     }
@@ -1299,7 +1318,26 @@ static void font_remove_staged(const char *cache_dir) {
     }
 }
 
-bool nk_font_import_folder(const char *user_data_root, const char *folder,
+static bool font_lock_cache(const char *cache_dir, NkFileLock *lock,
+                            char *error, size_t error_len) {
+    char path[NK_MAX_PATH * 2];
+    font_join(path, sizeof(path), cache_dir, ".font-cache.lock");
+    if (nk_platform_file_lock_acquire(lock, path, 0u)) return true;
+    font_copy_text(error, error_len, "the PSP font cache is in use or could not be locked");
+    return false;
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static void (*s_font_manifest_read)(void *);
+static void *s_font_manifest_read_ctx;
+
+void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx) {
+    s_font_manifest_read = hook;
+    s_font_manifest_read_ctx = ctx;
+}
+#endif
+
+static bool font_import(const char *user_data_root, const char *folder, const char *only_name,
                            const char *const choose[NK_FONT_SLOT_COUNT],
                            NkFontImportResult *result, char *out_error, size_t error_len) {
     FontFolderScan scan;
@@ -1325,7 +1363,14 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
     }
     memset(result, 0, sizeof(*result));
     memset(&scan, 0, sizeof(scan));
-    if (!nk_platform_list_files(folder, font_collect_pgf, &scan)) {
+    if (only_name) {
+        if (strlen(only_name) >= sizeof(scan.names[0]) ||
+            strpbrk(only_name, "/\\:") || !font_name_is_pgf(only_name)) {
+            font_copy_text(out_error, error_len, "the picked file does not have a .pgf name");
+            return false;
+        }
+        font_collect_pgf(only_name, &scan);
+    } else if (!nk_platform_list_files(folder, font_collect_pgf, &scan)) {
         font_copy_text(out_error, error_len, "the folder cannot be read");
         return false;
     }
@@ -1457,6 +1502,13 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
         }
     }
 
+    NkFileLock lock;
+    if (!font_lock_cache(cache_dir, &lock, out_error, error_len)) {
+        for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) free(bytes_for_slot[slot]);
+        return false;
+    }
+    bool ok = false;
+
     for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
         char source[NK_MAX_PATH * 2];
         char target[NK_MAX_PATH * 2];
@@ -1481,7 +1533,7 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
                 font_staging_name(earlier_tmp, sizeof(earlier_tmp), earlier);
                 nk_remove_utf8(earlier_tmp);
             }
-            return false;
+            goto unlock;
         }
         font_join(target, sizeof(target), cache_dir, kLatinIndexFile[index]);
         font_staging_name(staged, sizeof(staged), target);
@@ -1496,7 +1548,7 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
                 font_staging_name(earlier_tmp, sizeof(earlier_tmp), earlier);
                 nk_remove_utf8(earlier_tmp);
             }
-            return false;
+            goto unlock;
         }
         free(bytes);
     }
@@ -1504,6 +1556,9 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
     /* Merge into the manifest: keep the entries for slots this run does not change. */
     manifest_status = font_load_manifest(cache_dir, &manifest, manifest_message, sizeof(manifest_message));
     if (manifest_status != NK_FONT_STATUS_OK) memset(&manifest, 0, sizeof(manifest));
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    if (s_font_manifest_read) s_font_manifest_read(s_font_manifest_read_ctx);
+#endif
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
         char target[NK_MAX_PATH * 2];
         char staged[NK_MAX_PATH * 2];
@@ -1527,7 +1582,7 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
             }
             font_copy_text(out_error, error_len, "the font could not be written to the cache");
             for (int s = 0; s < NK_FONT_SLOT_COUNT; s++) free(bytes_for_slot[s]);
-            return false;
+            goto unlock;
         }
     }
     /* Commit: each staged file is renamed over its target and recorded in the manifest as it
@@ -1586,11 +1641,11 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
             if (!manifest_written) {
                 font_append_text(out_error, error_len, ", and the font manifest could not be written");
             }
-            return false;
+            goto unlock;
         }
         if (!manifest_written) {
             font_copy_text(out_error, error_len, "the font manifest could not be written");
-            return false;
+            goto unlock;
         }
     }
     /* A replacement is imported like any font the reader accepts, and its line says what it is. */
@@ -1600,7 +1655,10 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
         font_append_text(outcome->detail, sizeof(outcome->detail), " (" NK_FONT_REPLACEMENT_NOTE ")");
         if (outcome->imported) result->replacement_count++;
     }
-    return true;
+    ok = true;
+unlock:
+    nk_platform_file_lock_release(&lock);
+    return ok;
 }
 
 /* Append text to a bounded message, keeping what is already there. */
@@ -1638,6 +1696,9 @@ int nk_font_remove_imports(const char *user_data_root,
         font_copy_text(out_error, error_len, "PSP font cache location is unavailable");
         return -1;
     }
+    if (nk_platform_path_missing(cache_dir)) return 0;
+    NkFileLock lock;
+    if (!font_lock_cache(cache_dir, &lock, out_error, error_len)) return -1;
     font_join(manifest_path, sizeof(manifest_path), cache_dir, NK_FONT_MANIFEST_NAME);
     status = font_load_manifest(cache_dir, &manifest, message, sizeof(message));
     /* A named slot's entry is dropped only once its file is gone: deleted now, or absent
@@ -1707,6 +1768,7 @@ int nk_font_remove_imports(const char *user_data_root,
             font_add_problem(problems, sizeof(problems), "the font manifest could not be removed");
         }
     }
+    nk_platform_file_lock_release(&lock);
     if (problems[0] != '\0') {
         char text[NK_FONT_TEXT_MAX + 64];
         if (removed > 0) {
@@ -1718,6 +1780,21 @@ int nk_font_remove_imports(const char *user_data_root,
         return -1;
     }
     return removed;
+}
+
+bool nk_font_import_folder(const char *user_data_root, const char *folder,
+                           const char *const choose[NK_FONT_SLOT_COUNT],
+                           NkFontImportResult *result, char *out_error, size_t error_len) {
+    return font_import(user_data_root, folder, NULL, choose, result, out_error, error_len);
+}
+
+bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
+                               NkFontImportResult *result, char *out_error, size_t error_len) {
+    if (!name || !*name) {
+        font_copy_text(out_error, error_len, "no file was given");
+        return false;
+    }
+    return font_import(user_data_root, folder, name, NULL, result, out_error, error_len);
 }
 
 bool nk_font_resolve_directory(const char *user_data_root,

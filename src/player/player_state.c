@@ -16,12 +16,14 @@
 
 
 #include "player_state.h"
+#include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
 #include "ace.h"
 #include "texrepl.h"
 #include "nk_font.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_data_migrate.h"
 #include "nk_shared_helpers.h"
 #include "nk_psp_container.h"
 #include "nk_psp_keystore.h"
@@ -209,6 +211,11 @@ void player_app_init(PlayerApp *app) {
         player_app_sync_library(app);
     }
     player_app_note_library_load(app, lib_res);
+    if (lib_res == NK_OK && !player_stage_recover_imports(app->library.library_path)) {
+        snprintf(app->library_notice, sizeof(app->library_notice),
+                 "An interrupted disc import could not be recovered.");
+        fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
+    }
 
     /* Initialize controller input settings (#357) */
     input_settings_init(&app->input_settings);
@@ -1017,6 +1024,10 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        not hashed yet (one added before this check existed), so the two cards
        get their tiers and a copy of the same image is found to be one. */
     if (save_res == NK_OK) {
+        if (player_app_content_import_matches(app, game->iso_path) ||
+            player_app_content_import_matches(app, game->source_image_path)) {
+            player_app_finish_content_import(app, true);
+        }
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -5172,6 +5183,25 @@ void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta) {
     maybe_persist_settings(app);
 }
 
+static bool player_library_uses_import(const PlayerApp *app, const char *path,
+                                       const GameRecord *except) {
+    for (int i = 0; i < app->library.count; ++i) {
+        const NkGameEntry *entry = &app->library.entries[i];
+        if (except && strcmp(except->disc_id, entry->disc_id) == 0 &&
+            strcmp(except->iso_path, entry->iso_path) == 0) continue;
+        if (player_stage_same_import_path(path, entry->iso_path) ||
+            player_stage_same_import_path(path, entry->source_image_path)) return true;
+    }
+    return false;
+}
+
+static void player_remove_unused_import(PlayerApp *app, const char *path) {
+    if (!player_stage_path_is_imported_disc(path) || player_library_uses_import(app, path, NULL)) return;
+    if (!player_stage_remove_imported_disc(path)) {
+        player_dev_log_add(app, "import", "The imported disc copy could not be deleted.");
+    }
+}
+
 bool player_app_remove_game(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const char *disc_id = app->games[game_index].disc_id;
@@ -5185,8 +5215,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index) {
     char iso[sizeof(app->games[game_index].iso_path)];
     snprintf(sha1, sizeof(sha1), "%s", app->games[game_index].content_sha1);
     snprintf(iso, sizeof(iso), "%s", app->games[game_index].iso_path);
-    /* Only the library entry is removed. The user's ISO file on disk is
-     * never touched. */
+    char source[sizeof(app->games[game_index].source_image_path)];
+    snprintf(source, sizeof(source), "%s", app->games[game_index].source_image_path);
+    /* Delete only our import, and only after the library accepts removal. */
     bool by_file = !sha1[0] && iso[0];
     /* As for an add: a removal the file did not take is undone in memory too,
        so the card stays while library.json keeps the title (audit 2026-11-17). */
@@ -5210,6 +5241,8 @@ bool player_app_remove_game(PlayerApp *app, int game_index) {
         return false;
     }
     free(before);
+    player_remove_unused_import(app, iso);
+    if (!player_stage_same_import_path(iso, source)) player_remove_unused_import(app, source);
     player_app_sync_library(app);
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
@@ -5332,6 +5365,15 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
     if (player_app_removal_blocker(app, game_index) != NULL) return false;
     const char *disc = app->games[game_index].disc_id;
     snprintf(plan->disc_id, sizeof(plan->disc_id), "%s", disc);
+    const GameRecord *game = &app->games[game_index];
+    const char *imports[] = { game->iso_path, game->source_image_path };
+    for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++) {
+        if (i > 0 && player_stage_same_import_path(imports[0], imports[i])) continue;
+        if (player_stage_path_is_imported_disc(imports[i]) &&
+            !player_library_uses_import(app, imports[i], game)) {
+            snprintf(plan->imported_discs[i], sizeof(plan->imported_discs[i]), "%s", imports[i]);
+        }
+    }
     /* Every folder below is the disc ID's. Another image with it (a retail
        disc beside its fan translation) uses them and the saves, so they stay. */
     for (int i = 0; i < app->game_count; i++) {
@@ -5683,6 +5725,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    if (app->active_view != view) app->content_flow_serial++;
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -6077,6 +6120,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
+    {"FACTORY_RESET_UNVERIFIED_ROOT", "Reset refused"},
     /* A defect in the player (docs/FAILURE_CODES.md), such as a full per-game play
        table: whichever operation raised it, the badge does not guess its subject. */
     {"INTERNAL_ERROR", "Player problem"},
@@ -7360,8 +7404,9 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!out || out_size == 0u) return;
     out[0] = '\0';
     if (!app) return;
-    const char *notices[] = {app->data_folder_notice, app->library_notice, app->drop_notice,
-                             app->cli_notice, app->kept_copies_notice};
+    const char *notices[] = {app->content_import_notice, app->data_folder_notice,
+                             app->library_notice, app->drop_notice, app->cli_notice,
+                             app->kept_copies_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -8689,7 +8734,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  sizeof(app->build_session.prerequisites_root), "%s", bundled.root);
         have_python = have_gcc = have_make = true;
     } else {
-        have_python = package_builder_find_python_in_root(user_data_root,
+        have_python = package_builder_find_python_in_root(app->install_root, user_data_root,
                                                           python_path, sizeof(python_path));
         have_gcc = package_builder_find_tool_in_root("gcc", user_data_root,
                                                      gcc_path, sizeof(gcc_path));
@@ -9119,20 +9164,85 @@ static bool player_path_within(const char *path, const char *root) {
     return path[n] == '\0' || path[n] == '/' || path[n] == '\\';
 }
 
-size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
-                                        size_t cap) {
+/* The folders a reset may move that exist now, resolved and never created (looking does
+   not make a folder to move). */
+static size_t player_factory_reset_candidates(char found[][NK_MAX_PATH]) {
     static const NkPathType types[] = {
         NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
     };
-    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     size_t count = 0;
-    /* Resolved, never created: looking does not make a folder to move. */
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        if (nk_platform_resolve_path(types[i], found[count], sizeof(found[count])) &&
+        if (nk_platform_resolve_path(types[i], found[count], NK_MAX_PATH) &&
             nk_platform_dir_exists(found[count])) {
             ++count;
         }
     }
+    return count;
+}
+
+/* The move plan is built from the folders' names: one named inside another goes with it,
+   and the rest move one by one. That holds only when each pair of folders nests on disk
+   exactly as their names do. A link or junction in a folder or one of its parents can put a
+   folder inside another under an unrelated name, or make two names one folder; a reset
+   would then move a folder again inside an earlier move. False then, or when a folder's
+   place on disk cannot be read. */
+static bool player_factory_reset_nesting_matches_disk(void) {
+    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    size_t count = player_factory_reset_candidates(found);
+    for (size_t i = 0; i < count; ++i) {
+        if (!nk_platform_real_path(found[i], real[i], sizeof(real[i]))) return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = 0; j < count; ++j) {
+            if (i != j && player_path_within(found[i], found[j]) !=
+                              player_path_within(real[i], real[j]))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool player_factory_reset_known_layout(void) {
+    char data[NK_MAX_PATH];
+    char config[NK_MAX_PATH];
+    if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) ||
+        !nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) ||
+        strcmp(data, "/") == 0 || strcmp(config, "/") == 0) return false;
+    if (!player_factory_reset_nesting_matches_disk()) return false;
+    if (!player_path_within(config, data) && !player_path_within(data, config)) return true;
+    if (strcmp(data, config) != 0) return false;
+
+    /* Collocated legacy Linux XDG defaults still name a platform-derived Nakagawa
+       directory. An override, a portable root or Android cannot report that layout. */
+    NkUserDataLayout layout;
+    char real_data[NK_MAX_PATH];
+    return nk_platform_user_data_layout(&layout) && layout.old_in_use &&
+           strcmp(data, layout.old_layout.path[NK_PATH_DATA]) == 0 &&
+           strcmp(config, layout.old_layout.path[NK_PATH_CONFIG]) == 0 &&
+           nk_platform_dir_exists(data) && nk_platform_real_path(data, real_data, sizeof(real_data)) &&
+           strcmp(data, real_data) == 0;
+}
+
+static bool player_factory_reset_check_root(PlayerApp *app) {
+    if (player_factory_reset_known_layout()) return true;
+    player_app_set_error(app, "FACTORY_RESET_UNVERIFIED_ROOT", "Factory reset can't verify this data folder",
+                         "Nakagawa cannot verify that it can safely move the folders in use here. Nothing was moved.",
+                         "Back to settings", VIEW_SETTINGS);
+    return false;
+}
+
+void player_app_open_factory_reset(PlayerApp *app) {
+    if (app && player_factory_reset_check_root(app)) {
+        player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+    }
+}
+
+size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
+                                        size_t cap) {
+    if (!player_factory_reset_known_layout()) return 0;
+    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    size_t count = player_factory_reset_candidates(found);
     /* A runtime root (--runtime-root) is not one of them: it can be a checkout or an
        install folder, whose own files a reset must never move. One inside these
        folders goes with them (audit 2026-11-17). */
@@ -9172,6 +9282,7 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
                              "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    if (!player_factory_reset_check_root(app)) return false;
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
     size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
@@ -9212,10 +9323,8 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
         }
         printf("[PLAYER] Factory reset: moved %s to %s\n", folders[i], moved[i]);
     }
-    /* Logs stay where they are (the confirm dialog says so). Where the data folder is the
-       root of a rooted layout (a data-root override, or Android's NK_ANDROID_DATA_DIR), the
-       logs folder is inside it and moved with it, so it is moved back. The reset is already
-       done if that fails: the logs are then in the backup, and stderr and the developer log say so. */
+    /* Logs stay where they are. If they were inside a folder that moved, put them back.
+       If that fails, the logs are in the backup and both stderr and the developer log say so. */
     char logs[NK_MAX_PATH];
     if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
         for (size_t i = 0; i < count; ++i) {
@@ -11568,6 +11677,7 @@ bool player_app_adopt_profile_executable(PlayerApp *app, int game_index) {
 
 void player_app_start_setup_wizard(PlayerApp *app) {
     if (!app) return;
+    app->content_flow_serial++;
     memset(&app->wizard, 0, sizeof(app->wizard));
     app->wizard.step = WIZARD_STEP_WELCOME;
     app->wizard.extraction_result = NK_OK;
@@ -11653,8 +11763,65 @@ void player_app_wizard_begin_extraction(PlayerApp *app) {
              "Copying the game's files into Nakagawa's data folder…");
 }
 
+bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
+                                     WizardStep step, unsigned serial) {
+    return app->content_flow_serial == serial && app->active_view == view &&
+           (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
+}
+
+void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {
+    char *status = app->content_import_notice;
+    size_t size = sizeof(app->content_import_notice);
+    if (font) {
+        status = app->wizard.font_message;
+        size = sizeof(app->wizard.font_message);
+        app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
+        status = app->wizard.status_message;
+        size = sizeof(app->wizard.status_message);
+    }
+    if (percent == 100) snprintf(status, size, "Checking the copied file...");
+    else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
+    else snprintf(status, size, "Copying the picked file...");
+}
+
+bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
+    return app->pending_content_import &&
+           player_stage_same_import_path(app->pending_content_path, path);
+}
+
+void player_app_finish_content_import(PlayerApp *app, bool committed) {
+    if (!app->pending_content_import) return;
+    if (!committed &&
+        (player_app_content_import_matches(app, app->inspecting_game.iso_path) ||
+         player_app_content_import_matches(app, app->inspecting_game.source_image_path))) {
+        memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+        player_app_wizard_reset_extraction(app);
+        app->wizard.iso_selected = false;
+    }
+    if (!player_stage_finish_import(app->pending_content_import, committed)) {
+        snprintf(app->library_notice, sizeof(app->library_notice),
+                 "The imported disc's write record could not be finalized. Restart to recover it.");
+        fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
+    }
+    app->pending_content_import = NULL;
+    app->pending_content_path[0] = '\0';
+}
+
+void player_app_content_import_inspected(PlayerApp *app) {
+    if (!app->pending_content_import || app->psn_conversion_active) return;
+    if (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+        app->active_view == VIEW_UNSUPPORTED_TITLE ||
+        (app->active_view == VIEW_SETUP_WIZARD && app->wizard.iso_selected)) {
+        if (player_app_content_import_matches(app, app->inspecting_game.iso_path) ||
+            player_app_content_import_matches(app, app->inspecting_game.source_image_path)) return;
+    }
+    player_app_finish_content_import(app, false);
+}
+
 void player_app_wizard_back(PlayerApp *app) {
     if (!app) return;
+    app->content_flow_serial++;
     switch (app->wizard.step) {
         case WIZARD_STEP_WELCOME:
             player_app_wizard_cancel(app);
@@ -11674,6 +11841,7 @@ void player_app_wizard_back(PlayerApp *app) {
                                    : "Cancelling the copy…");
                 break;
             }
+            player_app_finish_content_import(app, false);
             app->wizard.step = WIZARD_STEP_SELECT_GAME;
             break;
         case WIZARD_STEP_SYSTEM_FONTS:
@@ -11697,6 +11865,7 @@ void player_app_wizard_skip_options(PlayerApp *app) {
 
 void player_app_wizard_cancel(PlayerApp *app) {
     if (!app) return;
+    app->content_flow_serial++;
     if (app->wizard.is_extracting) {
         app->wizard.extraction_cancel_requested = true;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
@@ -11704,7 +11873,8 @@ void player_app_wizard_cancel(PlayerApp *app) {
                                                   : "Cancelling the copy…");
         return;
     }
-    app->active_view = VIEW_LIBRARY;
+    player_app_finish_content_import(app, false);
+    player_app_set_view(app, VIEW_LIBRARY);
 }
 
 void player_app_wizard_reset_extraction(PlayerApp *app) {
@@ -14054,44 +14224,50 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
         return false;
     }
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
-    if (!nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error))) {
+    bool ok = nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error));
+    return player_app_note_font_import(app, ok ? &result : NULL, error);
+}
+
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error) {
+    if (!app) return false;
+    if (!result) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "Import stopped: %s.", error);
         app->wizard.font_message_kind = PLAYER_NOTE_ERROR;
         player_app_refresh_font_status(app);
         return false;
     }
-    if (result.imported_count == 0) {
+    if (result->imported_count == 0) {
         /* Say why, from the first file that was not used: a refusal, or several files for one slot. */
         const char *reason = "no .pgf file names a PSP font slot";
-        for (int i = 0; i < result.file_count; i++) {
-            if (result.files[i].detail[0] != '\0' && strstr(result.files[i].detail, "not imported") != NULL) {
-                reason = result.files[i].detail;
+        for (int i = 0; i < result->file_count; i++) {
+            if (result->files[i].detail[0] != '\0' && strstr(result->files[i].detail, "not imported") != NULL) {
+                reason = result->files[i].detail;
                 break;
             }
-            if (result.files[i].detail[0] != '\0' && strncmp(result.files[i].detail, "refused", 7) == 0) {
-                reason = result.files[i].detail;
+            if (result->files[i].detail[0] != '\0' && strncmp(result->files[i].detail, "refused", 7) == 0) {
+                reason = result->files[i].detail;
             }
         }
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "No font was imported: %.400s.", reason);
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
-    } else if (result.replacement_count > 0) {
+    } else if (result->replacement_count > 0) {
         /* A replacement font is imported, but it is not the PSP's own, so the message does
            not call it one and says what it changes. */
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "Imported %d font file(s) into the player's font cache. %d of them %s, not your "
                  "PSP's own, so text still looks different.",
-                 result.imported_count, result.replacement_count,
-                 result.replacement_count == 1 ? "is a replacement font" : "are replacement fonts");
+                 result->imported_count, result->replacement_count,
+                 result->replacement_count == 1 ? "is a replacement font" : "are replacement fonts");
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
     } else {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
-                 "Imported %d PSP font file(s) into the player's font cache.", result.imported_count);
+                 "Imported %d PSP font file(s) into the player's font cache.", result->imported_count);
         app->wizard.font_message_kind = PLAYER_NOTE_DONE;
     }
     player_app_refresh_font_status(app);
-    return result.imported_count > 0;
+    return result->imported_count > 0;
 }
 
 bool player_app_fonts_import_from_psp(PlayerApp *app) {
