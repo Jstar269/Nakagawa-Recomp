@@ -628,7 +628,7 @@ class TestClassLevelRouting(unittest.TestCase):
                 SOURCE = ROOT / "src" / "rt" / "alpha.c"
 
                 class A(unittest.TestCase):
-                    pass
+                    ALSO = "src/rt/alpha.c"
             """,
             "a module-level helper naming the selected class": """
                 class A(unittest.TestCase):
@@ -657,9 +657,15 @@ class TestClassLevelRouting(unittest.TestCase):
                 del A
             """,
         }
+        # Each case also has a class that names nothing, so a narrowed answer would leave it out.
+        unrelated = """
+            class Unrelated(unittest.TestCase):
+                pass
+        """
         for label, body in cases.items():
             with self.subTest(label):
-                self.assertEqual(self.selection({"test_whole": body}, ["src/rt/alpha.c"]), {"tools.test_whole": None})
+                self.assertEqual(self.selection({"test_whole": dedent(body) + dedent(unrelated)}, ["src/rt/alpha.c"]),
+                                 {"tools.test_whole": None})
 
     def test_a_module_selected_by_another_rule_runs_whole(self) -> None:
         body = """
