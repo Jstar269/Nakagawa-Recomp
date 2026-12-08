@@ -10,9 +10,10 @@ documents the current renderer and codec decisions.
 | Tier | Target | Scope |
 | --- | --- | --- |
 | Exists | Windows x64 | Windows 11 player and runtime. |
-| Exists | Linux x64 | Runtime and development player, built and tested in hosted CI; no Linux player release yet. See the tested routes and player limits in [Linux development](LINUX_DEVELOPMENT.md). Steam Deck runs the same Linux build but has no device result yet. |
+| Exists | Linux x64 | Runtime and development player, built and tested in hosted CI; no Linux player release yet. See the tested routes and player limits in [Linux development](LINUX_DEVELOPMENT.md). |
+| Untested | Steam Deck (SteamOS, x86_64 Linux) | The Linux x64 build is expected to apply, but no device result exists yet. |
 | In progress | Android arm64 | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
-| In progress | New Nintendo 3DS Lite | Separate static homebrew build. The initial software GE showcase has device evidence. See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
+| In progress | New Nintendo 3DS Lite | Separate static homebrew build. The public gu-cube with the software GE has run once on a physical New 3DS, at `52ee761ed` ([#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) records the run). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
 | Planned | Linux arm64 | First target. Reuse Linux providers on Raspberry Pi 4/5 and ARM handhelds. Qualify OpenGL ES presentation independently of hardware GE. |
 | Planned | Windows ARM64 | Reuse Win32 providers. Validate the calling convention, PE machine and arm64 dependencies. |
 | Planned | macOS arm64 and x86_64 | Reuse POSIX/SDL3. Qualify MoltenVK portability or GL on each architecture through a dedicated hosted CI change. |
