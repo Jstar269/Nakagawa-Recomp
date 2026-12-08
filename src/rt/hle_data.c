@@ -2820,6 +2820,21 @@ static uint32_t io_ms0_file_ioctl_boundary(uint32_t cmd, int asynchronous) {
 static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen,
                                    uint32_t out, uint32_t outlen, int asynchronous);
 
+/* Whether the PGD setup (ioctl 0x04100001) may go on to the descriptor: the backend reports its
+ * keys available. Every public build links pgd_unavailable.c, so the checks after this one are
+ * reached only through the selftest seam below, which answers "available" and nothing else: no
+ * key, no backend call. */
+#ifdef SR_HLE_THREAD_SELFTEST
+static int s_test_pgd_keys_available;
+void sr_hle_test_set_pgd_keys_available(int available) { s_test_pgd_keys_available = available; }
+#endif
+static int pgd_setup_keys_available(void) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_pgd_keys_available) return 1;
+#endif
+    return sr_pgd_keys_available();
+}
+
 /* sceIoIoctl (NID 0x63632449): device control on an open fd. First hit live
  * 2026-07-18, right after the first real savegame started existing (boot now
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
@@ -2938,7 +2953,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         return 0;
     case 0x04100001: { /* PGD protected-file setup */
         if (!in || inlen < 16u) return 0x80510204u;
-        if (!sr_pgd_keys_available()) {
+        if (!pgd_setup_keys_available()) {
             static atomic_flag announced = ATOMIC_FLAG_INIT;
             if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed)) {
                 fprintf(stderr,

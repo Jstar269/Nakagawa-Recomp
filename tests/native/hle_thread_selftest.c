@@ -5539,6 +5539,7 @@ static void test_io_memory_stick_cells_through_syscall(void) {
 
 /* The public runtime refuses a PGD setup on a disc-backed descriptor without
  * reading the file or changing its position. The fixture has only a format marker. */
+extern void sr_hle_test_set_pgd_keys_available(int available);
 static void test_io_ioctl_pgd_unavailable(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
@@ -5558,18 +5559,21 @@ static void test_io_ioctl_pgd_unavailable(void) {
     int saved_fd = -1;
     const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     expect(capturing, "PGD boundary: capture production diagnostics");
+    uint32_t rc[2];
     for (unsigned attempt = 0; attempt < 2u; attempt++) {
         CpuState cpu = {0};
         cpu.r[4] = fd;
         cpu.r[5] = 0x04100001u;
         cpu.r[6] = MS_CELL_IOCTL_IN;
         cpu.r[7] = 16u;
-        expect(sr_syscall(&cpu, NID_IO_IOCTL_DISC0) == 0x80510204u,
-               "PGD boundary: setup refuses with the established guest error");
+        rc[attempt] = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
     }
+    char output[2048] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
+    expect(rc[0] == 0x80510204u && rc[1] == 0x80510204u,
+           "PGD boundary: setup refuses with the established guest error");
     if (capturing) {
-        char output[2048];
-        hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
         const char *notice = strstr(output, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:");
         expect(notice && !strstr(notice + 1, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:"),
                "PGD boundary: two refused requests produce one named diagnostic");
@@ -5577,6 +5581,36 @@ static void test_io_ioctl_pgd_unavailable(void) {
     expect(atomic_load(&s_umd_synthetic_reads) == reads &&
                ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
            "PGD boundary: refusal leaves the file untouched");
+
+    /* With a backend that reports its keys available (the selftest seam: it answers "available"
+     * and nothing else), a disc-backed descriptor has no host file to read the header from: the
+     * setup refuses with the same error, names no unavailable backend, reads nothing and keeps
+     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup reads the
+     * header through a NULL host file. */
+    sr_hle_test_set_pgd_keys_available(1);
+    capture = NULL;
+    saved_fd = -1;
+    const int capturing2 = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing2, "PGD boundary: capture production diagnostics with keys available");
+    uint32_t rc_keys;
+    {
+        CpuState cpu = {0};
+        cpu.r[4] = fd;
+        cpu.r[5] = 0x04100001u;
+        cpu.r[6] = MS_CELL_IOCTL_IN;
+        cpu.r[7] = 16u;
+        rc_keys = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+    }
+    char output2[2048] = "";
+    if (capturing2) hle_data_stderr_capture_end(capture, saved_fd, output2, sizeof(output2));
+    sr_hle_test_set_pgd_keys_available(0);
+    expect(rc_keys == 0x80510204u,
+           "PGD boundary: with keys available a disc-backed setup still refuses with 0x80510204");
+    expect(capturing2 && !strstr(output2, "PGD_SETUP_UNAVAILABLE") && !strstr(output2, "PGD "),
+           "PGD boundary: and names neither an unavailable backend nor a PGD open");
+    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
+               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
+           "PGD boundary: and reads nothing and keeps the position");
     expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
            "PGD boundary: the descriptor closes after refusal");
     s_umd_io_synthetic_enabled = 0;
