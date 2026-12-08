@@ -187,6 +187,59 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         self.assertNotIn("-w", options("h264_api"))
         self.assertIn("-Wall", options("h264_api"))
 
+    def _options(self, name: str) -> list[str]:
+        match = re.search(r"target_compile_options\(\$\{target\}_" + name + r" PRIVATE(.*?)\)",
+                          self.cmake, re.S)
+        self.assertIsNotNone(match, f"no compile options for ${{target}}_{name}")
+        assert match is not None
+        return match.group(1).split()
+
+    def test_generated_c_compiles_as_a_package_build_compiles_it(self) -> None:
+        """#3968: the bundled title compiled its generated C at -O0 -w, without
+        -fno-strict-aliasing, while a package compiles it at PACKAGE_RECOMP_OPT with RECOMP_FLAGS.
+        The level comes from package_cache.py (nk_package_optimization) and the flags are the
+        Makefile's RECOMP_FLAGS after $(RECOMP_OPT)."""
+        self.assertEqual(self._options("gen"), ["${recomp_opt}", "${recomp_flags}", "${elf_visibility}"])
+        self.assertIn('nk_package_optimization("${root}" runtime_opt recomp_opt)', self.cmake)
+        recomp = re.search(r"^\s*set\(recomp_flags ([^)]*)\)", self.cmake, re.M)
+        gcc_only = re.search(r"list\(APPEND recomp_flags ([^)]*)\)", self.cmake)
+        self.assertIsNotNone(recomp)
+        self.assertIsNotNone(gcc_only)
+        assert recomp is not None and gcc_only is not None
+        smoke = (ROOT / "mk" / "smoke_gates.mk").read_text(encoding="utf-8")
+        make_flags = re.search(r"^RECOMP_FLAGS \?= \$\(RECOMP_OPT\) (.*)$", smoke, re.M)
+        make_gcc_only = re.search(r"^RECOMP_GCC_ONLY_FLAGS := \$\(if \$\(RECOMP_CC_IS_CLANG\),,(.*)\)$",
+                                  smoke, re.M)
+        self.assertIsNotNone(make_flags)
+        self.assertIsNotNone(make_gcc_only)
+        assert make_flags is not None and make_gcc_only is not None
+        self.assertEqual(recomp.group(1).split(),
+                         [word for word in make_flags.group(1).split() if not word.startswith("$(")])
+        self.assertIn("-fno-strict-aliasing", recomp.group(1).split())
+        self.assertEqual(gcc_only.group(1).split(), make_gcc_only.group(1).split())
+        # A unit codegen gave a lower level takes it after the target's options, so it wins.
+        self.assertIn("nk_title_unit_fallbacks(\"${package_dir}\" \"${title_id}\" unit_fallbacks ${generated})",
+                      self.cmake)
+        self.assertRegex(self.cmake, r"set_property\(SOURCE \"\$\{CMAKE_MATCH_1\}\" APPEND PROPERTY "
+                                     r"COMPILE_OPTIONS \"\$\{CMAKE_MATCH_2\}\"\)")
+
+    def test_the_runtime_compiles_at_the_package_runtime_level(self) -> None:
+        # The Makefile compiles these with CFLAGS, which start with RUNTIME_OPT; ge.c keeps
+        # GE_CFLAGS' own -O2.
+        for name in ("rt", "atrac", "h264", "h264_api"):
+            with self.subTest(name=name):
+                self.assertEqual(self._options(name)[0], "${runtime_opt}")
+                self.assertIn("-fno-strict-aliasing", self._options(name))
+        self.assertEqual(self._options("ge")[0], "-O2")
+
+    def test_every_title_object_hides_its_symbols_and_the_link_binds_them(self) -> None:
+        for name in ("rt", "ge", "atrac", "h264", "h264_api", "gen"):
+            with self.subTest(name=name):
+                self.assertIn("${elf_visibility}", self._options(name))
+        self.assertIn("set(elf_visibility -fvisibility=hidden)", self.cmake)
+        self.assertIn("target_compile_options(${target} PRIVATE ${elf_visibility})", self.cmake)
+        self.assertIn("target_link_options(${target} PRIVATE -Wl,-Bsymbolic)", self.cmake)
+
     def test_ge_compile_definitions_match_the_makefile(self) -> None:
         """The `${target}_ge` object is the Makefile's RT_GE_O (GE_CFLAGS). A macro the
         Makefile always passes to ge.c must reach the Android title build too, or ge.c
@@ -989,6 +1042,8 @@ class AndroidMakeTargetTests(unittest.TestCase):
         # would register with the C library, and the shim's _exit() would drop every one.
         for flag in ("-shared", "-Wl,--wrap=exit", "-Wl,--wrap=_exit", "-Wl,--wrap=_Exit", "-Wl,--wrap=atexit"):
             self.assertIn(flag, link_words)
+        # The library binds its own references (#3968), as nk_add_title_runtime links it.
+        self.assertIn("-Wl,-Bsymbolic", link_words)
         rsp = (out.split(f"-o {library}", 1)[1]).split("\n", 3)[:3]
         self.assertIn("-lSDL3 -lvulkan", " ".join(rsp))
         self.assertIn("-lm -llog -landroid", " ".join(rsp))
@@ -1062,6 +1117,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
         compiles = [c for c in commands if re.search(r" -c \S+\.c -o \S+\.o\b", c)]
         self.assertGreater(len(compiles), 150)
         self.assertEqual([c for c in compiles if "-fPIC" not in c.split()], [])
+        # #3968: and hidden, so the title library exports only its declared entry points.
+        self.assertEqual([c for c in compiles if "-fvisibility=hidden" not in c.split()], [])
+        generated = [c for c in compiles if re.search(r" -c \S+/demo_recomp_0\.c ", c)]
+        self.assertEqual(len(generated), 1)
+        self.assertIn("-fno-strict-aliasing", generated[0].split())
         sources = {m.group(1) for c in compiles for m in [re.search(r" -c (\S+\.c) ", c)] if m}
         self.assertIn("src/core/nk_platform_posix.c", sources)
         self.assertNotIn("src/core/nk_platform_win32.c", sources)
@@ -1961,6 +2021,119 @@ elif command == "rev-parse":
 """
 
 
+def _cmake_function(text: str, name: str) -> str:
+    """The text of `function(<name> ...)` through its `endfunction()` in CMakeLists.txt."""
+    match = re.search(r"^function\(" + re.escape(name) + r" .*?^endfunction\(\)$", text, re.S | re.M)
+    if match is None:
+        raise AssertionError(f"CMakeLists.txt has no function({name} ...)")
+    return match.group(0)
+
+
+class AndroidTitleOptimizationTests(unittest.TestCase):
+    """nk_package_optimization and nk_title_unit_fallbacks (CMakeLists.txt, #3968), run by CMake in
+    script mode from their own text: the bundled title takes the package build's levels from
+    tools/nk_core/package_cache.py and each unit's lower level from <title-id>_recomp_opt.mk."""
+
+    def setUp(self) -> None:
+        self.cmake = shutil.which("cmake")
+        if not self.cmake:
+            self.skipTest("CMake is required")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-opt-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.functions = "\n".join(_cmake_function(text, name) for name in
+                                   ("nk_package_optimization", "nk_title_unit_fallbacks"))
+        self.package = self.work / "package"
+        self.package.mkdir()
+        self.sources = [self.package / name for name in ("demo_recomp.c", "demo_recomp_0.c",
+                                                         "demo_recomp_1.c", "nk_lib_ab12.c")]
+        for source in self.sources:
+            source.write_text("/* generated */\n", encoding="utf-8")
+
+    def _run(self, root: Path) -> subprocess.CompletedProcess[str]:
+        script = self.work / "probe.cmake"
+        script.write_text(self.functions + "\n" + "\n".join((
+            'nk_package_optimization("${ROOT}" runtime recomp)',
+            'message(STATUS "LEVELS ${runtime} ${recomp}")',
+            'nk_title_unit_fallbacks("${PACKAGE}" demo pairs ${SOURCES})',
+            'message(STATUS "PAIRS ${pairs}")')) + "\n", encoding="utf-8")
+        sources = ";".join(source.as_posix() for source in self.sources)
+        return subprocess.run([cast_str(self.cmake), f"-DROOT={root.as_posix()}",
+                               f"-DPACKAGE={self.package.as_posix()}", f"-DSOURCES={sources}",
+                               "-P", str(script)],
+                              capture_output=True, text=True, timeout=120, check=False)
+
+    def _opt_mk(self, *rows: str) -> None:
+        (self.package / "demo_recomp_opt.mk").write_text(
+            "# Generated by tools/codegen.py. Do not edit by hand.\n" + "".join(f"{row}\n" for row in rows),
+            encoding="ascii")
+
+    @staticmethod
+    def _error(ran: subprocess.CompletedProcess[str]) -> str:
+        """CMake's message text with its line wrapping undone."""
+        return " ".join(ran.stderr.split())
+
+    @staticmethod
+    def _line(output: str, tag: str) -> str:
+        return next((line.split(tag, 1)[1].strip() for line in output.splitlines() if tag in line), "")
+
+    def test_the_levels_are_the_package_builds(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            from nk_core import package_cache  # noqa: PLC0415
+        finally:
+            sys.path.remove(str(ROOT / "tools"))
+        self._opt_mk()
+        ran = self._run(ROOT)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self._line(ran.stdout, "LEVELS"),
+                         f"{package_cache.PACKAGE_RUNTIME_OPT} {package_cache.PACKAGE_RECOMP_OPT}")
+        self.assertEqual(self._line(ran.stdout, "PAIRS"), "")
+
+    def test_the_levels_follow_package_cache(self) -> None:
+        # Read, not copied: another value in package_cache.py is the value CMake uses.
+        root = self.work / "root"
+        (root / "tools" / "nk_core").mkdir(parents=True)
+        (root / "tools" / "nk_core" / "package_cache.py").write_text(
+            'PACKAGE_RUNTIME_OPT = "-O3"\nPACKAGE_RECOMP_OPT = "-O2"\n', encoding="utf-8")
+        self._opt_mk()
+        ran = self._run(root)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self._line(ran.stdout, "LEVELS"), "-O3 -O2")
+        (root / "tools" / "nk_core" / "package_cache.py").write_text(
+            'PACKAGE_RUNTIME_OPT = "-O3"\nPACKAGE_RECOMP_OPT = os.environ["X"]\n', encoding="utf-8")
+        ran = self._run(root)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("cannot read 'PACKAGE_RECOMP_OPT = os.environ", self._error(ran))
+
+    def test_a_unit_codegen_gave_a_lower_level_keeps_it(self) -> None:
+        self._opt_mk("# unit demo_recomp_1 body f_08804000 bytes 4000001",
+                     "RECOMP_UNIT_OPT_demo_recomp_1 := -O0",
+                     "# unit nk_lib_ab12 body f_08900000 bytes 4100000",
+                     "RECOMP_UNIT_OPT_nk_lib_ab12 := -O0")
+        ran = self._run(ROOT)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        package = self.package.as_posix()
+        self.assertEqual(self._line(ran.stdout, "PAIRS"),
+                         f"{package}/demo_recomp_1.c=-O0;{package}/nk_lib_ab12.c=-O0")
+
+    def test_a_package_without_its_unit_levels_stops_the_configure(self) -> None:
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("has no demo_recomp_opt.mk", self._error(ran))
+
+    def test_a_row_naming_no_generated_source_stops_the_configure(self) -> None:
+        self._opt_mk("RECOMP_UNIT_OPT_demo_recomp_7 := -O0")
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("names demo_recomp_7, which is not a generated source", self._error(ran))
+        self._opt_mk("RECOMP_UNIT_OPT_demo_recomp_1 = -O0")
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("cannot read 'RECOMP_UNIT_OPT_demo_recomp_1 = -O0'", self._error(ran))
+
+
 class AndroidPinnedDependencyTests(unittest.TestCase):
     """android/app/deps.cmake reuses a pinned checkout only when its fetch completed: one left
     at the pinned commit by a failed or killed submodule fetch is fetched again."""
@@ -2131,6 +2304,11 @@ int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
                                   "libc.so", "libdl.so"})
 ANDROID_TITLE_ENTRY = "nk_android_title_main"
+# What a title library may export (#3968): the entry TitleActivity calls, and the JNI entry
+# points nk_platform_posix.c declares JNIEXPORT. Everything else is compiled hidden and the link
+# takes -Bsymbolic, so no call or global read of the library's own goes through the PLT or GOT.
+ANDROID_TITLE_EXPORTS = frozenset({ANDROID_TITLE_ENTRY, "JNI_OnLoad"})
+ANDROID_TITLE_EXPORT_PREFIXES = ("Java_",)
 # The weak undefined symbols a title library may leave unresolved at its minSdk, the rule the
 # maintainer accepted on #3444: only memfd_create. It is a probe
 # that only tests its own address: compiler-rt's AArch64 FMV resolver
@@ -2149,7 +2327,8 @@ ANDROID_NDK_STUB_DIR = "NK_ANDROID_NDK_STUB_DIR"
 
 _EM_AARCH64 = 183
 _ET_DYN = 3
-_SHT_DYNSYM, _SHT_DYNAMIC = 11, 6
+_SHT_DYNSYM, _SHT_DYNAMIC, _SHT_RELA = 11, 6, 4
+_R_AARCH64_JUMP_SLOT = 1026
 _PT_LOAD, _PT_DYNAMIC = 1, 2
 _DT_NEEDED = 1
 _STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE = 1, 2, 10
@@ -2183,10 +2362,15 @@ class ElfDynamicInfo:
         self.exports: set[str] = set()
         self.undefined_strong: set[str] = set()
         self.undefined_weak: set[str] = set()
+        # Defined symbols a dynamic relocation names: the loader may bind each to another
+        # library's definition, so the code reaches it through a PLT or GOT entry.
+        self.self_bound: set[str] = set()
         self.dynamic_sections = [s[4] for s in sections if s[1] == _SHT_DYNAMIC]
         dynsym = [s for s in sections if s[1] == _SHT_DYNSYM]
         if len(dynsym) != 1:
             raise ValueError(f"{path.name}: expected one .dynsym section, found {len(dynsym)}")
+        dynsym_index = next(index for index, s in enumerate(sections) if s[1] == _SHT_DYNSYM)
+        defined_by_index: dict[int, str] = {}
         for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
             if kind == _SHT_DYNAMIC:
                 for position in range(offset, offset + size, entsize or 16):
@@ -2201,10 +2385,18 @@ class ElfDynamicInfo:
                     binding, name = info >> 4, string(link, name_offset)
                     if binding not in (_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE) or not name:
                         continue
+                    if shndx != 0:
+                        defined_by_index[(position - offset) // (entsize or 24)] = name
                     if shndx == 0:
                         (self.undefined_weak if binding == _STB_WEAK else self.undefined_strong).add(name)
                     elif other & 3 not in (_STV_HIDDEN, _STV_INTERNAL):
                         self.exports.add(name)
+        for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
+            if kind == _SHT_RELA and link == dynsym_index:
+                for position in range(offset, offset + size, entsize or 24):
+                    _offset, info, _addend = struct.unpack_from("<QQq", data, position)
+                    if (info >> 32) in defined_by_index:
+                        self.self_bound.add(defined_by_index[info >> 32])
 
 
 def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path) -> list[str]:
@@ -2234,6 +2426,18 @@ def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path
                         f"(segments at {info.dynamic_segments}, sections at {info.dynamic_sections})")
     if ANDROID_TITLE_ENTRY not in info.exports:
         problems.append(f"{library.name}: does not export {ANDROID_TITLE_ENTRY}")
+    extra_exports = sorted(name for name in info.exports - ANDROID_TITLE_EXPORTS
+                           if not name.startswith(ANDROID_TITLE_EXPORT_PREFIXES))
+    if extra_exports:
+        shown = ", ".join(extra_exports[:10]) + (f" and {len(extra_exports) - 10} more"
+                                                 if len(extra_exports) > 10 else "")
+        problems.append(f"{library.name}: exports {shown}; only {sorted(ANDROID_TITLE_EXPORTS)} and "
+                        f"{'/'.join(ANDROID_TITLE_EXPORT_PREFIXES)}* are visible (-fvisibility=hidden)")
+    if info.self_bound:
+        bound = sorted(info.self_bound)
+        shown = ", ".join(bound[:10]) + (f" and {len(bound) - 10} more" if len(bound) > 10 else "")
+        problems.append(f"{library.name}: reaches its own {shown} through a dynamic relocation "
+                        "(PLT or GOT); link with -Wl,-Bsymbolic")
     extra = sorted(set(info.needed) - ANDROID_TITLE_NEEDED)
     if extra:
         problems.append(f"{library.name}: needs {', '.join(extra)}, outside {sorted(ANDROID_TITLE_NEEDED)}")
@@ -2284,10 +2488,11 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
                    needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
                    undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = (),
                    load_segment: bool = True, dynamic_segments: int = 1,
-                   dynamic_segment_at_strtab: bool = False) -> Path:
+                   dynamic_segment_at_strtab: bool = False, self_bound: tuple[str, ...] = ()) -> Path:
     """An ELF64 shared object with the given dynamic records, for the checker's cases: one PT_LOAD
     over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves out the PT_LOAD, gives
-    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead."""
+    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead. Each name
+    in `self_bound` is one of `exports` that a JUMP_SLOT relocation in .rela.plt names."""
     strtab = bytearray(b"\0")
 
     def intern(text: str) -> int:
@@ -2295,21 +2500,27 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
         return len(strtab) - len(text) - 1
 
     symbols = bytearray(24)
+    order: list[str] = []
     for names, binding, shndx in ((exports, _STB_GLOBAL, 1), (undefined, _STB_GLOBAL, 0),
                                   (weak_undefined, _STB_WEAK, 0)):
         for name in names:
             symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
+            order.append(name)
+    relocations = b"".join(struct.pack("<QQq", 0, ((order.index(name) + 1) << 32) | _R_AARCH64_JUMP_SLOT, 0)
+                           for name in self_bound)
     dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
     phnum = int(load_segment) + dynamic_segments
     strtab_off = 64 + 56 * phnum
     dynsym_off = strtab_off + len(strtab)
     dynamic_off = dynsym_off + len(symbols)
-    shoff = dynamic_off + len(dynamic)
+    rela_off = dynamic_off + len(dynamic)
+    shoff = rela_off + len(relocations)
+    shnum = 5 if relocations else 4
     header = bytearray(64)
     header[:8] = b"\x7fELF\x02\x01\x01\x00"
     struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 64 if phnum else 0, shoff, 0, 64,
-                     56, phnum, 64, 4, 0)
-    file_size = shoff + 4 * 64
+                     56, phnum, 64, shnum, 0)
+    file_size = shoff + shnum * 64
     program = b""
     if load_segment:
         program += struct.pack("<IIQQQQQQ", _PT_LOAD, 4, 0, 0, 0, file_size, file_size, 0x1000)
@@ -2321,7 +2532,10 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
     sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
     sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNSYM, 0, 0, dynsym_off, len(symbols), 1, 1, 8, 24)
     sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNAMIC, 0, 0, dynamic_off, len(dynamic), 1, 0, 8, 16)
-    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + sections)
+    if relocations:
+        sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_RELA, 0, 0, rela_off, len(relocations), 2, 0, 8, 24)
+    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + relocations
+                     + sections)
     return path
 
 
@@ -2376,8 +2590,23 @@ class AndroidTitleLibraryCheckTests(unittest.TestCase):
         self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
 
     def test_a_library_without_the_title_entry_is_refused(self) -> None:
-        self.assertEqual(self._problems(exports=("main",)),
+        self.assertEqual(self._problems(exports=("JNI_OnLoad",)),
                          [f"libgame.so: does not export {ANDROID_TITLE_ENTRY}"])
+
+    def test_only_the_launchers_entry_points_may_be_exported(self) -> None:
+        # #3968: the JNI entry points stay visible; a runtime or generated symbol is hidden.
+        self.assertEqual(self._problems(exports=(ANDROID_TITLE_ENTRY, "JNI_OnLoad",
+                                                 "Java_io_github_jstar269_nakagawa_X_y")), [])
+        problems = self._problems(exports=(ANDROID_TITLE_ENTRY, "main", "f_08804000", "g_mem"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libgame.so: exports f_08804000, g_mem, main; only", problems[0])
+
+    def test_a_library_that_binds_its_own_symbol_dynamically_is_refused(self) -> None:
+        # Without -Bsymbolic a default-visibility definition is preemptible: its callers in the
+        # library go through a PLT slot (a JUMP_SLOT relocation naming the defined symbol).
+        problems = self._problems(self_bound=(ANDROID_TITLE_ENTRY,))
+        self.assertEqual(problems, [f"libgame.so: reaches its own {ANDROID_TITLE_ENTRY} through a "
+                                    "dynamic relocation (PLT or GOT); link with -Wl,-Bsymbolic"])
 
     def test_a_library_outside_the_set_is_refused(self) -> None:
         problems = self._problems(needed=("libSDL3.so", "libc.so", "libm.so", "libc++_shared.so"))
