@@ -60103,6 +60103,36 @@ static void test_partition_place_inferred_rules(void) {
     expect(fixed < 0x80000000u && hl10 == hf + 0x300u && hlow == hf + 0x300u, msg);
     pp_release(fixed); pp_release(g);
 
+    /* The same guard for a HighAligned request the arena cannot hold, served from a block freed below
+     * the bump pointer (partition_hole_alloc_high_aligned). Low blocks fill the partition to 0x800
+     * under its top; the freed block [hx, hx + 0x2000), hx % 0x10000 == 0x8000, lies above the Low
+     * block k. (its top - 0x1000) rounded down to 0x10000 lies inside k: the block must not start
+     * there. Where it goes instead is not asserted. */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t hprobe = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t ptop = pp_head(hprobe) + 0x100u;
+    pp_release(hprobe);
+    const uint32_t lprobe = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t k_lo = pp_head(lprobe);
+    pp_release(lprobe);
+    const uint32_t hx = ((k_lo + 0xffffu) & ~0xffffu) + 0x8000u;   /* hx % 0x10000 == 0x8000 */
+    const uint32_t k = pp_alloc(0u, hx - k_lo, 0u);                  /* [k_lo, hx) */
+    const uint32_t m = pp_alloc(0u, 0x2000u, 0u);                    /* [hx, hx + 0x2000) */
+    const uint32_t n = pp_alloc(0u, ptop - 0x800u - (hx + 0x2000u), 0u);
+    expect(hprobe < 0x80000000u && pp_head(k) == k_lo && pp_head(m) == hx && pp_head(n) == hx + 0x2000u,
+           "partition-place inferred: three Low blocks fill the partition to 0x800 under its top");
+    pp_release(m);
+    const uint32_t hh2 = pp_alloc(4u, 0x1000u, 0x10000u);
+    const uint32_t hh2_head = pp_head(hh2);
+    snprintf(msg, sizeof msg,
+             "partition-place: a HighAligned block from a freed block never starts below that block, over "
+             "the Low block under it (head 0x%08x, that block [0x%08x, 0x%08x))", hh2_head, k_lo, hx);
+    expect(!(hh2 < 0x80000000u && hh2_head < hx && hh2_head + 0x1000u > k_lo), msg);
+    pp_release(hh2); pp_release(n); pp_release(k);
+
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
 }
