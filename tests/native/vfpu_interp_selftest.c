@@ -102,6 +102,7 @@ static int g_failures = 0;
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
@@ -323,6 +324,7 @@ static int check_generated_vfpu_memory(void) {
         sr_cpu_lle_set_enabled(lane != 0);
         memory_write_count = 0;
         g_sr_last_writer_enabled = 1;
+        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 1);
         if (lane == 0) {
             generated_vfpu_memory_default(&s);
         } else if (lane == 1) {
@@ -337,6 +339,7 @@ static int check_generated_vfpu_memory(void) {
             }
         }
         g_sr_last_writer_enabled = 0;
+        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
         sr_cpu_lle_set_enabled(0);
 
         const unsigned count = sizeof expected / sizeof expected[0];
@@ -381,8 +384,10 @@ static int check_generated_svq_alignment(void) {
         for (unsigned i = 0; i < 4; i++) s.vi[20u + i] = 0xface0000u + i;
         memory_write_count = 0;
         g_sr_last_writer_enabled = 1;
+        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 1);
         generated_vfpu_svq_guard(&s);
         g_sr_last_writer_enabled = 0;
+        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
         if (skew) {
             CHECKB(bad, s.flow_kind == SR_FLOW_EXCEPTION && s.flow_target == vector &&
                    ((s.cop0[SR_CP0_CAUSE] >> 2) & 31u) == SR_EXC_ADES &&

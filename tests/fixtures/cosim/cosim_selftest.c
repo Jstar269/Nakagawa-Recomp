@@ -58,6 +58,7 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
@@ -498,6 +499,7 @@ static void run_lane(CosimLane *lane, const CosimCase *test, int mode,
     }
     g_active_write_log = &lane->writes;
     g_sr_last_writer_enabled = 1;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 1);
 
     lane->dispatch_result = dispatcher_boundary
         ? dispatch_call_try(&lane->state, COSIM_RA_REWRITE_CALLEE,
@@ -505,6 +507,7 @@ static void run_lane(CosimLane *lane, const CosimCase *test, int mode,
         : dispatch_try(&lane->state, test->address);
 
     g_sr_last_writer_enabled = 0;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
     g_active_write_log = NULL;
     sr_trace_close();
     s_cpu = NULL;
@@ -2550,10 +2553,12 @@ static void resume_lane_begin(CosimLane *lane, const char *trace_path, uint32_t 
     }
     g_active_write_log = &lane->writes;
     g_sr_last_writer_enabled = 1;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 1);
 }
 
 static int32_t resume_lane_end(CosimLane *lane, const char *trace_path) {
     g_sr_last_writer_enabled = 0;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
     g_active_write_log = NULL;
     sr_trace_close();
     g_cosim_yield_hook = NULL;

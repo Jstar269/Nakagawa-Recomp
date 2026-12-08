@@ -251,10 +251,15 @@ class TraceWindowProbeTests(unittest.TestCase):
         self.assertIn("$(CC) $(RECOMP_FLAGS)", MAKEFILE)
 
         # Each store helper is an inline main-RAM fast path that runs only while no store
-        # instrumentation is armed (sr_store_plain, which includes SR_WATCH_ACTIVE()), and
-        # otherwise the *_slow body, which reports the store to the watch.
+        # instrumentation is armed (sr_store_plain reads the armed word, whose SR_WATCH bit
+        # arming the watch sets, #3978), and otherwise the *_slow body, which reports the
+        # store to the watch.
         plain = body_of(RECOMP_H, "static inline int sr_store_plain(")
-        self.assertIn("SR_WATCH_ACTIVE()", plain)
+        self.assertIn("sr_store_armed() == 0u", plain)
+        self.assertIn(
+            "g_sr_watch_enabled = 1;\n    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);",
+            WINDOW_C.replace("\r\n", "\n"),
+        )
         for helper in ("sr_w8_pc", "sr_w16_pc", "sr_w32_pc"):
             body = body_of(RECOMP_H, f"static inline void {helper}(")
             self.assertIn("sr_store_plain()", body)

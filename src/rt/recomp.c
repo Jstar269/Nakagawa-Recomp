@@ -294,6 +294,7 @@ void sr_mem_init(void) {
         g_mem = arena + SR_RAM_BASE;
 #endif
         g_sr_heap_watch = getenv("SR_HEAP_WATCH") ? 1 : 0;
+        sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, g_sr_heap_watch != 0);
         if (g_sr_heap_watch) {
             fprintf(stderr,
                 "HEAP_WATCH: tracking first writes to dynamically freed allocator headers\n");

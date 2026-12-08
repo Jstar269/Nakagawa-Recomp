@@ -310,6 +310,7 @@ typedef struct {
 } SrMemWatch;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int      g_sr_mem_watch_count = 0;
+atomic_uint_least32_t g_sr_store_armed;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;

@@ -113,6 +113,7 @@ void sr_watch_configure(void) {
     s_watch_start = (uint64_t)start;
     s_watch_end = s_watch_start + (uint64_t)length;
     g_sr_watch_enabled = 1;
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
     fprintf(stderr, "SR_WATCH: armed addr=0x%08" PRIx32 " len=0x%llx\n",
             (uint32_t)s_watch_start, length);
 }

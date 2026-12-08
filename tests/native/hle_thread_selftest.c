@@ -562,6 +562,7 @@ static uint8_t *g_mem_base;
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_heap_watch;
 int g_sr_metadata_watch;
 uint32_t g_sr_mem_watch_context_pc = 0;
@@ -47382,19 +47383,38 @@ static void test_inline_stores_match_full_bodies(void) {
     expect(stores_ok, "inline stores land where the full loads read through every view");
     int gating_ok = sr_store_plain();
     g_sr_store_context_pc = 0x08801000u;
+    sr_store_armed_note(SR_STORE_ARMED_CONTEXT, 1);
     gating_ok &= !sr_store_plain();
     g_sr_store_context_pc = 0u;
+    sr_store_armed_note(SR_STORE_ARMED_CONTEXT, 0);
     g_sr_last_writer_enabled = 1;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 1);
     gating_ok &= !sr_store_plain();
     g_sr_last_writer_enabled = 0;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
     g_sr_mem_watch_count = 1;
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
     gating_ok &= !sr_store_plain();
     g_sr_mem_watch_count = 0;
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
     g_sr_heap_watch = 1;
+    sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, 1);
     gating_ok &= !sr_store_plain();
     g_sr_heap_watch = 0;
+    sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, 0);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    gating_ok &= !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
     gating_ok &= sr_store_plain();
     expect(gating_ok, "each armed store instrument sends stores to the full body");
+    /* One instrument disarming leaves the others armed (#3978): each owns only its bit. */
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
+    int shared_ok = !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
+    shared_ok &= sr_store_plain();
+    expect(shared_ok, "a store instrument that disarms leaves another one armed");
 }
 
 static void test_bulk_guest_span_atomicity(void) {

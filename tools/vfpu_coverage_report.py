@@ -175,6 +175,7 @@ uint32_t g_sr_debug = 0;
 int g_sr_metadata_watch = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_heap_watch = 0;
 int g_hle_depth = 0;
 CpuState *s_cpu = NULL;

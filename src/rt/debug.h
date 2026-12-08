@@ -25,6 +25,15 @@
 #ifndef PSP_RECOMP_RT_DEBUG_H
 #define PSP_RECOMP_RT_DEBUG_H
 
+#ifdef __cplusplus
+/* The C++ reference checker includes recomp.h, and so this header, for its layouts. */
+#include <atomic>
+typedef std::atomic_uint_least32_t atomic_uint_least32_t;
+#define SR_STORE_ARMED_ORDER std::memory_order_relaxed
+#else
+#include <stdatomic.h>
+#define SR_STORE_ARMED_ORDER memory_order_relaxed
+#endif
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -113,6 +122,32 @@ extern int g_sr_store_context_mem_gpr;
 extern uint32_t g_sr_store_context_mem_offset;
 extern unsigned g_sr_store_context_mem_words;
 extern int g_sr_last_writer_enabled;
+
+// ---- the store instruments' armed word (#3978) ----
+// A generated store to main RAM takes the inline path only while no store instrument is
+// armed (recomp.h sr_store_plain). Each instrument owns one bit of g_sr_store_armed and keeps
+// it set exactly while it is armed, so that test is one load and one compare rather than a
+// load of each instrument's own state. Whatever changes an instrument's state calls
+// sr_store_armed_note with its bit and the new state; tools/test_debug.py checks that
+// every assignment to one of the five states does. The states keep their meaning for the
+// instrumented store bodies and every other reader.
+#define SR_STORE_ARMED_CONTEXT     0x01u  /* g_sr_store_context_pc != 0 */
+#define SR_STORE_ARMED_LAST_WRITER 0x02u  /* g_sr_last_writer_enabled != 0 */
+#define SR_STORE_ARMED_MEM_WATCH   0x04u  /* g_sr_mem_watch_count != 0 */
+#define SR_STORE_ARMED_HEAP_WATCH  0x08u  /* g_sr_heap_watch != 0 */
+#define SR_STORE_ARMED_SR_WATCH    0x10u  /* SR_WATCH_ACTIVE() (g_sr_watch_enabled) */
+// Defined beside g_sr_mem_watch_count (debug.c, and every stub that stands in for it).
+extern atomic_uint_least32_t g_sr_store_armed;
+// The instruments may be armed from more than one thread (the GE adds rectangle watches),
+// so a bit changes with an atomic read-modify-write; the store fast path reads it relaxed.
+static inline void sr_store_armed_note(uint32_t bit, int armed) {
+    if (armed) atomic_fetch_or_explicit(&g_sr_store_armed, bit, SR_STORE_ARMED_ORDER);
+    else atomic_fetch_and_explicit(&g_sr_store_armed, ~bit, SR_STORE_ARMED_ORDER);
+}
+// Nonzero while any store instrument is armed.
+static inline uint32_t sr_store_armed(void) {
+    return (uint32_t)atomic_load_explicit(&g_sr_store_armed, SR_STORE_ARMED_ORDER);
+}
 
 void sr_add_mem_watch(uint32_t start, uint32_t end, const char *label);
 void sr_add_value_watch(uint32_t value, const char *label);

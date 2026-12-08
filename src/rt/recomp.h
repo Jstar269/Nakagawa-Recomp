@@ -1079,10 +1079,9 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
  * instrumentation armed is a plain host access, small enough to inline; everything else
  * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
 static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
+/* No store instrument armed: one load of their armed word (debug.h, #3978). */
 static inline int sr_store_plain(void) {
-    return !(g_sr_store_context_pc | (uint32_t)g_sr_last_writer_enabled |
-             (uint32_t)g_sr_mem_watch_count | (uint32_t)g_sr_heap_watch |
-             (uint32_t)SR_WATCH_ACTIVE());
+    return sr_store_armed() == 0u;
 }
 static inline uint8_t sr_r8(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);

@@ -64,6 +64,7 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
@@ -2464,6 +2465,7 @@ static void test_mem_watch_reports_overlapping_stores(void) {
     g_sr_mem_watches[0].end = MEM_WATCH_ADDR + 4u;
     g_sr_mem_watches[0].label = "overlap";
     g_sr_mem_watch_count = 1;
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
     g_sr_mem_watch_context_pc = MEM_WATCH_PC;
     g_sr_mem_watch_context_limit = 16u;
     g_sr_mem_watch_context_count = 0u;
@@ -2479,6 +2481,7 @@ static void test_mem_watch_reports_overlapping_stores(void) {
     const unsigned after_beside = g_sr_mem_watch_context_count;
 
     g_sr_mem_watch_count = 0;
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
     g_sr_mem_watch_context_pc = 0u;
     g_sr_mem_watch_context_limit = 0u;
     g_sr_mem_watch_context_count = 0u;

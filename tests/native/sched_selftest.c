@@ -91,6 +91,7 @@ int g_prof_enabled;   /* SR_YIELD in the flight equivalence body */
 void sr_profile_block(uint32_t target_pc) { (void)target_pc; }
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_heap_watch = 0;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;

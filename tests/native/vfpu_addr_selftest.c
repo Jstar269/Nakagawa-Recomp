@@ -33,6 +33,7 @@ int g_hle_depth;
 int g_sr_heap_watch;
 int g_sr_metadata_watch;
 int g_sr_mem_watch_count;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_last_writer_enabled;
 volatile int g_sr_vram_read_pending;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];

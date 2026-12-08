@@ -72,6 +72,7 @@ int g_sr_heap_watch;
 int g_sr_metadata_watch;
 int g_sr_last_writer_enabled;
 int g_sr_mem_watch_count;
+atomic_uint_least32_t g_sr_store_armed;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 uint32_t g_sr_store_context_pc;
 unsigned g_sr_store_context_count;
@@ -952,12 +953,14 @@ static void test_ge_rgb_only_clear(void) {
         s_clear_watch_writes = 0;
         s_clear_watch_value = 0;
         g_sr_last_writer_enabled = s_clear_watch_addr != 0u;
+        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, g_sr_last_writer_enabled != 0);
         unsigned long long direct0, accessor0, direct1, accessor1;
         const unsigned long pixels0 = g_ge_pixels;
         ge_fb_access_counts(&direct0, &accessor0);
         expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "clear list did not reach END");
         ge_fb_access_counts(&direct1, &accessor1);
         g_sr_last_writer_enabled = 0;
+        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
         s_clear_watch_addr = 0;
         /* A depth surface still installed and dirty would be written back here, over the
          * second row's new colour. */
