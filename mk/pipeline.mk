@@ -187,7 +187,35 @@ runtime-objects: shader-verify $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR
 $(PORTABLE_CORE_DIR)/%.o: src/rt/%.c src/rt/recomp.h $(PORTABLE_CORE_PROFILE_STAMP)
 	$(CC) $(PORTABLE_CORE_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-portable-core-objects: $(PORTABLE_CORE_OBJS)
+# The portable-core objects are the runtime's no-SDL3 configuration (#3734). Compiling them on a
+# host that has SDL3 proves nothing about that: the compiler finds SDL3 in its default include
+# path, as it found the unconditional SDL3 includes of sched.c, which then stopped every build
+# on a host without SDL3. So the gate first has the preprocessor list every header each source
+# reaches with the portable flags, found or not (-M -MG), and stops by name when one is an SDL3
+# header. A test of whether SDL3 is installed (`__has_include(<SDL3/...>)`) in the source or a
+# header it reaches would make that answer depend on the host, so it counts as reaching SDL3 too.
+# The answer is the same whether SDL3 is installed, hidden or absent.
+PORTABLE_CORE_SDL3_AUDIT_SRCS = $(filter %.c,$(PORTABLE_CORE_SRCS))
+portable-core-sdl3-audit: $(TITLE_CONFIG_HEADER)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@reached=; \
+	for src in $(PORTABLE_CORE_SDL3_AUDIT_SRCS); do \
+		deps=$$($(CC) $(PORTABLE_CORE_CFLAGS) -I$(TITLE_CONFIG_DIR) -M -MG "$$src") || exit 1; \
+		case " $$deps " in *" SDL3/"*|*"/SDL3/"*) reached="$$reached $$src"; continue;; esac; \
+		files=$$(printf '%s\n' $$deps | sed -e '/:$$/d' -e '/^\\$$/d'); \
+		if grep -qsE '__has_include[[:space:]]*\([[:space:]]*[<"]SDL3/' $$files; then \
+			reached="$$reached $$src"; \
+		fi; \
+	done; \
+	if [ -n "$$reached" ]; then \
+		echo "portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header:$$reached" >&2; \
+		echo "  Guard the SDL3 use by the runtime that has SDL3 (see SCHED_HOST_SDL3 in src/rt/sched.c)," >&2; \
+		echo "  or take the source out of PORTABLE_CORE_SRCS." >&2; \
+		exit 1; \
+	fi; \
+	echo "portable-core-sdl3-audit: PASS: $(words $(PORTABLE_CORE_SDL3_AUDIT_SRCS)) no-SDL3 sources reach no SDL3 header"
+
+portable-core-objects: portable-core-sdl3-audit $(PORTABLE_CORE_OBJS)
 
 # Fixed-width values printed with plain %u/%x/%d compile silently where uint32_t is
 # unsigned int and fail on 32-bit newlib targets; the checker reproduces that with a

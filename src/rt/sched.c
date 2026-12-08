@@ -20,6 +20,12 @@
  * boot threads the way the game's startup expects, not a cycle-accurate kernel.
  */
 
+/* Without SDL3 (SCHED_HOST_SDL3 below) the host clock and sleep are POSIX clock_gettime and
+ * nanosleep, which strict -std=c99/c11 builds hide unless the feature macro is set. */
+#if !defined(SR_SDL3VK) && !defined(__3DS__) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -80,10 +86,31 @@ int sched_liveness_owner_counts(uint32_t uid, uint64_t *decisions,
 void sched_liveness_set_starvation_limit(unsigned limit);
 #endif
 
+/* The scheduler's host services: a monotonic clock, a precise sleep, the video driver's name and
+ * two helper threads (the preemption timer and the host worker). Every runtime that has SDL3
+ * takes them from SDL3: the SDL3/Vulkan runtime (SR_SDL3VK) and the 3DS Lite build, which
+ * compiles SDL3 for the 3DS without the desktop presenter. The host-neutral objects
+ * (PORTABLE_CORE_SRCS, the runtime's no-SDL3 configuration) have neither, so they read the host's
+ * monotonic clock and sleep on it directly, report no video driver, and start no helper thread:
+ * the preemption timer and the host worker say by name that they are unavailable, as they do
+ * when SDL3 cannot make the thread (#3734). */
+#if defined(SR_SDL3VK) || defined(__3DS__)
+#define SCHED_HOST_SDL3 1
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#else
+#define SCHED_HOST_SDL3 0
+#include <errno.h>
+#include <time.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <setjmp.h>
@@ -1604,16 +1631,59 @@ static uint32_t s_vtime_period_rem;  /* turbo-mode microsecond remainder, denomi
 static uint64_t s_vbl_next_us = 0;   /* guest-time deadline for the next VBLANK source event */
 static uint32_t s_vbl_event_period_rem; /* 59.94 Hz event period carry, denominator 60000 */
 
+/* The host's monotonic clock and precise sleep (SCHED_HOST_SDL3 at the includes says which). */
+#if SCHED_HOST_SDL3
+static uint64_t sched_host_clock_ns(void) { return SDL_GetTicksNS(); }
+static void sched_host_delay_ns(uint64_t ns) { SDL_DelayPrecise(ns); }
+#elif defined(_WIN32)
+/* No SDL3 on Windows: the performance counter, and Sleep, which counts whole milliseconds and
+ * wakes on the system timer's tick, so the last millisecond yields the core until the deadline. */
+static uint64_t sched_host_clock_ns(void) {
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER counter;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return (uint64_t)(counter.QuadPart / frequency.QuadPart) * 1000000000u +
+           (uint64_t)(counter.QuadPart % frequency.QuadPart) * 1000000000u /
+               (uint64_t)frequency.QuadPart;
+}
+static void sched_host_delay_ns(uint64_t ns) {
+    const uint64_t until = sched_host_clock_ns() + ns;
+    for (uint64_t now = sched_host_clock_ns(); now < until; now = sched_host_clock_ns()) {
+        const uint64_t ms = (until - now) / 1000000u;
+        const uint64_t whole = ms < 2u ? 0u : ms - 1u;   /* Sleep(0) yields the core */
+        Sleep(whole > 0xFFFFFFFEu ? 0xFFFFFFFEu : (DWORD)whole);
+    }
+}
+#else
+/* No SDL3 on a POSIX host: CLOCK_MONOTONIC, and nanosleep, resumed after a signal. */
+static uint64_t sched_host_clock_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        fprintf(stderr, "sched: the host's monotonic clock cannot be read (%s); guest time has "
+                        "nothing to follow\n", strerror(errno));
+        exit(2);
+    }
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+static void sched_host_delay_ns(uint64_t ns) {
+    struct timespec left;
+    left.tv_sec = (time_t)(ns / 1000000000u);
+    left.tv_nsec = (long)(ns % 1000000000u);
+    while (nanosleep(&left, &left) != 0 && errno == EINTR) { }
+}
+#endif
+
 /* Host monotonic-clock seam.  Every host-time read in this file goes through
  * host_now_ns() so the paced-mode contract (guest virtual time is a SAMPLE of
  * host monotonic time, never a jump ahead of it) can be asserted deterministically
  * by the white-box scheduler selftest, which #includes this file and installs a
  * controlled source.  Deliberately file-static with no exported setter: nothing
  * outside this translation unit can redirect the runtime clock, and the production
- * path is the NULL branch (a plain SDL_GetTicksNS call). */
+ * path is the NULL branch (a plain sched_host_clock_ns call). */
 static uint64_t (*s_host_ns_fn)(void) = NULL;
 static uint64_t host_now_ns(void) {
-    return s_host_ns_fn ? s_host_ns_fn() : SDL_GetTicksNS();
+    return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns();
 }
 
 /* ---- fast forward (recomp.h) -----------------------------------------------------------
@@ -2142,7 +2212,7 @@ static void sleep_until_us(uint64_t target_us) {
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        SDL_DelayPrecise(pace_to_host_ns((target_us - now) * 1000u));
+        sched_host_delay_ns(pace_to_host_ns((target_us - now) * 1000u));
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -2176,7 +2246,7 @@ static void vblank_pace(void) {
         uint64_t wait_started = sr_perf_now_ns();
         uint64_t exec_wait_started = sr_exec_now_ns();
         sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
-        SDL_DelayPrecise(pace_to_host_ns(s_vbl_next_ns - now));
+        sched_host_delay_ns(pace_to_host_ns(s_vbl_next_ns - now));
         sr_perf_guest_idle_wait(wait_started);
         sr_exec_idle(exec_wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
@@ -2341,7 +2411,7 @@ static void det_host_pace(void) {
     } else if (s_det_pace_next_ns > now) {
         const uint64_t wait_started = sr_perf_now_ns();
         sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
-        SDL_DelayPrecise(s_det_pace_next_ns - now);
+        sched_host_delay_ns(s_det_pace_next_ns - now);
         sr_perf_guest_idle_wait(wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
     }
@@ -4013,8 +4083,10 @@ void sr_t111_dump(void) {
  * deterministic selftests see the same yields as before. */
 enum { SCHED_PREEMPT_TIMER_OFF = 0, SCHED_PREEMPT_TIMER_THREAD, SCHED_PREEMPT_TIMER_MANUAL };
 static int s_preempt_timer_mode;
+#if SCHED_HOST_SDL3   /* THREAD mode: only a build with SDL3 has the host thread */
 static SDL_Mutex *s_preempt_timer_mutex;
 static SDL_Condition *s_preempt_timer_cond;
+#endif
 static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
 static uint64_t s_preempt_timer_published = UINT64_MAX;   /* the guest thread's last published value */
 /* The running slice ended (sched_preempt_timer_spend): whatever the timer still holds belongs
@@ -4037,13 +4109,16 @@ static uint64_t sched_preempt_timer_target_us(void) {
     return at;
 }
 
-/* End the running slice when the published deadline has come: the interrupt edge. */
+/* End the running slice when the published deadline has come: the interrupt edge. The timer
+ * thread calls it, and so does the scheduler selftest's MANUAL mode, which builds with SDL3. */
+#if SCHED_HOST_SDL3
 static void sched_preempt_timer_check(uint64_t now_ns) {
     if (s_preempt_timer_at_ns == UINT64_MAX || now_ns < s_preempt_timer_at_ns) return;
     s_preempt_timer_at_ns = UINT64_MAX;
     atomic_store_explicit(&sr_timeslice, 1, memory_order_relaxed);
     atomic_store_explicit(&sr_preempt_due, 1, memory_order_relaxed);
 }
+#endif
 
 /* A guest-time deadline as the host time the timer thread compares with its own clock.
  * Guest time is the paced clock (pace_ns), which runs ahead of the host clock by every
@@ -4075,12 +4150,16 @@ static void sched_preempt_timer_publish(int force) {
         s_preempt_timer_at_ns = at_ns;
         return;
     }
+#if SCHED_HOST_SDL3
     SDL_LockMutex(s_preempt_timer_mutex);
     s_preempt_timer_at_ns = at_ns;
     /* A later deadline needs no wake: the timer thread finds it when its current
      * wait ends, and goes back to sleep without ending a slice. */
     if (earlier) SDL_SignalCondition(s_preempt_timer_cond);
     SDL_UnlockMutex(s_preempt_timer_mutex);
+#else
+    (void)earlier;   /* no THREAD mode without SDL3: sched_preempt_timer_start never sets it */
+#endif
 }
 
 static void sched_preempt_timer_arm(void) { sched_preempt_timer_publish(0); }
@@ -4105,6 +4184,7 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * which an ordinary session refuses ("setpriority() failed" on Ubuntu 24.04 with RLIMIT_NICE 0
  * and no rtkit), and which threads the raised thread creates later inherit. A host that
  * refuses keeps normal priority, and the first refusal is reported once, with its cause. */
+#if SCHED_HOST_SDL3
 static void sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
     if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) return;
@@ -4146,10 +4226,12 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
     }
     return 0;
 }
+#endif
 
 void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
+#if SCHED_HOST_SDL3
     sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
     s_preempt_timer_mutex = SDL_CreateMutex();
     s_preempt_timer_cond = SDL_CreateCondition();
@@ -4162,6 +4244,11 @@ void sched_preempt_timer_start(void) {
     }
     SDL_DetachThread(thread);
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_THREAD;
+#else
+    fprintf(stderr, "sched: preemption timer unavailable (this build has no SDL3, so no host "
+                    "thread); a stronger due thread waits for the running thread's next scheduler "
+                    "boundary, and the scheduler's thread keeps normal priority\n");
+#endif
 }
 
 /* ---- host work a guest thread waits for (#2361) ----------------------------------------
@@ -4188,13 +4275,15 @@ struct SrHostWork {
     uint64_t host_ns;   /* how long run took */
     struct SrHostWork *next;
 };
-static SDL_Mutex *s_host_work_mutex;
-static SDL_Condition *s_host_work_cond;
-static SrHostWork *s_host_work_head, *s_host_work_tail;
 static int s_host_work_state;   /* 0 not started, 1 running, -1 unavailable */
 #ifdef SR_HLE_THREAD_SELFTEST
 static int s_host_work_test_force;   /* a fixture on a virtual clock asks for the worker anyway */
 #endif
+
+#if SCHED_HOST_SDL3
+static SDL_Mutex *s_host_work_mutex;
+static SDL_Condition *s_host_work_cond;
+static SrHostWork *s_host_work_head, *s_host_work_tail;
 
 static int SDLCALL sched_host_work_main(void *unused) {
     (void)unused;
@@ -4245,6 +4334,17 @@ static int sched_host_work_start(void) {
     s_host_work_state = 1;
     return 1;
 }
+#else
+/* Without SDL3 there is no host thread for the worker, so no item is ever queued and no
+ * SrHostWork exists: every caller keeps its blocking host call on the scheduler's thread. */
+static int sched_host_work_start(void) {
+    if (s_host_work_state) return 0;
+    fprintf(stderr, "sched: host worker unavailable (this build has no SDL3, so no host thread); "
+                    "a blocking host read runs on the scheduler's thread, as before\n");
+    s_host_work_state = -1;
+    return 0;
+}
+#endif
 
 int sched_host_work_usable(void) {
     pace_setup();
@@ -4258,6 +4358,7 @@ int sched_host_work_usable(void) {
 
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx) {
     if (!run || !sched_host_work_start()) return NULL;
+#if SCHED_HOST_SDL3
     SrHostWork *w = (SrHostWork *)calloc(1, sizeof(*w));
     if (!w) return NULL;
     w->run = run;
@@ -4270,13 +4371,22 @@ SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ct
     SDL_SignalCondition(s_host_work_cond);
     SDL_UnlockMutex(s_host_work_mutex);
     return w;
+#else
+    (void)drop;
+    (void)ctx;
+    return NULL;   /* not reached: sched_host_work_start has no thread to start here */
+#endif
 }
 
 int sched_host_work_done(SrHostWork *w) {
     if (!w) return 1;
+#if SCHED_HOST_SDL3
     SDL_LockMutex(s_host_work_mutex);
+#endif
     const int done = w->done;
+#if SCHED_HOST_SDL3
     SDL_UnlockMutex(s_host_work_mutex);
+#endif
     return done;
 }
 
@@ -4289,10 +4399,14 @@ uint64_t sched_host_work_finish(SrHostWork *w) {
 
 void sched_host_work_abandon(SrHostWork *w) {
     if (!w) return;
+#if SCHED_HOST_SDL3
     SDL_LockMutex(s_host_work_mutex);
+#endif
     const int done = w->done;
     w->abandoned = 1;
+#if SCHED_HOST_SDL3
     SDL_UnlockMutex(s_host_work_mutex);
+#endif
     if (!done) return;   /* the worker drops it when the call returns */
     if (w->drop) w->drop(w->ctx);
     free(w);
@@ -6053,7 +6167,11 @@ static int sched_pause_presenter_available(void) {
     if (!sr_sched_pause_host || !sr_sched_pause_host->frame || !gui_on()) return 0;
     if (sched_pause_env_nonzero("SR_HEADLESS")) return 0;
     if (video && (!strcmp(video, "offscreen") || !strcmp(video, "gdi"))) return 0;
+#if SCHED_HOST_SDL3
     driver = SDL_GetCurrentVideoDriver();
+#else
+    driver = NULL;   /* no SDL3, so no video driver to name */
+#endif
     if (driver && (!strcmp(driver, "dummy") || !strcmp(driver, "offscreen"))) return 0;
     return 1;
 }
@@ -6350,7 +6468,7 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
     if (now >= deadline_ns) return SR_PAUSE_FRAME_RESUME;
     uint64_t delay_ns = deadline_ns - now;
     if (delay_ns > 16683333u) delay_ns = 16683333u;
-    SDL_DelayPrecise(delay_ns);
+    sched_host_delay_ns(delay_ns);
     return host_now_ns() >= deadline_ns ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
 }
 
