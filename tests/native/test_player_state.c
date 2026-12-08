@@ -16891,6 +16891,12 @@ static ptrdiff_t test_content_uri_read_error(void *ctx, void *buf, size_t cap) {
     return stream->pos ? -1 : test_content_uri_read(ctx, buf, cap);
 }
 
+static ptrdiff_t test_content_uri_read_overlong(void *ctx, void *buf, size_t cap) {
+    (void)ctx;
+    memset(buf, 'x', cap);
+    return (ptrdiff_t)cap + 1;
+}
+
 static void test_content_uri_path(char out[NK_MAX_PATH], const char *folder, const char *name) {
     int size = snprintf(out, NK_MAX_PATH, "%s%c%s", folder, nk_platform_path_separator(), name);
     assert(size > 0 && size < NK_MAX_PATH);
@@ -17047,7 +17053,16 @@ static void test_content_uri_bounds(void) {
     assert(!test_content_uri_copy(dir, "Empty.iso", &stream, &options, path, sha, error));
     assert(strstr(error, "empty"));
 
+    /* A leading dot is refused: the import's own records and lock are dot names. */
+    stream.pos = 0;
+    assert(!test_content_uri_copy(dir, ".hidden.iso", &stream, &options, path, sha, error));
+    assert(stream.pos == 0 && strstr(error, "name or destination"));
+
     options.max_bytes = 8;
+    /* A reader that claims more bytes than the buffer holds is a read failure. */
+    assert(!player_stage_import_stream_verified(test_content_uri_read_overlong, &stream, dir,
+        "Overlong.iso", &options, path, sizeof(path), sha, error, sizeof(error)));
+    assert(strstr(error, "could not be read completely"));
     stream.pos = 0;
     assert(!player_stage_import_stream_verified(test_content_uri_read_error, &stream, dir,
         "Read error.iso", &options, path, sizeof(path), sha, error, sizeof(error)));
@@ -17200,6 +17215,28 @@ static void test_content_uri_outside_imports(void) {
     assert(!player_stage_remove_imported_disc(other));
     assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
     assert(nk_platform_file_exists(other));
+}
+
+/* An import renamed together with its record is no longer that import: the
+ * record names the file it was written as (review of #3547, P2). */
+static void test_content_uri_renamed_import(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char renamed[NK_MAX_PATH], renamed_digest[NK_MAX_PATH], sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Named.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Named.iso.sha256");
+    test_content_uri_path(renamed, dir, "Renamed.iso");
+    test_content_uri_path(renamed_digest, dir, ".Renamed.iso.sha256");
+    assert(player_stage_path_is_imported_disc(path));
+    assert(nk_rename_utf8(path, renamed) == 0 && nk_rename_utf8(digest, renamed_digest) == 0);
+    assert(!player_stage_path_is_imported_disc(renamed));
+    assert(!player_stage_remove_imported_disc(renamed));
+    assert(nk_platform_file_exists(renamed) && nk_platform_file_exists(renamed_digest));
 }
 
 static void test_content_uri_preserve_original(bool changed) {
@@ -17445,6 +17482,7 @@ static bool test_content_uri_import_verified(const char *only) {
         { "remove-title", test_content_uri_remove_title },
         { "shared-import", test_content_uri_shared_import },
         { "outside-imports", test_content_uri_outside_imports },
+        { "renamed-import", test_content_uri_renamed_import },
     };
     bool ran = false;
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
