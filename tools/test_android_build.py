@@ -440,6 +440,15 @@ class AndroidAppContractTests(unittest.TestCase):
             text = manifest.read_text(encoding="utf-8")
             self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
 
+    def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
+        """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
+        Leanback launcher entry without one is an error. The entry was dropped until TV support
+        (#3897) adds the banner with it."""
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
+            text = manifest.read_text(encoding="utf-8")
+            if "android.intent.category.LEANBACK_LAUNCHER" in text:
+                self.assertTrue("android:banner=" in text, f"{manifest} has a TV launcher entry without a banner")
+
     def test_the_activities_have_no_title_bar(self) -> None:
         """The activities show only SDL's surface: the default theme's ActionBar put a separate
         "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
@@ -567,6 +576,33 @@ class AndroidAppContractTests(unittest.TestCase):
         # One runtime per process: a second start must not run main() again in it.
         assert block is not None
         self.assertIn('android:launchMode="singleTask"', block.group(1))
+
+    # The HTML elements a Javadoc comment may use; any other <word> is read as an unknown tag
+    # (Android Studio's inspection and javadoc -Xdoclint both report it).
+    JAVADOC_HTML_TAGS = frozenset((
+        "a", "b", "big", "blockquote", "br", "caption", "cite", "code", "dd", "div", "dl", "dt",
+        "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "kbd", "li", "ol", "p", "pre",
+        "s", "samp", "small", "span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th",
+        "thead", "tr", "tt", "u", "ul", "var",
+    ))
+
+    def test_javadoc_writes_angle_bracket_text_as_code(self) -> None:
+        """#3843 items 12-14: a placeholder such as <length> in a Javadoc comment is an unknown
+        HTML tag, and the rendered text loses it; it belongs in {@code ...}."""
+        java = ANDROID / "app" / "src" / "main" / "java"
+        sources = sorted(java.rglob("*.java"))
+        self.assertTrue(sources, "the app has Java sources")
+        found = []
+        for source in sources:
+            text = source.read_text(encoding="utf-8")
+            for comment in re.finditer(r"/\*\*.*?\*/", text, re.DOTALL):
+                body = re.sub(r"\{@(?:code|literal)\s[^{}]*\}", "", comment.group(0))
+                body = re.sub(r"@param\s+<\w+>", "", body)   # a type parameter's own tag
+                for tag in re.finditer(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>", body):
+                    if tag.group(1).lower() not in self.JAVADOC_HTML_TAGS:
+                        line = text.count("\n", 0, comment.start()) + body.count("\n", 0, tag.start()) + 1
+                        found.append(f"{source.relative_to(ROOT).as_posix()}:{line}: {tag.group(0)}")
+        self.assertEqual(found, [], "Javadoc text read as HTML tags; write it as {@code ...}")
 
     def test_native_and_java_names_agree(self) -> None:
         java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
@@ -1392,6 +1428,33 @@ class AndroidBundledDemoTests(unittest.TestCase):
         for library, title, image_title in starts:
             self.assertEqual((library, title, image_title), (library, library, library))
             self.assertIn(library, demos)
+
+    def test_the_native_build_gets_one_list_entry_per_bundled_title(self) -> None:
+        """#3843 item 1: NK_ANDROID_TITLES is the nk.titles list as a CMake list, one
+        <title-id>=<code-name>=<package-dir> entry per title and empty without nk.titles. The
+        entries are joined at the top level of the script, where the receiver can only be the
+        titles list, not inside the cmake { } block, whose receiver is CmakeFlags."""
+        joined = re.search(r'^val nativeTitleEntries: String = titles\.joinToString\(";"\) \{\n'
+                           r'\s+"([^"\n]+)"\n\}$', self.gradle, re.MULTILINE)
+        self.assertIsNotNone(joined, "build.gradle.kts joins the nk.titles entries at the top level")
+        assert joined is not None
+        entry = joined.group(1)
+        self.assertEqual(entry, "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}")
+        dsl = self.gradle[self.gradle.index("        externalNativeBuild {\n            cmake {"):]
+        dsl = dsl[:dsl.index("targets += nativeTargets")]
+        self.assertIn('"-DNK_ANDROID_TITLES=$nativeTitleEntries",', dsl)
+        self.assertNotIn("joinToString", dsl, "the cmake { } block passes the joined value, not a call")
+        # The entry a title gives is the one the CMake loop takes apart.
+        pattern = re.search(r'if\(NOT pair MATCHES "([^"]+)"\)', self.cmake)
+        self.assertIsNotNone(pattern)
+        assert pattern is not None
+        sample = (entry.replace("${it.id}", "showcase-scene-v1").replace("${it.codeName}", "showcase-scene")
+                  .replace("${it.dir.invariantSeparatorsPath}", "C:/demos/packages/NPUG-00000"))
+        parts = re.fullmatch(pattern.group(1), sample)
+        self.assertIsNotNone(parts, sample)
+        assert parts is not None
+        self.assertEqual(parts.groups(), ("showcase-scene-v1", "showcase-scene", "C:/demos/packages/NPUG-00000"))
+        self.assertIn("foreach(pair IN LISTS NK_ANDROID_TITLES)", self.cmake)
 
     def test_nk_demos_bundles_the_listed_files_in_the_desktop_layout(self) -> None:
         self.assertIn('findProperty("nk.demos")', self.gradle)

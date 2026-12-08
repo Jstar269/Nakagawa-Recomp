@@ -172,6 +172,24 @@ Generation adds to an existing file, so the second host adds only what it alone 
 the diff: every changed entry should belong to a dependency the change moved. Never commit a
 `lenient` or `off` verification mode, or a `trusted-artifacts` rule.
 
+### Android Studio's native model
+
+Android Studio opens `android/` as the project, and its Gradle sync configures
+`android/app/CMakeLists.txt` with the properties it is given, usually none. `NK_ANDROID_TITLES` is
+then empty, so no `nk_title_<id>` target exists. `android/app/src/main/cpp/nk_android_title.c` is
+compiled only for those targets (the loop over `NK_ANDROID_TITLES`) and by the Makefile for
+`NK_TARGET=android`, so after such a sync the IDE has no compile command for it. It then reports
+the file's headers, the C library's included, as not found, and the `getenv` call as an integer
+converted to a pointer, because `getenv` has no declaration without `<stdlib.h>`. These are not
+build errors.
+
+The launcher's native code (`libmain.so`, the `nakagawa_player` target) is compiled from the
+repository's `src/` folder, outside `android/`. Android Studio reports
+`LauncherActivity.nativeImportEnvironment` as a JNI function it cannot resolve, saying it found
+no C or C++ source files in the project. The function is
+`Java_io_github_jstar269_nakagawa_LauncherActivity_nativeImportEnvironment` in
+`src/core/nk_platform_posix.c`, which `libmain.so` links through `nakagawa_core` and exports.
+
 ### A title library from the package route
 
 The Makefile builds a title for Android when `NK_TARGET=android`. The compile goal then links
@@ -515,6 +533,7 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | Picking the user's own ISO through the system document picker (SAF) is not wired. |
 | Packages from a PC | A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
+| Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
 | Input | Touch controls are not built; SDL gamepads reach the runtime's ordinary input path. |
