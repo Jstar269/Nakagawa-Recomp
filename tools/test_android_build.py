@@ -913,6 +913,9 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn('makeProgram, "--no-print-directory", "project-fonts",', script)
         self.assertIn('"BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",',
                       script)
+        # The Makefile refuses a BUILD_ROOT inside the checkout but outside its build/ tree.
+        self.assertIn('val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")', script)
+        self.assertIn("inside the checkout but outside its build tree",(ROOT / "Makefile").read_text(encoding="utf-8"))
         self.assertIn('val projectFontDir = File(projectFontBuildRoot, "project-font")', script)
         self.assertIn("PROJECT_FONT_GENERATED_DIR := $(BUILD_ROOT)/project-font", makefile)
         self.assertIn('for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt"))', script)

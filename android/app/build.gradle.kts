@@ -178,15 +178,15 @@ require(File(vfpuTables, "PROVENANCE.json").isFile) {
 // not imported their PSP's own: the 18 PGFs `make project-fonts` generates from the pinned sources
 // (mk/housekeeping.mk), each with its licence text (<name>-OFL.txt) and manifest (<name>.json), as
 // the desktop player ships them. Make runs with the Python the build names (nk.python, else python
-// on Windows and python3 elsewhere) and writes under this module's build folder; nk.make names
-// another make program. The app unpacks them to <files>/font, the folder a title launch names as
+// on Windows and python3 elsewhere) and writes under the checkout's build/ tree (the Makefile
+// refuses a BUILD_ROOT elsewhere in the checkout); nk.make names another make program. The app unpacks them to <files>/font, the folder a title launch names as
 // SR_FONTDIR (src/core/nk_launch.c, nk_launch_project_font_root).
 val projectFonts: List<String> = listOf(
     "nkjpn", "nkkr", "nkltn", "nkltns",
     "nkltn1", "nkltn2", "nkltn3", "nkltn4", "nkltn5", "nkltn6", "nkltn7",
     "nkltn9", "nkltn10", "nkltn11", "nkltn12", "nkltn13", "nkltn14", "nkltn15",
 )
-val projectFontBuildRoot: File = layout.buildDirectory.dir("generated/nk-project-fonts").get().asFile
+val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")
 val projectFontDir = File(projectFontBuildRoot, "project-font")
 val onWindows: Boolean = System.getProperty("os.name").startsWith("Windows")
 val makeProgram: String = (findProperty("nk.make") as String?) ?: if (onWindows) "mingw32-make" else "make"
