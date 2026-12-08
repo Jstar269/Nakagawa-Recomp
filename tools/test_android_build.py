@@ -32,6 +32,8 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import types
+from typing import Any
 import unittest
 from unittest import mock
 import sys
@@ -1138,13 +1140,25 @@ class AndroidPackageTargetTests(unittest.TestCase):
 
 
 def _elf_header(machine: int, elf_type: int = 3, elf_class: int = 2) -> bytes:
-    """A 64-byte ELF header: enough for the export's library check."""
+    """A bare 64-byte ELF header, for the cases the header alone refuses."""
     header = bytearray(64)
     header[:4] = b"\x7fELF"
     header[4] = elf_class
     header[5] = 1
     struct.pack_into("<HH", header, 16, elf_type, machine)
     return bytes(header)
+
+
+def _arm64_library(**options: Any) -> bytes:
+    """A whole synthetic AArch64 shared library (`_synthetic_elf` below), as bytes."""
+    with tempfile.TemporaryDirectory(prefix="nk-android-elf-") as scratch:
+        return _synthetic_elf(Path(scratch) / "libSDL3.so", **options).read_bytes()
+
+
+def _patched(data: bytes, offset: int, fmt: str, value: int) -> bytes:
+    patched = bytearray(data)
+    struct.pack_into(fmt, patched, offset, value)
+    return bytes(patched)
 
 
 def _fake_apk(path: Path, members: Mapping[str, bytes]) -> Path:
@@ -1318,12 +1332,16 @@ class AndroidPackageExportTests(unittest.TestCase):
             self.nk_cli._resolve_android_ndk_clang(self.root, {})
 
     def test_the_apk_sdl3_is_taken_only_when_it_is_an_arm64_library(self) -> None:
-        library = _elf_header(183) + b"sdl3"
+        library = _arm64_library(exports=("SDL_Init",))
         apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: library})
         folder = self.nk_cli._android_sdl3_from_apk(apk, self.user)
         self.assertEqual((folder / "libSDL3.so").read_bytes(), library)
         self.assertTrue(folder.is_relative_to(self.user / "cache" / "android-sdl3"))
         self.assertEqual(self.nk_cli._android_sdl3_from_apk(apk, self.user), folder)
+        # A cached copy is used only while its bytes still have the name's digest.
+        (folder / "libSDL3.so").write_bytes(b"changed in the cache")
+        self.assertEqual(self.nk_cli._android_sdl3_from_apk(apk, self.user), folder)
+        self.assertEqual((folder / "libSDL3.so").read_bytes(), library)
         refusals = {
             "x86_64": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(62)},
             "32-bit": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(183, elf_class=1)},
@@ -1341,12 +1359,100 @@ class AndroidPackageExportTests(unittest.TestCase):
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_UNREADABLE"):
             self.nk_cli._android_sdl3_from_apk(not_zip, self.user)
 
+    def test_a_cut_short_or_malformed_apk_sdl3_is_refused_before_the_build(self) -> None:
+        """A libSDL3.so stored whole in the APK (its CRC holds) but short or malformed stops by
+        name here, before the build, instead of inside ld.lld (#3963 review)."""
+        library = _arm64_library(exports=("SDL_Init",), needed=("libc.so",))
+        self.assertIsNone(self.nk_cli._android_elf_refusal(library))
+        e_phoff, e_shoff = struct.unpack_from("<QQ", library, 32)
+        e_phnum, _shentsize, e_shnum = struct.unpack_from("<HHH", library, 56)
+        size = len(library)
+        load = e_phoff  # the PT_LOAD over the whole file is the first program header
+        name_table = e_shoff + 64  # section 1, the string table
+        # A SHT_NOBITS section (.bss) has no file bytes, so its size may run past the end.
+        bss = e_shoff + 3 * 64
+        self.assertIsNone(self.nk_cli._android_elf_refusal(
+            _patched(_patched(library, bss + 4, "<I", 8), bss + 32, "<Q", size * 2)))
+        cases = {
+            "cut short": (library[:-1], "past the end"),
+            "cut inside the program header table": (library[:e_phoff + 56 * e_phnum - 1], "past the end"),
+            "program header table past the end": (
+                _patched(library, 32, "<Q", size - 56 * e_phnum + 1), "program header table"),
+            "section header table past the end": (
+                _patched(library, 40, "<Q", size - 64 * e_shnum + 1), "section header table"),
+            "segment past the end": (
+                _patched(_patched(library, load + 32, "<Q", size + 1), load + 40, "<Q", size + 1),
+                "segment 0"),
+            "segment file bytes over its memory bytes": (
+                _patched(library, load + 40, "<Q", size - 1), "more file bytes than memory bytes"),
+            "section bytes past the end": (_patched(library, name_table + 32, "<Q", size), "section 1"),
+            "offset that wraps": (_patched(library, name_table + 24, "<Q", 2**64 - 1), "section 1"),
+            "no program header table": (_patched(library, 56, "<H", 0), "no program header table"),
+            "no section header table": (_patched(library, 60, "<H", 0), "no section header table"),
+            "name table index": (_patched(library, 62, "<H", e_shnum), "section name table index"),
+            "header size": (_patched(library, 52, "<H", 52), "header size"),
+            "no loadable segment": (_arm64_library(load_segment=False), "no loadable segment"),
+            "no dynamic segment": (_arm64_library(dynamic_segments=0), "0 dynamic segments"),
+        }
+        for index, (name, (data, reason)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                self.assertIn(reason, self.nk_cli._android_elf_refusal(data) or "accepted")
+                user = self.root / f"user-{index}"
+                apk = _fake_apk(self.root / "short.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: data})
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError,
+                                            f"ANDROID_APK_UNUSABLE: .*{re.escape(reason)}"):
+                    self.nk_cli._android_sdl3_from_apk(apk, user)
+                self.assertFalse((user / "cache").exists(), "a refused library is never cached")
+
+    def test_an_android_package_is_staged_without_the_windows_runtime(self) -> None:
+        """The validate stage stages an export's runtime assets for Android, so no Windows DLL
+        reaches it (a stubbed build: the stage stops at the package metadata it never wrote)."""
+        build = self.root / "build"
+        build.mkdir()
+        state = types.SimpleNamespace(
+            actual_hash="0" * 64, build_dir=build, cache_key={}, entry={}, manifest={},
+            module_dir=None, reporter=mock.Mock(), stage_observer=None, title_input_identity={},
+            args=types.SimpleNamespace(target="android"))
+        with mock.patch.object(self.nk_cli, "_windows_host", return_value=True), \
+                mock.patch.object(self.nk_cli, "_find_sdl3_runtime_dll", return_value=None), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "metadata is unreadable"):
+            self.nk_cli._package_validate(state)
+        self.assertEqual([path.name for path in build.rglob("*.dll")], [])
+
+    def test_an_export_is_staged_and_promoted_beside_the_pc_package(self) -> None:
+        """The promote stage stages an export inside the export's own packages/ folder and never
+        touches the PC's (a stubbed build: the copy into staging stops the stage)."""
+        build = self.root / "build"
+        build.mkdir()
+        (build / "package.json").write_text("{}", encoding="utf-8")
+        target = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="android"), build_dir=build,
+            cache_dir=self.user / "cache" / "packages" / "ULUS99998", cache_key={},
+            disc_id="ULUS99998", entry_root=None, native_only=False, package_started=0.0,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None, target_dir=target,
+            title_input_identity={}, user_root=self.user)
+        staged: list[Path] = []
+
+        def stop(_build: Path, staging: Path, *_rest: object) -> None:
+            staged.append(staging)
+            raise self.nk_cli.PackageBuildError("stopped after staging")
+
+        with mock.patch.object(self.nk_cli, "_copy_package_tree_with_space_diagnostics",
+                               side_effect=stop), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "stopped after staging"):
+            self.nk_cli._package_promote(state)
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].parent, target.parent)
+        self.assertFalse((self.user / "packages").exists())
+
     def _host_include(self) -> Path:
         include = self.root / "ucrt64" / "include"
         (include / "SDL3").mkdir(parents=True)
         (include / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n", encoding="ascii")
         (include / "SDL3_ttf").mkdir()
         (include / "SDL3_ttf" / "SDL_ttf.h").write_text("/* ttf */\n", encoding="ascii")
+        (include / "SDL3" / "SDL3Config.cmake").write_text("# not a header\n", encoding="ascii")
         (include / "stdio.h").write_text("#error the host C library\n", encoding="ascii")
         return include
 
@@ -1354,7 +1460,7 @@ class AndroidPackageExportTests(unittest.TestCase):
         sdk = self.root / "sdk"
         _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
         include = self._host_include()
-        apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(183)})
+        apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
         environ = {"ANDROID_HOME": str(sdk), "SDL3_DIR": str(include.parent), "PATH": ""}
         args = mock.Mock(android_ndk=None, android_apk=apk)
         overrides = self.nk_cli._android_export_environment(args, self.user, environ)
@@ -1366,6 +1472,9 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertTrue((headers / "SDL3" / "SDL_version.h").is_file())
         self.assertTrue((headers / "SDL3_ttf" / "SDL_ttf.h").is_file())
         self.assertFalse((headers / "stdio.h").exists())
+        self.assertEqual(sorted(path.relative_to(headers).as_posix() for path in headers.rglob("*")
+                                if path.is_file() and path.name != ".complete"),
+                         ["SDL3/SDL_version.h", "SDL3_ttf/SDL_ttf.h"])
         self.assertNotEqual(headers.resolve(), include.resolve())
         # Without the APK, nothing names the SDL3 the title must link.
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_REQUIRED"):

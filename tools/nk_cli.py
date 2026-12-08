@@ -1785,7 +1785,8 @@ def _package_target(args: argparse.Namespace) -> str:
     """The system a build-package run builds for: --target, else the planner's default."""
     from title_codegen_plan import default_package_target
 
-    return getattr(args, "target", None) or default_package_target()
+    target: str | None = getattr(args, "target", None)
+    return target or default_package_target()
 
 
 def _android_export_build(args: argparse.Namespace) -> bool:
@@ -1890,17 +1891,78 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
     )
 
 
+# The ELF64 header from e_type on (offset 16), a program header and a section header.
+_ELF64_HEADER = struct.Struct("<HHIQQQIHHHHHH")
+_ELF64_PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
+_ELF64_SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
+_ELF_PT_LOAD = 1
+_ELF_PT_DYNAMIC = 2
+_ELF_SHT_NOBITS = 8
+
+
+def _elf_span_inside(offset: int, size: int, length: int) -> bool:
+    """True when the `size` bytes at `offset` lie inside a file of `length` bytes.
+
+    Written as a comparison against what is left after `offset`, so the check holds where
+    `offset + size` would wrap in a fixed-width integer.
+    """
+    return 0 <= offset <= length and 0 <= size <= length - offset
+
+
 def _android_elf_refusal(data: bytes) -> str | None:
-    """Why `data` is not a 64-bit little-endian AArch64 shared library, or None when it is."""
+    """Why `data` is not a whole 64-bit little-endian AArch64 shared library, or None.
+
+    Past the header, the program header table, the section header table, the file bytes of
+    every segment and of every section that has file bytes must lie inside `data`, so a short
+    or malformed library is refused here by name instead of inside the linker.
+    """
     if len(data) < 64 or data[:4] != b"\x7fELF":
         return "it is not an ELF file"
     if data[4] != 2 or data[5] != 1:
         return "it is not a 64-bit little-endian ELF file"
-    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    (e_type, e_machine, _version, _entry, e_phoff, e_shoff, _flags, e_ehsize, e_phentsize,
+     e_phnum, e_shentsize, e_shnum, e_shstrndx) = _ELF64_HEADER.unpack_from(data, 16)
     if e_machine != _ELF_MACHINE_AARCH64:
         return f"it is built for ELF machine {e_machine}, not AArch64 ({_ELF_MACHINE_AARCH64})"
     if e_type != _ELF_TYPE_SHARED:
         return f"it is ELF type {e_type}, not a shared library ({_ELF_TYPE_SHARED})"
+    length = len(data)
+    truncated = f"past the end of its {length} bytes; the file is cut short or malformed"
+    if e_ehsize != 64:
+        return f"its ELF header size is {e_ehsize}, not 64"
+    if e_phnum == 0 or e_phentsize != _ELF64_PROGRAM_HEADER.size:
+        return (f"it has no program header table of {_ELF64_PROGRAM_HEADER.size}-byte entries "
+                f"({e_phnum} entries of {e_phentsize} bytes)")
+    if not _elf_span_inside(e_phoff, e_phnum * e_phentsize, length):
+        return f"its program header table ({e_phnum} entries at offset {e_phoff}) lies {truncated}"
+    loadable = dynamic = 0
+    for index in range(e_phnum):
+        p_type, _p_flags, p_offset, _vaddr, _paddr, p_filesz, p_memsz, _align = (
+            _ELF64_PROGRAM_HEADER.unpack_from(data, e_phoff + index * e_phentsize))
+        if not _elf_span_inside(p_offset, p_filesz, length):
+            return f"its segment {index} ({p_filesz} bytes at offset {p_offset}) lies {truncated}"
+        if p_type == _ELF_PT_LOAD:
+            if p_filesz > p_memsz:
+                return f"its loadable segment {index} has more file bytes than memory bytes"
+            loadable += 1
+        elif p_type == _ELF_PT_DYNAMIC:
+            dynamic += 1
+    if loadable == 0:
+        return "it has no loadable segment"
+    if dynamic != 1:
+        return f"it has {dynamic} dynamic segments, not one"
+    if e_shnum == 0 or e_shentsize != _ELF64_SECTION_HEADER.size:
+        return (f"it has no section header table of {_ELF64_SECTION_HEADER.size}-byte entries "
+                f"({e_shnum} entries of {e_shentsize} bytes)")
+    if not _elf_span_inside(e_shoff, e_shnum * e_shentsize, length):
+        return f"its section header table ({e_shnum} entries at offset {e_shoff}) lies {truncated}"
+    if e_shstrndx >= e_shnum:
+        return f"its section name table index {e_shstrndx} is not one of its {e_shnum} sections"
+    for index in range(e_shnum):
+        _name, sh_type, _sh_flags, _addr, sh_offset, sh_size, _link, _info, _align, _entsize = (
+            _ELF64_SECTION_HEADER.unpack_from(data, e_shoff + index * e_shentsize))
+        if sh_type != _ELF_SHT_NOBITS and not _elf_span_inside(sh_offset, sh_size, length):
+            return f"its section {index} ({sh_size} bytes at offset {sh_offset}) lies {truncated}"
     return None
 
 
@@ -1994,12 +2056,12 @@ def _android_sdl3_header_copy(source: Path, user_root: Path) -> Path:
     its files and marked complete last, so a stopped copy is made again.
     """
     files: list[tuple[str, bytes]] = []
-    for folder in ("SDL3", "SDL3_ttf"):
-        if not (source / folder).is_dir():
+    for subfolder in ("SDL3", "SDL3_ttf"):
+        if not (source / subfolder).is_dir():
             continue
-        for header in sorted((source / folder).iterdir()):
+        for header in sorted((source / subfolder).iterdir()):
             if header.is_file() and header.suffix == ".h":
-                files.append((f"{folder}/{header.name}", header.read_bytes()))
+                files.append((f"{subfolder}/{header.name}", header.read_bytes()))
     digest = hashlib.sha256()
     for name, data in files:
         digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
