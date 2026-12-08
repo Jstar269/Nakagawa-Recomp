@@ -1390,6 +1390,12 @@
         "player"
       ]
     },
+    "FACTORY_RESET_UNVERIFIED_ROOT": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "FOLDER_OPEN_FAILED": {
       "stage": "host",
       "in": [

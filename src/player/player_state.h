@@ -3053,13 +3053,18 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * "<folder>-backup-<stamp>", so the move is a rename on the same disk and the
  * user can move it back. Logs stay: the player is writing to them.
  *
- * player_factory_reset_folders lists the folders that would move (at most
- * `cap`). player_app_factory_reset refuses while a game, a launch, a build or
- * a tool download runs; otherwise it renames each folder, and when one rename
+ * player_app_open_factory_reset opens the confirmation for separate config and
+ * data folders or a collocated, platform-selected legacy Linux folder. For a
+ * rooted layout (--user-data-root, portable mode, Android), both opening and
+ * executing report FACTORY_RESET_UNVERIFIED_ROOT before moving anything (#3742).
+ * player_app_factory_reset_folders lists the folders that would move (at most
+ * `cap`). player_app_factory_reset refuses while
+ * a game, a launch, a build or a tool download runs. When one rename
  * fails it moves the earlier ones back and raises FACTORY_RESET_FAILED naming
  * the folder. On success it sets factory_reset_done and should_quit. `stamp`
  * is the backup suffix (YYYYMMDD-HHMMSS). */
 #define PLAYER_FACTORY_RESET_FOLDERS 5
+void player_app_open_factory_reset(PlayerApp *app);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
