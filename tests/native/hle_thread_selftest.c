@@ -18153,6 +18153,9 @@ static uint32_t io_devctl_call(CpuState *cpu, uint32_t device, uint32_t command,
  *   guest different numbers under the clock and the first check fails. */
 extern int io_memstick_capacity(uint32_t info[5]);
 extern void sr_hle_test_set_host_capacity(const uint32_t info[5]);
+extern void sr_hle_test_fail_host_query(int fails);
+extern int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                                   uint64_t *free_clusters);
 static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) {
     static const char dir[] = HLE_BUILD_ROOT "/hle_det_memstick";
     static const char sub[] = HLE_BUILD_ROOT "/hle_det_memstick/PSP";
@@ -18182,6 +18185,40 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     sr_hle_test_set_host_capacity(host_roomy);
     expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u,
            "a host volume with more room than the card reports the card's own free space");
+
+    /* A host volume whose free space cannot be read gives no guessed figure: the capacity query
+     * and a growing write both answer a host I/O error, after one named stderr line each; a
+     * write that grows nothing needs no figure. Under the clock the host is never asked.
+     * MUTANT: the failure branch keeps the card's figure instead of answering the error -- the
+     *   capacity query succeeds and the first check fails.
+     * MUTANT: the failure branch drops its stderr line -- the note check fails. */
+    {
+        static const char note[] = "HLE: the host volume of the Memory Stick folder could not be "
+                                   "queried for its free space; answering a host I/O error";
+        char log[1024];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        uint64_t need = 0, avail = 0;
+        uint32_t got[5];
+        log[0] = '\0';
+        sr_hle_test_fail_host_query(1);
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int cap_ok = io_memstick_capacity(got);
+        const int grow = io_memstick_card_admits(0u, 1u, &need, &avail);
+        const int same = io_memstick_card_admits(1u, 1u, &need, &avail);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        expect(!cap_ok, "a failed host free-space query fails the capacity query (no guessed figure)");
+        expect(grow < 0, "and a growing write gets the host I/O answer, not a card-only admission");
+        expect(same == 1, "a write that grows nothing needs no free-space figure");
+        const char *first = capturing ? strstr(log, note) : NULL;
+        expect(first != NULL && strstr(first + 1, note) != NULL,
+               "each refused answer names the failed host query on stderr");
+        s_det_clock = 1;
+        expect(io_memstick_capacity(got) && got[1] == 65535u,
+               "under the deterministic clock the host is not asked, so its failure changes nothing");
+        s_det_clock = 0;
+        sr_hle_test_fail_host_query(0);
+    }
 
     s_det_clock = 1;
     sr_hle_test_set_host_capacity(host_a);

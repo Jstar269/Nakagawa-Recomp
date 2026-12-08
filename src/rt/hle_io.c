@@ -1665,10 +1665,14 @@ void sr_hle_test_set_host_capacity(const uint32_t info[5]) {
     if (info) memcpy(held, info, sizeof(held));
     s_test_host_capacity = info ? held : NULL;
 }
+/* Test-only seam: nonzero makes the host volume query fail, as an unreadable volume would. */
+static int s_test_host_query_fails;
+void sr_hle_test_fail_host_query(int fails) { s_test_host_query_fails = fails; }
 #endif
 
 static int io_memstick_host_query(uint32_t info[5]) {
 #ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_host_query_fails) return 0;
     if (s_test_host_capacity) {
         memcpy(info, s_test_host_capacity, 5u * sizeof(uint32_t));
         return 1;
