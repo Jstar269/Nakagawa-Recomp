@@ -5245,6 +5245,81 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("assert_device_resets result=PASS actual=1", stdout)
         self.assertNotIn("assert_device_resets result=FAIL", stdout)
 
+    @staticmethod
+    def frames_after(stdout: str, marker: str) -> list[dict[str, str]]:
+        """The frame records printed after the first line that starts with `marker`."""
+        lines = stdout.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith(marker))
+        return parse_frames("\n".join(lines[start + 1:]))
+
+    def test_idle_launcher_presents_only_its_heartbeat(self) -> None:
+        """#4027: a launcher left alone lays its frame out at every wake but presents one
+        only when it differs from what the window shows, and once a heartbeat
+        (PLAYER_LAUNCHER_HEARTBEAT_MS, player_launcher_present_due), so the window never
+        holds a frame older than that. Failing-before: every wake presented, about 20 a
+        second at the 50 ms idle wake."""
+        heartbeat_ms = source_number("src/player/player_state.h",
+                                     r"#define PLAYER_LAUNCHER_HEARTBEAT_MS (\d+)u",
+                                     "the launcher's heartbeat")
+        run = self.run_player("ready", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500", "WAIT_MS=4000"))
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        idle = self.frames_after(stdout, "[PLAYER_UI_TEST] wait_ms=4000 started")
+        presented = [int(frame["ticks_ms"]) for frame in idle if frame["presented"] == "1"]
+        self.assertGreaterEqual(len(idle), 40, stdout)
+        self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1, stdout)
+        self.assertGreaterEqual(len(presented), 4000 // heartbeat_ms - 1, stdout)
+        # One present a heartbeat. A frame's ticks_ms is read after it is drawn, not when its
+        # present was decided, so two of them may stand a little under a heartbeat apart.
+        for earlier, later in zip(presented, presented[1:]):
+            self.assertGreaterEqual(later - earlier, heartbeat_ms - 50, stdout)
+        # Nothing changed, so every frame shows the same picture, drawn or not.
+        self.assertEqual(len({frame["pixels"] for frame in idle}), 1, stdout)
+
+    def test_every_event_presents_its_frame(self) -> None:
+        """#4027: input, focus, a window shown again or moved to another display's scale,
+        and a render device reset each present the frame of the pass they arrive in, even
+        when the frame's draw list is unchanged (the window may have lost what it showed).
+        Each is the script step that frame reports (script_step counts from 1)."""
+        steps = ("WAIT_LAID_OUT=5000", "WAIT_MS=1500",
+                 "FOCUS_LOST", "WAIT_MS=1300", "FOCUS_GAINED", "WAIT_MS=1300",
+                 "WINDOW_EXPOSED", "WAIT_MS=1300", "DISPLAY_SCALE_CHANGED", "WAIT_MS=1300",
+                 "RENDER_DEVICE_RESET", "WAIT_MS=1300", "MOUSE_MOVE=4,4", "WAIT_MS=1300",
+                 "MOUSE_WHEEL=-1", "WAIT_MS=1300", "KEY_RIGHT", "WAIT_MS=1300")
+        run = self.run_player("ready", steps)
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        for index, step in enumerate(steps, start=1):
+            if step.startswith("WAIT_"):
+                continue
+            first = next(frame for frame in frames if int(frame["script_step"]) == index)
+            self.assertEqual(first["presented"], "1", f"{step}: {first}")
+        # Between the events the launcher was idle: most of its wakes presented nothing.
+        idle = [frame for frame in frames if int(frame["script_step"]) >= 1 and
+                steps[int(frame["script_step"]) - 1] == "WAIT_MS=1300"]
+        self.assertGreater(sum(frame["presented"] == "0" for frame in idle),
+                           len(idle) // 2, stdout)
+
+    def test_a_screen_that_changes_without_an_event_presents(self) -> None:
+        """#4027: a change no SDL event reports (a synthetic build the frame loop polls to
+        its end) still presents the frame that shows it: its draw list differs from the
+        window's. Every frame whose view differs from the frame before was presented."""
+        run = self.run_player("library", ("START_SYNTHETIC_BUILD=2", "WAIT_MS=2200"),
+                              wait_background=True)
+        stdout = str(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        # A view an action changed after the frame was drawn shows from the next frame.
+        changes = [index for index in range(1, len(frames))
+                   if frames[index]["view"] != frames[index - 1]["view"]]
+        self.assertTrue(changes, stdout)
+        for index in changes:
+            shown = frames[index:index + 2]
+            self.assertIn("1", [frame["presented"] for frame in shown],
+                          f"{frames[index]['view']}: {stdout}")
+
     def music_workers(self, stdout: str) -> list[str]:
         return [line for line in stdout.splitlines()
                 if line.startswith("[PLAYER_UI_TEST] launch_worker_start ")]

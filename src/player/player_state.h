@@ -2539,6 +2539,26 @@ PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_see
                                         bool window_focused, bool game_running,
                                         uint32_t ui_wait_ms);
 
+/* Whether the launcher presents the frame it has just laid out (#4027), the way the pause
+ * menu draws only when something changed. `key` stands for everything the frame shows: its
+ * draw list's digest (nk_ui_draw_list_digest), the window's size and the ground colour. A
+ * frame is presented when nothing has been presented yet, when `requested` (an input,
+ * window, device or worker event reached the loop this pass, or the last pass drew nothing),
+ * when its key differs from the last frame presented, or when PLAYER_LAUNCHER_HEARTBEAT_MS
+ * have passed since then, so a screen stays live even if its window lost what was shown.
+ * Otherwise the window keeps the frame it already shows. A clock that went back counts as
+ * due. Pure, so the rule is tested without SDL. */
+#define PLAYER_LAUNCHER_HEARTBEAT_MS 1000u
+typedef struct {
+    bool presented;      /* a frame has been presented */
+    uint64_t key;        /* the last presented frame's key */
+    uint64_t at_ms;      /* when it was presented */
+} PlayerLauncherShown;
+bool player_launcher_present_due(const PlayerLauncherShown *shown, bool requested,
+                                 uint64_t key, uint64_t now_ms);
+/* Records a frame that was presented. */
+void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, uint64_t now_ms);
+
 /* The boot-event marker pathname the next interactive launch will use, without
  * consuming the sequence. Pure naming so tests can build a filesystem seam at
  * the exact path production will choose instead of assuming a sequence. */

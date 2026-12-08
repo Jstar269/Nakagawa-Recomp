@@ -8393,6 +8393,9 @@ static void player_frame_events(PlayerRun *run) {
     bool event_available = SDL_WaitEventTimeout(
         &event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
     if (event_available) {
+        /* Input, a window or device change, or a worker's result: this pass's frame is
+           presented even if its draw list is the same (player_launcher_present_due). */
+        player_ui_nk_request_present(run->next_ui);
         do {
             /* A pad arriving or leaving updates the player's state first: the
                launcher also takes these events for its prompts, and a consumed
@@ -8854,12 +8857,16 @@ static void player_frame_game_session(PlayerRun *run) {
 }
 
 /* Draws the frame, then takes the requests the draw made. A launcher no one can see draws
-   nothing (player_run_pace, #3740); the requests an event made are still taken. */
+   nothing (player_run_pace, #3740); the requests an event made are still taken. A frame that
+   shows what the window already shows is laid out but not presented (#4027); the first one
+   after a pass that drew nothing is. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
     player_ui_test_begin_frame(&run->ui_test);
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
+    else
+        player_ui_nk_request_present(run->next_ui);
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
