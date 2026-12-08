@@ -2824,5 +2824,126 @@ class AndroidShowcaseBuildTests(unittest.TestCase):
                 self.assertEqual(android_package_manifest_problems(package), [])
 
 
+class AndroidDeviceFacingResourceTests(unittest.TestCase):
+    """What a device reads from the app besides its code (#4017): the launcher icon, the
+    backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""
+
+    NS = "{http://schemas.android.com/apk/res/android}"
+    RES = ANDROID / "app" / "src" / "main" / "res"
+    STORE = ROOT / "fastlane" / "metadata" / "android" / "en-US"
+
+    def _manifest(self) -> Any:
+        import xml.etree.ElementTree as ET
+        return ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
+
+    def _resource(self, reference: str | None, folder: str) -> Any:
+        """The root element of the XML resource a manifest reference such as @xml/name names."""
+        import xml.etree.ElementTree as ET
+        self.assertIsNotNone(reference, f"the manifest names no {folder} resource")
+        assert reference is not None
+        match = re.fullmatch(r"@([a-z]+)/([a-z0-9_]+)", reference)
+        self.assertIsNotNone(match, reference)
+        assert match is not None
+        self.assertEqual(match.group(1), folder.split("-")[0], reference)
+        path = self.RES / folder / f"{match.group(2)}.xml"
+        self.assertTrue(path.is_file(), f"{reference} names no file at {path}")
+        return ET.parse(path).getroot()
+
+    def test_the_launcher_icon_is_the_project_mark_on_every_mask(self) -> None:
+        application = self._manifest().find("application")
+        icon = self._resource(application.get(f"{self.NS}icon"), "mipmap-anydpi")
+        self.assertEqual(icon.tag, "adaptive-icon")
+        layers = {child.tag: child for child in icon}
+        self.assertEqual(set(layers), {"background", "foreground", "monochrome"})
+        # The monochrome layer is what Android 13's themed icons draw: the same mark.
+        self.assertEqual(layers["monochrome"].get(f"{self.NS}drawable"),
+                         layers["foreground"].get(f"{self.NS}drawable"))
+        foreground = self._resource(layers["foreground"].get(f"{self.NS}drawable"), "drawable")
+        self.assertEqual(foreground.tag, "vector")
+        self.assertEqual((foreground.get(f"{self.NS}viewportWidth"),
+                          foreground.get(f"{self.NS}viewportHeight")), ("108", "108"))
+        paths = foreground.findall("path")
+        self.assertTrue(paths)
+        # Every point of the mark inside the 66 dp safe zone in the middle of the 108 dp layer,
+        # the part every launcher mask keeps.
+        for path in paths:
+            numbers = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", path.get(f"{self.NS}pathData"))]
+            self.assertTrue(numbers)
+            for value in numbers:
+                self.assertGreaterEqual(value, 21.0)
+                self.assertLessEqual(value, 87.0)
+
+    def test_backup_and_device_transfer_copy_none_of_the_users_data(self) -> None:
+        application = self._manifest().find("application")
+        self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
+        rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
+        self.assertEqual(rules.tag, "data-extraction-rules")
+        for section in ("cloud-backup", "device-transfer"):
+            element = rules.find(section)
+            self.assertIsNotNone(element, section)
+            assert element is not None
+            self.assertEqual(element.findall("include"), [], section)
+            excluded = {(rule.get("domain"), rule.get("path")) for rule in element.findall("exclude")}
+            self.assertEqual(excluded, {("root", "."), ("device_root", "."), ("external", ".")}, section)
+        # The store text promises exactly this.
+        self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
+                      (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_game_mode_allows_no_system_intervention(self) -> None:
+        application = self._manifest().find("application")
+        config = [meta for meta in application.findall("meta-data")
+                  if meta.get(f"{self.NS}name") == "android.game_mode_config"]
+        self.assertEqual(len(config), 1)
+        game_mode = self._resource(config[0].get(f"{self.NS}resource"), "xml")
+        self.assertEqual(game_mode.tag, "game-mode-config")
+        self.assertEqual({key.removeprefix(self.NS): value for key, value in game_mode.attrib.items()},
+                         {"supportsBatteryGameMode": "false", "supportsPerformanceGameMode": "false",
+                          "allowGameDownscaling": "false", "allowGameFpsOverride": "false"})
+
+    def test_games_need_vulkan_1_1_and_the_manifest_says_so(self) -> None:
+        # What the game presenter asks for: a Vulkan 1.1 instance and SPIR-V 1.3 shaders, and
+        # outside Windows gui_init has no other presenter to fall back to.
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("ai.apiVersion = VK_API_VERSION_1_1;", sdl3vk)
+        shader_embed = (ROOT / "tools" / "shader_embed.py").read_text(encoding="utf-8")
+        self.assertIn('TARGET_ENV = "vulkan1.1"', shader_embed)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        self.assertIn("no Win32/GDI presenter exists on", gui)
+        features = {feature.get(f"{self.NS}name"): feature
+                    for feature in self._manifest().findall("uses-feature")}
+        vulkan = features["android.hardware.vulkan.version"]
+        # VkPhysicalDeviceProperties::apiVersion's encoding: major << 22 | minor << 12 | patch.
+        self.assertEqual(int(vulkan.get(f"{self.NS}version"), 16), (1 << 22) | (1 << 12))
+        self.assertEqual(vulkan.get(f"{self.NS}required"), "true")
+        self.assertNotIn("android.hardware.vulkan.level", features)
+        self.assertIn("Vulkan 1.1", (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_the_store_texts_fit_the_store_and_name_no_trademark(self) -> None:
+        limits = {"title.txt": 50, "short_description.txt": 80, "full_description.txt": 4000}
+        for name, limit in limits.items():
+            with self.subTest(name=name):
+                text = (self.STORE / name).read_text(encoding="utf-8")
+                self.assertTrue(text.strip())
+                self.assertLessEqual(len(text.strip()), limit)
+        self.assertEqual((self.STORE / "title.txt").read_text(encoding="utf-8").strip(), "Nakagawa Recomp")
+        changelogs = sorted((self.STORE / "changelogs").iterdir())
+        self.assertTrue(changelogs)
+        for changelog in changelogs:
+            with self.subTest(changelog=changelog.name):
+                self.assertRegex(changelog.name, r"^[1-9][0-9]*\.txt$")
+                self.assertLessEqual(len(changelog.read_text(encoding="utf-8").strip()), 500)
+        for text_file in [*(self.STORE / name for name in limits), *changelogs]:
+            with self.subTest(text=text_file.name):
+                self.assertNotRegex(text_file.read_text(encoding="utf-8").lower(), r"sony|playstation")
+
+    def test_the_store_images_have_the_stores_sizes(self) -> None:
+        for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
+            with self.subTest(name=name):
+                data = (self.STORE / "images" / name).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(data[12:16], b"IHDR")
+                self.assertEqual(struct.unpack(">II", data[16:24]), size)
+
+
 if __name__ == "__main__":
     unittest.main()

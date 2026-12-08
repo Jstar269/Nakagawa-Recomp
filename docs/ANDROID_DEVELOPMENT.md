@@ -600,6 +600,43 @@ already in progress, so closing the launcher detaches a worker still in such a c
 pending disc copy. If the process exits first, the next startup recovers it. A provider still
 holding the import lock can refuse another disc import until its call returns or the process exits.
 
+## What the device and the stores read
+
+`tools.test_android_build.AndroidDeviceFacingResourceTests` checks each of these.
+
+- **Icon.** `android:icon` is `res/mipmap-anydpi/ic_launcher.xml`, an adaptive icon: the mark of
+  `docs/images/brand/nakagawa-mark-dark.svg` (`res/drawable/ic_launcher_foreground.xml`, 48 dp
+  inside the 66 dp safe zone every launcher mask keeps) on the Windows icon's ink colour, and the
+  same mark as the monochrome layer Android 13 and later draw as a themed icon. With minSdk 29
+  every device draws the adaptive icon, so there are no density PNGs. Android 12 and later show
+  it on the splash screen too.
+- **Backup.** `allowBackup="false"` stops cloud backup, and `android:dataExtractionRules`
+  (`res/xml/data_extraction_rules.xml`) excludes all of the app's files, its device-protected
+  files and its external files from both cloud backup and device-to-device transfer, which
+  `allowBackup` alone does not stop on every device. The files hold the user's discs, packages
+  and saves.
+- **Game Mode.** `res/xml/game_mode_config.xml` declares no battery or performance mode and
+  allows neither downscaling nor a frame-rate override (owner decision, 2026-12-08). Changing
+  that is a change to that one file.
+- **Vulkan 1.1 is required.** `uses-feature android.hardware.vulkan.version` is `0x401000`
+  (Vulkan 1.1.0 in `VkPhysicalDeviceProperties::apiVersion`'s encoding) with
+  `android:required="true"`. The game presenter creates a Vulkan 1.1 instance
+  (`src/rt/gpu_sdl3vk/sdl3vk.c`) and its shaders are SPIR-V 1.3 (`tools/shader_embed.py`), and
+  outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter: without Vulkan 1.1 a game
+  runs with no picture, though the launcher, drawn by SDL's renderer, still opens. Android does
+  not check `uses-feature` when an APK is installed directly; a store that filters by features,
+  such as Google Play, does not offer the app to a device without hardware Vulkan 1.1. No
+  `vulkan.level` is declared, because the presenter checks for each optional device feature it
+  uses.
+- **Store texts and images.** `fastlane/metadata/android/en-US/` is the layout F-Droid and
+  fastlane read: `title.txt`, `short_description.txt` (80 characters at most),
+  `full_description.txt` (4000), one `changelogs/<versionCode>.txt` per release (500;
+  `changelogs/100999.txt` is 0.1.0's, the versionCode the release scheme of
+  [#4017](https://github.com/Jstar269/Nakagawa-Recomp/issues/4017) gives it), and
+  `images/icon.png` (512 px, drawn by `tools/make_app_icon.py` as the Windows icon is) and
+  `images/featureGraphic.png` (1024 x 500, the mark and the wordmark of
+  `docs/images/brand/og-card-2.png`).
+
 ## Limits
 
 | Area | Status |
