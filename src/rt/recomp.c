@@ -1709,19 +1709,6 @@ void sr_register(uint32_t addr, RecompFn fn) {
 
 uint32_t sr_register_count(void) { return s_register_count; }
 
-/* The three tables sr_lookup reads, in their order of authority. */
-static RecompFn sr_lookup_tables(uint32_t addr) {
-    /* A bound runtime-placed module is the only authority for its image range
-     * (src/rt/guest_interp.c): a static registration at the same address belongs
-     * to some other image and must never run there. */
-    int in_bound_module = 0;
-    RecompFn module_fn = sr_module_code_lookup(addr, &in_bound_module);
-    if (in_bound_module) return module_fn;
-    RecompFn fn = (RecompFn)sr_dtab_lookup(&g_dtab, addr);
-    /* Outside every bound image, so only the static spans can own the fetch. */
-    return fn && sr_exec_span_owns_static_fetch(addr) ? fn : NULL;
-}
-
 /* sr_lookup's found bodies (#3986), direct-mapped by address. An entry's key is the address
  * and the sr_code_generation it was read under, so one probe answers a repeated target and
  * any change to the tables retires every entry at once. Only found bodies are kept: an
@@ -1748,7 +1735,16 @@ RecompFn sr_lookup(uint32_t addr) {
         atomic_thread_fence(memory_order_acquire);
         if (atomic_load_explicit(&entry->key, memory_order_relaxed) == key) return (RecompFn)fn;
     }
-    RecompFn fn = sr_lookup_tables(addr);
+    /* The tables, in their order of authority. A bound runtime-placed module is the only
+     * authority for its image range (src/rt/guest_interp.c): a static registration at the
+     * same address belongs to some other image and must never run there. Outside every
+     * bound image, only the static spans can own the fetch. */
+    int in_bound_module = 0;
+    RecompFn fn = sr_module_code_lookup(addr, &in_bound_module);
+    if (!in_bound_module) {
+        fn = (RecompFn)sr_dtab_lookup(&g_dtab, addr);
+        if (fn && !sr_exec_span_owns_static_fetch(addr)) fn = NULL;
+    }
     uint64_t held = atomic_load_explicit(&entry->key, memory_order_relaxed);
     if (fn && held != SR_LOOKUP_CACHE_BUSY &&
         atomic_compare_exchange_strong_explicit(&entry->key, &held, SR_LOOKUP_CACHE_BUSY,
