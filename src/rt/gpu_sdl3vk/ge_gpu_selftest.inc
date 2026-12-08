@@ -20375,8 +20375,8 @@ static int coherence_run_write_back_order(void) {
         { "slack-present", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 1, 10, 2 }, { 'p', 1, 0, 0, 0 },
                              { 'd', 0, 120, 10, 3 }, { 'd', 0, 140, 10, 4 }, WBO_END },
           { { 0, 130, 14, 2 }, { 0, 136, 14, 2 }, { 0, 124, 14, 3 }, { 0, 144, 14, 4 }, WBO_WEND } },
-        /* X's box grows around Y's while Y is still to be written back */
-        { "around", { { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 }, { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 },
+        /* X's box grows around Y's while Y, made first (the lower slot), is still to be written back */
+        { "around", { { 'd', 1, 30, 40, 2 }, { 'r', 1, 34, 44, 0 }, { 'd', 0, 10, 10, 1 }, { 'r', 0, 14, 14, 0 },
                       { 'd', 0, 120, 10, 3 }, { 'd', 1, 10, 10, 4 }, { 'd', 0, 160, 10, 5 }, WBO_END },
           { { 0, 140, 14, 4 }, { 0, 124, 14, 3 }, { 0, 164, 14, 5 }, { 1, 34, 44, 2 }, WBO_WEND } },
     };

@@ -4231,8 +4231,10 @@ static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now) 
 /* Invariant 2 after `t` wrote its drawn box back to guest VRAM (call before target_note_clean). Only
  * the box's bytes changed: outside it, the rows a write-back writes equal guest VRAM already. Each
  * other target takes the box's rows as spans, joined where the bytes between two rows hold none of
- * its own drawn pixels (those are newer than guest VRAM, and invariant 1 keeps them out of the box
- * itself). Returns 0 when a target could not take them (it is dropped, said by name). */
+ * its own drawn pixels, which are newer than guest VRAM. Invariant 1 keeps those out of the box
+ * itself; a row of the box that does hold one is left to that target, whose own write-back has the
+ * pixels (as before #3972, when no write-back reached another target). Returns 0 when a target could
+ * not take them (it is dropped, said by name). */
 static int target_write_back_reaches_others(const Target *t) {
     if (!target_in_slots(t)) return 1;
     const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
@@ -4252,9 +4254,11 @@ static int target_write_back_reaches_others(const Target *t) {
         int open = 0;
         for (int y = y0; y < y1 && o->gpu_valid; y++) {
             const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp, b = a + (uint64_t)(x1 - x0) * bpp;
-            if (open && !target_drawn_hit(o, hi, a)) { hi = b; continue; }
+            const int left = target_drawn_hit(o, a, b);
+            if (open && !left && !target_drawn_hit(o, hi, a)) { hi = b; continue; }
             if (open && !target_take_guest_span(o, lo, hi, now)) ok = 0;
-            lo = a; hi = b; open = 1;
+            open = !left;
+            lo = a; hi = b;
         }
         if (open && o->gpu_valid && !target_take_guest_span(o, lo, hi, now)) ok = 0;
     }
