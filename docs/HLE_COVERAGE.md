@@ -24,9 +24,9 @@ Classes are listed strongest first. A path takes the first class whose source na
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 197 | 88 |
+| `ppsspp-derived` | 198 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 402 | 187 |
+| `synthetic` | 401 | 187 |
 | `unverified` | 62 | 22 |
 | total | 725 | 374 |
 
