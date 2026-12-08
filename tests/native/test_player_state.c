@@ -18881,6 +18881,14 @@ static void saves_test_launch(PlayerApp *app, const char *folder) {
 }
 
 static void test_automatic_launch_save_backups(const char *self) {
+#if !defined(NK_SAVES_TEST_SEAMS)
+    /* The game's own folder needs the launch seam (a package launch otherwise takes the shared
+       stick); test_automatic_launch_save_backups_shared_stick runs in every build. */
+    (void)self;
+    printf("SKIP automatic save backups in the game's own folder: this build has no "
+           "NK_SAVES_TEST_SEAMS\n");
+    return;
+#endif
     char scratch[NK_MAX_PATH], iso[NK_MAX_PATH], data[NK_MAX_PATH], child_log[NK_MAX_PATH];
     char slot[NK_MAX_PATH];
     char settings[NK_MAX_PATH], saves[NK_MAX_PATH], backups[NK_MAX_PATH], bin[NK_MAX_PATH];
