@@ -33,9 +33,10 @@ unittest's ``OK``.  A module past its limit is stopped and named, with the last
 test it started, and no further module starts; an interrupt or ``SIGTERM`` stops
 the running modules the same way.
 With ``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel lanes
-planned from the measured weights (``plan_unit_batches``).  A module selected only
-for naming a changed ``src/`` or ``tests/native/`` file runs only the test classes
-that name it (``python_test_selection``; ``CONTRIB_WHOLE_MODULES=1`` runs it whole),
+planned from the measured weights (``plan_unit_batches``).  A module on the reviewed
+``NARROWABLE_MODULES`` list, selected only for naming a changed ``src/`` or
+``tests/native/`` file, leaves out the classes its review lets it drop that do not
+name it (``python_test_selection``; ``CONTRIB_WHOLE_MODULES=1`` runs it whole),
 and the gates that do not depend on the test modules run alongside them unless a
 selected module edits tracked files.
 The publication audit's provenance self-consistency leg compares the working
@@ -549,6 +550,23 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     )
 
 
+def source_set_changes(base: str) -> list[str]:
+    """The ``src/`` and ``tests/native/`` files a change adds or removes against the merge base
+    with *base*, committed or not; a rename counts as both."""
+    merge_base = _git("merge-base", base, "HEAD", check=False).stdout.strip()
+    found: set[str] = set()
+    if merge_base:
+        committed = _git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=AD",
+                         merge_base, "HEAD").stdout.split("\0")
+        found.update(committed)
+    status = _git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+                  check=False).stdout
+    for entry in status.split("\0"):
+        if len(entry) >= 4 and ("A" in entry[:2] or "D" in entry[:2] or entry[:2] == "??"):
+            found.add(entry[3:])
+    return sorted(path for path in found if _normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS))
+
+
 def changed_paths(base: str) -> list[str]:
     """Committed changes against *base* plus anything still uncommitted."""
     # An unknown base (origin/main never fetched) or one with no common ancestor makes
@@ -778,17 +796,242 @@ def _module_source_scopes(root: Path, module_path: Path, text: str) -> dict[str,
 _TESTCASE_BASES = re.compile(r"(?:^|\.)(?:Isolated(?:Asyncio)?)?TestCase$")
 
 
-def _narrowed_classes(module_path: Path, text: str, scopes: dict[str, frozenset[str]],
+@dataclass(frozen=True)
+class NarrowableModule:
+    """The review of one test module whose classes may be left out (#3928, #3930).
+
+    ``drop`` maps each class that may be left out, when it names no changed file, to the
+    run-time reads ``_run_time_reads`` finds in it and why none of them can see a changed
+    ``src/`` or ``tests/native/`` file.  ``keep`` maps each class that always runs to why.
+    A class in neither, or one whose reads no longer match its review, always runs."""
+
+    keep: dict[str, str]
+    drop: dict[str, tuple[tuple[str, ...], str]]
+
+
+#: The ``src/`` files a parse of the Makefile reads: ``CPU_STATE_ABI_HEADER``, whose bytes the
+#: build profiles hash.  A dropped class that starts a process still runs when one changes
+#: (``TestNarrowableModuleReviews`` checks the list against the Makefile's ``$(shell ...)``).
+MAKE_PARSE_SOURCES = frozenset({"src/rt/recomp.h"})
+
+_MAKE_PROBES = (
+    "starts make only in a scratch build root, for goals that compile nothing: a parse of the "
+    "Makefile reads mk/, the set of src/ paths its wildcards list and MAKE_PARSE_SOURCES, never "
+    "another source's content; a change that adds or removes a source runs every module whole")
+
+#: The only test modules whose classes are narrowed; every other module runs whole when
+#: selected.  Listing a module is a review of every class in it (``NarrowableModule``);
+#: ``TestNarrowableModuleReviews`` fails when a listed module gains a class or a dropped
+#: class gains a run-time read the review did not cover.
+NARROWABLE_MODULES: dict[str, NarrowableModule] = {
+    # Reviewed against the per-class times of one local run of the whole module (1114 s): the
+    # eight dropped classes took 769 s of it.
+    "tools.test_build_truth": NarrowableModule(
+        keep={
+            "NestedFramesLinkDependencyTests": "globs every src/ and tests/native/ C file for callers",
+            "MachinePortabilityTests": "reads every tracked file git ls-files lists",
+            "CheckoutDeletionGuardTests": "reads the test-only C sources and suite files it lists",
+            "HlePsmfPlayerBackendLinkDependencyTests": "hle_sources.text() reads the runtime HLE sources",
+            "Atrac3pBuildPortabilityTests": "compiles the ATRAC3plus sources",
+            "PortableCoreProfileTests": "compiles sr_coro.c and the headers it includes",
+            "LibchdrHeaderDependencyTests": "compiles libchdr objects",
+            "BuildTruthTests": "builds through the profile tool and make (not reviewed for dropping)",
+            "CpuStateAbiTests": "compiles a generated header against the runtime (not reviewed)",
+            "RecipeShellGuardTests": "runs selftest goals that stop before compiling only while the "
+                                     "manifest stays missing (not reviewed)",
+            "ShellPortabilityAndRecipeTruthTests": "runs real recipes (not reviewed)",
+            "ToolsModuleImportPathTests": "imports every tools/*.py, whose import-time reads are not "
+                                          "reviewed",
+            "GuestInputSourcePrecedenceTests": "lists and builds (not reviewed; seconds)",
+            "DoctorRefusesTrackedCodeCaptureTests": "starts git and the doctor (not reviewed; seconds)",
+            "ProfileEntriesEnvTransportTests": "starts the profile tool (not reviewed; seconds)",
+            "Sdl3MakeFragmentTests": "starts make and Python (not reviewed; under a second)",
+            "CompilerIdentityTests": "calls the profile tool (not reviewed; under a second)",
+            "CpuStateAbiProfileTests": "reads the Makefile (not reviewed; under a second)",
+            "Sdl3vkLinkDependencyTests": "reads the Makefile (not reviewed; under a second)",
+            "FlightRecorderLinkDependencyTests": "reads the Makefile (not reviewed; under a second)",
+            "PortableCoreSourceSetTests": "reads the Makefile (not reviewed; under a second)",
+            "StrbufSafetyTests": "reads the files it names (not reviewed; under a second)",
+            "PspDisplaySizeHeaderTests": "reads the files it names (not reviewed; under a second)",
+        },
+        drop={
+            "GuestInputTransportTests": (
+                ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
+                "builds <game>_image.bin from a synthetic ELF with tools/prxload.py and the guest-input "
+                "stamp with tools/build_profile.py, which read no source; lists only its own scratch "
+                "build folder; reads the Makefile; " + _MAKE_PROBES),
+            "BuildArtifactLifecycleTests": (
+                ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
+                "runs the clean goals and -n probes against scratch roots; lists only its own scratch "
+                "build root; reads the Makefile; " + _MAKE_PROBES),
+            "CodegenProfileTransportTests": (
+                ("process",),
+                "--eval and -n -p probes of the codegen profile; " + _MAKE_PROBES),
+            "BuildIdentityTests": (
+                ("enumerate", "imported:title_codegen_plan", "process"),
+                "--eval and -p -q probes and the identity stamp goal, which touches a file; lists only "
+                "its scratch build root; " + _MAKE_PROBES),
+            "OptimizationProfileContractTests": (
+                ("imported:build_profile", "parse", "process"),
+                "compiler-info probes, profile JSON its own scratch build wrote, build_profile on "
+                "entries and stamps only; " + _MAKE_PROBES),
+            "GpuSelftestHiddenWindowTests": (
+                ("imported:makefile_text", "process"),
+                "gpu-selftest-status with its prerequisites emptied and a synthetic child script; reads "
+                "the Makefile; " + _MAKE_PROBES),
+            "LinkerSpellingTests": (
+                ("enumerate", "process"),
+                "globs mk/*.mk only; --eval probes; " + _MAKE_PROBES),
+            "H264WrapperWarningTests": (
+                ("imported:title_codegen_plan", "process"),
+                "a -n probe of the H.264 wrapper's compile commands; " + _MAKE_PROBES),
+        },
+    ),
+}
+
+#: Calls that list a directory or a tree.
+_ENUMERATING_CALLS = frozenset({"glob", "iglob", "rglob", "iterdir", "walk", "listdir", "scandir"})
+#: ``subprocess`` and ``os`` calls that start a process.
+_PROCESS_CALLS = frozenset({
+    "run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
+    "system", "popen", "startfile", "execv", "execve", "execvp", "execvpe", "execl", "execle",
+    "execlp", "execlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle",
+    "spawnlp", "spawnlpe", "posix_spawn", "posix_spawnp", "create_subprocess_exec",
+    "create_subprocess_shell",
+})
+#: Modules whose calls parse a file (a manifest or an inventory can list sources).
+_PARSING_MODULES = frozenset({"json", "tomllib", "tomli", "csv", "configparser", "plistlib", "yaml"})
+
+
+@lru_cache(maxsize=64)
+def _module_run_time_reads(module_path: Path, text: str) -> dict[str, frozenset[str]]:
+    """For each top-level class of a test module, the kinds of run-time read it can reach.
+
+    ``enumerate``: a directory or tree listing (``glob``, ``rglob``, ``iterdir``, ``os.walk``,
+    ``listdir``, ``scandir``) or a ``git ls-files``.  ``process``: a started process
+    (``subprocess``, ``os.system`` and kin).  ``parse``: a parsed data file (``json``,
+    ``tomllib``, ``csv`` and kin).  ``imported:<name>``: a call into the project module
+    ``tools/<name>.py``, whose own reads are not followed.  A class reaches its own body
+    (decorators and bases included) and, to a fixed point, every module-level function, class
+    and assignment it names.
+
+    It cannot see what a started process or an imported module reads, a call made through a
+    name bound at run time (``getattr``, a callable passed in from elsewhere), or a module
+    imported inside a function; ``NarrowableModule`` reviews record why those reads are safe."""
+    tree = ast.parse(text, filename=str(module_path))
+    local_modules = {path.stem for path in module_path.parent.glob("*.py")}
+    imported: dict[str, str] = {}
+    process_names: set[str] = set()
+    enumerating_names: set[str] = set()
+    parsing_names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[-1] if alias.name.startswith("tools.") else alias.name
+                if top in local_modules:
+                    imported[alias.asname or alias.name.split(".")[0]] = top
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            source = node.module.split(".")[-1]
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if node.level or source in local_modules or node.module.startswith("tools"):
+                    imported[bound] = source if source in local_modules else alias.name
+                if source in {"subprocess", "asyncio"} and alias.name in _PROCESS_CALLS:
+                    process_names.add(bound)
+                if source in {"glob", "os"} and alias.name in _ENUMERATING_CALLS:
+                    enumerating_names.add(bound)
+                if source in _PARSING_MODULES:
+                    parsing_names.add(bound)
+    definitions: dict[str, list[ast.AST]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            definitions.setdefault(node.name, []).append(node)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        definitions.setdefault(name.id, []).append(node)
+
+    def kinds_of(node: ast.AST) -> set[str]:
+        found: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str) and "ls-files" in child.value:
+                found.add("enumerate")
+            if isinstance(child, ast.Name) and child.id in imported:
+                found.add(f"imported:{imported[child.id]}")
+            if not isinstance(child, ast.Call):
+                continue
+            func = child.func
+            if isinstance(func, ast.Name):
+                if func.id in process_names:
+                    found.add("process")
+                if func.id in enumerating_names:
+                    found.add("enumerate")
+                if func.id in parsing_names:
+                    found.add("parse")
+            elif isinstance(func, ast.Attribute):
+                owner = func.value.id if isinstance(func.value, ast.Name) else None
+                if func.attr in _ENUMERATING_CALLS:
+                    found.add("enumerate")
+                if owner in {"subprocess", "os", "asyncio"} and func.attr in _PROCESS_CALLS:
+                    found.add("process")
+                if owner in _PARSING_MODULES:
+                    found.add("parse")
+        return found
+
+    result: dict[str, frozenset[str]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        reached: list[ast.AST] = [node]
+        seen_names: set[str] = {node.name}
+        kinds: set[str] = set()
+        while reached:
+            current = reached.pop()
+            kinds |= kinds_of(current)
+            for child in ast.walk(current):
+                if isinstance(child, ast.Name) and child.id not in seen_names and child.id in definitions:
+                    seen_names.add(child.id)
+                    reached.extend(definitions[child.id])
+        result[node.name] = frozenset(kinds)
+    return result
+
+
+def _droppable_classes(module_name: str, module_path: Path, text: str, targets: set[str]) -> frozenset[str]:
+    """The classes of *module_name* its ``NARROWABLE_MODULES`` review lets narrowing leave
+    out of a change to *targets*: each one listed under ``drop`` whose run-time reads are
+    still exactly the reviewed ones, less those that start a process when a target is one of
+    the ``MAKE_PARSE_SOURCES``.  Empty for a module that is not listed."""
+    review = NARROWABLE_MODULES.get(module_name)
+    if review is None:
+        return frozenset()
+    reads = _module_run_time_reads(module_path, text)
+    parse_source_changed = bool(targets & MAKE_PARSE_SOURCES)
+    return frozenset(
+        name for name, (reviewed, _why) in review.drop.items()
+        if name in reads and reads[name] == frozenset(reviewed)
+        and not (parse_source_changed and "process" in reviewed)
+    )
+
+
+def _narrowed_classes(module_name: str, module_path: Path, text: str, scopes: dict[str, frozenset[str]],
                       targets: set[str]) -> tuple[str, ...] | None:
     """The test classes of one module that must run for a change to *targets*, or ``None``
     when only the whole module is safe.
 
-    A class runs when its own body references a target, when it subclasses such a class, or
-    when its body names one (a helper it calls); that closure is followed to a fixed point.
-    The whole module runs when a target is referenced at module scope, when anything at module
-    scope names a selected class (a module-level helper, ``load_tests``, a ``del``), or when a
-    selected class is not provably a ``unittest.TestCase`` from this module's own bases (a
-    mixin, or a base imported from elsewhere), since naming it alone could leave tests out."""
+    Only a module listed in ``NARROWABLE_MODULES`` is narrowed, and only its classes the
+    review lets it drop (``_droppable_classes``) can be left out: every other class runs.  A
+    droppable class still runs when its own body references a target, when it subclasses a
+    class that runs, or when its body names one (a helper it calls); that closure is followed
+    to a fixed point.  The whole module runs when a target is referenced at module scope, when
+    anything at module scope names a class that runs (a module-level helper, ``load_tests``, a
+    ``del``), or when such a class is not provably a ``unittest.TestCase`` from this module's
+    own bases (a mixin, or a base imported from elsewhere), since naming it alone could leave
+    tests out."""
+    droppable = _droppable_classes(module_name, module_path, text, targets)
+    if not droppable or "def load_tests(" in text:
+        return None
     if scopes.get(MODULE_SCOPE, frozenset()) & targets:
         return None
     selected = {scope for scope, found in scopes.items() if scope != MODULE_SCOPE and found & targets}
@@ -796,6 +1039,19 @@ def _narrowed_classes(module_path: Path, text: str, scopes: dict[str, frozenset[
         return None
     tree = ast.parse(text, filename=str(module_path))
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+
+    def is_testcase(name: str, seen: frozenset[str] = frozenset()) -> bool:
+        if name in seen:
+            return False
+        for base in classes[name].bases:
+            spelled = ast.unparse(base)
+            if _TESTCASE_BASES.search(spelled):
+                return True
+            if spelled in classes and is_testcase(spelled, seen | {name}):
+                return True
+        return False
+
+    selected |= {name for name in classes if name not in droppable and is_testcase(name)}
     names = {
         name: {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} - {name}
         for name, node in classes.items()
@@ -812,19 +1068,9 @@ def _narrowed_classes(module_path: Path, text: str, scopes: dict[str, frozenset[
             continue
         if any(isinstance(n, ast.Name) and n.id in selected for n in ast.walk(node)):
             return None
-
-    def is_testcase(name: str, seen: frozenset[str] = frozenset()) -> bool:
-        if name in seen:
-            return False
-        for base in classes[name].bases:
-            spelled = ast.unparse(base)
-            if _TESTCASE_BASES.search(spelled):
-                return True
-            if spelled in classes and is_testcase(spelled, seen | {name}):
-                return True
-        return False
-
     if not all(is_testcase(name) for name in selected):
+        return None
+    if selected >= {name for name in classes if is_testcase(name)}:
         return None
     return tuple(sorted(selected))
 
@@ -854,7 +1100,7 @@ def _source_test_classes(paths: list[str], root: Path | None = None) -> dict[str
             continue
         scopes = _module_source_scopes(active_root, module_path, text)
         if frozenset().union(*scopes.values()) & targets:
-            modules[module_name] = _narrowed_classes(module_path, text, scopes, targets)
+            modules[module_name] = _narrowed_classes(module_name, module_path, text, scopes, targets)
     return modules
 
 
@@ -992,18 +1238,21 @@ def _doc_reader_tests_for_paths(paths: list[str], root: Path | None = None) -> s
 WHOLE_MODULES_ENV = "CONTRIB_WHOLE_MODULES"
 
 
-def python_test_selection(paths: list[str]) -> dict[str, tuple[str, ...] | None]:
+def python_test_selection(paths: list[str], *, source_set_changed: bool = False,
+                          ) -> dict[str, tuple[str, ...] | None]:
     """The modules ``python_test_modules`` selects, each mapped to the test classes that must run,
     or ``None`` to run it whole (#3928).
 
-    Only a module selected by nothing but its ``src/`` or ``tests/native/`` references is
-    narrowed, and only to the classes whose own bodies reference a changed file
-    (``_narrowed_classes``).  A module selected by any other rule (a changed tool, its own
-    test file, a data file or a document it reads) runs whole, as does every module when
-    ``CONTRIB_WHOLE_MODULES=1``."""
+    Only a module listed in ``NARROWABLE_MODULES`` and selected by nothing but its ``src/`` or
+    ``tests/native/`` references is narrowed, and only its reviewed classes that reference no
+    changed file are left out (``_narrowed_classes``).  A module selected by any other rule (a
+    changed tool, its own test file, a data file or a document it reads) runs whole, as does
+    every module when ``CONTRIB_WHOLE_MODULES=1`` or when *source_set_changed* says a change
+    adds or removes a ``src/`` or ``tests/native/`` file (``source_set_changes``), since a
+    class that lists those trees would see the new set."""
     whole = set(_python_test_modules_without_sources(paths))
     by_source = _source_test_classes(paths, ROOT)
-    narrow = os.environ.get(WHOLE_MODULES_ENV, "").strip() != "1"
+    narrow = os.environ.get(WHOLE_MODULES_ENV, "").strip() != "1" and not source_set_changed
     selection: dict[str, tuple[str, ...] | None] = {module: None for module in whole}
     for module, classes in by_source.items():
         if module not in whole:
@@ -1780,13 +2029,16 @@ def run(base: str) -> list[Gate]:
         f"{key}={routing[key]}"
         for key in ("docs_only", "python_tools", "native_runtime", "markdown")
     ))
-    selection = python_test_selection(paths)
+    set_changes = source_set_changes(base)
+    selection = python_test_selection(paths, source_set_changed=bool(set_changes))
     modules = list(selection)
     narrowed = {module: classes for module, classes in selection.items() if classes}
     if modules:
         print("  test modules: " + ", ".join(modules))
+    if set_changes and modules:
+        print(f"  every test module runs whole: the change adds or removes {', '.join(set_changes)}")
     for module, classes in narrowed.items():
-        print(f"  {module}: only the classes that name a changed file: {', '.join(classes)}")
+        print(f"  {module}: only the classes that name a changed file or always run: {', '.join(classes)}")
     gates = [ruff_gate(python_paths)]
 
     def other_gates() -> list[Gate]:

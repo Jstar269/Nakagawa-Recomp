@@ -346,16 +346,25 @@ shards are (one lane per 300 measured seconds at most). The modules that change 
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
 
-A module selected only because it names a changed file under `src/` or `tests/native/` runs only the
-test classes whose own bodies name that file, plus their subclasses and the classes that name one of
-them. A one-line runtime change therefore runs the few classes of `tools/test_build_truth.py` that
-read that file, not all 31. The whole module still runs when it names the file outside a class, when
-a module-level statement names a selected class, when a selected class is not plainly a
-`unittest.TestCase` (a mixin, or a base imported from another file), and when any other rule selects
-the module (a changed tool, the test file itself, a data file or a document it reads). The narrowed
-classes are printed. `CONTRIB_WHOLE_MODULES=1` runs every selected module whole. A class that never
-names the file is not run for it, even if it happens to compile the runtime; the strict compile
-still builds each changed C file, and hosted CI runs every module whole.
+Narrowing is opt-in, module by module. A module on the list in `NARROWABLE_MODULES`
+(`tools/contrib_check.py`; today only `tools/test_build_truth.py`) records a review of each of its
+test classes. When such a module is selected only because it names a changed file under `src/` or
+`tests/native/`, a class the review lets it drop is left out unless its own body names that file, it
+subclasses a class that runs, or it names one. Every other class runs: the ones the review keeps
+(they list or compile sources at run time), any class added since the review, and any dropped class
+whose run-time reads (a directory listing, a started process, a parsed data file, a call into
+another tool) no longer match what the review recorded. `TestNarrowableModuleReviews` fails in the
+last two cases until the review is brought up to date. A class that starts make still runs when the
+change touches a file a parse of the Makefile reads (`MAKE_PARSE_SOURCES`).
+
+Every module not on the list runs whole, and so does a listed module when it names the file outside
+a class, when it defines `load_tests`, when a module-level statement names a class that runs, when a
+class that runs is not plainly a `unittest.TestCase` (a mixin, or a base imported from another file),
+and when any other rule selects it (a changed tool, the test file itself, a data file or a document
+it reads). Every selected module runs whole when the change adds, removes or renames a file under
+`src/` or `tests/native/`, committed or not, since a class that lists those trees would see the new
+set. The narrowed classes are printed, and `CONTRIB_WHOLE_MODULES=1` runs every selected module
+whole. Hosted CI runs every module whole.
 
 The strict compile, markdownlint, the documentation-freshness lint, the core-purity gate and the
 publication gates do not depend on the test modules. They run while the Python step runs, except

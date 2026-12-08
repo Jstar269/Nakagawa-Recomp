@@ -526,7 +526,19 @@ class TestClassLevelRouting(unittest.TestCase):
         "ROOT = Path(__file__).resolve().parent.parent\n"
     )
 
-    def selection(self, modules: dict[str, str], changed: list[str]) -> dict[str, tuple[str, ...] | None]:
+    def selection(self, modules: dict[str, str], changed: list[str], *,
+                  reviews: dict[str, contrib_check.NarrowableModule] | None = None,
+                  source_set_changed: bool = False) -> dict[str, tuple[str, ...] | None]:
+        """Route *changed* over the synthetic *modules*.  Unless *reviews* says otherwise, each
+        module is listed as narrowable with every class droppable (and no run-time reads)."""
+        if reviews is None:
+            reviews = {
+                f"tools.{name}": contrib_check.NarrowableModule(keep={}, drop={
+                    node.name: ((), "synthetic") for node in ast.parse(dedent(body)).body
+                    if isinstance(node, ast.ClassDef)
+                })
+                for name, body in modules.items()
+            }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "src" / "rt").mkdir(parents=True)
@@ -538,8 +550,10 @@ class TestClassLevelRouting(unittest.TestCase):
                                                                           encoding="utf-8")
             for name, body in modules.items():
                 (root / "tools" / f"{name}.py").write_text(self.PREAMBLE + dedent(body), encoding="utf-8")
-            with mock.patch.object(contrib_check, "ROOT", root):
-                selection: dict[str, tuple[str, ...] | None] = contrib_check.python_test_selection(changed)
+            with mock.patch.object(contrib_check, "ROOT", root), \
+                    mock.patch.object(contrib_check, "NARROWABLE_MODULES", reviews):
+                selection: dict[str, tuple[str, ...] | None] = contrib_check.python_test_selection(
+                    changed, source_set_changed=source_set_changed)
                 self.assertEqual(sorted(selection), contrib_check.python_test_modules(changed),
                                  "class-level routing must select exactly the modules module routing selects")
                 return selection
@@ -669,6 +683,158 @@ class TestClassLevelRouting(unittest.TestCase):
         with mock.patch.dict(os.environ, {contrib_check.WHOLE_MODULES_ENV: "1"}):
             self.assertEqual(self.selection({"test_switch": body}, ["src/rt/alpha.c"]), {"tools.test_switch": None})
 
+    TWO_CLASSES = """
+        class A(unittest.TestCase):
+            SOURCE = "src/rt/alpha.c"
+
+        class B(unittest.TestCase):
+            pass
+    """
+
+    def test_a_module_not_on_the_list_runs_whole(self) -> None:
+        """#3930: narrowing is opt-in; a module with no review runs whole."""
+        self.assertEqual(self.selection({"test_unlisted": self.TWO_CLASSES}, ["src/rt/alpha.c"], reviews={}),
+                         {"tools.test_unlisted": None})
+
+    def test_only_the_classes_a_review_drops_are_left_out(self) -> None:
+        body = """
+            class Reads(unittest.TestCase):
+                SOURCE = "src/rt/alpha.c"
+
+            class Kept(unittest.TestCase):
+                pass
+
+            class Unreviewed(unittest.TestCase):
+                pass
+
+            class Dropped(unittest.TestCase):
+                pass
+        """
+        review = contrib_check.NarrowableModule(
+            keep={"Kept": "lists src/ at run time"},
+            drop={"Reads": ((), "names its file"), "Dropped": ((), "reads nothing at run time")},
+        )
+        self.assertEqual(self.selection({"test_review": body}, ["src/rt/alpha.c"],
+                                        reviews={"tools.test_review": review}),
+                         {"tools.test_review": ("Kept", "Reads", "Unreviewed")})
+        everything = contrib_check.NarrowableModule(keep={"B": "lists src/"}, drop={"A": ((), "names its file")})
+        self.assertEqual(self.selection({"test_all": self.TWO_CLASSES}, ["src/rt/alpha.c"],
+                                        reviews={"tools.test_all": everything}),
+                         {"tools.test_all": None}, "a selection of every class is the whole module")
+
+    def test_a_dropped_class_that_gained_a_run_time_read_runs(self) -> None:
+        """A class the review drops still runs once its run-time reads differ from the review's."""
+        body = """
+            import subprocess
+
+            def _helper():
+                return sorted((ROOT / "src").rglob("*.c"))
+
+            class A(unittest.TestCase):
+                SOURCE = "src/rt/alpha.c"
+
+            class Lists(unittest.TestCase):
+                def test_it(self):
+                    _helper()
+
+            class Starts(unittest.TestCase):
+                def test_it(self):
+                    subprocess.run(["make", "-n"])
+
+            class Quiet(unittest.TestCase):
+                pass
+        """
+        review = contrib_check.NarrowableModule(keep={}, drop={
+            "A": ((), "names it"), "Lists": ((), "reviewed before the glob"),
+            "Starts": (("process",), "a make probe"), "Quiet": ((), "reads nothing"),
+        })
+        self.assertEqual(self.selection({"test_drift": body}, ["src/rt/alpha.c"],
+                                        reviews={"tools.test_drift": review}),
+                         {"tools.test_drift": ("A", "Lists")})
+
+    def test_a_class_that_starts_make_runs_when_a_source_the_make_parse_reads_changes(self) -> None:
+        body = """
+            import subprocess
+
+            class Reads(unittest.TestCase):
+                SOURCES = ("src/rt/alpha.c", "src/rt/gamma.h")
+
+            class Starts(unittest.TestCase):
+                def test_it(self):
+                    subprocess.run(["make", "-n"])
+
+            class Quiet(unittest.TestCase):
+                pass
+        """
+        review = contrib_check.NarrowableModule(keep={}, drop={
+            "Reads": ((), "names them"), "Starts": (("process",), "a make probe"), "Quiet": ((), "reads nothing"),
+        })
+        with mock.patch.object(contrib_check, "MAKE_PARSE_SOURCES", frozenset({"src/rt/gamma.h"})):
+            for changed, expected in (("src/rt/alpha.c", ("Reads",)), ("src/rt/gamma.h", ("Reads", "Starts"))):
+                with self.subTest(changed=changed):
+                    self.assertEqual(self.selection({"test_parse": body}, [changed],
+                                                    reviews={"tools.test_parse": review}),
+                                     {"tools.test_parse": expected})
+
+    def test_a_change_that_adds_or_removes_a_source_runs_every_module_whole(self) -> None:
+        self.assertEqual(self.selection({"test_set": self.TWO_CLASSES}, ["src/rt/alpha.c"]),
+                         {"tools.test_set": ("A",)})
+        self.assertEqual(self.selection({"test_set": self.TWO_CLASSES}, ["src/rt/alpha.c"], source_set_changed=True),
+                         {"tools.test_set": None})
+
+    def test_source_set_changes_names_added_and_removed_sources(self) -> None:
+        """Committed and uncommitted additions and removals count; an edit and a file outside the
+        source trees do not."""
+        env = {**os.environ, "GIT_AUTHOR_NAME": "Nakagawa Recomp Tests", "GIT_AUTHOR_EMAIL": "tests@invalid",
+               "GIT_COMMITTER_NAME": "Nakagawa Recomp Tests", "GIT_COMMITTER_EMAIL": "tests@invalid",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+
+            def write(path: str, text: str = "int x;\n") -> None:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text, encoding="utf-8")
+
+            git("init", "-q", "-b", "base")
+            for path in ("src/rt/kept.c", "src/rt/gone.c", "tests/native/moved_selftest.c", "docs/a.md"):
+                write(path)
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            git("checkout", "-q", "-b", "topic")
+            write("src/rt/kept.c", "int y;\n")
+            write("docs/b.md")
+            git("add", "-A")
+            git("commit", "-q", "-m", "edit only")
+            with mock.patch.dict(os.environ, env), mock.patch.object(contrib_check, "ROOT", root):
+                self.assertEqual(contrib_check.source_set_changes("base"), [])
+                git("rm", "-q", "src/rt/gone.c")
+                git("commit", "-q", "-m", "remove")
+                git("mv", "tests/native/moved_selftest.c", "tests/native/renamed_selftest.c")
+                write("src/rt/untracked.c")
+                self.assertEqual(contrib_check.source_set_changes("base"), [
+                    "src/rt/gone.c", "src/rt/untracked.c",
+                    "tests/native/moved_selftest.c", "tests/native/renamed_selftest.c",
+                ])
+
+    def test_a_module_with_load_tests_runs_whole(self) -> None:
+        body = self.TWO_CLASSES + """
+        def load_tests(loader, tests, pattern):
+            return tests
+        """
+        self.assertEqual(self.selection({"test_loader": body}, ["src/rt/alpha.c"]), {"tools.test_loader": None})
+
+    def test_a_licence_text_change_runs_the_notices_module_whole(self) -> None:
+        """#3930 review: a byte appended to a recorded licence text narrowed the notices module to
+        a class that reads no licence text, leaving out the class that checks its digest."""
+        licence = "src/rt/atrac3p/LICENSE.LGPLv2.1.txt"
+        self.assertTrue((ROOT / licence).is_file())
+        selection = contrib_check.python_test_selection([licence])
+        self.assertIn("tools.test_third_party_notices", selection)
+        self.assertIsNone(selection["tools.test_third_party_notices"])
+
     def test_real_modules_keep_every_class_that_reads_a_runtime_file(self) -> None:
         """In the repository: a one-file runtime change narrows the slow build-truth module to the
         classes that read the file, and never drops one of them."""
@@ -680,6 +846,8 @@ class TestClassLevelRouting(unittest.TestCase):
                 for module, classes in selection.items():
                     if classes is None:
                         continue
+                    self.assertIn(module, contrib_check.NARROWABLE_MODULES, f"{module} is narrowed but not listed")
+                    self.assertLessEqual(set(contrib_check.NARROWABLE_MODULES[module].keep), set(classes))
                     path = ROOT / (module.replace(".", "/") + ".py")
                     text = path.read_text(encoding="utf-8")
                     scopes = contrib_check._module_source_scopes(ROOT, path, text)
@@ -689,6 +857,9 @@ class TestClassLevelRouting(unittest.TestCase):
         ge = contrib_check.python_test_selection(["src/rt/ge.c"])
         self.assertIn("StrbufSafetyTests", ge["tools.test_build_truth"] or ())
         self.assertNotIn("BuildArtifactLifecycleTests", ge["tools.test_build_truth"] or ("BuildArtifactLifecycleTests",))
+        header = contrib_check.python_test_selection(["src/rt/recomp.h"])["tools.test_build_truth"] or ()
+        self.assertIn("BuildArtifactLifecycleTests", header or ("BuildArtifactLifecycleTests",),
+                      "a class that starts make must run when a file the make parse reads changes")
 
     def test_the_unit_gate_runs_only_the_named_classes(self) -> None:
         source = dedent("""
@@ -722,6 +893,127 @@ class TestClassLevelRouting(unittest.TestCase):
         self.assertIn("FAIL: tools.test_narrowed.Fails.test_fail", failing.detail)
         self.assertEqual(whole.status, contrib_check.FAIL)
         self.assertIn("tools.test_narrowed (1 class(es): Passes) PASS", output.getvalue())
+
+
+class TestNarrowableModuleReviews(unittest.TestCase):
+    """#3930: the review behind each module on the narrowing list stays true.
+
+    It fails when a listed module gains or loses a test class (so every new class is reviewed
+    before narrowing can leave it out) and when a class the review drops reaches a run-time read
+    the review did not record (a listing, a started process, a parsed data file, or a call into
+    another project module).  Its limits are ``_run_time_reads``'s: it does not see what a
+    started process or an imported module reads, a call through a name bound at run time, or an
+    import inside a function; the recorded reason for each dropped class covers those."""
+
+    def test_every_class_of_a_listed_module_is_reviewed(self) -> None:
+        for module, review in contrib_check.NARROWABLE_MODULES.items():
+            with self.subTest(module=module):
+                text = (ROOT / (module.replace(".", "/") + ".py")).read_text(encoding="utf-8")
+                classes = {node.name for node in ast.parse(text).body if isinstance(node, ast.ClassDef)}
+                self.assertFalse(set(review.keep) & set(review.drop), "a class is both kept and dropped")
+                self.assertEqual(set(review.keep) | set(review.drop), classes,
+                                 f"{module}: review each new class (NARROWABLE_MODULES) and drop removed ones")
+                for name, why in (*review.keep.items(), *((n, w) for n, (_r, w) in review.drop.items())):
+                    self.assertTrue(why.strip(), f"{module}.{name} has no recorded reason")
+
+    def test_a_dropped_class_reads_only_what_its_review_recorded(self) -> None:
+        for module, review in contrib_check.NARROWABLE_MODULES.items():
+            path = ROOT / (module.replace(".", "/") + ".py")
+            reads = contrib_check._module_run_time_reads(path, path.read_text(encoding="utf-8"))
+            for name, (recorded, _why) in review.drop.items():
+                with self.subTest(module=module, cls=name):
+                    self.assertEqual(reads.get(name), frozenset(recorded),
+                                     f"{module}.{name}: its run-time reads changed; review it again "
+                                     "or move it to keep")
+
+    def test_the_make_parse_reads_only_the_recorded_sources(self) -> None:
+        """Every ``src/`` or ``tests/native/`` file a parse-time ``$(shell ...)`` or ``$(file <...)``
+        names, directly or through a ``VAR := path`` assignment, is in ``MAKE_PARSE_SOURCES``.
+        It does not see a file a tool started at parse time opens without being given it."""
+        text = read_makefile(ROOT)
+        assigned = {
+            match.group(1): match.group(2)
+            for match in re.finditer(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*((?:src|tests/native)/\S+)\s*$", text, re.M)
+        }
+        named: set[str] = set()
+        for line in text.splitlines():
+            if "$(shell" not in line and "$(file <" not in line:
+                continue
+            named.update(re.findall(r"(?<![\w/.-])((?:src|tests/native)/[\w./-]*\w)", line))
+            named.update(assigned[var] for var in re.findall(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)", line) if var in assigned)
+        self.assertEqual(named, set(contrib_check.MAKE_PARSE_SOURCES))
+
+    def test_the_reads_detector_sees_each_kind_of_run_time_read(self) -> None:
+        source = dedent("""
+            import glob, json, os, subprocess, unittest
+            from subprocess import check_output as run_it
+            import makefile_text
+            from build_profile import load as load_profile
+
+            LISTED = sorted(glob.glob("src/*.c"))
+
+            def _walk():
+                return list(os.walk("tests/native"))
+
+            def _deeper():
+                return _walk()
+
+            class Plain(unittest.TestCase):
+                def test_it(self):
+                    Path("src/rt/ge.c").read_text()
+
+            class Globs(unittest.TestCase):
+                def test_it(self):
+                    ROOT.rglob("*.c")
+
+            class ListsFiles(unittest.TestCase):
+                def test_it(self):
+                    self.git("ls-files", "-z")
+
+            class UsesAConstant(unittest.TestCase):
+                FILES = LISTED
+
+            class Helper(unittest.TestCase):
+                def test_it(self):
+                    _deeper()
+
+            class Starts(unittest.TestCase):
+                def test_it(self):
+                    subprocess.run(["make"])
+
+            class StartsByName(unittest.TestCase):
+                def test_it(self):
+                    run_it(["make"])
+
+            class Parses(unittest.TestCase):
+                def test_it(self):
+                    json.loads("{}")
+
+            class Imports(unittest.TestCase):
+                def test_it(self):
+                    makefile_text.read_makefile()
+                    load_profile()
+
+            class Inherits(Globs):
+                pass
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp)
+            for name in ("makefile_text", "build_profile", "test_detect"):
+                (tools / f"{name}.py").write_text("", encoding="utf-8")
+            reads = contrib_check._module_run_time_reads(tools / "test_detect.py", source)
+        self.assertEqual(reads, {
+            "Plain": frozenset(),
+            "Globs": frozenset({"enumerate"}),
+            "ListsFiles": frozenset({"enumerate"}),
+            "UsesAConstant": frozenset({"enumerate"}),
+            "Helper": frozenset({"enumerate"}),
+            "Starts": frozenset({"process"}),
+            "StartsByName": frozenset({"process"}),
+            "Parses": frozenset({"parse"}),
+            "Imports": frozenset({"imported:makefile_text", "imported:build_profile"}),
+            "Inherits": frozenset({"enumerate"}),
+        })
 
 
 class TestOtherGatesOverlapThePythonStep(unittest.TestCase):
