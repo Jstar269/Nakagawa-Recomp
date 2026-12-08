@@ -1492,6 +1492,11 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 int io_memstick_capacity(uint32_t info[5]);
+/* Whether growing one Memory Stick file from old_end to new_end bytes fits the card the capacity
+ * devctl reports (#3745): 1 it fits, 0 it does not, -1 the folder could not be read (named on
+ * stderr). Either out pointer may be NULL. */
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *free_clusters);
 uint32_t io_async_complete_fd(uint32_t fd);
 void io_async_dispatch_tick(void);
 void hle_register_iofilemgr_handlers(void);
