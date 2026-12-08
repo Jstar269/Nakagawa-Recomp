@@ -618,7 +618,9 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(BUILD_ROOT_RUN)/test_manifest_parser$(EXE_EXT) --check
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/native_test_isolation.c tests/native/test_launch_resolution.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_launch_resolution$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT); rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP test_launch_resolution (exit 77: a leg NOT_RUN on this host; each is named above)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL test_launch_resolution (exit $$rc)"; exit $$rc; fi
 	$(call NK_NICKNAME_SELFTEST_CMD)
 	$(call NK_CHEATS_SELFTEST_CMD)
 	$(call PLAYER_STATE_TEST_BIN_CMD)
