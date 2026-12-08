@@ -688,6 +688,45 @@ static void test_runtime_module_non_code_is_named(void) {
     sr_module_code_reset();
 }
 
+/* #3986: sr_lookup answers a repeated target from its cache, and every table change that can
+ * take a found body away or replace it retires the cached answer. Each lookup below repeats
+ * one the cache already holds. MUTANT: drop sr_code_tables_changed() in sr_module_code_bind
+ * -- the static body is still returned over the bound module. In sr_module_code_unbind, or in
+ * sr_module_code_reset -- the unbound module's body is returned. In sr_exec_span_reset -- a
+ * body is returned with no span owning it. In sr_register -- the replaced body is returned. */
+static void module_static_body_2(CpuState *s) { g_body_hits++; s->r[2] = 0x5bu; s->pc = s->r[31]; }
+
+static void test_lookup_cache_follows_every_table_change(void) {
+    SrModuleBindDetail detail;
+    const uint32_t at = MODULE_BASE_LOW + MODULE_STATIC_OFF;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    sr_module_code_register(&k_module_a);
+    own_synthetic_aot_word(at);
+    sr_register(at, module_static_body);
+    CHECK(sr_lookup(at) == module_static_body && sr_lookup(at) == module_static_body,
+          "an unbound range's static body is found, and found again");
+    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_LOW, &detail) == SR_MODULE_BIND_OK,
+          "module A binds (address 0x%08x)", detail.address);
+    CHECK(sr_lookup(at) == module_a_second && sr_lookup(at) == module_a_second,
+          "a module bound over a cached static body takes its range at once");
+    sr_module_code_unbind(&k_module_a);
+    CHECK(sr_lookup(at) == module_static_body, "an unbound module's cached body is retired");
+    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_LOW, &detail) == SR_MODULE_BIND_OK &&
+              sr_lookup(at) == module_a_second,
+          "module A binds again");
+    sr_module_code_reset();
+    CHECK(sr_lookup(at) == module_static_body, "a module reset retires the bound module's body");
+    sr_exec_span_reset();
+    CHECK(sr_lookup(at) == NULL, "a span reset retires a body no span owns any more");
+    own_synthetic_aot_word(at);
+    CHECK(sr_lookup(at) == module_static_body, "the span registered again owns the body again");
+    sr_register(at, module_static_body_2);
+    CHECK(sr_lookup(at) == module_static_body_2, "a re-registration replaces the cached body");
+    sr_register(at, module_static_body);
+    sr_module_code_reset();
+}
+
 static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
     SrModuleBindDetail detail;
     sr_module_code_reset();
@@ -3138,6 +3177,7 @@ int main(int argc, char **argv) {
     test_retired_bindings_are_inert();
     test_call_boundary_keeps_callee_register_writes();
     test_historical_call_target_fails_at_named_boundary();
+    test_lookup_cache_follows_every_table_change();
     test_runtime_module_binding_is_the_authority_for_its_range();
     test_runtime_module_non_code_is_named();
     test_runtime_module_spans_are_searched();

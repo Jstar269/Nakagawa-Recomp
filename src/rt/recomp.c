@@ -1704,11 +1704,13 @@ void sr_register(uint32_t addr, RecompFn fn) {
         exit(1);
     }
     s_register_count++;
+    sr_code_tables_changed();
 }
 
 uint32_t sr_register_count(void) { return s_register_count; }
 
-RecompFn sr_lookup(uint32_t addr) {
+/* The three tables sr_lookup reads, in their order of authority. */
+static RecompFn sr_lookup_tables(uint32_t addr) {
     /* A bound runtime-placed module is the only authority for its image range
      * (src/rt/guest_interp.c): a static registration at the same address belongs
      * to some other image and must never run there. */
@@ -1718,6 +1720,44 @@ RecompFn sr_lookup(uint32_t addr) {
     RecompFn fn = (RecompFn)sr_dtab_lookup(&g_dtab, addr);
     /* Outside every bound image, so only the static spans can own the fetch. */
     return fn && sr_exec_span_owns_static_fetch(addr) ? fn : NULL;
+}
+
+/* sr_lookup's found bodies (#3986), direct-mapped by address. An entry's key is the address
+ * and the sr_code_generation it was read under, so one probe answers a repeated target and
+ * any change to the tables retires every entry at once. Only found bodies are kept: an
+ * unknown or unowned target always reads the tables and reaches its named stop. A writer
+ * claims the entry by swapping its key for SR_LOOKUP_CACHE_BUSY (one writer at a time; a
+ * writer that finds it claimed leaves it), changes the body, and publishes the key last; a
+ * reader takes the body only when the key matches before and after, so it never pairs a key
+ * with another address's body. */
+#define SR_LOOKUP_CACHE_SIZE 1024u
+#define SR_LOOKUP_CACHE_BUSY UINT64_MAX   /* no generation reaches 2^32 - 1 */
+typedef struct {
+    atomic_uint_least64_t key;
+    atomic_uintptr_t fn;
+} SrLookupCacheEntry;
+static SrLookupCacheEntry s_lookup_cache[SR_LOOKUP_CACHE_SIZE];
+
+RecompFn sr_lookup(uint32_t addr) {
+    const uint64_t key =
+        ((uint64_t)(uint32_t)atomic_load_explicit(&sr_code_generation, memory_order_acquire)
+         << 32) | addr;
+    SrLookupCacheEntry *entry = &s_lookup_cache[(addr >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)];
+    if (atomic_load_explicit(&entry->key, memory_order_acquire) == key) {
+        const uintptr_t fn = atomic_load_explicit(&entry->fn, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&entry->key, memory_order_relaxed) == key) return (RecompFn)fn;
+    }
+    RecompFn fn = sr_lookup_tables(addr);
+    uint64_t held = atomic_load_explicit(&entry->key, memory_order_relaxed);
+    if (fn && held != SR_LOOKUP_CACHE_BUSY &&
+        atomic_compare_exchange_strong_explicit(&entry->key, &held, SR_LOOKUP_CACHE_BUSY,
+                                                memory_order_relaxed, memory_order_relaxed)) {
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&entry->fn, (uintptr_t)fn, memory_order_relaxed);
+        atomic_store_explicit(&entry->key, key, memory_order_release);
+    }
+    return fn;
 }
 
 /* Registered once from sr_register_all() before any guest thread runs; read-only after. */

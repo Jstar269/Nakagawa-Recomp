@@ -357,6 +357,8 @@ static void snapshot_registrations(void) {
 
 static void install_lane_mixed(uint32_t omit_address) {
     memset(&g_dtab, 0, sizeof g_dtab);
+    /* The table changed under sr_lookup's cache (recomp.h): retire its entries. */
+    sr_code_tables_changed();
     s_register_count = 0;
     sr_register_all();
     snapshot_registrations();
@@ -377,6 +379,7 @@ static void install_lane_mixed(uint32_t omit_address) {
     }
 
     memset(&g_dtab, 0, sizeof g_dtab);
+    sr_code_tables_changed();
     s_register_count = 0;
     for (unsigned i = 0; i < g_registration_count; i++) {
         if (g_registrations[i].addr == omit_address) {
@@ -389,10 +392,12 @@ static void install_lane_mixed(uint32_t omit_address) {
 
 static void install_lane(int with_native_bodies) {
     memset(&g_dtab, 0, sizeof g_dtab);
+    sr_code_tables_changed();
     s_register_count = 0;
     sr_register_all();
     if (!with_native_bodies) {
         memset(&g_dtab, 0, sizeof g_dtab);
+        sr_code_tables_changed();
         s_register_count = 0;
     }
     sr_register(COSIM_RETURN, cosim_return_trampoline);
