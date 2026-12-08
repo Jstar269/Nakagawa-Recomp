@@ -53,6 +53,7 @@ static char pending_log[512 * 1024];
 static size_t pending_log_size, dropped_log_bytes;
 static uint64_t card_log_tick;
 static unsigned card_log_batches;
+static NkLiteNamedLine named_line;
 
 static int lite_log_open(struct _reent *reent, void *file, const char *path, int flags, int mode) {
     (void)reent; (void)file; (void)path; (void)flags; (void)mode;
@@ -67,6 +68,7 @@ static int lite_log_close(struct _reent *reent, void *file) {
 static ssize_t lite_log_write(struct _reent *reent, void *file, const char *bytes, size_t size) {
     (void)file;
     LightLock_Lock(&card_log_lock);
+    nk_lite_track_named(&named_line, bytes, size);
     if (size > sizeof pending_log - pending_log_size) {
         dropped_log_bytes += size <= SIZE_MAX - dropped_log_bytes ? size : SIZE_MAX - dropped_log_bytes;
         LightLock_Unlock(&card_log_lock);
@@ -173,9 +175,49 @@ uint32_t __wrap_ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_
     return next;
 }
 
+/* A stop the person must see: its code and sentence on the bottom screen,
+ * never a black screen. It waits for START, or for HOME > Close. The top
+ * screen keeps whatever the presenter last showed. */
+static int stop_shown;
+
+static void lite_show_stop(const char *code) {
+    if (stop_shown) return;
+    stop_shown = 1;
+    const char *shown = code && *code ? code : "LITE_RUNTIME_STOPPED";
+#ifdef SR_LITE_TITLE_DISC_ID
+    char named[sizeof named_line.named];
+    LightLock_Lock(&card_log_lock);
+    memcpy(named, named_line.named, sizeof named);
+    LightLock_Unlock(&card_log_lock);
+    /* A code the screen does not know: the runtime's own last named line. */
+    if (!nk_lite_stop_sentence(shown) && named[0]) shown = named;
+#endif
+    const char *sentence = nk_lite_stop_sentence(shown);
+    fprintf(stderr, "LITE_STOP_SHOWN code=%s\n", shown);
+    const int own_gfx = !nk_lite_gfx_active();
+    if (own_gfx) gfxInitDefault();
+    consoleInit(GFX_BOTTOM, NULL);
+    printf("Nakagawa Lite stopped\n\n%.159s\n\n", shown);
+    if (sentence) printf("%s\n\n", sentence);
+    printf("Log: %s\n\nPress START to exit.\n", LITE_SD_LOG);
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+        gfxFlushBuffers();
+        gfxScreenSwapBuffers(GFX_BOTTOM, false);
+        gspWaitForVBlank();
+    }
+    if (own_gfx) gfxExit();
+}
+
+static void lite_stop_if_failed(int status) {
+    if (status != 0 || outcome.failed) lite_show_stop(outcome.reason);
+}
+
 _Noreturn void __real_exit(int status);
 _Noreturn void __wrap_exit(int status) {
     result = nk_lite_status(&outcome, status);
+    lite_stop_if_failed(result);
     __real_exit(result);
 }
 
@@ -221,6 +263,7 @@ _Noreturn void __real__Exit(int status);
 _Noreturn void __wrap__Exit(int status) {
     result = nk_lite_status(&outcome, status);
     if (!outcome.reason[0]) nk_lite_exit_reason("runtime_immediate_exit", result != 0);
+    lite_stop_if_failed(result);
     finish_log();
     __real__Exit(result);
 }
@@ -275,6 +318,7 @@ static int fail_start(const char *reason) {
     fprintf(stderr, "%s\n", reason);
     nk_lite_exit_reason(reason, 1);
     result = EXIT_FAILURE;
+    lite_show_stop(reason);
     return result;
 }
 
@@ -307,17 +351,9 @@ int main(void) {
 #else
         !freopen(LITE_SD_LOG, "w", stderr)) {
 #endif
-        /* The requested log itself is unavailable. Use the console device
-         * only on this startup failure, so the owner can see the reason. */
-        gfxInitDefault();
-        consoleInit(GFX_BOTTOM, NULL);
-        printf("LITE_SD_LOG_UNAVAILABLE\nPress START to exit.\n");
-        while (aptMainLoop()) {
-            hidScanInput();
-            if (hidKeysDown() & KEY_START) break;
-            gspWaitForVBlank();
-        }
-        gfxExit();
+        /* The requested log itself is unavailable: the screen is the only
+         * place the person can see the reason. */
+        lite_show_stop("LITE_SD_LOG_UNAVAILABLE");
         return EXIT_FAILURE;
     }
     log_open = 1;
@@ -337,5 +373,6 @@ int main(void) {
     int driver_status = run_driver();
     result = nk_lite_status(&outcome, driver_status);
     if (!outcome.reason[0]) nk_lite_exit_reason(result ? "driver_refusal" : "driver_returned", result != 0);
+    lite_stop_if_failed(result);
     return result;
 }

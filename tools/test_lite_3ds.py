@@ -321,6 +321,70 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_stops_are_named_on_the_bottom_screen(self) -> None:
+        assert CC is not None
+        harness = r"""
+#include "lite_log.h"
+#include <assert.h>
+#include <string.h>
+
+int main(void) {
+    assert(strstr(nk_lite_stop_sentence("LITE_NEW_3DS_REQUIRED"), "New Nintendo 3DS"));
+    assert(nk_lite_stop_sentence("LITE_64M_RAM_REQUIRED: PARAM.SFO MEMSIZE=1 requests extended RAM"));
+    assert(nk_lite_stop_sentence("LITE_TITLE_IMAGE_SIZE_MISMATCH: expected 4 bytes, found 3"));
+    assert(!nk_lite_stop_sentence("LITE_NEW_3DS_REQUIRED_SOON"));
+    assert(!nk_lite_stop_sentence("UNKNOWN_CODE") && !nk_lite_stop_sentence(NULL));
+    NkLiteNamedLine t = {0};
+    const char *log = "LITE_MEMORY commit_limit=1\nordinary text\nUNREGISTERED_NID: sceFoo";
+    nk_lite_track_named(&t, log, strlen(log));
+    assert(strcmp(t.named, "LITE_MEMORY commit_limit=1") == 0);  /* the last line is not complete */
+    nk_lite_track_named(&t, " 0x1234\r\n", 9);
+    assert(strcmp(t.named, "UNREGISTERED_NID: sceFoo 0x1234 ") == 0);
+    const char *plain = "lower_case: no\nABC: too short\nNOUNDERSCORE: no\n";
+    nk_lite_track_named(&t, plain, strlen(plain));
+    assert(strcmp(t.named, "UNREGISTERED_NID: sceFoo 0x1234 ") == 0);
+    char long_line[400];
+    memset(long_line, 'x', sizeof long_line);
+    memcpy(long_line, "LITE_LONG_STOP: ", 16);
+    long_line[sizeof long_line - 1] = '\n';
+    nk_lite_track_named(&t, long_line, sizeof long_line);
+    assert(strncmp(t.named, "LITE_LONG_STOP: xxx", 19) == 0 && strlen(t.named) == sizeof t.line - 1u);
+    nk_lite_track_named(&t, "LITE_X_Y\n", 9);
+    assert(strcmp(t.named, "LITE_X_Y") == 0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            src = Path(scratch) / "stops.c"
+            exe = Path(scratch) / ("stops.exe" if os.name == "nt" else "stops")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I",
+                 str(ROOT / "src/platform/n3ds"), str(src), "-o", str(exe)], check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_every_failing_exit_reaches_the_stop_screen(self) -> None:
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+
+        def body(signature: str) -> str:
+            start = code.index(signature)
+            return code[start:code.index("\n}\n", start) + 3]
+
+        self.assertIn("lite_show_stop(reason);", body("static int fail_start("))
+        self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap_exit("))
+        self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap__Exit("))
+        main = body("int main(void)")
+        self.assertIn('lite_show_stop("LITE_SD_LOG_UNAVAILABLE");', main)
+        self.assertIn('fail_start("LITE_NEW_3DS_REQUIRED")', main)
+        self.assertIn("lite_stop_if_failed(result);", main)
+        screen = body("static void lite_show_stop(")
+        self.assertIn("consoleInit(GFX_BOTTOM, NULL);", screen)
+        self.assertIn("KEY_START", screen)
+        self.assertIn("aptMainLoop()", screen)
+        # The title log device records the last named line for codes the screen does not know.
+        self.assertIn("nk_lite_track_named(&named_line, bytes, size);", body("static ssize_t lite_log_write("))
+
     def test_only_completed_frame_intervals_are_averaged(self) -> None:
         assert CC is not None
         harness = """\

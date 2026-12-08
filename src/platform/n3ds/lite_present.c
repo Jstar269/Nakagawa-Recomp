@@ -135,6 +135,8 @@ void gui_shutdown(void) {
     if (s_hid) { hidExit(); s_hid = 0; }
 }
 
+int nk_lite_gfx_active(void) { return s_gfx; }
+
 /* Lite has no presenter for host utility dialogs. */
 int gui_dialog_host(void) { return 0; }
 
