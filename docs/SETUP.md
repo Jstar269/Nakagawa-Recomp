@@ -377,7 +377,8 @@ the commit exported into `source/` and stops with `INSTALL_PLAYER_SOURCE_MISMATC
 for another commit or an unfinished build; pass `--allow-player-source-mismatch` to downgrade that stop to a
 warning (executables without a stamp warn and still stage).
 
-**Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)). To start a game from Steam
+**Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)), on Windows and Linux; the
+player does not offer it on Android or macOS, where it cannot find Steam. To start a game from Steam
 (for Steam Input, Big Picture or a handheld), exit Steam, open the game's page in the player, and choose
 **Add to Steam**. Choose the Steam account if more than one has signed in on this system, then **Add to Steam**
 again. The shortcut starts the player executable with `--launch-title=<disc ID>` from the player's own folder, which

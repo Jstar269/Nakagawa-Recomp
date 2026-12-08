@@ -11215,6 +11215,38 @@ static void test_add_to_steam_dialog(void) {
     action = activate_title_button(PLAYER_UI_ID_TITLE_STEAM, &title);
     CHECK(action.kind == PLAYER_UI_ACTION_ADD_TO_STEAM && action.title_index == 3u,
           "Add to Steam asks for the dialog for that title");
+    /* #4002: the button only where a shortcut can be written. Windows (above) and Linux offer
+       it; Android, macOS and other POSIX hosts, whose dialog could only say it is
+       unavailable, do not, and no press there opens it. */
+    {
+        static const struct {
+            NkHostKind host;
+            bool offered;
+            const char *what;
+        } hosts[] = {
+            {NK_HOST_LINUX, true, "a Linux title page offers Add to Steam"},
+            {NK_HOST_ANDROID, false, "an Android title page offers no Add to Steam"},
+            {NK_HOST_MACOS, false, "a macOS title page offers no Add to Steam"},
+            {NK_HOST_OTHER_POSIX, false, "another POSIX host's title page offers no Add to Steam"},
+        };
+        for (size_t i = 0u; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+            title.host = hosts[i].host;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &title);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK((strstr(dump, "ADD TO STEAM") != NULL) == hosts[i].offered, hosts[i].what);
+            action = activate_title_button(PLAYER_UI_ID_TITLE_STEAM, &title);
+            CHECK((action.kind == PLAYER_UI_ACTION_ADD_TO_STEAM) == hosts[i].offered,
+                  hosts[i].what);
+        }
+        title.host = NK_HOST_WINDOWS;
+        CHECK(nk_steam_host_supported(NK_HOST_WINDOWS) && nk_steam_host_supported(NK_HOST_LINUX) &&
+                  !nk_steam_host_supported(NK_HOST_ANDROID) &&
+                  !nk_steam_host_supported(NK_HOST_MACOS) &&
+                  !nk_steam_host_supported(NK_HOST_OTHER_POSIX),
+              "Add to Steam's host answer is Windows and Linux only");
+    }
     fixture.can_add_to_steam = false;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &title);
