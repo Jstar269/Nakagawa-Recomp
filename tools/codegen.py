@@ -1571,8 +1571,9 @@ def _writes_sp_from_registers(w, regs=None):
     (`move sp, fp`, or a reload of the saved $sp), so it is an ordinary frame adjustment: it
     keeps the restore, and a census build still wraps the body (review of #3589 at 6cbb327).
 
-    ``regs`` is the frame walk's state before ``w``. A ``subu sp, sp, reg`` whose register
-    it knows to be negative on every path (_raises_sp_by_a_known_register) is no alloca: it
+    ``regs`` is what the frame walk knows of the GPRs' values before ``w`` once every path has
+    met (_frame_step's ``before``). A ``subu sp, sp, reg`` whose register holds the same
+    negative value on every path (_raises_sp_by_a_known_register) is no alloca: it
     moves $sp up, as eh_return's ``addu sp, sp, v1`` does, so it is such a write (#3858).
     """
     if (w is not None and w >> 26 == 0 and w & 0x3F in (0x20, 0x21, 0x22, 0x23)
@@ -1631,10 +1632,15 @@ def _adjusts_sp_by_register(w):
             and 29 in (rs(w), rt(w)))
 
 
-def _frame_step(w, regs, slots):
+def _frame_step(w, regs, slots, before=None):
     """One non-control word's effect on the values known as offsets from the entry $sp, and on
-    the known values of GPRs (_KNOWN)."""
-    raises_sp = _writes_sp_from_registers(w, regs)
+    the known values of GPRs (_KNOWN).
+
+    ``before`` is what the walk knows of the GPRs' values before ``w`` on every path
+    (_sp_exit_walk's first pass), the only reading by which a ``subu sp, sp, reg`` raises $sp
+    (_raises_sp_by_a_known_register). ``regs``'s own _KNOWN entries may not have met every
+    path yet, so they decide no write of $sp (#3858, review of #3873)."""
+    raises_sp = _writes_sp_from_registers(w, before)
     regs, slots = dict(regs), dict(slots)
     op, fn = w >> 26, w & 0x3F
     displacement = s16(w & 0xFFFC) if op in (0x3A, 0x3D, 0x3E) else s16(w)
@@ -1750,14 +1756,48 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     instead of (computed jumps) x (labels) and leaves every state, push and result as they
     were. `work`, when given, receives the counts: "reach" calls, "fanouts" run in full and
     "skipped".
+
+    Whether a ``subu sp, sp, reg`` raises $sp depends on what the walk knows on every path,
+    and a word's first visit may come before the meet has seen them all. So a body that may
+    have one (_may_raise_sp_by_a_known_register) is walked twice: the first pass only finds
+    the GPR values known before each word, and the second decides every write of $sp from
+    those, so the answer does not depend on the order paths are walked in (review of #3873).
+    The known values depend on nothing the second pass decides. `work` counts the second.
     """
     if not (any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
                 or _writes_sp_from_registers(read32(elf, addr))
                 for addr in insns)
             or _may_raise_sp_by_a_known_register(elf, insns)):
         return frozenset(), frozenset(), frozenset()
+    known = ({}, {})
+    if _may_raise_sp_by_a_known_register(elf, insns):
+        words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
+        # A word that is both a delay slot and reached on its own (a branch into a slot) is
+        # one address, checked or not as a whole: it keeps only what both ways agree on.
+        for addr, before in slots.items():
+            if addr + 4 in words:
+                met = {k: v for k, v in before.items() if words[addr + 4].get(k) == v}
+                slots[addr] = words[addr + 4] = met
+        known = (words, slots)
+    return _sp_walk_pass(elf, start, insns, labels, ranges, known, work)[:3]
+
+
+def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
+    """One pass of _sp_exit_walk: its three sets, and the GPR values known before each word
+    and before each delay slot (by its transfer's address) once every path has met.
+
+    ``known`` is those values from a first pass, by which a ``subu sp, sp, reg`` may raise
+    $sp; None makes this the first pass, in which none does."""
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
     counts = {"reach": 0, "fanouts": 0, "skipped": 0}
+    found = ({}, {})
+
+    def fixed(which, addr, regs):
+        # which: 0 for a word, 1 for the delay slot of the transfer at addr.
+        if known is None:
+            found[which][addr] = {k: v for k, v in regs.items() if k >= _KNOWN}
+            return None
+        return known[which].get(addr, {})
 
     def leave(addr, regs):
         exits.add(addr)
@@ -1793,9 +1833,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
         if w is None or is_eret(w):
             continue
         if not is_control(w):
-            if _loads_foreign_sp(w, regs, slots) or _writes_sp_from_registers(w, regs):
+            before = fixed(0, addr, regs)
+            if _loads_foreign_sp(w, regs, slots) or _writes_sp_from_registers(w, before):
                 foreign.add(addr)
-            reach(addr + 4, *_frame_step(w, regs, slots))
+            reach(addr + 4, *_frame_step(w, regs, slots, before))
             continue
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
         linked_branch = is_link(w) and not is_linked_call(elf, addr, w, ranges)
@@ -1803,9 +1844,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg not in (31, _KNOWN + 31)}
         slot = read32(elf, addr + 4)
-        if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot, regs):
+        before = fixed(1, addr, regs)
+        if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot, before):
             foreign.add(addr + 4)
-        after = _frame_step(slot, regs, slots) if slot is not None else (regs, slots)
+        after = _frame_step(slot, regs, slots, before) if slot is not None else (regs, slots)
         op, fn = w >> 26, w & 0x3F
         if op == 2:
             reach(jump_target(addr, w), *after, exit_at=addr)
@@ -1836,7 +1878,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
                 reach(addr + 8, *((regs, slots) if is_likely(w) else after))
     if work is not None:
         work.update(counts)
-    return frozenset(guest), frozenset(exits), frozenset(foreign)
+    return frozenset(guest), frozenset(exits), frozenset(foreign), found
 
 
 def _frame_walk_discarded(elf, insns, options):
