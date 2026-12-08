@@ -29,6 +29,7 @@
 #include "ace.h"
 #include "iso_reader.h"
 #include "nk_font.h"
+#include "nk_json.h"
 #include "nk_title_manifest.h"
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
@@ -8618,6 +8619,120 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(native_test_remove_tree(root));
 #if !defined(__ANDROID__)
     printf("[PLAYER_STATE_TEST] bundled prerequisites PASS\n");
+#endif
+}
+
+/* #3749: BUILD PACKAGE on a Windows release install (bin/ beside source/tools/nk_cli.py) with
+ * no prereqs/ bundle and no Python of its own offers the pinned download, and starts no Python
+ * from outside the install, not even to ask its version, though one stands ready on PYTHON and
+ * PATH. The build view hands the lookup its install root (package_builder_find_python_in_root);
+ * without it the developer search would start the outside one. */
+static void test_release_install_build_starts_no_outside_python(const char *self_executable) {
+#if defined(_WIN32) || defined(_WIN64)
+    char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH + 32];
+    char release[NK_MAX_PATH + 48];
+    char install_root[NK_MAX_PATH + 64];
+    char outside[NK_MAX_PATH + 48];
+    char outside_python[NK_MAX_PATH + 64];
+    char user_root[NK_MAX_PATH + 48];
+    char iso_path[NK_MAX_PATH + 48];
+    char starts[NK_MAX_PATH + 48];
+    char prereqs[NK_MAX_PATH + 64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
+    size_t root_len = strlen(root);
+    snprintf(root + root_len, sizeof(root) - root_len, "%crelease-own-python", sep);
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(release, sizeof(release), "%s%crelease", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%cbin", release, sep);
+    snprintf(prereqs, sizeof(prereqs), "%s%cprereqs", release, sep);
+    snprintf(outside, sizeof(outside), "%s%coutside", root, sep);
+    snprintf(outside_python, sizeof(outside_python), "%s%cpython.exe", outside, sep);
+    snprintf(user_root, sizeof(user_root), "%s%cuser", root, sep);
+    snprintf(iso_path, sizeof(iso_path), "%s%crelease.iso", root, sep);
+    snprintf(starts, sizeof(starts), "%s%cstarts.txt", root, sep);
+    assert(nk_platform_mkdir_p(install_root));
+    assert(nk_platform_mkdir_p(outside));
+    assert(nk_platform_mkdir_p(user_root));
+    write_bundle_state_file(release, "source/tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(release, "source/assets/prereq_manifest.json",
+        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
+        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
+        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+    /* A runnable 3.15 outside the install: this test binary answers the version probe. */
+    copy_executable_file(self_executable, outside_python);
+    assert(!nk_platform_dir_exists(prereqs));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    app->game_count = 1;
+    app->selected_game_index = 0;
+    write_player_package_preflight_iso(iso_path, "TEST00012", "Release fixture", false);
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST00012");
+    snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "experimental-test00012");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "Release fixture");
+    snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
+    snprintf(app->games[0].selected_executable, sizeof(app->games[0].selected_executable),
+             "EBOOT.BIN");
+    assert(strlen(iso_path) < sizeof(app->games[0].iso_path));
+    memcpy(app->games[0].iso_path, iso_path, strlen(iso_path) + 1u);
+    app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso_path);
+    app->games[0].is_experimental = true;
+    app->games[0].executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    app->games[0].executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(user_root) < sizeof(app->runtime_root));
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->runtime_root, user_root, strlen(user_root) + 1u);
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(user_root, app->games[0].disc_id, app->games[0].title_id,
+                                       app->games[0].selected_executable, FIXTURE_SHA256);
+
+    bool had_path = false;
+    bool had_python = false;
+    bool had_override = false;
+    bool had_record = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    char *saved_record = capture_environment_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD",
+                                                   &had_record);
+    nk_ps_set_env("PYTHON", outside_python);
+    nk_ps_set_env("PATH", outside);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", starts);
+
+    /* The release has no Python of its own, so the build view offers the download. */
+    bool offered = player_app_start_package_build(app, 0);
+    if (!offered) {
+        fprintf(stderr, "release build refused: %s: %s\n", app->last_error.error_code,
+                app->last_error.message);
+    }
+    assert(offered);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(!app->build_session.is_building);
+    /* And the outside Python was never started. */
+    assert(!nk_platform_file_exists(starts));
+    player_app_prereq_cancel(app);
+
+    restore_environment_value("PATH", saved_path, had_path);
+    restore_environment_value("PYTHON", saved_python, had_python);
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    restore_environment_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD", saved_record, had_record);
+    free(saved_path);
+    free(saved_python);
+    free(saved_override);
+    free(saved_record);
+    free(app);
+    assert(native_test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] a release install's BUILD PACKAGE starts no outside Python PASS\n");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] SKIP release-install Python: a release install is Windows only\n");
 #endif
 }
 
@@ -17530,6 +17645,641 @@ static void prereq_resume_set_game(GameRecord *game, const char *disc_id, const 
     snprintf(game->iso_path, sizeof(game->iso_path), "%s", iso);
 }
 
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+    const char *tamper_path;
+} TestContentUriStream;
+
+static ptrdiff_t test_content_uri_read(void *ctx, void *buf, size_t cap) {
+    TestContentUriStream *s = (TestContentUriStream *)ctx;
+    size_t rem = s->len - s->pos;
+    if (rem > cap) rem = cap;
+    if (rem) {
+        memcpy(buf, s->data + s->pos, rem);
+        s->pos += rem;
+    } else if (s->tamper_path) {
+        /* The first chunk has already been written. Change one byte in that
+         * same file and leave its length untouched. */
+        FILE *f = nk_fopen_utf8(s->tamper_path, "r+b");
+        assert(f != NULL && fputc('B', f) == 'B' && fclose(f) == 0);
+        s->tamper_path = NULL;
+    }
+    return (ptrdiff_t)rem;
+}
+
+static ptrdiff_t test_content_uri_read_error(void *ctx, void *buf, size_t cap) {
+    TestContentUriStream *stream = (TestContentUriStream *)ctx;
+    return stream->pos ? -1 : test_content_uri_read(ctx, buf, cap);
+}
+
+static ptrdiff_t test_content_uri_read_overlong(void *ctx, void *buf, size_t cap) {
+    (void)ctx;
+    memset(buf, 'x', cap);
+    return (ptrdiff_t)cap + 1;
+}
+
+static void test_content_uri_path(char out[NK_MAX_PATH], const char *folder, const char *name) {
+    int size = snprintf(out, NK_MAX_PATH, "%s%c%s", folder, nk_platform_path_separator(), name);
+    assert(size > 0 && size < NK_MAX_PATH);
+}
+
+static void test_content_uri_names(void) {
+    char name[256], error[256];
+    assert(player_stage_is_content_uri("content://com.example/document/Game.iso"));
+    assert(!player_stage_is_content_uri("file:///path/Game.iso"));
+    assert(!player_stage_is_content_uri(NULL));
+    assert(player_stage_content_uri_filename(
+        "content://com.example/document/primary%3ADownload%2FMy%20Game.iso?ignored=evil.pbp",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "My Game.iso") == 0);
+    assert(player_stage_content_uri_filename("content://com.example/document/Game.iso.%20.",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "Game.iso") == 0);
+    assert(player_stage_content_uri_filename("content://com.example/document/../..",
+        "synthetic.iso", name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "synthetic.iso") == 0);
+    assert(player_stage_content_uri_filename("content://com.example/document/NUL.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "picked-image.iso") == 0);
+}
+
+static void test_content_uri_windows_alias(void) {
+    char name[256], error[256];
+    assert(player_stage_content_uri_filename("content://com.example/document/COM%C2%B9.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "picked-image.iso") == 0);
+}
+
+static void test_content_uri_utf8(void) {
+    char name[256], error[256];
+    assert(!player_stage_content_uri_filename("content://com.example/document/bad%FF.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(!name[0] && strstr(error, "invalid UTF-8"));
+    assert(!player_stage_content_uri_filename("content://com.example/document/%C0%AF.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strstr(error, "invalid UTF-8"));
+}
+
+static void test_content_uri_long_names(void) {
+    char name[256], error[256], uri[1024];
+    snprintf(uri, sizeof(uri), "content://com.example/document/primary%%3A%0600d%%2FGame.iso", 0);
+    assert(player_stage_content_uri_filename(uri, NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "Game.iso") == 0);
+    size_t len = (size_t)snprintf(uri, sizeof(uri), "content://com.example/document/x");
+    for (int i = 0; i < 90; ++i) {
+        memcpy(uri + len, "\xe3\x81\x82", 3);
+        len += 3;
+    }
+    memcpy(uri + len, ".cso", 5);
+    assert(player_stage_content_uri_filename(uri, NULL, name, sizeof(name), error, sizeof(error)));
+    size_t name_len = strlen(name);
+    assert(name_len > 4 && name_len <= 243 && strcmp(name + name_len - 4, ".cso") == 0);
+    assert(nk_json_validate_utf8((const uint8_t *)name, name_len));
+    assert(!player_stage_content_uri_filename(uri, NULL, name, 5, error, sizeof(error)));
+    assert(strstr(error, "too long") && !strstr(error, "space"));
+}
+
+static void test_content_uri_opaque_font(void) {
+    char name[256], error[256];
+    assert(!player_stage_content_uri_font_filename("content://com.example/document/msf%3A1234",
+        name, sizeof(name), error, sizeof(error)));
+    assert(!name[0] && strstr(error, "1234"));
+    assert(player_stage_content_uri_font_filename("content://com.example/document/primary%3Afont%2Fltn0.PGF",
+        name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "ltn0.PGF") == 0);
+}
+
+static const uint8_t kImportAbc[] = { 'a', 'b', 'c' };
+static const char kImportAbcSha[] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+static bool test_content_uri_copy(const char *dir, const char *name, TestContentUriStream *stream,
+                                  const PlayerStageImportOptions *options,
+                                  char path[NK_MAX_PATH], char sha[65], char error[256]) {
+    return player_stage_import_stream_verified(test_content_uri_read, stream, dir, name, options,
+                                               path, NK_MAX_PATH, sha, error, 256);
+}
+
+static void test_content_uri_cleanup(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], tmp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-cleanup");
+    assert(nk_platform_mkdir_p(dir));
+    test_content_uri_path(tmp, dir, ".previous-crash.iso.tmp");
+    write_text_file(tmp, "partial");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = -1 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "Game.iso", &stream, &options, path, sha, error));
+    assert(!nk_platform_file_exists(tmp));
+}
+
+static void test_content_uri_same_name(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-same-name");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = -1 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "Game.iso", &stream, &options, path, sha, error));
+
+    static const uint8_t different[] = { 'a', 'b', 'd' };
+    stream = (TestContentUriStream){ different, sizeof(different), 0, NULL };
+    assert(!test_content_uri_copy(dir, "Game.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "already exists") && !path[0] && !sha[0]);
+    test_content_uri_path(path, dir, "Game.iso");
+    FILE *f = nk_fopen_utf8(path, "rb");
+    char data[4] = {0};
+    assert(f && fread(data, 1, sizeof(data), f) == 3 && fclose(f) == 0);
+    assert(memcmp(data, kImportAbc, 3) == 0);
+}
+
+static void test_content_uri_digest(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-digest");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = -1, .keep_digest = true };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "With digest.iso", &stream, &options, path, sha, error));
+    assert(strcmp(sha, kImportAbcSha) == 0);
+    test_content_uri_path(digest, dir, ".With digest.iso.sha256");
+    FILE *f = nk_fopen_utf8(digest, "rb");
+    char saved[160], name[256];
+    assert(f && fgets(saved, sizeof(saved), f) && fgets(name, sizeof(name), f) && fclose(f) == 0);
+    assert(strncmp(saved, "NKIMPORT1 3 ", 12) == 0 && strstr(saved, kImportAbcSha));
+    assert(strcmp(name, "With digest.iso\n") == 0);
+}
+
+static void test_content_uri_short(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], tmp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-short");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = 6 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(!test_content_uri_copy(dir, "Short.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "reported by its provider") && !path[0] && !sha[0]);
+    test_content_uri_path(path, dir, "Short.iso");
+    test_content_uri_path(tmp, dir, ".Short.iso.tmp");
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(tmp));
+}
+
+static void test_content_uri_bounds(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-bounds");
+    PlayerStageImportOptions options = { .max_bytes = sizeof(kImportAbc), .expected_bytes = -1 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "At limit.iso", &stream, &options, path, sha, error));
+
+    stream.pos = 0;
+    assert(!test_content_uri_copy(dir, "folder/../../outside.iso", &stream, &options, path, sha, error));
+    assert(stream.pos == 0 && strstr(error, "name or destination"));
+
+    options.max_bytes = 2;
+    assert(!test_content_uri_copy(dir, "Too big.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "supported import limit"));
+    stream.pos = stream.len;
+    assert(!test_content_uri_copy(dir, "Empty.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "empty"));
+
+    /* A leading dot is refused: the import's own records and lock are dot names. */
+    stream.pos = 0;
+    assert(!test_content_uri_copy(dir, ".hidden.iso", &stream, &options, path, sha, error));
+    assert(stream.pos == 0 && strstr(error, "name or destination"));
+
+    options.max_bytes = 8;
+    /* A reader that claims more bytes than the buffer holds is a read failure. */
+    assert(!player_stage_import_stream_verified(test_content_uri_read_overlong, &stream, dir,
+        "Overlong.iso", &options, path, sizeof(path), sha, error, sizeof(error)));
+    assert(strstr(error, "could not be read completely"));
+    stream.pos = 0;
+    assert(!player_stage_import_stream_verified(test_content_uri_read_error, &stream, dir,
+        "Read error.iso", &options, path, sizeof(path), sha, error, sizeof(error)));
+    assert(strstr(error, "could not be read completely"));
+    test_content_uri_path(path, dir, ".Read error.iso.tmp");
+    assert(nk_platform_path_missing(path));
+}
+
+static void test_content_uri_tamper(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], temp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-tamper");
+    test_content_uri_path(temp, dir, ".Tamper.iso.tmp");
+    static uint8_t initial[65536];
+    memset(initial, 'A', sizeof(initial));
+    TestContentUriStream stream = { initial, sizeof(initial), 0, temp };
+    PlayerStageImportOptions options = { .max_bytes = sizeof(initial), .expected_bytes = sizeof(initial) };
+    assert(!test_content_uri_copy(dir, "Tamper.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "check") && !path[0] && !sha[0]);
+    assert(stream.tamper_path == NULL && nk_platform_path_missing(temp));
+    test_content_uri_path(path, dir, "Tamper.iso");
+    assert(nk_platform_path_missing(path));
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static void test_content_uri_sync(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], temp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-sync");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = { .max_bytes = sizeof(kImportAbc), .expected_bytes = -1 };
+
+    player_stage_import_test_fail_sync(1);
+    assert(!test_content_uri_copy(dir, "Flush.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "sync the copied file") && !path[0]);
+    test_content_uri_path(temp, dir, ".Flush.iso.tmp");
+    assert(nk_platform_path_missing(temp));
+
+    stream.pos = 0;
+    player_stage_import_test_fail_sync(2);
+    assert(!test_content_uri_copy(dir, "Flush.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "sync the imports folder") && !path[0]);
+    test_content_uri_path(path, dir, "Flush.iso");
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(temp));
+    player_stage_import_test_fail_sync(0);
+}
+#endif
+
+static bool test_content_uri_consume(void *ctx, const char *path, const char *name,
+                                     char *error, size_t error_size) {
+    (void)error;
+    (void)error_size;
+    assert(!strcmp(name, "ltn0.pgf") && nk_platform_file_exists(path));
+    *(bool *)ctx = true;
+    return true;
+}
+
+static void test_content_uri_font_cleanup(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], stale[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-fonts");
+    assert(nk_platform_mkdir_p(dir));
+    test_content_uri_path(stale, dir, "jpn0.pgf");
+    write_text_file(stale, "crash-leftover");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    bool consumed = false;
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc),
+        .consume = test_content_uri_consume, .callback_ctx = &consumed,
+    };
+    assert(test_content_uri_copy(dir, "ltn0.pgf", &stream, &options, path, sha, error));
+    assert(consumed && !path[0] && strcmp(sha, kImportAbcSha) == 0);
+    test_content_uri_path(path, dir, "ltn0.pgf");
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(stale));
+}
+
+static void test_content_uri_remove_title(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "RMV01304");
+    PlayerApp *app = removal_test_app(&f, "RMV01304");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Import.cso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Import.cso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(strcmp(plan.imported_discs[1], path) == 0);
+    assert(player_app_remove_game(app, 0));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    assert(nk_platform_file_exists(f.iso));
+    free(app);
+}
+
+/* Removing one title keeps an imported copy another library entry still uses,
+ * with its record (review of #3547, mutant P8). */
+static void test_content_uri_shared_import(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "RMV03547");
+    PlayerApp *app = removal_test_app(&f, "RMV03547");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Shared.cso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Shared.cso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    int users = 0;
+    for (int i = 0; i < app->library.count; ++i) {
+        NkGameEntry *entry = &app->library.entries[i];
+        if (strcmp(entry->disc_id, "RMV03547") && strcmp(entry->disc_id, "RMV01305")) continue;
+        snprintf(entry->source_image_path, sizeof(entry->source_image_path), "%s", path);
+        users++;
+    }
+    assert(users == 2);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.imported_discs[1][0] == '\0');
+    assert(player_app_remove_game(app, 0));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    assert(player_stage_path_is_imported_disc(path));
+    free(app);
+}
+
+/* A file outside the imports folder that shares an import's leaf name is not
+ * that import, and removing it deletes nothing there (review of #3547, P1). */
+static void test_content_uri_outside_imports(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char elsewhere[NK_MAX_PATH], other[NK_MAX_PATH], sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Outside.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Outside.iso.sha256");
+    test_content_uri_path(elsewhere, native_test_get_root(), "uri-outside-imports");
+    assert(nk_platform_mkdir_p(elsewhere));
+    test_content_uri_path(other, elsewhere, "Outside.iso");
+    write_text_file(other, "abc");
+    assert(player_stage_path_is_imported_disc(path));
+    assert(!player_stage_path_is_imported_disc(other));
+    assert(!player_stage_remove_imported_disc(other));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    assert(nk_platform_file_exists(other));
+}
+
+/* An import renamed together with its record is no longer that import: the
+ * record names the file it was written as (review of #3547, P2). */
+static void test_content_uri_renamed_import(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char renamed[NK_MAX_PATH], renamed_digest[NK_MAX_PATH], sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Named.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Named.iso.sha256");
+    test_content_uri_path(renamed, dir, "Renamed.iso");
+    test_content_uri_path(renamed_digest, dir, ".Renamed.iso.sha256");
+    assert(player_stage_path_is_imported_disc(path));
+    assert(nk_rename_utf8(path, renamed) == 0 && nk_rename_utf8(digest, renamed_digest) == 0);
+    assert(!player_stage_path_is_imported_disc(renamed));
+    assert(!player_stage_remove_imported_disc(renamed));
+    assert(nk_platform_file_exists(renamed) && nk_platform_file_exists(renamed_digest));
+}
+
+static void test_content_uri_preserve_original(bool changed) {
+    RemovalFixture f;
+    const char *disc = changed ? "RMV03445" : "RMV03444";
+    removal_fixture_make(&f, disc);
+    PlayerApp *app = removal_test_app(&f, disc);
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH];
+    test_content_uri_path(dir, f.data_root, "imports");
+    assert(nk_platform_mkdir_p_private(dir));
+    if (changed) {
+        char sha[65], error[256];
+        TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+        PlayerStageImportOptions options = {
+            .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+        };
+        assert(test_content_uri_copy(dir, "Rewritten.iso", &stream, &options, path, sha, error));
+    } else {
+        test_content_uri_path(path, dir, "Original.iso");
+    }
+    write_text_file(path, "abd");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.imported_discs[1][0] == '\0');
+    assert(player_app_remove_game(app, 0));
+    assert(nk_platform_file_exists(path));
+    free(app);
+}
+
+static void test_content_uri_manual_original(void) {
+    test_content_uri_preserve_original(false);
+}
+
+static void test_content_uri_digest_mismatch(void) {
+    test_content_uri_preserve_original(true);
+}
+
+static void test_content_uri_provider_metadata(void) {
+    const char uri[] = "content://com.example/document/msf%3A1234";
+    char dir[NK_MAX_PATH], name[256], path[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-metadata");
+    TestContentUriStream stream = { (const uint8_t *)kGoldenLatinPgf, sizeof(kGoldenLatinPgf), 0, NULL };
+    PlayerStageImportOptions options = { .max_bytes = stream.len + 1u };
+    /* The fake has a read callback only: there is no way to seek for its size. */
+    assert(player_stage_prepare_document(uri, "ltn0.pgf", (int64_t)stream.len + 1, true,
+                                         &options, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "ltn0.pgf") == 0);
+    assert(!test_content_uri_copy(dir, name, &stream, &options, path, sha, error));
+    assert(strstr(error, "size reported by its provider"));
+    stream.pos = 0;
+    assert(player_stage_prepare_document(uri, "ltn0.pgf", (int64_t)stream.len, true,
+                                         &options, name, sizeof(name), error, sizeof(error)));
+    assert(test_content_uri_copy(dir, name, &stream, &options, path, sha, error));
+    NkFontImportResult imported;
+    assert(nk_font_import_named_file(native_test_get_root(), dir, name, &imported, error, sizeof(error)));
+    assert(imported.imported_count == 1 && imported.latin_index_imported[0]);
+}
+
+static void test_content_uri_flow(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    app->active_view = VIEW_LIBRARY;
+    player_app_content_import_progress(app, false, 42);
+    assert(strstr(app->content_import_notice, "42%"));
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    unsigned serial = app->content_flow_serial;
+    player_app_content_import_progress(app, false, 42);
+    assert(strcmp(app->wizard.status_message, app->content_import_notice) == 0);
+    player_app_wizard_back(app);
+    assert(!player_app_content_flow_current(app, VIEW_SETUP_WIZARD, WIZARD_STEP_SELECT_GAME, serial));
+    player_app_wizard_next(app);
+    assert(app->wizard.step == WIZARD_STEP_SELECT_GAME);
+    assert(!player_app_content_flow_current(app, VIEW_SETUP_WIZARD, WIZARD_STEP_SELECT_GAME, serial));
+    free(app);
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static void test_content_uri_pending(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "TXN03444");
+    PlayerApp *app = removal_test_app(&f, "TXN03444");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], pending[NK_MAX_PATH], record[NK_MAX_PATH];
+    char temp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    test_content_uri_path(pending, dir, ".Retry.iso.pending");
+    test_content_uri_path(record, dir, ".Retry.iso.sha256");
+    char incoming[NK_MAX_PATH], manual_temp[NK_MAX_PATH];
+    test_content_uri_path(incoming, dir, ".incoming");
+    test_content_uri_path(temp, incoming, ".Interrupted.iso.tmp");
+    test_content_uri_path(manual_temp, dir, ".Manually placed.tmp");
+    PlayerStageImportLease *lease = NULL;
+    PlayerStageImportOptions options = {
+        .max_bytes = 8, .expected_bytes = 3, .keep_digest = true, .lease = &lease,
+        .library_path = app->library.library_path,
+    };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+
+    assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
+    IsoInspectResult inspection;
+    assert(!iso_inspect_file(path, &inspection));
+    app->pending_content_import = lease;
+    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", path);
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    app->wizard.iso_selected = false;
+    player_app_content_import_inspected(app);
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
+
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
+    app->pending_content_import = lease;
+    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", path);
+    snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "%s", path);
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+    player_app_wizard_cancel(app);
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
+    assert(!app->inspecting_game.iso_path[0]);
+
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
+    player_stage_test_crash_import(lease);
+    write_text_file(temp, "abandoned temporary");
+    write_text_file(manual_temp, "user's file");
+    PlayerApp *reopened = malloc(sizeof(*reopened));
+    assert(reopened);
+    player_app_init(reopened);
+    free(reopened);
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
+    assert(nk_platform_path_missing(temp) && nk_platform_file_exists(manual_temp));
+
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
+    assert(nk_platform_file_exists(pending) && nk_platform_path_missing(record));
+    player_stage_test_crash_import(lease);
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
+
+    /* Model a crash after the library save and before finalizing the receipt. */
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    player_stage_test_crash_import(lease);
+    assert(player_stage_recover_imports(app->library.library_path));
+    assert(nk_platform_path_missing(pending) && nk_platform_file_exists(record));
+    assert(player_stage_path_is_imported_disc(path));
+
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Saved.iso", &stream, &options, path, sha, error));
+    app->pending_content_import = lease;
+    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", path);
+    GameRecord accepted = app->library.entries[0];
+    snprintf(accepted.source_image_path, sizeof(accepted.source_image_path), "%s", path);
+    assert(player_app_add_game(app, &accepted));
+    assert(!app->pending_content_import && player_stage_path_is_imported_disc(path));
+    free(app);
+}
+
+typedef struct {
+    const char *root;
+    int removed;
+    char message[256];
+} TestFontContentInterleave;
+
+static void test_font_remove_during_import(void *ctx) {
+    TestFontContentInterleave *probe = (TestFontContentInterleave *)ctx;
+    bool remove[NK_FONT_SLOT_COUNT] = {false};
+    remove[NK_FONT_SLOT_JAPANESE] = true;
+    probe->removed = nk_font_remove_imports(probe->root, remove, probe->message, sizeof(probe->message));
+}
+
+static void test_font_block_manifest_stage(const char *path, void *ctx) {
+    char *blocked = ctx;
+    int length = snprintf(blocked, NK_MAX_PATH * 2, "%s", path);
+    assert(length > 0 && (size_t)length < NK_MAX_PATH * 2u);
+    assert(nk_platform_mkdir_p(blocked));
+}
+
+static void test_content_uri_font_transaction(void) {
+    char folder[NK_MAX_PATH], file[NK_MAX_PATH], error[256];
+    const char *root = native_test_get_root();
+    test_content_uri_path(folder, root, "uri-font-transactions");
+    assert(nk_platform_mkdir_p_private(folder));
+    test_content_uri_path(file, folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    test_content_uri_path(file, folder, "ltn0.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    NkFontImportResult result;
+    assert(nk_font_import_named_file(root, folder, "jpn0.pgf", &result, error, sizeof(error)));
+    char cache[NK_MAX_PATH], stale[NK_MAX_PATH];
+    assert(nk_font_get_cache_dir(root, cache, sizeof(cache)));
+    test_content_uri_path(stale, cache, "manifest.json.tmp");
+    write_text_file(stale, "previous transaction");
+    TestFontContentInterleave probe = { .root = root };
+    nk_font_test_on_manifest_read(test_font_remove_during_import, &probe);
+    assert(nk_font_import_named_file(root, folder, "ltn0.pgf", &result, error, sizeof(error)));
+    nk_font_test_on_manifest_read(NULL, NULL);
+    assert(probe.removed == -1 && strstr(probe.message, "in use"));
+    test_font_remove_during_import(&probe);
+    assert(probe.removed == 1);
+    assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_OK);
+    test_content_uri_path(file, folder, "jpn0.pgf");
+    FILE *japanese = nk_fopen_utf8(file, "rb");
+    assert(japanese);
+    assert(nk_font_check_cache_slot_file(root, NK_FONT_SLOT_JAPANESE, japanese, error,
+                                         sizeof(error), NULL) == NK_FONT_SLOT_CHECK_NOT_LISTED);
+    fclose(japanese);
+    FILE *previous = nk_fopen_utf8(stale, "rb");
+    assert(previous && fgets(error, sizeof(error), previous) && fclose(previous) == 0);
+    assert(strcmp(error, "previous transaction") == 0);
+}
+#endif
+
+static bool test_content_uri_import_verified(const char *only) {
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } cases[] = {
+        { "manual-original", test_content_uri_manual_original },
+        { "digest-mismatch", test_content_uri_digest_mismatch },
+        { "provider-metadata", test_content_uri_provider_metadata },
+        { "flow", test_content_uri_flow },
+        { "windows-alias", test_content_uri_windows_alias },
+        { "names", test_content_uri_names },
+        { "opaque-font", test_content_uri_opaque_font },
+        { "utf8", test_content_uri_utf8 },
+        { "long-names", test_content_uri_long_names },
+        { "cleanup", test_content_uri_cleanup },
+        { "same-name", test_content_uri_same_name },
+        { "digest", test_content_uri_digest },
+        { "short", test_content_uri_short },
+        { "bounds", test_content_uri_bounds },
+        { "tamper", test_content_uri_tamper },
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        { "sync", test_content_uri_sync },
+        { "pending", test_content_uri_pending },
+        { "font-transaction", test_content_uri_font_transaction },
+#endif
+        { "font-cleanup", test_content_uri_font_cleanup },
+        { "remove-title", test_content_uri_remove_title },
+        { "shared-import", test_content_uri_shared_import },
+        { "outside-imports", test_content_uri_outside_imports },
+        { "renamed-import", test_content_uri_renamed_import },
+    };
+    bool ran = false;
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        if (only && strcmp(only, cases[i].name)) continue;
+        printf("[PLAYER_STATE_TEST] Android content URI %s\n", cases[i].name);
+        fflush(stdout);
+        cases[i].run();
+        printf("[PLAYER_STATE_TEST] Android content URI %s PASS\n", cases[i].name);
+        ran = true;
+    }
+    return ran;
+}
+
 /* Audit 2026-11-17 F-7dc315bd: after a tools download (minutes long), the build resumes
  * for the title the download was started for, found again by its image, never by its
  * index in the game list, which a title added or removed meanwhile moves.
@@ -18795,7 +19545,8 @@ static void test_memstick_stock_restart(const char *self) {
        (cli_notice): both, the command line's first and the kept copies' last, one space apart. */
     snprintf(app->cli_notice, sizeof(app->cli_notice), "%s",
              "Nakagawa ignored on its command line: --not-an-option.");
-    static char joined[sizeof(app->data_folder_notice) + sizeof(app->library_notice) +
+    static char joined[sizeof(app->content_import_notice) + sizeof(app->data_folder_notice) +
+                       sizeof(app->library_notice) +
                        sizeof(app->drop_notice) + sizeof(app->cli_notice) +
                        sizeof(app->kept_copies_notice)];
     player_app_library_notices_join(app, joined, sizeof(joined));
@@ -19331,6 +20082,15 @@ int main(int argc, char **argv) {
         return repeat_launch_child_mode();
     }
     if (argc == 3 && strcmp(argv[1], "-c") == 0) {
+        /* A test that must prove this "Python" is never started names a file to count starts. */
+        const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+        if (record && record[0]) {
+            FILE *starts = fopen(record, "ab");
+            if (starts) {
+                fprintf(starts, "%s\n", argv[0]);
+                fclose(starts);
+            }
+        }
         static const char python_probe[] =
             "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
             "sysconfig.get_platform().startswith('mingw') or "
@@ -19372,6 +20132,11 @@ int main(int argc, char **argv) {
         native_test_create_root("preset-fsr1-refusal");
         test_graphics_preset_fsr1_refusal();
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--content-uri-import") == 0) {
+        native_test_create_root("content-uri-import");
+        native_test_isolate_user_data_roots();
+        return test_content_uri_import_verified(argv[2]) ? 0 : 2;
     }
     /* Copies of this binary stand in for the bundled python and child modes above. Any other
      * arguments are a mode this binary does not have: name them and stop, instead of running
@@ -19460,6 +20225,7 @@ int main(int argc, char **argv) {
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_bundled_prerequisite_build(self_executable);
+    test_release_install_build_starts_no_outside_python(self_executable);
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();
@@ -21529,29 +22295,30 @@ int main(int argc, char **argv) {
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
         }
 
-        /* 14i: the manifest's staging name is blocked, so the rewrite fails after the Latin file
-           is gone. The call reports that the manifest could not be rewritten, and the manifest
-           still lists Latin until a later call drops the entry. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        /* 14i: obstruct the new transaction's staging path. The rewrite fails after the Latin
+           file is gone, and the manifest still lists Latin until a later call drops the entry. */
         {
             const bool remove_latin[NK_FONT_SLOT_COUNT] = { false, true, false };
-            int rc;
+            char blocked[NK_MAX_PATH * 2] = "";
             memset(&result, 0, sizeof(result));
             assert(nk_font_import_folder(font_root, source_dir, no_choice, &result, err, sizeof(err)));
             assert(result.imported_count == 3);
-            snprintf(path, sizeof(path), "%s%cfonts%cv2%cmanifest.json.tmp", font_root, sep, sep, sep);
-            assert(nk_platform_mkdir_p(path));
-            rc = nk_font_remove_imports(font_root, remove_latin, err, sizeof(err));
+            nk_font_test_on_manifest_stage(test_font_block_manifest_stage, blocked);
+            int rc = nk_font_remove_imports(font_root, remove_latin, err, sizeof(err));
+            nk_font_test_on_manifest_stage(NULL, NULL);
             assert(rc == -1);
+            assert(nk_platform_dir_exists(blocked));
             assert(strstr(err, "the font manifest could not be rewritten") != NULL);
             snprintf(path, sizeof(path), "%s%cfonts%cv2%cnkltn.pgf", font_root, sep, sep, sep);
             assert(!nk_platform_file_exists(path));
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_INVALID);
             assert(strstr(msg, "Latin") != NULL);
-            snprintf(path, sizeof(path), "%s%cfonts%cv2%cmanifest.json.tmp", font_root, sep, sep, sep);
-            assert(test_remove_tree(path));
+            assert(test_remove_tree(blocked));
             assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 2);
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
         }
+#endif
 
         /* 14j: the Latin file's target is blocked, so the commit stops after the Japanese file is
            renamed into place. The manifest still names the Japanese file it now holds (the cache
@@ -26745,6 +27512,8 @@ int main(int argc, char **argv) {
         PlayerApp *reset = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(reset != NULL);
         nk_library_init(&reset->library);
+        player_app_open_factory_reset(reset);
+        assert(reset->active_view == VIEW_CONFIRM_FACTORY_RESET);
         /* Audit 2026-11-17: a runtime root (--runtime-root, a checkout in the developer
            route) is never moved: only the per-user folders are. Failing before: the
            checkout was listed and renamed to "<checkout>-backup-<stamp>". */
@@ -26822,9 +27591,8 @@ int main(int argc, char **argv) {
         }
 #endif
 
-        /* The reset: every folder is renamed with the stamp; logs stay. Where the logs
-           folder is inside a moved folder (a rooted layout: Android, or a data-root
-           override), it is moved back, so that folder holds the logs alone again. */
+        /* The reset renames every folder with the stamp. If logs shared a moved
+           folder, they are restored to their original location. */
         assert(player_app_factory_reset(reset, "20261029-010205"));
         assert(reset->factory_reset_done && reset->should_quit);
         for (size_t i = 0; i < folder_count; ++i) {
@@ -26894,40 +27662,239 @@ int main(int argc, char **argv) {
         printf("[PLAYER_STATE_TEST] factory reset PASSED\n");
     }
     {
-        /* A data-root override is a rooted layout, as Android's is: the logs folder is
-           inside the data folder, which the reset moves aside, and the logs are moved
-           back so they stay where they were (#360). */
-        char rsep = nk_platform_path_separator();
+        /* #3742: names do not establish that a rooted layout belongs to the player.
+           Keep both a personal library-prefixed file and a personal games folder in place. */
+        char sep = nk_platform_path_separator();
         char cache[NK_MAX_PATH];
         char root[NK_MAX_PATH + 32];
         char config[NK_MAX_PATH + 48];
         char logs[NK_MAX_PATH + 48];
+        char library[NK_MAX_PATH + 64];
         char kept_log[NK_MAX_PATH + 64];
-        char moved_root[NK_MAX_PATH + 64];
-        char moved_config[NK_MAX_PATH + 96];
+        char prefixed_file[NK_MAX_PATH + 64];
+        char games[NK_MAX_PATH + 48];
+        char personal_file[NK_MAX_PATH + 64];
+        char backup[NK_MAX_PATH + 64];
         assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
-        snprintf(root, sizeof(root), "%s%creset-rooted", cache, rsep);
-        snprintf(config, sizeof(config), "%s%cconfig", root, rsep);
-        snprintf(logs, sizeof(logs), "%s%clogs", root, rsep);
-        snprintf(kept_log, sizeof(kept_log), "%s%crun.log", logs, rsep);
+        snprintf(root, sizeof(root), "%s%creset-rooted", cache, sep);
+        snprintf(config, sizeof(config), "%s%cconfig", root, sep);
+        snprintf(logs, sizeof(logs), "%s%clogs", root, sep);
+        snprintf(library, sizeof(library), "%s%clibrary.json", root, sep);
+        snprintf(kept_log, sizeof(kept_log), "%s%crun.log", logs, sep);
+        snprintf(prefixed_file, sizeof(prefixed_file), "%s%clibrary.json-personal.txt", root, sep);
+        snprintf(games, sizeof(games), "%s%cgames", root, sep);
+        snprintf(personal_file, sizeof(personal_file), "%s%cphotos.txt", games, sep);
+        snprintf(backup, sizeof(backup), "%s-backup-20261204-010203", root);
         assert(nk_platform_mkdir_p(config) && nk_platform_mkdir_p(logs));
+        write_text_file(library, "{\"games\": []}\n");
         write_text_file(kept_log, "a run log\n");
+
+        assert(nk_platform_set_app_data_dir_override(root));
         PlayerApp *rooted = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(rooted != NULL);
-        assert(nk_platform_set_app_data_dir_override(root));
-        bool reset_ok = player_app_factory_reset(rooted, "20261029-010206");
+        player_app_open_factory_reset(rooted);
+        assert(rooted->active_view == VIEW_ERROR);
+        assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(player_app_factory_reset_folders(rooted, NULL, PLAYER_FACTORY_RESET_FOLDERS) == 0u);
+
+        const char *const foreign[] = {prefixed_file, personal_file, NULL};
+        const char notes[] = "personal notes\n";
+        for (size_t i = 0; i < sizeof(foreign) / sizeof(foreign[0]); ++i) {
+            if (foreign[i] == personal_file) assert(nk_platform_mkdir_p(games));
+            if (foreign[i]) write_text_file(foreign[i], notes);
+            assert(!player_app_factory_reset(rooted, "20261204-010203"));
+            assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+            assert(strstr(rooted->last_error.message, "Nothing was moved.") != NULL);
+            assert(!rooted->factory_reset_done && !rooted->should_quit);
+            assert(!nk_platform_dir_exists(backup));
+            assert(nk_platform_file_exists(library) && nk_platform_file_exists(kept_log));
+            if (foreign[i]) {
+                size_t size = 0;
+                char *kept = read_file_contents(foreign[i], &size);
+                assert(size == sizeof(notes) - 1u && memcmp(kept, notes, size) == 0);
+                free(kept);
+                assert(remove(foreign[i]) == 0);
+            }
+            if (foreign[i] == personal_file) assert(test_rmdir(games) == 0);
+        }
         assert(nk_platform_set_app_data_dir_override(NULL));
-        assert(reset_ok);
-        snprintf(moved_root, sizeof(moved_root), "%s-backup-20261029-010206", root);
-        snprintf(moved_config, sizeof(moved_config), "%s%cconfig", moved_root, rsep);
-        assert(nk_platform_dir_exists(moved_config));
-        assert(!nk_platform_dir_exists(config));
-        assert(nk_platform_file_exists(kept_log));
         free(rooted);
-        assert(test_remove_tree(moved_root));
         assert(test_remove_tree(root));
-        printf("[PLAYER_STATE_TEST] factory reset of a rooted layout keeps the logs PASSED\n");
+        printf("[PLAYER_STATE_TEST] factory reset refuses an unverified rooted layout PASSED\n");
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        /* #3761 review: the move plan nests folders by their names. A cache base that is a
+           link to the data folder puts the cache inside the data under an unrelated name, so
+           the plan would move the data and then the cache again from inside the moved data.
+           Refused at the confirmation and at the reset, with both folders left in place.
+           Failing before: the names did not nest, so the confirmation opened and the plan
+           listed the cache beside the data. */
+        char data[NK_MAX_PATH];
+        char link[NK_MAX_PATH];
+        char cache[NK_MAX_PATH];
+        char data_mark[NK_MAX_PATH + 32];
+        char cache_mark[NK_MAX_PATH + 32];
+        char data_backup[NK_MAX_PATH + 32];
+        char kept_cache_home[NK_MAX_PATH];
+        const char *cache_home = getenv("XDG_CACHE_HOME");
+        bool had_cache_home = cache_home != NULL;
+        snprintf(kept_cache_home, sizeof(kept_cache_home), "%s", had_cache_home ? cache_home : "");
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        snprintf(link, sizeof(link), "%.*s/reset-cache-alias", NK_MAX_PATH - 32,
+                 native_test_get_root());
+        assert(symlink(data, link) == 0);
+        set_environment_value("XDG_CACHE_HOME", link);
+        assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+        assert(!native_test_path_within(cache, data) && !native_test_path_within(data, cache));
+        snprintf(data_mark, sizeof(data_mark), "%.*s/reset-alias-mark.txt", NK_MAX_PATH - 1, data);
+        snprintf(cache_mark, sizeof(cache_mark), "%.*s/reset-alias-mark.txt", NK_MAX_PATH - 1, cache);
+        snprintf(data_backup, sizeof(data_backup), "%.*s-backup-20261207-010203", NK_MAX_PATH - 1, data);
+        write_text_file(data_mark, "data\n");
+        write_text_file(cache_mark, "cache\n");
+
+        PlayerApp *aliased = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(aliased != NULL);
+        player_app_open_factory_reset(aliased);
+        assert(aliased->active_view == VIEW_ERROR);
+        assert(strcmp(aliased->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(player_app_factory_reset_folders(aliased, NULL, PLAYER_FACTORY_RESET_FOLDERS) == 0u);
+        memset(&aliased->last_error, 0, sizeof(aliased->last_error));
+        assert(!player_app_factory_reset(aliased, "20261207-010203"));
+        assert(strcmp(aliased->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(!aliased->factory_reset_done && !aliased->should_quit);
+        assert(nk_platform_file_exists(data_mark) && nk_platform_file_exists(cache_mark));
+        assert(!nk_platform_dir_exists(data_backup));
+
+        /* The same folders without the alias are a layout the reset accepts. */
+        assert(remove(cache_mark) == 0);
+        assert(test_remove_tree(cache));
+        restore_environment_value("XDG_CACHE_HOME", kept_cache_home, had_cache_home);
+        assert(unlink(link) == 0);
+        aliased->active_view = VIEW_SETTINGS;
+        player_app_open_factory_reset(aliased);
+        assert(aliased->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        assert(remove(data_mark) == 0);
+        free(aliased);
+        printf("[PLAYER_STATE_TEST] factory reset refuses a folder linked inside another PASSED\n");
+    }
+    {
+        /* A folder whose place on disk cannot be read is refused: here the cache base is a
+           short link to a folder whose real path is longer than the player's path buffer, so
+           nk_platform_real_path cannot hold it. Nothing nests, so only that check refuses. */
+        char data[NK_MAX_PATH];
+        char link[NK_MAX_PATH];
+        char cache[NK_MAX_PATH];
+        char deep[5][NK_MAX_PATH * 2];
+        char kept_cache_home[NK_MAX_PATH];
+        const char *cache_home = getenv("XDG_CACHE_HOME");
+        bool had_cache_home = cache_home != NULL;
+        snprintf(kept_cache_home, sizeof(kept_cache_home), "%s", had_cache_home ? cache_home : "");
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        char component[121];
+        memset(component, 'd', 120);
+        component[120] = '\0';
+        snprintf(deep[0], sizeof(deep[0]), "%.*s/reset-deep-%s", NK_MAX_PATH - 160,
+                 native_test_get_root(), component);
+        assert(mkdir(deep[0], 0700) == 0);
+        for (size_t i = 1; i < 5u; ++i) {
+            /* The rows of deep are one object to GCC's -Wrestrict, so the parent path is copied
+               out first and each level is formatted from a separate source buffer. */
+            char parent[sizeof(deep[0])];
+            memcpy(parent, deep[i - 1], sizeof(parent));
+            snprintf(deep[i], sizeof(deep[i]), "%.*s/%s", (int)sizeof(deep[i]) - 130, parent,
+                     component);
+            assert(mkdir(deep[i], 0700) == 0);
+        }
+        assert(strlen(deep[4]) >= NK_MAX_PATH);
+        snprintf(link, sizeof(link), "%.*s/reset-cache-deep", NK_MAX_PATH - 32, native_test_get_root());
+        assert(symlink(deep[4], link) == 0);
+        set_environment_value("XDG_CACHE_HOME", link);
+        assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+        if (!nk_platform_dir_exists(cache)) assert(mkdir(cache, 0700) == 0);
+        assert(!native_test_path_within(cache, data) && !native_test_path_within(data, cache));
+
+        PlayerApp *unread = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(unread != NULL);
+        player_app_open_factory_reset(unread);
+        assert(unread->active_view == VIEW_ERROR);
+        assert(strcmp(unread->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        free(unread);
+
+        assert(rmdir(cache) == 0);
+        restore_environment_value("XDG_CACHE_HOME", kept_cache_home, had_cache_home);
+        assert(unlink(link) == 0);
+        for (size_t i = 5u; i-- > 0u;) assert(rmdir(deep[i]) == 0);
+        printf("[PLAYER_STATE_TEST] factory reset refuses a folder whose place cannot be read PASSED\n");
+    }
+    {
+        /* #3761 review: the one collocated layout the reset accepts, the legacy Linux
+           defaults with the config and data homes the same folder, confirms and moves
+           that folder aside; the same layout reached through a link to its homes is
+           refused, with nothing moved. Synthetic homes in this test's root. */
+        static const char *const homes[] = {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"};
+        char kept_home[3][NK_MAX_PATH];
+        bool had_home[3];
+        for (size_t i = 0; i < 3u; ++i) {
+            const char *value = getenv(homes[i]);
+            had_home[i] = value != NULL;
+            snprintf(kept_home[i], sizeof(kept_home[i]), "%s", value ? value : "");
+        }
+        char xdg[NK_MAX_PATH];
+        char xdg_link[NK_MAX_PATH];
+        char cache_home[NK_MAX_PATH];
+        char legacy[NK_MAX_PATH + 32];
+        char legacy_mark[NK_MAX_PATH + 64];
+        char legacy_backup[NK_MAX_PATH + 64];
+        char moved_mark[NK_MAX_PATH + 128];
+        snprintf(xdg, sizeof(xdg), "%.*s/legacy-xdg", NK_MAX_PATH - 32, native_test_get_root());
+        snprintf(xdg_link, sizeof(xdg_link), "%.*s/legacy-xdg-link", NK_MAX_PATH - 32,
+                 native_test_get_root());
+        snprintf(cache_home, sizeof(cache_home), "%.*s/legacy-xdg-cache", NK_MAX_PATH - 32,
+                 native_test_get_root());
+        snprintf(legacy, sizeof(legacy), "%s/nakagawa-recomp", xdg);
+        snprintf(legacy_mark, sizeof(legacy_mark), "%s/library.json", legacy);
+        assert(nk_platform_mkdir_p(legacy) && nk_platform_mkdir_p(cache_home));
+        write_text_file(legacy_mark, "{\"games\": []}\n");
+        assert(symlink(xdg, xdg_link) == 0);
+        set_environment_value("XDG_CACHE_HOME", cache_home);
+
+        /* Through the link: the legacy folder's name is not where it is on disk. */
+        set_environment_value("XDG_DATA_HOME", xdg_link);
+        set_environment_value("XDG_CONFIG_HOME", xdg_link);
+        PlayerApp *legacy_app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(legacy_app != NULL);
+        player_app_open_factory_reset(legacy_app);
+        assert(legacy_app->active_view == VIEW_ERROR);
+        assert(strcmp(legacy_app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(!player_app_factory_reset(legacy_app, "20261207-010204"));
+        assert(!legacy_app->factory_reset_done && nk_platform_file_exists(legacy_mark));
+
+        /* Named directly: confirmed, and the whole legacy folder moves aside. */
+        set_environment_value("XDG_DATA_HOME", xdg);
+        set_environment_value("XDG_CONFIG_HOME", xdg);
+        memset(&legacy_app->last_error, 0, sizeof(legacy_app->last_error));
+        legacy_app->active_view = VIEW_SETTINGS;
+        player_app_open_factory_reset(legacy_app);
+        assert(legacy_app->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+        size_t folder_count =
+            player_app_factory_reset_folders(legacy_app, folders, PLAYER_FACTORY_RESET_FOLDERS);
+        assert(folder_count >= 1u && strcmp(folders[0], legacy) == 0);
+        assert(player_app_factory_reset(legacy_app, "20261207-010205"));
+        assert(legacy_app->factory_reset_done);
+        snprintf(legacy_backup, sizeof(legacy_backup), "%s-backup-20261207-010205", legacy);
+        snprintf(moved_mark, sizeof(moved_mark), "%s/library.json", legacy_backup);
+        assert(!nk_platform_dir_exists(legacy) && nk_platform_file_exists(moved_mark));
+
+        for (size_t i = 0; i < 3u; ++i)
+            restore_environment_value(homes[i], kept_home[i], had_home[i]);
+        assert(unlink(xdg_link) == 0);
+        assert(test_remove_tree(xdg) && test_remove_tree(cache_home));
+        free(legacy_app);
+        printf("[PLAYER_STATE_TEST] factory reset moves the collocated legacy folder, not a link to it PASSED\n");
+    }
+#endif
 
     /* 25. The file pickers (owner, 2026-10-29): a first run opens them at the
        Desktop, not at the folder Windows last remembered for this program (on
@@ -27001,6 +27968,7 @@ int main(int argc, char **argv) {
     test_game_build_check_names_the_executable_build();
     test_wizard_ready_step_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
+    assert(test_content_uri_import_verified(NULL));
 
     /* Last: it changes how this whole process loads libraries. */
     printf("[PLAYER_STATE_TEST] Subtest 27: library loads leave the current folder and PATH\n");

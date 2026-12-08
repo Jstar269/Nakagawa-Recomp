@@ -11,6 +11,7 @@ as a test failure rather than accepted as a kill.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -198,24 +199,25 @@ def _build_and_run_stack_census(
         )
         # The harness status is selected per test case through a compile-time define.
         exe = work / "stack_census_harness.exe"
-        compile_result = subprocess.run(
+        compile_result = _compile_and_link(
             [
-                CC, "-std=c11", "-O0", "-fno-strict-aliasing",
+                "-std=c11", "-O0", "-fno-strict-aliasing",
                 "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                 "-DSR_STACK_CENSUS_ENABLED",
                 f"-DSR_STACK_CENSUS_EXPECTED_STATUS={expected_status}",
                 "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-                str(harness), str(generated), str(work / "census_0.c"),
-                str(GUEST_INTERP), str(PERF),
-                str(ROOT / "src" / "rt" / "sr_coro.c"),
-                str(ROOT / "src" / "rt" / "cpu_lle.c"),
-                str(ROOT / "src" / "rt" / "domain_mode.c"),
-                str(ROOT / "src" / "rt" / "stale_code.c"),
-                str(ROOT / "src" / "rt" / "title_config.c"),
-                str(ROOT / "src" / "rt" / "vfpu_tables.c"),
-                "-lm", "-o", str(exe),
             ],
-            cwd=ROOT, capture_output=True, text=True,
+            [
+                harness, generated, work / "census_0.c",
+                GUEST_INTERP, PERF,
+                ROOT / "src" / "rt" / "sr_coro.c",
+                ROOT / "src" / "rt" / "cpu_lle.c",
+                ROOT / "src" / "rt" / "domain_mode.c",
+                ROOT / "src" / "rt" / "stale_code.c",
+                ROOT / "src" / "rt" / "title_config.c",
+                ROOT / "src" / "rt" / "vfpu_tables.c",
+            ],
+            exe, work,
         )
         if compile_result.returncode != 0:
             return compile_result.returncode, compile_result.stderr + compile_result.stdout, 1, ""
@@ -973,7 +975,8 @@ def _a_load_above_the_entry_then_a_live_frame_tail(*, head: str) -> tuple[int, .
     return words
 
 
-def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str) -> tuple[int, ...]:
+def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str,
+                                                               form: str = "addu") -> tuple[int, ...]:
     """_a_load_above_the_entry_then_a_live_frame_tail with F's $sp load replaced by the write
     of GCC's eh_return epilogue (#3576): `addu sp, sp, t8` in the slot of F's `j G` moves $sp
     0x40 above F's entry $sp, into an outer frame, as the unwinder's adjustment does.
@@ -983,15 +986,24 @@ def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str) ->
     v0 = 0x5B, v1 = F's entry $sp + 0x40. Before #3576's run-time check F's record owed its
     entry $sp and came first. ``head`` "owing" puts a plain H in front that sibcalls F at its
     entry $sp and owes it, so F's release must void H's record too; "none" has no head.
+
+    ``form`` "subu" makes the same move as `subu sp, sp, t8` with t8 = -0x60 (#3858): a
+    subtraction of a register known to be negative, which moves $sp up as the `addu` does.
+    "subu-lui" sets the same t8 by `lui`/`ori` instead of `addiu`.
     """
     lead = {"none": [], "owing": [_j(0x1018), _NOP]}[head]
+    t8, write = {
+        "addu": ([_addiu(_T8, 0, 0x60), _NOP], _addu(_SP, _SP, _T8)),
+        "subu": ([_addiu(_T8, 0, -0x60), _NOP], _subu(_SP, _SP, _T8)),
+        "subu-lui": ([_lui(_T8, 0xFFFF), _ori(_T8, _T8, 0xFFA0)], _subu(_SP, _SP, _T8)),
+    }[form]
     f = 0x1010 + 4 * len(lead)
     g = f + 0x14
     piece = g + 0x1C
     words = _probe_program([
         *lead,                                               # 0x1010 H
-        _addiu(_SP, _SP, -0x20), _addiu(_T8, 0, 0x60),       # F
-        _NOP, _j(g), _addu(_SP, _SP, _T8),                   # the write in the slot
+        _addiu(_SP, _SP, -0x20), *t8,                        # F: t8 = the move
+        _j(g), write,                                        # the write in the slot
         _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # G
         _sw(_FP, 0x18, _SP), _addu(_FP, _SP, 0),
         _addiu(_V0, 0, 0x5B),
@@ -1011,7 +1023,15 @@ def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str,
 
     ``form`` "addu" makes the same alloca as `addu sp, sp, t8` with t8 = -0x10 (third review
     of #3589): a write that moves $sp by a register, checked as it runs, which stays in F's
-    frame because it moves $sp down.
+    frame because it moves $sp down. "subu-stale" sets t8 to -0x10 first, then overwrites it
+    with `ori t8, a0, 0x10`, a value the walk does not know (a0 is 0 here): the subu is the
+    same alloca, and the -0x10 the walk knew before must not make it raise $sp (#3858).
+    "subu-free" allocates 0x20 and then frees 0x10 of it by `subu sp, sp, t8` with t8 = -0x10,
+    a move up the walk knows; "addu-free" frees it by `addu sp, sp, t8` with t8 = 0x10. Both
+    leave $sp 0x10 below F's frame, as the other forms do, and must behave alike (#3858).
+    "subu-join" sets t8 to -0x10 on a branch's fall-through and to 0x10 on its taken path,
+    which runs and comes back by `b`: the paths join before the subu, which is the alloca at
+    run time, and the walk reaches the join first by the fall-through (review of #3873).
 
     ``reach`` "j" hands on by `j P` with the subu in its slot; "switch" by a computed `jr`, a
     jump-table switch, with the subu before it. P frees through the $fp F bound and returns
@@ -1021,19 +1041,34 @@ def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str,
     $sp, 0x30 below; made a guest exit, it left F unwrapped under the census with nothing to
     restore it.
     """
-    alloca, size = {"subu": (_subu(_SP, _SP, _T8), 0x10),
-                    "addu": (_addu(_SP, _SP, _T8), -0x10)}[form]
+    alloca, size = {
+        "subu": (_subu(_SP, _SP, _T8), [_addiu(_T8, 0, 0x10)]),
+        "addu": (_addu(_SP, _SP, _T8), [_addiu(_T8, 0, -0x10)]),
+        "subu-stale": (_subu(_SP, _SP, _T8), [_addiu(_T8, 0, -0x10), _ori(_T8, _A0, 0x10)]),
+        "subu-free": (_subu(_SP, _SP, _T8), [_addiu(_T8, 0, 0x20), _subu(_SP, _SP, _T8),
+                                             _addiu(_T8, 0, -0x10)]),
+        "addu-free": (_addu(_SP, _SP, _T8), [_addiu(_T8, 0, 0x20), _subu(_SP, _SP, _T8),
+                                             _addiu(_T8, 0, 0x10)]),
+        "subu-join": (_subu(_SP, _SP, _T8), []),
+    }[form]
     to_p = {
         "j": lambda p: [_addiu(_V0, 0, 0x57), _j(p), alloca],
         "switch": lambda p: [alloca, _addiu(_V0, 0, 0x57),
                              _lui(_T9, 0), _ori(_T9, _T9, p), _jr(_T9), _NOP],
     }[reach]
-    p = 0x1024 + 4 * len(to_p(0))
+    taken = []
+    if form == "subu-join":
+        join = 0x1020 + 4 * 3
+        there = join + 4 * len(to_p(0))
+        size = [_beq(_A0, 0, 0x1020, there), _NOP, _addiu(_T8, 0, -0x10)]
+        taken = [_addiu(_T8, 0, 0x10), _beq(0, 0, there + 4, join), _NOP]
+    p = 0x1020 + 4 * len(size) + 4 * len(to_p(0)) + 4 * len(taken)
     words = _probe_program([
         _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 F
         _sw(_FP, 0x18, _SP), _addu(_FP, _SP, 0),
-        _addiu(_T8, 0, size),                                # 0x1020 the alloca's size
+        *size,                                               # 0x1020 the alloca's size
         *to_p(p),
+        *taken,                                              # subu-join's taken path
         _addu(_SP, _FP, 0), _lw(_RA, 0x1C, _SP),             # P: free through $fp
         _lw(_FP, 0x18, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
         _jal(p), _NOP,                                       # P is an entry
@@ -1671,6 +1706,91 @@ def _mutated_copy(source: Path, work: Path, mutation: tuple[str, str] | None) ->
     return copy
 
 
+#: The runtime units every build in this module links beside its harness and generated code.
+#: An unmutated one is compiled once per run and flag set and linked as an object (#3932); a
+#: mutated scratch copy (``_mutated_copy``) is never one of these paths, so it is compiled by
+#: the build that mutated it.
+_RUNTIME_UNITS = frozenset({
+    GUEST_INTERP, PERF, SR_CORO,
+    ROOT / "src" / "rt" / "cpu_lle.c",
+    ROOT / "src" / "rt" / "domain_mode.c",
+    ROOT / "src" / "rt" / "stale_code.c",
+    ROOT / "src" / "rt" / "title_config.c",
+    ROOT / "src" / "rt" / "vfpu_tables.c",
+})
+#: The one file of a build's scratch folder an unmutated runtime unit reads: title_config.c's
+#: generated ``sr_title_config.h``. A shared object is keyed on its bytes.
+_WORK_HEADER = "sr_title_config.h"
+#: Every compiler command line this module runs, in order (read by the tests below).
+_GCC_COMMANDS: list[list[str]] = []
+
+
+class _SharedObjects:
+    """Objects of the unmutated runtime units, in one scratch folder outside the checkout.
+
+    An object is compiled with the build's own flags, word for word, with the build's scratch
+    folder replaced by a folder holding the same ``sr_title_config.h`` bytes, plus ``-c`` and
+    ``-o``. It is keyed on those flags, the unit's path and bytes, and that header's bytes, so a
+    build reuses an object only when it would have compiled the same unit from the same input
+    the same way. The folder is removed at the end of the module (``tearDownModule``).
+    """
+
+    def __init__(self) -> None:
+        self._folder: scratch_dir.TemporaryDirectory | None = None
+        self._objects: dict[tuple[object, ...], Path] = {}
+
+    def cleanup(self) -> None:
+        if self._folder is not None:
+            self._folder.cleanup()
+        self._folder = None
+        self._objects.clear()
+
+    def object_for(self, unit: Path, flags: list[str], work: Path) -> Path | None:
+        """The object of *unit* built with *flags* (which name *work*), or None to compile it."""
+        if unit not in _RUNTIME_UNITS:
+            return None
+        header = (work / _WORK_HEADER).read_bytes()
+        source = unit.read_bytes()
+        keyed = tuple("<work>" if flag == str(work) else flag for flag in flags)
+        key = (unit, keyed, hashlib.sha256(source).hexdigest(), hashlib.sha256(header).hexdigest())
+        found = self._objects.get(key)
+        if found is not None:
+            return found
+        if self._folder is None:
+            self._folder = scratch_dir.TemporaryDirectory(prefix="dispatch_call_boundary_objects_")
+        folder = Path(self._folder.name) / f"set{len(self._objects)}"
+        folder.mkdir()
+        (folder / _WORK_HEADER).write_bytes(header)
+        obj = folder / (unit.stem + ".o")
+        shared_flags = [str(folder) if flag == "<work>" else flag for flag in keyed]
+        result = _gcc([CC or "gcc", *shared_flags, "-c", str(unit), "-o", str(obj)])
+        if result.returncode != 0 or not obj.is_file():
+            return None   # the build compiles the unit itself and reports the compiler's error
+        self._objects[key] = obj
+        return obj
+
+
+_SHARED_OBJECTS = _SharedObjects()
+
+
+def tearDownModule() -> None:  # noqa: N802 -- unittest's hook name
+    _SHARED_OBJECTS.cleanup()
+
+
+def _gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+    _GCC_COMMANDS.append(list(command))
+    return subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+
+
+def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Path
+                      ) -> subprocess.CompletedProcess[str]:
+    """``CC flags inputs -lm -o exe``, as one call, with each unmutated runtime unit in *inputs*
+    replaced in place by its shared object. Everything else (the harness, the generated code, a
+    mutated copy) is compiled here exactly as before."""
+    linked = [_SHARED_OBJECTS.object_for(path, flags, work) or path for path in inputs]
+    return _gcc([CC or "gcc", *flags, *(str(path) for path in linked), "-lm", "-o", str(exe)])
+
+
 def _build_depth_probe(
     words: tuple[int, ...], work: Path, *, codegen_args: tuple[str, ...] = (),
     mutate: dict[str, tuple[str, str]] | None = None, vector: int | None = None,
@@ -1754,25 +1874,26 @@ def _build_depth_probe(
     guest_interp = _mutated_copy(GUEST_INTERP, work, mutate.get("guest_interp.c"))
     sr_coro = _mutated_copy(SR_CORO, work, mutate.get("sr_coro.c"))
     exe = work / "depth_probe.exe"
-    compile_result = subprocess.run(
+    compile_result = _compile_and_link(
         [
-            CC, "-std=c11", "-O0", "-fno-strict-aliasing",
+            "-std=c11", "-O0", "-fno-strict-aliasing",
             "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
             *(("-DSR_STACK_CENSUS_ENABLED",) if "--stack-census" in codegen_args else ()),
             *((f"-DPROBE_VECTOR=0x{vector:08x}u",) if vector is not None else ()),
             "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-            str(harness), str(generated), str(work / "probe_0.c"),
-            *(str(path) for path in sorted(work.glob("nk_lib_*.c"))),
-            str(guest_interp), str(PERF),
-            str(sr_coro),
-            str(ROOT / "src" / "rt" / "cpu_lle.c"),
-            str(ROOT / "src" / "rt" / "domain_mode.c"),
-            str(ROOT / "src" / "rt" / "stale_code.c"),
-            str(ROOT / "src" / "rt" / "title_config.c"),
-            str(ROOT / "src" / "rt" / "vfpu_tables.c"),
-            "-lm", "-o", str(exe),
         ],
-        cwd=ROOT, capture_output=True, text=True,
+        [
+            harness, generated, work / "probe_0.c",
+            *sorted(work.glob("nk_lib_*.c")),
+            guest_interp, PERF,
+            sr_coro,
+            ROOT / "src" / "rt" / "cpu_lle.c",
+            ROOT / "src" / "rt" / "domain_mode.c",
+            ROOT / "src" / "rt" / "stale_code.c",
+            ROOT / "src" / "rt" / "title_config.c",
+            ROOT / "src" / "rt" / "vfpu_tables.c",
+        ],
+        exe, work,
     )
     if compile_result.returncode != 0:
         return None, compile_result.stderr + compile_result.stdout
@@ -1827,22 +1948,23 @@ def _build_and_run(mutated_recomp: str | None = None,
             return config.returncode, config.stderr + config.stdout, 1, ""
 
         exe = work / "dispatch_isolation_selftest.exe"
-        compile_result = subprocess.run(
+        compile_result = _compile_and_link(
             [
-                CC, "-std=c11", "-O0", "-fno-strict-aliasing",
+                "-std=c11", "-O0", "-fno-strict-aliasing",
                 "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                 "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-                 str(work / "dispatch_isolation_selftest.c"), str(interp_path),
-                 str(ROOT / "src" / "rt" / "sr_coro.c"),
-                 str(PERF),
-                 str(ROOT / "src" / "rt" / "cpu_lle.c"),
-                str(ROOT / "src" / "rt" / "domain_mode.c"),
-                str(ROOT / "src" / "rt" / "stale_code.c"),
-                str(ROOT / "src" / "rt" / "title_config.c"),
-                str(ROOT / "src" / "rt" / "vfpu_tables.c"),
-                "-lm", "-o", str(exe),
             ],
-            cwd=ROOT, capture_output=True, text=True,
+            [
+                work / "dispatch_isolation_selftest.c", interp_path,
+                ROOT / "src" / "rt" / "sr_coro.c",
+                PERF,
+                ROOT / "src" / "rt" / "cpu_lle.c",
+                ROOT / "src" / "rt" / "domain_mode.c",
+                ROOT / "src" / "rt" / "stale_code.c",
+                ROOT / "src" / "rt" / "title_config.c",
+                ROOT / "src" / "rt" / "vfpu_tables.c",
+            ],
+            exe, work,
         )
         if compile_result.returncode != 0:
             return compile_result.returncode, compile_result.stderr + compile_result.stdout, 1, ""
@@ -2453,11 +2575,11 @@ class GeneratedCallDepthTests(unittest.TestCase):
         for name, head, mutation in (
             # W1: the walk checks no register write in a delay slot: F owes its entry $sp.
             ("W1-a-register-sp-write-in-a-slot-is-not-checked", "none", {"codegen.py": (
-                "if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot):",
+                "if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot, before):",
                 "if _loads_foreign_sp(slot, regs, slots):")}),
             # W2: a register write leaves no exit to the guest, as before #3576.
             ("W2-a-register-sp-write-keeps-the-contract", "none", {"codegen.py": (
-                "        if _writes_sp_from_registers(w):\n            regs.pop(_HELD_SP, None)",
+                "        if raises_sp:\n            regs.pop(_HELD_SP, None)",
                 "        if False:\n            regs.pop(_HELD_SP, None)")}),
             # W3: a move by a register never leaves the frame, so a write upwards stays.
             ("W3-a-checked-sp-write-above-the-entry-stays-in-the-frame", "owing", {"codegen.py": (
@@ -2552,6 +2674,142 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 f"{name}-census-{census}-{reach}",
                 _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="addu"), (0,),
                 mutation, released, codegen_args=("--stack-census",) if census else ())
+
+    def test_a_subu_of_a_negative_register_above_the_entry_leaves_the_frame(self):
+        # #3858: `subu sp, sp, t8` with t8 = -0x60 makes the same move as #3576's
+        # `addu sp, sp, t8` with t8 = 0x60: 0x40 above F's entry $sp, then a tail into G's live
+        # frame. The walk knows t8, by `addiu` or by `lui`/`ori`, so the subu is a register
+        # write of $sp, checked as a load is. Before (main 14df41b) it was read as an
+        # alloca: F owed its entry $sp and its record came first, v1 = 0x09f00020; the census
+        # wrapped F and restored its entry $sp, 0x09f00000. Each form ends where the `addu`
+        # does, with and without the census, with and without an owing head.
+        for census in (False, True):
+            args = ("--stack-census",) if census else ()
+            for head in ("none", "owing"):
+                _generated, results = self._probe(
+                    _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head=head),
+                    (0,), codegen_args=args)
+                control = results[0][2].get("v1")
+                if not census:
+                    self.assertEqual(control, _PROBE_SP + 0x40, results[0][1])
+                for form in ("subu", "subu-lui"):
+                    with self.subTest(form=form, head=head, census=census):
+                        generated, results = self._probe(
+                            _a_register_sp_write_above_the_entry_then_a_live_frame_tail(
+                                head=head, form=form), (0,), codegen_args=args)
+                        rc, output, fields = results[0]
+                        self.assertEqual(rc, 0, output)
+                        self.assertEqual(fields.get("v0"), 0x5B, output)
+                        self.assertEqual(fields.get("v1"), control, output)
+                        f = 0x1010 if head == "none" else 0x1018
+                        body = generated[generated.index(f"void f_{f:08x}(CpuState *s) {{"):]
+                        body = body[:body.index("\n}")]
+                        self.assertIn(
+                            "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {", body,
+                            "F checks its subu as it runs")
+
+        def stays(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP + 0x40
+
+        for name, form, census, mutation in (
+            # K1: a subu is an alloca whatever the walk knows of its register, as on main.
+            ("K1-a-known-negative-subu-is-an-alloca", "subu", False, {"codegen.py": (
+                "and regs.get(_KNOWN + rt(w), 0) & 0x80000000 != 0)", "and False)")}),
+            ("K1-a-known-negative-subu-is-an-alloca", "subu", True, {"codegen.py": (
+                "and regs.get(_KNOWN + rt(w), 0) & 0x80000000 != 0)", "and False)")}),
+            # K2: the walk skips a body whose only $sp write is a subu.
+            ("K2-the-walk-skips-a-subu-only-body", "subu", False, {"codegen.py": (
+                "            or _may_raise_sp_by_a_known_register(elf, insns)):",
+                "            or False):")}),
+            # K3: `addiu` gives no known value.
+            ("K3-addiu-gives-no-known-value", "subu", False, {"codegen.py": (
+                "known = (source + s16(w)) & 0xFFFFFFFF", "known = None")}),
+            # K4: `lui` gives no known value.
+            ("K4-lui-gives-no-known-value", "subu-lui", False, {"codegen.py": (
+                "known = (w & 0xFFFF) << 16", "known = None")}),
+            # K5: `ori` drops its source's known bits: t8 reads as 0xffa0, positive.
+            ("K5-ori-drops-its-source", "subu-lui", False, {"codegen.py": (
+                "known = source | (w & 0xFFFF)", "known = w & 0xFFFF")}),
+        ):
+            self._assert_mutant_fails(
+                f"{name}-census-{census}",
+                _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head="none", form=form),
+                (0,), mutation, stays, codegen_args=("--stack-census",) if census else ())
+
+    def test_an_alloca_by_a_register_the_walk_no_longer_knows_keeps_its_restore(self):
+        # #3858: t8 is -0x10, then `ori t8, a0, 0x10`, a value the walk does not know, then the
+        # alloca's `subu sp, sp, t8` (t8 = 0x10 at run time). Or t8 is -0x10 on one path and
+        # 0x10 on the other, which runs (review of #3873). The subu is an alloca, so F keeps
+        # its restore with and without the census, and nothing is checked.
+        for census in (False, True):
+            args = ("--stack-census",) if census else ()
+            for reach in ("j", "switch"):
+                for form in ("subu-stale", "subu-join"):
+                    with self.subTest(census=census, reach=reach, form=form):
+                        generated, results = self._probe(
+                            _an_alloca_by_register_then_its_frame_handed_on(
+                                reach=reach, form=form), (0,), codegen_args=args)
+                        rc, output, fields = results[0]
+                        self.assertEqual(rc, 0, output)
+                        self.assertEqual(fields.get("v0"), 0x57, output)
+                        self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                        body = generated[generated.index("void f_00001010(CpuState *s) {"):]
+                        body = body[:body.index("\n}")]
+                        self.assertNotIn("_sp_load", body, "the alloca is not checked")
+
+        def released(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP
+
+        # K8: the walk decides the subu by what it knows on its first visit, before the meet.
+        first_visit = {"codegen.py": (
+            "        before = fixed(1, addr, regs)",
+            "        fixed(1, addr, regs); before = regs")}
+        for census in (False, True):
+            self._assert_mutant_fails(
+                f"K8-a-subu-decided-before-the-meet-census-{census}",
+                _an_alloca_by_register_then_its_frame_handed_on(reach="j", form="subu-join"),
+                (0,), first_visit, released, codegen_args=("--stack-census",) if census else ())
+
+        # K6: a register keeps the value the walk knew after a word overwrites it.
+        stale = {"codegen.py": ("        regs.pop(_KNOWN + reg, None)\n", "")}
+        for census, reach in ((False, "j"), (True, "switch")):
+            self._assert_mutant_fails(
+                f"K6-an-overwritten-register-keeps-its-known-value-census-{census}",
+                _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="subu-stale"),
+                (0,), stale, released, codegen_args=("--stack-census",) if census else ())
+
+    def test_a_partial_alloca_free_by_a_known_negative_subu_keeps_the_restore(self):
+        # #3858, review of 0c2b9a2: F allocates 0x20 and frees 0x10 of it, by `subu sp, sp, t8`
+        # with t8 = -0x10 or by `addu sp, sp, t8` with t8 = 0x10, then hands its frame to P.
+        # The free stays in F's frame, so F keeps its restore whichever form, direct or
+        # computed, with and without the census. At 0c2b9a2 the census kept the subu's static
+        # verdict: F was unwrapped and its TAIL recorded no restore, so the subu form ended at
+        # P's write-back, _PROBE_SP - 0x30, where the addu form ended at _PROBE_SP.
+        for census in (False, True):
+            args = ("--stack-census",) if census else ()
+            for reach in ("j", "switch"):
+                for form in ("addu-free", "subu-free"):
+                    with self.subTest(census=census, reach=reach, form=form):
+                        _generated, results = self._probe(
+                            _an_alloca_by_register_then_its_frame_handed_on(
+                                reach=reach, form=form), (0,), codegen_args=args)
+                        rc, output, fields = results[0]
+                        self.assertEqual(rc, 0, output)
+                        self.assertEqual(fields.get("v0"), 0x57, output)
+                        self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+
+        def released(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP
+
+        # K7: a checked subu keeps the census's static verdict, as at 0c2b9a2.
+        static = {"codegen.py": (
+            "_adjusts_sp_by_register(read32(elf, a)) or _subtracts_from_sp(read32(elf, a))",
+            "_adjusts_sp_by_register(read32(elf, a))")}
+        for reach in ("j", "switch"):
+            self._assert_mutant_fails(
+                f"K7-a-checked-subu-keeps-the-census-static-verdict-{reach}",
+                _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="subu-free"),
+                (0,), static, released, codegen_args=("--stack-census",))
 
     def test_a_switch_after_an_owing_head_keeps_the_stack_it_loaded(self):
         # #1949's limit 2 (#1935): H owes its entry $sp and its record comes first in the
@@ -3959,6 +4217,140 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 or "AOT_RETURN_TARGET_MISMATCH" in r[0][1]
             ),
         )
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the shared runtime objects")
+class SharedRuntimeObjectTests(unittest.TestCase):
+    """#3932: the unmutated runtime units are compiled once per run and linked as objects. A
+    build must still compile every unit it mutates from its mutated copy, and each shared
+    object must be the one the build's own one-call compile would have produced."""
+
+    _MARK = '#include "guest_interp.h"'
+
+    def setUp(self) -> None:
+        # A fresh set of shared objects and a fresh command record for each test.
+        self.objects = _SharedObjects()
+        self.addCleanup(self.objects.cleanup)
+        patcher = mock.patch(f"{__name__}._SHARED_OBJECTS", self.objects)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        _GCC_COMMANDS.clear()
+
+    def build(self, work: Path, **kwargs: object) -> tuple[list[str], list[list[str]]]:
+        """The build's link command and the shared-object compiles it caused."""
+        start = len(_GCC_COMMANDS)
+        exe, output = _build_depth_probe(_linked_recursion(), work, **kwargs)  # type: ignore[arg-type]
+        self.assertIsNotNone(exe, output)
+        commands = _GCC_COMMANDS[start:]
+        return commands[-1], [command for command in commands[:-1] if "-c" in command]
+
+    def test_a_mutated_unit_is_compiled_from_its_mutated_copy(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            self.build(work)    # caches every unmutated unit, guest_interp.c included
+            mutated_dir = work / "mutated"
+            mutated_dir.mkdir()
+            link, objects = self.build(mutated_dir, mutate={
+                "guest_interp.c": (self._MARK, self._MARK + "\n/* #3932 mutated copy */"),
+            })
+            copy = str(mutated_dir / "guest_interp.c")
+            self.assertIn(copy, link, "the mutated copy was not compiled by the build that mutated it")
+            self.assertFalse([arg for arg in link if arg.endswith("guest_interp.o")],
+                             "a shared object stood in for the mutated guest_interp.c")
+            self.assertEqual(objects, [], "the second build compiled shared objects again")
+            for unit in _RUNTIME_UNITS - {GUEST_INTERP}:
+                self.assertNotIn(str(unit), link)
+                self.assertEqual(len([arg for arg in link if arg.endswith(f"{unit.stem}.o")]), 1, unit.name)
+
+    def test_each_shared_object_is_compiled_with_the_builds_own_flags(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            link, objects = self.build(work, codegen_args=("--stack-census",))
+            self.assertEqual(len(objects), len(_RUNTIME_UNITS))
+            compiled = set()
+            for command in objects:
+                self.assertEqual(command[-4:-2][0], "-c")
+                unit, obj = Path(command[-3]), Path(command[-1])
+                compiled.add(unit)
+                shared_flags = command[1:-4]
+                self.assertEqual(command[0], link[0])
+                build_flags = link[1:1 + len(shared_flags)]
+                self.assertEqual(len(shared_flags), len(build_flags))
+                for ours, theirs in zip(shared_flags, build_flags, strict=True):
+                    if theirs == str(work):
+                        # Only the scratch folder differs, and it holds the same generated header.
+                        self.assertEqual(Path(ours), obj.parent)
+                        self.assertEqual((obj.parent / _WORK_HEADER).read_bytes(),
+                                         (work / _WORK_HEADER).read_bytes())
+                    else:
+                        self.assertEqual(ours, theirs)
+                self.assertIn("-DSR_STACK_CENSUS_ENABLED", shared_flags)
+                self.assertIn(str(obj), link)
+            self.assertEqual(compiled, set(_RUNTIME_UNITS))
+            # The link keeps today's input order, each unit in its own place.
+            order = [Path(arg).stem for arg in link if arg.endswith((".c", ".o"))]
+            self.assertEqual(order[-8:], ["guest_interp", "perf", "sr_coro", "cpu_lle", "domain_mode",
+                                          "stale_code", "title_config", "vfpu_tables"])
+
+    def test_the_units_read_only_the_generated_header_from_the_build_folder(self) -> None:
+        """A shared object is keyed on sr_title_config.h alone; any other per-build input it
+        read (a generated or mutated file) would make it stale for the next build."""
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            link, _objects = self.build(work)
+            flags = [arg for arg in link[1:] if not arg.endswith((".c", ".o"))][:-3]
+            self.assertIn(str(work), flags)
+            seen: set[str] = set()
+            for unit in sorted(_RUNTIME_UNITS):
+                deps = subprocess.run([link[0], *flags, "-MM", str(unit)], cwd=ROOT,
+                                      capture_output=True, text=True)
+                self.assertEqual(deps.returncode, 0, deps.stderr)
+                inside = {Path(word).name for word in deps.stdout.replace("\\\n", " ").split()
+                          if word.startswith(str(work)) or word.startswith(work.as_posix())}
+                self.assertLessEqual(inside, {_WORK_HEADER}, f"{unit.name} reads {inside}")
+                seen |= inside
+            # The scan does see the build folder: title_config.c reads its generated header there.
+            self.assertEqual(seen, {_WORK_HEADER})
+
+    def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
+        def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+            Path(command[-1]).write_bytes(b"object")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
+            work = Path(tmp)
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            flags = ["-O0", "-I", str(work)]
+            first = self.objects.object_for(PERF, flags, work)
+            self.assertIsNotNone(first)
+            self.assertEqual(self.objects.object_for(PERF, list(flags), work), first)
+            other_work = work / "other"
+            other_work.mkdir()
+            (other_work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            self.assertEqual(self.objects.object_for(PERF, ["-O0", "-I", str(other_work)], other_work), first,
+                             "the scratch folder's own path must not split the cache")
+            self.assertEqual(gcc.call_count, 1)
+            self.assertNotEqual(self.objects.object_for(PERF, ["-O0", "-DX", "-I", str(work)], work), first)
+            (work / _WORK_HEADER).write_text("#define A 2\n", encoding="utf-8")
+            self.assertNotEqual(self.objects.object_for(PERF, flags, work), first)
+            copy = work / PERF.name
+            copy.write_bytes(PERF.read_bytes())
+            self.assertIsNone(self.objects.object_for(copy, flags, work),
+                              "a scratch copy is never served from the shared objects")
+            self.assertEqual(gcc.call_count, 3)
+
+    def test_the_objects_live_outside_the_checkout_and_are_removed(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            link, _objects = self.build(work)
+            shared = [Path(arg) for arg in link if arg.endswith(".o")]
+            self.assertTrue(shared)
+            for obj in shared:
+                self.assertFalse(obj.resolve().is_relative_to(ROOT.resolve()), obj)
+                self.assertFalse(obj.resolve().is_relative_to(work.resolve()), obj)
+            self.objects.cleanup()
+            self.assertFalse(any(obj.exists() for obj in shared))
 
 
 if __name__ == "__main__":

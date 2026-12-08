@@ -103,7 +103,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_ROWS_SPAN 0x10u
 #define FLOW_ID_ROWS_MORE FLOW_ID(0x000150u)       /* "and 3 more" under the rows */
 #define FLOW_ID_ITEMS FLOW_ID(0x000200u)           /* Remove: + 0x10 * part + item */
-#define FLOW_ID_ITEMS_SPAN 0x40u
+#define FLOW_ID_ITEMS_SPAN 0x50u                   /* parts 0-3: a row; part 4: an imported disc */
 #define FLOW_ID_TOTAL FLOW_ID(0x000070u)
 #define FLOW_ID_ACTIONS FLOW_ID(0x000080u)
 #define FLOW_ID_DETAILS FLOW_ID(0x000090u)

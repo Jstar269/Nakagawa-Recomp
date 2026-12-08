@@ -1234,6 +1234,10 @@ struct PlayerApp {
        renderer has no SDL_Window and must stay free of platform dialog calls,
        so it raises this and the event loop in main.c consumes it. */
     bool request_file_picker;
+    unsigned content_flow_serial;
+    PlayerStageImportLease *pending_content_import;
+    char pending_content_path[NK_MAX_PATH];
+    char content_import_notice[96];
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
@@ -1558,6 +1562,7 @@ typedef struct {
     uint64_t saves_bytes;
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
+    char imported_discs[2][NK_MAX_PATH];
     /* Another image in the library has this disc ID (a retail disc beside its
        fan translation) and uses the same folders and saves, so only the
        record goes and paths stays empty. */
@@ -1837,10 +1842,11 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
-/* The Library screen's one notice line into out: a failed automatic save backup before the
-   latest Play (save_backup_failed, #3405), the data folder notice, the library file's
-   notice, the drop summary, what the command line had that was ignored (cli_notice) and the
-   first move's kept copies (#2744), in that order, each one that is set, joined by a space.
+/* The Library screen's one notice line into out: the content import notice, a failed automatic
+   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
+   library file's notice, the drop summary, what the command line had that was ignored
+   (cli_notice) and the first move's kept copies (#2744), in that order, each one that is set,
+   joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out. */
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
@@ -2816,6 +2822,13 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 /* Setup Wizard API */
 void player_app_start_setup_wizard(PlayerApp *app);
 void player_app_wizard_next(PlayerApp *app);
+/* An async pick can complete only in the same flow that started it. */
+bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
+                                     WizardStep step, unsigned serial);
+bool player_app_content_import_matches(const PlayerApp *app, const char *path);
+void player_app_finish_content_import(PlayerApp *app, bool committed);
+void player_app_content_import_inspected(PlayerApp *app);
+void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);
@@ -2847,6 +2860,7 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,
@@ -3072,13 +3086,18 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * "<folder>-backup-<stamp>", so the move is a rename on the same disk and the
  * user can move it back. Logs stay: the player is writing to them.
  *
- * player_factory_reset_folders lists the folders that would move (at most
- * `cap`). player_app_factory_reset refuses while a game, a launch, a build or
- * a tool download runs; otherwise it renames each folder, and when one rename
+ * player_app_open_factory_reset opens the confirmation for separate config and
+ * data folders or a collocated, platform-selected legacy Linux folder. For a
+ * rooted layout (--user-data-root, portable mode, Android), both opening and
+ * executing report FACTORY_RESET_UNVERIFIED_ROOT before moving anything (#3742).
+ * player_app_factory_reset_folders lists the folders that would move (at most
+ * `cap`). player_app_factory_reset refuses while
+ * a game, a launch, a build or a tool download runs. When one rename
  * fails it moves the earlier ones back and raises FACTORY_RESET_FAILED naming
  * the folder. On success it sets factory_reset_done and should_quit. `stamp`
  * is the backup suffix (YYYYMMDD-HHMMSS). */
 #define PLAYER_FACTORY_RESET_FOLDERS 5
+void player_app_open_factory_reset(PlayerApp *app);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
