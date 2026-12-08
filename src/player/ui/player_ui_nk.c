@@ -333,6 +333,12 @@ struct PlayerUiNk {
     char steam_blocked[640];
     char steam_status[NK_MAX_PATH + 400];
     PlayerUiNoteKind steam_status_kind;
+    /* Build for Android (#3956): the title the dialog is for and the focus to give next
+       frame. What it shows comes from app->android_export each frame. */
+    int android_index;
+    char android_disc[NK_MAX_DISC_ID_LEN];
+    NkUiId android_focus;
+    PlayerAndroidExportState android_shown;  /* the state drawn last frame */
     /* STOP GAME asks first: the title page the question was asked from. */
     int stop_index;
     char stop_disc[NK_MAX_DISC_ID_LEN];
@@ -2889,6 +2895,62 @@ static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
     }
 }
 
+/* Build for Android (#3956): what the dialog shows for this game now. A build for another
+   game, or one that ended for another game, shows as nothing built yet. */
+static PlayerUiAndroidStage player_ui_android_stage(const PlayerApp *app, const char *disc_id) {
+    const PlayerAndroidExport *export_state = &app->android_export;
+    if (strcmp(export_state->disc_id, disc_id) != 0) return PLAYER_UI_ANDROID_CHOOSE;
+    switch (export_state->state) {
+    case PLAYER_ANDROID_EXPORT_BUILDING:
+        return player_app_build_session_is_android_export(app) &&
+               app->build_session.is_building ? PLAYER_UI_ANDROID_BUILDING
+                                              : PLAYER_UI_ANDROID_CHOOSE;
+    case PLAYER_ANDROID_EXPORT_READY: return PLAYER_UI_ANDROID_READY;
+    case PLAYER_ANDROID_EXPORT_FAILED: return PLAYER_UI_ANDROID_FAILED;
+    case PLAYER_ANDROID_EXPORT_NDK_MISSING: return PLAYER_UI_ANDROID_NDK_MISSING;
+    case PLAYER_ANDROID_EXPORT_IDLE:
+    default: return PLAYER_UI_ANDROID_CHOOSE;
+    }
+}
+
+static void player_ui_open_android(PlayerUiNk *player, const PlayerApp *app, int index) {
+    player->android_index = index;
+    (void)snprintf(player->android_disc, sizeof(player->android_disc), "%s",
+                   app->games[index].disc_id);
+    player->android_shown = (PlayerAndroidExportState)-1;
+    player->android_focus = app->android_export.apk_path[0] ? PLAYER_UI_ID_ANDROID_BUILD
+                                                            : PLAYER_UI_ID_ANDROID_CHOOSE;
+}
+
+/* One Build for Android control. Back from the NDK screen is handled by the route. */
+static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op) {
+    PlayerAndroidExport *export_state = &app->android_export;
+    switch ((PlayerUiAndroidOp)op) {
+    case PLAYER_UI_ANDROID_OP_CHOOSE_APK:
+        if (!app->build_session.is_building) export_state->request_apk_picker = true;
+        break;
+    case PLAYER_UI_ANDROID_OP_BUILD:
+    case PLAYER_UI_ANDROID_OP_CHECK_AGAIN:
+        if (player_app_start_android_export(app, index)) {
+            player->android_focus = PLAYER_UI_ID_ANDROID_BACK;
+        }
+        break;
+    case PLAYER_UI_ANDROID_OP_STOP:
+        if (player_app_build_session_is_android_export(app) && app->build_session.is_building) {
+            player_app_cancel_package_build(app);
+        }
+        break;
+    case PLAYER_UI_ANDROID_OP_OPEN_FOLDER:
+        if (export_state->folder[0]) {
+            (void)player_app_request_open_folder(app, export_state->folder);
+        }
+        break;
+    case PLAYER_UI_ANDROID_OP_NONE:
+    default:
+        break;
+    }
+}
+
 static void player_ui_open_saves(PlayerUiNk *player, const PlayerApp *app, int index) {
     player->saves_index = index;
     (void)snprintf(player->saves_disc, sizeof(player->saves_disc), "%s",
@@ -4066,10 +4128,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     } else if (running) {
         out->package_state = PLAYER_UI_PACKAGE_RUNNING;
     } else if (app->build_session.is_building &&
+               !player_app_build_session_is_android_export(app) &&
                strcmp(app->build_session.disc_id, game->disc_id) == 0 &&
                strcmp(app->build_session.enhancement_package_id,
                       game->enhancement_package_id) == 0) {
-        /* A build of the other variant is not this package's build. */
+        /* A build of the other variant, or for Android, is not this package's build. */
         out->package_state = PLAYER_UI_PACKAGE_BUILDING;
     } else if (package_ready) {
         out->package_state = PLAYER_UI_PACKAGE_READY;
@@ -4201,6 +4264,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        disc ID scan (player_ui_fill_title_page): the library fills every title
        each frame. */
     out->can_add_to_steam = false;
+    out->can_build_for_android = false;
     {
         const PlayerTitleEnhancement *enhancement = &app->title_enhancements[index];
         bool saved = player_app_title_60hz_saved(app, game->disc_id);
@@ -5268,6 +5332,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->titles[index].can_add_to_steam =
                     player_app_launch_title_value(app, index, value, sizeof(value));
             }
+            player->titles[index].can_build_for_android =
+                player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
@@ -5463,6 +5529,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player_ui_open_steam(player, app, index);
                     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
                     (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_STEAM);
+                }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_BUILD_FOR_ANDROID) {
+                if (player->titles[index].can_build_for_android) {
+                    player_ui_open_android(player, app, index);
+                    nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+                    (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ANDROID);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_REMOVE_TITLE) {
@@ -5683,6 +5756,76 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_STEAM) {
                 player_ui_steam_op(player, (unsigned)action.primary);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            }
+        }
+    } else if (route == PLAYER_UI_ROUTE_ANDROID) {
+        int index = player->android_index;
+        /* The dialog closes if its title left the library. */
+        if (index < 0 || index >= app->game_count ||
+            strcmp(app->games[index].disc_id, player->android_disc) != 0) {
+            (void)nk_ui_router_pop(player->router);
+        } else {
+            PlayerAndroidExport *export_state = &app->android_export;
+            const PackageBuildSession *build = &app->build_session;
+            PlayerUiAndroidModel model;
+            const char *apk_name = export_state->apk_path;
+            memset(&model, 0, sizeof(model));
+            model.title = app->games[index].title_name;
+            model.title_index = (size_t)index;
+            model.stage = player_ui_android_stage(app, player->android_disc);
+            /* Focus follows what changed: a new APK goes to Build, a finished build to its
+               card or the next step. */
+            if (export_state->apk_pick_ready) {
+                export_state->apk_pick_ready = false;
+                player->android_focus = PLAYER_UI_ID_ANDROID_BUILD;
+            }
+            if (export_state->state != player->android_shown) {
+                if ((int)player->android_shown >= 0 &&
+                    strcmp(export_state->disc_id, player->android_disc) == 0) {
+                    if (export_state->state == PLAYER_ANDROID_EXPORT_READY) {
+                        player->android_focus = PLAYER_UI_ID_ANDROID_OPEN_FOLDER;
+                    } else if (export_state->state == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
+                        player->android_focus = PLAYER_UI_ID_ANDROID_CHECK_AGAIN;
+                    } else if (export_state->state == PLAYER_ANDROID_EXPORT_FAILED ||
+                               export_state->state == PLAYER_ANDROID_EXPORT_IDLE) {
+                        player->android_focus = PLAYER_UI_ID_ANDROID_BUILD;
+                    }
+                }
+                player->android_shown = export_state->state;
+            }
+            if (player->android_focus != 0u) {
+                nk_ui_focus(player->ui, player->android_focus);
+                player->android_focus = 0u;
+            }
+            for (const char *p = export_state->apk_path; *p != '\0'; ++p) {
+                if (*p == '/' || *p == '\\') apk_name = p + 1;
+            }
+            model.apk_name = apk_name[0] != '\0' ? apk_name : NULL;
+            if (model.stage == PLAYER_UI_ANDROID_BUILDING) {
+                model.progress = build->current_message[0] ? build->current_message
+                                                           : build->current_stage_name;
+                model.parts_done = build->parts_completed;
+                model.parts_total = build->parts_total;
+            } else if (build->is_building) {
+                /* One build at a time: the PC build, or Android's for another game. */
+                model.blocked = NK_UI_STR(REMOVE_ANDROID_BUSY);
+            }
+            model.folder = export_state->folder;
+            model.problem = export_state->failure_message;
+            model.log_path = export_state->log_file_path;
+            model.logical_width = scale.logical_w;
+            model.logical_height = scale.logical_h;
+            action = player_ui_screen_android(player->ui, &model);
+            if (action.kind == PLAYER_UI_ACTION_BACK) {
+                /* The NDK screen is shown again only by the next build that needs it. */
+                if (model.stage == PLAYER_UI_ANDROID_NDK_MISSING) {
+                    export_state->state = PLAYER_ANDROID_EXPORT_IDLE;
+                }
+                (void)nk_ui_router_pop(player->router);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_ANDROID) {
+                player_ui_android_op(player, app, index, (unsigned)action.primary);
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }

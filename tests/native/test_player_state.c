@@ -5753,6 +5753,112 @@ static void test_build_outcome_is_shown_once_per_session(void) {
     printf("[PLAYER_STATE_TEST] build failure and cancel are shown once per session PASS\n");
 }
 
+/* #3956: a build for Android ends in the Build for Android dialog's state, never in the PC
+   build's card, error screen or package status: written gives the export's folder, a
+   refusal nk_cli.py named gives its code and words (the NDK screen for the NDK's two), and a
+   stop gives nothing built. Each ending is recorded once. */
+static void test_android_export_outcome(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    const char *rest = NULL;
+    char expected[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    assert(app != NULL);
+
+    assert(player_android_export_code("ANDROID_NDK_MISSING: no NDK here", &rest) != NULL);
+    assert(strcmp(player_android_export_code("ANDROID_NDK_MISSING: no NDK here", &rest),
+                  "ANDROID_NDK_MISSING") == 0);
+    assert(strcmp(rest, "no NDK here") == 0);
+    assert(player_android_export_code("ANDROID_APK_UNUSABLE:x", &rest) != NULL &&
+           strcmp(rest, "x") == 0);
+    /* A code only at the start, and only a whole one before its colon. */
+    assert(player_android_export_code("Build failed: ANDROID_NDK_MISSING: no", &rest) == NULL);
+    assert(strcmp(rest, "Build failed: ANDROID_NDK_MISSING: no") == 0);
+    assert(player_android_export_code("ANDROID_NDK_MISSINGX: no", NULL) == NULL);
+    assert(player_android_export_code("ANDROID_NDK_MISSING no", NULL) == NULL);
+    assert(player_android_export_code(NULL, &rest) == NULL && strcmp(rest, "") == 0);
+
+    snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", "synthetic-root");
+    snprintf(expected, sizeof(expected), "synthetic-root%cexports%candroid%cULUS99998", sep,
+             sep, sep);
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    /* Written: the export's folder, and nothing for the PC build's outcome. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
+    app->build_session.is_complete = true;
+    assert(player_app_build_session_is_android_export(app));
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+    assert(strcmp(app->android_export.folder, expected) == 0);
+    assert(strcmp(app->android_export.disc_id, "ULUS99998") == 0);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    for (int frame = 0; frame < 3; frame++) assert(!player_app_apply_android_export_outcome(app));
+
+    /* The NDK's refusal opens the NDK screen. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_boundary, sizeof(app->build_session.failure_boundary),
+             "%s", "ANDROID_NDK_UNUSABLE: the NDK's clang did not run");
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_NDK_MISSING);
+    assert(strcmp(app->android_export.failure_code, "ANDROID_NDK_UNUSABLE") == 0);
+    assert(app->android_export.folder[0] == '\0');
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+
+    /* Another refusal is a failure in its own words. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_boundary, sizeof(app->build_session.failure_boundary),
+             "%s", "ANDROID_APK_UNUSABLE: the APK has no libSDL3.so for arm64-v8a");
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_FAILED);
+    assert(strcmp(app->android_export.failure_code, "ANDROID_APK_UNUSABLE") == 0);
+    assert(strcmp(app->android_export.failure_message,
+                  "the APK has no libSDL3.so for arm64-v8a") == 0);
+
+    /* A failure with no code keeps the build's words; one with no words says it stopped. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_failed = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_FAILED);
+    assert(app->android_export.failure_code[0] == '\0');
+    assert(strcmp(app->android_export.failure_message, "The build for Android stopped.") == 0);
+
+    /* Stop build: nothing built, nothing to report. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_cancelled = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+
+    /* A PC build is not an export, and its outcome is the PC build's as before. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "PC fixture");
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_boundary, sizeof(app->build_session.failure_boundary),
+             "%s", "Synthetic compile failure.");
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    assert(!player_app_build_session_is_android_export(app));
+    assert(!player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+
+    free(app);
+    printf("[PLAYER_STATE_TEST] a build for Android ends in its own dialog, once PASS\n");
+}
+
 /* Set when test_package_build_lifecycle skips its package rebuild steps (Android only). */
 static bool s_package_rebuild_skipped = false;
 
@@ -19150,6 +19256,7 @@ int main(int argc, char **argv) {
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_package_import_validates_before_publish();
     test_build_outcome_is_shown_once_per_session();
+    test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();
     test_license_folder_request();

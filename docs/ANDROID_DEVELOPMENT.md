@@ -238,6 +238,14 @@ the two folders above and nothing else: copy both into `files/package-import/`. 
 package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
 
+The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
+a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the
+dialog, never in the PC build's card or the PC package's status, and logs to
+`logs/build_<disc-id>_android.log`. When it is written, a card gives the export's folder, how to
+copy it to the phone and **Open folder**. A missing or unusable NDK opens one screen that names
+the NDK version and how to install it, with **Check again**; any other refusal shows its words
+and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)).
+
 - **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
   and section header tables and the bytes of every segment and section lie inside the file) and

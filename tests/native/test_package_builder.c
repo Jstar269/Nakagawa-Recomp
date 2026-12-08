@@ -2017,7 +2017,8 @@ static void test_prereq_package_record_required(void) {
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
  * package_builder_start in place of Python with argv[1] "--build-speed-probe" in place of
- * nk_cli.py. It writes the --build-speed it was given to <progress file>.speed and
+ * nk_cli.py. It writes the arguments nk_cli.py would get, one a line, to
+ * <progress file>.args, and the --build-speed it was given to <progress file>.speed, and
  * stays, that file still open, until <progress file>.release appears, so the parent can
  * read the priority it runs at. The file is complete only once the child exits, so the
  * parent reads it after that, never while the child runs. */
@@ -2029,9 +2030,19 @@ static int run_build_speed_probe(int argc, char *argv[]) {
         if (strcmp(argv[i], "--progress-json") == 0) progress = argv[i + 1];
     }
     if (!speed || !progress) return 2;
-    char path[NK_MAX_PATH];
-    snprintf(path, sizeof(path), "%s.speed", progress);
+    char path[NK_MAX_PATH + 16];
+    snprintf(path, sizeof(path), "%s.args", progress);
     FILE *f = fopen(path, "wb");
+    if (!f) return 3;
+    for (int i = 2; i < argc; ++i) {
+        if (fputs(argv[i], f) == EOF || fputc('\n', f) == EOF) {
+            fclose(f);
+            return 4;
+        }
+    }
+    if (fclose(f) != 0) return 4;
+    snprintf(path, sizeof(path), "%s.speed", progress);
+    f = fopen(path, "wb");
     if (!f) return 3;
     if (fputs(speed, f) == EOF) {
         fclose(f);
@@ -2331,7 +2342,95 @@ static void test_build_speed_reaches_the_child(void) {
         nk_remove_utf8(path);
         snprintf(path, sizeof(path), "%s.release", session.progress_file_path);
         nk_remove_utf8(path);
+        snprintf(path, sizeof(path), "%s.args", session.progress_file_path);
+        nk_remove_utf8(path);
     }
+}
+
+/* Runs one build of `session` with the probe child and puts the arguments nk_cli.py got,
+   one a line, in args. */
+static void run_probe_build(PackageBuildSession *session, const char *self,
+                            const char *user_data_root, const char *log_dir,
+                            char *args, size_t args_size) {
+    char path[NK_MAX_PATH + 16];
+    assert(package_builder_start(session, self, "--build-speed-probe", user_data_root,
+                                 log_dir) == NK_OK);
+    snprintf(path, sizeof(path), "%s.release", session->progress_file_path);
+    {
+        FILE *f = fopen(path, "wb");
+        assert(f != NULL);
+        fclose(f);
+    }
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+    assert(session->exit_code == 0);
+    snprintf(path, sizeof(path), "%s.args", session->progress_file_path);
+    {
+        FILE *f = fopen(path, "rb");
+        assert(f != NULL);
+        size_t n = fread(args, 1, args_size - 1u, f);
+        args[n] = '\0';
+        fclose(f);
+    }
+    static const char *const suffixes[] = {"", ".speed", ".release", ".args"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        snprintf(path, sizeof(path), "%s%s", session->progress_file_path, suffixes[i]);
+        nk_remove_utf8(path);
+    }
+}
+
+/* Build for Android (#3956): a session that names the Nakagawa APK runs nk_cli.py with
+ * --target android --android-apk <apk>, asks for no enhancement package even when the entry
+ * has one, and logs to its own build_<disc>_android.log. A PC build's command line is the one
+ * it was before, argument for argument. Failing before: the session had no APK to name, and
+ * the command line carried --experimental-60hz and no target. */
+static void test_android_export_reaches_the_child(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a build for Android names its target and APK\n");
+    char self[NK_MAX_PATH];
+    char log_dir[NK_MAX_PATH];
+    char user_data_root[NK_MAX_PATH];
+    char apk[NK_MAX_PATH];
+    char args[4096];
+    char expected[4096];
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    assert(s_self_executable && s_self_executable[0]);
+    assert(nk_platform_absolute_path(s_self_executable, self, sizeof(self)));
+    assert(root && root[0]);
+    snprintf(log_dir, sizeof(log_dir), "%s%candroid-export-logs", root, sep);
+    snprintf(user_data_root, sizeof(user_data_root), "%s%candroid-export-data", root, sep);
+    snprintf(apk, sizeof(apk), "%s%cSynthetic Nakagawa%cnakagawa-android-arm64.apk", root,
+             sep, sep);
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+    snprintf(expected, sizeof(expected),
+             "build-package\nTEST80008\n--build-speed\nbalanced\n--progress-json\n"
+             "%s%cbuild_TEST80008_progress.jsonl\n--log-file\n%s%cbuild_TEST80008.log\n"
+             "--user-data-root\n%s\n",
+             log_dir, sep, log_dir, sep, user_data_root);
+    assert(strcmp(args, expected) == 0);
+
+    package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s",
+             "test80008-60hz");
+    snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s", apk);
+    run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+    snprintf(expected, sizeof(expected),
+             "build-package\nTEST80008\n--build-speed\nbalanced\n--progress-json\n"
+             "%s%cbuild_TEST80008_android_progress.jsonl\n--log-file\n"
+             "%s%cbuild_TEST80008_android.log\n--user-data-root\n%s\n"
+             "--target\nandroid\n--android-apk\n%s\n",
+             log_dir, sep, log_dir, sep, user_data_root, apk);
+    assert(strcmp(args, expected) == 0);
+    assert(strstr(args, "--experimental-60hz") == NULL && strstr(args, "--ace-cull") == NULL);
 }
 
 static bool session_output_has(const PackageBuildSession *session, const char *needle) {
@@ -2647,6 +2746,7 @@ int main(int argc, char *argv[]) {
     test_bootstrap_start_refuses_a_running_worker();
 #endif
     test_build_speed_reaches_the_child();
+    test_android_export_reaches_the_child();
     test_output_line_circular_buffer();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
