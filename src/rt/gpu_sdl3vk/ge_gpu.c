@@ -2723,10 +2723,38 @@ static int snap_rect_overlap(const SnapRect *a, const SnapRect *b) {
     return a->x0 < b->x1 && b->x0 < a->x1 && a->y0 < b->y1 && b->y0 < a->y1;
 }
 
-/* Guest-pixel box holding every fragment of a batch: its vertices' extent widened by a pixel
- * on each side, clipped to the batch scissor and the framebuffer. Vertices are guest pixels
- * (psp.vert maps x/256 - 1, y/136 - 1), and a device fragment at render scale s lies in guest
- * pixel floor(device / s), which the widened box contains. */
+/* The guest pixels [*g0, *g1) of one axis that can hold a fragment of a primitive whose vertices
+ * span [lo, hi] guest pixels, within [lim0, lim1). Vertices are guest pixels (psp.vert maps
+ * x/256 - 1, y/136 - 1, onto a viewport of the image's device pixels), every primitive is a
+ * triangle, and Vulkan covers a device pixel d only when its centre d + 0.5 lies inside the
+ * triangle, so inside [lo x s, hi x s] at render scale s. Device pixel d lies in guest pixel
+ * floor(d / s). The bound takes both edges as covered and widens them by 1/16 of a device pixel
+ * for the rasteriser's vertex snapping (4 sub-pixel bits at the least) and float rounding,
+ * which never reaches a further pixel centre. No wider: a write-back writes this box, and a
+ * pixel of margin past the draw would carry this image's copy of another target's pixels
+ * (#3969). */
+static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1) {
+    const double s = (double)s_scale, eps = 1.0 / 16.0;
+    /* Clamp in double before converting: a guard-band vertex may lie far outside int range. */
+    const double m0 = (double)lim0 - 1.0, m1 = (double)lim1 + 1.0;
+    double a = (double)lo, z = (double)hi;
+    if (!(a >= m0)) a = m0;                /* NaN too */
+    if (a > m1) a = m1;
+    if (!(z <= m1)) z = m1;
+    if (z < m0) z = m0;
+    const double d0 = ceil(a * s - 0.5 - eps), d1 = floor(z * s - 0.5 + eps);
+    int x0 = (int)floor(d0 / s), x1 = (int)floor(d1 / s) + 1;
+    if (d1 < d0) x1 = x0;                  /* no pixel centre inside: nothing drawn */
+    if (x0 < lim0) x0 = lim0;
+    if (x0 > lim1) x0 = lim1;
+    if (x1 > lim1) x1 = lim1;
+    if (x1 < x0) x1 = x0;
+    *g0 = x0;
+    *g1 = x1;
+}
+
+/* Guest-pixel box holding every fragment of a batch (verts_span), clipped to the batch scissor
+ * and the framebuffer. */
 static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
     SnapRect r = k_snap_rect_empty;
     if (!count) return r;
@@ -2743,13 +2771,10 @@ static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
     if (sy0 < 0) sy0 = 0;
     if (sx1 > FB_W) sx1 = FB_W;
     if (sy1 > FB_H) sy1 = FB_H;
-    /* Clamp in float before converting: a guard-band vertex may lie far outside int range. */
-    float fx0 = floorf(x0) - 1.0f, fy0 = floorf(y0) - 1.0f;
-    float fx1 = ceilf(x1) + 2.0f, fy1 = ceilf(y1) + 2.0f;
-    r.x0 = fx0 <= (float)sx0 ? sx0 : (fx0 >= (float)sx1 ? sx1 : (int)fx0);
-    r.y0 = fy0 <= (float)sy0 ? sy0 : (fy0 >= (float)sy1 ? sy1 : (int)fy0);
-    r.x1 = fx1 >= (float)sx1 ? sx1 : (fx1 <= (float)sx0 ? sx0 : (int)fx1);
-    r.y1 = fy1 >= (float)sy1 ? sy1 : (fy1 <= (float)sy0 ? sy0 : (int)fy1);
+    if (sx1 < sx0) sx1 = sx0;
+    if (sy1 < sy0) sy1 = sy0;
+    verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
+    verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
     return r;
 }
 

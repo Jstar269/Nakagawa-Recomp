@@ -20170,6 +20170,53 @@ static int coherence_run_tile_present_commit(void) {
     return 1;
 }
 
+/* tile-box-margin (#3969): a write-back covers the target's drawn box, and that box holds the
+ * draw's pixels and no more. Tile B starts 128 pixels into tile A's 512-pixel rows. A draws at x
+ * 10..17 and the guest reads it (A is written back and clean); B draws at its x 1..8 and the
+ * guest reads it (B is written back: A's columns 129..136 now hold B's colour in guest VRAM, not
+ * in A's image); then A draws at x 120..127, with a scissor past 130, and the guest reads it.
+ * The guest then reads A's x 120 and 127 (the draw's edge pixels reach guest VRAM) and B's
+ * column 1 (A's x 129) again. Failing before: verts_rect widened A's box to x 130, and A's
+ * write-back put its seeded copy over B's columns 0 and 1. */
+static int coherence_run_tile_box_margin(void) {
+    const char *name = "tile-box-margin";
+    static const uint32_t fbas[2] = { 0x158000u, 0x158200u };
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const uint32_t a0 = tch_colour(0, 0), b0 = tch_colour(1, 0), a1 = tch_colour(0, 1);
+    const uint32_t at_a = 0x04000000u | (fbas[0] + (14u * 512u + 14u) * 4u);
+    const uint32_t at_a2 = 0x04000000u | (fbas[0] + (14u * 512u + 120u) * 4u);
+    const uint32_t at_a3 = 0x04000000u | (fbas[0] + (14u * 512u + 127u) * 4u);
+    const uint32_t at_b = 0x04000000u | (fbas[1] + (14u * 512u + 1u) * 4u);
+    int ok = tch_draw(fbas[0], 200, 126, 10, 10, a0, ~0u) && submit_pending();
+    const uint32_t r_a = ok ? MEM_R32(at_a) : 0u;
+    ok = ok && tch_draw(fbas[1], 126, 126, 1, 10, b0, ~0u) && submit_pending();
+    const uint32_t r_b = ok ? MEM_R32(at_b) : 0u;
+    ok = ok && tch_draw(fbas[0], 200, 126, 120, 10, a1, ~0u) && submit_pending();
+    Target *ta = ok ? target_find_by_fba(fbas[0]) : NULL;
+    const int box_x1 = ta ? ta->draw_x1 : -1;
+    const uint32_t r_a2 = ok ? MEM_R32(at_a2) : 0u;
+    const uint32_t r_a3 = ok ? MEM_R32(at_a3) : 0u;
+    const uint32_t r_b2 = ok ? MEM_R32(at_b) : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || r_a != a0 || r_b != b0 || r_a2 != a1 || r_a3 != a1 || r_b2 != b0 || box_x1 != 128) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, A 0x%08x (want 0x%08x), B 0x%08x (want 0x%08x), "
+                "A again at x 120 0x%08x and x 127 0x%08x (want 0x%08x), B again 0x%08x (want 0x%08x)%s\n", name, ok,
+                r_a, a0, r_b, b0, r_a2, r_a3, a1, r_b2, b0,
+                r_b2 == 0u ? " -- A's write-back put its seeded copy over B's column 1"
+                           : (r_a3 != a1 ? " -- A's box stopped short of its draw" : ""));
+        fprintf(stderr, "gpu coherence selftest [%s]: A's drawn box ended at x %d (want 128)\n", name, box_x1);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s A's box ended at x %d with its draw; its write-back reached x 120 and "
+           "127 and kept the tile beside it\n", name, box_x1);
+    return 1;
+}
+
 static int coherence_run_depth_view_dirty(void) {
     const char *name = "depth-view-dirty";
     const uint32_t zba = 0x00100000u;
@@ -20381,6 +20428,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
         if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
+        if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
@@ -20463,6 +20511,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
     if (!coherence_run_tile_chain_evict()) ok = 0;
+    if (!coherence_run_tile_box_margin()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
