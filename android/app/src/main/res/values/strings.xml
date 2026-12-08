@@ -2,7 +2,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
 <resources>
-    <string name="app_name">Nakagawa</string>
+    <!-- The application's name, which Settings > Apps and the package installer show (owner
+         decision 2026-12-08). The launcher shows the shorter launcher_label under the icon. -->
+    <string name="app_name">Nakagawa Recomp</string>
+    <string name="launcher_label">Nakagawa</string>
     <!-- The application's description (android:description), longer than its label. -->
     <string name="app_description">Plays PSP games you own as native programs, recompiled ahead of time from the game\'s code. You bring your own game; the app contains no game data. Experimental on Android.</string>
     <!-- LauncherActivity, while the on-device toolchain is unpacked on the first start. -->

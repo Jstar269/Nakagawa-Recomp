@@ -1054,6 +1054,28 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         for name, text in strings.items():
             self.assertNotRegex(text, r"(?i)\b(sony|playstation)\b", name)
 
+    def test_settings_name_the_app_in_full_and_the_launcher_shortly(self) -> None:
+        """Owner decision 2026-12-08: Settings > Apps and the package installer, which read the
+        application's label, say "Nakagawa Recomp"; the launcher, which reads the launcher
+        activity's label, keeps "Nakagawa" under the icon."""
+        strings = self._strings()
+
+        def label(element: Any) -> str:
+            reference = element.get(f"{ANDROID_NS}label")
+            self.assertIsNotNone(reference)
+            match = re.fullmatch(r"@string/([a-z0-9_]+)", reference)
+            self.assertIsNotNone(match, reference)
+            assert match is not None
+            return strings[match.group(1)]
+
+        application = self._application()
+        self.assertEqual(label(application), "Nakagawa Recomp")
+        launchers = [activity for activity in application.findall("activity")
+                     if any(category.get(f"{ANDROID_NS}name") == "android.intent.category.LAUNCHER"
+                            for category in activity.iter("category"))]
+        self.assertEqual(len(launchers), 1)
+        self.assertEqual(label(launchers[0]), "Nakagawa")
+
     def test_uninstall_offers_to_keep_the_users_data_and_nothing_is_backed_up(self) -> None:
         application = self._application()
         self.assertEqual(application.get(f"{ANDROID_NS}hasFragileUserData"), "true")
