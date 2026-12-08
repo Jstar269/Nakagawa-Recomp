@@ -130,21 +130,23 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
 
 /* sceKernelAllocPartitionMemory(partition, name, type, size, addr): the 5th
  * argument arrives in t0 (r8) under MIPS EABI (see stack_arg), not at sp+16.
- * Type dispatch today:
- *   0 Low        -> alloc_block first-fit/bump (the PSP_SMEM_Low contract).
- *   1 High       -> NOT implemented top-down: falls through to the Low path
- *                   and allocates bottom-up exactly like type 0. This fake is
- *                   pre-existing behaviour, documented here, and unchanged by
- *                   the fixed-address work (no live reservation can sit above
- *                   s_heap, so leaving High as Low cannot hand out reserved
- *                   space; see sr_alloc_block_at).
+ * Type dispatch, measured on a PSP-3000 6.61 in partition 2 by PSP-KERNEL-PARTITION-001
+ * (docs/HARDWARE_ORACLE.md, 2026-12-08):
+ *   0 Low        -> alloc_block first-fit/bump: bottom-up and packed, a gap below a later block
+ *                   reused; the 5th argument is ignored.
+ *   1 High       -> alloc_block_high: top-down and packed, the end of the highest free range
+ *                   that holds the size rounded up to 256 bytes (two 0x100 blocks 0x100 apart, the
+ *                   second below; 0x101 takes 0x200); the 5th argument is ignored.
  *   2 Addr       -> sr_alloc_block_at: reserve exactly [addr, addr+size), fail
  *                   with the 0xFFFFFFFFu sentinel when overlapped/out of range
  *                   (the exact firmware error for this case is UNMEASURED, so
  *                   the existing allocator sentinel is propagated exactly as
  *                   the current OOM path already does).
- *   3 LowAligned / 4 HighAligned -> fall through to the Low path, ignoring the
- *                   alignment argument (pre-existing behaviour, unchanged).
+ *   3 LowAligned -> alloc_block_low_aligned: the lowest free address rounded up to the alignment
+ *                   (the 5th argument).
+ *   4 HighAligned -> alloc_block_high_aligned: (top - size) rounded down to the alignment.
+ *   For 3 and 4 an alignment of 0 or one that is not a power of two (measured: 0, 3, 0x60) is
+ *   ILLEGAL_ALIGNMENT_SIZE (0x800200E4), and 0x1000000 is accepted.
  * Partitions (pspautotests tests/sysmem/partition.expected at f573fe8c, recorded on a PSP): 2,
  * 5 and 6 allocate; 1, 3 and 4 answer ILLEGAL_PARTITION (0x800200D6) and every other number
  * ILLEGAL_ARGUMENT (0x800200D2), and a type past 4 ILLEGAL_MEMBLOCKTYPE. Partition 5 is the
@@ -174,9 +176,14 @@ static uint32_t h_AllocPartitionMemory(CpuState *s) {
      * records it for sceKernelAllocMemoryBlock, which uOFW forwards to this call on partition 2,
      * and the volatile partition answers the same. */
     if (size == 0u || size > UINT32_MAX - 0xffu) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
-    uint32_t uid = (type == 2u)
-        ? sr_alloc_block_at(stack_arg(s, 0), size, name)
-        : alloc_block(size);
+    const uint32_t arg = stack_arg(s, 0);
+    if ((type == 3u || type == 4u) && (arg == 0u || (arg & (arg - 1u)) != 0u))
+        return HLE_KERNEL_ERROR_ILLEGAL_ALIGNMENT_SIZE;   /* PSP-KERNEL-PARTITION-001 */
+    uint32_t uid = type == 2u ? sr_alloc_block_at(arg, size, name)
+                 : type == 1u ? alloc_block_high(size)
+                 : type == 3u ? alloc_block_low_aligned(size, arg)
+                 : type == 4u ? alloc_block_high_aligned(size, arg)
+                 : alloc_block(size);
     if (pool_trace_on())
         fprintf(stderr, "sceKernelAllocPartitionMemory: uid=0x%x addr=0x%08x (heap_bump_now=0x%08x)\n",
                 uid, sr_last_alloc_addr, s_heap);

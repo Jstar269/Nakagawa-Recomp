@@ -755,16 +755,22 @@ static int partition_high_block_overlaps(uint32_t base, uint32_t end) {
     return 0;
 }
 
-static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out) {
-    if (!base_out || size == 0u || (size & 0xFFu) != 0u) return 0;
+/* `align` is a power of two of at least 0x100: the block's low address is rounded down to it
+ * (HighAligned, PSP-KERNEL-PARTITION-001); 0x100 places it as every other High block. */
+static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t *base_out) {
+    if (!base_out || size == 0u || (size & 0xFFu) != 0u || align < 0x100u ||
+        (align & (align - 1u)) != 0u)
+        return 0;
     for (int i = s_nfree_blocks - 1; i >= 0; i--) {
         const uint32_t f_addr = s_free_blocks[i].addr;
         const uint32_t f_end = f_addr + s_free_blocks[i].size;
         /* A free block can end unaligned after a fixed block (sr_alloc_block_at keeps its exact
          * bounds); the request sits 256-aligned like every other partition block. */
-        const uint32_t end = f_end & ~0xFFu;
-        if (end <= f_addr || end - f_addr < size) continue;
-        const uint32_t base = end - size;
+        const uint32_t top = f_end & ~0xFFu;
+        if (top <= f_addr || top - f_addr < size) continue;
+        const uint32_t base = (top - size) & ~(align - 1u);
+        if (base < f_addr) continue;
+        const uint32_t end = base + size;
         /* A fixed reservation above the bump pointer returns its skipped gap to the free list
          * (sr_alloc_block_at) without looking at the stacks and High blocks inside it: never place
          * a request over one of those. */
@@ -800,11 +806,21 @@ static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out) {
     return 0;
 }
 
+static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out) {
+    return partition_hole_alloc_high_aligned(size, 0x100u, base_out);
+}
+
 static void partition_hole_release(uint32_t base, uint32_t size) { partition_free_block(base, size); }
 
-uint32_t alloc_block_high(uint32_t size) {
+uint32_t alloc_block_high(uint32_t size) { return alloc_block_high_aligned(size, 1u); }
+
+/* A High block whose low address is rounded down to `align` (a power of two; 1 for none): the
+ * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001, (top - size) rounded down, the size
+ * rounded up to 256 bytes first as for every High block. */
+uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
     user_partition_init();
     if (size == 0u || size > UINT32_MAX - 0xffu) return 0xFFFFFFFFu;
+    if (align == 0u || (align & (align - 1u)) != 0u) return 0xFFFFFFFFu;
     uint32_t slot_size = (size + 0xffu) & ~0xffu;
     int slot = -1;
     for (int i = 0; i < s_nblocks; i++)
@@ -814,8 +830,10 @@ uint32_t alloc_block_high(uint32_t size) {
         slot = s_nblocks;
     }
     uint32_t addr = 0u;
-    int in_arena = sched_partition_alloc_high(slot_size, user_partition_ceiling(), &addr);
-    if (!in_arena && !partition_hole_alloc_high(slot_size, &addr)) return 0xFFFFFFFFu;
+    int in_arena = sched_partition_alloc_high_aligned(slot_size, align, user_partition_ceiling(), &addr);
+    if (!in_arena &&
+        !partition_hole_alloc_high_aligned(slot_size, align < 0x100u ? 0x100u : align, &addr))
+        return 0xFFFFFFFFu;
     if (slot == s_nblocks) s_nblocks++;
     sr_last_alloc_addr = addr;
     uint32_t uid = sr_alloc_uid();
@@ -829,6 +847,27 @@ uint32_t alloc_block_high(uint32_t size) {
     s_blocks[slot].high      = in_arena;
     s_blocks[slot].part5     = 0;
     return uid;
+}
+
+/* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two), at least
+ * the 256 bytes of every Low block, that holds the size rounded up to 256 bytes. Measured by
+ * PSP-KERNEL-PARTITION-001: alignment 0x10000 with the lowest free address 0x0a0ef000 gives
+ * 0x0a0f0000, and a later Low block takes the gap left below it. The block is reserved at that
+ * address (sr_alloc_block_at), which returns a gap skipped above the bump pointer to the free list. */
+uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align) {
+    user_partition_init();
+    if (size == 0u || size > 0xFFFFFF00u || align == 0u || (align & (align - 1u)) != 0u)
+        return 0xFFFFFFFFu;
+    const uint32_t slot_size = (size + 0xFFu) & ~0xFFu;
+    const uint64_t a = align < 0x100u ? 0x100u : align;
+    for (int i = 0; i < s_nfree_blocks; i++) {
+        const uint64_t f_addr = s_free_blocks[i].addr, f_end = f_addr + s_free_blocks[i].size;
+        const uint64_t base = (f_addr + a - 1u) & ~(a - 1u);
+        if (base + slot_size <= f_end) return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
+    }
+    const uint64_t base = ((uint64_t)s_heap + a - 1u) & ~(a - 1u);
+    if (base + slot_size > user_partition_top()) return 0xFFFFFFFFu;
+    return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
 }
 
 /* The pieces of a skipped gap [lo, hi) that may join the free list, written to out[] (at most

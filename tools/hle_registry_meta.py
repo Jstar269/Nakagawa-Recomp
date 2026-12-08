@@ -2375,7 +2375,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_partition_unknown_block_codes",
             "tests/native/hle_thread_selftest.c:test_td28_partition_free_reuse",
         ],
-        "limitation": "returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose High and aligned types do not yet match partition.expected (sceKernelAllocPartitionMemory stays unreviewed)",
+        "limitation": "returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose Low, High, LowAligned and HighAligned placement in the user partition follows the PSP-3000 measurement PSP-KERNEL-PARTITION-001 (sceKernelAllocPartitionMemory stays unreviewed)",
     },
     "h_FreePartitionMemory": {
         "status": "partial",

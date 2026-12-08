@@ -1184,6 +1184,9 @@ extern int s_nfree_blocks;
 uint32_t alloc_block(uint32_t size);
 int partition_high_modelled(void);
 uint32_t alloc_block_high(uint32_t size);
+/* HighAligned (4) and LowAligned (3) blocks; `align` a power of two (PSP-KERNEL-PARTITION-001). */
+uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align);
+uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align);
 uint32_t block_addr(uint32_t uid);
 extern uint32_t g_sdk_version;
 uint32_t sreg_systemparam_int(uint32_t id);

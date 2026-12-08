@@ -3265,6 +3265,9 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
  * arena's free-range table is sized from it. */
 #define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
+/* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
+int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
+                                            uint32_t *base_out);
 void     sched_partition_release_high(uint32_t base, uint32_t size);
 /* Whether an address inside the thread-stack arena is free there; *end_out bounds the answer. */
 int      sched_stack_arena_free_at(uint32_t addr, uint32_t *end_out);
