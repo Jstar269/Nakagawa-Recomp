@@ -346,6 +346,22 @@ shards are (one lane per 300 measured seconds at most). The modules that change 
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
 
+A module selected only because it names a changed file under `src/` or `tests/native/` runs only the
+test classes whose own bodies name that file, plus their subclasses and the classes that name one of
+them. A one-line runtime change therefore runs the few classes of `tools/test_build_truth.py` that
+read that file, not all 31. The whole module still runs when it names the file outside a class, when
+a module-level statement names a selected class, when a selected class is not plainly a
+`unittest.TestCase` (a mixin, or a base imported from another file), and when any other rule selects
+the module (a changed tool, the test file itself, a data file or a document it reads). The narrowed
+classes are printed. `CONTRIB_WHOLE_MODULES=1` runs every selected module whole. A class that never
+names the file is not run for it, even if it happens to compile the runtime; the strict compile
+still builds each changed C file, and hosted CI runs every module whole.
+
+The strict compile, markdownlint, the documentation-freshness lint, the core-purity gate and the
+publication gates do not depend on the test modules. They run while the Python step runs, except
+when a selected module edits tracked files (a `separate` group), since the publication audit reads
+the tracked tree; then they run after it.
+
 What the Python step does not stop or catch:
 
 - On Linux and macOS a process that leaves its module's process group (`setsid`) keeps running, and a

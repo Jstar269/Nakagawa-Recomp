@@ -117,7 +117,7 @@ class TestRouting(unittest.TestCase):
                 mock.patch("sys.stdout"):
             contrib_check.run("origin/main")
         ruff.assert_called_once_with([])
-        unit.assert_called_once_with([])
+        unit.assert_called_once_with([], classes={})
         markdown.assert_called_once_with([])
         # The deletion still routes: the documentation check runs over what remains.
         docs.assert_called_once_with(deleted)
@@ -516,6 +516,269 @@ class TestSourceFileTestSelection(unittest.TestCase):
                     )
 
 
+class TestClassLevelRouting(unittest.TestCase):
+    """#3928: a module that names a changed source file only inside some test classes runs only
+    those classes (and the classes that build on them); anything less certain runs it whole."""
+
+    PREAMBLE = (
+        "import unittest\n"
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parent.parent\n"
+    )
+
+    def selection(self, modules: dict[str, str], changed: list[str]) -> dict[str, tuple[str, ...] | None]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "tests" / "native").mkdir(parents=True)
+            (root / "tools").mkdir()
+            for name in ("alpha.c", "beta.c", "gamma.h"):
+                (root / "src" / "rt" / name).write_text("int x;\n", encoding="utf-8")
+            (root / "tests" / "native" / "delta_selftest.c").write_text("int main(void) { return 0; }\n",
+                                                                          encoding="utf-8")
+            for name, body in modules.items():
+                (root / "tools" / f"{name}.py").write_text(self.PREAMBLE + dedent(body), encoding="utf-8")
+            with mock.patch.object(contrib_check, "ROOT", root):
+                selection = contrib_check.python_test_selection(changed)
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules(changed),
+                                 "class-level routing must select exactly the modules module routing selects")
+                return selection
+
+    def test_only_the_class_that_reads_the_changed_file_runs(self) -> None:
+        body = """
+            class ReadsAlpha(unittest.TestCase):
+                def test_it(self):
+                    (ROOT / "src" / "rt" / "alpha.c").read_text()
+
+            class ReadsBeta(unittest.TestCase):
+                def test_it(self):
+                    (ROOT / "src/rt/beta.c").read_text()
+
+            class ReadsNothing(unittest.TestCase):
+                def test_it(self):
+                    pass
+        """
+        self.assertEqual(self.selection({"test_demo": body}, ["src/rt/alpha.c"]),
+                         {"tools.test_demo": ("ReadsAlpha",)})
+        self.assertEqual(self.selection({"test_demo": body}, ["src/rt/alpha.c", "src/rt/beta.c"]),
+                         {"tools.test_demo": ("ReadsAlpha", "ReadsBeta")})
+
+    def test_each_kind_of_source_change_keeps_its_readers(self) -> None:
+        """A changed C source, header and native selftest each select every class that reads it."""
+        body = """
+            class Source(unittest.TestCase):
+                PATH = "src/rt/alpha.c"
+
+            class Header(unittest.TestCase):
+                def test_it(self):
+                    Path(ROOT, "src", "rt", "gamma.h")
+
+            class Selftest(unittest.TestCase):
+                HARNESS = '#include "delta_selftest.c"'
+
+            class Unrelated(unittest.TestCase):
+                pass
+        """
+        for changed, expected in (
+            ("src/rt/alpha.c", ("Source",)),
+            ("src/rt/gamma.h", ("Header",)),
+            ("tests/native/delta_selftest.c", ("Selftest",)),
+        ):
+            with self.subTest(changed=changed):
+                self.assertEqual(self.selection({"test_kinds": body}, [changed]), {"tools.test_kinds": expected})
+
+    def test_subclasses_and_classes_that_name_a_selected_class_run_too(self) -> None:
+        body = """
+            class Base(unittest.TestCase):
+                SOURCE = "src/rt/alpha.c"
+
+            class Derived(Base):
+                pass
+
+            class DerivedAgain(Derived):
+                pass
+
+            class UsesHelper(unittest.TestCase):
+                def test_it(self):
+                    Base.SOURCE
+
+            class Independent(unittest.TestCase):
+                pass
+        """
+        self.assertEqual(self.selection({"test_tree": body}, ["src/rt/alpha.c"]),
+                         {"tools.test_tree": ("Base", "Derived", "DerivedAgain", "UsesHelper")})
+
+    def test_uncertain_modules_run_whole(self) -> None:
+        cases = {
+            "a reference at module scope": """
+                SOURCE = ROOT / "src" / "rt" / "alpha.c"
+
+                class A(unittest.TestCase):
+                    pass
+            """,
+            "a module-level helper naming the selected class": """
+                class A(unittest.TestCase):
+                    SOURCE = "src/rt/alpha.c"
+
+                def load_tests(loader, tests, pattern):
+                    return loader.loadTestsFromTestCase(A)
+            """,
+            "a mixin that is not a TestCase": """
+                class Mixin:
+                    SOURCE = "src/rt/alpha.c"
+
+                class A(Mixin, unittest.TestCase):
+                    pass
+            """,
+            "a base imported from elsewhere": """
+                from somewhere import SharedTests
+
+                class A(SharedTests):
+                    SOURCE = "src/rt/alpha.c"
+            """,
+            "a deleted base class": """
+                class A(unittest.TestCase):
+                    SOURCE = "src/rt/alpha.c"
+
+                del A
+            """,
+        }
+        for label, body in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.selection({"test_whole": body}, ["src/rt/alpha.c"]), {"tools.test_whole": None})
+
+    def test_a_module_selected_by_another_rule_runs_whole(self) -> None:
+        body = """
+            class A(unittest.TestCase):
+                SOURCE = "src/rt/alpha.c"
+
+            class B(unittest.TestCase):
+                pass
+        """
+        self.assertEqual(self.selection({"test_own": body}, ["src/rt/alpha.c", "tools/test_own.py"]),
+                         {"tools.test_own": None})
+
+    def test_the_whole_module_switch(self) -> None:
+        body = """
+            class A(unittest.TestCase):
+                SOURCE = "src/rt/alpha.c"
+
+            class B(unittest.TestCase):
+                pass
+        """
+        with mock.patch.dict(os.environ, {contrib_check.WHOLE_MODULES_ENV: "1"}):
+            self.assertEqual(self.selection({"test_switch": body}, ["src/rt/alpha.c"]), {"tools.test_switch": None})
+
+    def test_real_modules_keep_every_class_that_reads_a_runtime_file(self) -> None:
+        """In the repository: a one-file runtime change narrows the slow build-truth module to the
+        classes that read the file, and never drops one of them."""
+        for changed in ("src/rt/ge.c", "src/rt/recomp.c", "src/rt/sched.c", "src/rt/recomp.h",
+                        "tests/native/dispatch_isolation_selftest.c"):
+            with self.subTest(changed=changed):
+                selection = contrib_check.python_test_selection([changed])
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules([changed]))
+                for module, classes in selection.items():
+                    if classes is None:
+                        continue
+                    path = ROOT / (module.replace(".", "/") + ".py")
+                    text = path.read_text(encoding="utf-8")
+                    scopes = contrib_check._module_source_scopes(ROOT, path, text)
+                    readers = {scope for scope, found in scopes.items() if changed in found}
+                    self.assertNotIn(contrib_check.MODULE_SCOPE, readers)
+                    self.assertLessEqual(readers, set(classes), f"{module} dropped a class that reads {changed}")
+        ge = contrib_check.python_test_selection(["src/rt/ge.c"])
+        self.assertIn("StrbufSafetyTests", ge["tools.test_build_truth"] or ())
+        self.assertNotIn("BuildArtifactLifecycleTests", ge["tools.test_build_truth"] or ("BuildArtifactLifecycleTests",))
+
+    def test_the_unit_gate_runs_only_the_named_classes(self) -> None:
+        source = dedent("""
+            import unittest
+
+
+            class Passes(unittest.TestCase):
+                def test_pass(self):
+                    pass
+
+
+            class Fails(unittest.TestCase):
+                def test_fail(self):
+                    self.fail("NARROWED_FAILURE")
+        """)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            root = Path(directory)
+            (root / "tools").mkdir()
+            (root / "tools" / "__init__.py").touch()
+            (root / "tools" / "test_narrowed.py").write_text(source, encoding="utf-8")
+            with (
+                mock.patch.object(contrib_check, "ROOT", root),
+                mock.patch.object(contrib_check, "GATE_PYTHON", sys.executable),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                passing = contrib_check.unit_gate(["tools.test_narrowed"], classes={"tools.test_narrowed": ("Passes",)})
+                failing = contrib_check.unit_gate(["tools.test_narrowed"], classes={"tools.test_narrowed": ("Fails",)})
+                whole = contrib_check.unit_gate(["tools.test_narrowed"])
+        self.assertEqual(passing.status, contrib_check.PASS, output.getvalue())
+        self.assertEqual(failing.status, contrib_check.FAIL)
+        self.assertIn("FAIL: tools.test_narrowed.Fails.test_fail", failing.detail)
+        self.assertEqual(whole.status, contrib_check.FAIL)
+        self.assertIn("tools.test_narrowed (1 class(es): Passes) PASS", output.getvalue())
+
+
+class TestOtherGatesOverlapThePythonStep(unittest.TestCase):
+    """#3928: the gates that do not depend on the test modules run while they run, but never
+    alongside a module that edits tracked files."""
+
+    def run_with(self, modules: list[str], other_seconds: float) -> tuple[list[contrib_check.Gate], str, float]:
+        gate = contrib_check.Gate("x", contrib_check.PASS)
+        events: list[str] = []
+
+        def slow_unit(selected: list[str], classes: object = None) -> contrib_check.Gate:
+            events.append("unit-start")
+            time.sleep(other_seconds)
+            events.append("unit-end")
+            return contrib_check.Gate("python-unittest", contrib_check.PASS)
+
+        def slow_publication() -> tuple[contrib_check.Gate, contrib_check.Gate]:
+            events.append("publication-start")
+            time.sleep(other_seconds)
+            events.append("publication-end")
+            return contrib_check.Gate("publication-policy", contrib_check.PASS), \
+                contrib_check.Gate("publication-safety", contrib_check.PASS)
+
+        selection = {module: None for module in modules}
+        output = io.StringIO()
+        started = time.monotonic()
+        with mock.patch.object(contrib_check, "changed_paths", return_value=["tools/demo.py"]), \
+                mock.patch.object(contrib_check, "python_test_selection", return_value=selection), \
+                mock.patch.object(contrib_check, "ruff_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "unit_gate", side_effect=slow_unit), \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "markdown_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "docs_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", side_effect=slow_publication), \
+                redirect_stdout(output):
+            gates = contrib_check.run("origin/main")
+        elapsed = time.monotonic() - started
+        self.assertEqual([g.name for g in gates][1], "python-unittest")
+        self.assertEqual([g.name for g in gates][-2:], ["publication-policy", "publication-safety"])
+        return gates, output.getvalue() + " ".join(events), elapsed
+
+    def test_independent_gates_run_alongside_the_python_step(self) -> None:
+        _gates, text, elapsed = self.run_with(["tools.test_ci_paths"], 2.0)
+        self.assertIn("the other gates run alongside the Python step", text)
+        self.assertLess(elapsed, 3.5, text)
+
+    def test_a_module_that_edits_tracked_files_runs_before_the_other_gates(self) -> None:
+        data = contrib_check.ci_test_shards.load_weight_data()
+        self.assertTrue(data.separate, "the weights name no module that edits tracked files")
+        editor = f"tools.{sorted(data.separate[0])[0]}"
+        _gates, text, elapsed = self.run_with(["tools.test_ci_paths", editor], 1.0)
+        self.assertIn(f"the other gates run after the Python step: {editor} edit(s) tracked files", text)
+        self.assertIn("unit-end publication-start", text)
+        self.assertGreaterEqual(elapsed, 2.0)
+
+
 class TestGateStatusVocabulary(unittest.TestCase):
     def test_a_header_only_native_change_names_the_hosted_build(self) -> None:
         """The hosted classifier routes a header to native_runtime; the local NOT_RUN says so."""
@@ -714,10 +977,10 @@ class TestUnittestFailureReporting(unittest.TestCase):
         elapsed: list[float] = []
         unit_gate = contrib_check.unit_gate
 
-        def timed(modules: list[str]) -> contrib_check.Gate:
+        def timed(modules: list[str], classes: dict[str, tuple[str, ...]] | None = None) -> contrib_check.Gate:
             started = time.monotonic()
             try:
-                return unit_gate(modules)
+                return unit_gate(modules, classes=classes)
             finally:
                 elapsed.append(time.monotonic() - started)
 
