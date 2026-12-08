@@ -577,7 +577,7 @@ from a folder you pick." One row of buttons follows, wrapping at a larger text s
 with no saves), ADD A SAVE, OPEN SAVE FOLDER (the folder the old title-page button opened) and BACK. A `BODY_S` line
 under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
-`paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal) and its size in `DATA`
+`paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
@@ -595,8 +595,10 @@ save was not added") with the reason in plain words, and BACK returns to the car
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
 `<user data>/titles/<DISC_ID>/save-backups`, named `<DISC_ID>-saves-<date>-<time>.zip` with a `-before-restore`,
-`-before-add` or `-before-remove` ending for the automatic ones. Nothing is uploaded and nothing is deleted
-automatically. Prompt bar: MOVE, SELECT, BACK.
+`-before-add`, `-before-remove` or the `-before-launch` ending for a backup taken before Play. Settings > Game controls
+the number of Before play backups to keep (five by default, Off disables them). After verifying
+a new backup or finding that the save is unchanged, the player prunes older Before play
+backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
@@ -717,7 +719,8 @@ it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAI
 ### Settings (C6)
 
 Built now (#1302): one page under the top bar with SETTINGS active, two cards of named rows: GAME (resolution, VSync,
-fullscreen, scaling and Play mode) and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
+fullscreen, scaling, Play mode and Auto save backups with - and + for Off or 1–20 backups per game)
+and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
 accessibility, menu sounds, controller settings, CHECK FOR UPDATES, launcher music and music volume with - and +,
 then the controller and the saves folder as captions; CHECK FOR UPDATES opens the Updates card and asks GitHub, see
 [`SETUP.md`](SETUP.md#network-use)). Under them DONE (primary: saves and returns to the Library), ONLINE AND DEVELOPER,

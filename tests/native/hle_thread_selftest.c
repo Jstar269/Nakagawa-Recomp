@@ -3634,6 +3634,31 @@ static void test_runtime_placed_modules(void) {
                            strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") != NULL,
                        "runtime placement: LoadExec with no dialog passes the dialog check");
             }
+            /* The declared program's staged file is not the translated module: one named stop
+             * naming the file, not its path, instead of an error the title retries. */
+            {
+                FILE *capture = NULL;
+                int saved_fd = -1;
+                const uint32_t stops = sr_hle_test_unmodelled_stops();
+                expect(write_runtime_module_prx(alpha_path, 2u),
+                       "runtime placement: the declared program's file is replaced by other bytes");
+                int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+                memset(&lc, 0, sizeof(lc));
+                lc.r[4] = RT_PATH_ADDR;
+                const uint32_t rc = sr_syscall(&lc, NID_SCE_KERNEL_LOAD_EXEC);
+                log[0] = '\0';
+                if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+                expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                           strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PROGRAM_SOURCE_REFUSED") != NULL &&
+                           strstr(log, "program 'RT_ALPHA.PRX'") != NULL &&
+                           strstr(log, "the run stops here") != NULL &&
+                           strstr(log, "ms0:/NKRT") == NULL &&
+                           strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") == NULL,
+                       "runtime placement: LoadExec of a declared program whose file differs from the "
+                       "translation is one named stop naming the program's file");
+                expect(write_runtime_module_prx(alpha_path, 1u),
+                       "runtime placement: the declared program's translated file is restored");
+            }
         }
         /* The program a LoadExec boots decides from then on: the disc title replaced by
          * its ms0: program (the manifest's required runtime module) may load from ms0:. */
@@ -9060,6 +9085,28 @@ static void test_kernel_import_sweep_explicit_refusals(void) {
                "kernel import sweep refusal has a production registration");
         expect(sr_syscall(&cpu, refused[i].nid) == refused[i].error,
                "kernel import returns its named fail-closed error");
+    }
+    /* A LoadExec of a program the package cannot run stops the run by name, once per call, with
+     * the program's file name and not its whole path: returning an error let a title retry it
+     * forever on a black screen. */
+    {
+        char log[1024];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = outside_package_path;
+        const uint32_t rc = sr_syscall(&cpu, NID_SCE_KERNEL_LOAD_EXEC);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                   strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PACKAGE_PATH_REFUSED") != NULL &&
+                   strstr(log, "program 'LOADEXEC_B.PRX'") != NULL &&
+                   strstr(log, "the run stops here") != NULL &&
+                   strstr(log, "PSP/GAME/OUTSIDE") == NULL,
+               "sceKernelLoadExec outside the declared package is one named stop naming the program's file");
     }
 }
 
@@ -18287,14 +18334,19 @@ static uint32_t io_devctl_call(CpuState *cpu, uint32_t device, uint32_t command,
     return sr_syscall(cpu, 0x54f5fb11u);
 }
 
-/* #2161: under the deterministic clock the guest sees a fixed virtual card (2 GiB, 32 KiB
- * clusters) minus what the Memory Stick folder holds, whatever the host volume reports. Without
- * the clock the host volume is reported as before.
+/* #2161, #3745: the guest sees a fixed card (65535 clusters of 32 KiB, one short of 2 GiB, #3363)
+ * minus what the Memory Stick
+ * folder holds. Under the deterministic clock that is all, whatever the host volume reports;
+ * without the clock a host volume with less room reports its own smaller free space.
  *
  * MUTANT: io_memstick_capacity skips the deterministic branch -- the two host volumes give the
  *   guest different numbers under the clock and the first check fails. */
 extern int io_memstick_capacity(uint32_t info[5]);
 extern void sr_hle_test_set_host_capacity(const uint32_t info[5]);
+extern void sr_hle_test_fail_host_query(int fails);
+extern int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                                   uint64_t *free_clusters);
+static long hle_test_host_file_size(const char *path);
 static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) {
     static const char dir[] = HLE_BUILD_ROOT "/hle_det_memstick";
     static const char sub[] = HLE_BUILD_ROOT "/hle_det_memstick/PSP";
@@ -18311,14 +18363,78 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     expect(hle_test_setenv("SR_MEMSTICK", dir), "the capacity test selects its own Memory Stick folder");
     sr_hle_init();
 
+    const uint32_t host_roomy[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
     s_det_clock = 0;
     sr_hle_test_set_host_capacity(host_a);
-    expect(io_memstick_capacity(got_a) && memcmp(got_a, host_a, sizeof(got_a)) == 0,
-           "without the deterministic clock the host volume is what the guest sees");
+    expect(io_memstick_capacity(got_a) && got_a[0] == 65535u && got_a[1] == 400u &&
+               got_a[2] == 65535u * 64u && got_a[3] == 512u && got_a[4] == 64u,
+           "without the deterministic clock the guest sees the same card, its free space no "
+           "more than the host volume's 400 clusters");
     sr_hle_test_set_host_capacity(host_b);
-    expect(io_memstick_capacity(got_b) && memcmp(got_b, host_b, sizeof(got_b)) == 0 &&
-               memcmp(got_a, got_b, sizeof(got_a)) != 0,
-           "and two host volumes give two different answers");
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 3u,
+           "and a fuller host volume gives less: 3 clusters");
+    sr_hle_test_set_host_capacity(host_roomy);
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u,
+           "a host volume with more room than the card reports the card's own free space");
+
+    /* A host volume whose free space cannot be read gives no guessed figure: the capacity query
+     * and a growing write both answer a host I/O error, after one named stderr line each; a
+     * write that grows nothing needs no figure. Under the clock the host is never asked. The
+     * guest's own sceIoWrite that grows a file gets 0x80010005 and no host byte is written.
+     * MUTANT: the failure branch keeps the card's figure instead of answering the error -- the
+     *   capacity query succeeds and the first check fails.
+     * MUTANT: the failure branch drops its stderr line -- the note check fails.
+     * MUTANT: io_memstick_write_admitted answers 0 (admitted) when the figure cannot be read --
+     *   the guest write returns 1 and the host file holds the byte. */
+    {
+        static const char note[] = "HLE: the host volume of the Memory Stick folder could not be "
+                                   "queried for its free space; answering a host I/O error";
+        static const char grow_guest[] = "ms0:/HOSTQ.BIN";
+        enum { GROW_PATH = 0x09010000u, GROW_BYTE = 0x09020000u };
+        char log[1024], grow_host[512];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        uint64_t need = 0, avail = 0;
+        uint32_t got[5], io_rc = 0u;
+        CpuState io_cpu;
+        log[0] = '\0';
+        fd_host_path(grow_host, sizeof grow_host, grow_guest);
+        remove(grow_host);
+        sr_hle_test_fail_host_query(1);
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int cap_ok = io_memstick_capacity(got);
+        const int grow = io_memstick_card_admits(0u, 1u, &need, &avail);
+        const int same = io_memstick_card_admits(1u, 1u, &need, &avail);
+        fd_set_path(&io_cpu, GROW_PATH, grow_guest);
+        const uint32_t io_fd = sr_hle_test_io_open(&io_cpu);
+        if (io_fd < 64u) {
+            MEM_W8(GROW_BYTE, 0x5au);
+            fd_set_write(&io_cpu, io_fd, GROW_BYTE, 1u);
+            io_rc = sr_hle_test_io_write(&io_cpu);
+            memset(&io_cpu, 0, sizeof io_cpu);
+            io_cpu.r[4] = io_fd;
+            (void)sr_hle_test_io_close(&io_cpu);
+        }
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        expect(!cap_ok, "a failed host free-space query fails the capacity query (no guessed figure)");
+        expect(grow < 0, "and a growing write gets the host I/O answer, not a card-only admission");
+        expect(same == 1, "a write that grows nothing needs no free-space figure");
+        expect(io_fd < 64u, "the host-query case opens a file on the Memory Stick");
+        expect(io_rc == 0x80010005u,
+               "a guest sceIoWrite that grows a file answers 0x80010005 when the host free space "
+               "cannot be read");
+        expect(hle_test_host_file_size(grow_host) == 0,
+               "and that refused write leaves no host byte");
+        remove(grow_host);
+        const char *first = capturing ? strstr(log, note) : NULL;
+        expect(first != NULL && strstr(first + 1, note) != NULL,
+               "each refused answer names the failed host query on stderr");
+        s_det_clock = 1;
+        expect(io_memstick_capacity(got) && got[1] == 65535u,
+               "under the deterministic clock the host is not asked, so its failure changes nothing");
+        s_det_clock = 0;
+        sr_hle_test_fail_host_query(0);
+    }
 
     s_det_clock = 1;
     sr_hle_test_set_host_capacity(host_a);
@@ -18327,9 +18443,12 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     expect(io_memstick_capacity(got_b), "a deterministic run reports the virtual card (host B)");
     expect(memcmp(got_a, got_b, sizeof(got_a)) == 0,
            "two different host free-space values give the guest the same capacity under the clock");
-    expect(got_a[0] == 65536u && got_a[1] == 65536u && got_a[2] == 65536u * 64u &&
+    expect(got_a[0] == 65535u && got_a[1] == 65535u && got_a[2] == 65535u * 64u &&
                got_a[3] == 512u && got_a[4] == 64u,
-           "the empty virtual card is 65536 clusters of 64 sectors of 512 bytes, all free");
+           "the empty virtual card is 65535 clusters of 64 sectors of 512 bytes, all free");
+    expect((int32_t)(got_a[0] * got_a[3] * got_a[4]) > 0 &&
+               (int32_t)(got_a[1] * got_a[3] * got_a[4]) > 0,
+           "and its size and free bytes, multiplied as a signed 32-bit count, stay positive (#3363)");
 
     FILE *f = fopen(file_a, "wb");
     expect(f != NULL, "the capacity test writes a file into the Memory Stick folder");
@@ -18337,7 +18456,7 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     f = fopen(file_b, "wb");
     expect(f != NULL, "and one in a subfolder");
     if (f) { fputc(1, f); fclose(f); }
-    expect(io_memstick_capacity(got_b) && got_b[0] == 65536u && got_b[1] == 65536u - 4u - 1u,
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u - 4u - 1u,
            "what the run wrote uses space: 100000 bytes is 4 clusters, 1 byte is 1 more");
     sr_hle_test_set_host_capacity(host_a);
     expect(io_memstick_capacity(got_a) && memcmp(got_a, got_b, sizeof(got_a)) == 0,
@@ -18347,6 +18466,220 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     remove(file_b);
     sr_hle_test_set_host_capacity(NULL);
     s_det_clock = 0;
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    reset_fixture();
+}
+
+static long hle_test_host_file_size(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    return size;
+}
+
+/* #3745: the card is the limit. With a card of two clusters (the test seam; the real card has
+ * 65536), sceIoWrite can use exactly the free space the capacity devctl reports; a write that
+ * would need one more cluster answers 0x8001001C (the PSP's no-space errno) and writes no host
+ * byte, while a write inside the space a file already holds still lands. Removing a file makes
+ * room again.
+ *
+ * MUTANT: h_IoWrite skips io_memstick_write_admitted -- the write past the card returns 1 and
+ *   the host file grows past 65536 bytes. */
+extern void sr_hle_test_set_memstick_card_clusters(uint32_t clusters);
+static void test_memstick_card_limits_writes(void) {
+    enum { PATH_ADDR = 0x09010000u, PAYLOAD_ADDR = 0x09020000u, CLUSTER = 32768u,
+           NO_FREE_SPACE = 0x8001001cu };
+    static const char dir[] = HLE_BUILD_ROOT "/hle_card_memstick";
+    static const char guest[] = "ms0:/CARD.BIN";
+    static const char other_guest[] = "ms0:/OTHER.BIN";
+    char host[512], other_host[512];
+    uint32_t info[5];
+    CpuState cpu;
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the card test selects its own Memory Stick folder");
+    sr_hle_init();
+    sr_hle_test_set_memstick_card_clusters(2u);
+    s_det_clock = 1;
+    fd_host_path(host, sizeof host, guest);
+    fd_host_path(other_host, sizeof other_host, other_guest);
+    for (uint32_t i = 0; i < 2u * CLUSTER; i++) MEM_W8(PAYLOAD_ADDR + i, (uint8_t)(i * 7u));
+
+    expect(io_memstick_capacity(info) && info[0] == 2u && info[1] == 2u && info[2] == 128u,
+           "an empty two-cluster card reports both clusters free");
+    fd_set_path(&cpu, PATH_ADDR, guest);
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "the card test opens a file on the Memory Stick");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, info[1] * CLUSTER - 1u);
+        expect(sr_hle_test_io_write(&cpu) == 2u * CLUSTER - 1u,
+               "a write of all but one byte of the reported free space lands");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == 1u,
+               "and so does the last byte: the free space the guest is told is what it can write");
+        expect(io_memstick_capacity(info) && info[0] == 2u && info[1] == 0u,
+               "the full card reports no free space");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE,
+               "one byte past the card answers 0x8001001C");
+        expect(hle_test_host_file_size(host) == (long)(2u * CLUSTER),
+               "and no host byte was written");
+
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        cpu.r[5] = 2u * CLUSTER + 100u;
+        cpu.r[6] = 0u;   /* SEEK_SET */
+        expect(sr_hle_test_io_lseek32(&cpu) == 2u * CLUSTER + 100u, "a seek past the end is allowed");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE &&
+                   hle_test_host_file_size(host) == (long)(2u * CLUSTER),
+               "a write there would grow the file past the card: refused, nothing written");
+
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        cpu.r[5] = 10u;
+        cpu.r[6] = 0u;
+        expect(sr_hle_test_io_lseek32(&cpu) == 10u, "a seek back into the file");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == CLUSTER &&
+                   hle_test_host_file_size(host) == (long)(2u * CLUSTER),
+               "a write inside the clusters the file holds lands on a full card");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the full file closes");
+    }
+
+    fd_set_path(&cpu, PATH_ADDR, other_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "an empty file still opens on the full card");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE && hle_test_host_file_size(other_host) == 0L,
+               "its first byte needs a cluster the card does not have: refused, the file stays empty");
+        expect(remove(host) == 0, "the test removes the full file");
+        expect(io_memstick_capacity(info) && info[1] == 2u, "which frees both clusters");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == 1u && hle_test_host_file_size(other_host) == 1L,
+               "and the same write now lands");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the second file closes");
+    }
+
+    sr_hle_test_set_memstick_card_clusters(0u);
+    s_det_clock = 0;
+    nk_platform_remove_tree(dir, NULL);
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    reset_fixture();
+}
+
+/* #3745, two edges of the card's write admission.
+ *
+ * 1. A zero-count sceIoWrite on a descriptor that PSP_O_TRUNC cut stores no payload, but it still
+ *    brings the cut bytes back up to the position (io_restore_truncated_gap). On a two-cluster card
+ *    that another file has filled, it must be refused like any write that grows the file; on a
+ *    card with room it restores the gap and returns 0, as before.
+ * 2. Without the deterministic clock, the free space the devctl reports is the smaller of the
+ *    card's and the host volume's, and a write is admitted against the same figure. A host volume
+ *    with 4 KiB free reports no free card cluster, so a first byte, which needs one, is refused.
+ *
+ * MUTANT: h_IoWrite admits only count != 0 -- the zero-count write on the full card returns 0
+ *   and the cut file grows back to 32768 bytes.
+ * MUTANT: io_memstick_card_admits reads io_memstick_card_free instead of the shared figure --
+ *   the first byte on the 4 KiB host lands. */
+static void test_memstick_card_admission_edges(void) {
+    enum { PATH_ADDR = 0x09010000u, PAYLOAD_ADDR = 0x09020000u, CLUSTER = 32768u,
+           NO_FREE_SPACE = 0x8001001cu };
+    static const char dir[] = HLE_BUILD_ROOT "/hle_card_edges_memstick";
+    static const char cut_guest[] = "ms0:/CUT.BIN";
+    static const char fill_guest[] = "ms0:/FILL.BIN";
+    /* 8 free host sectors of 512 bytes, one sector per cluster: 4 KiB, no whole 32 KiB cluster. */
+    static const uint32_t host_4k[5] = { 100000u, 8u, 100000u, 512u, 1u };
+    char cut_host[512], fill_host[512];
+    uint32_t info[5];
+    CpuState cpu;
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the card-edge test selects its own Memory Stick folder");
+    sr_hle_init();
+    sr_hle_test_set_memstick_card_clusters(2u);
+    s_det_clock = 1;
+    fd_host_path(cut_host, sizeof cut_host, cut_guest);
+    fd_host_path(fill_host, sizeof fill_host, fill_guest);
+    for (uint32_t i = 0; i < 2u * CLUSTER; i++) MEM_W8(PAYLOAD_ADDR + i, (uint8_t)(i * 3u));
+
+    fd_set_path(&cpu, PATH_ADDR, cut_guest);
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "the card-edge test creates a file");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == CLUSTER, "which takes one cluster");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "and closes");
+    }
+    fd_set_path(&cpu, PATH_ADDR, cut_guest);   /* PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC */
+    const uint32_t cut = sr_hle_test_io_open(&cpu);
+    expect(cut < 64u && hle_test_host_file_size(cut_host) == 0L,
+           "PSP_O_TRUNC reopens it empty, so both clusters are free");
+    fd_set_path(&cpu, PATH_ADDR, fill_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "a second file opens");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 2u * CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == 2u * CLUSTER && io_memstick_capacity(info) &&
+                   info[1] == 0u,
+               "and fills the card with two clusters");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the filling file closes");
+    }
+    if (cut < 64u) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = cut;
+        cpu.r[5] = CLUSTER;
+        cpu.r[6] = 0u;   /* SEEK_SET */
+        expect(sr_hle_test_io_lseek32(&cpu) == CLUSTER, "the cut descriptor seeks to its old end");
+        fd_set_write(&cpu, cut, PAYLOAD_ADDR, 0u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE,
+               "a zero-count write there would bring the cut cluster back: refused on the full card");
+        expect(hle_test_host_file_size(cut_host) == 0L && io_memstick_capacity(info) &&
+                   info[1] == 0u,
+               "and the cut file stays empty: the card is not overfilled");
+        expect(remove(fill_host) == 0, "the test removes the filling file");
+        fd_set_write(&cpu, cut, PAYLOAD_ADDR, 0u);
+        expect(sr_hle_test_io_write(&cpu) == 0u && hle_test_host_file_size(cut_host) == (long)CLUSTER,
+               "with room again the same zero-count write returns 0 and restores the cut bytes");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = cut;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the cut file closes");
+    }
+
+    remove(cut_host);
+    sr_hle_test_set_memstick_card_clusters(8u);
+    s_det_clock = 0;
+    sr_hle_test_set_host_capacity(host_4k);
+    expect(io_memstick_capacity(info) && info[0] == 8u && info[1] == 0u,
+           "without the clock, a host volume with 4 KiB free reports no free card cluster");
+    fd_set_path(&cpu, PATH_ADDR, fill_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "a file opens on the nearly full host volume");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE && hle_test_host_file_size(fill_host) == 0L,
+               "its first byte needs the cluster the guest was told is not there: refused");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "that file closes");
+    }
+
+    sr_hle_test_set_host_capacity(NULL);
+    sr_hle_test_set_memstick_card_clusters(0u);
+    s_det_clock = 0;
+    nk_platform_remove_tree(dir, NULL);
     hle_test_setenv("SR_MEMSTICK", NULL);
     reset_fixture();
 }
@@ -18397,8 +18730,10 @@ static void test_io_devctl_memory_stick(void) {
     expect(max_clusters > 0u && free_clusters <= max_clusters &&
                max_sectors == (uint64_t)max_clusters * sector_count &&
                sector_size > 0u && sector_count > 0u &&
-               (uint64_t)max_clusters * sector_size * sector_count <= UINT32_MAX,
-           "sceIoDevctl capacity output contains bounded host-volume geometry and free clusters");
+               (uint64_t)max_clusters * sector_size * sector_count <= INT32_MAX &&
+               (uint64_t)free_clusters * sector_size * sector_count <= INT32_MAX,
+           "sceIoDevctl capacity output contains the bounded card geometry and free clusters, "
+           "whose byte counts a signed 32-bit reader sees as positive (#3363)");
     expect(io_devctl_call(&cpu, second_device_addr, 0x02425818u,
                           indata_addr, 4u, 0u, 0u) == 0u,
            "sceIoDevctl SCE_PR_GETDEV accepts the fatms0: alias");
@@ -18583,7 +18918,7 @@ static void test_savedata_getsize_free_space(void) {
         measured = measured && getsize_devctl_free_bytes(&after);
         uint64_t lo = before < after ? before : after, hi = before < after ? after : before;
         uint32_t sectors = MEM_R32(GETSIZE_INFO_ADDR + 20u);
-        expect(measured, "the capacity devctl measures the synthetic Memory Stick's host volume");
+        expect(measured, "the capacity devctl measures the synthetic Memory Stick card");
         expect(rc == 0x80110327u, "GETSIZE for a save that does not exist reports RW_NO_DATA");
         expect(MEM_R32(GETSIZE_INFO_ADDR + 0u) == 0u && MEM_R32(GETSIZE_INFO_ADDR + 4u) == 0u &&
                    MEM_R32(GETSIZE_INFO_ADDR + 8u) == 0u && MEM_R32(GETSIZE_INFO_ADDR + 12u) == 0u,
@@ -20529,6 +20864,58 @@ static int sdt_all(const char *slot, int v) {
 static uint32_t sdt_fault_load(void) {
     sdt_param(2u /* LOAD */, "NKFAULT", "SLOT", "DATA.BIN");
     return sr_savedata_execute(SDT_PARAM);
+}
+
+/* #3745: a SAVE counts against the card as sceIoWrite does. With an eight-cluster card (the test
+ * seam) that another file fills to one free cluster, a six-member SAVE needs more: it fails with
+ * the full-volume SAVE error, and no save directory or staged file is left behind. Once the file
+ * is gone the same SAVE fits.
+ *
+ * MUTANT: sd_write_new skips io_memstick_card_admits -- the SAVE on the full card returns 0. */
+static void test_savedata_save_respects_the_card(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_card";
+    static uint8_t fill_bytes[7u * 32768u];
+    static const uint32_t roomy_host[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
+    char *old = sdt_root_begin(root);
+    char slot[512], fill[512];
+    uint32_t info[5];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKFAULTSLOT", root);
+    snprintf(fill, sizeof(fill), "%s/FILL.BIN", root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_set_memstick_card_clusters(8u);
+    sr_hle_test_set_host_capacity(roomy_host);
+    expect(sdt_write(fill, fill_bytes, sizeof(fill_bytes)) && io_memstick_capacity(info) &&
+               info[0] == 8u && info[1] == 1u,
+           "a seven-cluster file fills the eight-cluster card to one free cluster");
+    expect(sdt_full_save("NEWSAVE") == 0x80110383u,
+           "a SAVE that needs more than the free cluster answers the full-volume SAVE error");
+    expect(!nk_platform_dir_exists(slot), "and leaves no save directory");
+    expect(io_memstick_capacity(info) && info[1] == 1u &&
+               hle_test_host_file_size(fill) == (long)sizeof(fill_bytes),
+           "no staged byte is left behind and the other file is untouched");
+    expect(remove(fill) == 0, "the test removes the filling file");
+    /* A SAVE whose new files cannot be measured against the host volume (its free space cannot
+     * be read) creates none of them: it fails as a host I/O error, not as a full card.
+     * MUTANT: sd_write_new ignores the failed figure (fits < 0) -- the SAVE answers 0 and the
+     *   save directory appears. */
+    {
+        const int saved_det_clock = s_det_clock;
+        s_det_clock = 0;
+        sr_hle_test_fail_host_query(1);
+        const uint32_t unmeasured = sdt_full_save("NEWSAVE");
+        sr_hle_test_fail_host_query(0);
+        s_det_clock = saved_det_clock;
+        expect(unmeasured == 0x80110385u,
+               "a SAVE whose host free space cannot be read answers the SAVE access error, not "
+               "the full-volume one");
+        expect(!nk_platform_dir_exists(slot), "and creates no save file or directory");
+    }
+    expect(sdt_full_save("NEWSAVE") == 0u && sdt_all(slot, 2),
+           "the same SAVE fits the emptied card");
+    sr_hle_test_set_host_capacity(NULL);
+    sr_hle_test_set_memstick_card_clusters(0u);
+    sdt_root_end(root, old);
 }
 
 /* #1387: a fault at every step of the SAVE transaction leaves the previous save whole, and a
@@ -49054,6 +49441,108 @@ static uint32_t td1096_decode(uint32_t id, uint32_t pcm, uint32_t outN,
     return sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
 }
 
+/* A mono AT3 track of `frames` synthetic silent 96-byte frames (unit id 0x28, the frame the
+ * bridge selftest decodes): one channel, one sound unit per channel, frame factor 1. */
+enum { TD_MONO_FRAME = 96u };
+static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
+    const uint32_t file_size = TD1096_HEADER + frames * TD_MONO_FRAME;
+    td1096_build_at3_frames(base, 0x0270u, 0u, frames * ATRAC3_FRAME_SAMPLES, 0u);
+    td24c_wr32(base + 4u, file_size - 8u);
+    td24c_wr16(base + 22u, 1u);                   /* channels */
+    td24c_wr32(base + 28u, 4134u);                /* nAvgBytesPerSec */
+    td24c_wr16(base + 32u, TD_MONO_FRAME);        /* blockAlign */
+    td24c_wr32(base + 40u, 2048u);                /* 1 ch * 1024 * s16 */
+    td24c_wr16(base + 44u, 0u);                   /* one sound unit per channel */
+    td24c_wr16(base + 46u, 0u);
+    td24c_wr32(base + 72u, frames * TD_MONO_FRAME);
+    for (uint32_t f = 0; f < frames; f++) {
+        uint32_t frame = base - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME;
+        memset(&g_mem[frame], 0, TD_MONO_FRAME);
+        g_mem[frame] = 0xa0u;
+    }
+    return file_size;
+}
+
+/* A mono track set without a MOut call decodes to stereo: sceAtracDecodeData writes each sample
+ * on both channels, two words a sample, and sceAtracGetOutputChannel says 2. A MOut call keeps
+ * the output mono (PPSSPP-derived, not PSP-measured; atrac_output_channels). Writing the mono
+ * track mono filled half of a buffer the game plays as stereo, an octave high. */
+static void test_atrac_mono_track_decodes_stereo(void) {
+    enum {
+        TRACK = 0x08002000u,
+        PCM_OUT = 0x08003000u,
+        OUT_N = 0x08004100u,
+        OUT_END = 0x08004104u,
+        OUT_REMAIN = 0x08004108u,
+        OUT_CH = 0x0800410cu,
+        SENTINEL = 0x7777u,
+        WORDS = 2u * ATRAC3_FRAME_SAMPLES + 8u,
+    };
+    for (int mout = 0; mout <= 1; mout++) {
+        reset_fixture();
+        sr_hle_init();
+        const uint32_t size = td_build_at3_mono(TRACK, 2u);
+        const uint32_t id = td24b_dispatch4(mout ? 0x472e3825u /* sceAtracSetMOutDataAndGetID */
+                                                 : NID_SCE_ATRAC_SET_DATA_AND_GET_ID,
+                                            TRACK, size, 0u, 0u);
+        expect(id < 8u, mout ? "mono AT3: sceAtracSetMOutDataAndGetID takes the mono track"
+                             : "mono AT3: sceAtracSetDataAndGetID takes the mono track");
+        if (id >= 8u) continue;
+        MEM_W32(OUT_CH, 0xdeadbeefu);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_CHANNEL, id, OUT_CH, 0u, 0u) == 0u &&
+                   MEM_R32(OUT_CH) == 1u,
+               "mono AT3: sceAtracGetChannel reports the track's one channel");
+        MEM_W32(OUT_CH, 0xdeadbeefu);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_OUTPUT_CHANNEL, id, OUT_CH, 0u, 0u) == 0u &&
+                   MEM_R32(OUT_CH) == (mout ? 1u : 2u),
+               mout ? "mono AT3: sceAtracGetOutputChannel reports mono output after a MOut call"
+                    : "mono AT3: sceAtracGetOutputChannel reports stereo output without a MOut call");
+        for (uint32_t w = 0; w < WORDS; w++) MEM_W16(PCM_OUT + w * 2u, SENTINEL);
+        /* The stereo write of a mono track is PPSSPP-derived: its first use names that once. */
+        static const char kMonoAsStereoNote[] =
+            "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData writes mono ID";
+        char note_log[2048];
+        FILE *note_capture = NULL;
+        int note_saved_fd = -1;
+        int note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
+        const uint32_t rc = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
+        note_log[0] = '\0';
+        if (note_capturing)
+            hle_data_stderr_capture_end(note_capture, note_saved_fd, note_log, sizeof(note_log));
+        expect(note_capturing && count_occurrences(note_log, kMonoAsStereoNote) == (mout ? 0 : 1),
+               mout ? "mono AT3: a MOut track's decode writes no mono-as-stereo note"
+                    : "mono AT3: the first stereo decode of a mono track logs the PPSSPP-derived note once");
+        const uint32_t n = MEM_R32(OUT_N);
+        expect(rc == 0u && n > 0u && n <= ATRAC3_FRAME_SAMPLES,
+               "mono AT3: the first sceAtracDecodeData returns samples");
+        if (rc != 0u || n == 0u || n > ATRAC3_FRAME_SAMPLES) continue;
+        const uint32_t written = mout ? n : 2u * n;
+        int all_written = 1, past_untouched = 1;
+        for (uint32_t w = 0; w < written; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) == SENTINEL) all_written = 0;
+        for (uint32_t w = written; w < written + 8u; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) != SENTINEL) past_untouched = 0;
+        expect(all_written && past_untouched,
+               mout ? "mono AT3: after a MOut call DecodeData writes one word a sample and no more"
+                    : "mono AT3: without a MOut call DecodeData writes two words a sample and no more");
+        if (!mout) {
+            int pairs_equal = 1;
+            for (uint32_t i = 0; i < n; i++)
+                if (MEM_R16(PCM_OUT + i * 4u) != MEM_R16(PCM_OUT + i * 4u + 2u)) pairs_equal = 0;
+            expect(pairs_equal, "mono AT3: each stereo frame carries the mono sample on both channels");
+            note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
+            const uint32_t rc2 = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
+            note_log[0] = '\0';
+            if (note_capturing)
+                hle_data_stderr_capture_end(note_capture, note_saved_fd, note_log, sizeof(note_log));
+            expect(note_capturing && rc2 == 0u && MEM_R32(OUT_N) > 0u &&
+                       strstr(note_log, kMonoAsStereoNote) == NULL,
+                   "mono AT3: the next stereo decode of the mono track does not repeat the note");
+        }
+        (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+}
+
 static void test_at3_synthetic_decode_bookkeeping(void) {
     enum {
         TRACK = 0x08002000u,
@@ -49149,27 +49638,30 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
      * delay 0 or 955..1797 gives 1024 - ((delay + 69) mod 1024) samples, a
      * delay of 1..954 is refused by every decode with 0x80630002 and 0 samples,
      * and the next-sample query before the call already reports the length.
-     * The position after the call is the samples returned. */
+     * The position after the call is the samples returned. From delay 1387 the
+     * fact samples + delay + 69 must fit the data frames (#3703), so those rows
+     * use the frame and sample counts of the measured tracks. */
     {
-        static const struct { uint32_t delay, ret, samples; const char *what; } rows[] = {
-            {0u, 0u, 955u, "AT3 fact delay 0 gives a 955-sample first call"},
-            {1024u, 0u, 955u, "AT3 fact delay 1024 gives a 955-sample first call"},
-            {955u, 0u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
-            {956u, 0u, 1023u, "AT3 fact delay 956 gives a 1023-sample first call"},
-            {1387u, 0u, 592u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
-            {1797u, 0u, 182u, "AT3 fact delay 1797 gives a 182-sample first call"},
-            {500u, 0x80630002u, 0u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
-            {100u, 0x80630002u, 0u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
-            {1u, 0x80630002u, 0u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
+        static const struct { uint32_t delay, ret, samples, frames, fact; const char *what; } rows[] = {
+            {0u, 0u, 955u, 1u, 1024u, "AT3 fact delay 0 gives a 955-sample first call"},
+            {1024u, 0u, 955u, 1u, 1024u, "AT3 fact delay 1024 gives a 955-sample first call"},
+            {955u, 0u, 1024u, 1u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
+            {956u, 0u, 1023u, 1u, 1024u, "AT3 fact delay 956 gives a 1023-sample first call"},
+            {1387u, 0u, 592u, 3u, 1024u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
+            {1797u, 0u, 182u, 4u, 2048u, "AT3 fact delay 1797 gives a 182-sample first call"},
+            {500u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
+            {100u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
+            {1u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
         };
         for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
             uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3,
                                            0u, 0u, 0u);
             expect(rid < 8u, "AT3 fact-delay leg allocates a context");
             if (rid >= 8u) return;
-            td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES,
+            td1096_build_at3_frames(TRACK, 0x0270u, rows[r].frames, rows[r].fact,
                                     rows[r].delay);
-            expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, rid, TRACK, 380u, 0u) == 0u,
+            expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, rid, TRACK,
+                                   TD1096_HEADER + rows[r].frames * TD1096_FRAME, 0u) == 0u,
                    "AT3 SetData accepts the fact-delay leg's track");
             const uint32_t length = 1024u - (rows[r].delay + 69u) % 1024u;
             MEM_W32(OUT_N, 0xffffffffu);
@@ -49449,7 +49941,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
 
     td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 2048u);
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == AT1096_BAD_CODEC_PARAMS,
-           "#1096: sceAtracSetData refuses an 8-byte fact chunk with delay 2048 (0x80630008)");
+           "#1096: sceAtracSetData refuses a delay-2048 track whose samples overrun its one frame (0x80630008)");
     expect(td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA,
            "#1096: the DecodeData after the refused SetData returns 0x80630010");
 
@@ -49462,22 +49954,135 @@ static void test_at3_set_data_delay_2048_1096(void) {
            "#1096: and decodes it (955-sample first call)");
     (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 
-    /* The measured boundary (PSP-AT3-002, 2026-10-31): 1797 is accepted, 1855 and 2047 are refused. */
+    /* sceAtracSetData's fit rule, MEASURED on a PSP-3000 (system software 6.61, XMB context;
+     * #3703, PSP-AT3-002 at3-delay-sweep, 2026-12-04,
+     * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404): a plain
+     * stereo AT3 track of 304-byte frames is accepted exactly when its fact samples + delay + 69
+     * fit its data frames x 1024, with no upper delay bound; one sample over is refused with
+     * 0x80630008 and leaves no data. Each row is one measured track: SetData's result, and for an
+     * accepted track the next-sample count before the first decode and the per-call counts of up
+     * to five sceAtracDecodeData calls (the frames are silent, so which samples are output is not
+     * measured). The probe's header is plain stereo: the PSP refused the joint-stereo 304-byte
+     * header td1096_build_at3_frames writes. `checked` calls are compared, and the end flag
+     * only when every measured call is: where the data holds more than samples + delay + 69,
+     * the HLE ends a whole frame early (its position counts the first call's dropped samples),
+     * so only the calls before the PSP's last are pinned there (#3776). */
+    {
+        enum { M_TRACK = 0x08100000u, M_HALF = TD1096_FRAME / 2u };
+        static const struct {
+            uint32_t frames, samples, delay, ret;
+            uint32_t calls[5];
+            unsigned ncalls, checked;
+            int ends;
+            const char *what;
+        } measured[] = {
+            {3u, 1024u, 1387u, 0u, {592u, 432u}, 2u, 1u, 1, "#3703: 3 frames, 1024 samples, delay 1387 fits: accepted, first call 592"},
+            {4u, 2048u, 1797u, 0u, {182u, 1024u, 842u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1797 fits: accepted, 182, 1024"},
+            {4u, 2300u, 1797u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2300 samples, delay 1797 overruns: refused"},
+            {4u, 2048u, 1855u, 0u, {124u, 1024u, 900u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1855 fits: accepted, 124, 1024"},
+            {4u, 2172u, 1855u, 0u, {124u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2172 samples, delay 1855 fits exactly: 124, 1024, 1024 (end)"},
+            {4u, 2173u, 1855u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2173 samples, delay 1855 is one over: refused"},
+            {3u, 1089u, 1914u, 0u, {65u, 1024u}, 2u, 2u, 1, "#3703: 3 frames, 1089 samples, delay 1914 fits exactly: 65, 1024 (end)"},
+            {3u, 1090u, 1914u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 3 frames, 1090 samples, delay 1914 is one over: refused"},
+            {64u, 61440u, 1914u, 0u, {65u, 1024u, 1024u, 1024u, 1024u}, 5u, 5u, 0, "#3703: 64 frames, 61440 samples, delay 1914 fits: 65, then 1024 each"},
+            {4u, 2049u, 1978u, 0u, {1u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2049 samples, delay 1978 fits exactly: 1, 1024, 1024 (end)"},
+            {4u, 2050u, 1978u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2050 samples, delay 1978 is one over: refused"},
+            {4u, 2048u, 1979u, 0u, {1024u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1979 fits exactly: accepted, 1024, 1024 (end)"},
+            {4u, 2049u, 1979u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2049 samples, delay 1979 is one over: refused"},
+            {4u, 2027u, 2000u, 0u, {1003u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2027 samples, delay 2000 fits exactly: 1003, 1024 (end)"},
+            {5u, 2048u, 2047u, 0u, {956u, 1024u, 68u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2047 fits: accepted, 956, 1024"},
+            {5u, 2048u, 2048u, 0u, {955u, 1024u, 69u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2048 fits: accepted, 955, 1024"},
+            {5u, 2051u, 3000u, 0u, {3u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 5 frames, 2051 samples, delay 3000 fits exactly: 3, 1024, 1024 (end)"},
+            {6u, 1024u, 3072u, 0u, {955u, 69u}, 2u, 1u, 1, "#3703: 6 frames, 1024 samples, delay 3072 fits: accepted, first call 955"},
+        };
+        for (unsigned r = 0; r < sizeof(measured) / sizeof(measured[0]); r++) {
+            const uint32_t frames = measured[r].frames;
+            td1096_build_at3_frames(M_TRACK, 0x0270u, frames, measured[r].samples, measured[r].delay);
+            td24c_wr16(M_TRACK + 44u, 0u);   /* plain stereo, as the probe's tracks */
+            td24c_wr16(M_TRACK + 46u, 0u);
+            for (uint32_t f = 0; f < frames; f++) {
+                const uint32_t frame = M_TRACK - 0x08000000u + TD1096_HEADER + f * TD1096_FRAME;
+                g_mem[frame + TD1096_FRAME - 2u] = 0u;
+                g_mem[frame + M_HALF] = 0xa0u;   /* the second channel's own sound unit */
+            }
+            id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+            expect(id < 8u, "#3703: a context for the measured track");
+            if (id >= 8u) return;
+            const uint32_t set = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, M_TRACK,
+                                                 TD1096_HEADER + frames * TD1096_FRAME, 0u);
+            int ok = set == measured[r].ret;
+            if (ok && measured[r].ret) {
+                ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA;
+            } else if (ok) {
+                MEM_W32(OUT_N, 0xffffffffu);
+                ok = td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, OUT_N, 0u, 0u) == 0u &&
+                     MEM_R32(OUT_N) == measured[r].calls[0];
+                for (unsigned c = 0; ok && c < measured[r].checked; c++) {
+                    const int last = measured[r].ends && c + 1u == measured[r].ncalls;
+                    ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == 0u &&
+                         MEM_R32(OUT_N) == measured[r].calls[c] &&
+                         (measured[r].checked < measured[r].ncalls ||
+                          MEM_R32(OUT_END) == (last ? 1u : 0u));
+                }
+            }
+            expect(ok, measured[r].what);
+            (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+        }
+    }
+
+    /* Where the rule starts: from 1387, the lowest delay of the #3703 sweep, an overrun is
+     * refused (measured from 1797; at 1387 .. 1796 it follows from the rule holding at every
+     * delay tried). Below 1387 the rule is not applied: the #3703 synthetic delay-0 tracks were
+     * refused for a reason not yet established, so a low delay keeps its acceptance. */
     id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 2047u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0x80630008u,
-           "#1096: delay 2047 is refused by SetData with 0x80630008");
-    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1855u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0x80630008u,
-           "#1096: delay 1855, the lowest refused, is refused by SetData with 0x80630008");
-    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1797u);
+    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1386u);
     expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0u,
-           "#1096: delay 1797, the highest measured accepted, is accepted");
+           "#1096: delay 1386, below the fit rule, is accepted whatever the data length");
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1387u);
+    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) ==
+                          AT1096_BAD_CODEC_PARAMS,
+           "#3703: delay 1387 whose samples overrun the one frame is refused with 0x80630008");
+    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+
+    /* The measured 2026-10-31 stream's shape (#1096): 52964 bytes, frames from byte 76, so 52888
+     * data bytes, 173.97 frames of 304. With its 176256 fact samples 1797 was accepted and 1855
+     * refused on the PSP. Counting the partial last frame (174 frames, 178176 samples) keeps
+     * 1797 accepted, where 173 frames would refuse it; a delay-1914 track of that shape filling
+     * 174 frames exactly is accepted, one sample more refused (the round-up stays INFERRED:
+     * every #3703 track held whole frames). */
+    {
+        enum { BIG = 0x08100000u, BIG_FILE = 52964u, BIG_DATA = BIG_FILE - TD1096_HEADER,
+               BIG_FIT = 174u * 1024u - 1914u - 69u, FIT_FRAMES = 3u, FIT_DELAY = 1914u,
+               FIT_SAMPLES = FIT_FRAMES * 1024u - FIT_DELAY - 69u };
+        static const struct { uint32_t samples, delay, ret; const char *what; } big[] = {
+            {176256u, 1797u, 0u, "#1096: 52964-byte shape: delay 1797 is accepted, as measured"},
+            {176256u, 1855u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: delay 1855 is refused, as measured"},
+            {BIG_FIT, 1914u, 0u, "#1096: 52964-byte shape: delay 1914 filling 174 frames is accepted (the partial last frame counts)"},
+            {BIG_FIT + 1u, 1914u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: one sample past 174 frames is refused"},
+        };
+        for (unsigned r = 0; r < sizeof(big) / sizeof(big[0]); r++) {
+            td1096_build_at3_frames(BIG, 0x0270u, (BIG_DATA + TD1096_FRAME - 1u) / TD1096_FRAME,
+                                    big[r].samples, big[r].delay);
+            td24c_wr32(BIG + 4u, BIG_FILE - 8u);
+            td24c_wr32(BIG + 72u, BIG_DATA);
+            uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, BIG, BIG_FILE, 0u, 0u);
+            expect(big[r].ret ? rid == big[r].ret : rid < 8u, big[r].what);
+            if (rid < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, rid, 0u, 0u, 0u);
+        }
+        /* A data chunk claiming more bytes than the RIFF holds counts only up to the RIFF end
+         * (a project-authored bound). */
+        td1096_build_at3_frames(TRACK, 0x0270u, FIT_FRAMES, FIT_SAMPLES + 1024u, FIT_DELAY);
+        td24c_wr32(TRACK + 72u, (FIT_FRAMES + 1u) * TD1096_FRAME);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK,
+                               TD1096_HEADER + FIT_FRAMES * TD1096_FRAME, 0u, 0u) ==
+                   AT1096_BAD_CODEC_PARAMS,
+               "#1096: a data chunk size past the RIFF end does not let a delay-1914 overrun through");
+        id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+        expect(id == 0u, "#1096: the refused overrun tracks left every ID free");
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
 
     /* The *AndGetID call shares the analysis (UNMEASURED beyond SetData) and
      * hands out no ID for a refused track. */
@@ -62592,6 +63197,27 @@ static void test_psp_mutex(void) {
     expect(m_rec > 0 && mtx_get_info(m_rec, &info) && info.initCount == 5 &&
            info.currentCount == 5 && info.lockThread == (int32_t)cur->uid,
            "T05: recursive CreateMutex initCount=5 succeeds");
+
+    /* ---- Count: a PSP creates 1024 mutexes in a row (#3745) ----
+     * PSPAutotests tests/threads/mutex/create.expected at 2ed7c9c5, recorded on a PSP:
+     * "Create 1024: OK". No public reference gives a fixed mutex count, so any limit the table
+     * gains must admit these. */
+    {
+        static uint32_t many[1024];
+        const uint32_t name_addr = FIXTURE_LOW_RAM(0x00250000u);
+        fd_guest_copy(name_addr, "create", sizeof("create"));
+        int made = 0;
+        while (made < 1024) {
+            many[made] = mtx_create_raw(name_addr, 0u, 0);
+            if ((int32_t)many[made] <= 0) break;
+            made++;
+        }
+        expect(made == 1024, "Count: 1024 CreateMutex calls in a row all succeed, as on a PSP");
+        int deleted = 0;
+        while (made > 0)
+            if (mtx_delete(many[--made]) == 0u) deleted++;
+        expect(deleted == 1024, "Count: and all 1024 delete");
+    }
 
     /* ---- T06: Deletion error handling ---- */
     expect(mtx_delete(0) == 0x800201c3u, "T06: DeleteMutex 0 returns 0x800201c3");
@@ -79398,6 +80024,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msg_dialog_abort_without_update();
     test_io_devctl_memory_stick();
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
+    test_memstick_card_limits_writes();
+    test_memstick_card_admission_edges();
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
@@ -79407,6 +80035,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();
+    test_savedata_save_respects_the_card();
     test_savedata_commit_faults();
     test_savedata_nested_outputs();
     test_savedata_directory_read_error();
@@ -79686,6 +80315,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_mp3_error_paths();
     test_mp3_low_level();
     test_at3_synthetic_decode_bookkeeping();
+    test_atrac_mono_track_decodes_stereo();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();

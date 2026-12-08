@@ -7782,8 +7782,18 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
     uint32_t fact_size = at3 && (atrac_fuzz_rand() & 1u) ? 12u : 8u;
     track->fact_at = at;
     p = atrac_fuzz_chunk(t, at, "fact", fact_size, track);
-    atrac_put32(t + p, frames * spf - atrac_fuzz_pick(0u, spf - 1u));
-    atrac_put32(t + p + 4u, atrac_fuzz_pick(0u, at3 ? 1800u : 4096u));
+    uint32_t fact_samples = frames * spf - atrac_fuzz_pick(0u, spf - 1u);
+    uint32_t fact_delay = atrac_fuzz_pick(0u, at3 ? 1800u : 4096u);
+    /* From delay 1387 sceAtracSetData accepts a plain AT3 track with an 8-byte fact chunk
+     * only when its samples + delay + 69 fit the data frames (#3703): such a seed keeps its
+     * samples inside the frames, and a one-frame seed, where no sample fits, a lower delay. */
+    if (at3 && fact_size == 8u && fact_delay >= 1387u) {
+        if (frames * spf <= fact_delay + 69u) fact_delay -= 1387u;
+        else if (fact_samples > frames * spf - fact_delay - 69u)
+            fact_samples = frames * spf - fact_delay - 69u;
+    }
+    atrac_put32(t + p, fact_samples);
+    atrac_put32(t + p + 4u, fact_delay);
     at = p + fact_size;
     if (atrac_fuzz_rand() & 1u) {
         track->smpl_at = at;

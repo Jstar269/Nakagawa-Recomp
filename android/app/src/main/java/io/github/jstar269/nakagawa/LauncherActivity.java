@@ -6,8 +6,11 @@ package io.github.jstar269.nakagawa;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -23,6 +26,7 @@ import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -54,6 +58,30 @@ public class LauncherActivity extends SDLActivity {
      * libc is not the one Os.setenv changes.
      */
     private static native void nativeImportEnvironment();
+
+    /** Called by the import worker. A document ID can be opaque, and a pipe has no seekable size. */
+    private byte[][] queryImportMetadata(String uri) {
+        byte[][] metadata = new byte[2][];
+        String[] columns = { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE };
+        try (Cursor cursor = getContentResolver().query(Uri.parse(uri), columns, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int name = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int size = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (name >= 0 && !cursor.isNull(name)) {
+                    metadata[0] = cursor.getString(name).getBytes(StandardCharsets.UTF_8);
+                }
+                if (size >= 0 && !cursor.isNull(size)) {
+                    long bytes = cursor.getLong(size);
+                    if (bytes >= 0) {
+                        metadata[1] = Long.toString(bytes).getBytes(StandardCharsets.US_ASCII);
+                    }
+                }
+            }
+        } catch (RuntimeException failure) {
+            Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable");
+        }
+        return metadata;
+    }
 
     private UnpackPanel mUnpackPanel;
 

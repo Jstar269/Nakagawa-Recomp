@@ -1,8 +1,8 @@
 # Android development
 
 Status: the launcher and the source-owned showcase demos build into one APK for arm64-v8a and
-x86_64 and run in the Android emulator. Retail games, importing a disc on the device and a
-supported-device list are not available ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+x86_64 and run in the Android emulator. Retail games and the on-device document picker round
+trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
 
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
@@ -119,7 +119,9 @@ with that ABI's Clang, and a way to choose between them on the device; neither e
 APK's native library folder and bundles its image as `titles/<id>/<id>_image.bin`, for the debug
 route [below](#run-in-the-emulator); the launcher does not use it. Each `<id>` is the title id the
 package records (`package.json` `title.id`, the catalogue's), and Gradle refuses a package that
-records another.
+records another. The generated C compiles at the level a PC package uses (`PACKAGE_RECOMP_OPT` in
+`tools/nk_core/package_cache.py`), with the units the package's `<game>_recomp_opt.mk` lowers, so a
+package folder without that file stops the configure; rebuild it with the current tools.
 
 Hosted CI's Android launcher build job builds that launcher-only APK for arm64-v8a from a
 clean checkout, with the versions listed under [Prerequisites](#prerequisites), on every change
@@ -576,12 +578,33 @@ carries none, so an update to the launcher-only APK leaves no old demo listed. T
 the first start's main thread before the launcher shows: about 7.5 s in the emulator under ARM
 translation, with no "isn't responding" dialog; on a device it is not yet measured.
 
+### Picked discs and fonts
+
+The system document picker can supply a display name independently of its document ID. The
+launcher uses that name and checks the provider's declared length when one is available,
+including for a non-seekable stream. The disc wizard and the library's **Add Disc** action show
+the same copy and local write-check progress. A picked PGF is passed to the font cache as one
+file. If another font change holds the cache, the operation reports that it is busy and can be
+retried.
+
+A picked disc stays pending until the library saves the title. Refusing the disc or leaving
+the setup disc flow clears the pending copy. Startup and the next disc import recover an
+interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
+imported copy it will reclaim and verifies the copy against its write record. Files without a
+matching record stay in place.
+
+SDL can stop the copy between stream reads. It offers no way to interrupt a provider call
+already in progress, so closing the launcher detaches a worker still in such a call and records
+`DISC_IMPORT_FAILED` in the player log. If the provider returns, the worker rolls back its
+pending disc copy. If the process exits first, the next startup recovers it. A provider still
+holding the import lock can refuse another disc import until its call returns or the process exits.
+
 ## Limits
 
 | Area | Status |
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
-| Disc import | Picking the user's own ISO through the system document picker (SAF) is not wired. |
+| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); not yet measured with a retail title on a device. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |

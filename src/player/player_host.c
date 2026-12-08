@@ -7,10 +7,12 @@
 
 #include "player_host.h"
 #include "player_state.h"
+#include "setup_staging.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
 #include "nk_ui_widgets.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,11 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>  /* SetCurrentProcessExplicitAppUserModelID */
+#endif
+
+#if defined(__ANDROID__)
+#include <jni.h>
+#include <SDL3/SDL_system.h>
 #endif
 
 void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
@@ -185,4 +192,102 @@ bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path) {
     bool saved = SDL_SaveBMP(pixels, path);
     SDL_DestroySurface(pixels);
     return saved;
+}
+
+#if defined(__ANDROID__)
+static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize index) {
+    jbyteArray bytes = (jbyteArray)(*env)->GetObjectArrayElement(env, metadata, index);
+    if (!bytes) return NULL;
+    jsize length = (*env)->GetArrayLength(env, bytes);
+    char *text = (char *)malloc((size_t)length + 1u);
+    if (text) {
+        (*env)->GetByteArrayRegion(env, bytes, 0, length, (jbyte *)text);
+        text[length] = '\0';
+        if ((*env)->ExceptionCheck(env) || memchr(text, '\0', (size_t)length)) {
+            free(text);
+            text = NULL;
+        }
+    }
+    (*env)->DeleteLocalRef(env, bytes);
+    return text;
+}
+
+static char *player_host_document_metadata(const char *uri, int64_t *size) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env || (*env)->PushLocalFrame(env, 8) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
+    jmethodID query = cls ? (*env)->GetMethodID(env, cls, "queryImportMetadata", "(Ljava/lang/String;)[[B")
+                          : NULL;
+    jstring document = query ? (*env)->NewStringUTF(env, uri) : NULL;
+    jobjectArray metadata = document
+        ? (jobjectArray)(*env)->CallObjectMethod(env, activity, query, document) : NULL;
+    char *name = NULL;
+    if (!(*env)->ExceptionCheck(env) && metadata) {
+        name = player_host_metadata_text(env, metadata, 0);
+        if (!(*env)->ExceptionCheck(env)) {
+            char *length = player_host_metadata_text(env, metadata, 1);
+            if (length && *length) {
+                char *end;
+                errno = 0;
+                long long bytes = strtoll(length, &end, 10);
+                if (errno == 0 && *end == '\0' && bytes >= 0) *size = bytes;
+            }
+            free(length);
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return name;
+}
+#endif
+
+typedef struct {
+    SDL_IOStream *io;
+    const PlayerStageImportOptions *options;
+} PlayerHostImportStream;
+
+static ptrdiff_t player_host_sdl_io_read(void *ctx, void *buf, size_t cap) {
+    PlayerHostImportStream *stream = (PlayerHostImportStream *)ctx;
+    const PlayerStageImportOptions *options = stream->options;
+    if (options->cancelled && options->cancelled(options->callback_ctx)) return -1;
+    size_t got = SDL_ReadIO(stream->io, buf, cap);
+    if (options->cancelled && options->cancelled(options->callback_ctx)) return -1;
+    if (got > 0) return (ptrdiff_t)got;
+    return SDL_GetIOStatus(stream->io) == SDL_IO_STATUS_EOF ? 0 : -1;
+}
+
+bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
+                                    PlayerStageImportOptions options,
+                                    char *out_path, size_t out_path_size, char out_sha256[65],
+                                    char *error, size_t error_size) {
+    char filename[256];
+    char *name = NULL;
+    int64_t size = -1;
+#if defined(__ANDROID__)
+    name = player_host_document_metadata(uri, &size);
+#endif
+    bool named = player_stage_prepare_document(uri, name, size, font, &options,
+                                                filename, sizeof(filename), error, error_size);
+    free(name);
+    if (!named) return false;
+    if (options.cancelled && options.cancelled(options.callback_ctx)) return false;
+
+    SDL_IOStream *io = SDL_IOFromFile(uri, "rb");
+    if (!io) {
+        if (error && error_size) {
+            snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", SDL_GetError());
+        }
+        return false;
+    }
+    if (options.expected_bytes < 0) options.expected_bytes = SDL_GetIOSize(io);
+    PlayerHostImportStream stream = { io, &options };
+    bool ok = player_stage_import_stream_verified(player_host_sdl_io_read, &stream, dest_dir,
+                                                  filename, &options, out_path, out_path_size,
+                                                  out_sha256, error, error_size);
+    SDL_CloseIO(io);
+    return ok;
 }

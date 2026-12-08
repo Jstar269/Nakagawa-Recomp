@@ -1354,6 +1354,12 @@
         "player"
       ]
     },
+    "DISC_IMPORT_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISC_PATH_TOO_LONG": {
       "stage": "host",
       "in": [
@@ -1385,6 +1391,12 @@
       ]
     },
     "FACTORY_RESET_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "FACTORY_RESET_UNVERIFIED_ROOT": {
       "stage": "host",
       "in": [
         "player"
