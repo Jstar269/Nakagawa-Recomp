@@ -25,6 +25,7 @@ from analyze import (  # noqa: E402
     branch_target, branch_kind, BRANCH_LINK, BRANCH_UNCOND,
 )
 import prxload  # noqa: E402
+from psp_import_table import ImportTableError, parse_export_table  # noqa: E402
 import elf_bounds  # noqa: E402
 from elf_bounds import checked_mul, checked_span, image_extent, validate_elf32_envelope  # noqa: E402
 from test_import_name_safety import build_synthetic_import_prx  # noqa: E402
@@ -374,6 +375,30 @@ class TestElfEnvelopeEdges(unittest.TestCase):
                 path.write_bytes(blob)
                 with self.assertRaisesRegex(ValueError, "section"):
                     prxload.Prx(str(path), 0)
+
+    def test_nobits_conceptual_offset_may_be_past_eof(self) -> None:
+        offset = 0x1000
+        for size in (0, 16):
+            blob, _ = elf32_with_shdrs(
+                sec_type=8, sec_off=offset, sec_size=size, sec_flags=0x2
+            )
+            struct.pack_into("<H", blob, 18, 8)  # EM_MIPS
+            self.assertGreater(offset, len(blob))
+            with self.subTest(reader="analyzer", size=size):
+                elf = analyze.Elf(blob)
+                self.assertEqual(elf.envelope_findings, [])
+            with self.subTest(reader="export table", size=size):
+                self.assertIsNone(parse_export_table(blob))
+
+            # The same offset is still invalid for a file-backed section.
+            blob, _ = elf32_with_shdrs(sec_off=offset, sec_size=size, sec_flags=0x2)
+            struct.pack_into("<H", blob, 18, 8)  # EM_MIPS
+            with self.subTest(reader="analyzer", size=size):
+                with self.assertRaisesRegex(ValueError, "section 0"):
+                    analyze.Elf(blob)
+            with self.subTest(reader="export table", size=size):
+                with self.assertRaisesRegex(ImportTableError, "section header 0"):
+                    parse_export_table(blob)
 
     def test_unread_section_past_eof_is_read_empty(self) -> None:
         # A packer that drops the last byte of a trailing .strtab (a non-loaded
