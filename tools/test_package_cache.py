@@ -3137,6 +3137,8 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         user_root = self.user_root
 
         def preflight(st: Any) -> None:
+            # The real preflight's last check (_package_preflight); the rest needs a disc image.
+            st.code_captures = nk_cli._package_code_captures(st, user_root)
             st.user_root = user_root
 
         def cache_check(st: Any) -> int:
@@ -3153,13 +3155,17 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
             progress_json=progress, log_file=log_file, **extra,
         )
         stderr = io.StringIO()
+        callers_value = os.environ.get("CODEGEN_USER_ARGS")
         with mock.patch.object(nk_cli, "_package_preflight", side_effect=preflight), \
                 mock.patch.object(nk_cli, "_package_extract"), \
                 mock.patch.object(nk_cli, "_package_identity"), \
                 mock.patch.object(nk_cli, "_package_cache_check", side_effect=cache_check), \
                 contextlib.redirect_stderr(stderr):
             seen["status"] = nk_cli.cmd_build_package(args)
-        self.assertNotIn("CODEGEN_USER_ARGS", os.environ, "the build restores the variable")
+        self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers_value,
+                         "the build restores the variable")
+        if callers_value is None:
+            self.assertNotIn("CODEGEN_USER_ARGS", os.environ, "the build restores the variable")
         seen["stderr"] = stderr.getvalue()
         seen["log"] = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
         seen["events"] = ([json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
@@ -3214,7 +3220,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         seen = self._build()
         self.assertEqual(seen["status"], 1)
         self.assertEqual(seen["cache_checks"], 0, "no stage after the identity ran")
-        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: recorded code capture {damaged.name} is "
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {damaged.name} is "
                       "damaged", seen["stderr"])
         self.assertEqual(seen["events"][-1]["status"], "FAIL")
         self.assertIn("PACKAGE_CODE_CAPTURE_INVALID", seen["events"][-1]["message"])
@@ -3226,7 +3232,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         seen = self._build()
         self.assertEqual(seen["status"], 1)
         self.assertEqual(seen["cache_checks"], 0)
-        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: recorded code capture {foreign.name} does not "
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {foreign.name} does not "
                       f"hold the bytes its name records (its contents would be named {real.name})",
                       seen["stderr"])
 
@@ -3238,6 +3244,37 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         seen = self._build(code_captures=[given])
         self.assertEqual(seen["status"], 0, seen["stderr"])
         self.assertEqual(seen["user_args"], self._codegen_args([given]))
+
+    def test_the_callers_own_codegen_arguments_are_kept_and_restored(self) -> None:
+        # A value the caller set (here an --omit-aot) stays in front of the captures during the
+        # build and is the variable's value again afterwards, captures or none.
+        callers = "--omit-aot=0x08804000"
+        os.environ["CODEGEN_USER_ARGS"] = callers
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], callers)
+        capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], f"{callers} {self._codegen_args([capture])}")
+        self.assertEqual(seen["options"]["code_captures"], 1)
+        self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
+
+    def test_the_callers_value_is_restored_when_the_build_fails(self) -> None:
+        callers = "--omit-aot=0x08804000"
+        capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        with mock.patch.dict(os.environ, {"CODEGEN_USER_ARGS": callers}):
+            with self.assertRaises(RuntimeError):
+                with nk_cli._code_captures_in_codegen_args([capture]):
+                    self.assertEqual(os.environ["CODEGEN_USER_ARGS"],
+                                     f"{callers} {self._codegen_args([capture])}")
+                    raise RuntimeError("the build stopped")
+            self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
+        os.environ.pop("CODEGEN_USER_ARGS", None)
+        with self.assertRaises(RuntimeError):
+            with nk_cli._code_captures_in_codegen_args([capture]):
+                raise RuntimeError("the build stopped")
+        self.assertNotIn("CODEGEN_USER_ARGS", os.environ)
 
     def test_both_option_builders_count_captures_identically(self) -> None:
         paths = [Path("/data/a/code_capture_08a10000_0123456789abcdef.nkcap"),
