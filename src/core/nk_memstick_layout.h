@@ -371,10 +371,27 @@ NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
  * whose name goes to `name` (when given). The layout record and the left-by-choice records
  * stay, and the old folders are never touched, so the next plan starts from them as they are.
  * OK with an empty name when there was nothing to set aside; NK_MEMSTICK_LAYOUT_INVALID once
- * the stick is in place. */
+ * the stick is in place.
+ *
+ * The set-aside is one step that a stop cannot split: it first writes the folder's name to
+ * .nakagawa-migration/set-aside.pending, then renames, then removes that marker. While the
+ * marker is there, a call finishes that set-aside into the folder the marker names instead of
+ * starting another, and nk_memstick_open_shared and nk_memstick_prepare_shared finish it before
+ * anything else (#2744: a stop between the renames left a journal whose copies were gone, which
+ * every later start refused). A marker that names no set-aside folder is
+ * NK_MEMSTICK_LAYOUT_DAMAGED, named MIGRATION_JOURNAL_DAMAGED. */
 NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_root, char *name,
                                                            size_t name_size, char *err,
                                                            size_t err_size);
+
+/* True while a set-aside that was stopped part way has its marker (above). Reads only. */
+bool nk_memstick_savedata_move_set_aside_pending(const char *saves_root);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Test builds only: the next set-aside stops, as a process ended there would, once `renames`
+ * of its renames are done (3: after the last, before the marker is removed). -1 turns it off. */
+void nk_memstick_test_stop_set_aside_after(int renames);
+#endif
 
 /* The frozen first-move plan, and the same old folders scanned again now, as the copy's own
  * check scans them: for naming the folders that changed or cannot be read since the plan was

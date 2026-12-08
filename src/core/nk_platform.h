@@ -760,7 +760,8 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
  * desktop (the child inherits the locked descriptor) and Win32 (the child dies with the
  * launcher's job). False on Android, where the game is an app process of its own and the lock
  * stays in the launcher's, which Android may end while the game plays: there a package launch
- * keeps the game's own save folder (SHARED_STICK_DEFERRED). */
+ * keeps the game's own save folder (SHARED_STICK_DEFERRED). The player's Saves page does not
+ * ask: with no first move there is no layout record, so it shows the per-game folders too. */
 bool nk_platform_title_holds_launch_lock(void);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a

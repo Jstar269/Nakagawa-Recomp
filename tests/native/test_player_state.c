@@ -7629,6 +7629,28 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(nk_platform_remove_tree(s.paths.lock, NULL));
     assert(stick_test_has_text(s.paths.stick, relative, "own old"));
 
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The lock's own refusal other than a holder (the saves folder takes no new lock file) is
+       the same I/O failure, never a busy stick. POSIX only: a folder that refuses new files
+       for its owner. */
+    if (geteuid() != 0) {
+        if (!nk_platform_path_missing(s.paths.lock)) assert(nk_remove_utf8(s.paths.lock) == 0);
+        assert(chmod(s.paths.saves, 0555) == 0);
+        PlayerSavesResult refused = player_app_back_up_saves(
+            app, 0, "20261129-095945", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+            sizeof(error));
+        assert(chmod(s.paths.saves, 0755) == 0);
+        if (!strstr(error, "SAVES_LAYOUT_IO")) fprintf(stderr, "lock not made: %s\n", error);
+        assert(refused == PLAYER_SAVES_FAILED && strstr(error, "SAVES_LAYOUT_IO") != NULL &&
+               !strstr(error, "STICK_IN_USE") && backup[0] == '\0');
+        assert(nk_platform_path_missing(s.paths.lock));
+        assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
+        assert(stick_test_has_text(s.paths.stick, relative, "own old"));
+    } else {
+        puts("[PLAYER_STATE_TEST] SKIP lock refused by a read-only saves folder: running as root");
+    }
+#endif
+
     /* Back up: a ZIP of the title's units only (its own and the shared one), named as on the
        stick, under the same name and folder as before, read back whole. */
     assert(player_app_back_up_saves(app, 0, "20261129-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
@@ -18273,6 +18295,234 @@ static void memstick_assert_ready(const char *saves) {
     nk_memstick_layout_free(&layout);
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Every file under a folder as "relative path<TAB>SHA-256" lines, sorted: two listings are equal
+   when the same files hold the same bytes, none missing and none twice. */
+typedef struct {
+    char lines[48][NK_MAX_PATH + 72];
+    size_t count;
+    char base[NK_MAX_PATH + 160];
+    char prefix[NK_MAX_PATH];
+} MemstickListing;
+
+static bool memstick_listing_entry(const char *name, bool is_dir, void *ctx) {
+    MemstickListing *listing = ctx;
+    const char sep = nk_platform_path_separator();
+    char saved_base[sizeof(listing->base)], saved_prefix[sizeof(listing->prefix)];
+    snprintf(saved_base, sizeof(saved_base), "%s", listing->base);
+    snprintf(saved_prefix, sizeof(saved_prefix), "%s", listing->prefix);
+    char path[sizeof(listing->base) + 128], relative[sizeof(listing->prefix) + 128];
+    snprintf(path, sizeof(path), "%s%c%s", saved_base, sep, name);
+    snprintf(relative, sizeof(relative), "%s%s%s", saved_prefix, saved_prefix[0] ? "/" : "", name);
+    if (is_dir) {
+        snprintf(listing->base, sizeof(listing->base), "%s", path);
+        snprintf(listing->prefix, sizeof(listing->prefix), "%s", relative);
+        assert(nk_platform_list_dir(path, memstick_listing_entry, listing));
+        snprintf(listing->base, sizeof(listing->base), "%s", saved_base);
+        snprintf(listing->prefix, sizeof(listing->prefix), "%s", saved_prefix);
+        return true;
+    }
+    assert(listing->count < sizeof(listing->lines) / sizeof(listing->lines[0]));
+    char sha[65];
+    fixture_sha_file(path, sha);
+    snprintf(listing->lines[listing->count++], sizeof(listing->lines[0]), "%s\t%s", relative, sha);
+    return true;
+}
+
+static int memstick_listing_order(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static void memstick_list(MemstickListing *listing, const char *folder) {
+    memset(listing, 0, sizeof(*listing));
+    snprintf(listing->base, sizeof(listing->base), "%s", folder);
+    if (nk_platform_path_missing(folder)) return;
+    assert(nk_platform_list_dir(folder, memstick_listing_entry, listing));
+    qsort(listing->lines, listing->count, sizeof(listing->lines[0]), memstick_listing_order);
+}
+
+/* Leaves out the file the synthetic runtime writes on the stick when it runs. */
+static void memstick_listing_drop_runtime_marker(MemstickListing *listing) {
+    for (size_t i = 0; i < listing->count; ++i) {
+        if (strncmp(listing->lines[i], "f511_repeat.marker\t", 19u) != 0) continue;
+        memmove(listing->lines[i], listing->lines[i + 1u],
+                (listing->count - i - 1u) * sizeof(listing->lines[0]));
+        --listing->count;
+        return;
+    }
+}
+
+static bool memstick_listing_same(const MemstickListing *a, const MemstickListing *b) {
+    if (a->count != b->count) return false;
+    for (size_t i = 0; i < a->count; ++i) {
+        if (strcmp(a->lines[i], b->lines[i]) != 0) return false;
+    }
+    return true;
+}
+
+static void memstick_listing_print(const char *label, const MemstickListing *listing) {
+    fprintf(stderr, "%s (%u files)\n", label, (unsigned)listing->count);
+    for (size_t i = 0; i < listing->count; ++i) fprintf(stderr, "  %s\n", listing->lines[i]);
+}
+
+static bool memstick_set_aside_count(const char *name, bool is_dir, void *ctx) {
+    if (is_dir && strncmp(name, "set-aside-", 10) == 0) ++*(size_t *)ctx;
+    return true;
+}
+
+/* #2744, review of 07b5797aa: a set-aside stopped after `stop` of its three renames (0: before
+   the first, 3: after the last, before its marker goes), then two starts with the old folders
+   as the frozen plan has them. Each start finishes that set-aside into the same folder, plans
+   again and promotes; nothing of the old folders, the stick, the kept copy or the set-aside
+   copy is lost or there twice. `launcher` drives it through nk_launch_start, where the copy's
+   rescan asks for the set-aside; otherwise through the layout calls alone. */
+static void memstick_stopped_set_aside(const NkGameEntry *game, const char *root,
+                                       const char *saves, const NkMemstickPaths *paths,
+                                       int stop, bool launcher) {
+    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32], other[NK_MAX_PATH + 32];
+    char error[512], aside[NK_MAX_PATH], aside_path[NK_MAX_PATH + 32], file[NK_MAX_PATH + 160];
+    MemstickOldFile old[3], common[2];
+    memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+    memstick_join(other, sizeof(other), saves, "TEST05555");
+    memstick_aged_file(&common[0], own, "PSP/SAVEDATA/COMMON01/DATA.BIN", "this game's copy",
+                       1700000000u);
+    memstick_aged_file(&common[1], other, "PSP/SAVEDATA/COMMON01/DATA.BIN", "the newer copy",
+                       1700005000u);
+    NkLaunchSession session;
+    NkFileLock lock;
+    bool complete = false;
+    if (launcher) {
+        /* The whole copy, cancelled at its last check: nothing promoted. */
+        memstick_stock_prepare(&session, game, root);
+        memstick_stock_steps(1u);
+        assert(nk_launch_start(&session) != NK_OK);
+        assert(strcmp(session.last_error, "SAVES_MOVE_CANCELLED") == 0);
+        size_t done = 0u, total = 0u;
+        assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+                   NK_MEMSTICK_COLLISION_COPIED && total > 1u);
+        memstick_stock_prepare(&session, game, root);
+        memstick_stock_steps(total);
+        assert(nk_launch_start(&session) != NK_OK);
+        assert(strcmp(session.last_error, "SAVES_MOVE_CANCELLED") == 0);
+    } else {
+        assert(nk_platform_file_lock_acquire(&lock, paths->lock, 0u));
+        NkMemstickSavePlan plan;
+        assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+        assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+               NK_MEMSTICK_SHARED_MOVING);
+        nk_memstick_save_plan_free(&plan);
+        assert(nk_memstick_savedata_move_resume(saves, 0u, &complete) ==
+                   NK_MEMSTICK_COLLISION_COPIED && complete);
+    }
+    static MemstickListing staged, kept, now;
+    memstick_list(&staged, paths->staging);
+    memstick_list(&kept, paths->kept_copies);
+    assert(staged.count == 4u && kept.count == 1u);
+
+    /* The set-aside, stopped after `stop` renames. Through the launcher it is the copy's own:
+       a changed old folder asks for it. */
+    nk_memstick_test_stop_set_aside_after(stop);
+    if (launcher) {
+        write_text_file(old[2].path, "the loose save, changed");
+        memstick_stock_prepare(&session, game, root);
+        memstick_stock_steps(0u);
+        assert(nk_launch_start(&session) != NK_OK);
+        if (strcmp(session.last_error, "SAVES_LAYOUT_IO") != 0)
+            fprintf(stderr, "stopped set-aside %d: %s\n", stop, session.last_error);
+        assert(strcmp(session.last_error, "SAVES_LAYOUT_IO") == 0);
+        assert(!session.shared_stick_lock.held);
+        /* The old folder is back to the bytes the frozen plan has. */
+        write_text_file(old[2].path, "retired game's loose save");
+    } else {
+        assert(nk_memstick_savedata_move_set_aside(saves, NULL, 0u, error, sizeof(error)) ==
+               NK_MEMSTICK_LAYOUT_IO);
+    }
+    nk_memstick_test_stop_set_aside_after(-1);
+    memstick_old_files_unchanged(old, 3u);
+    memstick_old_files_unchanged(common, 2u);
+    assert(nk_memstick_savedata_move_set_aside_pending(saves));
+    memstick_set_aside_name(paths, aside);
+    assert(aside[0]);
+    memstick_join(aside_path, sizeof(aside_path), paths->migration, aside);
+    assert(nk_platform_path_missing(paths->staging) == (stop >= 1));
+    assert(nk_platform_path_missing(paths->kept_copies) == (stop >= 2));
+    memstick_join(file, sizeof(file), paths->migration, "psp-savedata");
+    assert(nk_platform_path_missing(file) == (stop >= 3));
+
+    /* Two starts. The first finishes the set-aside, plans again and promotes; the second finds
+       the stick ready. */
+    for (int start = 0; start < 2; ++start) {
+        if (launcher) {
+            memstick_stock_prepare(&session, game, root);
+            memstick_stock_steps(0u);
+            NkResult started = nk_launch_start(&session);
+            if (started != NK_OK)
+                fprintf(stderr, "start %d after a set-aside stopped at %d: %s\n", start, stop,
+                        session.last_error);
+            assert(started == NK_OK);
+            assert(session.stick_move_restarted == (start == 0));
+            memstick_restart_end(&session, paths);
+        } else {
+            NkMemstickSharedResult opened =
+                nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error));
+            if (start == 0 && opened != NK_MEMSTICK_SHARED_NEEDS_PLAN) {
+                bool done = false;
+                NkMemstickCollisionResult resumed =
+                    nk_memstick_savedata_move_resume(saves, 1u, &done);
+                fprintf(stderr, "open after a set-aside stopped at %d: %d %s; resume: %d\n", stop,
+                        (int)opened, error, (int)resumed);
+            }
+            if (start == 0) {
+                assert(opened == NK_MEMSTICK_SHARED_NEEDS_PLAN);
+                assert(nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) ==
+                       NK_MEMSTICK_SHARED_NEEDS_PLAN);
+                NkMemstickSavePlan plan;
+                assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+                assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+                       NK_MEMSTICK_SHARED_MOVING);
+                nk_memstick_save_plan_free(&plan);
+                assert(nk_memstick_savedata_move_resume(saves, 0u, &complete) ==
+                           NK_MEMSTICK_COLLISION_COPIED && complete);
+                assert(nk_memstick_prepare_shared(saves, NULL, "test", error, sizeof(error)) ==
+                       NK_MEMSTICK_SHARED_READY);
+            } else {
+                assert(opened == NK_MEMSTICK_SHARED_READY);
+            }
+        }
+        memstick_assert_ready(saves);
+        assert(!nk_memstick_savedata_move_set_aside_pending(saves));
+
+        /* The stick holds the old folders' saves once each, the newer COMMON01 among them (and,
+           once the synthetic game has run, the marker file it writes there). */
+        memstick_list(&now, paths->stick);
+        if (launcher) memstick_listing_drop_runtime_marker(&now);
+        if (!memstick_listing_same(&now, &staged)) {
+            memstick_listing_print("stick", &now);
+            memstick_listing_print("expected", &staged);
+        }
+        assert(memstick_listing_same(&now, &staged));
+        memstick_list(&now, paths->kept_copies);
+        assert(memstick_listing_same(&now, &kept));
+        /* One set-aside folder, holding the whole stopped attempt: its staged stick, kept
+           copy and journal, each once. */
+        size_t folders = 0u;
+        assert(nk_platform_list_dir(paths->migration, memstick_set_aside_count, &folders));
+        assert(folders == 1u);
+        memstick_join(file, sizeof(file), aside_path, NK_MEMSTICK_STAGING_NAME);
+        memstick_list(&now, file);
+        assert(memstick_listing_same(&now, &staged));
+        memstick_join(file, sizeof(file), aside_path, NK_MEMSTICK_KEPT_COPIES_NAME);
+        memstick_list(&now, file);
+        assert(memstick_listing_same(&now, &kept));
+        memstick_join(file, sizeof(file), aside_path, "psp-savedata/plan.json");
+        assert(!nk_platform_path_missing(file));
+        memstick_old_files_unchanged(old, 3u);
+        memstick_old_files_unchanged(common, 2u);
+    }
+    if (!launcher) nk_platform_file_lock_release(&lock);
+}
+#endif
+
 static void test_memstick_stock_restart(const char *self) {
     native_test_create_root("memstick-stock-restart");
     native_test_isolate_user_data_roots();
@@ -18389,6 +18639,42 @@ static void test_memstick_stock_restart(const char *self) {
     memstick_set_aside_name(&paths, aside);
     assert(!aside[0]);
     assert(run_log_contains(file, "damaged"));
+
+    /* 5. A set-aside stopped after each of its renames, through the launcher and through the
+       layout calls: the next start finishes it and moves the saves, losing and doubling nothing
+       (the review of 07b5797aa reproduced a stick that refused every later start). */
+#if defined(NK_SAVES_TEST_SEAMS)
+    /* The stop the review reproduced (after the first rename) first. */
+    static const int stops[] = {1, 2, 0, 3};
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); ++i) {
+        memstick_stopped_set_aside(&game, root, saves, &paths, stops[i], false);
+        memstick_stopped_set_aside(&game, root, saves, &paths, stops[i], true);
+    }
+    /* A marker that names no set-aside folder (another name, or one with a separator) is
+       refused by name, and nothing moves. */
+    static const char *const damaged_markers[] = {"elsewhere-12345\n", "set-aside-1/2\n"};
+    for (size_t m = 0; m < sizeof(damaged_markers) / sizeof(damaged_markers[0]); ++m) {
+        memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+        memstick_restart_cancel(&game, root, &paths);
+        memstick_join(file, sizeof(file), paths.migration, "set-aside.pending");
+        write_text_file(file, damaged_markers[m]);
+        memstick_stock_prepare(&session, &game, root);
+        memstick_stock_steps(0u);
+        assert(nk_launch_start(&session) != NK_OK);
+        if (strcmp(session.last_error, "MIGRATION_JOURNAL_DAMAGED") != 0)
+            fprintf(stderr, "damaged set-aside marker %u: %s\n", (unsigned)m, session.last_error);
+        assert(strcmp(session.last_error, "MIGRATION_JOURNAL_DAMAGED") == 0);
+        assert(memstick_staged(&paths, "LOOSE.BIN"));
+        char *marker_text = read_text_file(file);
+        assert(marker_text && strcmp(marker_text, damaged_markers[m]) == 0);
+        free(marker_text);
+        memstick_set_aside_name(&paths, aside);
+        assert(!aside[0]);
+        memstick_old_files_unchanged(old, 3u);
+    }
+#else
+    puts("[PLAYER_STATE_TEST] NOT_RUN: a stopped set-aside needs NK_SAVES_TEST_SEAMS");
+#endif
 
     /* 3. Through the player: a folder that changes during the copy is named on the card, which
        offers Start without these saves; choosing it starts, and the next start does not ask. */

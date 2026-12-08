@@ -2460,8 +2460,13 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
                  title[0] ? ": " : "", title);
         return false;
     }
-    NkMemstickSharedResult ready = nk_memstick_open_shared(
-        paths->saves, NULL, NULL, session->last_error, sizeof(session->last_error));
+    /* A set-aside that a stop left part way is finished first, with the same named note as any
+       set-aside, and counts as this start's one restart. */
+    NkMemstickSharedResult ready =
+        nk_memstick_savedata_move_set_aside_pending(paths->saves)
+            ? launch_stick_set_aside(session, paths)
+            : nk_memstick_open_shared(paths->saves, NULL, NULL, session->last_error,
+                                      sizeof(session->last_error));
     /* "Start without these saves" after a refusal during the copy. */
     if (ready == NK_MEMSTICK_SHARED_MOVING && session->stick_leave_out[0])
         ready = launch_stick_leave_out_frozen(session, paths);

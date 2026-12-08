@@ -3015,6 +3015,14 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
         nk_memstick_layout_free(&layout);
         return result;
     }
+    /* A set-aside stopped part way is finished before anything reads the journal: its copies
+       may already be gone, and only finishing it lets the move be planned again. */
+    if (read == NK_MEMSTICK_LAYOUT_OK && nk_memstick_savedata_move_set_aside_pending(saves) &&
+        nk_memstick_savedata_move_set_aside(saves, NULL, 0u, err, err_size) !=
+            NK_MEMSTICK_LAYOUT_OK) {
+        nk_memstick_layout_free(&layout);
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
 
     NkMemstickSavePlan plan = {0};
     char directory[NK_MAX_PATH], hash[65];
@@ -3208,16 +3216,69 @@ static void set_aside_stamp(char out[64]) {
     if (written < 0) out[0] = '\0';
 }
 
+/* The marker of a set-aside under way: the set-aside folder's name and a newline. */
+#define SET_ASIDE_MARKER "set-aside.pending"
+#define SET_ASIDE_NAME_MAX 96u
+
+#if defined(NK_SAVES_TEST_SEAMS)
+static int s_test_set_aside_stop = -1;
+void nk_memstick_test_stop_set_aside_after(int renames) { s_test_set_aside_stop = renames; }
+#endif
+
+/* A set-aside stopped here in a test build, as a process ended at this point would leave it. */
+static bool set_aside_test_stop(size_t renamed) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_set_aside_stop >= 0 && (size_t)s_test_set_aside_stop == renamed) {
+        s_test_set_aside_stop = -1;
+        return true;
+    }
+#else
+    (void)renamed;
+#endif
+    return false;
+}
+
+/* The folder a set-aside under way named, from its marker: "" when there is no marker. False
+   when the marker cannot be read or names no set-aside folder (set-aside-<digits and dashes>). */
+static bool set_aside_pending_folder(const char *marker, char folder[SET_ASIDE_NAME_MAX]) {
+    folder[0] = '\0';
+    if (nk_platform_path_missing(marker)) return true;
+    unsigned char *bytes;
+    size_t length;
+    bool ok = move_read(marker, SET_ASIDE_NAME_MAX, &bytes, &length) ==
+                  NK_MEMSTICK_COLLISION_COPIED &&
+              length > 11u && length < SET_ASIDE_NAME_MAX && bytes[length - 1u] == '\n' &&
+              memcmp(bytes, "set-aside-", 10u) == 0;
+    for (size_t i = 10u; ok && i + 1u < length; ++i)
+        ok = (bytes[i] >= '0' && bytes[i] <= '9') || bytes[i] == '-';
+    if (ok) {
+        memcpy(folder, bytes, length - 1u);
+        folder[length - 1u] = '\0';
+    }
+    free(bytes);
+    return ok;
+}
+
+bool nk_memstick_savedata_move_set_aside_pending(const char *saves_root) {
+    char saves[NK_MAX_PATH], marker[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    return saves_root && nk_platform_real_path(saves_root, saves, sizeof(saves)) &&
+           nk_memstick_layout_paths(saves, &paths) &&
+           layout_join(paths.migration, SET_ASIDE_MARKER, marker) &&
+           !nk_platform_path_missing(marker);
+}
+
 NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_root, char *name,
                                                            size_t name_size, char *err,
                                                            size_t err_size) {
     if (err && err_size) err[0] = '\0';
     if (name && name_size) name[0] = '\0';
-    char saves[NK_MAX_PATH], journal[NK_MAX_PATH];
+    char saves[NK_MAX_PATH], journal[NK_MAX_PATH], marker[NK_MAX_PATH];
     NkMemstickPaths paths;
     if (!saves_root || !nk_platform_real_path(saves_root, saves, sizeof(saves)) ||
         !nk_memstick_layout_paths(saves, &paths) ||
-        !layout_join(paths.migration, SAVEDATA_MOVE_JOURNAL, journal)) {
+        !layout_join(paths.migration, SAVEDATA_MOVE_JOURNAL, journal) ||
+        !layout_join(paths.migration, SET_ASIDE_MARKER, marker)) {
         layout_error(err, err_size, "SAVES_LAYOUT_IO");
         return NK_MEMSTICK_LAYOUT_IO;
     }
@@ -3231,47 +3292,72 @@ NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_roo
         layout_error(err, err_size, "SAVES_LAYOUT_INVALID: the stick is already in place");
         return NK_MEMSTICK_LAYOUT_INVALID;
     }
-    /* The staged stick and the kept copies first and the journal last: a stop part way leaves
-       a journal whose copies are gone, which the next start refuses or sets aside again, and
-       never a staged stick with no journal. */
+    /* The staged stick and the kept copies first and the journal last, and never a staged stick
+       with no journal. The marker, written before the first rename and removed after the last,
+       makes the renames one step: a stop between them leaves the marker, and the next call
+       finishes the same set-aside into the same folder. */
     const char *const from[] = {paths.staging, paths.kept_copies, journal};
     const char *const leaf[] = {NK_MEMSTICK_STAGING_NAME, NK_MEMSTICK_KEPT_COPIES_NAME,
                                 SAVEDATA_MOVE_JOURNAL};
-    bool any = false;
-    for (size_t i = 0; i < sizeof(from) / sizeof(from[0]); ++i)
-        any = any || !nk_platform_path_missing(from[i]);
-    if (!any) return NK_MEMSTICK_LAYOUT_OK;
-    char stamp[64], folder[96], directory[NK_MAX_PATH] = "";
-    set_aside_stamp(stamp);
-    if (!unit_ensure_layout_directory(saves, paths.migration)) {
-        layout_error(err, err_size, "SAVES_LAYOUT_IO: the migration folder");
-        return NK_MEMSTICK_LAYOUT_IO;
+    char folder[SET_ASIDE_NAME_MAX], directory[NK_MAX_PATH] = "";
+    if (!set_aside_pending_folder(marker, folder)) {
+        layout_error(err, err_size, "MIGRATION_JOURNAL_DAMAGED: the unfinished set-aside");
+        return NK_MEMSTICK_LAYOUT_DAMAGED;
     }
-    for (unsigned n = 1u; n < 100u && !directory[0]; ++n) {
-        if (n == 1u) snprintf(folder, sizeof(folder), "set-aside-%s", stamp);
-        else snprintf(folder, sizeof(folder), "set-aside-%s-%u", stamp, n);
-        char candidate[NK_MAX_PATH];
-        if (layout_join(paths.migration, folder, candidate) &&
-            nk_platform_path_missing(candidate)) {
-            memcpy(directory, candidate, sizeof(candidate));
+    if (!folder[0]) {
+        bool any = false;
+        for (size_t i = 0; i < sizeof(from) / sizeof(from[0]); ++i)
+            any = any || !nk_platform_path_missing(from[i]);
+        if (!any) return NK_MEMSTICK_LAYOUT_OK;
+        char stamp[64];
+        set_aside_stamp(stamp);
+        if (!unit_ensure_layout_directory(saves, paths.migration)) {
+            layout_error(err, err_size, "SAVES_LAYOUT_IO: the migration folder");
+            return NK_MEMSTICK_LAYOUT_IO;
+        }
+        for (unsigned n = 1u; n < 100u && !folder[0]; ++n) {
+            char candidate[NK_MAX_PATH];
+            if (n == 1u) snprintf(candidate, sizeof(candidate), "set-aside-%s", stamp);
+            else snprintf(candidate, sizeof(candidate), "set-aside-%s-%u", stamp, n);
+            if (strlen(candidate) + 1u < SET_ASIDE_NAME_MAX &&
+                layout_join(paths.migration, candidate, directory) &&
+                nk_platform_path_missing(directory))
+                snprintf(folder, sizeof(folder), "%s", candidate);
+        }
+        LayoutText text = {0};
+        if (folder[0]) {
+            text_literal(&text, folder);
+            text_literal(&text, "\n");
+        }
+        bool marked = folder[0] &&
+                      move_write(paths.migration, marker, &text, false) ==
+                          NK_MEMSTICK_COLLISION_COPIED;
+        free(text.bytes);
+        if (!marked) {
+            layout_error(err, err_size, "SAVES_LAYOUT_IO: the set-aside folder");
+            return NK_MEMSTICK_LAYOUT_IO;
         }
     }
-    if (!directory[0] || !unit_ensure_layout_directory(paths.migration, directory)) {
+    if (!layout_join(paths.migration, folder, directory) ||
+        !unit_ensure_layout_directory(paths.migration, directory)) {
         layout_error(err, err_size, "SAVES_LAYOUT_IO: the set-aside folder");
         return NK_MEMSTICK_LAYOUT_IO;
     }
+    size_t renamed = 0u;
     for (size_t i = 0; i < sizeof(from) / sizeof(from[0]); ++i) {
         if (nk_platform_path_missing(from[i])) continue;
         char target[NK_MAX_PATH];
-        if (!layout_join(directory, leaf[i], target) ||
+        if (set_aside_test_stop(renamed) || !layout_join(directory, leaf[i], target) ||
             nk_rename_noreplace_utf8(from[i], target) != 0) {
             layout_error(err, err_size, "SAVES_LAYOUT_IO: the unfinished move could not be set "
                          "aside");
             return NK_MEMSTICK_LAYOUT_IO;
         }
+        ++renamed;
     }
-    if (!nk_platform_sync_dir(directory) || !nk_platform_sync_dir(paths.migration) ||
-        !nk_platform_sync_dir(saves)) {
+    if (set_aside_test_stop(renamed) || !nk_platform_sync_dir(directory) ||
+        !nk_platform_sync_dir(paths.migration) || !nk_platform_sync_dir(saves) ||
+        nk_remove_utf8(marker) != 0 || !nk_platform_sync_dir(paths.migration)) {
         layout_error(err, err_size, "SAVES_LAYOUT_IO: the set-aside folder");
         return NK_MEMSTICK_LAYOUT_IO;
     }
