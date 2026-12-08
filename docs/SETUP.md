@@ -444,8 +444,10 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
-Before play, Nakagawa backs up the Memory Stick shown on the game's **Saves** page if its
-contents changed since the last automatic backup. **Settings > Game > Auto save backups** keeps five versions per game by
+Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
+since the last automatic backup. On the shared Memory Stick these are only this game's saves,
+the ones **Back up** on that page takes, so another game's saves never start or fill one.
+**Settings > Game > Auto save backups** keeps five versions per game by
 default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
 automatic backups. Only **Before play**
 backups count toward this limit. To recover an older version, open the game's **Saves** page,

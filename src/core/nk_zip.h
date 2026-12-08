@@ -251,15 +251,19 @@ NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, siz
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
 
+/* SHA-256 over the relative paths and contents in writer order, with archive
+ * CRC verification. A folder and its archive from nk_zip_write_folder match,
+ * and so do the same paths of a folder and their archive from
+ * nk_zip_write_paths (nk_zip_paths_digest, the same arguments). */
+NkZipStatus nk_zip_folder_digest(const char *folder, uint8_t out[32], NkZipError *err);
+NkZipStatus nk_zip_paths_digest(const char *folder, const char *const *paths, size_t count,
+                                uint8_t out[32], NkZipError *err);
+NkZipStatus nk_zip_reader_digest(NkZipReader *reader, uint8_t out[32], NkZipError *err);
+
 /* What a folder holds, by nk_zip_write_folder's rules: EMPTY only when it
    lists whole with nothing in it, not even an entry the archive would leave
    out; UNREADABLE when it cannot be listed whole. Only EMPTY is safe to
    delete without a backup. */
-/* SHA-256 over the relative paths and contents in writer order, with archive
- * CRC verification. A folder and its archive from nk_zip_write_folder match. */
-NkZipStatus nk_zip_folder_digest(const char *folder, uint8_t out[32], NkZipError *err);
-NkZipStatus nk_zip_reader_digest(NkZipReader *reader, uint8_t out[32], NkZipError *err);
-
 typedef enum {
     NK_ZIP_FOLDER_EMPTY = 0,
     NK_ZIP_FOLDER_HAS_ENTRIES,

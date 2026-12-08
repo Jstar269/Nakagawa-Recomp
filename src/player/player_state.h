@@ -2623,6 +2623,12 @@ typedef struct {
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
     char save_backup_stamp[16];
+    /* Every library game's disc ID, title ID and disc image, copied when the automatic save
+       backup is on: on the shared Memory Stick the title's saves are the units its ownership
+       reader gives it (#3951), and that reader weighs the whole library. Owned by the work;
+       player_app_launch_finish or player_launch_work_release frees it. */
+    struct PlayerStickLibraryGame *save_backup_library;
+    size_t save_backup_library_count;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
     PlayerLaunchStep failed_step;
@@ -2648,6 +2654,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
+/* Frees what player_app_launch_begin gave the work, for a work that never reaches
+   player_app_launch_finish (a launch dropped at shutdown). Safe to call twice. */
+void player_launch_work_release(PlayerLaunchWork *work);
 
 /* Ask the event loop to start game `game_index` (see request_launch). */
 void player_app_request_launch(PlayerApp *app, int game_index);

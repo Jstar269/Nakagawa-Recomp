@@ -7078,6 +7078,11 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
     }
 }
 
+/* The library as the shared stick's ownership reader takes it; defined with the Saves page's
+   shared-stick code below. */
+static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp *app,
+                                                                size_t *count);
+
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
     if (!app || !work || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
@@ -7197,7 +7202,22 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     snprintf(app->render_path_disc, sizeof(app->render_path_disc), "%s", game->disc_id);
     (void)player_resolve_input_profile(app, game, work->input_profile_path,
                                        sizeof(work->input_profile_path));
+    /* Last, so no earlier refusal leaves it to free. NULL when the copy could not be made:
+       a backup on the shared stick then fails visibly (player_save_backup_before_launch). */
+    work->save_backup_library = NULL;
+    work->save_backup_library_count = 0u;
+    if (work->settings.save_backup_keep > 0) {
+        work->save_backup_library =
+            player_stick_library_copy(app, &work->save_backup_library_count);
+    }
     return true;
+}
+
+void player_launch_work_release(PlayerLaunchWork *work) {
+    if (!work) return;
+    free(work->save_backup_library);
+    work->save_backup_library = NULL;
+    work->save_backup_library_count = 0u;
 }
 
 static void player_save_backup_before_launch(PlayerLaunchWork *work);
@@ -7529,6 +7549,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
 
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
+    player_launch_work_release(work);
     if (work->installed_android_package) player_app_runtime_package_cache_invalidate(app);
     int game_index = work->game_index;
     app->save_backup_failed = work->save_backup_error[0] != '\0';
@@ -9807,7 +9828,11 @@ static bool player_saves_prune_automatic(const char *name, bool is_dir, void *ct
     return true;
 }
 
+/* One automatic snapshot of `folder` (the whole folder when paths is NULL, otherwise those
+   `path_count` entries of it, a title's units on the shared stick), unless it matches the newest
+   one, then the rotation. Runs under the before-launch lock. */
 static void player_saves_snapshot_locked(const GameRecord *game, const char *folder,
+                                         const char *const *paths, size_t path_count,
                                          const char *backups, const char *stamp, size_t keep,
                                          char *error, size_t error_size) {
     PlayerSaveBackup saved[PLAYER_SAVE_BACKUP_KEEP_MAX];
@@ -9825,7 +9850,8 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
     if (list.count > 0u) {
         uint8_t source[32], previous[32];
         NkZipError zerr;
-        NkZipStatus status = nk_zip_folder_digest(folder, source, &zerr);
+        NkZipStatus status = paths ? nk_zip_paths_digest(folder, paths, path_count, source, &zerr)
+                                   : nk_zip_folder_digest(folder, source, &zerr);
         if (status != NK_ZIP_OK) {
             player_saves_zip_error(error, error_size, "The saves could not be read.", &zerr);
             return;
@@ -9856,8 +9882,8 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
                 sequence = 1u;
             }
         }
-        PlayerSavesResult result = player_saves_zip(
-            NULL, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_LAUNCH,
+        PlayerSavesResult result = player_saves_zip_into(
+            NULL, game, folder, paths, path_count, stamp, PLAYER_SAVE_BACKUP_BEFORE_LAUNCH,
             sequence, NULL, 0, error, error_size);
         if (result == PLAYER_SAVES_FAILED) return;
         if (result == PLAYER_SAVES_NOTHING) {
@@ -9880,15 +9906,68 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
     }
 }
 
+/* The snapshot under the before-launch lock in the title's backup folder. */
+static void player_save_backup_snapshot(PlayerLaunchWork *work, const char *folder,
+                                        const char *const *paths, size_t path_count) {
+    char backups[NK_MAX_PATH];
+    char *error = work->save_backup_error;
+    const size_t error_size = sizeof(work->save_backup_error);
+    if (!player_app_save_backup_folder(&work->game, backups, sizeof(backups)) ||
+        !nk_platform_mkdir_p_private(backups)) {
+        player_saves_error(error, error_size, "The save backup folder could not be created.");
+        return;
+    }
+    char lock_path[NK_MAX_PATH + 32];
+    snprintf(lock_path, sizeof(lock_path), "%s%c.before-launch.lock", backups,
+             nk_platform_path_separator());
+    NkFileLock lock;
+    if (!nk_platform_file_lock_acquire(&lock, lock_path, 0u)) {
+        player_saves_error(error, error_size, "The automatic save backup lock could not be acquired.");
+        return;
+    }
+    player_saves_snapshot_locked(&work->game, folder, paths, path_count, backups,
+                                 work->save_backup_stamp,
+                                 (size_t)work->settings.save_backup_keep, error, error_size);
+    nk_platform_file_lock_release(&lock);
+}
+
+/* On a READY shared stick: the title's units; defined with the shared-stick code below. */
+static void player_save_backup_before_launch_stick(PlayerLaunchWork *work);
+
 static void player_save_backup_before_launch(PlayerLaunchWork *work) {
     int keep = work->settings.save_backup_keep;
     if (keep <= 0 || keep > PLAYER_SAVE_BACKUP_KEEP_MAX) return;
+    char *error = work->save_backup_error;
+    const size_t error_size = sizeof(work->save_backup_error);
+    if (work->session.shared_stick_saves[0]) {
+        /* The launch uses the shared Memory Stick (#2744, #3951): the saves are where the Saves
+           page's Back up takes them. Until the stick is READY that is still the title's old
+           folder, which the first move only reads. */
+        const char *code = NULL;
+        char old[NK_MAX_PATH];
+        PlayerSavesPlace place = player_app_saves_place(&code);
+        if (place == PLAYER_SAVES_SHARED_STICK) {
+            player_save_backup_before_launch_stick(work);
+            return;
+        }
+        if (place == PLAYER_SAVES_REFUSED) {
+            player_saves_place_refusal(place, code, "Nothing was backed up.", error, error_size);
+            return;
+        }
+        if (!player_app_save_folder(&work->game, old, sizeof(old))) {
+            player_saves_error(error, error_size, "The save folder could not be resolved.");
+            return;
+        }
+        if (nk_platform_path_missing(old) || nk_zip_folder_state(old) == NK_ZIP_FOLDER_EMPTY) {
+            return;
+        }
+        player_save_backup_snapshot(work, old, NULL, 0u);
+        return;
+    }
     const char *folder = work->session.memstick_root;
     if (nk_zip_folder_state(folder) == NK_ZIP_FOLDER_EMPTY) return;
 
-    char managed[NK_MAX_PATH], expected[NK_MAX_PATH], actual[NK_MAX_PATH], backups[NK_MAX_PATH];
-    char *error = work->save_backup_error;
-    const size_t error_size = sizeof(work->save_backup_error);
+    char managed[NK_MAX_PATH], expected[NK_MAX_PATH], actual[NK_MAX_PATH];
     /* Developer layouts and SR_MEMSTICK may be shared or disposable. The title's
        restore action swaps the managed slot, so only archive saves from that slot. */
     if (!player_app_save_folder(&work->game, managed, sizeof(managed)) ||
@@ -9905,22 +9984,7 @@ static void player_save_backup_before_launch(PlayerLaunchWork *work) {
         work->save_backup_redirected = true;
         return;
     }
-    if (!player_app_save_backup_folder(&work->game, backups, sizeof(backups)) ||
-        !nk_platform_mkdir_p_private(backups)) {
-        player_saves_error(error, error_size, "The save backup folder could not be created.");
-        return;
-    }
-    char lock_path[NK_MAX_PATH + 32];
-    snprintf(lock_path, sizeof(lock_path), "%s%c.before-launch.lock", backups,
-             nk_platform_path_separator());
-    NkFileLock lock;
-    if (!nk_platform_file_lock_acquire(&lock, lock_path, 0u)) {
-        player_saves_error(error, error_size, "The automatic save backup lock could not be acquired.");
-        return;
-    }
-    player_saves_snapshot_locked(&work->game, folder, backups, work->save_backup_stamp,
-                                 (size_t)keep, error, error_size);
-    nk_platform_file_lock_release(&lock);
+    player_save_backup_snapshot(work, folder, NULL, 0u);
 }
 
 PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const char *stamp,
@@ -10337,9 +10401,33 @@ static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
 
 static bool player_homebrew_key_valid(const char *key);
 
+/* What the ownership reader reads of one library game: its disc ID, title ID and disc image.
+   A copy, so a launch's worker can read the stick's units off the UI thread (#3951). */
+typedef struct PlayerStickLibraryGame {
+    char disc_id[sizeof(((GameRecord *)0)->disc_id)];
+    char title_id[sizeof(((GameRecord *)0)->title_id)];
+    char iso_path[sizeof(((GameRecord *)0)->iso_path)];
+} PlayerStickLibraryGame;
+
+static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp *app,
+                                                                size_t *count) {
+    PlayerStickLibraryGame *games;
+    *count = 0u;
+    if (!app || app->game_count <= 0) return NULL;
+    games = (PlayerStickLibraryGame *)calloc((size_t)app->game_count, sizeof(*games));
+    if (!games) return NULL;
+    for (int i = 0; i < app->game_count; ++i) {
+        memcpy(games[i].disc_id, app->games[i].disc_id, sizeof(games[i].disc_id));
+        memcpy(games[i].title_id, app->games[i].title_id, sizeof(games[i].title_id));
+        memcpy(games[i].iso_path, app->games[i].iso_path, sizeof(games[i].iso_path));
+    }
+    *count = (size_t)app->game_count;
+    return games;
+}
+
 /* One library game as the ownership reader takes it, with the storage its lists point at. */
 typedef struct {
-    const GameRecord *record;
+    const PlayerStickLibraryGame *record;
     const char *slots[2];
     const char *homebrew_folders[1];
     char homebrew[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
@@ -10399,10 +10487,11 @@ static void player_stick_lock_refusal(bool io, const char *tail, char *error,
    are one owner: they use the same saves), with its disc ID (rule b), its claims record
    (rule c), its old folders (rule a: the disc ID and a different title ID) and, for an imported
    homebrew program whose seed record claims the stick's copy, its PSP/GAME folder (rule d). */
-static NkMemstickOwnershipResult player_stick_read_units(const PlayerApp *app, int game_index,
+static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibraryGame *library,
+                                                         size_t library_count, size_t game_index,
                                                          PlayerStick *stick, char *detail,
                                                          size_t detail_size) {
-    size_t count = app->game_count > 0 ? (size_t)app->game_count : 1u;
+    size_t count = library_count > 0u ? library_count : 1u;
     size_t used = 0u;
     size_t queried = 0u;
     NkMemstickOwnerGame *games = (NkMemstickOwnerGame *)calloc(count, sizeof(*games));
@@ -10414,8 +10503,8 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerApp *app, i
         snprintf(detail, detail_size, "SAVES_OWNERSHIP_IO: out of memory");
         return NK_MEMSTICK_OWNERSHIP_IO;
     }
-    for (int i = 0; i < app->game_count; ++i) {
-        const GameRecord *game = &app->games[i];
+    for (size_t i = 0; i < library_count; ++i) {
+        const PlayerStickLibraryGame *game = &library[i];
         size_t at = used;
         for (size_t j = 0; game->disc_id[0] && j < used; ++j) {
             if (nk_ascii_casecmp(owners[j].record->disc_id, game->disc_id) == 0) {
@@ -10464,9 +10553,10 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerApp *app, i
 /* The READY stick for the title: its paths, the stick lock when `lock` (no wait), and the
    title's units, read under that lock. False with a sentence in error ending in `tail`, and the
    refusal's code in *code_out when given. log_app, when given, gets the reader's detail. */
-static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game_index, bool lock,
-                              PlayerStick *stick, const char *tail, const char **code_out,
-                              char *error, size_t error_size) {
+static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibraryGame *library,
+                                      size_t library_count, size_t game_index, bool lock,
+                                      PlayerStick *stick, const char *tail,
+                                      const char **code_out, char *error, size_t error_size) {
     char saves[NK_MAX_PATH];
     char real[NK_MAX_PATH];
     char detail[512];
@@ -10496,7 +10586,8 @@ static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game
         stick->locked = true;
     }
     detail[0] = '\0';
-    read = player_stick_read_units(app, game_index, stick, detail, sizeof(detail));
+    read = player_stick_read_units(library, library_count, game_index, stick, detail,
+                                   sizeof(detail));
     if (read != NK_MEMSTICK_OWNERSHIP_OK) {
         if (log_app) {
             player_dev_log_add(log_app, "saves", "the shared stick's units were not read: %s",
@@ -10510,6 +10601,28 @@ static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game
         return false;
     }
     return true;
+}
+
+/* player_stick_open_library over the app's library as it is now. */
+static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game_index, bool lock,
+                              PlayerStick *stick, const char *tail, const char **code_out,
+                              char *error, size_t error_size) {
+    size_t count = 0u;
+    PlayerStickLibraryGame *library = player_stick_library_copy(app, &count);
+    bool opened;
+    if (!library && app->game_count > 0) {
+        memset(stick, 0, sizeof(*stick));
+        if (code_out) *code_out = nk_memstick_ownership_result_code(NK_MEMSTICK_OWNERSHIP_IO);
+        player_saves_error(error, error_size,
+                           "SAVES_OWNERSHIP_IO: there was not enough memory to tell which saves "
+                           "on the shared Memory Stick are this game's. %s", tail);
+        return false;
+    }
+    opened = player_stick_open_library(log_app, library, count,
+                                       game_index >= 0 ? (size_t)game_index : count, lock, stick,
+                                       tail, code_out, error, error_size);
+    free(library);
+    return opened;
 }
 
 /* root, then `relative` ('/' between its parts) with the host's separators. */
@@ -10677,6 +10790,45 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
                                     out_size, error, error_size);
     player_stick_close(&stick);
     return result;
+}
+
+/* The automatic backup before Play on a READY stick (#3951): the title's units, as Back up on
+   the Saves page takes them, read and archived under the stick lock, which is given back before
+   the launch takes it for the game. Other games' saves on the stick are never in it, so only a
+   change to this title's own units makes a new snapshot. */
+static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
+    char *error = work->save_backup_error;
+    const size_t error_size = sizeof(work->save_backup_error);
+    PlayerStick stick;
+    const char **paths;
+    size_t count;
+    if (!work->save_backup_library) {
+        player_saves_error(error, error_size,
+                           "There was not enough memory to tell which saves on the shared Memory "
+                           "Stick are this game's. Nothing was backed up.");
+        return;
+    }
+    if (!player_stick_open_library(NULL, work->save_backup_library,
+                                   work->save_backup_library_count,
+                                   work->game_index >= 0 ? (size_t)work->game_index
+                                                         : work->save_backup_library_count,
+                                   true, &stick, "Nothing was backed up.", NULL, error,
+                                   error_size)) {
+        return;
+    }
+    count = stick.units.unit_count;
+    if (count > 0u) {
+        if (count > SIZE_MAX / sizeof(*paths) ||
+            !(paths = (const char **)malloc(count * sizeof(*paths)))) {
+            player_saves_error(error, error_size,
+                               "There was not enough memory to back up the saves.");
+        } else {
+            for (size_t i = 0; i < count; ++i) paths[i] = stick.units.units[i].path;
+            player_save_backup_snapshot(work, stick.paths.stick, paths, count);
+            free(paths);
+        }
+    }
+    player_stick_close(&stick);
 }
 
 static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int game_index,

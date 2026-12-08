@@ -1801,43 +1801,43 @@ static bool zip_path_lookup(const char *name, bool is_dir, void *ctx) {
 }
 
 /* The folder entries above `name` ("PSP/", "PSP/SAVEDATA/"), each once per archive. */
-static NkZipStatus zip_add_parents(NkZipWriter *w, const char *name, ZipListing *added,
-                                   size_t *entries, NkZipError *err) {
+static NkZipStatus zip_visit_parents(const char *name, ZipListing *added, ZipTreeEntryFn entry,
+                                     void *ctx, NkZipError *err) {
     for (const char *slash = strchr(name, '/'); slash; slash = strchr(slash + 1, '/')) {
         char parent[NK_ZIP_MAX_NAME_BYTES + 2];
         size_t length = (size_t)(slash - name);
         bool seen = false;
         if (length + 1u >= sizeof(parent)) {
-            return zip_writer_fail(w, err, NK_ZIP_ERR_NAME_TOO_LONG, name, strlen(name));
+            return zip_fail(err, NK_ZIP_ERR_NAME_TOO_LONG, name, strlen(name));
         }
         memcpy(parent, name, length);
         parent[length] = '\0';
         for (size_t i = 0; i < added->count && !seen; ++i) seen = strcmp(added->items[i].name, parent) == 0;
         if (seen) continue;
-        NkZipStatus status = nk_zip_writer_add_folder(w, parent, err);
+        NkZipStatus status = entry(ctx, parent, NULL, true, err);
         if (status != NK_ZIP_OK) return status;
         if (!zip_list_add(parent, true, added)) {
-            return zip_writer_fail(w, err, NK_ZIP_ERR_NO_MEMORY, parent, length);
+            return zip_fail(err, NK_ZIP_ERR_NO_MEMORY, parent, length);
         }
-        ++*entries;
     }
     return NK_ZIP_OK;
 }
 
-static NkZipStatus zip_write_one_path(NkZipWriter *w, const char *folder, const char *name,
-                                      ZipListing *added, size_t *entries, uint64_t *bytes,
-                                      NkZipError *err) {
+/* One chosen path of `folder` and, for a folder, everything in it, in the order the archive
+   holds them: what nk_zip_write_paths writes and nk_zip_paths_digest hashes. */
+static NkZipStatus zip_visit_one_path(const char *folder, const char *name, ZipListing *added,
+                                      ZipTreeEntryFn entry, void *ctx, NkZipError *err) {
     char host[NK_ZIP_MAX_NAME_BYTES + 4096];
     char sep = nk_platform_path_separator();
     bool is_folder = false;
     size_t length = strlen(name);
     unsigned depth = 1u;
     NkZipStatus status = nk_zip_check_name(name, length, &is_folder);
-    if (status != NK_ZIP_OK) return zip_writer_fail(w, err, status, name, length);
-    if (is_folder) return zip_writer_fail(w, err, NK_ZIP_ERR_ARGUMENT, name, length);
+    if (status != NK_ZIP_OK) return zip_fail(err, status, name, length);
+    if (is_folder) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, name, length);
     int n = snprintf(host, sizeof(host), "%s%c%s", folder, sep, name);
     if (n <= 0 || (size_t)n >= sizeof(host)) {
-        return zip_writer_fail(w, err, NK_ZIP_ERR_NAME_TOO_LONG, name, length);
+        return zip_fail(err, NK_ZIP_ERR_NAME_TOO_LONG, name, length);
     }
     for (size_t i = (size_t)n - length; host[i]; ++i) {
         if (host[i] == '/') {
@@ -1856,32 +1856,39 @@ static NkZipStatus zip_write_one_path(NkZipWriter *w, const char *folder, const 
         memcpy(parent, host, parent_length);
         parent[parent_length > 0u && !leaf ? parent_length - 1u : parent_length] = '\0';
         if (!zip_list_folder(parent, zip_path_lookup, &lookup, &skipped)) {
-            return zip_writer_fail(w, err, NK_ZIP_ERR_IO, name, length);
+            return zip_fail(err, NK_ZIP_ERR_IO, name, length);
         }
         if (!lookup.found) {
-            return zip_writer_fail(w, err, skipped > 0u ? NK_ZIP_ERR_LEFT_OUT : NK_ZIP_ERR_ARGUMENT,
-                                   name, length);
+            return zip_fail(err, skipped > 0u ? NK_ZIP_ERR_LEFT_OUT : NK_ZIP_ERR_ARGUMENT, name,
+                            length);
         }
-        status = zip_add_parents(w, name, added, entries, err);
+        status = zip_visit_parents(name, added, entry, ctx, err);
         if (status != NK_ZIP_OK) return status;
-        if (!lookup.is_dir) {
-            uint64_t before = w->total;
-            status = nk_zip_writer_add_file(w, name, host, err);
-            if (status == NK_ZIP_OK) {
-                ++*entries;
-                *bytes += w->total - before;
-            }
-            return status;
-        }
+        if (!lookup.is_dir) return entry(ctx, name, host, false, err);
     }
-    status = nk_zip_writer_add_folder(w, name, err);
+    status = entry(ctx, name, host, true, err);
     if (status != NK_ZIP_OK) return status;
-    ++*entries;
-    ZipTreeWrite write = {w, 0u, 0u};
-    status = zip_walk_tree(host, name, depth + 1u, zip_write_tree_entry, &write, err);
-    *entries += write.entries;
-    *bytes += write.bytes;
+    return zip_walk_tree(host, name, depth + 1u, entry, ctx, err);
+}
+
+static NkZipStatus zip_visit_paths(const char *folder, const char *const *paths, size_t count,
+                                   ZipTreeEntryFn entry, void *ctx, NkZipError *err) {
+    ZipListing added;
+    NkZipStatus status = NK_ZIP_OK;
+    memset(&added, 0, sizeof(added));
+    for (size_t i = 0; i < count && status == NK_ZIP_OK; ++i) {
+        status = zip_visit_one_path(folder, paths[i], &added, entry, ctx, err);
+    }
+    zip_listing_free(&added);
     return status;
+}
+
+static bool zip_paths_ok(const char *folder, const char *const *paths, size_t count) {
+    if (!folder || !folder[0] || (count && !paths) || count > NK_ZIP_MAX_ENTRIES) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!paths[i] || !paths[i][0]) return false;
+    }
+    return true;
 }
 
 NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
@@ -1889,35 +1896,41 @@ NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, siz
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err) {
     NkZipWriter *w = NULL;
     NkZipStatus status;
-    ZipListing added;
-    size_t entries = 0;
-    uint64_t bytes = 0;
+    ZipTreeWrite write = {0};
     if (out_entries) *out_entries = 0;
     if (out_bytes) *out_bytes = 0;
-    if (!folder || !folder[0] || !zip_path || !zip_path[0] || (count && !paths) ||
-        count > NK_ZIP_MAX_ENTRIES) {
+    if (!zip_paths_ok(folder, paths, count) || !zip_path || !zip_path[0]) {
         return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!paths[i] || !paths[i][0]) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
     }
     if (!nk_platform_dir_exists(folder)) return zip_fail(err, NK_ZIP_ERR_IO, NULL, 0);
     status = nk_zip_writer_open(&w, zip_path, dos_date, dos_time, err);
     if (status != NK_ZIP_OK) return status;
-    memset(&added, 0, sizeof(added));
-    for (size_t i = 0; i < count && status == NK_ZIP_OK; ++i) {
-        status = zip_write_one_path(w, folder, paths[i], &added, &entries, &bytes, err);
-    }
-    zip_listing_free(&added);
+    write.writer = w;
+    status = zip_visit_paths(folder, paths, count, zip_write_tree_entry, &write, err);
     if (status != NK_ZIP_OK) {
         nk_zip_writer_discard(w);
         return status;
     }
     status = nk_zip_writer_finish(w, err);
     if (status != NK_ZIP_OK) return status;
-    if (out_entries) *out_entries = entries;
-    if (out_bytes) *out_bytes = bytes;
+    if (out_entries) *out_entries = write.entries;
+    if (out_bytes) *out_bytes = write.bytes;
     return NK_ZIP_OK;
+}
+
+NkZipStatus nk_zip_paths_digest(const char *folder, const char *const *paths, size_t count,
+                                uint8_t out[32], NkZipError *err) {
+    if (!zip_paths_ok(folder, paths, count) || !out) {
+        return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    }
+    if (!nk_platform_dir_exists(folder)) return zip_fail(err, NK_ZIP_ERR_IO, NULL, 0);
+    ZipTreeDigest *tree = (ZipTreeDigest *)calloc(1, sizeof(*tree));
+    if (!tree) return zip_fail(err, NK_ZIP_ERR_NO_MEMORY, NULL, 0);
+    nk_sha256_init(&tree->hash);
+    NkZipStatus status = zip_visit_paths(folder, paths, count, zip_digest_tree_entry, tree, err);
+    if (status == NK_ZIP_OK) nk_sha256_finish(&tree->hash, out);
+    free(tree);
+    return status == NK_ZIP_OK ? zip_ok(err) : status;
 }
 
 #endif /* NK_ZIP_NO_HOST_IO */

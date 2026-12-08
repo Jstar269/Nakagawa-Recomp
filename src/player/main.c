@@ -4718,6 +4718,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
             app->launch_pending = false;
             app->launch_pending_disc_id[0] = '\0';
             player_achievements_stop_channel(run);
+            player_launch_work_release(&job->work);
             free(job);
             return NULL;
         }
