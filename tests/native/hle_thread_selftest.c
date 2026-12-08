@@ -1944,7 +1944,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
      * libfont entry owns its own readiness there. */
     expect(getenv("SR_REAL_MODULE_START") == NULL,
            "libfont gate: the default configuration leaves SR_REAL_MODULE_START unset");
-    expect(libfont_start_call(&cpu, uid) == 0u,
+    expect(libfont_start_call(&cpu, uid) == uid,
            "libfont StartModule enters the translated guest module_start");
     int startup_ready = s_synth_libfont_start_calls == 1u &&
                         MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u;
@@ -2012,7 +2012,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                    sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == 0u &&
                    MEM_R32(SYNTH_LIBFONT_READY_WORD) == 0x5Au,
                "libfont reload links its export at the same base, unauthorized, with no readiness");
-        expect(libfont_start_call(&cpu, reloaded) == 0u &&
+        expect(libfont_start_call(&cpu, reloaded) == reloaded &&
                    s_synth_libfont_start_calls == 2u &&
                    MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u,
                "the reloaded libfont runs its translated module_start once, at the same base");
@@ -2057,7 +2057,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t without_stop = sr_hle_test_load_module(&cpu);
     uint32_t starts_without_stop = s_synth_libfont_start_calls;
     uint32_t stops_without_stop = s_synth_libfont_stop_calls;
-    expect(without_stop != 0u && libfont_start_call(&cpu, without_stop) == 0u &&
+    expect(without_stop != 0u && libfont_start_call(&cpu, without_stop) == without_stop &&
                s_synth_libfont_start_calls == starts_without_stop + 1u,
            "libfont no-stop PRX still runs its declared module_start");
     memset(&cpu, 0, sizeof(cpu));
@@ -2079,7 +2079,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t uid_on = sr_hle_test_register_module("libfont.prx", base + 0x70u, 0u);
     uint32_t starts_before = s_synth_libfont_start_calls;
     expect(uid_on != 0u, "libfont gate: a second libfont handle is registered");
-    expect(libfont_start_call(&cpu, uid_on) == 0u &&
+    expect(libfont_start_call(&cpu, uid_on) == uid_on &&
                s_synth_libfont_start_calls == starts_before + 1u,
            "SR_REAL_MODULE_START=1 runs the translated libfont module_start");
 
@@ -2093,7 +2093,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                                                      base + 0x70u, 0u);
     starts_before = s_synth_libfont_start_calls;
     expect(uid_upper != 0u, "libfont gate: an upper-case LIBFONT.PRX handle is registered");
-    expect(libfont_start_call(&cpu, uid_upper) == 0u &&
+    expect(libfont_start_call(&cpu, uid_upper) == uid_upper &&
                s_synth_libfont_start_calls == starts_before + 1u,
            "an upper-case LIBFONT.PRX runs the translated libfont module_start by default");
     sr_hle_test_module_reset();
@@ -2101,7 +2101,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         sr_hle_test_register_module("disc0:/PSP_GAME/USRDIR/MYLIBFONT.PRX", base + 0x70u, 0u);
     starts_before = s_synth_libfont_start_calls;
     expect(uid_upper_lookalike != 0u &&
-               libfont_start_call(&cpu, uid_upper_lookalike) == 0u &&
+               libfont_start_call(&cpu, uid_upper_lookalike) == uid_upper_lookalike &&
                s_synth_libfont_start_calls == starts_before,
            "an upper-case name that only ends in LIBFONT.PRX does not take the libfont gate");
 
@@ -2141,7 +2141,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
            "a repeated kill-switched libfont StartModule keeps failing closed");
 
     hle_test_setenv("SR_REAL_MODULE_START", "1");
-    expect(libfont_start_call(&cpu, uid_off) == 0u &&
+    expect(libfont_start_call(&cpu, uid_off) == uid_off &&
                s_synth_libfont_start_calls == starts_before + 1u &&
                MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u,
            "translated startup can establish readiness after a refused attempt");
@@ -2164,7 +2164,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t uid_lookalike = sr_hle_test_register_module("mylibfont.prx.bak",
                                                          base + 0x70u, 0u);
     expect(uid_lookalike != 0u, "libfont gate: a look-alike module name is registered");
-    expect(libfont_start_call(&cpu, uid_lookalike) == 0u &&
+    expect(libfont_start_call(&cpu, uid_lookalike) == uid_lookalike &&
                s_synth_libfont_start_calls == starts_before,
            "a module whose name only contains libfont.prx does not take the libfont gate");
     expect(sr_hle_test_libfont_startup_stops() == stops_before + 4u,
@@ -2734,7 +2734,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_module_code_is_bound(&s_rt_alpha_code, &base) &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == base + RT_QUERY,
            "runtime placement: the shadowing export registers at the placed address");
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 0u && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: by default a host-served module's start leaves the host handler");
@@ -2753,7 +2753,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: before module start the shadowed import reaches host HLE");
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 1u &&
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == base + RT_QUERY &&
                rt_shadow_import() == RT_START_MARK,
@@ -2864,7 +2864,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
                s_rt_param_start_calls == 0u,
            "start thread: a start option with an illegal attribute is refused before "
            "module_start runs");
-    expect(rt_start_with_option(uid, 0u) == 0u && s_rt_param_start_calls == 1u &&
+    expect(rt_start_with_option(uid, 0u) == uid && s_rt_param_start_calls == 1u &&
                rt_param_thread_is(0x28u, 0x8000u, 0x80004000u) &&
                s_rt_param_start_gp == base + RT_GP_LINK,
            "start thread: module_start runs at the declared priority, stack size and "
@@ -2876,7 +2876,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
     uid = rt_load(alpha_guest, 0u);
     rt_write_sm_option(20u, 2u, 0x10000u, 0x30u, 0x00002000u);
     expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-               rt_start_with_option(uid, RT_STOP_OPTION_ADDR) == 0u &&
+               rt_start_with_option(uid, RT_STOP_OPTION_ADDR) == uid &&
                s_rt_param_start_calls == 2u &&
                rt_param_thread_is(0x30u, 0x10000u, 0x80006000u),
            "start thread: a start option's priority and stack size win over the declared "
@@ -2957,13 +2957,13 @@ static void test_runtime_placed_guest_owned_library(void) {
         uint32_t answer = rt_shadow_import();
         out = rt_capture_end();
         if (!kill_switch) {
-            expect(started == 0u && strstr(out, "host HLE serves") == NULL &&
+            expect(started == uid && strstr(out, "host HLE serves") == NULL &&
                        sr_hle_test_started_export(RT_HLE_SHADOW_NID) == base + RT_QUERY &&
                        answer == RT_OWNED_MARK,
                    "guest-owned library: by default the module starts and its export runs "
                    "instead of the host handler");
         } else {
-            expect(started == 0u && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
+            expect(started == uid && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                        answer == RT_HLE_SHADOW_HOST,
                    "guest-owned library: SR_REAL_MODULE_START=0 keeps the host handler");
         }
@@ -3034,13 +3034,13 @@ static void test_runtime_placed_guest_owned_mpeg(void) {
         uint32_t answer = rt_owned_mpeg_import();
         out = rt_capture_end();
         if (!kill_switch) {
-            expect(started == 0u && strstr(out, "host HLE serves") == NULL &&
+            expect(started == uid && strstr(out, "host HLE serves") == NULL &&
                        sr_hle_test_started_export(RT_OWNED_MPEG_NID) == base + RT_QUERY &&
                        answer == RT_OWNED_MARK,
                    "guest-owned sceMpeg: by default the module starts and its export runs "
                    "instead of the host handler");
         } else {
-            expect(started == 0u && sr_hle_test_started_export(RT_OWNED_MPEG_NID) == 0u &&
+            expect(started == uid && sr_hle_test_started_export(RT_OWNED_MPEG_NID) == 0u &&
                        answer == RT_OWNED_MPEG_HOST,
                    "guest-owned sceMpeg: SR_REAL_MODULE_START=0 keeps the host handler");
         }
@@ -3113,7 +3113,7 @@ static void test_runtime_placed_upper_case_libfont(void) {
     uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
     uint32_t answer = rt_libfont_import();
     out = rt_capture_end();
-    expect(started == 0u && strstr(out, "host HLE serves") == NULL &&
+    expect(started == uid && strstr(out, "host HLE serves") == NULL &&
                strstr(out, "module declares no start routine; exports linked") != NULL &&
                sr_hle_test_started_export(RT_LIBFONT_NID) == base + RT_QUERY &&
                answer == RT_OWNED_MARK,
@@ -3279,7 +3279,7 @@ static void test_runtime_placed_modules(void) {
     MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
     MEM_W32(RT_ARG_ADDR, 0x0a1b2c3du);
     MEM_W32(RT_ARG_ADDR + 4u, 0x4e5f6071u);
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 8u, RT_ARG_ADDR, RT_STATUS_ADDR) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 8u, RT_ARG_ADDR, RT_STATUS_ADDR) == uid &&
                s_rt_start_calls == 1u,
            "runtime placement: StartModule runs the translated module_start by default");
     expect(s_rt_start_gp == base + RT_GP_LINK,
@@ -3353,7 +3353,7 @@ static void test_runtime_placed_modules(void) {
     expect(uid != 0u && sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted &&
                MEM_R32(base + RT_BSS_MARK) == 0u && MEM_R32(base + RT_DATA_PTR) == base + RT_QUERY,
            "runtime placement: a reload reuses the released range and re-lays the image out");
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 2u &&
                rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -3408,7 +3408,7 @@ static void test_runtime_placed_modules(void) {
     expect(beta != 0u && (beta & 0x80000000u) == 0u &&
                strstr(out, "GUEST_MODULE_HOST_SERVED: optional module rt-beta.prx") != NULL,
            "runtime placement: an absent optional module loads as host-served");
-    expect(rt_lifecycle(sr_hle_test_start_module, beta, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, beta, 0u, 0u, 0u) == beta &&
                rt_lifecycle(sr_hle_test_stop_module, beta, 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, beta, 0u, 0u, 0u) == 0u &&
                sr_hle_test_module_count() == 0u,
@@ -3500,7 +3500,7 @@ static void test_runtime_placed_modules(void) {
         expect(marker != NULL && fd < 64u && uid != 0u && (uid & 0x80000000u) == 0u &&
                    modules_after_load == 1u,
                "runtime placement: LoadModuleByID of an undeclared path records the module");
-        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
                    sr_hle_test_module_count() == 0u,
@@ -3682,7 +3682,7 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted,
                "runtime placement: a cwd-relative LoadModule path places the declared module");
-        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    s_rt_start_calls == 1u,
                "runtime placement: the cwd-relative module runs its translated module_start");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
@@ -3745,10 +3745,15 @@ static void test_runtime_placed_modules(void) {
         rt_capture_begin();
         uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
         out = rt_capture_end();
-        expect(started == 0u && s_rt_start_calls == starts &&
+        /* The start answers with the module's UID, as the PSP does (PSP-HLE-SELFSTOP-001):
+         * Persona 3 Portable starts a start-less library and takes an answer of 0 or less as a
+         * failure, unloads it and retries forever. MUTANT: return 0 from this start path --
+         * started == uid fails. */
+        expect(started == uid && (int32_t)started > 0 && s_rt_start_calls == starts &&
                    strstr(out, "GUEST_MODULE_BOUNDARY") == NULL &&
                    sr_hle_test_started_export(RT_EXPORT_NID) == nostart_base + RT_QUERY,
-               "runtime placement: a start-less module starts by linking its exports, running nothing");
+               "runtime placement: a start-less module starts by linking its exports, running nothing, "
+               "and the start answers with its UID");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -3846,7 +3851,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: a fixed-address module is laid out at its link address");
         expect(sr_alloc_block_at(link, 0x100u, "overlap") == 0xFFFFFFFFu,
                "runtime placement: the fixed module owns its link range in the partition");
-        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    s_rt_fixed_start_calls == 1u &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
@@ -4137,7 +4142,7 @@ static void test_module_identity_is_its_export_table(void) {
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
         snprintf(what, sizeof(what), "module identity: starting %s runs no entry", lookalikes[i]);
-        expect(sr_hle_test_start_module(&cpu) == 0u, what);
+        expect(sr_hle_test_start_module(&cpu) == uid, what);
     }
     s_identity_disc_files_enabled = 0;
     sr_hle_test_module_reset();
@@ -66020,7 +66025,7 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[6] = 0x089a0200u;
     cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     ret = sr_syscall(&cpu, 0x50f0c1ecu); /* sceKernelStartModule */
-    expect(ret == 0, "gate off: sceKernelStartModule returns 0");
+    expect(ret == uid_off, "gate off: sceKernelStartModule returns the module UID");
     expect(s_synth_start_calls == 0, "gate off: module_start was NOT called");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xdeadbeefu,
            "gate off: status pointer was not modified");
@@ -66077,7 +66082,7 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[6] = 0x089a0200u;
     cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     ret = sr_syscall(&cpu, 0x50f0c1ecu);
-    expect(ret == 0, "gate on: sceKernelStartModule returns 0 on success");
+    expect(ret == uid_on, "gate on: sceKernelStartModule returns the module UID on success");
     expect(s_synth_start_calls == 1, "gate on: module_start executed exactly once");
     expect(s_synth_start_a0 == 24u, "gate on: module_start received arglen in $a0");
     /* PSP-MODULE-START-001: module_start runs in a thread of its own named SceModmgrStart,
@@ -66177,7 +66182,7 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[6] = 0;
     cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     ret = sr_syscall(&cpu, 0x50f0c1ecu);
-    expect(ret == 0, "gate on: start untranslated entry returns 0 (today's behaviour)");
+    expect(ret == uid_untrans, "gate on: start untranslated entry returns the module UID (today's behaviour)");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u,
            "gate on: untranslated entry does not write status pointer");
 
@@ -66210,7 +66215,7 @@ static void test_real_module_start_lifecycle(void) {
                  "sceKernelStartModule(uid=0x%x, path='untrans_c.prx', entry=0x089b0200) -> "
                  "unknown or untranslated entry; module_start not executed", uid_c);
         expect(capturing, "gate on: the untranslated-start log capture begins");
-        expect(uid_b != 0 && uid_c != 0 && ret_b == 0u && ret_c == 0u,
+        expect(uid_b != 0 && uid_c != 0 && ret_b == uid_b && ret_c == uid_c,
                "gate on: two more untranslated modules start without running module_start");
         expect(strstr(captured, line_b) != NULL && strstr(captured, line_c) != NULL,
                "gate on: each untranslated module_start names its module, not only the first");
@@ -66221,7 +66226,7 @@ static void test_real_module_start_lifecycle(void) {
     expect(uid_no_stop != 0, "registered module with untranslated module_stop entry");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_no_stop;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_no_stop,
            "gate on: translated module_start still runs with an untranslated stop entry");
     expect(s_synth_start_calls == 2u,
            "gate on: translated module_start ran for the module with missing stop");
@@ -66260,7 +66265,7 @@ static void test_prx_stop_entry_boundaries(void) {
     expect(uid_without_stop != 0, "registered module with no module_stop entry");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_without_stop,
            "no-stop: translated module_start returns success");
     expect(s_synth_start_calls == 1u,
            "no-stop: translated module_start ran");
@@ -66281,7 +66286,7 @@ static void test_prx_stop_entry_boundaries(void) {
            "registered module with untranslated non-zero module_stop entry");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_untranslated_stop;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_untranslated_stop,
            "untranslated-stop: translated module_start returns success");
     expect(s_synth_start_calls == 2u,
            "untranslated-stop: translated module_start ran");
@@ -66381,7 +66386,7 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
                                                  SYNTH_MOD_STOP);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_stopjoin_uid;
-    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == s_stopjoin_uid,
            "stop join: the dispatch-suspended module starts");
     s_stopjoin_dispatch = 1;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0u;
@@ -66397,7 +66402,7 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
                                                  STOPJOIN_RELEASE_STOP);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_stopjoin_uid;
-    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == s_stopjoin_uid,
            "stop join: the released-join module starts");
     s_stopjoin_dispatch = 0;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0u;
@@ -66416,7 +66421,7 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
                                                  STOPJOIN_NOTDORMANT_STOP);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_stopjoin_uid;
-    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == s_stopjoin_uid,
            "stop join: the NOT_DORMANT-status module starts");
     s_stopjoin_dispatch = 0;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0xFFFFFFFFu;
@@ -66536,7 +66541,7 @@ static void test_module_start_thread_join_boundaries(void) {
            "start join: StartModule with dispatch suspended is refused before module_start runs");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_startjoin_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0 && s_synth_start_calls == 1u,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == s_startjoin_uid && s_synth_start_calls == 1u,
            "start join: the refused module is still loaded and starts once afterwards");
 
     s_startjoin_uid = sr_hle_test_register_module("startjoin_release.prx",
@@ -66558,7 +66563,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == 0u &&
+               s_startjoin_rc[0] == s_startjoin_uid &&
                s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED,
            "start join: a module_start that calls sceKernelExitThread ends its own thread, "
            "not the caller's");
@@ -66573,7 +66578,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == 0u &&
+               s_startjoin_rc[0] == s_startjoin_uid &&
                s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED &&
                MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x77u,
            "start join: a module_start that calls sceKernelExitDeleteThread starts the module "
@@ -66588,7 +66593,7 @@ static void test_module_start_thread_join_boundaries(void) {
     cpu.r[4] = s_startjoin_uid;
     cpu.r[5] = 4u;
     cpu.r[6] = 0u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u && s_synth_start_calls == starts_before + 1u &&
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == s_startjoin_uid && s_synth_start_calls == starts_before + 1u &&
                s_synth_start_a1 == 0u,
            "start join: a NULL argument block with a length starts module_start with no "
            "argument (uOFW)");
@@ -66615,7 +66620,7 @@ static void test_module_start_thread_join_boundaries(void) {
     starts_before = s_synth_start_calls;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_startjoin_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u && s_synth_start_calls == starts_before + 1u,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == s_startjoin_uid && s_synth_start_calls == starts_before + 1u,
            "start join: the module the priority refused is still loaded and starts afterwards");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
@@ -66821,7 +66826,7 @@ static void test_module_without_entry_runs_no_code(void) {
     uint32_t uid = sr_hle_test_register_module("disc0:/PSP_GAME/USRDIR/module/libfont.prx", 0u, 0u);
     expect(uid != 0u && sr_hle_test_set_fixed_module_image(uid, BASE, BASE + 0x8000u),
            "no-entry module: fixed-address record registered");
-    expect(libfont_start_call(&cpu, uid) == 0u,
+    expect(libfont_start_call(&cpu, uid) == uid,
            "a fixed-address module with no start routine starts");
     expect(s_synth_libfont_start_calls == starts_before &&
                sr_hle_test_libfont_startup_stops() == stops_before,
@@ -66898,10 +66903,10 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* ---- start both ---- */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "lifecycle: start module A returns 0");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_a, "lifecycle: start module A returns its UID");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_b;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "lifecycle: start module B returns 0");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_b, "lifecycle: start module B returns its UID");
     expect(s_lifecycle_start_calls == 2u, "lifecycle: both module_start entries ran");
 
     /* ---- call a dynamic export through a real importer ----
@@ -67121,7 +67126,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     s_lifecycle_export_calls_a1 = s_lifecycle_export_calls_a2 = 0;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a2;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "lifecycle: the reloaded module starts");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_a2, "lifecycle: the reloaded module starts");
     expect(s_lifecycle_start_calls == 1u, "lifecycle: the reloaded module_start ran again");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == LIFECYCLE_MOD_A_BASE + LIFECYCLE_PATCH_OFF_A_2,
            "lifecycle: the new export is the one authorized after reload");
@@ -67166,7 +67171,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
         CpuState ccpu;
         memset(&ccpu, 0, sizeof(ccpu));
         ccpu.r[4] = cmod;
-        if (sr_syscall(&ccpu, 0x50f0c1ecu) != 0) { cycles_ok = 0; break; }
+        if (sr_syscall(&ccpu, 0x50f0c1ecu) != cmod) { cycles_ok = 0; break; }
         memset(&ccpu, 0, sizeof(ccpu));
         ccpu.r[4] = cmod;
         if (sr_syscall(&ccpu, 0xd1ff982au) != 0) { cycles_ok = 0; break; }
@@ -67204,7 +67209,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
                               lifecycle_export_b_fn);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = self_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == self_uid,
            "self-stop: module_start marks the module started");
     s_lifecycle_stop_calls = 0u;
     s_lifecycle_stop_gp = 0u;
@@ -67288,7 +67293,9 @@ static void test_self_stop_unload_measured_forms(void) {
         sr_test_register_guest_fn(export_pc, lifecycle_export_b_fn);
         CpuState cpu = {0};
         cpu.r[4] = uid;
-        expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "self-stop: fresh module starts");
+        /* PSP-HLE-SELFSTOP-001 recorded the start's return (out1) equal to the UID the load
+         * returned (out0) in every form. MUTANT: return 0 from the module_start path. */
+        expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid, "self-stop: fresh module starts and answers its UID");
         cpu.r[4] = entry;
         expect(sr_syscall(&cpu, address_nid) == uid && sr_hle_test_module_count() == 1u &&
                    sr_hle_test_image_count() == 1u && sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == export_pc,
@@ -67361,7 +67368,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid,
            "host-skip: policy-skipped StartModule returns success");
     expect(s_lifecycle_start_calls == 0u,
            "host-skip: policy-skipped module_start does not run");
@@ -67387,7 +67394,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
     hle_test_setenv("SR_REAL_MODULE_START", "1");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid,
            "host-skip: reloaded PRX starts with guest module_start enabled");
     expect(s_lifecycle_start_calls == 1u,
            "host-skip: reloaded module_start runs exactly once");
@@ -67444,7 +67451,7 @@ static void test_late_prx_duplicate_base_last_reference(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "duplicate-base: the owner starts");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == owner, "duplicate-base: the owner starts");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "duplicate-base: the owner stops");
@@ -67462,7 +67469,7 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     /* The last reference retires it. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = survivor;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "duplicate-base: the survivor starts");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == survivor, "duplicate-base: the survivor starts");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = survivor;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "duplicate-base: the survivor stops");
@@ -69032,7 +69039,7 @@ static void late_obj_guest_runner(CpuState *s) {
     SrThreadInfo thread_info;
 
     expect(late_obj_guest_call(s, LATE_OBJ_START_NID, s_late_obj_module_uid,
-                               0u, 0u, 0u, 0u, 0u) == 0u,
+                               0u, 0u, 0u, 0u, 0u) == s_late_obj_module_uid,
            "late-objects: the module starts in the scheduled guest");
 
     s_late_obj_sema = wsv_create(0u, 1u);
@@ -69329,7 +69336,7 @@ static void gplayer_runner(CpuState *s) {
         expect(sr_hle_test_started_export(GPLAYER_CREATE_NID) == 0u &&
                    sr_hle_test_started_export(GPLAYER_DELETE_NID) == 0u,
                "guest player: before StartModule neither export is linked");
-        expect(late_obj_guest_call(s, GPLAYER_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+        expect(late_obj_guest_call(s, GPLAYER_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid &&
                    sr_hle_test_started_export(GPLAYER_CREATE_NID) ==
                        GPLAYER_BASE + GPLAYER_CREATE_OFF &&
                    sr_hle_test_started_export(GPLAYER_DELETE_NID) ==
@@ -70476,7 +70483,7 @@ static void test_flight_recorder_trace(void) {
     module_uid = sr_hle_test_register_module("recorder.prx", 0u, 0u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "recorder fixture emits an HLE module start");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "recorder fixture emits an HLE module start");
 
     s_cur = -1;
     expect(pick_next() >= 0, "recorder fixture emits a second scheduler pick");
@@ -70484,7 +70491,7 @@ static void test_flight_recorder_trace(void) {
     second_module_uid = sr_hle_test_register_module("recorder_second.prx", 0u, 0u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = second_module_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "recorder fixture emits a second HLE module start");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == second_module_uid, "recorder fixture emits a second HLE module start");
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x1234u, 0x5678u, 0u);
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x1235u, 0x5679u, 0u);
 
@@ -70502,7 +70509,7 @@ static void test_flight_recorder_trace(void) {
            "recorder retains the scheduler event at the truncation boundary");
     expect(sr_flight_event_at(1, &flight_event) != 0 && flight_event.event_class == SR_FLIGHT_CLASS_HLE,
            "recorder retains the HLE event after the scheduler event");
-    expect(flight_event.has_return != 0u && flight_event.return_value == 0u &&
+    expect(flight_event.has_return != 0u && flight_event.return_value == second_module_uid &&
                flight_event.arguments[0] == second_module_uid,
            "recorder attaches HLE arguments and return value to the import event");
     expect(sr_flight_event_at(2, &flight_event) != 0 && flight_event.event_class == SR_FLIGHT_CLASS_PRX,
@@ -70517,8 +70524,13 @@ static void test_flight_recorder_trace(void) {
     bundle[bundle_size] = '\0';
     expect(bundle_size > 0u && strstr(bundle, "\"schema_version\": 7") != NULL,
            "recorder writes a schema-versioned JSON bundle");
-    expect(strstr(bundle, "\"arguments\": [") != NULL && strstr(bundle, "\"return_value\": 0") != NULL,
-           "recorder JSON contains HLE arguments and the returned value");
+    {
+        /* The import is the second module's start, which answers with that module's UID. */
+        char returned[48];
+        snprintf(returned, sizeof(returned), "\"return_value\": %u", second_module_uid);
+        expect(strstr(bundle, "\"arguments\": [") != NULL && strstr(bundle, returned) != NULL,
+               "recorder JSON contains HLE arguments and the returned value");
+    }
     expect(strstr(bundle, "\"dropped\": 3") != NULL && strstr(bundle, "\"terminal\"") != NULL,
            "recorder JSON records truncation and terminal reason");
     expect(strstr(bundle, "\"guest") == NULL && strstr(bundle, "\"path") == NULL,
@@ -70557,7 +70569,7 @@ static void test_flight_recorder_trace(void) {
     module_uid = sr_hle_test_register_module("filter.prx", 0u, 0u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "filtered recorder fixture still records HLE and PRX");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "filtered recorder fixture still records HLE and PRX");
     sr_flight_snapshot(&snapshot);
     expect(snapshot.recorded == 2u && sr_flight_event_count() == 2,
            "recorder class filter excludes scheduler events");
@@ -70619,7 +70631,7 @@ static void test_flight_recorder_trigger_modes(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
     cpu.pc = 0x08804000u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "trigger: an import at another pc runs");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "trigger: an import at another pc runs");
     sr_flight_snapshot(&snapshot);
     expect(snapshot.trigger_count == 0u && snapshot.trigger_mode == SR_FLIGHT_TRIGGER_PC &&
                snapshot.trigger_match_sequence == 0u,
@@ -70627,7 +70639,7 @@ static void test_flight_recorder_trigger_modes(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
     cpu.pc = 0x08804010u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "trigger: the import at the armed pc still runs");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "trigger: the import at the armed pc still runs");
     sr_flight_snapshot(&snapshot);
     expect(snapshot.trigger_count == 1u && snapshot.terminal_reason == SR_FLIGHT_TERMINAL_TRIGGER &&
                snapshot.terminal_arg == 0x08804010u &&
@@ -70647,9 +70659,12 @@ static void test_flight_recorder_trigger_modes(void) {
     bundle_size = bundle_file ? fread(bundle, 1u, sizeof(bundle) - 1u, bundle_file) : 0u;
     if (bundle_file) fclose(bundle_file);
     bundle[bundle_size] = '\0';
+    char trigger_returned[48];
+    /* The frozen import is the module's start, which answers with the module's UID. */
+    snprintf(trigger_returned, sizeof(trigger_returned), "\"return_value\": %u}", module_uid);
     expect(bundle_size > 0u && strstr(bundle, "\"reason\": \"trigger\"") != NULL &&
                strstr(bundle, "\"mode\": \"pc\", \"pc\": 142622736") != NULL &&
-               strstr(bundle, "\"return_value\": 0}") != NULL,
+               strstr(bundle, trigger_returned) != NULL,
            "trigger: the pc bundle names its policy, its trigger terminal and the return value");
     remove(output);
     sr_flight_test_disable();
