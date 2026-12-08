@@ -1256,6 +1256,16 @@ class ErrorCodeSourceTests(unittest.TestCase):
                          if code not in exact and not any(code.startswith(p) for p in prefixes))
         self.assertEqual(missing, [], "codes raised as cards with no badge in player_error_badge")
 
+    def test_each_code_has_one_badge_row(self) -> None:
+        """The first row that matches wins, so a second row for a code is never shown (#2744)."""
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = state[state.index("k_error_badges[]"):state.index("const char *player_error_badge")]
+        codes_part = table.split("k_error_badge_families")[0]
+        rows = re.findall(r'\{"([A-Z][A-Z0-9_]+)",', codes_part)
+        self.assertGreater(len(rows), 30)
+        repeated = sorted({code for code in rows if rows.count(code) > 1})
+        self.assertEqual(repeated, [], "codes with more than one row in k_error_badges")
+
 
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""

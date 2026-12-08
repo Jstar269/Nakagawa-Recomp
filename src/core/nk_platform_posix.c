@@ -601,6 +601,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     if (!lock) return false;
     memset(lock, 0, sizeof(*lock));
     lock->fd = -1;
+    lock->failure = NK_FILE_LOCK_IO;
     if (!path || !*path) return false;
     int flags = O_RDWR | O_CREAT;
 #ifdef O_CLOEXEC
@@ -629,7 +630,12 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 flock(fd, LOCK_UN);
                 close(fd);
                 fd = -1;
-                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) return false;
+                /* Another holder removed or replaced the file while this one waited: the lock
+                   was in use for the whole wait, not a file that cannot be locked. */
+                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) {
+                    lock->failure = NK_FILE_LOCK_HELD;
+                    return false;
+                }
                 continue;
             }
             break;
@@ -638,6 +644,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
         if (error == EINTR) continue;
         if (error != EWOULDBLOCK || posix_elapsed_ms(&start) >= (long long)timeout_ms) {
             close(fd);
+            if (error == EWOULDBLOCK) lock->failure = NK_FILE_LOCK_HELD;
             return false;
         }
         struct timespec pause = {0, 50L * 1000000L};
@@ -645,6 +652,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     }
     lock->fd = fd;
     lock->held = true;
+    lock->failure = NK_FILE_LOCK_OK;
     return true;
 }
 
@@ -664,6 +672,14 @@ void nk_platform_single_instance_release(NkSingleInstance *instance) {
 void nk_platform_file_lock_release(NkFileLock *lock) {
     if (!lock || !lock->held) return;
     flock(lock->fd, LOCK_UN);
+    close(lock->fd);
+    lock->fd = -1;
+    lock->held = false;
+}
+
+/* No LOCK_UN: a child that inherited the description keeps the flock until it exits. */
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    if (!lock || !lock->held) return;
     close(lock->fd);
     lock->fd = -1;
     lock->held = false;
@@ -1221,6 +1237,7 @@ static bool posix_child_spawn(
     const char *working_directory,
     const char *output_log_path,
     NkProcessPriority priority,
+    int inherited_lock_fd,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
@@ -1253,6 +1270,10 @@ static bool posix_child_spawn(
 
     if (pid == 0) {
         close(status_pipe[0]);
+        /* The shared Memory Stick's lock (#2744): a duplicate without close-on-exec, on the
+           same open file description, keeps the flock held while the runtime lives. */
+        if (inherited_lock_fd >= 0 && fcntl(inherited_lock_fd, F_DUPFD, 3) < 0)
+            posix_child_fail(status_pipe[1]);
         /* Child process: establish own process group to allow tree-wide signals */
         (void)setpgid(0, 0);
 
@@ -1570,7 +1591,21 @@ bool nk_platform_spawn_process(const char *executable_path, const char * const *
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+}
+
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    if (!lock || !lock->held || lock->fd < 0) return false;
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
+}
+
+/* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return true;
 }
 
 bool nk_platform_spawn_process_at_priority(const char *executable_path, const char * const *argv,
@@ -1580,7 +1615,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, out_process);
+                             priority, -1, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
@@ -1588,7 +1623,7 @@ bool nk_platform_spawn_tool(const char *executable_path, const char * const *arg
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
@@ -1596,7 +1631,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, out_process);
+                             priority, -1, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -1697,7 +1732,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                           priority, out_process)) {
+                           priority, -1, out_process)) {
         return false;
     }
     out_process->tool_child = true;
@@ -1865,6 +1900,25 @@ bool nk_platform_spawn_process(
     return nk_platform_spawn_process_at_priority(executable_path, argv, envp,
                                                  working_directory, output_log_path,
                                                  NK_PROCESS_PRIORITY_NORMAL, out_process);
+}
+
+/* The title is an app process of its own: no descriptor reaches it, so the lock stays in the
+   launcher's process, which Android may end while the title plays. Until the lock is handed
+   to the title process, a package launch here keeps the game's own save folder (nk_platform.h,
+   SHARED_STICK_DEFERRED). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return false;
+}
+
+/* The title runs in its own app process, not a child: the launcher's descriptor holds the
+   stick's lock, checked held here, as on Win32. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
 }
 
 bool nk_platform_spawn_process_at_priority(

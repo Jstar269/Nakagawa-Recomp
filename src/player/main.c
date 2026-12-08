@@ -1063,18 +1063,19 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     }
 }
 
-static bool player_ui_save_folder_path(const GameRecord *game,
-                                      char *out, size_t out_size) {
-    /* The folder nk_launch.c gives the game as its Memory Stick (#1883). */
-    return player_app_save_folder(game, out, out_size) && nk_platform_mkdir_p(out);
-}
-
 static void player_ui_open_save_folder(PlayerApp *app, size_t title_index) {
     char path[NK_MAX_PATH];
-    if (app == NULL || title_index >= (size_t)app->game_count ||
-        !player_ui_save_folder_path(&app->games[title_index],
-                                    path, sizeof(path))) {
+    char reason[NK_MAX_PATH + 160];
+    /* The title's old Memory Stick folder (#1883), or on a READY shared stick its
+       PSP/SAVEDATA (#2744): player_app_open_save_folder_path. */
+    if (app == NULL || title_index >= (size_t)app->game_count) return;
+    if (!player_app_open_save_folder_path(app, (int)title_index, path, sizeof(path), reason,
+                                          sizeof(reason))) {
         fprintf(stderr, "[PLAYER] The save folder could not be opened.\n");
+        player_app_set_error(app, "FOLDER_OPEN_FAILED", NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE),
+                             reason[0] != '\0' ? reason : NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR),
+                             NK_UI_STR(ADAPTER_RECOVERY_BACK),
+                             app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
         return;
     }
     if (!player_host_open_folder(path)) {
@@ -2772,6 +2773,11 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                 app->request_file_picker = true;
             }
         }
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
+        /* The launch worker stops after the save it copies and goes back to the library. */
+        if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
@@ -4602,8 +4608,28 @@ typedef struct {
        game's process, waits until the launcher holds no audio stream. */
     bool awaiting_audio;
     PlayerUiTestLaunch test;
+    /* The shared stick's first move (#2744), written by the worker between groups and read
+       by the event loop for the start card; cancel goes the other way. */
+    SDL_AtomicInt move_active;
+    SDL_AtomicInt move_done;
+    SDL_AtomicInt move_total;
+    SDL_AtomicInt move_cancel;
     PlayerLaunchWork work;
 } PlayerLaunchJob;
+
+static int player_launch_job_count(size_t value) {
+    return value > (size_t)INT_MAX ? INT_MAX : (int)value;
+}
+
+/* On the worker, between two groups of the first move: publish how far it is, and stop when
+   the user asked to. */
+static bool player_launch_job_move_step(void *context, size_t groups_done, size_t groups_total) {
+    PlayerLaunchJob *job = (PlayerLaunchJob *)context;
+    SDL_SetAtomicInt(&job->move_done, player_launch_job_count(groups_done));
+    SDL_SetAtomicInt(&job->move_total, player_launch_job_count(groups_total));
+    SDL_SetAtomicInt(&job->move_active, 1);
+    return SDL_GetAtomicInt(&job->move_cancel) == 0;
+}
 
 static void player_launch_job_run(PlayerLaunchJob *job) {
     player_ui_test_slow_start(&job->test);
@@ -4648,6 +4674,10 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
         free(job);
         return NULL;
     }
+    job->work.stick_move_step = player_launch_job_move_step;
+    job->work.stick_move_context = job;
+    app->stick_move_active = false;
+    app->stick_move_cancel_requested = false;
     player_achievements_prepare_launch(run, &job->work);
     {
         const char *slow = player_ui_test_slow_start_text();
@@ -4688,6 +4718,12 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
         if (!launcher_audio_closed) return job;
         player_launch_job_spawn(job, true);
     }
+    /* The start card follows the first move while it runs, and Cancel reaches the worker. */
+    if (app->stick_move_cancel_requested) SDL_SetAtomicInt(&job->move_cancel, 1);
+    app->stick_move_active = SDL_GetAtomicInt(&job->move_active) != 0;
+    app->stick_move_done = (size_t)SDL_GetAtomicInt(&job->move_done);
+    app->stick_move_total = (size_t)SDL_GetAtomicInt(&job->move_total);
+    if (wait) SDL_SetAtomicInt(&job->move_cancel, 1);
     if (!wait && SDL_GetAtomicInt(&job->done) == 0) return job;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     app->launch_pending = false;
@@ -6760,6 +6796,7 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
     if (executable_directory) {
