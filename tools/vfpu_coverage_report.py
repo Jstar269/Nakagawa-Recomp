@@ -174,12 +174,12 @@ volatile int g_sr_vram_read_pending;
 uint32_t g_sr_debug = 0;
 int g_sr_metadata_watch = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
 atomic_uint_least32_t g_sr_store_armed;
-int g_sr_heap_watch = 0;
+int g_sr_heap_watch_storage = 0;
 int g_hle_depth = 0;
 CpuState *s_cpu = NULL;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = 0;
@@ -190,7 +190,7 @@ unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 
 void sr_note_mem_write(uint32_t address, uint32_t width, uint32_t value, uint32_t pc) {
     (void)address;

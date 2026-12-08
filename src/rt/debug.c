@@ -14,7 +14,7 @@ uint32_t g_sr_debug = 0;
 
 // Memory watch table
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
 atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
@@ -22,13 +22,13 @@ unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_limit = 0;
 unsigned g_sr_store_context_count = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 
 /* Four-way buckets make address collisions very unlikely without turning an
  * opt-in diagnostic into an unbounded route trace.  Entries are replaced by
@@ -140,8 +140,7 @@ void sr_add_mem_watch(uint32_t start, uint32_t end, const char *label) {
         g_sr_mem_watches[g_sr_mem_watch_count].value = 0;
         g_sr_mem_watches[g_sr_mem_watch_count].label = label;
         g_sr_mem_watches[g_sr_mem_watch_count].match_value = 0;
-        g_sr_mem_watch_count++;
-        sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
+        sr_set_mem_watch_count(g_sr_mem_watch_count + 1);
     } else {
         fprintf(stderr, "sr_add_mem_watch: capacity exceeded (%d max) -- "
                 "requested [%08" PRIx32 "..%08" PRIx32 "] label='%s' silently dropped\n",
@@ -156,8 +155,7 @@ void sr_add_value_watch(uint32_t value, const char *label) {
         g_sr_mem_watches[g_sr_mem_watch_count].value = value;
         g_sr_mem_watches[g_sr_mem_watch_count].label = label;
         g_sr_mem_watches[g_sr_mem_watch_count].match_value = 1;
-        g_sr_mem_watch_count++;
-        sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
+        sr_set_mem_watch_count(g_sr_mem_watch_count + 1);
     } else {
         fprintf(stderr, "sr_add_value_watch: capacity exceeded (%d max) -- "
                 "requested value=%08" PRIx32 " label='%s' silently dropped\n",
@@ -176,29 +174,25 @@ static char *sr_strdup(const char *s) {
 }
 
 void sr_debug_init_watches(void) {
-    g_sr_mem_watch_count = 0;
-    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
+    sr_set_mem_watch_count(0);
     g_sr_mem_watch_context_pc = 0;
     g_sr_mem_watch_context_limit = 0;
     g_sr_mem_watch_context_count = 0;
     g_sr_mem_watch_context_fpr = -1;
     g_sr_mem_watch_context_fpr_value = 0;
-    g_sr_store_context_pc = 0;
-    sr_store_armed_note(SR_STORE_ARMED_CONTEXT, 0);
+    sr_set_store_context_pc(0);
     g_sr_store_context_limit = 0;
     g_sr_store_context_count = 0;
     g_sr_store_context_mem_gpr = -1;
     g_sr_store_context_mem_offset = 0;
     g_sr_store_context_mem_words = 0;
-    g_sr_last_writer_enabled = 0;
-    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 0);
+    sr_set_last_writer_enabled(0);
     sr_last_writer_reset();
 
     const char *last_writer = getenv("SR_TRACK_LAST_WRITER");
     const char *ge_arm_rect = getenv("SR_GE_ARM_RECT");
     if ((last_writer && strcmp(last_writer, "0") != 0) || ge_arm_rect) {
-        g_sr_last_writer_enabled = 1;
-        sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, 1);
+        sr_set_last_writer_enabled(1);
     }
 
     // 1. Try reading from watchpoints.json — the derived runtime artifact
@@ -310,8 +304,7 @@ void sr_debug_init_watches(void) {
         char *end = NULL;
         unsigned long parsed = strtoul(store_context_pc, &end, 0);
         if (end != store_context_pc && *end == '\0' && parsed <= 0xffffffffUL) {
-            g_sr_store_context_pc = (uint32_t)parsed;
-            sr_store_armed_note(SR_STORE_ARMED_CONTEXT, g_sr_store_context_pc != 0);
+            sr_set_store_context_pc((uint32_t)parsed);
             g_sr_store_context_limit = 1;
             char *store_context_limit = getenv("SR_STORE_CONTEXT_LIMIT");
             if (store_context_limit) {

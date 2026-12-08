@@ -74,7 +74,7 @@ static uint64_t s_watch_matches;
 static SrWatchHit s_watch_last_hit;
 static int s_watch_have_hit;
 static SrWatchThreadSource s_watch_thread_source;
-int g_sr_watch_enabled;
+int g_sr_watch_enabled_storage;
 
 /* Watch-class byte shadow (schema 7): the last value the recorder saw stored to each watched
  * byte. A byte is unknown until a store covers it; the shadow is never filled from guest
@@ -112,8 +112,7 @@ void sr_watch_configure(void) {
 
     s_watch_start = (uint64_t)start;
     s_watch_end = s_watch_start + (uint64_t)length;
-    g_sr_watch_enabled = 1;
-    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    sr_set_watch_enabled(1);
     fprintf(stderr, "SR_WATCH: armed addr=0x%08" PRIx32 " len=0x%llx\n",
             (uint32_t)s_watch_start, length);
 }

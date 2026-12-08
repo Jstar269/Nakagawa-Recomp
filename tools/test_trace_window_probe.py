@@ -256,10 +256,7 @@ class TraceWindowProbeTests(unittest.TestCase):
         # store to the watch.
         plain = body_of(RECOMP_H, "static inline int sr_store_plain(")
         self.assertIn("sr_store_armed() == 0u", plain)
-        self.assertIn(
-            "g_sr_watch_enabled = 1;\n    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);",
-            WINDOW_C.replace("\r\n", "\n"),
-        )
+        self.assertIn("sr_set_watch_enabled(1);", WINDOW_C)
         for helper in ("sr_w8_pc", "sr_w16_pc", "sr_w32_pc"):
             body = body_of(RECOMP_H, f"static inline void {helper}(")
             self.assertIn("sr_store_plain()", body)
@@ -304,7 +301,15 @@ PARSE_HARNESS = r"""
  * defines in debug.c (#3978). */
 atomic_uint_least32_t g_sr_store_armed;
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        /* SR_WATCH alone: its bit is the only one the armed word carries (#3978). */
+        sr_watch_configure();
+        printf("watch=%d armed=0x%02x sr_watch_bit=0x%02x
+", SR_WATCH_ACTIVE(),
+               (unsigned)sr_store_armed(), (unsigned)SR_STORE_ARMED_SR_WATCH);
+        return 0;
+    }
     sr_trace_window_configure();
     const SrTraceWindowIndices *indices = sr_trace_window_indices();
     printf("armed=%d v=%u f=%u\n", sr_trace_window_armed(), indices ? indices->vn : 0u,
@@ -360,6 +365,19 @@ class TraceWindowParseTests(unittest.TestCase):
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip(), result.stderr
+
+    def test_arming_the_store_watch_sets_its_bit_alone(self):
+        """#3978: a generated store takes the inline path while the armed word is zero, so
+        arming SR_WATCH must set its own bit, and no other."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
+        for watch, expected in (("0x08804000:0x10", "watch=1 armed=0x10 sr_watch_bit=0x10"),
+                                ("0x08804000:0", "watch=0 armed=0x00 sr_watch_bit=0x10")):
+            with self.subTest(watch=watch):
+                result = subprocess.run([str(self.executable), "watch"], cwd=self.tmp,
+                                        env={**env, "SR_WATCH": watch}, capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
     def test_well_formed_windows_arm(self):
         for window in ("0x08804000:0x08805000", "0x08804000-0x08805000", "0:0"):

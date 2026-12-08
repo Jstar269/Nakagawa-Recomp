@@ -32,18 +32,18 @@
 uint8_t *g_mem;
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count;
+int g_sr_mem_watch_count_storage;
 atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 int g_hle_depth;
 CpuState *s_cpu;
 
 /* Store-context / last-writer diagnostic state referenced by ge.c. The replay links the
  * production GE object but not debug.c, so it supplies the same inert definitions that
  * gpu_coherence_selftest.c does. Without these the target does not link at all. */
-int g_sr_last_writer_enabled;
-uint32_t g_sr_store_context_pc;
+int g_sr_last_writer_enabled_storage;
+uint32_t g_sr_store_context_pc_storage;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset;
 unsigned g_sr_store_context_mem_words;

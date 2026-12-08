@@ -44,7 +44,7 @@
 
 uint8_t *g_mem = NULL;
 int sr_hit_hle = 0;
-int g_sr_heap_watch = 0;
+int g_sr_heap_watch_storage = 0;
 extern CpuState *s_cpu;
 
 /* An arena the shipped runtime handed over before the first sr_mem_init (sr_mem_adopt_arena). */
@@ -293,8 +293,7 @@ void sr_mem_init(void) {
 #else
         g_mem = arena + SR_RAM_BASE;
 #endif
-        g_sr_heap_watch = getenv("SR_HEAP_WATCH") ? 1 : 0;
-        sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, g_sr_heap_watch != 0);
+        sr_set_heap_watch(getenv("SR_HEAP_WATCH") ? 1 : 0);
         if (g_sr_heap_watch) {
             fprintf(stderr,
                 "HEAP_WATCH: tracking first writes to dynamically freed allocator headers\n");

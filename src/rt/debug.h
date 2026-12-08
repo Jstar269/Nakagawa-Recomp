@@ -108,35 +108,58 @@ typedef struct {
 } SrMemWatch;
 
 extern SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-extern int g_sr_mem_watch_count;
+extern int g_sr_mem_watch_count_storage;  /* read as g_sr_mem_watch_count */
 extern int g_sr_metadata_watch;
 extern uint32_t g_sr_mem_watch_context_pc;
 extern unsigned g_sr_mem_watch_context_limit;
 extern unsigned g_sr_mem_watch_context_count;
 extern int g_sr_mem_watch_context_fpr;
 extern uint32_t g_sr_mem_watch_context_fpr_value;
-extern uint32_t g_sr_store_context_pc;
+extern uint32_t g_sr_store_context_pc_storage;  /* read as g_sr_store_context_pc */
 extern unsigned g_sr_store_context_limit;
 extern unsigned g_sr_store_context_count;
 extern int g_sr_store_context_mem_gpr;
 extern uint32_t g_sr_store_context_mem_offset;
 extern unsigned g_sr_store_context_mem_words;
-extern int g_sr_last_writer_enabled;
+extern int g_sr_last_writer_enabled_storage;  /* read as g_sr_last_writer_enabled */
+// Three of the five store instruments' states (the armed word below). Each is read by this
+// name, which is not an lvalue: an assignment, ++, --, & or a macro that writes one does not
+// compile. Its setter below is the one writer, and it notes the state's armed bit.
+#define g_sr_mem_watch_count ((int)g_sr_mem_watch_count_storage)
+#define g_sr_store_context_pc ((uint32_t)g_sr_store_context_pc_storage)
+#define g_sr_last_writer_enabled ((int)g_sr_last_writer_enabled_storage)
 
 // ---- the store instruments' armed word (#3978) ----
 // A generated store to main RAM takes the inline path only while no store instrument is
 // armed (recomp.h sr_store_plain). Each instrument owns one bit of g_sr_store_armed and keeps
 // it set exactly while it is armed, so that test is one load and one compare rather than a
-// load of each instrument's own state. Whatever changes an instrument's state calls
-// sr_store_armed_note with its bit and the new state; tools/test_debug.py checks that
-// every assignment to one of the five states does. The states keep their meaning for the
-// instrumented store bodies and every other reader.
+// load of each instrument's own state. Each state is read through a name that is not an
+// lvalue and written only by its setter (below; recomp.h for the heap watch,
+// flight_recorder.h for SR_WATCH), which notes the bit in the same step. tools/test_debug.py
+// checks that each state's storage is named nowhere else but its definitions. The states
+// keep their meaning for the instrumented store bodies and every other reader.
 #define SR_STORE_ARMED_CONTEXT     0x01u  /* g_sr_store_context_pc != 0 */
 #define SR_STORE_ARMED_LAST_WRITER 0x02u  /* g_sr_last_writer_enabled != 0 */
 #define SR_STORE_ARMED_MEM_WATCH   0x04u  /* g_sr_mem_watch_count != 0 */
 #define SR_STORE_ARMED_HEAP_WATCH  0x08u  /* g_sr_heap_watch != 0 */
 #define SR_STORE_ARMED_SR_WATCH    0x10u  /* SR_WATCH_ACTIVE() (g_sr_watch_enabled) */
-// Defined beside g_sr_mem_watch_count (debug.c, and every stub that stands in for it).
+#ifndef __cplusplus
+/* One bit each, none shared (single bits whose sum is their union), so no instrument's
+ * note can set or clear another's. */
+#define SR_STORE_ARMED_ONE_BIT(b) ((b) != 0u && ((b) & ((b) - 1u)) == 0u)
+_Static_assert(SR_STORE_ARMED_ONE_BIT(SR_STORE_ARMED_CONTEXT) &&
+               SR_STORE_ARMED_ONE_BIT(SR_STORE_ARMED_LAST_WRITER) &&
+               SR_STORE_ARMED_ONE_BIT(SR_STORE_ARMED_MEM_WATCH) &&
+               SR_STORE_ARMED_ONE_BIT(SR_STORE_ARMED_HEAP_WATCH) &&
+               SR_STORE_ARMED_ONE_BIT(SR_STORE_ARMED_SR_WATCH) &&
+               SR_STORE_ARMED_CONTEXT + SR_STORE_ARMED_LAST_WRITER + SR_STORE_ARMED_MEM_WATCH +
+                       SR_STORE_ARMED_HEAP_WATCH + SR_STORE_ARMED_SR_WATCH ==
+                   (SR_STORE_ARMED_CONTEXT | SR_STORE_ARMED_LAST_WRITER |
+                    SR_STORE_ARMED_MEM_WATCH | SR_STORE_ARMED_HEAP_WATCH |
+                    SR_STORE_ARMED_SR_WATCH),
+               "the store instruments' armed bits must be five distinct single bits");
+#endif
+// Defined beside the watch count's storage (debug.c, and every stub that stands in for it).
 extern atomic_uint_least32_t g_sr_store_armed;
 // The instruments may be armed from more than one thread (the GE adds rectangle watches),
 // so a bit changes with an atomic read-modify-write; the store fast path reads it relaxed.
@@ -147,6 +170,19 @@ static inline void sr_store_armed_note(uint32_t bit, int armed) {
 // Nonzero while any store instrument is armed.
 static inline uint32_t sr_store_armed(void) {
     return (uint32_t)atomic_load_explicit(&g_sr_store_armed, SR_STORE_ARMED_ORDER);
+}
+// The one writer of each state this header declares.
+static inline void sr_set_mem_watch_count(int value) {
+    g_sr_mem_watch_count_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, value != 0);
+}
+static inline void sr_set_store_context_pc(uint32_t value) {
+    g_sr_store_context_pc_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_CONTEXT, value != 0);
+}
+static inline void sr_set_last_writer_enabled(int value) {
+    g_sr_last_writer_enabled_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_LAST_WRITER, value != 0);
 }
 
 void sr_add_mem_watch(uint32_t start, uint32_t end, const char *label);

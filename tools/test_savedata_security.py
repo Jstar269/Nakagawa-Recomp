@@ -61,7 +61,8 @@ SECURITY_HARNESS = r"""
 
 uint8_t *g_mem;
 CpuState *s_cpu;
-int g_sr_heap_watch, g_hle_depth;
+int g_sr_heap_watch_storage;
+int g_hle_depth;
 static int g_oor;
 void sr_oor(uint32_t a, uint32_t v, int s) { (void)a; (void)v; (void)s; g_oor++; }
 void sr_heap_note_write(uint32_t a, uint32_t w, uint32_t v, uint32_t p)
@@ -1437,7 +1438,8 @@ WINDOWS_HARNESS = r"""
 #include "recomp.h"
 uint8_t *g_mem;
 CpuState *s_cpu;
-int g_sr_heap_watch, g_hle_depth;
+int g_sr_heap_watch_storage;
+int g_hle_depth;
 volatile int g_sr_vram_read_pending;
 void sr_oor(uint32_t a, uint32_t v, int s) { (void)a; (void)v; (void)s; }
 void sr_ge_vram_read_prepare(uint32_t address, uint32_t bytes) { (void)address; (void)bytes; }

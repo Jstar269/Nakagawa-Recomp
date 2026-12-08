@@ -618,7 +618,14 @@ extern void sr_oor(uint32_t a, uint32_t v, int store);   /* records out-of-range
 /* SR_HEAP_WATCH tracks allocator-owned free headers dynamically, so diagnostics survive
  * allocation-layout changes. The branch stays cold in normal runs; bulk native copy/clear
  * fast paths call sr_heap_note_bulk_write explicitly because they bypass MEM_W*. */
-extern int g_sr_heap_watch;
+extern int g_sr_heap_watch_storage;  /* read as g_sr_heap_watch */
+/* A store instrument's state (debug.h, #3978): read by a name that is not an lvalue and
+ * written only by its setter, which notes the heap watch's armed bit. */
+#define g_sr_heap_watch ((int)g_sr_heap_watch_storage)
+static inline void sr_set_heap_watch(int value) {
+    g_sr_heap_watch_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, value != 0);
+}
 extern int g_sr_metadata_watch;
 extern int g_hle_depth;
 extern CpuState *s_cpu;
