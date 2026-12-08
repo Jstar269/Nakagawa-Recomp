@@ -168,7 +168,11 @@ typedef enum {
     NK_MEMSTICK_COLLISION_JOURNAL_MISSING,
     NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED,
     NK_MEMSTICK_COLLISION_IO,
-    NK_MEMSTICK_COLLISION_STICK_IN_USE
+    NK_MEMSTICK_COLLISION_STICK_IN_USE,
+    /* A path the operation would create or publish is longer than this system's file
+     * APIs accept (MAX_PATH on Windows without long paths) or than NK_MAX_PATH. It is
+     * found before anything is written. */
+    NK_MEMSTICK_COLLISION_PATH_TOO_LONG
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -306,7 +310,10 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 
 /* Acquire the stick lock, verify the selected offer, and apply it without
  * replacing any files. An immutable completion receipt identifies that legacy
- * version. A retry verifies any output before completing a confirmed intent. */
+ * version. A retry verifies any output before completing a confirmed intent.
+ * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
+ * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
+ * pass the platform limit; nothing is written. */
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);

@@ -281,7 +281,9 @@ $(BUILD_DIR)/atrac3p_bridge.o: src/rt/atrac3p_bridge.c src/rt/atrac3p_bridge.h s
 
 # Host-neutral translation units that can be compiled on Linux without SDL3, Vulkan, game
 # inputs, or generated code. This is deliberately an object-only portability gate, not a
-# claim that the complete Linux runtime links or runs yet.
+# claim that the complete Linux runtime links or runs yet. It is also the runtime's no-SDL3
+# configuration: none of these sources may reach an SDL3 header with PORTABLE_CORE_CFLAGS,
+# which portable-core-sdl3-audit checks whether SDL3 is installed or not (mk/pipeline.mk).
 PORTABLE_CORE_DIR := $(BUILD_DIR)/portable-core
 PORTABLE_CORE_SRCS := src/rt/recomp.c \
                       src/rt/flight_recorder.c \
@@ -305,7 +307,8 @@ PORTABLE_CORE_SRCS := src/rt/recomp.c \
                       src/rt/savedata.c \
                       src/rt/ge.c \
                       src/rt/h264_null.c \
-                      src/rt/sr_coro.c
+                      src/rt/sr_coro.c \
+                      src/rt/sched.c
 PORTABLE_CORE_OBJS := $(patsubst src/rt/%.c,$(PORTABLE_CORE_DIR)/%.o,$(PORTABLE_CORE_SRCS))
 PORTABLE_CORE_CFLAGS ?= -D_GNU_SOURCE -std=c11 -O0 -fno-strict-aliasing -Isrc/rt -Isrc/core -Wall -Wextra -Werror=format
 override PORTABLE_CORE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED

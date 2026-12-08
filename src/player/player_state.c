@@ -7013,6 +7013,18 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
            child_window_ready;
 }
 
+PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_seen,
+                                        bool window_focused, bool game_running,
+                                        uint32_t ui_wait_ms) {
+    PlayerLauncherPace pace = { true, ui_wait_ms };
+    if (!interactive_window) return pace;
+    if (!window_seen) pace.draw = false;
+    if (!window_seen || (game_running && !window_focused)) {
+        if (pace.wait_ms < PLAYER_LAUNCHER_AWAY_WAIT_MS) pace.wait_ms = PLAYER_LAUNCHER_AWAY_WAIT_MS;
+    }
+    return pace;
+}
+
 /* Copies a boundary reason into the error card. A reason longer than the
  * card's buffer is shortened there and written whole to stderr, so it is
  * never silently lost. */

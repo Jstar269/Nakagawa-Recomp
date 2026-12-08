@@ -1732,18 +1732,121 @@ static SrGuestInterpCtl classify_control(
  * switch (#1935). `frame_sp` is a linked call's entry $sp or a TAIL step's own (NULL: the run
  * has no frame of its own, and every load leaves). Generated code makes the same check
  * against the body's entry $sp (_sp_load_check in tools/codegen.py). */
-static int sp_load_leaves_frame(uint32_t opcode, uint32_t before, uint32_t after,
+static int sp_load_leaves_frame(int loads, uint32_t before, uint32_t after,
                                 const uint32_t *frame_sp) {
-    if ((opcode >> 26) != 0x23u || ((opcode >> 16) & 31u) != 29u) return 0;
+    if (!loads) return 0;
     return frame_sp == NULL || after < before || after >= *frame_sp;
+}
+
+/* The words a run holds in registers that it loaded from memory, or copies of them, each with
+ * the value it had. Any write to the register ends it, whatever the value written (an
+ * `addiu a1, sp, -0x40` after `lw a1` is an alloca's arithmetic even when it computes the word
+ * the load gave), and so does a call for every register the callee need not preserve: the same
+ * rule as generated code's walk (_frame_step and the call branch in tools/codegen.py). A move of
+ * one into $sp (`lw a1, 0(t9); move sp, a1`) is a load of $sp in two steps, as a stack-swapping
+ * switch makes it; generated code counts it the same way (_moves_into_sp in tools/codegen.py). */
+typedef struct SrLoadedWords {
+    uint32_t mask;          /* bit r: GPR r holds a loaded word */
+    uint32_t value[32];
+} SrLoadedWords;
+
+/* The register `opcode` copies into `*dest` (addu or or with $zero, addiu or addi), or 0. */
+static uint32_t copy_source(uint32_t opcode, uint32_t *dest) {
+    const uint32_t op = opcode >> 26, fn = opcode & 0x3Fu;
+    const uint32_t rs = (opcode >> 21) & 31u, rt = (opcode >> 16) & 31u, rd = (opcode >> 11) & 31u;
+    if (op == 0x08u || op == 0x09u) {
+        *dest = rt;
+        return rs;
+    }
+    if (op == 0u && (fn == 0x21u || fn == 0x25u) && (rs == 0u || rt == 0u)) {
+        *dest = rd;
+        return rs | rt;
+    }
+    return 0u;
+}
+
+/* The GPRs `opcode` writes, as a mask, read as generated code's walk reads them
+ * (_gpr_writes in tools/analyze.py, and _frame_step's answer for an encoding it does not
+ * classify): mfv and mfvc write rt, the other VFPU encodings no GPR, and any other encoding the
+ * decoder leaves out, or a transfer stepped as a delay slot, every GPR. */
+static uint32_t gpr_writes_mask(uint32_t opcode) {
+    const uint32_t op = opcode >> 26, fn = opcode & 0x3Fu;
+    const uint32_t rs = (opcode >> 21) & 31u, rt = (opcode >> 16) & 31u, rd = (opcode >> 11) & 31u;
+    const uint32_t every = 0xFFFFFFFFu;
+    if (op == 0x01u) {   /* tgei, tgeiu, tlti, tltiu, teqi, tnei trap; the rest are transfers */
+        return rt == 0x08u || rt == 0x09u || rt == 0x0Au || rt == 0x0Bu || rt == 0x0Cu ||
+               rt == 0x0Eu ? 0u : every;
+    }
+    if (op == 0x00u) {
+        if (fn == 0x08u || fn == 0x09u) return every;   /* jr, jalr */
+        if (fn == 0x0Cu || fn == 0x0Du || fn == 0x0Fu || fn == 0x11u || fn == 0x13u ||
+            (fn >= 0x18u && fn <= 0x1Fu))
+            return 0u;   /* syscall, break, sync, mthi, mtlo, mult, div, madd, msub */
+        return 1u << rd;
+    }
+    if ((op >= 0x02u && op <= 0x07u) || (op >= 0x14u && op <= 0x17u)) return every;
+    if ((op >= 0x08u && op <= 0x0Fu) || (op >= 0x20u && op <= 0x26u) || op == 0x30u || op == 0x38u)
+        return 1u << rt;   /* ALU immediates, loads, ll, sc */
+    if ((op >= 0x28u && op <= 0x2Fu) || op == 0x31u || op == 0x32u || op == 0x35u ||
+        op == 0x36u || op == 0x39u || op == 0x3Au || op == 0x3Du || op == 0x3Eu)
+        return 0u;   /* stores, cache, FPU and VFPU loads and stores */
+    if (op == 0x11u) {
+        if (rs == 0x08u) return every;   /* bc1 */
+        return rs == 0x00u || rs == 0x02u ? 1u << rt : 0u;   /* mfc1, cfc1 */
+    }
+    if (op == 0x1Fu && (fn == 0x00u || fn == 0x04u)) return 1u << rt;   /* ext, ins */
+    if (op == 0x1Fu && fn == 0x20u) return 1u << rd;   /* seb, seh, wsbh, bitrev */
+    if (op == 0x12u) return 1u << rt;
+    if (op == 0x18u || op == 0x19u || op == 0x1Bu || op == 0x34u || op == 0x36u || op == 0x37u ||
+        op == 0x3Cu || op == 0x3Fu)
+        return 0u;
+    return every;
+}
+
+/* The registers a callee may leave changed: all but s0..s7, $sp and $fp (_CALL_SAVED_GPRS in
+ * tools/codegen.py). */
+#define SR_LOADED_CALL_CLOBBERED (~((0xFFu << 16) | (1u << 29) | (1u << 30)))
+
+/* Whether `opcode`, executed with `words` as they were before it, loads $sp: `lw sp`, or a
+ * move into $sp of a loaded word (the two-step load). */
+static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
+    if ((opcode >> 26) == 0x23u && ((opcode >> 16) & 31u) == 29u) return 1;
+    uint32_t dest = 0u;
+    const uint32_t source = copy_source(opcode, &dest);
+    return dest == 29u && source != 0u && source != 29u && (words->mask >> source & 1u) != 0u;
+}
+
+/* After `opcode` ran: drop each loaded word whose register it wrote, then add the word a `lw`
+ * loaded and a copy of a loaded word. `source_was_loaded` is whether the copy's source held
+ * one before `opcode` ran. A register that holds another value than its word is dropped too:
+ * only a write the decoder above did not name could change it, and that is no loaded word. */
+static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t opcode,
+                              int source_was_loaded) {
+    const uint32_t written = gpr_writes_mask(opcode);
+    for (uint32_t r = 1u; r < 32u && words->mask >> r != 0u; r++) {
+        if ((words->mask >> r & 1u) != 0u &&
+            ((written >> r & 1u) != 0u || s->r[r] != words->value[r]))
+            words->mask &= ~(1u << r);
+    }
+    uint32_t dest = 0u;
+    const uint32_t source = copy_source(opcode, &dest);
+    if ((opcode >> 26) == 0x23u) {
+        dest = (opcode >> 16) & 31u;
+    } else if (source == 0u || !source_was_loaded) {
+        return;
+    }
+    if (dest == 0u || dest == 29u) return;
+    words->mask |= 1u << dest;
+    words->value[dest] = s->r[dest];
 }
 
 /* A run's $sp load out of its frame bounds its release as a native body's _sp_load_check
  * does: a load below where $sp was leaves every frame, one at or above `frame_sp` the frames
- * whose restore is at or below the $sp it loaded (#1935). */
-static void note_sp_load(uint32_t opcode, uint32_t before, uint32_t after,
+ * whose restore is at or below the $sp it loaded (#1935). `loads` is loads_sp() of the
+ * instruction, taken before it ran. */
+static void note_sp_load(int loads, uint32_t before, uint32_t after,
                          const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp) {
-    if (!sp_load_leaves_frame(opcode, before, after, frame_sp)) return;
+    if (!sp_load_leaves_frame(loads, before, after, frame_sp)) return;
     const uint32_t bound = frame_sp == NULL || after < before ? SR_TAIL_RELEASES_ALL : after;
     if (!*loaded_sp || bound > *release_sp) *release_sp = bound;
     *loaded_sp = 1;
@@ -1782,6 +1885,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     /* Whether this run has loaded $sp out of the stack its frame allocated (#1935). */
     int loaded_sp = 0;
     uint32_t release_sp = 0u;
+    SrLoadedWords loaded_words;
+    loaded_words.mask = 0u;
     /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is. */
     const uint32_t tail_entry_sp = s->r[29];
     const uint32_t *frame_sp = boundary != NULL ? &boundary->entry_sp
@@ -2006,7 +2111,9 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * lanes produce byte-comparable instruction traces. */
             sr_begin(s, pc, opcode);
             if (transfer.link_register >= 0) {
-                write_gpr(s, (uint32_t)transfer.link_register, pc + 8u);
+                const uint32_t link_reg = (uint32_t)transfer.link_register;
+                write_gpr(s, link_reg, pc + 8u);
+                loaded_words.mask &= ~(1u << link_reg);
                 s->r[0] = 0u;
             }
             sr_end(s, 0u, 0);
@@ -2022,9 +2129,14 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             s->in_delay_slot = 1u;
             s->next_pc = pc;
             const uint32_t delay_sp = s->r[29];
+            const int delay_loads_sp = loads_sp(delay_opcode, &loaded_words);
+            uint32_t delay_dest = 0u;
+            const uint32_t delay_source = copy_source(delay_opcode, &delay_dest);
+            const int delay_source_loaded = (loaded_words.mask >> delay_source & 1u) != 0u;
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
-            note_sp_load(delay_opcode, delay_sp, s->r[29], frame_sp, &loaded_sp, &release_sp);
+            note_sp_load(delay_loads_sp, delay_sp, s->r[29], frame_sp, &loaded_sp, &release_sp);
+            note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
             s->next_pc = saved_next_pc;
             if (delay_result != SR_GUEST_INTERP_AOT_HANDOFF) {
@@ -2059,12 +2171,28 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                             " resume=0x%08" PRIx32 "\n",
                             transfer.target, resume_pc);
                 }
-                if (dispatch_call_interp(s, transfer.target, resume_pc)) {
+                /* As for a `jr $ra` past this run (below): under a TAIL step, or under a call
+                 * a checked generated site began, the invoker honours an unwind, so the call
+                 * is checked and a callee that returns past this run ends it. */
+                const int called = dispatch_call_interp(
+                    s, transfer.target, resume_pc, boundary == NULL || boundary->site_boundary);
+                if (called == 2) {
+                    if (log_dispatch) {
+                        fprintf(stderr,
+                                "GUEST_INTERP_CALL_RETURNED_PAST target=0x%08" PRIx32
+                                " resume=0x%08" PRIx32 "\n", transfer.target, resume_pc);
+                    }
+                    return SR_GUEST_INTERP_CALL_RETURN;
+                }
+                if (called) {
                     /* The COSIM guest lane refused an import under the call: none of this
                      * caller's continuation runs, and the fatal flow goes to the lane's
                      * entry (#2196). */
                     return map_flow_result(s, -1, fault, pc, opcode);
                 }
+                /* The callee may have written every register it need not preserve, so none
+                 * of them holds a loaded word any more, as after a call in generated code. */
+                loaded_words.mask &= ~SR_LOADED_CALL_CLOBBERED;
                 pc = resume_pc;
                 reached_by_computed = 0;
                 s->pc = pc;
@@ -2108,9 +2236,14 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         int store_size = 0;
         sr_begin(s, pc, opcode);
         const uint32_t sp_before = s->r[29];
+        const int step_loads_sp = loads_sp(opcode, &loaded_words);
+        uint32_t step_dest = 0u;
+        const uint32_t step_source = copy_source(opcode, &step_dest);
+        const int step_source_loaded = (loaded_words.mask >> step_source & 1u) != 0u;
         SrGuestInterpResult result = execute_noncontrol(
             s, pc, opcode, &store_address, &store_size, fault);
-        note_sp_load(opcode, sp_before, s->r[29], frame_sp, &loaded_sp, &release_sp);
+        note_sp_load(step_loads_sp, sp_before, s->r[29], frame_sp, &loaded_sp, &release_sp);
+        note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
             if (result == SR_GUEST_INTERP_EXCEPTION ||
                 result == SR_GUEST_INTERP_ERET) {

@@ -3369,10 +3369,12 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->title, sizeof(out->title), "Windows blocked the %s", program_title);
             snprintf(out->message, sizeof(out->message),
                      "Windows refused to start %s (access denied). This is often a Microsoft "
-                     "Defender attack surface reduction rule. Those rules block programs that are "
-                     "new to Windows, and every game Nakagawa builds on this PC is new. Protection "
-                     "history in Windows Security names the rule. Whoever manages it can exclude "
-                     "Nakagawa's folders. Don't turn Windows Security off.",
+                     "Defender attack surface reduction rule, which blocks programs new to "
+                     "Windows; Nakagawa builds each game on this PC from your own disc, so each "
+                     "is new. Protection history in Windows Security names the rule. Check your "
+                     "Nakagawa download against the SHA-256 on its release page and rebuild the "
+                     "game's package. If it happens again, report it on Nakagawa's issue "
+                     "tracker. Don't turn Windows Security off.",
                      program);
             break;
         case NK_SPAWN_BLOCK_THREAT:
@@ -3381,9 +3383,11 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
                      program_title);
             snprintf(out->message, sizeof(out->message),
                      "Windows Security says %s contains a threat, so Windows would not start it. "
-                     "Protection history in Windows Security names the detection. If you checked "
-                     "your download, you can allow it there and try again. Don't turn "
-                     "Windows Security off.",
+                     "Protection history in Windows Security names the detection. Nakagawa "
+                     "builds each game on this PC from your own disc. Check your Nakagawa "
+                     "download against the SHA-256 on its release page and rebuild the game's "
+                     "package. If it is still flagged, report a possible false positive on "
+                     "Nakagawa's issue tracker and to Microsoft. Don't turn Windows Security off.",
                      program);
             break;
         case NK_SPAWN_BLOCK_POLICY:
@@ -3393,7 +3397,8 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "A Windows policy on this PC does not allow %s to start. Whoever manages "
                      "this PC sets that policy (AppLocker, App Control or a software restriction "
-                     "policy). Ask them to allow Nakagawa's folders.",
+                     "policy), and only they can change it. Show them this message and its "
+                     "details. Don't turn Windows Security off.",
                      program);
             break;
     }

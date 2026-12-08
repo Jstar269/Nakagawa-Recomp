@@ -12,15 +12,18 @@ import itertools
 import json
 import math
 from pathlib import Path
+import queue
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
 import zlib
@@ -780,16 +783,26 @@ def compute_effective_timeout(
       - WAIT_PACKAGE_FAILURE=<disc>,<failures>,<timeout_ms>: waits until that title's
         package worker failed to start <failures> times; the run fails when timeout_ms
         passes first.
+      - WAIT_OUTDATED_SCAN=<timeout_ms>: waits until the scan for games an older Nakagawa
+        built has been applied; the run fails, naming how far the scan got, when timeout_ms
+        passes first.
 
     When explicit_timeout is None, sums all wait event bounds and adds
     TIMEOUT_BUFFER_SECONDS over DEFAULT_BASE_TIMEOUT_SECONDS to ensure slow
     or heavily loaded test runners do not trigger premature TimeoutExpired.
+    run_scripted_player applies the result to each step of the script, not to the
+    whole run.
     """
     if explicit_timeout is not None:
         return explicit_timeout
     effective = DEFAULT_BASE_TIMEOUT_SECONDS
     for ev in event_script:
         if ev.startswith("WAIT_MS="):
+            try:
+                effective += int(ev.split("=", 1)[1]) / 1000.0
+            except ValueError:
+                pass
+        elif ev.startswith("WAIT_OUTDATED_SCAN="):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -806,6 +819,283 @@ def compute_effective_timeout(
             except ValueError:
                 pass
     return effective + TIMEOUT_BUFFER_SECONDS
+
+
+# A frame record's count of the script's steps taken (player_ui_test_report_frame).
+SCRIPT_STEP_RE = re.compile(r"^\[PLAYER_UI_TEST\] frame=\S+ .*\bscript_step=(\d+)")
+
+
+class PlayerScriptStalled(subprocess.TimeoutExpired):
+    """The player took no new step of its script for `timeout` seconds: a hang, which a
+    slow runner is not."""
+
+    def __init__(self, cmd: Sequence[str], timeout: float, output: str, stderr: str,
+                 step: int | None) -> None:
+        super().__init__(list(cmd), timeout, output=output, stderr=stderr)
+        self.step = step
+
+    def __str__(self) -> str:
+        where = ("before its first frame" if self.step is None
+                 else f"after script step {self.step}")
+        return (f"the player made no progress for {self.timeout:.1f} s {where}: "
+                f"{self.cmd!r}")
+
+
+class PlayerOutputHeldOpen(PlayerScriptStalled):
+    """The player ended, but its output stayed open `drain_timeout` seconds later: a process
+    it started still holds the pipe, so the run cannot be read to its end."""
+
+    def __init__(self, cmd: Sequence[str], drain_timeout: float, output: str, stderr: str,
+                 step: int | None, streams: Sequence[str]) -> None:
+        super().__init__(cmd, drain_timeout, output, stderr, step)
+        self.streams = tuple(streams)
+
+    def __str__(self) -> str:
+        return (f"the player's {' and '.join(self.streams)} stayed open {self.timeout:.1f} s "
+                f"after it ended (a process it started still holds it): {self.cmd!r}")
+
+
+def run_scripted_player(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None,
+    stall_timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    drain_timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    """Runs the player to its end, stopping it only when its script stops advancing.
+
+    The bound is on each step, not on the whole run (#3735). Every frame record says how
+    many steps of its script the player has taken (script_step); the run is stopped when
+    stall_timeout seconds pass without a new one, or without the player exiting once its
+    output ends. A slow runner draws each frame later, but takes each step all the same, so
+    it is never stopped for its pace; a script held on one step, or a run that never ends
+    after its last step, is stopped as a whole-run limit stopped it, with
+    PlayerScriptStalled carrying the output so far. `clock` is read once at the start,
+    before each wait, at each new step and when the output ends.
+
+    Once the player has ended, its output is read to its end within drain_timeout seconds
+    of the real clock. A process the player started can keep a pipe open after the player
+    exits; then the run stops with PlayerOutputHeldOpen (or, on a stall, the
+    PlayerScriptStalled already due) and the output read so far, leaving that reader to
+    end and close its pipe when the holder lets go. Bytes
+    the text encoding cannot decode are kept as backslash escapes rather than ending a
+    reader."""
+    command = list(args)
+    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, errors="backslashreplace")
+    lines: queue.Queue[str | None] = queue.Queue()
+    stderr_parts: list[str] = []
+
+    # Each reader closes its own pipe at its end, so a pipe held open is closed by its
+    # reader once the holder lets go, and no other thread waits on it.
+    def read_stdout() -> None:
+        assert process.stdout is not None
+        with process.stdout:
+            for line in process.stdout:
+                lines.put(line)
+        lines.put(None)
+
+    def read_stderr() -> None:
+        # By line, so what was written is kept even if the pipe never ends.
+        assert process.stderr is not None
+        with process.stderr:
+            for line in process.stderr:
+                stderr_parts.append(line)
+
+    readers = {"stdout": threading.Thread(target=read_stdout, daemon=True),
+               "stderr": threading.Thread(target=read_stderr, daemon=True)}
+    for reader in readers.values():
+        reader.start()
+    stdout_parts: list[str] = []
+
+    def collected() -> tuple[str, str, list[str]]:
+        """The output read by now, and the streams still held open past drain_timeout."""
+        deadline = time.monotonic() + drain_timeout
+        for reader in readers.values():
+            reader.join(max(0.0, deadline - time.monotonic()))
+        held = [name for name, reader in readers.items() if reader.is_alive()]
+        while True:
+            try:
+                line = lines.get_nowait()
+            except queue.Empty:
+                break
+            if line is not None:
+                stdout_parts.append(line)
+        return "".join(stdout_parts), "".join(stderr_parts), held
+
+    step: int | None = None
+    progressed = clock()
+    output_ended = False
+    try:
+        while True:
+            remaining = progressed + stall_timeout - clock()
+            if remaining <= 0:
+                break
+            if output_ended:
+                try:
+                    process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    continue
+                stdout, stderr, held = collected()
+                if held:
+                    raise PlayerOutputHeldOpen(command, drain_timeout, stdout, stderr, step, held)
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if line is None:
+                # The end of the output is the last step: the player then has the
+                # same time to exit.
+                output_ended = True
+                progressed = clock()
+                continue
+            stdout_parts.append(line)
+            match = SCRIPT_STEP_RE.match(line)
+            if match and int(match.group(1)) != step:
+                step = int(match.group(1))
+                progressed = clock()
+    except PlayerOutputHeldOpen:
+        raise
+    except BaseException:
+        process.kill()
+        process.wait()
+        collected()
+        raise
+    process.kill()
+    process.wait()
+    stdout, stderr, _ = collected()
+    raise PlayerScriptStalled(command, stall_timeout, stdout, stderr, step)
+
+
+class PlayerRunGuardTests(unittest.TestCase):
+    """run_scripted_player on a stand-in player (this Python, printing frame records), with
+    no SDL: what it lets finish and what it stops, whatever the runner's pace (#3735)."""
+
+    @staticmethod
+    def stand_in(body: str) -> list[str]:
+        return [sys.executable, "-c", body]
+
+    @staticmethod
+    def frames(steps: Sequence[int]) -> str:
+        records = "".join(f"[PLAYER_UI_TEST] frame={number} ticks_ms={number} view=library "
+                          f"script_step={step}\n" for number, step in enumerate(steps))
+        return f"import sys; sys.stdout.write({records!r}); sys.stdout.flush()"
+
+    @staticmethod
+    def stepped_clock() -> Callable[[], float]:
+        """Each reading is 100 s after the one before: a runner far slower than any limit."""
+        readings = itertools.count(start=100.0, step=100.0)
+        return lambda: next(readings)
+
+    def test_a_slow_run_that_keeps_taking_steps_finishes(self) -> None:
+        """Ten steps, each 200 s of this clock after the one before, against a 150 s
+        limit: 2000 s in all, over thirteen times the limit, and the run is not stopped.
+        Failing-before: subprocess.run's one limit for the whole run stopped it."""
+        body = (self.frames(range(10)) +
+                "; sys.stderr.write('stderr kept'); sys.exit(3)")
+        completed = run_scripted_player(self.stand_in(body), cwd=ROOT, env=None,
+                                        stall_timeout=150.0, clock=self.stepped_clock())
+        self.assertEqual(completed.returncode, 3, "the player's own exit code")
+        self.assertEqual([frame["script_step"] for frame in parse_frames(completed.stdout)],
+                         [str(step) for step in range(10)])
+        self.assertEqual(completed.stderr, "stderr kept")
+
+    def test_frames_without_a_new_step_are_a_stall(self) -> None:
+        """A player that keeps drawing frames on one step (a background job that never
+        ends after the script's last step) is stopped, naming that step. It is stopped by
+        this clock while the repeated frames arrive, not after a real wait: a guard that
+        took every frame for progress would wait out the last frame's limit in real time."""
+        body = self.frames((0, 1, 1, 1, 1)) + "; import threading; threading.Event().wait()"
+        started = time.monotonic()
+        with self.assertRaises(PlayerScriptStalled) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None,
+                                stall_timeout=150.0, clock=self.stepped_clock())
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertEqual(raised.exception.step, 1)
+        self.assertIn("after script step 1", str(raised.exception))
+        output = raised.exception.output
+        assert isinstance(output, str)
+        self.assertIn("script_step=1", output, "the output so far is kept")
+
+    def test_a_silent_player_is_stopped(self) -> None:
+        """No frame at all: the limit runs from the start, on the real clock."""
+        body = "import threading; threading.Event().wait()"
+        started = time.monotonic()
+        with self.assertRaises(PlayerScriptStalled) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None, stall_timeout=1.0)
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)
+        self.assertIsNone(raised.exception.step)
+        self.assertIn("before its first frame", str(raised.exception))
+
+    def holder(self, stream: str) -> str:
+        """Stand-in code that starts a process holding `stream` open for 30 s and records
+        its pid, which this test then stops."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        pid_file = folder / "holder.pid"
+
+        def stop_holder() -> None:
+            if pid_file.is_file():
+                try:
+                    # SIGTERM; on Windows, os.kill terminates the process with it.
+                    os.kill(int(pid_file.read_text(encoding="ascii")), signal.SIGTERM)
+                except OSError:
+                    pass
+        self.addCleanup(stop_holder)
+        held = {"stdout": "stdout=sys.stdout, stderr=subprocess.DEVNULL",
+                "stderr": "stdout=subprocess.DEVNULL, stderr=sys.stderr"}[stream]
+        return ("; import subprocess; holder = subprocess.Popen([sys.executable, '-c', "
+                "'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, " + held + "); "
+                f"open({str(pid_file)!r}, 'w').write(str(holder.pid))")
+
+    def test_a_process_holding_stderr_after_the_player_exits_is_bounded(self) -> None:
+        """The player exits, but a process it started keeps stderr open: the run stops
+        within drain_timeout, naming the held stream and keeping what was read.
+        Failing-before: the final drain joined the stderr reader with no limit, so the
+        run lasted as long as the holder (30 s here) and then reported success."""
+        body = (self.frames((0, 1)) + "; sys.stderr.write('written first\\n'); sys.stderr.flush()"
+                + self.holder("stderr") + "; sys.exit(0)")
+        started = time.monotonic()
+        with self.assertRaises(PlayerOutputHeldOpen) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None, stall_timeout=150.0,
+                                drain_timeout=2.0)
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertEqual(raised.exception.streams, ("stderr",))
+        self.assertEqual(raised.exception.step, 1)
+        self.assertIn("stderr stayed open", str(raised.exception))
+        self.assertIn("script_step=1", str(raised.exception.output))
+        self.assertEqual(raised.exception.stderr, "written first\n")
+
+    def test_a_stall_whose_stdout_a_process_still_holds_is_bounded(self) -> None:
+        """The script stalls and a process the player started holds stdout: stopping the
+        player does not end the output, and the stall is still reported within
+        drain_timeout with the frames read. Failing-before: the stall's drain waited on
+        the stdout reader until the holder ended."""
+        # The repeated step comes after the holder starts, so the stall is seen only then.
+        body = (self.frames((0, 1)) + self.holder("stdout") + "; " + self.frames((1,))
+                + "; import threading; threading.Event().wait()")
+        started = time.monotonic()
+        with self.assertRaises(PlayerScriptStalled) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None, stall_timeout=150.0,
+                                clock=self.stepped_clock(), drain_timeout=2.0)
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertNotIsInstance(raised.exception, PlayerOutputHeldOpen)
+        self.assertEqual(raised.exception.step, 1)
+        self.assertIn("script_step=1", str(raised.exception.output))
+
+    def test_undecodable_output_is_kept_as_escapes(self) -> None:
+        """A byte the text encoding cannot decode neither ends a reader (which made a
+        stdout error look like a stall and lost stderr) nor is dropped."""
+        body = (self.frames((0,)) + "; sys.stdout.buffer.write(b'bad \\x81\\n'); "
+                "sys.stderr.buffer.write(b'err \\x81\\n'); sys.exit(0)")
+        completed = run_scripted_player(self.stand_in(body), cwd=ROOT, env=None,
+                                        stall_timeout=150.0)
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("bad \\x81", completed.stdout)
+        self.assertIn("err \\x81", completed.stderr)
 
 
 class PlayerUiIdSourceTests(unittest.TestCase):
@@ -1910,15 +2200,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
             started = time.perf_counter()
             with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
-                completed = subprocess.run(
-                    args,
-                    cwd=ROOT,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=effective_timeout,
-                    check=False,
-                )
+                completed = run_scripted_player(args, cwd=ROOT, env=env,
+                                                stall_timeout=effective_timeout)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -2014,9 +2297,11 @@ class NativePlayerUiTests(unittest.TestCase):
             "WAIT_VIEW=ready_library,10000",
             "WAIT_PACKAGE_STATUS=INCOMPATIBLE,3000",
             "WAIT_VIEW=error,5000",
+            "WAIT_OUTDATED_SCAN=7000",
             "QUIT",
         ]
-        expected = DEFAULT_BASE_TIMEOUT_SECONDS + 2.5 + 10.0 + 3.0 + 5.0 + TIMEOUT_BUFFER_SECONDS
+        expected = (DEFAULT_BASE_TIMEOUT_SECONDS + 2.5 + 10.0 + 3.0 + 5.0 + 7.0 +
+                    TIMEOUT_BUFFER_SECONDS)
         self.assertEqual(compute_effective_timeout(events), expected)
 
     @unittest.skipUnless(sys.platform == "win32", "legacy %USERPROFILE%\\Nakagawa\\data migration warning is Windows-only")
@@ -2444,6 +2729,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("39", selected, "End reaches the last game")
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
+
+    def test_the_launcher_lets_the_display_sleep(self) -> None:
+        """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
+        stay open for hours, gives the system its screen saver and display sleep back."""
+        run = self.next_ui_run("library", ("WAIT_MS=50",))
+        self.assertIn("[PLAYER_UI_TEST] display_may_sleep=1", str(run["stdout"]),
+                      "the launcher keeps the display awake")
 
     def test_next_ui_library_follows_the_saved_sort(self) -> None:
         """The library's grid follows the saved sort: Recently added puts the last
@@ -8403,6 +8695,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."
+    # The scan hashes this checkout's source tree: well under a second here, a few on a
+    # loaded hosted runner. The limit only ends a scan that never finishes.
+    OUTDATED_SCAN_LIMIT_MS = 60000
 
     def test_package_built_by_an_older_nakagawa_suggests_a_rebuild_and_still_plays(self) -> None:
         """Owner decision 2026-10-29: a v0.0.1-built package is outdated, not refused.
@@ -8412,10 +8707,14 @@ class NativePlayerUiTests(unittest.TestCase):
         once at start (Later here), keeps a library line, labels the title, and
         a PLAY asks once before launching (Play anyway here). Failing-before:
         nothing read the package's build identity, so the package was simply
-        ready, with no prompt, label or reminder."""
+        ready, with no prompt, label or reminder.
+
+        The script waits for the scan's result, not for a time: the scan hashes the
+        source tree on a worker, and a fixed 2.5 s ran out before it on a slow hosted
+        runner, so Escape closed the library instead of the prompt (#3735)."""
         run = self.run_player(
             "ready",
-            ("WAIT_MS=2500",
+            (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}",
              "KEY_ESCAPE", "WAIT_MS=300",            # the prompt: Later
              "KEY_RETURN", "WAIT_MS=400",            # open the title
              "KEY_RETURN", "WAIT_MS=300",            # PLAY: the reminder
@@ -8426,6 +8725,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env_extra=self.CLI_INSTALL_ROOT,
         )
         self.assert_next_ui_active(str(run["stdout"]))
+        self.assertIn("wait_outdated_scan result=PASS outdated=1 prompt=1", str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
         prompted = [frame for frame in frames if frame.get("rebuild_prompt", "0") == "1"]
@@ -8465,14 +8765,21 @@ class NativePlayerUiTests(unittest.TestCase):
         The package records this checkout's identity, computed in Python
         (source_tree_digest and the tool hashes); the player computes its own
         in C from the same tree. Any disagreement would call every package
-        outdated: here nothing is, no prompt shows, and PLAY launches at once."""
+        outdated: here nothing is, no prompt shows, and PLAY launches at once.
+        The title opens only once the scan's result is in, so "nothing is outdated" is
+        the scan's answer, not a scan still running (#3735). The scan needs the source
+        tree, found through tools/nk_cli.py: without CLI_INSTALL_ROOT it found none and
+        judged no package, so a player whose identity disagreed passed here too."""
         run = self.run_player(
             "ready",
-            ("WAIT_MS=2500", "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1500"),
+            (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}",
+             "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1500"),
             post_build_ready=True, wait_background=True,
             package_built_by="current",
+            env_extra=self.CLI_INSTALL_ROOT,
         )
         self.assert_next_ui_active(str(run["stdout"]))
+        self.assertIn("wait_outdated_scan result=PASS outdated=0 prompt=0", str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
         scanned = [frame for frame in frames if frame.get("outdated_scanned", "0") == "1"]

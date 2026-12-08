@@ -7781,6 +7781,11 @@ static int player_open_window(PlayerRun *run) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
+       for hours, so the display and the PC may sleep as the system says (#3750); a game keeps
+       the display awake only while it is played (sdl3vk_set_play_paused). */
+    if (!SDL_EnableScreenSaver())
+        fprintf(stderr, "The display's sleep setting could not be restored: %s\n", SDL_GetError());
 
     run->interactive_window = run->screenshot_path == NULL
         && !player_ui_test_active(&run->ui_test)
@@ -8140,6 +8145,16 @@ static void player_frame_begin(PlayerRun *run) {
     (void)input_settings_save_if_dirty(&app->input_settings);
 }
 
+/* This pass's pace (player_launcher_pace, #3740), from the window's state now: minimised,
+   hidden or covered is not seen; input focus is focused. */
+static PlayerLauncherPace player_run_pace(PlayerRun *run, uint32_t ui_wait_ms) {
+    SDL_WindowFlags flags = run->window ? SDL_GetWindowFlags(run->window) : 0;
+    bool seen = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
+    bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    return player_launcher_pace(run->interactive_window, seen, focused,
+                                run->app.is_game_running, ui_wait_ms);
+}
+
 /* Waits for and dispatches the frame's input and worker events. */
 static void player_frame_events(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -8147,10 +8162,13 @@ static void player_frame_events(PlayerRun *run) {
     SDL_Event event;
     /* Anything still moving (a scroll's momentum, an easing ring, rule
        or fill) draws at 60 Hz until it settles, and the waves at their
-       30 Hz; otherwise the loop wakes for input or every 50 ms. */
+       30 Hz; otherwise the loop wakes for input or every 50 ms. A launcher
+       behind a running game or out of sight wakes no more than every
+       PLAYER_LAUNCHER_AWAY_WAIT_MS (player_run_pace). */
+    uint32_t ui_wait_ms = player_ui_nk_view_active(run->next_ui, app)
+                              ? player_ui_nk_wait_ms(run->next_ui, 50u) : 50u;
     bool event_available = SDL_WaitEventTimeout(
-        &event, player_ui_nk_view_active(run->next_ui, app)
-                    ? (Sint32)player_ui_nk_wait_ms(run->next_ui, 50u) : 50);
+        &event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
     if (event_available) {
         do {
             /* A pad arriving or leaving updates the player's state first: the
@@ -8606,11 +8624,13 @@ static void player_frame_game_session(PlayerRun *run) {
     }
 }
 
-/* Draws the frame, then takes the requests the draw made. */
+/* Draws the frame, then takes the requests the draw made. A launcher no one can see draws
+   nothing (player_run_pace, #3740); the requests an event made are still taken. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
     player_ui_test_begin_frame(&run->ui_test);
-    player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
+    if (player_run_pace(run, 0u).draw)
+        player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
