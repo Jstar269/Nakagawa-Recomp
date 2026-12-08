@@ -20044,6 +20044,53 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(stick_test_has_text(paths.stick, other_file, "other game changed"));
     puts("AUTO_SAVE_BACKUP shared stick: restore PASS");
 
+    /* #3623 review K3: another holder has the stick lock (a second player, or its game). The
+       backup takes the lock without waiting, so it refuses by name: no snapshot of the changed
+       unit, the launch refused too, and nothing reported as started or backed up. Failing
+       before: a backup opened without the lock archived the unit anyway. */
+    {
+        NkFileLock other;
+        assert(nk_platform_file_lock_acquire(&other, paths.lock, 0u));
+        stick_test_file(paths.stick, own_file, "while another holds the stick");
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        size_t in_use_before = dev_log_count(app, "STICK_IN_USE");
+        size_t started_before = dev_log_count(app, "started ");
+        assert(!player_app_launch_game(app, index));
+        assert(!app->is_game_running);
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(dev_log_count(app, "STICK_IN_USE") > in_use_before);
+        assert(dev_log_contains(app, "Nothing was backed up."));
+        assert(dev_log_count(app, "started ") == started_before);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+        nk_platform_file_lock_release(&other);
+        puts("AUTO_SAVE_BACKUP shared stick: another holder's lock refuses the backup PASS");
+    }
+
+    /* #3623 review K4: a layout record the player cannot read refuses the backup visibly, with
+       the refusal sentence, and makes no snapshot. Failing before: that branch could return
+       with no error and no notice. */
+    {
+        size_t record_size = 0u;
+        char *record = read_file_contents(paths.record, &record_size);
+        assert(record != NULL && record_size > 0u);
+        write_text_file(paths.record, "{ this is not a layout record");
+        const char *code = NULL;
+        assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED && code != NULL);
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        size_t refused_before = dev_log_count(app, code);
+        assert(!player_app_launch_game(app, index));
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(dev_log_count(app, code) > refused_before);
+        assert(dev_log_contains(app, "is damaged. Nothing was backed up."));
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+        write_binary_file(paths.record, (const unsigned char *)record, record_size);
+        free(record);
+        assert(player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK);
+        puts("AUTO_SAVE_BACKUP shared stick: a refused layout record fails visibly PASS");
+    }
+
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
     free(old_memstick_env);
