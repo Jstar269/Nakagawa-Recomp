@@ -21,6 +21,10 @@
 //     sceKernelCreateTlspl places a pool with and without attribute 0x4000. No device, dialog,
 //     GE or radio call and no file but the host0 log; no handler is installed; an address is
 //     recorded only as a difference from a block the probe allocated.
+//   CASE=partition-place (PSP-KERNEL-PARTITION-001): #3908 where sceKernelAllocPartitionMemory
+//     places user-partition blocks of each type (Low, High, LowAligned, HighAligned), the
+//     256-byte slot rounding of High blocks, what the aligned types do with their alignment,
+//     and the refused alignments. Every block is the probe's and is freed.
 //
 // These cells live apart from probe_hle_issues.c because they do what that file may not:
 // they write and remove a Memory Stick file and directory, allocate partition memory, and
@@ -63,6 +67,7 @@ PSP_HEAP_SIZE_KB(64);
 #define KS_CASE_IO_EOF 136
 #define KS_CASE_IO_UMD_EOF 137
 #define KS_CASE_SAFE_SCALAR 141
+#define KS_CASE_PARTITION_PLACE 200
 #if PSP_ORACLE_CASE == KS_CASE_KERNEL_SEM
 #define HLE_CAMPAIGN_ID "kernel-semantics"
 #define HLE_TEST_ID "PSP-KERNEL-SEM-001"
@@ -79,6 +84,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "safe-scalar"
 #define HLE_TEST_ID "PSP-SAFE-SCALAR-001"
 #define HLE_LOG "host0:/safe_scalar_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
+#define HLE_CAMPAIGN_ID "partition-place"
+#define HLE_TEST_ID "PSP-KERNEL-PARTITION-001"
+#define HLE_LOG "host0:/partition_place_log.txt"
 #else
 #error probe_kernel_semantics.c has no case for this PSP_ORACLE_CASE
 #endif
@@ -1520,6 +1529,253 @@ static void ss_tls(void)
 }
 #endif /* KS_CASE_SAFE_SCALAR */
 
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
+/* #3908: where sceKernelAllocPartitionMemory places a block in the user partition (2) for
+   each type, and what the aligned types do with their alignment (the fifth argument). Every
+   block is named "nkpp", sized and freed by the probe; nothing else is allocated. Addresses
+   are sceKernelGetBlockHeadAddr of the block; a word that does not apply is HLE_SENTINEL.
+   Rows, in the order run (every block of a row is freed before the next row):
+
+   pp-free-start        sceKernelMaxFreeMemSize, sceKernelTotalFreeMemSize
+   pp-low-pair          Low 0x100 twice: uid, address of each (bottom-up?)
+   pp-high-pair         High 0x100 twice: uid, address of each (top-down? packed?)
+   pp-high-sizes        with that pair held: High 0x101, then High 0x1: address of each (the
+                        256-byte slot rounding); then, all freed, High 0x1000 and High 0x10
+                        alone (does a High block end where the first High 0x100 ended?)
+   pp-high-addr-arg     High 0x100 with a fifth argument 0x1000, Low 0x100 with 0x1000: the
+                        uid or error and address of each (is the argument ignored?)
+   pp-low-aligned-A     LowAligned 0x1000 with alignment A (A = 0x10, 0x40, 0x100, 0x1000,
+                        0x10000): after a Low 0x100 probe block held for its address L:
+                        uid, address, address mod A, address - L
+   pp-high-aligned-A    HighAligned 0x1000 with alignment A, after a High 0x100 block held for
+                        its address H: uid, address, address mod A, H - address; then the
+                        same with size 0x1100
+   pp-low-aligned-gap   LowAligned 0x1000 at 0x10000 held, then Low 0x100: both addresses
+                        (does the Low block go into the gap below the aligned one?)
+   pp-high-aligned-gap  HighAligned 0x1000 at 0x10000 held, then High 0x100: both addresses
+   pp-align-invalid     LowAligned and HighAligned 0x1000 with alignment 0, 3, 0x60 and
+                        0x1000000: the eight results
+   pp-free-end          sceKernelMaxFreeMemSize, sceKernelTotalFreeMemSize after every free */
+
+#define PP_PART 2
+/* The block types; pspsysmem.h names only the first three. */
+#define PP_TYPE_LOW 0
+#define PP_TYPE_HIGH 1
+#define PP_TYPE_LOW_ALIGNED 3
+#define PP_TYPE_HIGH_ALIGNED 4
+#define PP_WORDS 16u
+
+static void pp_fill(uint32_t *out)
+{
+    for (unsigned i = 0; i < PP_WORDS; i++) {
+        out[i] = HLE_SENTINEL;
+    }
+}
+
+static SceUID pp_alloc(int type, SceSize size, uint32_t arg)
+{
+    return sceKernelAllocPartitionMemory(PP_PART, "nkpp", type, size, (void *)(uintptr_t)arg);
+}
+
+static uint32_t pp_addr(SceUID uid)
+{
+    return uid < 0 ? HLE_SENTINEL : (uint32_t)(uintptr_t)sceKernelGetBlockHeadAddr(uid);
+}
+
+static void pp_free(SceUID uid)
+{
+    if (uid >= 0) {
+        (void)sceKernelFreePartitionMemory(uid);
+    }
+}
+
+static void pp_free_sizes(const char *case_id)
+{
+    uint32_t out[2];
+    out[0] = (uint32_t)sceKernelMaxFreeMemSize();
+    out[1] = (uint32_t)sceKernelTotalFreeMemSize();
+    hle_record(case_id, "PASS", out[0], out, 2);
+}
+
+static void pp_pair(const char *case_id, int type)
+{
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step(case_id);
+    const SceUID a = pp_alloc(type, 0x100u, 0);
+    const SceUID b = pp_alloc(type, 0x100u, 0);
+    out[0] = (uint32_t)a;
+    out[1] = pp_addr(a);
+    out[2] = (uint32_t)b;
+    out[3] = pp_addr(b);
+    pp_free(b);
+    pp_free(a);
+    hle_record(case_id, "PASS", out[3], out, 4);
+}
+
+static void pp_high_sizes(void)
+{
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step("pp-high-sizes");
+    const SceUID a = pp_alloc(PP_TYPE_HIGH, 0x100u, 0);
+    const SceUID b = pp_alloc(PP_TYPE_HIGH, 0x100u, 0);
+    const SceUID c = pp_alloc(PP_TYPE_HIGH, 0x101u, 0);
+    const SceUID d = pp_alloc(PP_TYPE_HIGH, 0x1u, 0);
+    out[0] = pp_addr(a);
+    out[1] = pp_addr(b);
+    out[2] = (uint32_t)c;
+    out[3] = pp_addr(c);
+    out[4] = (uint32_t)d;
+    out[5] = pp_addr(d);
+    pp_free(d);
+    pp_free(c);
+    pp_free(b);
+    pp_free(a);
+    const SceUID e = pp_alloc(PP_TYPE_HIGH, 0x1000u, 0);
+    out[6] = (uint32_t)e;
+    out[7] = pp_addr(e);
+    pp_free(e);
+    const SceUID f = pp_alloc(PP_TYPE_HIGH, 0x10u, 0);
+    out[8] = (uint32_t)f;
+    out[9] = pp_addr(f);
+    pp_free(f);
+    hle_record("pp-high-sizes", "PASS", out[3], out, 10);
+}
+
+static void pp_addr_arg(void)
+{
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step("pp-high-addr-arg");
+    const SceUID ref_high = pp_alloc(PP_TYPE_HIGH, 0x100u, 0);
+    out[0] = pp_addr(ref_high);
+    pp_free(ref_high);
+    const SceUID high = pp_alloc(PP_TYPE_HIGH, 0x100u, 0x1000u);
+    out[1] = (uint32_t)high;
+    out[2] = pp_addr(high);
+    pp_free(high);
+    const SceUID ref_low = pp_alloc(PP_TYPE_LOW, 0x100u, 0);
+    out[3] = pp_addr(ref_low);
+    pp_free(ref_low);
+    const SceUID low = pp_alloc(PP_TYPE_LOW, 0x100u, 0x1000u);
+    out[4] = (uint32_t)low;
+    out[5] = pp_addr(low);
+    pp_free(low);
+    hle_record("pp-high-addr-arg", "PASS", out[1], out, 6);
+}
+
+static void pp_low_aligned(const char *case_id, uint32_t align)
+{
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step(case_id);
+    const SceUID ref = pp_alloc(PP_TYPE_LOW, 0x100u, 0);
+    const uint32_t l = pp_addr(ref);
+    pp_free(ref);
+    const SceUID uid = pp_alloc(PP_TYPE_LOW_ALIGNED, 0x1000u, align);
+    const uint32_t addr = pp_addr(uid);
+    out[0] = align;
+    out[1] = l;
+    out[2] = (uint32_t)uid;
+    out[3] = addr;
+    if (uid >= 0) {
+        out[4] = addr % align;
+        out[5] = addr - l;
+    }
+    pp_free(uid);
+    hle_record(case_id, "PASS", out[2], out, 6);
+}
+
+static void pp_high_aligned(const char *case_id, uint32_t align)
+{
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step(case_id);
+    const SceUID ref = pp_alloc(PP_TYPE_HIGH, 0x100u, 0);
+    const uint32_t h = pp_addr(ref);
+    pp_free(ref);
+    out[0] = align;
+    out[1] = h;
+    const SceUID uid = pp_alloc(PP_TYPE_HIGH_ALIGNED, 0x1000u, align);
+    const uint32_t addr = pp_addr(uid);
+    out[2] = (uint32_t)uid;
+    out[3] = addr;
+    if (uid >= 0) {
+        out[4] = addr % align;
+        out[5] = h - addr;
+    }
+    pp_free(uid);
+    const SceUID odd = pp_alloc(PP_TYPE_HIGH_ALIGNED, 0x1100u, align);
+    const uint32_t odd_addr = pp_addr(odd);
+    out[6] = (uint32_t)odd;
+    out[7] = odd_addr;
+    if (odd >= 0) {
+        out[8] = odd_addr % align;
+        out[9] = h - odd_addr;
+    }
+    pp_free(odd);
+    hle_record(case_id, "PASS", out[2], out, 10);
+}
+
+static void pp_gap(const char *case_id, int aligned_type, int plain_type)
+{
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step(case_id);
+    const SceUID x = pp_alloc(aligned_type, 0x1000u, 0x10000u);
+    const SceUID y = pp_alloc(plain_type, 0x100u, 0);
+    out[0] = (uint32_t)x;
+    out[1] = pp_addr(x);
+    out[2] = (uint32_t)y;
+    out[3] = pp_addr(y);
+    pp_free(y);
+    pp_free(x);
+    hle_record(case_id, "PASS", out[3], out, 4);
+}
+
+static void pp_align_invalid(void)
+{
+    static const uint32_t aligns[4] = {0u, 3u, 0x60u, 0x1000000u};
+    uint32_t out[PP_WORDS];
+    pp_fill(out);
+    hle_step("pp-align-invalid");
+    for (unsigned i = 0; i < 4u; i++) {
+        const SceUID low = pp_alloc(PP_TYPE_LOW_ALIGNED, 0x1000u, aligns[i]);
+        pp_free(low);
+        const SceUID high = pp_alloc(PP_TYPE_HIGH_ALIGNED, 0x1000u, aligns[i]);
+        pp_free(high);
+        out[2u * i] = (uint32_t)low;
+        out[2u * i + 1u] = (uint32_t)high;
+    }
+    hle_record("pp-align-invalid", "PASS", out[0], out, 8);
+}
+
+static void pp_run(void)
+{
+    pp_free_sizes("pp-free-start");
+    pp_pair("pp-low-pair", PP_TYPE_LOW);
+    pp_pair("pp-high-pair", PP_TYPE_HIGH);
+    pp_high_sizes();
+    pp_addr_arg();
+    pp_low_aligned("pp-low-aligned-10", 0x10u);
+    pp_low_aligned("pp-low-aligned-40", 0x40u);
+    pp_low_aligned("pp-low-aligned-100", 0x100u);
+    pp_low_aligned("pp-low-aligned-1000", 0x1000u);
+    pp_low_aligned("pp-low-aligned-10000", 0x10000u);
+    pp_high_aligned("pp-high-aligned-10", 0x10u);
+    pp_high_aligned("pp-high-aligned-40", 0x40u);
+    pp_high_aligned("pp-high-aligned-100", 0x100u);
+    pp_high_aligned("pp-high-aligned-1000", 0x1000u);
+    pp_high_aligned("pp-high-aligned-10000", 0x10000u);
+    pp_gap("pp-low-aligned-gap", PP_TYPE_LOW_ALIGNED, PP_TYPE_LOW);
+    pp_gap("pp-high-aligned-gap", PP_TYPE_HIGH_ALIGNED, PP_TYPE_HIGH);
+    pp_align_invalid();
+    pp_free_sizes("pp-free-end");
+}
+#endif /* KS_CASE_PARTITION_PLACE */
+
 static int hle_run(void)
 {
 #if PSP_ORACLE_CASE == KS_CASE_IO_EOF
@@ -1532,6 +1788,9 @@ static int hle_run(void)
     ss_rtc();
     ss_tmid();
     ss_tls();
+    return 1;
+#elif PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
+    pp_run();
     return 1;
 #else
     ks_subintr_order();
