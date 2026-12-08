@@ -297,6 +297,28 @@ class ModelRefusals(PrxTestBase):
         with self.assertRaisesRegex(ValueError, "fixed-address"):
             prxload.Prx(blob, SEG0).relocate()
 
+    def test_fixed_address_module_with_relocations_is_refused_at_base_zero(self):
+        # Base 0 lays an ET_EXEC out at its own p_vaddr, as the link-address base
+        # does; prxload must refuse its relocation records there too instead of
+        # adding the segment address to words that already hold it.
+        data, offs, memsz = basic_seg_with_words([0x08804100], vaddr=0x08804000)
+        for source in ("program header", "section"):
+            module = Module(e_type=2, e_entry=0x08804000)
+            module.add_seg(0x08804000, data, memsz)
+            if source == "section":
+                module.add_section(".rel.text", PT_REL_A, 0, reloc_a(offs[0], 2))
+            else:
+                module.add_reloc(PT_REL_A, reloc_a(offs[0], 2))
+            blob = module.build()
+            with self.subTest(source=source):
+                self.assert_fail(blob, base=0, needle="ET_EXEC with relocation records refused")
+                with self.assertRaisesRegex(model.RelocationModelError, "fixed-address"):
+                    model.model_relocations(blob)
+                prx = prxload.Prx(blob, 0)
+                with self.assertRaisesRegex(ValueError, "fixed-address"):
+                    prx.relocate()
+                self.assertEqual(prx.r32(0x08804000 + offs[0]), 0x08804100)
+
     def test_segment_larger_than_the_flat_image_bound_is_refused(self):
         # A forged PT_LOAD whose memsz fits the 32-bit address space but not the
         # loader's flat-image bound must be refused before segment_image would

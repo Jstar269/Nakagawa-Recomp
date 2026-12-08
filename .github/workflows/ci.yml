@@ -1003,9 +1003,10 @@ jobs:
       # install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
+        shell: bash
         run: |
-          SDL3_VERSION=3.4.20
-          SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
           {
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
@@ -2014,9 +2015,10 @@ jobs:
       # install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
+        shell: bash
         run: |
-          SDL3_VERSION=3.4.20
-          SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
           {
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
@@ -2849,7 +2851,7 @@ jobs:
           architecture: x64
 
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: UCRT64
           # Keep the toolchain dependency install explicit.  Build trees are

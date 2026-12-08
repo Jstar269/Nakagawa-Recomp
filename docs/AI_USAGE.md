@@ -101,11 +101,11 @@ Every commit that an AI tool helped produce says so in its last lines, one line 
 Assisted-by: Example Tool (example-model-name)
 ```
 
-- Name the tool and, in parentheses, the model it ran. Both are required: a line without the model
-  is incomplete, so find out which model a tool used before you commit. Name whatever tool you
-  used.
-- Use the same form for every tool. A uniform, honest record is the point: it lets anyone
-  see which changes had AI help without inferring it.
+- Name the tool. If it reports its model, include the model in parentheses. When it does not, the
+  tool name alone is a complete line (`Assisted-by: Example Tool`); never guess a model name. Name
+  whatever tool you used.
+- Apply this rule to each tool, so one commit may carry both forms. A uniform, honest record is
+  the point: it lets anyone see which changes had AI help without inferring it.
 - `Assisted-by:` is a disclosure, not authorship. Do not add `Co-Authored-By:` for an AI
   tool: an AI is not a contributor of record and cannot certify anything.
 - `Assisted-by:` never replaces DCO. A sign-off is optional; a human contributor who wants one

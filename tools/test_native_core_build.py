@@ -146,9 +146,10 @@ class NativeCoreTestsContractTests(unittest.TestCase):
 
     def test_a_test_that_can_exit_77_is_run_so_that_77_is_a_skip(self) -> None:
         """test_player_state names a case a host cannot run NOT_RUN (a checkout with no working
-        git) and exits 77; a bare run would stop native-core-tests there and no later test
-        would run."""
-        for binary in ("build/test_player_state",):
+        git) and exits 77, and so does test_launch_resolution (a folder link the host cannot
+        make, or a Bring In path past its file-path limit, #3854); a bare run would stop
+        native-core-tests there and no later test would run."""
+        for binary in ("build/test_player_state", "build/test_launch_resolution"):
             run = [c for c in self.commands if c.replace(".exe", "").startswith(binary + ";")]
             self.assertEqual(len(run), 1, binary)
             self.assertIn("77", run[0], f"{binary}: exit 77 must be reported as SKIP")

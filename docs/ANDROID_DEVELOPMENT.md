@@ -45,7 +45,7 @@ below are the ones this was built and tested with.
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
   from #3683 on the buildscript and Android lint classpaths.
 - A JDK 17 or later (Android Studio's bundled JBR works).
-- Git, for the pinned SDL3 3.4.20 and SDL3_ttf 3.2.2 sources the build fetches into
+- Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`).
 - For the showcase demos: PSPDEV, or prebuilt demo PRXs, as for the desktop showcase
   ([`SHOWCASE.md`](SHOWCASE.md)).
