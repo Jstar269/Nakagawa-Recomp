@@ -119,7 +119,9 @@ with that ABI's Clang, and a way to choose between them on the device; neither e
 APK's native library folder and bundles its image as `titles/<id>/<id>_image.bin`, for the debug
 route [below](#run-in-the-emulator); the launcher does not use it. Each `<id>` is the title id the
 package records (`package.json` `title.id`, the catalogue's), and Gradle refuses a package that
-records another.
+records another. The generated C compiles at the level a PC package uses (`PACKAGE_RECOMP_OPT` in
+`tools/nk_core/package_cache.py`), with the units the package's `<game>_recomp_opt.mk` lowers, so a
+package folder without that file stops the configure; rebuild it with the current tools.
 
 Hosted CI's Android launcher build job builds that launcher-only APK for arm64-v8a from a
 clean checkout, with the versions listed under [Prerequisites](#prerequisites), on every change

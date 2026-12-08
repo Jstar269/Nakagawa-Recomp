@@ -662,7 +662,13 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
 build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)).
+([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+(`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
+each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
+`RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
+with `-fvisibility=hidden` and link with `-Wl,-Bsymbolic`, so calls between generated bodies and
+reads of runtime globals bind inside the library instead of through the PLT and GOT
+(`tools/test_android_build.py` checks a built library).
 Runtime, generated-code, and codegen profile changes have separate content-addressed invalidation
 stamps. C objects emit `-MMD -MP` dependency files so transitive headers participate in freshness.
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and
