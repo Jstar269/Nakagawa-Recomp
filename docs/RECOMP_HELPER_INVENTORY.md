@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **568** (declared in `recomp.h`: 483)
-- reach class: emitter-reached 93, production-runtime-only 434, selftest-only 0, address-only 7, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 486
+- helpers: **570** (declared in `recomp.h`: 484)
+- reach class: emitter-reached 93, production-runtime-only 436, selftest-only 0, address-only 7, none 34
+- provenance class of the home definition: declared-only 1, project_authored_attested 82, upstream_derived 487
 
 ## Helpers
 
@@ -316,6 +316,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_callback_pack_args` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_clamp` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_clz32` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_code_tables_changed` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_compat_fired` | `rt/title_config.c` | yes | emitter-reached (direct) | `rt/title_config.c`: project_authored_attested |
 | `sr_cp0_status_ptr` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
 | `sr_cpu_for_callbacks` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -435,6 +436,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_log_mem_watch_context` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_log_store_context` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_lookup` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_lookup_tables` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_lwl` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_lwr` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_main_func_exports_register` | `rt/hle.c` | yes | emitter-reached (direct) | `rt/hle.c`: upstream_derived |
