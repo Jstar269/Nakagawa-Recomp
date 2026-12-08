@@ -476,6 +476,9 @@ typedef struct Target {
      * may keep palettes in the stride padding of the rows it draws. Every pixel of the image
      * outside the box equals guest VRAM. */
     int draw_x0, draw_y0, draw_x1, draw_y1;
+    /* When the GPU last drew into the box (s_draw_seq): write-backs of targets that share bytes
+     * land in this order (hook_vram_read). */
+    uint64_t draw_seq;
     /* The host twin (s_twin only): a host-only image at the twin's scale that every write to
      * `img` also reaches, drawn with the Enhanced picture options; the presenter shows it.
      * Guest VRAM is read from and written to `img` alone. wgen counts img's writes, tgen the
@@ -554,8 +557,12 @@ static unsigned long long s_cnt_once_batches = 0, s_cnt_once_tris = 0;
 static unsigned long long s_cnt_ordered_merges = 0;
 static VkImageUsageFlags s_target_usage = 0;              /* the last colour target's usage */
 
+/* Counts the draws target_note_drawn notes, across every target. */
+static uint64_t s_draw_seq = 0;
+
 static void target_note_drawn(Target *t, int x0, int y0, int x1, int y1) {
     if (x0 >= x1 || y0 >= y1) return;
+    t->draw_seq = ++s_draw_seq;
     if (t->draw_x0 >= t->draw_x1 || t->draw_y0 >= t->draw_y1) {
         t->draw_x0 = x0; t->draw_y0 = y0; t->draw_x1 = x1; t->draw_y1 = y1;
         return;
@@ -10318,9 +10325,18 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
     const uint64_t off0 = read0 - UINT64_C(0x04000000), off1 = read1 - UINT64_C(0x04000000);
     if (vram_read_meets_queued(off0, off1, addr, bytes) && !submit_pending()) return 0;
-    for (int i = 0; i < MAX_TGT; i++) {
-        Target *t = &s_tgts[i];
-        if (vram_read_meets_drawn(t, off0, off1) && !target_readback(t)) return 0;
+    /* Oldest draw first, not slot order: targets that share rows can each hold a drawn box over
+     * the same bytes, and the one that drew them last has to land last (write-back-order). */
+    uint8_t done[MAX_TGT] = {0};
+    for (;;) {
+        int next = -1;
+        for (int i = 0; i < MAX_TGT; i++)
+            if (!done[i] && vram_read_meets_drawn(&s_tgts[i], off0, off1) &&
+                (next < 0 || s_tgts[i].draw_seq < s_tgts[next].draw_seq))
+                next = i;
+        if (next < 0) break;
+        done[next] = 1;
+        if (!target_readback(&s_tgts[next])) return 0;
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];

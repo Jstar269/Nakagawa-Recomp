@@ -20232,6 +20232,44 @@ static int coherence_run_tile_chain_evict(void) {
     return 1;
 }
 
+/* write-back-order: two targets that share rows both drew the same guest pixel, the second one
+ * later; a guest read of that pixel must see the later draw. X (0x158000) is made first and so
+ * holds the lower slot; Y (0x158200) starts 128 pixels into X's 512-pixel rows. X draws at x
+ * 10..17 and the guest reads it (X is clean). Y draws at its x 1..8 (X's 129..136); then X draws
+ * at x 128..135 over the same bytes. Neither is written back until the guest reads X's x 130:
+ * the write-backs must land oldest draw first, so the read sees X's colour, not Y's. Failing
+ * before: hook_vram_read wrote them back in slot order, X then Y, and the read saw Y's colour. */
+static int coherence_run_write_back_order(void) {
+    const char *name = "write-back-order";
+    static const uint32_t fbas[2] = { 0x158000u, 0x158200u };
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const uint32_t x0c = tch_colour(0, 0), y0c = tch_colour(1, 0), x1c = tch_colour(0, 1);
+    const uint32_t at_x = 0x04000000u | (fbas[0] + (14u * 512u + 14u) * 4u);
+    const uint32_t at_both = 0x04000000u | (fbas[0] + (14u * 512u + 130u) * 4u);
+    int ok = tch_draw(fbas[0], 200, 126, 10, 10, x0c, ~0u) && submit_pending();
+    const uint32_t r_x = ok ? MEM_R32(at_x) : 0u;
+    ok = ok && tch_draw(fbas[1], 126, 126, 1, 10, y0c, ~0u) && submit_pending();
+    ok = ok && tch_draw(fbas[0], 200, 126, 128, 10, x1c, ~0u) && submit_pending();
+    Target *tx = ok ? target_find_by_fba(fbas[0]) : NULL, *ty = ok ? target_find_by_fba(fbas[1]) : NULL;
+    const int sx = tx ? (int)(tx - s_tgts) : -1, sy = ty ? (int)(ty - s_tgts) : -1;
+    const uint32_t r_both = ok ? MEM_R32(at_both) : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || r_x != x0c || r_both != x1c) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, X 0x%08x (want 0x%08x), the pixel both drew "
+                "0x%08x (want X's later 0x%08x)%s; slots X %d, Y %d\n", name, ok, r_x, x0c, r_both, x1c,
+                r_both == y0c ? " -- Y's older draw was written back over X's later one" : "", sx, sy);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s two targets' write-backs over one pixel landed oldest draw first "
+           "(slots X %d, Y %d)\n", name, sx, sy);
+    return 1;
+}
+
 static int coherence_run_depth_view_dirty(void) {
     const char *name = "depth-view-dirty";
     const uint32_t zba = 0x00100000u;
@@ -20444,6 +20482,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
         if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
+        if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
@@ -20526,6 +20565,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
     if (!coherence_run_tile_chain_evict()) ok = 0;
+    if (!coherence_run_write_back_order()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
