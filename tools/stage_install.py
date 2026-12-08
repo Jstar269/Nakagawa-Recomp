@@ -62,8 +62,8 @@ The install's ``bin/`` also carries ``runtime-manifest.json``
 and every DLL (on Linux, every shared library) beside it, the identity contract
 the portable ZIP shares. On Linux the libraries resolve from the
 ``SDL3_SO``/``SDL3_TTF_SO`` overrides or the build's pkg-config ``libdir`` and the
-usual library folders; a library that resolves to no file or has no licence record
-fails the staging by name.
+usual library folders; a library that resolves to no file, has no licence record
+or is not the release its record describes fails the staging by name.
 
 ``--portable-zip`` writes the release's portable ZIP from an already staged
 folder (``docs/PREVIEW_RELEASE.md``) so the same commit and inputs give the same

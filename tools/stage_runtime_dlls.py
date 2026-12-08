@@ -86,6 +86,16 @@ LINUX_RUNTIME_ROOTS: tuple[tuple[str, str], ...] = (
     ("libSDL3_ttf.so.0", "SDL3_TTF_SO"),
 )
 
+#: How a staged Linux library's release is read, by soname: SDL3 and SDL3_ttf build with
+#: CMake ``SOVERSION 0`` and ``VERSION 0.<minor>.<micro>``, so the file a soname link
+#: resolves to is ``<soname>.<minor>.<micro>`` for release ``<major>.<minor>.<micro>``. The
+#: value is the major release the soname stands for. A library with a recorded ``version``
+#: and no rule here cannot be staged: its notice would claim a release nothing checked.
+LINUX_LIBRARY_RELEASE_MAJOR: Mapping[str, str] = {
+    "libSDL3.so.0": "3",
+    "libSDL3_ttf.so.0": "3",
+}
+
 #: Default toolchain bin directory used when no override resolves.
 DEFAULT_TOOLCHAIN_BIN = Path("C:/msys64/ucrt64/bin")
 
@@ -507,7 +517,58 @@ def _linux_library_needs(name: str, path: Path) -> tuple[str, ...]:
             f"RUNTIME_LIBRARY_SONAME_MISMATCH: {path}, resolved for {name}, records the soname "
             f"{dynamic.soname!r}; the loader would not accept it under that name"
         )
-    return dynamic.needed
+    needed: tuple[str, ...] = dynamic.needed
+    return needed
+
+
+def _linux_real_file_name(path: Path) -> str:
+    """The name of the file ``path`` resolves to through its links (the versioned file)."""
+    return Path(os.path.realpath(path)).name
+
+
+def linux_library_release(name: str, path: Path) -> str | None:
+    """The release of the library staged as ``name`` from ``path``, read from the name of the
+    file it resolves to (:data:`LINUX_LIBRARY_RELEASE_MAJOR`), or ``None`` when that name does
+    not carry one (a plain copy under the soname, or a soname with no rule)."""
+    major = LINUX_LIBRARY_RELEASE_MAJOR.get(name)
+    if major is None:
+        return None
+    match = re.fullmatch(re.escape(name) + r"\.(\d+)\.(\d+)", _linux_real_file_name(path))
+    if match is None:
+        return None
+    return f"{major}.{match.group(1)}.{match.group(2)}"
+
+
+def _check_linux_library_releases(resolved: Mapping[str, Path], records: Mapping[str, Mapping[str, object]]) -> None:
+    """Every staged library whose licence record names a ``version`` must be that release.
+
+    The notices describe each library by its record (version, upstream revision, licence
+    texts read at that revision); a library of another release would ship under a notice
+    that names a different source. Raises ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when the
+    release cannot be read and ``RUNTIME_LIBRARY_VERSION_MISMATCH`` when it differs.
+    """
+    overrides = dict(LINUX_RUNTIME_ROOTS)
+    for name in sorted(resolved):
+        expected = records[name.lower()].get("version")
+        if not expected:
+            continue
+        path = resolved[name]
+        hint = f"set {overrides[name]} to that file, or " if name in overrides else ""
+        found = linux_library_release(name, path)
+        if found is None:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path}, whose file "
+                f"{_linux_real_file_name(path)!r} does not name its release ({name}.<minor>.<micro>); "
+                f"its licence record in {package_notices.COMPONENTS_IDENTITY} describes {expected}, "
+                f"so {hint}install that release as docs/LINUX_DEVELOPMENT.md builds it"
+            )
+        if found != expected:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_MISMATCH: {name} resolved to {path} "
+                f"({_linux_real_file_name(path)}), release {found}, but its licence record in "
+                f"{package_notices.COMPONENTS_IDENTITY} describes {expected}; {hint}install release "
+                f"{expected} as docs/LINUX_DEVELOPMENT.md builds it"
+            )
 
 
 def resolve_linux_closure(
@@ -523,7 +584,10 @@ def resolve_linux_closure(
     is staged under. Raises :class:`StageError` naming every non-host library that resolves
     to no file (``RUNTIME_LIBRARY_UNRESOLVED``) and every staged library with no licence record
     in ``assets/third_party_components.json`` (``RUNTIME_LIBRARY_LICENCE_RECORD_MISSING``):
-    a half closure would fail on the user's machine instead.
+    a half closure would fail on the user's machine instead. A library whose record names a
+    ``version`` must be that release (``RUNTIME_LIBRARY_VERSION_MISMATCH``, or
+    ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when its file does not name one), so the notices never
+    describe a library other than the one staged.
     """
     resolved: dict[str, Path] = {}
     importer: dict[str, str] = {}
@@ -562,6 +626,7 @@ def resolve_linux_closure(
             f"RUNTIME_LIBRARY_LICENCE_RECORD_MISSING: {detail} has no record in "
             f"{package_notices.COMPONENTS_IDENTITY}; record its licence before it can be staged"
         )
+    _check_linux_library_releases(resolved, records)
     return sorted(resolved.items())
 
 

@@ -1339,7 +1339,7 @@ class ElfReaderTests(unittest.TestCase):
         struct.pack_into("<qQ", image, len(image) - 80 + 16 * index, tag, value)
         return image
 
-    def assert_elf_failure(self, data: bytes, code: str, detail: str) -> None:
+    def assert_elf_failure(self, data: bytes | bytearray, code: str, detail: str) -> None:
         """Each guard is checked by its own detail: a guard that is gone must not pass unseen
         because a later check happens to catch the same file with another message."""
         path = self.write("bad.so.1", bytes(data))

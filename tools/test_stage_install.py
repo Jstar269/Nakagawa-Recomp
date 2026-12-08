@@ -603,6 +603,12 @@ class LinuxLibrarySearchTests(unittest.TestCase):
                           "/usr/lib"])
 
 
+def _release_file(soname: str, release: str) -> str:
+    """The file an SDL3 or SDL3_ttf build installs for ``release`` (``3.4.22`` -> ``<soname>.4.22``)."""
+    _major, minor, micro = release.split(".")
+    return f"{soname}.{minor}.{micro}"
+
+
 def _symlink_or_copy(target: Path, link: Path) -> bool:
     """``link`` -> ``target`` as a symbolic link, or a copy where the host cannot make one; True for a link."""
     try:
@@ -629,13 +635,32 @@ class LinuxInstallTests(unittest.TestCase):
         _add_notice_sources(self.repo)
         self.player = self.root / "nakagawa_player"
         self.player.write_bytes(synthetic_elf(needed=("libSDL3.so.0", "libm.so.6", "libc.so.6")))
-        # The library folder as an SDL3 install lays it out: the soname is a link to the versioned file.
+        # The library folder as an SDL3 install lays it out: the soname is a link to the versioned file,
+        # of the release each licence record describes.
         self.libs = self.root / "lib"
         self.libs.mkdir()
+        records = package_notices.known_runtime_dlls()
+        self.sdl3_release = records["libsdl3.so.0"]["version"]
+        self.sdl3_file = _release_file("libSDL3.so.0", self.sdl3_release)
+        self.ttf_file = _release_file("libSDL3_ttf.so.0", records["libsdl3_ttf.so.0"]["version"])
         self.sdl3_bytes = synthetic_elf(soname="libSDL3.so.0", needed=("libm.so.6", "libc.so.6"))
-        (self.libs / "libSDL3.so.0.4.20").write_bytes(self.sdl3_bytes)
-        self.sdl3_is_link = _symlink_or_copy(self.libs / "libSDL3.so.0.4.20", self.libs / "libSDL3.so.0")
+        (self.libs / self.sdl3_file).write_bytes(self.sdl3_bytes)
+        self.sdl3_is_link = _symlink_or_copy(self.libs / self.sdl3_file, self.libs / "libSDL3.so.0")
         self.write_ttf(("libSDL3.so.0", "libm.so.6", "libgcc_s.so.1", "libc.so.6"))
+        if not self.sdl3_is_link:
+            # A host that cannot make a link holds copies under the sonames; the file each would
+            # resolve to is the one fact it cannot show, so only that answer is supplied.
+            copies: dict[str, str] = {"libSDL3.so.0": self.sdl3_file, "libSDL3_ttf.so.0": self.ttf_file}
+            real_name = stage_runtime_dlls._linux_real_file_name
+
+            def resolved_name(path: Path) -> str:
+                path = Path(path)
+                name: str = copies[path.name] if path.parent == self.libs and path.name in copies else real_name(path)
+                return name
+
+            patcher = mock.patch.object(stage_runtime_dlls, "_linux_real_file_name", side_effect=resolved_name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         # A space in the data home exercises quoting of every path the entry holds.
         self.data = self.root / "xdg data"
         environment = {key: value for key, value in os.environ.items() if key not in ("SDL3_SO", "SDL3_TTF_SO")}
@@ -649,8 +674,12 @@ class LinuxInstallTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def write_ttf(self, needed: tuple[str, ...], soname: str = "libSDL3_ttf.so.0") -> bytes:
-        data = synthetic_elf(soname=soname, needed=needed)
-        (self.libs / "libSDL3_ttf.so.0").write_bytes(data)
+        data: bytes = synthetic_elf(soname=soname, needed=needed)
+        (self.libs / self.ttf_file).write_bytes(data)
+        link = self.libs / "libSDL3_ttf.so.0"
+        if not link.is_symlink():
+            link.unlink(missing_ok=True)
+            _symlink_or_copy(self.libs / self.ttf_file, link)
         return data
 
     def test_default_player_follows_the_host(self):
@@ -722,11 +751,11 @@ class LinuxInstallTests(unittest.TestCase):
         """SDL3_SO and SDL3_TTF_SO name the exact files (the SDL3_DLL pattern); each is staged under its soname."""
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
-        (elsewhere / "libSDL3.so.0.4.20").write_bytes(self.sdl3_bytes)
+        (elsewhere / self.sdl3_file).write_bytes(self.sdl3_bytes)
         ttf = synthetic_elf(soname="libSDL3_ttf.so.0", needed=("libSDL3.so.0", "libc.so.6"))
-        (elsewhere / "libSDL3_ttf.so.0.2.2").write_bytes(ttf)
-        with mock.patch.dict(os.environ, {"SDL3_SO": str(elsewhere / "libSDL3.so.0.4.20"),
-                                          "SDL3_TTF_SO": str(elsewhere / "libSDL3_ttf.so.0.2.2")}), \
+        (elsewhere / self.ttf_file).write_bytes(ttf)
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(elsewhere / self.sdl3_file),
+                                          "SDL3_TTF_SO": str(elsewhere / self.ttf_file)}), \
                 mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[]):
             stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
         bin_dir = self.root / "install" / "bin"
@@ -756,6 +785,30 @@ class LinuxInstallTests(unittest.TestCase):
         self.write_ttf(("libSDL3.so.0",), soname="libSDL3_ttf.so.1")
         with self.assertRaisesRegex(stage_install.InstallError, r"RUNTIME_LIBRARY_SONAME_MISMATCH: .*'libSDL3_ttf\.so\.1'"):
             stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_linux_stage_refuses_a_library_of_another_release_than_its_record(self):
+        """#306 review: the notices describe libSDL3.so.0 by its record (release, upstream revision, licence
+        texts), so a libSDL3 of another release is refused by name, never shipped under that notice, and a file
+        whose name does not carry its release is refused too."""
+        other = self.root / "other"
+        other.mkdir()
+        (other / "libSDL3.so.0.4.18").write_bytes(self.sdl3_bytes)
+        self.assertNotEqual(self.sdl3_release, "3.4.18")
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(other / "libSDL3.so.0.4.18")}):
+            with self.assertRaisesRegex(
+                    stage_install.InstallError,
+                    r"RUNTIME_LIBRARY_VERSION_MISMATCH: libSDL3\.so\.0 resolved to .*libSDL3\.so\.0\.4\.18 "
+                    r"\(libSDL3\.so\.0\.4\.18\), release 3\.4\.18, but its licence record in "
+                    rf"assets/third_party_components\.json describes {re.escape(self.sdl3_release)}; set SDL3_SO"):
+                stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        (other / "libSDL3.so.0").write_bytes(self.sdl3_bytes)
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(other / "libSDL3.so.0")}):
+            with self.assertRaisesRegex(
+                    stage_install.InstallError,
+                    r"RUNTIME_LIBRARY_VERSION_UNKNOWN: libSDL3\.so\.0 resolved to .*, whose file 'libSDL3\.so\.0' "
+                    rf"does not name its release .*describes {re.escape(self.sdl3_release)}"):
+                stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        self.assertFalse((self.root / "install" / "bin").exists())
 
     def test_linux_stage_refuses_a_library_that_is_not_elf(self):
         (self.libs / "libSDL3_ttf.so.0").write_bytes(b"not an ELF file\n")
@@ -848,7 +901,7 @@ class LinuxInstallTests(unittest.TestCase):
         (build / "main.c").write_text(
             "#include <stdio.h>\nint nk_fixture_sdl(void);\n"
             "int main(void) { printf(\"fixture %d\\n\", nk_fixture_sdl()); return 0; }\n", encoding="utf-8")
-        library = build / "libSDL3.so.0.4.20"
+        library = build / self.sdl3_file
         subprocess.run([gcc, "-shared", "-fPIC", "-Wl,-soname,libSDL3.so.0", "-o", str(library),
                         str(build / "sdl.c")], check=True, capture_output=True)
         os.symlink(library.name, build / "libSDL3.so.0")

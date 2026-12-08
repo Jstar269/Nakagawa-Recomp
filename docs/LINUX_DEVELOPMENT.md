@@ -196,7 +196,12 @@ override (`SDL3_SO`, `SDL3_TTF_SO`: the exact file) or the first of these folder
 `/usr/lib/<gcc -print-multiarch>`, `/usr/lib64`, `/usr/lib`. A library that resolves to no file
 (`RUNTIME_LIBRARY_UNRESOLVED`), whose soname is not the name it was found under
 (`RUNTIME_LIBRARY_SONAME_MISMATCH`) or that has no licence record
-(`RUNTIME_LIBRARY_LICENCE_RECORD_MISSING`) stops the staging. `bin/` also gets
+(`RUNTIME_LIBRARY_LICENCE_RECORD_MISSING`) stops the staging. So does a library that is not the
+release its record describes, because the notices name that release and its source revision: the
+release is read from the file the soname resolves to (`libSDL3.so.0.4.22` is SDL 3.4.22), and a
+different one is `RUNTIME_LIBRARY_VERSION_MISMATCH`, a file whose name carries none
+`RUNTIME_LIBRARY_VERSION_UNKNOWN`. Build the pinned SDL3 and SDL3_ttf as above, or point
+`SDL3_SO` and `SDL3_TTF_SO` at them. `bin/` also gets
 `THIRD_PARTY_NOTICES/` (the SDL_ttf built as above carries FreeType, HarfBuzz, plutosvg and
 plutovg inside it, and each has its notice) and `runtime-manifest.json`, the size, SHA-256 and
 `DT_NEEDED` of the player and each library, with the host's libraries listed under
