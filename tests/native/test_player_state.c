@@ -17145,6 +17145,63 @@ static void test_content_uri_remove_title(void) {
     free(app);
 }
 
+/* Removing one title keeps an imported copy another library entry still uses,
+ * with its record (review of #3547, mutant P8). */
+static void test_content_uri_shared_import(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "RMV03547");
+    PlayerApp *app = removal_test_app(&f, "RMV03547");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Shared.cso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Shared.cso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    int users = 0;
+    for (int i = 0; i < app->library.count; ++i) {
+        NkGameEntry *entry = &app->library.entries[i];
+        if (strcmp(entry->disc_id, "RMV03547") && strcmp(entry->disc_id, "RMV01305")) continue;
+        snprintf(entry->source_image_path, sizeof(entry->source_image_path), "%s", path);
+        users++;
+    }
+    assert(users == 2);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.imported_discs[1][0] == '\0');
+    assert(player_app_remove_game(app, 0));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    assert(player_stage_path_is_imported_disc(path));
+    free(app);
+}
+
+/* A file outside the imports folder that shares an import's leaf name is not
+ * that import, and removing it deletes nothing there (review of #3547, P1). */
+static void test_content_uri_outside_imports(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char elsewhere[NK_MAX_PATH], other[NK_MAX_PATH], sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Outside.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Outside.iso.sha256");
+    test_content_uri_path(elsewhere, native_test_get_root(), "uri-outside-imports");
+    assert(nk_platform_mkdir_p(elsewhere));
+    test_content_uri_path(other, elsewhere, "Outside.iso");
+    write_text_file(other, "abc");
+    assert(player_stage_path_is_imported_disc(path));
+    assert(!player_stage_path_is_imported_disc(other));
+    assert(!player_stage_remove_imported_disc(other));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    assert(nk_platform_file_exists(other));
+}
+
 static void test_content_uri_preserve_original(bool changed) {
     RemovalFixture f;
     const char *disc = changed ? "RMV03445" : "RMV03444";
@@ -17386,6 +17443,8 @@ static bool test_content_uri_import_verified(const char *only) {
 #endif
         { "font-cleanup", test_content_uri_font_cleanup },
         { "remove-title", test_content_uri_remove_title },
+        { "shared-import", test_content_uri_shared_import },
+        { "outside-imports", test_content_uri_outside_imports },
     };
     bool ran = false;
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
