@@ -244,7 +244,8 @@ the export's cache entry, so building again for either is not a full rebuild.
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
   and section header tables and the bytes of every segment and section lie inside the file) and
   keeps in `cache/android-sdl3/` by its SHA-256. A package built against one APK is for that
-  APK. Building again with another APK does not yet relink a package already built (#3967).
+  APK: the package's cache key carries that SHA-256, so building again with another APK builds
+  the package again, as it does for an export made before the key carried it.
 - **The compiler** is the Android NDK's Clang for `aarch64-linux-android29`. Nakagawa does not
   download the NDK; install it with the Android SDK manager (under Google's terms). The build
   takes the NDK `--android-ndk` names, else `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else NDK

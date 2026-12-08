@@ -37,6 +37,7 @@ from typing import Any
 import unittest
 from unittest import mock
 import sys
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
@@ -1572,6 +1573,51 @@ class AndroidPackageExportTests(unittest.TestCase):
                 mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()):
             self.nk_cli._android_export_environment(args, self.user, {"ANDROID_HOME": str(sdk), "PATH": ""})
 
+    def test_both_package_routes_key_the_apk_sdl3_alike(self) -> None:
+        """#3967: nk_cli and the planner derive one cache key for an Android build, and it
+        names the libSDL3.so ANDROID_SDL3_LIBDIR holds; a host build's key names none."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        package_cache = self.nk_cli.package_cache
+        manifest = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(plan.canonical_json(manifest), encoding="utf-8")
+        elf_path = self.root / "synthetic.elf"
+        elf_path.write_bytes(b"synthetic elf")
+        executable_hash = package_cache.sha256_file(elf_path)
+        built_plan = plan.build_plan(manifest, game_name="synthetic", game_elf=elf_path,
+                                     build_dir=self.root / "build", codegen_profile="none")
+        input_hashes = plan._hash_package_inputs(manifest_path, elf_path, [], {}, None)
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="synthetic.elf",
+            executable_sha256=executable_hash, modules=[])
+        sdl3 = self.root / "sdl3"
+        sdl3.mkdir()
+        (sdl3 / "libSDL3.so").write_bytes(b"\x7fELF synthetic APK SDL3")
+        keys: dict[str, Any] = {}
+        with mock.patch.dict(os.environ, {"ANDROID_SDL3_LIBDIR": str(sdl3)}), \
+                mock.patch.object(package_cache, "compiler_identity", return_value="clang:fixture"), \
+                mock.patch.object(package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
+            environment = dict(os.environ)
+            for target in ("android", "host"):
+                with mock.patch.object(self.nk_cli, "_runtime_build_environment",
+                                       return_value=dict(environment)):
+                    cli_key = self.nk_cli._current_package_cache_key(
+                        manifest, manifest_path, executable_hash, None, None, identity,
+                        target=target)
+                planner_key, _options, _digests = plan._cache_key_for_build(
+                    input_hashes=input_hashes, title_input_identity=identity, plan=built_plan,
+                    selected_optional=set(), funcs_per_chunk=2000, compiler_name="clang",
+                    target=target)
+                with self.subTest(target=target):
+                    self.assertEqual(cli_key, planner_key)
+                keys[target] = cli_key
+        self.assertEqual(keys["android"]["native"]["components"]["sdl3_library_sha256"],
+                         package_cache.sha256_file(sdl3 / "libSDL3.so"))
+        self.assertNotIn("sdl3_library_sha256", keys["host"]["native"]["components"])
+        self.assertEqual(keys["android"]["aot"], keys["host"]["aot"])
+
     def test_the_overrides_last_only_for_the_build(self) -> None:
         name = "NK_ANDROID_EXPORT_TEST_VALUE"
         with mock.patch.dict(os.environ, {name: "before"}):
@@ -1614,11 +1660,15 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         (host_package / "pc-package").write_text("kept", encoding="ascii")
         environment = dict(os.environ, NK_BUILD_ROOT=str(work / "make"), BUILD_ROOT=str(work / "make"))
         environment.pop("CC", None)
-        built = subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", route.DISC_ID,
-             "--user-data-root", str(fixture.user_root), "--target", "android",
-             "--android-apk", apk, "--log-file", str(work / "build.log")],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=3600)
+
+        def export_with(apk_path: str | Path, log_name: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", route.DISC_ID,
+                 "--user-data-root", str(fixture.user_root), "--target", "android",
+                 "--android-apk", str(apk_path), "--log-file", str(work / log_name)],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=3600)
+
+        built = export_with(apk, "build.log")
         self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-4000:])
         self.assertEqual((host_package / "pc-package").read_text(encoding="ascii"), "kept")
         export = nk_cli.android_export_root(fixture.user_root, route.DISC_ID)
@@ -1629,10 +1679,41 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         self.assertEqual([path.name for path in package.rglob("*.dll")], [])
         document = json.loads((package / "package.json").read_text(encoding="utf-8"))
         library = package / document["executable"]["path"]
-        sdl3 = next((fixture.user_root / "cache" / "android-sdl3").glob("*/libSDL3.so")).parent
+        with zipfile.ZipFile(apk) as archive:
+            first_sdl3 = archive.read(nk_cli.ANDROID_APK_SDL3_MEMBER)
+        sdl3_cache = fixture.user_root / "cache" / "android-sdl3"
+        sdl3 = sdl3_cache / hashlib.sha256(first_sdl3).hexdigest()[:32]
+        self.assertEqual((sdl3 / "libSDL3.so").read_bytes(), first_sdl3)
         stubs = (clang.parents[1] / "sysroot" / "usr" / "lib" / "aarch64-linux-android" /
                  str(nk_cli.ANDROID_TITLE_API))
         self.assertEqual(android_title_library_problems(library, sdl3, stubs), [])
+        native = document["cache"]["key"]["native"]["components"]
+        self.assertEqual(native["sdl3_library_sha256"], hashlib.sha256(first_sdl3).hexdigest())
+
+        # #3967: the same disc exported for another APK, whose libSDL3.so differs, is relinked
+        # against that library, never reused. The second library is the first with bytes after
+        # its last section: the same ELF to the linker, another file to the cache key.
+        second_apk = work / "second.apk"
+        second_sdl3 = first_sdl3 + b"\0" * 64
+        with zipfile.ZipFile(apk) as source, zipfile.ZipFile(second_apk, "w") as target:
+            for info in source.infolist():
+                data = source.read(info)
+                target.writestr(info, second_sdl3 if info.filename ==
+                                nk_cli.ANDROID_APK_SDL3_MEMBER else data)
+        rebuilt = export_with(second_apk, "rebuild.log")
+        output = rebuilt.stdout + rebuilt.stderr
+        self.assertEqual(rebuilt.returncode, 0, output[-4000:])
+        self.assertNotIn("PACKAGE_REUSED", output)
+        self.assertNotIn("PACKAGE_REUSED", (work / "rebuild.log").read_text(encoding="utf-8"))
+        self.assertIn("native:sdl3_library_sha256", output)
+        document = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["cache"]["key"]["native"]["components"]["sdl3_library_sha256"],
+                         hashlib.sha256(second_sdl3).hexdigest())
+        self.assertEqual(android_package_manifest_problems(package), [])
+        second_folder = sdl3_cache / hashlib.sha256(second_sdl3).hexdigest()[:32]
+        self.assertEqual((second_folder / "libSDL3.so").read_bytes(), second_sdl3)
+        self.assertEqual(android_title_library_problems(
+            package / document["executable"]["path"], second_folder, stubs), [])
 
 
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;

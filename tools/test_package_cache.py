@@ -391,6 +391,89 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(compatible.generated_c_reusable)
         self.assertIn("aot:runtime_abi_epoch", compatible.reasons)
 
+    def test_a_host_key_is_unchanged_without_an_android_sdl3_library(self) -> None:
+        """#3967: the SDL3 component is added only for an Android build, so a host key keeps
+        its components and both digests byte for byte. The digests are pinned from the key
+        before #3967, with the epochs given so that a later epoch bump does not move them."""
+        values: dict[str, Any] = {
+            "input_hashes": self.inputs,
+            "title_input_identity": None,
+            "codegen_options": {"profile": "none", "funcs_per_chunk": 2000},
+            "analyzer_sha256": "3" * 64,
+            "codegen_sha256": "4" * 64,
+            "compiler": "gcc:test",
+            "target": "x86_64-test",
+            "runtime_source_digest": "5" * 64,
+            "compile_flags": "-O0",
+            "link_flags": "-lm",
+            "analyzer_codegen_epoch": "analyzer-codegen-v1",
+            "generated_code_abi_epoch": 3,
+            "runtime_abi_epoch": 2,
+        }
+        key = package_cache.build_cache_key(**values)
+        self.assertEqual(key["aot"]["digest"],
+                         "37eeb1f45616bb77b668e532d5fd5059c9aea0aa27ffd8bd6d4ff0cce066c384")
+        self.assertEqual(key["native"]["digest"],
+                         "ff945bb764288a822a7861b8383306081125524aaca70ea533039b7f8594b5b3")
+        self.assertEqual(sorted(key["native"]["components"]), [
+            "compile_flags", "compiler_identity", "compiler_target", "generated_code_digest",
+            "link_flags", "runtime_abi_epoch", "runtime_source_digest",
+        ])
+        self.assertEqual(package_cache.build_cache_key(**values, sdl3_library_sha256=None), key)
+
+    def test_the_android_sdl3_library_is_a_native_component(self) -> None:
+        """#3967: an Android package links the APK's libSDL3.so, so another library relinks
+        it (generated C is reused), and an Android key from before the component is never
+        reused."""
+        libraries = []
+        for name, data in (("first", b"\x7fELF synthetic SDL3 one"),
+                           ("second", b"\x7fELF synthetic SDL3 two")):
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "libSDL3.so").write_bytes(data)
+            libraries.append(folder)
+        digests = [
+            package_cache.android_sdl3_library_sha256(
+                {"ANDROID_SDL3_LIBDIR": str(folder)}, target="android")
+            for folder in libraries
+        ]
+        self.assertEqual(digests, [package_cache.sha256_file(folder / "libSDL3.so")
+                                   for folder in libraries])
+        # A host build links no APK library, whatever the environment names.
+        self.assertIsNone(package_cache.android_sdl3_library_sha256(
+            {"ANDROID_SDL3_LIBDIR": str(libraries[0])}, target="host"))
+        for environment in ({}, {"ANDROID_SDL3_LIBDIR": ""},
+                            {"ANDROID_SDL3_LIBDIR": str(self.root / "no-such-folder")}):
+            with self.subTest(environment=environment), \
+                    self.assertRaisesRegex(package_cache.PackageCacheError, "ANDROID_SDL3_LIBDIR"):
+                package_cache.android_sdl3_library_sha256(environment, target="android")
+
+        android = "aarch64-unknown-linux-android29"
+        first = self.key(target=android, sdl3_library_sha256=digests[0])
+        second = self.key(target=android, sdl3_library_sha256=digests[1])
+        self.assertEqual(first["native"]["components"]["sdl3_library_sha256"], digests[0])
+        self.assertEqual(first["aot"], second["aot"])
+        self.assertNotEqual(first["native"]["digest"], second["native"]["digest"])
+        self.assertEqual(package_cache.compare_cache_keys(first, first).action, "reuse")
+        changed = package_cache.compare_cache_keys(first, second)
+        self.assertEqual(changed.action, "native-recompile")
+        self.assertTrue(changed.generated_c_reusable)
+        self.assertEqual(changed.reasons, ("native:sdl3_library_sha256",))
+        # An Android package built before the component names no library: it is relinked.
+        older = self.key(target=android)
+        self.assertNotIn("sdl3_library_sha256", older["native"]["components"])
+        for previous, current in ((older, first), (first, older)):
+            decision = package_cache.compare_cache_keys(previous, current)
+            self.assertEqual(decision.action, "native-recompile")
+            self.assertEqual(decision.reasons, ("native:sdl3_library_sha256",))
+        # Two host keys carry no component and are still reused.
+        self.assertNotIn("sdl3_library_sha256", self.key()["native"]["components"])
+        self.assertEqual(package_cache.compare_cache_keys(self.key(), self.key()).action, "reuse")
+        for malformed in ("", "A" * 64, "a" * 63, "g" * 64, 64):
+            with self.subTest(malformed=malformed), \
+                    self.assertRaisesRegex(package_cache.PackageCacheError, "sdl3_library_sha256"):
+                self.key(target=android, sdl3_library_sha256=malformed)
+
     def test_title_input_identity_binds_source_media_revisions(self) -> None:
         source_media = {
             "executable": {

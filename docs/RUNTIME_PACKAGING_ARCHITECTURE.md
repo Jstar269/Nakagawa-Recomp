@@ -353,6 +353,23 @@ following key components:
 | Runtime ABI epoch | compatibility decision | required |
 | Compiler identity (driver, version, `cc1`/`as`/`ld` content hashes) and target triple | not required | required |
 | Runtime source/header digest (section 7) and output-affecting compile/link flags | not required | required |
+| SHA-256 of the APK's `libSDL3.so` an Android package links (`sdl3_library_sha256`) | not required | Android only |
+
+`sdl3_library_sha256` (#3967) is the SHA-256 of `ANDROID_SDL3_LIBDIR/libSDL3.so`, the library
+an Android title library links (`package_cache.android_sdl3_library_sha256`). Both package
+routes (`nk_cli._current_package_cache_key` and `title_codegen_plan._cache_key_for_build`)
+add it to the native components for a build whose target is `android`, and a build for
+Android with no such library stops by name before it compiles. A host build never adds it,
+so a host key keeps its components and both digests unchanged. A second Android export of
+one disc for an APK whose `libSDL3.so` differs is `native-recompile` (reason
+`native:sdl3_library_sha256`): the generated C is reused and the library relinked. An
+Android package built before the component names no library, so the build tools relink it
+the same way, and the native validator (`package_validate_cache` in
+`src/core/nk_title_manifest.c`, which the player's package check and the app's package
+import both run) refuses it. The validator requires the component, as a SHA-256, when
+`compiler_target` is an Android triple (last field `android` and an optional API level, as
+the NDK Clang reports `aarch64-unknown-linux-android29`), and refuses it for any other
+target.
 
 The current package-layer epochs are `analyzer-codegen-v1`,
 `GENERATED_CODE_ABI_EPOCH = 3`, and `RUNTIME_ABI_EPOCH = 2`. The generated-code
@@ -381,8 +398,8 @@ The cache decision has three levels:
 * `reuse`: the complete AOT and native key matches. No AOT generation or native
   compilation is run.
 * `native-recompile`: generated C is reusable, but a compiler, target, runtime
-  source, flag, or explicitly compatible runtime ABI change requires native
-  objects to be rebuilt and relinked.
+  source, flag, Android `libSDL3.so`, or explicitly compatible runtime ABI change
+  requires native objects to be rebuilt and relinked.
 * `aot-regenerate`: executable bytes, manifest/bindings, analyzer/codegen
 semantics, codegen options, title-input identity, or an incompatible generated/runtime ABI requires
   fresh AOT output.
