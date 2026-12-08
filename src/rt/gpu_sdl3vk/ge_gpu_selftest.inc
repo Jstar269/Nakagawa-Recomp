@@ -20119,14 +20119,14 @@ static int coherence_run_tile_chain_cached(void) {
     coherence_reset_depths();
     memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
     GeState saved = *s_ge;
-    const unsigned long made0 = s_cnt_target_made, up0 = s_cnt_upload;
+    const unsigned long made0 = s_cnt_target_made, up0 = s_cnt_upload - s_cnt_patch;   /* seeds: uploads less patches */
     unsigned long made1 = 0, up1 = 0, rb1 = 0, direct1 = 0, rb_steady = 0, direct_steady = 0;
     int ok = 1;
     uint32_t bad_f = 0, bad_k = 0;
     for (uint32_t f = 0; ok && f < frames; f++) {
         if (f == 1u) {
             made1 = s_cnt_target_made;
-            up1 = s_cnt_upload;
+            up1 = s_cnt_upload - s_cnt_patch;
             rb1 = s_cnt_readback;
             direct1 = s_cnt_rtt_direct;
         }
@@ -20139,7 +20139,7 @@ static int coherence_run_tile_chain_cached(void) {
         }
         ok = ok && submit_pending();
     }
-    const unsigned long made = s_cnt_target_made - made0, uploads = s_cnt_upload - up0;
+    const unsigned long made = s_cnt_target_made - made0, uploads = s_cnt_upload - s_cnt_patch - up0;
     if (ok) {
         rb_steady = s_cnt_readback - rb1;
         direct_steady = s_cnt_rtt_direct - direct1;

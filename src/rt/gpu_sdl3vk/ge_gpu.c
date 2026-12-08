@@ -1054,6 +1054,9 @@ static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
 static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
+/* Of s_cnt_upload, the byte-span patches (target_patch_vram_dirty): a CPU write's, or another
+ * target's write-back that a target takes (target_write_back_reaches_others). The rest are seeds. */
+static unsigned long s_cnt_patch = 0;
 static unsigned long s_cnt_target_rekeyed = 0; /* targets that took another stride or format in place */
 static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could not evict for */
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
@@ -4135,6 +4138,7 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (was_clean || (overlap0 == target0 && overlap1 == target1))
         target_note_clean(t);
     s_cnt_upload++;
+    s_cnt_patch++;
     return 1;
 }
 
