@@ -302,11 +302,11 @@ PARSE_HARNESS = r"""
 atomic_uint_least32_t g_sr_store_armed;
 
 int main(int argc, char **argv) {
+    (void)argv;
     if (argc > 1) {
         /* SR_WATCH alone: its bit is the only one the armed word carries (#3978). */
         sr_watch_configure();
-        printf("watch=%d armed=0x%02x sr_watch_bit=0x%02x
-", SR_WATCH_ACTIVE(),
+        printf("watch=%d armed=0x%02x sr_watch_bit=0x%02x\n", SR_WATCH_ACTIVE(),
                (unsigned)sr_store_armed(), (unsigned)SR_STORE_ARMED_SR_WATCH);
         return 0;
     }
