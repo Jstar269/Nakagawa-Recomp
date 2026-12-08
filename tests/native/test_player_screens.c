@@ -1629,13 +1629,13 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             android.parts_total = 48u;
         } else if (which == FLOW_PAGE_ANDROID_READY) {
             android.stage = PLAYER_UI_ANDROID_READY;
-            android.folder = "C:\\Users\\Synthetic Player\\AppData\\Roaming\\Nakagawa\\exports"
+            android.folder = "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\exports"
                              "\\android\\TEST00005";
         } else if (which == FLOW_PAGE_ANDROID_FAILED) {
             android.stage = PLAYER_UI_ANDROID_FAILED;
             android.problem = "the APK has no libSDL3.so for arm64-v8a, so the game can't be "
                               "linked for it. Choose the Nakagawa APK from the release page.";
-            android.log_path = "C:\\Users\\Synthetic Player\\AppData\\Roaming\\Nakagawa\\logs"
+            android.log_path = "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\logs"
                                "\\build_TEST00005_android.log";
         } else if (which == FLOW_PAGE_ANDROID_NDK) {
             android.stage = PLAYER_UI_ANDROID_NDK_MISSING;

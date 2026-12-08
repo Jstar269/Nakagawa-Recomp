@@ -8341,6 +8341,9 @@ static void player_frame_requests(PlayerRun *run) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
             trigger_apk_picker(run->window, app);
+        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_apk_pick)) {
+            /* The UI test's PICK_FILE answers it, through the same hand-off. */
+            app->android_export.request_apk_picker = false;
         }
     }
     player_take_apk_pick(app);
