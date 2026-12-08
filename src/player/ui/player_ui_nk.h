@@ -1786,9 +1786,14 @@ typedef struct {
     const char *blocked;        /* why Build can't start now, or NULL */
     float logical_width;
     float logical_height;
+    /* Another image with this disc ID was built into the same folder: Build replaces it. */
+    bool replaces_other_image;
 } PlayerUiAndroidModel;
 
 PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *model);
+/* The control a stage the dialog has just reached leads to: Open folder once built, Check
+   again on the NDK screen, Back while it builds (never Stop build), Build otherwise. */
+NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage);
 
 /* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
    with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A

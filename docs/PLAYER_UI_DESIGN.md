@@ -658,26 +658,31 @@ BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a 
 stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
 (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
 this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
-anywhere and downloads nothing. It is the original game; Enhanced and Ace aren't in it." A box follows: NAKAGAWA APK
+anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
+the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD PACKAGE's, behind its consent
+card, per build.) A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
 files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
 once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
-is off.
+is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
+game), so when another image with the same disc ID has been built, this image's dialog shows nothing built and a
+`warning` line says that building it replaces the other's.
 
 While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
 build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
 card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
-When it is written, a card follows: ANDROID PACKAGE READY in `LABEL_S` `ready`, the export's folder in `DATA`, how to
-put it on the phone (copy its `packages` and `title-input-identities` folders into
-`Android/data/io.github.jstar269.nakagawa/files/package-import/`, then choose Import and play on the game there), and
-a small OPEN FOLDER button, which then has the focus. A refusal is one `warning` line with what the build said, then
+When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
+build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
+`ready`, the export's folder in `DATA`, how to put it on the phone (copy its `packages` and `title-input-identities`
+folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`, then choose Import and play on the game
+there), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
-screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version (the one the Gradle build pins), that
-another won't do and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
+screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
+installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
 CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
 BACK.
 

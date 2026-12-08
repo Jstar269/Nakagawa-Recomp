@@ -3817,6 +3817,25 @@ static int player_state_package_builder_child(int argc, char **argv) {
             "\"message\":\"Synthetic rebuild failed before package promotion.\"}\n");
         return 17;
     }
+    if (mode && strcmp(mode, "android") == 0) {
+        /* A build for Android: it passes only with nk_cli.py's --target android and the APK
+           the dialog chose, so a PC build in its place fails. */
+        const char *apk = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK");
+        bool target = false, with_apk = false;
+        for (int i = 4; i + 1 < argc; i++) {
+            if (strcmp(argv[i], "--target") == 0 && strcmp(argv[i + 1], "android") == 0) {
+                target = true;
+            }
+            if (strcmp(argv[i], "--android-apk") == 0 && apk && strcmp(argv[i + 1], apk) == 0) {
+                with_apk = true;
+            }
+        }
+        if (!target || !with_apk) return 98;
+        write_text_file(progress_path,
+            "{\"stage\":\"package\",\"status\":\"PASS\","
+            "\"message\":\"Synthetic Android export written.\"}\n");
+        return 0;
+    }
     return 93;
 }
 
@@ -6457,6 +6476,63 @@ static void test_package_build_lifecycle(const char *self_executable) {
                incompatible_reason, sizeof(incompatible_reason)) ==
            NK_RUNTIME_PACKAGE_OK);
     printf("[PLAYER_STATE_TEST] synthetic package reliability 10 builds, rebuild, reuse PASS\n");
+
+    {
+        /* Build for Android through the real build session and child. The tools download a
+           build for Android began ends: that build starts, with --target android and the APK
+           chosen, not the PC's (review of #3996, mutant A9). A second Build while it builds
+           starts nothing and leaves the running export alone (mutant A6). */
+        char apk[NATIVE_TEST_PATH_MAX + 64];
+        bool had_android_apk = false;
+        char *saved_android_apk = capture_environment_value(
+            "NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", &had_android_apk);
+        snprintf(apk, sizeof(apk), "%s%csynthetic-nakagawa.apk", rebuild_root, sep);
+        write_text_file(apk, "fixture\n");
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", apk);
+        memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
+        snprintf(rebuild_app->android_export.apk_path,
+                 sizeof(rebuild_app->android_export.apk_path), "%s", apk);
+        rebuild_app->last_error.error_code[0] = '\0';
+        assert(player_app_prereq_begin(rebuild_app, 0, false, true));
+        rebuild_app->android_export.resume_after_tools = true;
+        rebuild_app->active_view = VIEW_PREREQ_PROGRESS;
+        assert(player_app_prereq_resume_build(rebuild_app));
+        assert(!rebuild_app->android_export.resume_after_tools);
+        assert(rebuild_app->build_session.is_building);
+        assert(player_app_build_session_is_android_export(rebuild_app));
+        assert(strcmp(rebuild_app->build_session.android_apk_path, apk) == 0);
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(player_app_android_export_state_for(rebuild_app, 0) ==
+               PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(!player_app_android_export_blocked(rebuild_app, 0));
+        /* The dialog shows the build, so the download's card makes way for the library. */
+        assert(rebuild_app->active_view == VIEW_LIBRARY);
+
+        const uint64_t generation = rebuild_app->build_session.session_generation;
+        assert(!player_app_start_android_export(rebuild_app, 0));
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(rebuild_app->android_export.session_generation == generation);
+        assert(rebuild_app->build_session.session_generation == generation);
+        assert(rebuild_app->last_error.error_code[0] == '\0');
+
+        poll_player_package_build_to_terminal(rebuild_app);
+        /* The child passes only for a build for Android with this APK. */
+        assert(rebuild_app->build_session.is_complete && !rebuild_app->build_session.is_failed);
+        assert(!player_app_apply_build_outcome(rebuild_app));
+        assert(player_app_apply_android_export_outcome(rebuild_app));
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+        assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_READY);
+        assert(rebuild_app->active_view == VIEW_LIBRARY);
+
+        memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
+        memset(&rebuild_app->prerequisites, 0, sizeof(rebuild_app->prerequisites));
+        restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", saved_android_apk,
+                                  had_android_apk);
+        free(saved_android_apk);
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+        printf("[PLAYER_STATE_TEST] a build for Android resumes after the tools download, once PASS\n");
+    }
 
     test_outdated_packages_rebuild(rebuild_app, user_root, install_root, source_media_json);
 
@@ -16933,6 +17009,75 @@ static void test_launch_title_names_one_game(void) {
     free(app);
 }
 
+/* Build for Android (#3956; review of #3996, mutant A5 and the dialog's glue): offered for a
+ * user's game on a PC and never on the Android app; the dialog's state is its own image's
+ * export, so another image with the same disc ID (one export folder per disc ID, as the app
+ * keeps one package per game) shows nothing built and says Build replaces the other's. */
+static void test_android_export_follows_its_host_and_image(void) {
+    PlayerApp *app = steam_test_app();
+    for (int i = 0; i < app->game_count; ++i) {
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "synthetic-%d.iso", i);
+    }
+    assert(!player_app_can_build_for_android_on(app, 0, NK_HOST_ANDROID));
+    assert(player_app_can_build_for_android_on(app, 0, NK_HOST_WINDOWS) &&
+           player_app_can_build_for_android_on(app, 0, NK_HOST_LINUX) &&
+           player_app_can_build_for_android_on(app, 0, NK_HOST_MACOS));
+    /* A sample or a showcase demo is not the user's game. */
+    assert(!player_app_can_build_for_android_on(app, 3, NK_HOST_WINDOWS) &&
+           !player_app_can_build_for_android_on(app, 4, NK_HOST_WINDOWS));
+    assert(player_app_can_build_for_android(app, 0) ==
+           (nk_platform_host_kind() != NK_HOST_ANDROID));
+
+    /* Nothing built yet. */
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+    assert(!player_app_android_export_blocked(app, 1));
+
+    /* The retail image's export: its own dialog shows it; the translation (same disc ID,
+       another image) shows nothing built and that Build replaces it; another game neither. */
+    snprintf(app->android_export.disc_id, sizeof(app->android_export.disc_id), "ULUS10002");
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "synthetic-1.iso");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_READY);
+    assert(player_app_android_export_state_for(app, 2) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+    assert(player_app_android_export_replaces_other_image(app, 2));
+    assert(!player_app_android_export_replaces_other_image(app, 0));
+    /* A failure is not an export to replace. */
+    app->android_export.state = PLAYER_ANDROID_EXPORT_FAILED;
+    assert(!player_app_android_export_replaces_other_image(app, 2));
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_FAILED);
+
+    /* Building: only while the build session is that export and runs. */
+    app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
+    app->build_session.session_generation = 5u;
+    app->prerequisite_session_generation = 4u;
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    app->build_session.is_building = true;
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_BUILDING);
+    assert(!player_app_android_export_blocked(app, 1));
+    assert(player_app_android_export_blocked(app, 2) && player_app_android_export_blocked(app, 0));
+    /* A PC build in the session is not the export: every game's Build waits for it. */
+    app->build_session.android_apk_path[0] = '\0';
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_android_export_blocked(app, 1));
+    app->build_session.is_building = false;
+
+    /* Back from the NDK screen: it shows again only when a build needs it. */
+    app->android_export.state = PLAYER_ANDROID_EXPORT_NDK_MISSING;
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_NDK_MISSING);
+    player_app_android_export_leave_ndk(app);
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    player_app_android_export_leave_ndk(app);
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Build for Android follows its host and its own image PASS\n");
+}
+
 static bool steam_test_running_yes(void) { return true; }
 static bool steam_test_running_no(void) { return false; }
 
@@ -19223,6 +19368,7 @@ int main(int argc, char **argv) {
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
     test_launch_title_names_one_game();
+    test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
     test_add_to_steam_artwork_per_title();

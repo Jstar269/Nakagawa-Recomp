@@ -11447,6 +11447,12 @@ static void test_build_for_android_dialog(void) {
               strstr(dump, "Nakagawa sends nothing anywhere") != NULL &&
               strstr(dump, "Enhanced and Ace aren't in it") != NULL,
           "the dialog names the game, says nothing is sent and that it is the original game");
+    /* Review of #3996: a needed build tools download comes first, after its consent card, so
+       the dialog never says nothing downloads. */
+    CHECK(strstr(dump, "asks before downloading") != NULL &&
+              strstr(dump, "downloads the Android NDK") != NULL &&
+              strstr(dump, "downloads nothing") == NULL,
+          "the dialog says it asks before a build tools download and never downloads the NDK");
     CHECK(strstr(dump, "None chosen.") != NULL, "with no APK the dialog says to choose one");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_CHOOSE,
           "with no APK, Choose APK has the focus");
@@ -11480,6 +11486,24 @@ static void test_build_for_android_dialog(void) {
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "while another build runs there is no Build");
     android.blocked = NULL;
+    android.replaces_other_image = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Another image of this game") != NULL &&
+              strstr(dump, "replaces it") != NULL,
+          "another image's export in the same folder: the dialog says Build replaces it");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_BUILD,
+          "Build still builds this image, replacing the other's");
+    android.replaces_other_image = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Another image of this game") == NULL,
+          "with no other image's export there is nothing to replace");
 
     android.stage = PLAYER_UI_ANDROID_BUILDING;
     android.progress = "Compiling the game";
@@ -11514,6 +11538,14 @@ static void test_build_for_android_dialog(void) {
               strstr(dump, "choose Import and") != NULL,
           "the result card says where it goes on the phone and what to choose there");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
+    {
+        /* Review of #3996: once built the result card leads, before the APK and the buttons. */
+        const char *ready = strstr(dump, "ANDROID PACKAGE READY");
+        const char *choose = strstr(dump, "CHOOSE APK");
+        CHECK(ready != NULL && choose != NULL && ready < choose &&
+                  strstr(dump, "Nakagawa sends nothing anywhere") == NULL,
+              "once built the result card leads the dialog");
+    }
     action = activate_android_button(PLAYER_UI_ID_ANDROID_OPEN_FOLDER, &android);
     CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_OPEN_FOLDER, "Open folder shows the export");
 
@@ -11536,11 +11568,16 @@ static void test_build_for_android_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Android NDK needed") != NULL &&
-              strstr(dump, "Android NDK, version 30.0.16248370.") != NULL &&
-              strstr(dump, "Another version won't do") != NULL &&
+              strstr(dump, "30.0.16248370 where") != NULL &&
+              strstr(dump, "Android Studio installs it") != NULL &&
               strstr(dump, "open Android Studio") != NULL &&
               strstr(dump, "tick NDK (Side by") != NULL,
-          "without the NDK one screen names the version and how to install it");
+          "without the NDK one screen names the version, where it is looked for and how to "
+          "install it");
+    /* Review of #3996: nk_cli.py takes the NDK that ANDROID_NDK_HOME names at any version, so
+       the screen doesn't say another version won't do. */
+    CHECK(strstr(dump, "won't do") == NULL,
+          "the NDK screen claims no version rule the build doesn't apply");
     CHECK(strstr(dump, "CHOOSE APK") == NULL && strstr(dump, "None chosen.") == NULL,
           "the NDK screen is about the NDK alone");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_CHECK_AGAIN,
@@ -11563,6 +11600,57 @@ static void test_build_for_android_dialog(void) {
         CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "package-import") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
+    }
+    {
+        /* Review of #3996: at 125% and 150% text the copy steps and Open folder of the
+           result card are on screen as it opens, at the minimum window and at 1280 x 720. */
+        static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+        static const int pcts[] = {125, 150};
+        const int saved = g_flow_text_size_pct;
+        for (size_t p = 0u; p < sizeof(pcts) / sizeof(pcts[0]); ++p) {
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[160];
+                g_flow_text_size_pct = pcts[p];
+                (void)snprintf(message, sizeof(message),
+                               "at %d x %d with %d%% text the result card's copy steps and Open "
+                               "folder are on screen unscrolled",
+                               sizes[z].w, sizes[z].h, pcts[p]);
+                CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
+                                      "package-import") &&
+                          flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
+                                          "OPEN FOLDER"),
+                      message);
+            }
+        }
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* The control each stage the dialog reaches leads to (the player's focus on a change),
+           and that it is a live control on that stage's screen. */
+        static const struct { PlayerUiAndroidStage stage; NkUiId id; } leads[] = {
+            {PLAYER_UI_ANDROID_CHOOSE, PLAYER_UI_ID_ANDROID_BUILD},
+            {PLAYER_UI_ANDROID_BUILDING, PLAYER_UI_ID_ANDROID_BACK},
+            {PLAYER_UI_ANDROID_READY, PLAYER_UI_ID_ANDROID_OPEN_FOLDER},
+            {PLAYER_UI_ANDROID_FAILED, PLAYER_UI_ID_ANDROID_BUILD},
+            {PLAYER_UI_ANDROID_NDK_MISSING, PLAYER_UI_ID_ANDROID_CHECK_AGAIN}};
+        PlayerUiAndroidModel model;
+        memset(&model, 0, sizeof(model));
+        model.title = "Synthetic Untested Fixture";
+        model.title_index = 3u;
+        model.apk_name = "nakagawa-android-arm64.apk";
+        model.folder = "D:\\Nakagawa data\\exports\\android\\TEST00005";
+        model.problem = "the APK has no libSDL3.so for arm64-v8a.";
+        for (size_t i = 0u; i < sizeof(leads) / sizeof(leads[0]); ++i) {
+            PlayerUiAction pressed;
+            char message[120];
+            model.stage = leads[i].stage;
+            pressed = activate_android_button(player_ui_android_focus_for(leads[i].stage), &model);
+            (void)snprintf(message, sizeof(message),
+                           "stage %d leads to its own live control", (int)leads[i].stage);
+            CHECK(player_ui_android_focus_for(leads[i].stage) == leads[i].id &&
+                      pressed.kind != PLAYER_UI_ACTION_NONE,
+                  message);
+        }
     }
 }
 

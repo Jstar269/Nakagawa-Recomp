@@ -8805,10 +8805,55 @@ bool player_app_start_package_build(PlayerApp *app, int game_index) {
     return player_app_start_package_build_view(app, game_index, true, NULL);
 }
 
-bool player_app_can_build_for_android(const PlayerApp *app, int game_index) {
+bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
+                                         NkHostKind host) {
     char value[PLAYER_LAUNCH_TITLE_VALUE_MAX];
-    return app && nk_platform_host_kind() != NK_HOST_ANDROID &&
+    return app && host != NK_HOST_ANDROID &&
            player_app_launch_title_value(app, game_index, value, sizeof(value));
+}
+
+bool player_app_can_build_for_android(const PlayerApp *app, int game_index) {
+    return player_app_can_build_for_android_on(app, game_index, nk_platform_host_kind());
+}
+
+/* Whether android_export is games[game_index]'s: its disc ID and its image, so another
+   image with the same disc ID is not taken for it. */
+static bool player_android_export_is_for(const PlayerApp *app, int game_index) {
+    const PlayerAndroidExport *export_state = &app->android_export;
+    return game_index >= 0 && game_index < app->game_count && export_state->disc_id[0] &&
+           player_app_find_built_game(app, export_state->disc_id, export_state->iso_path) ==
+               game_index;
+}
+
+PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
+                                                             int game_index) {
+    if (!app || !player_android_export_is_for(app, game_index)) {
+        return PLAYER_ANDROID_EXPORT_IDLE;
+    }
+    if (app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING) {
+        /* A build the player no longer runs (stopped and not yet recorded) builds nothing. */
+        return player_app_build_session_is_android_export(app) && app->build_session.is_building
+            ? PLAYER_ANDROID_EXPORT_BUILDING : PLAYER_ANDROID_EXPORT_IDLE;
+    }
+    return app->android_export.state;
+}
+
+bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index) {
+    return app && game_index >= 0 && game_index < app->game_count &&
+           app->android_export.state == PLAYER_ANDROID_EXPORT_READY &&
+           strcmp(app->android_export.disc_id, app->games[game_index].disc_id) == 0 &&
+           !player_android_export_is_for(app, game_index);
+}
+
+bool player_app_android_export_blocked(const PlayerApp *app, int game_index) {
+    return app && app->build_session.is_building &&
+           player_app_android_export_state_for(app, game_index) != PLAYER_ANDROID_EXPORT_BUILDING;
+}
+
+void player_app_android_export_leave_ndk(PlayerApp *app) {
+    if (app && app->android_export.state == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
+        app->android_export.state = PLAYER_ANDROID_EXPORT_IDLE;
+    }
 }
 
 bool player_app_start_android_export(PlayerApp *app, int game_index) {

@@ -244,7 +244,12 @@ dialog, never in the PC build's card or the PC package's status, and logs to
 `logs/build_<disc-id>_android.log`. When it is written, a card gives the export's folder, how to
 copy it to the phone and **Open folder**. A missing or unusable NDK opens one screen that names
 the NDK version and how to install it, with **Check again**; any other refusal shows its words
-and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)).
+and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
+tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
+until you choose **Download**, and the build for Android starts when the tools are installed.
+Two images with one disc ID (a retail disc and its translation) share the export folder, as the
+app keeps one package per disc ID: the one built last is there, and the other image's dialog
+says that building it replaces it.
 
 - **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program

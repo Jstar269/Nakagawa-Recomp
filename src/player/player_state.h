@@ -3068,6 +3068,24 @@ bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app);
 /* Build for Android (#3956). Whether games[game_index]'s page offers it: a game of the
    user's own library (what Add to Steam offers it for), on a PC. */
 bool player_app_can_build_for_android(const PlayerApp *app, int game_index);
+/* The same, for the host `host` (player_app_can_build_for_android asks this host's kind). */
+bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
+                                         NkHostKind host);
+/* What games[game_index]'s dialog shows: android_export's state when the export is that
+   game's own (its disc ID and its image), IDLE for any other game or image; BUILDING only while
+   the build session is that export and runs. */
+PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
+                                                             int game_index);
+/* True when the export that is READY is another image's with games[game_index]'s disc ID.
+   Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
+   image replaces it; the dialog says so. */
+bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
+/* True when another build runs (a PC build, or Android's for another game or image), so
+   games[game_index]'s Build waits. */
+bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
+/* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
+   shows that screen again. */
+void player_app_android_export_leave_ndk(PlayerApp *app);
 /* Builds games[game_index]'s stock package for the Android app chosen in
    android_export.apk_path, when no build runs. False, with nothing started, when there is no
    APK or a build runs; a refusal on the way (no build tools, no data folder) opens its card as

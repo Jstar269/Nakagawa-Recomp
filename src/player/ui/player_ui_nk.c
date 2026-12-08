@@ -2895,16 +2895,12 @@ static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
     }
 }
 
-/* Build for Android (#3956): what the dialog shows for this game now. A build for another
-   game, or one that ended for another game, shows as nothing built yet. */
-static PlayerUiAndroidStage player_ui_android_stage(const PlayerApp *app, const char *disc_id) {
-    const PlayerAndroidExport *export_state = &app->android_export;
-    if (strcmp(export_state->disc_id, disc_id) != 0) return PLAYER_UI_ANDROID_CHOOSE;
-    switch (export_state->state) {
-    case PLAYER_ANDROID_EXPORT_BUILDING:
-        return player_app_build_session_is_android_export(app) &&
-               app->build_session.is_building ? PLAYER_UI_ANDROID_BUILDING
-                                              : PLAYER_UI_ANDROID_CHOOSE;
+/* Build for Android (#3956): what the dialog shows for this game now
+   (player_app_android_export_state_for: another game's or image's export shows as nothing
+   built yet). */
+static PlayerUiAndroidStage player_ui_android_stage(const PlayerApp *app, int index) {
+    switch (player_app_android_export_state_for(app, index)) {
+    case PLAYER_ANDROID_EXPORT_BUILDING: return PLAYER_UI_ANDROID_BUILDING;
     case PLAYER_ANDROID_EXPORT_READY: return PLAYER_UI_ANDROID_READY;
     case PLAYER_ANDROID_EXPORT_FAILED: return PLAYER_UI_ANDROID_FAILED;
     case PLAYER_ANDROID_EXPORT_NDK_MISSING: return PLAYER_UI_ANDROID_NDK_MISSING;
@@ -5773,26 +5769,19 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
-            model.stage = player_ui_android_stage(app, player->android_disc);
-            /* Focus follows what changed: a new APK goes to Build, a finished build to its
-               card or the next step. */
+            const PlayerAndroidExportState shown = player_app_android_export_state_for(app, index);
+            model.stage = player_ui_android_stage(app, index);
+            /* Focus follows what changed: a new APK goes to Build, a stage this dialog has
+               just reached to the control it leads to. */
             if (export_state->apk_pick_ready) {
                 export_state->apk_pick_ready = false;
                 player->android_focus = PLAYER_UI_ID_ANDROID_BUILD;
             }
-            if (export_state->state != player->android_shown) {
-                if ((int)player->android_shown >= 0 &&
-                    strcmp(export_state->disc_id, player->android_disc) == 0) {
-                    if (export_state->state == PLAYER_ANDROID_EXPORT_READY) {
-                        player->android_focus = PLAYER_UI_ID_ANDROID_OPEN_FOLDER;
-                    } else if (export_state->state == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
-                        player->android_focus = PLAYER_UI_ID_ANDROID_CHECK_AGAIN;
-                    } else if (export_state->state == PLAYER_ANDROID_EXPORT_FAILED ||
-                               export_state->state == PLAYER_ANDROID_EXPORT_IDLE) {
-                        player->android_focus = PLAYER_UI_ID_ANDROID_BUILD;
-                    }
+            if (shown != player->android_shown) {
+                if ((int)player->android_shown >= 0) {
+                    player->android_focus = player_ui_android_focus_for(model.stage);
                 }
-                player->android_shown = export_state->state;
+                player->android_shown = shown;
             }
             if (player->android_focus != 0u) {
                 nk_ui_focus(player->ui, player->android_focus);
@@ -5807,10 +5796,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                            : build->current_stage_name;
                 model.parts_done = build->parts_completed;
                 model.parts_total = build->parts_total;
-            } else if (build->is_building) {
+            } else if (player_app_android_export_blocked(app, index)) {
                 /* One build at a time: the PC build, or Android's for another game. */
                 model.blocked = NK_UI_STR(REMOVE_ANDROID_BUSY);
             }
+            model.replaces_other_image = player_app_android_export_replaces_other_image(app, index);
             model.folder = export_state->folder;
             model.problem = export_state->failure_message;
             model.log_path = export_state->log_file_path;
@@ -5820,7 +5810,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (action.kind == PLAYER_UI_ACTION_BACK) {
                 /* The NDK screen is shown again only by the next build that needs it. */
                 if (model.stage == PLAYER_UI_ANDROID_NDK_MISSING) {
-                    export_state->state = PLAYER_ANDROID_EXPORT_IDLE;
+                    player_app_android_export_leave_ndk(app);
                 }
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
