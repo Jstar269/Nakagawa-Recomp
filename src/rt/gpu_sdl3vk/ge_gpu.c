@@ -476,8 +476,9 @@ typedef struct Target {
      * may keep palettes in the stride padding of the rows it draws, and targets less than a row
      * apart share their rows (LittleBigPlanet's 128-pixel tiles of one 512-pixel stride, #3758). A
      * write-back writes the box alone (write_guest_fb), so no pixel outside it reaches guest VRAM
-     * from this image. Each one equals guest VRAM, except where the write-back of another target
-     * sharing these rows has changed those bytes since this image was seeded. */
+     * from this image. Each one equals guest VRAM once the held CPU writes are applied: another
+     * target's write-back over these bytes reaches this image as one
+     * (target_write_back_reaches_others, #3972). */
     int draw_x0, draw_y0, draw_x1, draw_y1;
     /* The host twin (s_twin only): a host-only image at the twin's scale that every write to
      * `img` also reaches, drawn with the Enhanced picture options; the presenter shows it.
