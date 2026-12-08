@@ -1326,39 +1326,87 @@ class ElfReaderTests(unittest.TestCase):
         static = self.write("static", synthetic_elf(dynamic=False))
         self.assertEqual(package_notices.parse_elf_dynamic(static), (None, ()))
 
+    # The 64-bit little-endian image of synthetic_elf(soname="libx.so.1", needed=("libc.so.6",)):
+    # e_phentsize at 54, e_phnum at 56, the PT_LOAD header at 64 and the PT_DYNAMIC header at 120
+    # (its p_filesz at 152), the string table "\0libx.so.1\0libc.so.6\0" at 176, and the dynamic
+    # section in the last 80 bytes: DT_NEEDED, DT_SONAME, DT_STRTAB, DT_STRSZ, DT_NULL.
+    _STRTAB = 64 + 2 * 56
+
+    def image(self) -> bytearray:
+        return bytearray(synthetic_elf(soname="libx.so.1", needed=("libc.so.6",)))
+
+    def dynamic_entry(self, image: bytearray, index: int, tag: int, value: int) -> bytearray:
+        struct.pack_into("<qQ", image, len(image) - 80 + 16 * index, tag, value)
+        return image
+
+    def assert_elf_failure(self, data: bytes, code: str, detail: str) -> None:
+        """Each guard is checked by its own detail: a guard that is gone must not pass unseen
+        because a later check happens to catch the same file with another message."""
+        path = self.write("bad.so.1", bytes(data))
+        with self.assertRaisesRegex(PackageRouteError, rf"{code}: .*bad\.so\.1: {re.escape(detail)}") as ctx:
+            package_notices.parse_elf_dynamic(path)
+        self.assertEqual(ctx.exception.code, "PACKAGE_BUILD_FAILED")
+
     def test_a_truncated_file_is_a_named_error(self) -> None:
-        image = synthetic_elf(soname="libx.so.1", needed=("libc.so.6",))
-        for label, size in (("identification", 10), ("header", 40), ("program headers", 80),
-                            ("dynamic section", len(image) - 4)):
+        image = self.image()
+        huge_dynamic = self.image()
+        struct.pack_into("<Q", huge_dynamic, 120 + 32, 0x10000)
+        cases = {
+            "identification": (image[:10], "the identification bytes are cut short"),
+            "header fields": (image[:40], "the ELF header is cut short"),
+            "header": (image[:60], "the ELF header is cut short"),
+            "program headers": (image[:80], "the program-header table extends past the end of the file"),
+            "load segment": (image[:-4], "a PT_LOAD segment extends past the end of the file"),
+            "dynamic segment": (huge_dynamic, "the PT_DYNAMIC segment extends past the end of the file"),
+        }
+        for label, (data, detail) in cases.items():
             with self.subTest(cut=label):
-                path = self.write("cut.so.1", image[:size])
-                with self.assertRaisesRegex(PackageRouteError, r"ELF_TRUNCATED: .*cut\.so\.1") as ctx:
-                    package_notices.parse_elf_dynamic(path)
-                self.assertEqual(ctx.exception.code, "PACKAGE_BUILD_FAILED")
+                self.assert_elf_failure(data, "ELF_TRUNCATED", detail)
 
     def test_a_malformed_file_is_a_named_error(self) -> None:
-        image = bytearray(synthetic_elf(soname="libx.so.1", needed=("libc.so.6",)))
-        cases: dict[str, bytes] = {}
-        bad_class = bytearray(image)
-        bad_class[4] = 7
-        cases["class"] = bytes(bad_class)
-        # DT_STRTAB (the third-from-last entry) pointing below every PT_LOAD.
-        unmapped = bytearray(image)
-        struct.pack_into("<qQ", unmapped, len(image) - 48, 5, 0x10)
-        cases["strtab outside PT_LOAD"] = bytes(unmapped)
-        # DT_NULL overwritten with DT_DEBUG: the section never ends.
-        unterminated = bytearray(image)
-        struct.pack_into("<qQ", unterminated, len(image) - 16, 21, 0)
-        cases["no DT_NULL"] = bytes(unterminated)
-        # A DT_NEEDED offset past DT_STRSZ.
-        outside = bytearray(image)
-        struct.pack_into("<qQ", outside, len(image) - 80, 1, 0x7FFF)
-        cases["name outside the string table"] = bytes(outside)
-        for label, data in cases.items():
+        def patched(offset: int, value: bytes) -> bytearray:
+            image = self.image()
+            image[offset:offset + len(value)] = value
+            return image
+
+        cases = {
+            "magic": (patched(0, b"MZ\x90\x00"), "the file does not start with the ELF magic"),
+            "class": (patched(4, b"\x07"), "unknown ELF class 7"),
+            "data encoding": (patched(5, b"\x03"), "unknown ELF data encoding 3"),
+            "extended numbering": (patched(56, struct.pack("<H", 0xFFFF)),
+                                   "extended program-header numbering is not supported"),
+            "entry size": (patched(54, struct.pack("<H", 8)), "program-header entry size 8 is too small"),
+            # The PT_LOAD header retyped as a second PT_DYNAMIC.
+            "two PT_DYNAMIC": (patched(64, struct.pack("<I", 2)), "the file has more than one PT_DYNAMIC segment"),
+            # DT_NULL overwritten with DT_DEBUG: the section never ends.
+            "no DT_NULL": (self.dynamic_entry(self.image(), 4, 21, 0),
+                           "the dynamic section has no DT_NULL terminator"),
+            "no DT_STRTAB": (self.dynamic_entry(self.image(), 2, 21, 0),
+                             "DT_NEEDED or DT_SONAME is present without DT_STRTAB"),
+            "strtab outside PT_LOAD": (self.dynamic_entry(self.image(), 2, 5, 0x10),
+                                       "DT_STRTAB is not file-backed by a PT_LOAD segment"),
+            "strsz past PT_LOAD": (self.dynamic_entry(self.image(), 3, 10, 0x10000),
+                                   "DT_STRSZ runs past the PT_LOAD segment that holds the string table"),
+            "name outside the string table": (self.dynamic_entry(self.image(), 0, 1, 0x7FFF),
+                                              "a dynamic name lies outside the string table"),
+            # DT_STRSZ one short: libc.so.6 loses its terminating NUL.
+            "name without NUL": (self.dynamic_entry(self.image(), 3, 10, 20), "a dynamic name is not NUL-terminated"),
+            "name not ASCII": (patched(self._STRTAB + 2, b"\xff"), "a dynamic name is not ASCII"),
+            "empty name": (self.dynamic_entry(self.image(), 0, 1, 0), "a dynamic name is empty"),
+        }
+        for label, (data, detail) in cases.items():
             with self.subTest(case=label):
-                path = self.write("bad.so.1", data)
-                with self.assertRaisesRegex(PackageRouteError, r"ELF_MALFORMED: .*bad\.so\.1"):
-                    package_notices.parse_elf_dynamic(path)
+                self.assert_elf_failure(data, "ELF_MALFORMED", detail)
+
+    def test_host_library_patterns_must_be_a_list_of_non_empty_strings(self) -> None:
+        for index, native in enumerate(({}, {"host_library_patterns": "libc"},
+                                        {"host_library_patterns": ["", r"libc\.so\.\d+"]},
+                                        {"host_library_patterns": [1]})):
+            with self.subTest(native=native), \
+                    mock.patch.object(package_notices, "load_component_inventory", return_value={"native": native}):
+                with self.assertRaisesRegex(PackageRouteError, "LICENSE_RECORD_SOURCE_INCOMPLETE: .*host_library_patterns"):
+                    # A path no other call uses, so the cache never answers for it.
+                    package_notices._host_library_patterns_for(f"nk-test-306-host-patterns-{index}")
 
     def test_host_library_patterns_name_the_host_and_not_the_staged_libraries(self) -> None:
         for name in ("libc.so.6", "libm.so.6", "libpthread.so.0", "ld-linux-x86-64.so.2",
@@ -1414,6 +1462,16 @@ class LinuxPackageNoticeTests(unittest.TestCase):
                 self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain)
         self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_RECORD_MISSING")
         self.assertIn("libnkfixture.so.1", str(ctx.exception))
+
+    def test_an_extensionless_file_with_a_soname_is_a_library_not_the_project_executable(self) -> None:
+        """Only an ELF file without DT_SONAME counts as the project's own executable; a shared object
+        without a .so name still needs its licence record."""
+        (self.pkg_dir / "nkfixture").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        with self.assertRaises(PackageRouteError) as ctx:
+            package_notices.generate_package_notices(
+                self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain)
+        self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_RECORD_MISSING")
+        self.assertIn("nkfixture", str(ctx.exception))
 
 
 if __name__ == "__main__":

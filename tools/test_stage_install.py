@@ -757,6 +757,80 @@ class LinuxInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(stage_install.InstallError, r"RUNTIME_LIBRARY_SONAME_MISMATCH: .*'libSDL3_ttf\.so\.1'"):
             stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
 
+    def test_linux_stage_refuses_a_library_that_is_not_elf(self):
+        (self.libs / "libSDL3_ttf.so.0").write_bytes(b"not an ELF file\n")
+        with self.assertRaisesRegex(stage_install.InstallError,
+                                    r"RUNTIME_LIBRARY_NOT_ELF: libSDL3_ttf\.so\.0 resolved to .*libSDL3_ttf\.so\.0"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_linux_stage_names_a_root_it_cannot_resolve_and_a_missing_override(self):
+        (self.libs / "libSDL3_ttf.so.0").unlink()
+        with self.assertRaisesRegex(stage_install.InstallError,
+                                    r"RUNTIME_LIBRARY_UNRESOLVED: libSDL3_ttf\.so\.0 could not be resolved; "
+                                    r"set SDL3_TTF_SO to the exact file"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(self.root / "absent" / "libSDL3.so.0")}):
+            with self.assertRaisesRegex(stage_install.InstallError,
+                                        r"RUNTIME_LIBRARY_UNRESOLVED: libSDL3\.so\.0 override SDL3_SO=.* does not "
+                                        r"name an existing file"):
+                stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_restaging_replaces_a_stale_copy_and_a_link_and_refuses_a_folder(self):
+        """A bin/ staged before: a copy with other bytes is replaced, a link is replaced by a regular file
+        without writing through it, and a folder under a library's name is a named collision."""
+        target = self.root / "bin"
+
+        def stage():
+            return stage_runtime_dlls.stage_linux_runtime_libraries(target, search_dirs=[self.libs], notices=False)
+
+        self.assertEqual(stage(), ["libSDL3.so.0", "libSDL3_ttf.so.0"])
+        (target / "libSDL3.so.0").write_bytes(b"stale")
+        stage()
+        self.assertEqual((target / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+
+        decoy = self.root / "decoy.so"
+        decoy.write_bytes(b"decoy")
+        (target / "libSDL3.so.0").unlink()
+        if _symlink_or_copy(decoy, target / "libSDL3.so.0"):
+            stage()
+            self.assertFalse((target / "libSDL3.so.0").is_symlink())
+            self.assertEqual((target / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+            self.assertEqual(decoy.read_bytes(), b"decoy")
+        (target / "libSDL3.so.0").unlink()
+        (target / "libSDL3.so.0").mkdir()
+        with self.assertRaisesRegex(stage_runtime_dlls.StagingCollisionError,
+                                    r"libSDL3\.so\.0 staging collision: libSDL3\.so\.0 is a directory"):
+            stage()
+
+    def test_the_manifest_records_each_elf_file_by_its_own_kind(self):
+        """Verification checks an ELF entry's recorded kind against the file's DT_SONAME, refuses a kind no
+        binary has, and a damaged ELF file is a named manifest error."""
+        bin_dir = self.root / "install" / "bin"
+        stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        manifest_path = bin_dir / stage_runtime_dlls.RUNTIME_MANIFEST_NAME
+        original = manifest_path.read_bytes()
+        for kind, message in (
+                ("runtime-library", r"RUNTIME_MANIFEST_INVALID: nakagawa_player is recorded as runtime-library "
+                                    r"but the file is executable"),
+                ("plugin", r"RUNTIME_MANIFEST_INVALID: .*entry 'nakagawa_player' is not a plain \.exe, \.dll or "
+                           r"ELF name of its recorded kind")):
+            with self.subTest(kind=kind):
+                manifest = json.loads(original)
+                next(e for e in manifest["files"] if e["path"] == "nakagawa_player")["kind"] = kind
+                manifest_path.write_bytes(stage_runtime_dlls._manifest_bytes(manifest))
+                with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, message):
+                    stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        manifest_path.write_bytes(original)
+        stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+
+        broken = self.root / "broken"
+        broken.mkdir()
+        shutil.copyfile(self.player, broken / "nakagawa_player")
+        (broken / "libbroken.so.1").write_bytes(synthetic_elf(soname="libbroken.so.1")[:100])
+        with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError,
+                                    r"RUNTIME_FILE_UNREADABLE: libbroken\.so\.1: .*ELF_TRUNCATED"):
+            stage_runtime_dlls.build_runtime_manifest(broken, imports_of=lambda path: [])
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "an ELF loader runs only on Linux")
     def test_the_staged_player_starts_with_only_its_origin(self):
         """Compile a library with the libSDL3.so.0 soname and an executable whose run path is $ORIGIN, stage
