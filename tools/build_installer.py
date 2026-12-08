@@ -36,6 +36,8 @@ ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import build_profile  # noqa: E402
+
 LOCK_PATH = ROOT / "assets" / "upstream" / "innosetup.lock.json"
 SCRIPT_PATH = ROOT / "assets" / "installer" / "nakagawa.iss"
 ICON_PATH = ROOT / "assets" / "brand" / "nakagawa.ico"
@@ -224,10 +226,29 @@ def resolve_epoch(explicit: int | None, environ: Mapping[str, str] | None = None
     return int(value)
 
 
+def identity_defines() -> dict[str, str]:
+    """The installer script's identity (#3395): it names none of its own, so a renamed build's
+    Setup has its own name, shortcuts, AppId and data folder. A bad NK_APP_NAME or NK_APP_ID
+    is refused by name."""
+    try:
+        identity = build_profile.app_identity_from_env()
+    except build_profile.AppIdentityError as exc:
+        raise InstallerError(str(exc)) from exc
+    return {
+        "AppName": identity.name,
+        "AppUserModelID": identity.user_model_id,
+        "AppIdGuid": identity.installer_guid,
+        "DataFolder": identity.data_folder,
+        # What the messages call the program: "Nakagawa" in a default build, as they always did.
+        "OtherCopyName": build_profile.app_prose_name(identity),
+    }
+
+
 def compiler_command(iscc: Path, package_dir: Path, version: str, out_dir: Path, epoch: int,
                      extra_defines: dict[str, str] | None = None) -> list[str]:
     touch_date, touch_time = touch_for_epoch(epoch)
-    extra = [f"/D{name}={value}" for name, value in sorted((extra_defines or {}).items())]
+    defines = {**identity_defines(), **(extra_defines or {})}
+    extra = [f"/D{name}={value}" for name, value in sorted(defines.items())]
     return [
         str(iscc), "/Q",
         f"/O{out_dir}", f"/F{installer_name(version).removesuffix('.exe')}",
