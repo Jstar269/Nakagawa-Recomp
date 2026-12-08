@@ -1911,6 +1911,9 @@ def _cache_codegen_options(
     options.update(enhancement)
     # Named only for the LLVM IR backend (#330), so C-backend keys are unchanged.
     options.update(package_cache.llvm_backend_options(os.environ, repository_root=ROOT))
+    # Named only when the build translates code captures (#4010): the package's cache metadata,
+    # build-report.json included, then says how many.
+    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
     return options
 
 

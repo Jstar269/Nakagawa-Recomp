@@ -2410,6 +2410,8 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     options.update(enhancement)
     # Mirrors the planner: the LLVM IR backend (#330) names its sources and toolchain.
     options.update(package_cache.llvm_backend_options(environment, repository_root=ROOT))
+    # Mirrors the planner: how many code captures the build translates (#4010).
+    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
     return options
 
 
@@ -4693,6 +4695,37 @@ def _run_package_stages(st: Any) -> int:
     _package_preflight(st)
     _package_extract(st)
     _package_identity(st)
+    with _code_captures_in_codegen_args(_package_code_captures(st)):
+        return _run_package_build_stages(st)
+
+
+def _package_code_captures(st: Any) -> list[Path]:
+    """The recorded code captures this build translates (#4010).
+
+    The player's launcher has the runtime record each call into code the game installed at run
+    time (#1933); the build translates the title's captures the same way ``bringup`` does
+    (title_code_captures), so a rebuild takes a call the last run stopped at. ``bringup`` hands
+    over the set its round checked (``code_captures``); every other build reads the title's
+    folder itself. A title with none builds exactly as before."""
+    given = getattr(st.args, "code_captures", None)
+    if given is not None:
+        captures = list(given)
+    else:
+        import title_codegen_plan
+        try:
+            captures = title_code_captures(st.user_root, st.disc_id)
+        except title_codegen_plan.PackageRouteError as exc:
+            raise PackageBuildError(f"{exc.code}: {exc}") from exc
+    if captures:
+        st.reporter.log(
+            f"CODE_CAPTURES: translating {len(captures)} recorded code capture(s) of "
+            f"{st.disc_id} (#1933)"
+        )
+    return captures
+
+
+def _run_package_build_stages(st: Any) -> int:
+    """The stages from the cache check on, with the build's codegen arguments in place."""
     rc: int | None = _package_cache_check(st)
     if rc is not None:
         return rc
@@ -6757,6 +6790,8 @@ class _Bringup:
     unsupported_imports: Any = None
     user_root: Any = None
     work_dir: Any = None
+    # The round's checked captures (title_code_captures), handed to its package build.
+    code_captures: Any = None
 
 
 def _bringup_open(st):
@@ -7291,6 +7326,7 @@ def _bringup_package(st):
         instruction_trace=bool(getattr(args, "instruction_trace", False)),
         log_file=work_dir / "bringup-build.log",
         aot_stage_dir=codegen_dir,
+        code_captures=st.code_captures,
     )
     stdout_capture = io.StringIO()
     stderr_capture = io.StringIO()
@@ -7662,7 +7698,8 @@ def bringup_capture_dir(user_root: Path, disc_id: str) -> Path:
 
     The player's launcher names the same folder to the runtime as SR_CODE_CAPTURE
     (src/core/nk_launch.c launch_code_capture_dir), so a capture a player run wrote is
-    translated by the title's next bring-up. It is removed with the title's build cache.
+    translated by the title's next package build (BUILD PACKAGE, REBUILD PACKAGE, or a
+    bring-up; title_code_captures). It is removed with the title's build cache.
     """
     return user_root / "cache" / "bringup" / disc_id.upper() / "captures"
 
@@ -7713,8 +7750,50 @@ def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
     return result
 
 
+CODE_CAPTURE_INVALID = "PACKAGE_CODE_CAPTURE_INVALID"
+
+
+def title_code_captures(user_root: Path, disc_id: str) -> list[Path]:
+    """The title's recorded code captures (#1933) a package build translates, checked and in a
+    fixed order: the one rule the player's BUILD PACKAGE and ``bringup`` share (#4010).
+
+    The captures are the complete ``code_capture_*.nkcap`` files in the title's capture folder
+    (bringup_capture_dir), sorted by name. Each must parse as a capture (tools/code_capture.py)
+    and carry the name the runtime gives those bytes, ``code_capture_<target>_<FNV-1a 64 of the
+    bytes>.nkcap``. The build names each file in its codegen arguments, which the package cache
+    key holds, so the name has to stand for the content: then a new capture changes the key and
+    an unchanged set reuses the cached package. A damaged file, or one whose name does not match
+    its content, is refused by name (PACKAGE_CODE_CAPTURE_INVALID) and nothing is built; it is
+    never skipped. The returned paths are named so the Make recipes can carry them
+    (_bringup_make_safe_captures). Raises title_codegen_plan.PackageRouteError."""
+    import code_capture
+    import title_codegen_plan
+
+    folder = bringup_capture_dir(user_root, disc_id)
+    captures = _bringup_captures(folder)
+    for path in captures:
+        try:
+            (parsed,) = code_capture.read_captures([path])
+        except code_capture.CaptureError as exc:
+            reason = str(exc).removeprefix(f"{path.name}: ")
+            raise title_codegen_plan.PackageRouteError(
+                CODE_CAPTURE_INVALID,
+                f"recorded code capture {path.name} is damaged ({reason}); remove it from "
+                f"{folder} and build again",
+            ) from exc
+        expected = code_capture.capture_file_name(parsed)
+        if path.name != expected:
+            raise title_codegen_plan.PackageRouteError(
+                CODE_CAPTURE_INVALID,
+                f"recorded code capture {path.name} does not hold the bytes its name records "
+                f"(its contents would be named {expected}); remove it from {folder} and build "
+                "again",
+            )
+    return _bringup_make_safe_captures(captures)
+
+
 @contextlib.contextmanager
-def _bringup_codegen_captures(captures: list[Path]):
+def _code_captures_in_codegen_args(captures: list[Path]):
     """Translate ``captures`` in the package build: each one is a ``--code-capture`` codegen
     option in CODEGEN_USER_ARGS, the codegen argument route every package build reads and its
     cache key names. Each file is named, not the folder, so the key changes with the set of
@@ -7782,24 +7861,25 @@ def _bringup_capture_rounds(st: Any) -> int:
     round_number = 0
     while True:
         round_number += 1
-        translated = _bringup_captures(folder)
         if round_number > 1:
             st.report = copy.deepcopy(analyzed_report)
-        if rounds or translated:
+        if rounds or _bringup_captures(folder):
             st.report["code_capture"] = {"round_limit": limit, "stop": "NONE", "rounds": rounds}
         st.launch_output = None
         try:
-            named_captures = _bringup_make_safe_captures(translated)
+            translated = title_code_captures(st.user_root, st.metadata.disc_id)
         except title_codegen_plan.PackageRouteError as exc:
-            # PACKAGE_UNSUPPORTED_PATH: the build would word-split the capture path, so this
-            # round's codegen cannot translate it.
+            # PACKAGE_UNSUPPORTED_PATH: the build would word-split the capture path;
+            # PACKAGE_CODE_CAPTURE_INVALID: a capture is damaged or misnamed. Either way this
+            # round's codegen cannot translate the folder.
             print(f"{exc.code}: {exc}", file=sys.stderr)
             st.fail_stage(st.report, "codegen", "CODEGEN_FAILED", [308], 0)
             return _bringup_finish(st)
-        with _bringup_codegen_captures(named_captures):
-            rc: int | None = _bringup_codegen(st)
-            if rc is None:
-                rc = _bringup_package(st)
+        # The package build puts them in its codegen arguments (_run_package_stages).
+        st.code_captures = translated
+        rc: int | None = _bringup_codegen(st)
+        if rc is None:
+            rc = _bringup_package(st)
         if rc is not None:
             return rc
         rc = _bringup_launch(st)

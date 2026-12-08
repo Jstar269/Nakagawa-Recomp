@@ -5359,12 +5359,23 @@ class TestSanitizedBringup(unittest.TestCase):
         )
 
 
+def _synthetic_capture(target: int) -> tuple[str, bytes]:
+    """A synthetic code capture at ``target`` (made-up words, no game bytes) and the name the
+    runtime gives those bytes, which the build's capture check requires (#4010)."""
+    import code_capture
+
+    capture = code_capture.Capture(load=target, target=target, pc=target, ra=0,
+                                   data=(0x03E00008).to_bytes(4, "little") + bytes(4))
+    return code_capture.capture_file_name(capture), code_capture.capture_bytes(capture)
+
+
 class TestBringupCaptureRounds(unittest.TestCase):
     """The bring-up's code-capture rounds (#1933), on synthetic captures with the package build
     and the launch faked: no game, PSP or network."""
 
-    CAPTURE_A = "code_capture_08a10000_0123456789abcdef.nkcap"
-    CAPTURE_B = "code_capture_08a20000_fedcba9876543210.nkcap"
+    CAPTURE_A, CAPTURE_A_BYTES = _synthetic_capture(0x08A10000)
+    CAPTURE_B, CAPTURE_B_BYTES = _synthetic_capture(0x08A20000)
+    CAPTURE_BYTES = {CAPTURE_A: CAPTURE_A_BYTES, CAPTURE_B: CAPTURE_B_BYTES}
 
     setUp = TestSanitizedBringup.setUp
 
@@ -5388,7 +5399,9 @@ class TestBringupCaptureRounds(unittest.TestCase):
         pending = list(launches)
 
         def fake_package_build(build_args, stage_observer=None):
-            self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
+            # The package build names the round's captures in its codegen arguments.
+            with nk_cli._code_captures_in_codegen_args(build_args.code_captures):
+                self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
             stage_observer("codegen", "START", 0)
             stage_observer("codegen", "PASS", 3)
             build_args.aot_stage_result = {"status": "REUSED", "reason": "NONE"}
@@ -5432,7 +5445,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
                 ))
             verb, name = step
             if verb != "names":
-                (Path(env["SR_CODE_CAPTURE"]) / name).write_bytes(b"NKCODE01" + bytes(28))
+                (Path(env["SR_CODE_CAPTURE"]) / name).write_bytes(self.CAPTURE_BYTES[name])
             target = name.split("_")[2]
             return FakeProcess(1, (
                 f"DISPATCH_STOP reason=target-not-executable target=0x{target}\n"
@@ -5578,6 +5591,22 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
         self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
         self.assertIn("PACKAGE_UNSUPPORTED_PATH: code-capture folder", self.printed)
+
+    def test_a_damaged_capture_is_a_named_codegen_failure_not_a_build(self):
+        """Bring-up checks its captures with the player's build rule (#4010): a file that does
+        not hold the bytes its name records is refused by name before any build."""
+        case_root = self.root / "damaged-case"
+        capture_dir = case_root / "work" / "user-data" / "cache" / "bringup" / "ULUS99998" / "captures"
+        capture_dir.mkdir(parents=True)
+        (capture_dir / self.CAPTURE_A).write_bytes(self.CAPTURE_B_BYTES)
+        status, report = self._run([], case_root=case_root)
+        self.assertEqual(status, 1)
+        self.assertEqual(self.build_user_args, [], "no build ran")
+        self.assertEqual(self.launch_envs, [])
+        self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
+        self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: recorded code capture {self.CAPTURE_A} does "
+                      "not hold the bytes its name records", self.printed)
 
     def test_the_round_limit_option_is_checked(self):
         self.assertEqual(nk_cli._capture_rounds_argument("3"), 3)

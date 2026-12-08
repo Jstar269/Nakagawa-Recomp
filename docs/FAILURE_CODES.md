@@ -191,6 +191,7 @@ The **Where** column of each table names the places a code can appear:
 | `PACKAGE_BUILD_INCOMPLETE` | route | The build finished without every file the package needs. |
 | `PACKAGE_BUILD_IN_PROGRESS` | player | A package build is already running. |
 | `PACKAGE_BUILD_REFUSED` | player | The build's preflight refused to start it. |
+| `PACKAGE_CODE_CAPTURE_INVALID` | route | A code capture a run recorded for the title (#1933) is damaged, or its name does not match its bytes, so the build refuses it rather than build without it. The message names the file and its folder: remove it and build again. |
 | `PACKAGE_DISK_FULL` | player | The disk filled up during the build. |
 | `PACKAGE_INPUT_CHANGED` | route | An input changed while the package was being built. |
 | `PACKAGE_INPUT_MISSING` | route | An input file the package needs is missing. |

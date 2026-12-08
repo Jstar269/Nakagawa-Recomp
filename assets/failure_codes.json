@@ -750,6 +750,12 @@
         "player"
       ]
     },
+    "PACKAGE_CODE_CAPTURE_INVALID": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
