@@ -11,6 +11,7 @@ as a test failure rather than accepted as a kill.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -198,24 +199,25 @@ def _build_and_run_stack_census(
         )
         # The harness status is selected per test case through a compile-time define.
         exe = work / "stack_census_harness.exe"
-        compile_result = subprocess.run(
+        compile_result = _compile_and_link(
             [
-                CC, "-std=c11", "-O0", "-fno-strict-aliasing",
+                "-std=c11", "-O0", "-fno-strict-aliasing",
                 "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                 "-DSR_STACK_CENSUS_ENABLED",
                 f"-DSR_STACK_CENSUS_EXPECTED_STATUS={expected_status}",
                 "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-                str(harness), str(generated), str(work / "census_0.c"),
-                str(GUEST_INTERP), str(PERF),
-                str(ROOT / "src" / "rt" / "sr_coro.c"),
-                str(ROOT / "src" / "rt" / "cpu_lle.c"),
-                str(ROOT / "src" / "rt" / "domain_mode.c"),
-                str(ROOT / "src" / "rt" / "stale_code.c"),
-                str(ROOT / "src" / "rt" / "title_config.c"),
-                str(ROOT / "src" / "rt" / "vfpu_tables.c"),
-                "-lm", "-o", str(exe),
             ],
-            cwd=ROOT, capture_output=True, text=True,
+            [
+                harness, generated, work / "census_0.c",
+                GUEST_INTERP, PERF,
+                ROOT / "src" / "rt" / "sr_coro.c",
+                ROOT / "src" / "rt" / "cpu_lle.c",
+                ROOT / "src" / "rt" / "domain_mode.c",
+                ROOT / "src" / "rt" / "stale_code.c",
+                ROOT / "src" / "rt" / "title_config.c",
+                ROOT / "src" / "rt" / "vfpu_tables.c",
+            ],
+            exe, work,
         )
         if compile_result.returncode != 0:
             return compile_result.returncode, compile_result.stderr + compile_result.stdout, 1, ""
@@ -1671,6 +1673,91 @@ def _mutated_copy(source: Path, work: Path, mutation: tuple[str, str] | None) ->
     return copy
 
 
+#: The runtime units every build in this module links beside its harness and generated code.
+#: An unmutated one is compiled once per run and flag set and linked as an object (#3932); a
+#: mutated scratch copy (``_mutated_copy``) is never one of these paths, so it is compiled by
+#: the build that mutated it.
+_RUNTIME_UNITS = frozenset({
+    GUEST_INTERP, PERF, SR_CORO,
+    ROOT / "src" / "rt" / "cpu_lle.c",
+    ROOT / "src" / "rt" / "domain_mode.c",
+    ROOT / "src" / "rt" / "stale_code.c",
+    ROOT / "src" / "rt" / "title_config.c",
+    ROOT / "src" / "rt" / "vfpu_tables.c",
+})
+#: The one file of a build's scratch folder an unmutated runtime unit reads: title_config.c's
+#: generated ``sr_title_config.h``. A shared object is keyed on its bytes.
+_WORK_HEADER = "sr_title_config.h"
+#: Every compiler command line this module runs, in order (read by the tests below).
+_GCC_COMMANDS: list[list[str]] = []
+
+
+class _SharedObjects:
+    """Objects of the unmutated runtime units, in one scratch folder outside the checkout.
+
+    An object is compiled with the build's own flags, word for word, with the build's scratch
+    folder replaced by a folder holding the same ``sr_title_config.h`` bytes, plus ``-c`` and
+    ``-o``. It is keyed on those flags, the unit's path and bytes, and that header's bytes, so a
+    build reuses an object only when it would have compiled the same unit from the same input
+    the same way. The folder is removed at the end of the module (``tearDownModule``).
+    """
+
+    def __init__(self) -> None:
+        self._folder: scratch_dir.TemporaryDirectory | None = None
+        self._objects: dict[tuple[object, ...], Path] = {}
+
+    def cleanup(self) -> None:
+        if self._folder is not None:
+            self._folder.cleanup()
+        self._folder = None
+        self._objects.clear()
+
+    def object_for(self, unit: Path, flags: list[str], work: Path) -> Path | None:
+        """The object of *unit* built with *flags* (which name *work*), or None to compile it."""
+        if unit not in _RUNTIME_UNITS:
+            return None
+        header = (work / _WORK_HEADER).read_bytes()
+        source = unit.read_bytes()
+        keyed = tuple("<work>" if flag == str(work) else flag for flag in flags)
+        key = (unit, keyed, hashlib.sha256(source).hexdigest(), hashlib.sha256(header).hexdigest())
+        found = self._objects.get(key)
+        if found is not None:
+            return found
+        if self._folder is None:
+            self._folder = scratch_dir.TemporaryDirectory(prefix="dispatch_call_boundary_objects_")
+        folder = Path(self._folder.name) / f"set{len(self._objects)}"
+        folder.mkdir()
+        (folder / _WORK_HEADER).write_bytes(header)
+        obj = folder / (unit.stem + ".o")
+        shared_flags = [str(folder) if flag == "<work>" else flag for flag in keyed]
+        result = _gcc([CC or "gcc", *shared_flags, "-c", str(unit), "-o", str(obj)])
+        if result.returncode != 0 or not obj.is_file():
+            return None   # the build compiles the unit itself and reports the compiler's error
+        self._objects[key] = obj
+        return obj
+
+
+_SHARED_OBJECTS = _SharedObjects()
+
+
+def tearDownModule() -> None:  # noqa: N802 -- unittest's hook name
+    _SHARED_OBJECTS.cleanup()
+
+
+def _gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+    _GCC_COMMANDS.append(list(command))
+    return subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+
+
+def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Path
+                      ) -> subprocess.CompletedProcess[str]:
+    """``CC flags inputs -lm -o exe``, as one call, with each unmutated runtime unit in *inputs*
+    replaced in place by its shared object. Everything else (the harness, the generated code, a
+    mutated copy) is compiled here exactly as before."""
+    linked = [_SHARED_OBJECTS.object_for(path, flags, work) or path for path in inputs]
+    return _gcc([CC or "gcc", *flags, *(str(path) for path in linked), "-lm", "-o", str(exe)])
+
+
 def _build_depth_probe(
     words: tuple[int, ...], work: Path, *, codegen_args: tuple[str, ...] = (),
     mutate: dict[str, tuple[str, str]] | None = None, vector: int | None = None,
@@ -1754,25 +1841,26 @@ def _build_depth_probe(
     guest_interp = _mutated_copy(GUEST_INTERP, work, mutate.get("guest_interp.c"))
     sr_coro = _mutated_copy(SR_CORO, work, mutate.get("sr_coro.c"))
     exe = work / "depth_probe.exe"
-    compile_result = subprocess.run(
+    compile_result = _compile_and_link(
         [
-            CC, "-std=c11", "-O0", "-fno-strict-aliasing",
+            "-std=c11", "-O0", "-fno-strict-aliasing",
             "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
             *(("-DSR_STACK_CENSUS_ENABLED",) if "--stack-census" in codegen_args else ()),
             *((f"-DPROBE_VECTOR=0x{vector:08x}u",) if vector is not None else ()),
             "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-            str(harness), str(generated), str(work / "probe_0.c"),
-            *(str(path) for path in sorted(work.glob("nk_lib_*.c"))),
-            str(guest_interp), str(PERF),
-            str(sr_coro),
-            str(ROOT / "src" / "rt" / "cpu_lle.c"),
-            str(ROOT / "src" / "rt" / "domain_mode.c"),
-            str(ROOT / "src" / "rt" / "stale_code.c"),
-            str(ROOT / "src" / "rt" / "title_config.c"),
-            str(ROOT / "src" / "rt" / "vfpu_tables.c"),
-            "-lm", "-o", str(exe),
         ],
-        cwd=ROOT, capture_output=True, text=True,
+        [
+            harness, generated, work / "probe_0.c",
+            *sorted(work.glob("nk_lib_*.c")),
+            guest_interp, PERF,
+            sr_coro,
+            ROOT / "src" / "rt" / "cpu_lle.c",
+            ROOT / "src" / "rt" / "domain_mode.c",
+            ROOT / "src" / "rt" / "stale_code.c",
+            ROOT / "src" / "rt" / "title_config.c",
+            ROOT / "src" / "rt" / "vfpu_tables.c",
+        ],
+        exe, work,
     )
     if compile_result.returncode != 0:
         return None, compile_result.stderr + compile_result.stdout
@@ -1827,22 +1915,23 @@ def _build_and_run(mutated_recomp: str | None = None,
             return config.returncode, config.stderr + config.stdout, 1, ""
 
         exe = work / "dispatch_isolation_selftest.exe"
-        compile_result = subprocess.run(
+        compile_result = _compile_and_link(
             [
-                CC, "-std=c11", "-O0", "-fno-strict-aliasing",
+                "-std=c11", "-O0", "-fno-strict-aliasing",
                 "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                 "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-                 str(work / "dispatch_isolation_selftest.c"), str(interp_path),
-                 str(ROOT / "src" / "rt" / "sr_coro.c"),
-                 str(PERF),
-                 str(ROOT / "src" / "rt" / "cpu_lle.c"),
-                str(ROOT / "src" / "rt" / "domain_mode.c"),
-                str(ROOT / "src" / "rt" / "stale_code.c"),
-                str(ROOT / "src" / "rt" / "title_config.c"),
-                str(ROOT / "src" / "rt" / "vfpu_tables.c"),
-                "-lm", "-o", str(exe),
             ],
-            cwd=ROOT, capture_output=True, text=True,
+            [
+                work / "dispatch_isolation_selftest.c", interp_path,
+                ROOT / "src" / "rt" / "sr_coro.c",
+                PERF,
+                ROOT / "src" / "rt" / "cpu_lle.c",
+                ROOT / "src" / "rt" / "domain_mode.c",
+                ROOT / "src" / "rt" / "stale_code.c",
+                ROOT / "src" / "rt" / "title_config.c",
+                ROOT / "src" / "rt" / "vfpu_tables.c",
+            ],
+            exe, work,
         )
         if compile_result.returncode != 0:
             return compile_result.returncode, compile_result.stderr + compile_result.stdout, 1, ""
@@ -3959,6 +4048,140 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 or "AOT_RETURN_TARGET_MISMATCH" in r[0][1]
             ),
         )
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the shared runtime objects")
+class SharedRuntimeObjectTests(unittest.TestCase):
+    """#3932: the unmutated runtime units are compiled once per run and linked as objects. A
+    build must still compile every unit it mutates from its mutated copy, and each shared
+    object must be the one the build's own one-call compile would have produced."""
+
+    _MARK = '#include "guest_interp.h"'
+
+    def setUp(self) -> None:
+        # A fresh set of shared objects and a fresh command record for each test.
+        self.objects = _SharedObjects()
+        self.addCleanup(self.objects.cleanup)
+        patcher = mock.patch(f"{__name__}._SHARED_OBJECTS", self.objects)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        _GCC_COMMANDS.clear()
+
+    def build(self, work: Path, **kwargs: object) -> tuple[list[str], list[list[str]]]:
+        """The build's link command and the shared-object compiles it caused."""
+        start = len(_GCC_COMMANDS)
+        exe, output = _build_depth_probe(_linked_recursion(), work, **kwargs)  # type: ignore[arg-type]
+        self.assertIsNotNone(exe, output)
+        commands = _GCC_COMMANDS[start:]
+        return commands[-1], [command for command in commands[:-1] if "-c" in command]
+
+    def test_a_mutated_unit_is_compiled_from_its_mutated_copy(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            self.build(work)    # caches every unmutated unit, guest_interp.c included
+            mutated_dir = work / "mutated"
+            mutated_dir.mkdir()
+            link, objects = self.build(mutated_dir, mutate={
+                "guest_interp.c": (self._MARK, self._MARK + "\n/* #3932 mutated copy */"),
+            })
+            copy = str(mutated_dir / "guest_interp.c")
+            self.assertIn(copy, link, "the mutated copy was not compiled by the build that mutated it")
+            self.assertFalse([arg for arg in link if arg.endswith("guest_interp.o")],
+                             "a shared object stood in for the mutated guest_interp.c")
+            self.assertEqual(objects, [], "the second build compiled shared objects again")
+            for unit in _RUNTIME_UNITS - {GUEST_INTERP}:
+                self.assertNotIn(str(unit), link)
+                self.assertEqual(len([arg for arg in link if arg.endswith(f"{unit.stem}.o")]), 1, unit.name)
+
+    def test_each_shared_object_is_compiled_with_the_builds_own_flags(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            link, objects = self.build(work, codegen_args=("--stack-census",))
+            self.assertEqual(len(objects), len(_RUNTIME_UNITS))
+            compiled = set()
+            for command in objects:
+                self.assertEqual(command[-4:-2][0], "-c")
+                unit, obj = Path(command[-3]), Path(command[-1])
+                compiled.add(unit)
+                shared_flags = command[1:-4]
+                self.assertEqual(command[0], link[0])
+                build_flags = link[1:1 + len(shared_flags)]
+                self.assertEqual(len(shared_flags), len(build_flags))
+                for ours, theirs in zip(shared_flags, build_flags, strict=True):
+                    if theirs == str(work):
+                        # Only the scratch folder differs, and it holds the same generated header.
+                        self.assertEqual(Path(ours), obj.parent)
+                        self.assertEqual((obj.parent / _WORK_HEADER).read_bytes(),
+                                         (work / _WORK_HEADER).read_bytes())
+                    else:
+                        self.assertEqual(ours, theirs)
+                self.assertIn("-DSR_STACK_CENSUS_ENABLED", shared_flags)
+                self.assertIn(str(obj), link)
+            self.assertEqual(compiled, set(_RUNTIME_UNITS))
+            # The link keeps today's input order, each unit in its own place.
+            order = [Path(arg).stem for arg in link if arg.endswith((".c", ".o"))]
+            self.assertEqual(order[-8:], ["guest_interp", "perf", "sr_coro", "cpu_lle", "domain_mode",
+                                          "stale_code", "title_config", "vfpu_tables"])
+
+    def test_the_units_read_only_the_generated_header_from_the_build_folder(self) -> None:
+        """A shared object is keyed on sr_title_config.h alone; any other per-build input it
+        read (a generated or mutated file) would make it stale for the next build."""
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            link, _objects = self.build(work)
+            flags = [arg for arg in link[1:] if not arg.endswith((".c", ".o"))][:-3]
+            self.assertIn(str(work), flags)
+            seen: set[str] = set()
+            for unit in sorted(_RUNTIME_UNITS):
+                deps = subprocess.run([link[0], *flags, "-MM", str(unit)], cwd=ROOT,
+                                      capture_output=True, text=True)
+                self.assertEqual(deps.returncode, 0, deps.stderr)
+                inside = {Path(word).name for word in deps.stdout.replace("\\\n", " ").split()
+                          if word.startswith(str(work)) or word.startswith(work.as_posix())}
+                self.assertLessEqual(inside, {_WORK_HEADER}, f"{unit.name} reads {inside}")
+                seen |= inside
+            # The scan does see the build folder: title_config.c reads its generated header there.
+            self.assertEqual(seen, {_WORK_HEADER})
+
+    def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
+        def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+            Path(command[-1]).write_bytes(b"object")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
+            work = Path(tmp)
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            flags = ["-O0", "-I", str(work)]
+            first = self.objects.object_for(PERF, flags, work)
+            self.assertIsNotNone(first)
+            self.assertEqual(self.objects.object_for(PERF, list(flags), work), first)
+            other_work = work / "other"
+            other_work.mkdir()
+            (other_work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            self.assertEqual(self.objects.object_for(PERF, ["-O0", "-I", str(other_work)], other_work), first,
+                             "the scratch folder's own path must not split the cache")
+            self.assertEqual(gcc.call_count, 1)
+            self.assertNotEqual(self.objects.object_for(PERF, ["-O0", "-DX", "-I", str(work)], work), first)
+            (work / _WORK_HEADER).write_text("#define A 2\n", encoding="utf-8")
+            self.assertNotEqual(self.objects.object_for(PERF, flags, work), first)
+            copy = work / PERF.name
+            copy.write_bytes(PERF.read_bytes())
+            self.assertIsNone(self.objects.object_for(copy, flags, work),
+                              "a scratch copy is never served from the shared objects")
+            self.assertEqual(gcc.call_count, 3)
+
+    def test_the_objects_live_outside_the_checkout_and_are_removed(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp)
+            link, _objects = self.build(work)
+            shared = [Path(arg) for arg in link if arg.endswith(".o")]
+            self.assertTrue(shared)
+            for obj in shared:
+                self.assertFalse(obj.resolve().is_relative_to(ROOT.resolve()), obj)
+                self.assertFalse(obj.resolve().is_relative_to(work.resolve()), obj)
+            self.objects.cleanup()
+            self.assertFalse(any(obj.exists() for obj in shared))
 
 
 if __name__ == "__main__":
