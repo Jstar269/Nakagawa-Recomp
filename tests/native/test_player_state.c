@@ -8621,6 +8621,120 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
 #endif
 }
 
+/* #3749: BUILD PACKAGE on a Windows release install (bin/ beside source/tools/nk_cli.py) with
+ * no prereqs/ bundle and no Python of its own offers the pinned download, and starts no Python
+ * from outside the install, not even to ask its version, though one stands ready on PYTHON and
+ * PATH. The build view hands the lookup its install root (package_builder_find_python_in_root);
+ * without it the developer search would start the outside one. */
+static void test_release_install_build_starts_no_outside_python(const char *self_executable) {
+#if defined(_WIN32) || defined(_WIN64)
+    char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH + 32];
+    char release[NK_MAX_PATH + 48];
+    char install_root[NK_MAX_PATH + 64];
+    char outside[NK_MAX_PATH + 48];
+    char outside_python[NK_MAX_PATH + 64];
+    char user_root[NK_MAX_PATH + 48];
+    char iso_path[NK_MAX_PATH + 48];
+    char starts[NK_MAX_PATH + 48];
+    char prereqs[NK_MAX_PATH + 64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
+    size_t root_len = strlen(root);
+    snprintf(root + root_len, sizeof(root) - root_len, "%crelease-own-python", sep);
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(release, sizeof(release), "%s%crelease", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%cbin", release, sep);
+    snprintf(prereqs, sizeof(prereqs), "%s%cprereqs", release, sep);
+    snprintf(outside, sizeof(outside), "%s%coutside", root, sep);
+    snprintf(outside_python, sizeof(outside_python), "%s%cpython.exe", outside, sep);
+    snprintf(user_root, sizeof(user_root), "%s%cuser", root, sep);
+    snprintf(iso_path, sizeof(iso_path), "%s%crelease.iso", root, sep);
+    snprintf(starts, sizeof(starts), "%s%cstarts.txt", root, sep);
+    assert(nk_platform_mkdir_p(install_root));
+    assert(nk_platform_mkdir_p(outside));
+    assert(nk_platform_mkdir_p(user_root));
+    write_bundle_state_file(release, "source/tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(release, "source/assets/prereq_manifest.json",
+        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
+        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
+        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+    /* A runnable 3.15 outside the install: this test binary answers the version probe. */
+    copy_executable_file(self_executable, outside_python);
+    assert(!nk_platform_dir_exists(prereqs));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    app->game_count = 1;
+    app->selected_game_index = 0;
+    write_player_package_preflight_iso(iso_path, "TEST00012", "Release fixture", false);
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST00012");
+    snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "experimental-test00012");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "Release fixture");
+    snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
+    snprintf(app->games[0].selected_executable, sizeof(app->games[0].selected_executable),
+             "EBOOT.BIN");
+    assert(strlen(iso_path) < sizeof(app->games[0].iso_path));
+    memcpy(app->games[0].iso_path, iso_path, strlen(iso_path) + 1u);
+    app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso_path);
+    app->games[0].is_experimental = true;
+    app->games[0].executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    app->games[0].executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(user_root) < sizeof(app->runtime_root));
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->runtime_root, user_root, strlen(user_root) + 1u);
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(user_root, app->games[0].disc_id, app->games[0].title_id,
+                                       app->games[0].selected_executable, FIXTURE_SHA256);
+
+    bool had_path = false;
+    bool had_python = false;
+    bool had_override = false;
+    bool had_record = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    char *saved_record = capture_environment_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD",
+                                                   &had_record);
+    nk_ps_set_env("PYTHON", outside_python);
+    nk_ps_set_env("PATH", outside);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", starts);
+
+    /* The release has no Python of its own, so the build view offers the download. */
+    bool offered = player_app_start_package_build(app, 0);
+    if (!offered) {
+        fprintf(stderr, "release build refused: %s: %s\n", app->last_error.error_code,
+                app->last_error.message);
+    }
+    assert(offered);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(!app->build_session.is_building);
+    /* And the outside Python was never started. */
+    assert(!nk_platform_file_exists(starts));
+    player_app_prereq_cancel(app);
+
+    restore_environment_value("PATH", saved_path, had_path);
+    restore_environment_value("PYTHON", saved_python, had_python);
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    restore_environment_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD", saved_record, had_record);
+    free(saved_path);
+    free(saved_python);
+    free(saved_override);
+    free(saved_record);
+    free(app);
+    assert(native_test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] a release install's BUILD PACKAGE starts no outside Python PASS\n");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] SKIP release-install Python: a release install is Windows only\n");
+#endif
+}
+
 /* ---- PSN releases of UMD games (#295 phase 2) ---------------------------- */
 
 typedef struct {
@@ -18887,6 +19001,15 @@ int main(int argc, char **argv) {
         return repeat_launch_child_mode();
     }
     if (argc == 3 && strcmp(argv[1], "-c") == 0) {
+        /* A test that must prove this "Python" is never started names a file to count starts. */
+        const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+        if (record && record[0]) {
+            FILE *starts = fopen(record, "ab");
+            if (starts) {
+                fprintf(starts, "%s\n", argv[0]);
+                fclose(starts);
+            }
+        }
         static const char python_probe[] =
             "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
             "sysconfig.get_platform().startswith('mingw') or "
@@ -19014,6 +19137,7 @@ int main(int argc, char **argv) {
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_bundled_prerequisite_build(self_executable);
+    test_release_install_build_starts_no_outside_python(self_executable);
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();
