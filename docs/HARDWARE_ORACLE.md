@@ -1656,8 +1656,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
     lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
   - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
-    block, and HighAligned passes over a free range that holds the block only unaligned for the next lower one.
-    The run had one free range.
+    block, and HighAligned takes the highest free range that holds the aligned block, passing over one that
+    holds it only unaligned. The run had one free range. Where the block lies inside the range it takes is
+    the measured rule above.
   - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
 
   `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
