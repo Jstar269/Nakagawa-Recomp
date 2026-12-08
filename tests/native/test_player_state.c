@@ -24518,6 +24518,51 @@ int main(int argc, char **argv) {
         printf("[PLAYER_STATE_TEST] factory reset refuses a folder linked inside another PASSED\n");
     }
     {
+        /* A folder whose place on disk cannot be read is refused: here the cache base is a
+           short link to a folder whose real path is longer than the player's path buffer, so
+           nk_platform_real_path cannot hold it. Nothing nests, so only that check refuses. */
+        char data[NK_MAX_PATH];
+        char link[NK_MAX_PATH];
+        char cache[NK_MAX_PATH];
+        char deep[5][NK_MAX_PATH * 2];
+        char kept_cache_home[NK_MAX_PATH];
+        const char *cache_home = getenv("XDG_CACHE_HOME");
+        bool had_cache_home = cache_home != NULL;
+        snprintf(kept_cache_home, sizeof(kept_cache_home), "%s", had_cache_home ? cache_home : "");
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        char component[121];
+        memset(component, 'd', 120);
+        component[120] = '\0';
+        snprintf(deep[0], sizeof(deep[0]), "%.*s/reset-deep-%s", NK_MAX_PATH - 160,
+                 native_test_get_root(), component);
+        assert(mkdir(deep[0], 0700) == 0);
+        for (size_t i = 1; i < 5u; ++i) {
+            snprintf(deep[i], sizeof(deep[i]), "%.*s/%s", (int)sizeof(deep[i]) - 130, deep[i - 1],
+                     component);
+            assert(mkdir(deep[i], 0700) == 0);
+        }
+        assert(strlen(deep[4]) >= NK_MAX_PATH);
+        snprintf(link, sizeof(link), "%.*s/reset-cache-deep", NK_MAX_PATH - 32, native_test_get_root());
+        assert(symlink(deep[4], link) == 0);
+        set_environment_value("XDG_CACHE_HOME", link);
+        assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+        if (!nk_platform_dir_exists(cache)) assert(mkdir(cache, 0700) == 0);
+        assert(!native_test_path_within(cache, data) && !native_test_path_within(data, cache));
+
+        PlayerApp *unread = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(unread != NULL);
+        player_app_open_factory_reset(unread);
+        assert(unread->active_view == VIEW_ERROR);
+        assert(strcmp(unread->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        free(unread);
+
+        assert(rmdir(cache) == 0);
+        restore_environment_value("XDG_CACHE_HOME", kept_cache_home, had_cache_home);
+        assert(unlink(link) == 0);
+        for (size_t i = 5u; i-- > 0u;) assert(rmdir(deep[i]) == 0);
+        printf("[PLAYER_STATE_TEST] factory reset refuses a folder whose place cannot be read PASSED\n");
+    }
+    {
         /* #3761 review: the one collocated layout the reset accepts, the legacy Linux
            defaults with the config and data homes the same folder, confirms and moves
            that folder aside; the same layout reached through a link to its homes is
