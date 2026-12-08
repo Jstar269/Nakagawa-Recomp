@@ -1510,8 +1510,8 @@ typedef struct {
     PackageHttpOpen transport;   /* NULL: the native one */
     void *transport_context;
     NkUpdateRelease release;
-    NkMinisignKey signing_key;
-    bool has_signing_key;        /* false: the download fails closed, asking nothing */
+    NkUpdateSigningKeys signing_keys;
+    bool has_signing_keys;       /* false: the download fails closed, asking nothing */
     char downloads_dir[NK_MAX_PATH];
     char zip_path[NK_MAX_PATH];
     char install_dir[NK_MAX_PATH];
@@ -1524,16 +1524,16 @@ typedef struct {
 static PlayerUpdateJob *s_update_job;
 
 
-/* The key update signatures are checked with: the one built into this player
-   (update_check.h). The regression build takes a TEST-ONLY key from
-   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub when the test wrote one, so its
-   synthetic releases can be signed (player_ui_test.c); without that file it
-   uses the built-in key too. */
-static bool player_update_signing_key(NkMinisignKey *out) {
-    bool test_key_handled = false;
-    bool test_key_ok = player_ui_test_update_signing_key(out, &test_key_handled);
-    if (test_key_handled) return test_key_ok;
-    return nk_update_builtin_signing_key(out);
+/* The two keys update signatures are checked with: the ones built into this player
+   (update_check.h). The regression build takes TEST-ONLY keys from
+   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub and update_signing_key_pq.pub when
+   the test wrote them, so its synthetic releases can be signed (player_ui_test.c);
+   without those files it uses the built-in keys too. */
+static bool player_update_signing_keys(NkUpdateSigningKeys *out) {
+    bool test_keys_handled = false;
+    bool test_keys_ok = player_ui_test_update_signing_keys(out, &test_keys_handled);
+    if (test_keys_handled) return test_keys_ok;
+    return nk_update_builtin_signing_keys(out);
 }
 
 static bool player_update_progress(void *context, uint64_t received, uint64_t expected) {
@@ -1552,7 +1552,7 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
-                                         job->has_signing_key ? &job->signing_key : NULL,
+                                         job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
                                          job->zip_path, sizeof(job->zip_path), &job->error);
             break;
@@ -1601,7 +1601,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->kind = kind;
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
-    job->has_signing_key = player_update_signing_key(&job->signing_key);
+    job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
     snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
@@ -1640,7 +1640,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     app->update.notice = false;
     if (kind == PLAYER_UPDATE_JOB_CHECK) {
         memset(&app->update.check, 0, sizeof(app->update.check));
-        app->update.can_verify = job->has_signing_key;
+        app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
         app->update.install_dir[0] = '\0';
     }

@@ -2425,6 +2425,7 @@ def _current_package_cache_key(
     instruction_trace: bool = False,
     enhancement_package_path: Path | None = None,
     code_hook_package_path: Path | None = None,
+    target: str = "host",
 ) -> package_cache.PackageCacheKey:
     import title_codegen_plan
 
@@ -2461,6 +2462,8 @@ def _current_package_cache_key(
     environment.update(_package_environment(enhancement_package_path, code_hook_package_path))
     try:
         options = _package_codegen_options(manifest, environment)
+        # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
+        sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
@@ -2478,6 +2481,7 @@ def _current_package_cache_key(
             public_safe=public_safe, environment=environment
         ),
         link_flags=environment.get("LDFLAGS", ""),
+        sdl3_library_sha256=sdl3_library_sha256,
     )
 
 
@@ -3903,6 +3907,7 @@ def _package_cache_check(st):
         instruction_trace=bool(getattr(args, "instruction_trace", False)),
         enhancement_package_path=enhancement_package_path,
         code_hook_package_path=code_hook_package_path,
+        target=_package_target(args),
     )
     previous_key = package_cache.package_cache_key(target_dir) if target_dir.is_dir() else None
     decision = package_cache.compare_cache_keys(previous_key, cache_key)

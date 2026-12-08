@@ -2405,6 +2405,13 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
            (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
 }
 
+/* sceKernelStartModule answers a start with the started module's UID, not 0. Measured on a
+ * PSP-3000 (PSP-HLE-SELFSTOP-001, boot 165): in each of the three forms the call returned the
+ * UID sceKernelLoadModule had returned for that module. Titles test it: Persona 3 Portable
+ * (ULUS10512) loads a module, takes a start result of 0 or less as a failure, unloads the module
+ * and tries again. Every start this handler accepts therefore returns the UID; a refusal returns
+ * its error. A start whose module_start returned a nonzero status is unmeasured and keeps the
+ * same success answer. */
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2479,7 +2486,7 @@ static uint32_t h_StartModule(CpuState *s) {
             fprintf(stderr, "sceKernelStartModule(uid=0x%x) -> unknown module path, skipping entry\n", uid);
         }
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     if (allow_entry && mod->module_start == 0 &&
@@ -2492,7 +2499,7 @@ static uint32_t h_StartModule(CpuState *s) {
         mark_module_started(mod->image_base);
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     if (allow_entry && mod->runtime_placed && mod->code &&
@@ -2529,7 +2536,7 @@ static uint32_t h_StartModule(CpuState *s) {
         }
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     /* Guest startup is unavailable: the entry is not translated, the image recorded none,
@@ -2557,7 +2564,7 @@ static uint32_t h_StartModule(CpuState *s) {
                 uid, mod->path, mod->module_start);
     }
     mod->state = MODULE_STATE_STARTED;
-    return 0;
+    return uid;
 }
 #ifdef SR_HLE_THREAD_SELFTEST
 
