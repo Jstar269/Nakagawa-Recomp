@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 try:
@@ -1408,11 +1409,34 @@ static void check_unsupported_host(void) {
     CHECK(sr_savedata_execute(PARAM) != 0, "unsupported host must fail closed");
 }
 
+#ifdef SR_CD_TEST_FAT
+static void check_fat_savedata(const char *root) {
+    char load[128];
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "FIRST") == 0, "FAT initial SAVE");
+    CHECK(run_save(root, "DATA.BIN", "SECOND") == 0, "FAT overwrite SAVE");
+    set_save_request(root, SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, BOUNDS_IDLIST);
+    sr_w32(BOUNDS_IDLIST + 0u, 4u);
+    sr_w32(BOUNDS_IDLIST + 8u, BOUNDS_ENTRIES);
+    CHECK(sr_savedata_execute(PARAM) == 0 && MEM_R32(BOUNDS_IDLIST + 4u) == 1u,
+          "FAT LIST finds the committed save");
+    CHECK(run_load(root, "DATA.BIN", load, sizeof(load)) == 0 && !strcmp(load, "SECOND"),
+          "FAT LOAD returns committed payload");
+    CHECK(run_mode(root, SD_DELETE, "DATA.BIN") == 0, "FAT DELETE");
+    CHECK(run_load(root, "DATA.BIN", load, sizeof(load)) != 0, "FAT LOAD after DELETE is absent");
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 2;
     uint8_t *arena = (uint8_t *)calloc(1, ARENA);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
+#ifdef SR_CD_TEST_FAT
+    if (!strcmp(argv[1], "fat") && argc == 3) check_fat_savedata(argv[2]);
+    else
+#endif
     if (!strcmp(argv[1], "open") && argc == 3) check_open_cases(argv[2]);
     else if (!strcmp(argv[1], "order") && argc == 3) check_write_order_cases(argv[2]);
     else if (!strcmp(argv[1], "atomic") && argc == 3) check_atomic_cases(argv[2]);
@@ -1652,7 +1676,7 @@ def _build_windows(tmp, savedata_override=None):
 
 
 def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
-           unsupported=False, order=False, inject=False):
+           unsupported=False, order=False, inject=False, fat=False):
     harness = Path(tmp) / "savedata_security_selftest.c"
     harness.write_text(SECURITY_HARNESS, encoding="utf-8", newline="\n")
     if savedata_override is not None:
@@ -1662,6 +1686,8 @@ def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
     exe = Path(tmp) / ("savedata_security_selftest.exe" if os.name == "nt" else "savedata_security_selftest")
     rt = ROOT / "src" / "rt"
     flags = [CC, "-std=c11", "-O1"] + POSIX_PROFILE
+    if fat:
+        flags.append("-DSR_CD_TEST_FAT")
     if hooks:
         flags.append("-DSR_CD_TEST_HOOKS")
     if order:
@@ -1787,6 +1813,15 @@ class TestSavedataSecurityShape(unittest.TestCase):
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestSavedataSecurityProduction(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "FAT adapter uses the POSIX fixture filesystem")
+    def test_fat_save_list_load_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _build(tmp, fat=True)
+            result = _run(exe, "fat", str(Path(tmp) / "stick"))
+            self.assertIsNotNone(result)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("SAVEDATA_SD_METADATA_NOT_DURABLE", result.stderr)
+
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
         with scratch_dir.TemporaryDirectory(prefix="savedata_open_") as tmp:

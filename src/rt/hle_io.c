@@ -982,8 +982,8 @@ static uint32_t vfs_overlay_initial_find_error(unsigned long error, int *found) 
     }
     return 0x80010005u; /* SCE_KERNEL_ERROR_ERRNO_IO */
 }
-#elif defined(SR_CD_BACKEND_POSIX_AT)
-/* The POSIX overlay listing. The directory is reached through the contained seam's
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
+/* The contained overlay listing. The directory is reached through the contained seam's
  * descriptor walk from the bound Memory Stick root, the walk every POSIX ms0: open
  * already takes: each component is opened with O_NOFOLLOW, so a link on the way is
  * refused where the Win32 arm refuses a directory resolving outside the root. The
@@ -1003,6 +1003,17 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
     else if (ms0_posix_guest_relpath(trimmed, rel, sizeof(rel)) != SR_CD_OK) return 0;
     sr_cd_root root;
     if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    DIR *dir = NULL;
+#ifdef SR_CD_BACKEND_3DS
+    sr_cd_status st = sr_cd_fat_opendir(&root, rel, &dir);
+    if (st != SR_CD_OK) {
+        sr_cd_root_close(&root);
+        if (st == SR_CD_NOT_FOUND) return 0;
+        fprintf(stderr, "sceIoDopen: contained directory %s refused (%s)\n",
+                guest_path, sr_cd_status_name(st));
+        return sr_cd_psp_error(st);
+    }
+#else
     int dir_fd = -1;
     sr_cd_status st = sr_cd__at_walk(root.fd, rel, &dir_fd);
     sr_cd_root_close(&root);
@@ -1014,11 +1025,12 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         fflush(stderr);
         return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND, as on Win32 */
     }
-    DIR *dir = fdopendir(dir_fd);
+    dir = fdopendir(dir_fd);
     if (!dir) {
         close(dir_fd);
         return 0x80010005u; /* SCE_KERNEL_ERROR_ERRNO_IO */
     }
+#endif
     *found = 1;
     uint32_t rc = 0;
     for (;;) {
@@ -1034,6 +1046,14 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         struct stat child;
+#ifdef SR_CD_BACKEND_3DS
+        char child_rel[SR_CD_REL_MAX];
+        if (!sr_cd_entry_name_is_acceptable(entry->d_name, strlen(entry->d_name))) continue;
+        sr_cd_status child_st = sr_cd__fat_leaf_rel(rel, entry->d_name, child_rel);
+        if (child_st == SR_CD_OK) child_st = sr_cd_fat_stat(&root, child_rel, &child);
+        if (child_st == SR_CD_NOT_FOUND) continue;
+        if (child_st != SR_CD_OK) { rc = sr_cd_psp_error(child_st); break; }
+#else
         if (fstatat(dirfd(dir), entry->d_name, &child, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) continue; /* removed since readdir named it */
             fprintf(stderr, "sceIoDopen: host child of '%s' cannot be classified (errno=%d); "
@@ -1041,6 +1061,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
             rc = 0x80010005u;
             break;
         }
+#endif
         int is_dir = S_ISDIR(child.st_mode);
         if (!is_dir && (uint64_t)child.st_size > UINT32_MAX) {
             fprintf(stderr, "sceIoDopen: host file '%s' exceeds the guest size limit; "
@@ -1053,6 +1074,9 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         }
     }
     closedir(dir);
+#ifdef SR_CD_BACKEND_3DS
+    sr_cd_root_close(&root);
+#endif
     return rc;
 }
 #endif
@@ -1200,7 +1224,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                 free(configured_fs);
             }
         }
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
         rc = vfs_overlay_merge_dir_posix(guest_path, list, found);
 #else
         fprintf(stderr, "sceIoDopen: %s\n", sr_cd_backend_name());
@@ -1462,10 +1486,18 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
 }
 #else /* !_WIN32: the same PSP-visible volume numbers from statvfs() ----------- */
 static int io_memstick_host_capacity(uint32_t info[5]) {
-    char *host_root = host_dir_path_alloc("");
     struct statvfs vfs;
+#ifdef SR_CD_BACKEND_3DS
+    sr_cd_root root;
+    if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    int queried = sr_cd_fat_space(&root, &vfs) == SR_CD_OK;
+    sr_cd_root_close(&root);
+    if (queried && (vfs.f_flag & ST_RDONLY)) vfs.f_bfree = vfs.f_bavail = 0;
+#else
+    char *host_root = host_dir_path_alloc("");
     int queried = host_root && statvfs(host_root, &vfs) == 0;
     free(host_root);
+#endif
     if (!queried) return 0;
     /* statvfs reports fragment size; POSIX.1-2008 exposes no sector size, so
      * the PSP per-sector field carries the host fragment and the cluster
@@ -2638,7 +2670,7 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     free(wh);
     free(hp);
     return found;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
     /* Descriptor-relative, as sceIoDopen: every directory on the way is opened with
      * O_NOFOLLOW from the bound root, and the leaf is read with AT_SYMLINK_NOFOLLOW. */
     char trimmed[SR_CD_REL_MAX + 16u], rel[SR_CD_REL_MAX], parent[SR_CD_REL_MAX];
@@ -2658,6 +2690,9 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
     struct stat info;
     sr_cd_status st = SR_CD_OK;
+#ifdef SR_CD_BACKEND_3DS
+    st = sr_cd_fat_stat(&root, is_root ? "" : rel, &info);
+#else
     if (is_root) {
         if (fstat(root.fd, &info) != 0) st = SR_CD_IO_ERROR;
     } else {
@@ -2669,7 +2704,11 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
             close(dir_fd);
         }
     }
+#endif
     sr_cd_root_close(&root);
+#ifdef SR_CD_BACKEND_3DS
+    if (st != SR_CD_OK && st != SR_CD_NOT_FOUND) { *error = sr_cd_psp_error(st); return -1; }
+#endif
     if (st == SR_CD_NOT_CONTAINED) {
         fprintf(stderr, "sceIoGetstat: refusing '%s': it is reachable only through a link "
                         "inside the configured Memory Stick root\n", path);

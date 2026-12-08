@@ -100,9 +100,12 @@ class TestContainedDeleteSelftest(unittest.TestCase):
         self.assertIn("backend=unsupported", out)
         self.assertIn("contained=0", out)
 
-    def test_3ds_refuses_descriptor_relative_operations(self):
-        exe = _compile(self.tmp, "vfscd_3ds", list(POSIX_PROFILE) + ["-D__3DS__"])
-        self.assertIn("backend=3ds-contained-io-unavailable contained=0", self._run(exe))
+    @unittest.skipIf(os.name == "nt", "FAT adapter exercises the POSIX test filesystem")
+    def test_3ds_fat_backend_containment(self):
+        exe = _compile(self.tmp, "vfscd_3ds", POSIX_PROFILE + ["-DSR_CD_TEST_FAT"])
+        out = self._run(exe)
+        self.assertIn("backend=3ds-fat-sdmc contained=1", out)
+        self.assertIn("FAT operations checked", out)
 
     @unittest.skipIf(os.name == "nt", "drive-colon fixture uses a POSIX host directory")
     def test_3ds_platform_limits_sd_output_to_its_own_directory(self):

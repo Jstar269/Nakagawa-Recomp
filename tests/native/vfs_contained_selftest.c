@@ -217,7 +217,7 @@ static const char *const SAVE_FILES[] = { "DATA.BIN", "PARAM.SFO", "ICON0.PNG" }
 
 /* The hostile cases only exist for a build that HAS a backend. The
  * force-unsupported build compiles the fail-closed contract instead. */
-#if !defined(SR_CD_FORCE_UNSUPPORTED_BACKEND) && !defined(SR_CD_BACKEND_3DS)
+#ifndef SR_CD_FORCE_UNSUPPORTED_BACKEND
 
 /* Make a directory symlink / junction. Returns 0 when the host will not create
  * one (a Windows session without the privilege); the caller then skips the
@@ -391,8 +391,13 @@ static void case_final_symlink_entry(int *skipped) {
     }
     sr_cd_root r;
     CHECK_ST(sr_cd_root_open(root, &r), SR_CD_OK);
+#ifdef SR_CD_TEST_FAT
+    CHECK_ST(sr_cd_delete_leaf(&r, "PSP/SAVEDATA/ULUS00001DATA", "LINK.BIN"), SR_CD_NOT_CONTAINED);
+    CHECK(exists(link), "a host-only link object is refused by the adapter");
+#else
     CHECK_ST(sr_cd_delete_leaf(&r, "PSP/SAVEDATA/ULUS00001DATA", "LINK.BIN"), SR_CD_OK);
     CHECK(!exists(link), "the link entry itself must be removed");
+#endif
     CHECK(exists(victim_file), "the link TARGET outside the root must survive");
     sr_cd_root_close(&r);
     nuke(root);
@@ -1451,6 +1456,63 @@ static void case_rel_split_unit(void) {
 
 #endif /* !SR_CD_FORCE_UNSUPPORTED_BACKEND */
 
+#ifdef SR_CD_TEST_FAT
+static void case_fat_operations(void) {
+    char root[1100], path[1400];
+    CHECK(build_save("fat", "ULUS00001DATA", SAVE_FILES, 3, root, sizeof(root)), "FAT setup");
+    sr_cd_root r;
+    FILE *f = NULL;
+    CHECK_ST(sr_cd_root_open(root, &r), SR_CD_OK);
+    CHECK_ST(sr_cd_mkdirs(&r, "new/nested"), SR_CD_OK);
+    CHECK_ST(sr_cd_open_file(&r, "new/nested", "data", SR_CD_FILE_READ_WRITE_NEW, &f), SR_CD_OK);
+    if (f) {
+        CHECK(fwrite("abc", 1, 3, f) == 3 && fclose(f) == 0, "FAT create and write");
+    }
+    CHECK_ST(sr_cd_open_file(&r, "new/nested", "data", SR_CD_FILE_READ_WRITE_NEW, &f), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_open_file(&r, "new/nested", "data", SR_CD_FILE_READ, &f), SR_CD_OK);
+    if (f) {
+        char bytes[4] = {0};
+        CHECK(fread(bytes, 1, 3, f) == 3 && !strcmp(bytes, "abc"), "FAT read");
+        fclose(f);
+    }
+    struct stat st;
+    CHECK_ST(sr_cd_fat_stat(&r, "new/nested/data", &st), SR_CD_OK);
+    CHECK(st.st_size == 3, "FAT stat size");
+    CHECK_ST(sr_cd_open_file(&r, "new/nested", "data", SR_CD_FILE_READ_WRITE_EXISTING_TRUNCATE, &f), SR_CD_OK);
+    if (f) fclose(f);
+    CHECK_ST(sr_cd_fat_stat(&r, "new/nested/data", &st), SR_CD_OK);
+    CHECK(st.st_size == 0, "FAT truncation");
+    CHECK_ST(sr_cd_rename_file(&r, "new/nested/data", "new/nested/moved"), SR_CD_OK);
+    CHECK_ST(sr_cd_remove_dir_empty(&r, "new/nested"), SR_CD_NOT_EMPTY);
+    DIR *list = NULL;
+    CHECK_ST(sr_cd_fat_opendir(&r, "new/nested", &list), SR_CD_OK);
+    int found = 0;
+    if (list) {
+        for (struct dirent *e; (e = readdir(list)) != NULL; )
+            found |= !strcmp(e->d_name, "moved");
+        closedir(list);
+    }
+    CHECK(found, "FAT listing");
+    struct statvfs space;
+    CHECK_ST(sr_cd_fat_space(&r, &space), SR_CD_OK);
+    CHECK(space.f_blocks && space.f_bsize, "FAT free-space geometry");
+    CHECK_ST(sr_cd_delete_file(&r, "new/nested/moved"), SR_CD_OK);
+    CHECK_ST(sr_cd_remove_dir_empty(&r, "new/nested"), SR_CD_OK);
+    CHECK_ST(sr_cd_delete_file(&r, "new"), SR_CD_IS_DIRECTORY);
+    CHECK_ST(sr_cd_open_file(&r, "new", "CON.txt", SR_CD_FILE_READ_WRITE_NEW, &f), SR_CD_INVALID_PATH);
+    CHECK_ST(sr_cd_open_file(&r, "new/../..", "escaped", SR_CD_FILE_READ_WRITE_NEW, &f), SR_CD_INVALID_PATH);
+    CHECK_ST(sr_cd_open_file(&r, "new", "sdmc:escaped", SR_CD_FILE_READ_WRITE_NEW, &f), SR_CD_INVALID_PATH);
+    fp(path, sizeof(path), "%s/new/alias", root);
+    CHECK(symlink("/dev/null", path) == 0, "host adapter symlink fixture");
+    CHECK_ST(sr_cd_open_file(&r, "new", "alias", SR_CD_FILE_READ_WRITE_EXISTING_TRUNCATE, &f), SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_open_file(&r, "new/alias", "outside", SR_CD_FILE_READ_WRITE_NEW, &f), SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_delete_dir_shallow(&r, "PSP/SAVEDATA/ULUS00001DATA"), SR_CD_OK);
+    sr_cd_root_close(&r);
+    nuke(root);
+    puts("FAT operations checked");
+}
+#endif
+
 int main(void) {
     int skipped = 0;
 
@@ -1459,7 +1521,7 @@ int main(void) {
 
     if (!make_sandbox()) { fprintf(stderr, "cannot create sandbox\n"); return 2; }
 
-#if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND) || defined(SR_CD_BACKEND_3DS)
+#if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND)
     /* Unsupported-host contract: every entry point refuses and nothing is
      * destroyed. No pathname fallback exists to fall back to. */
     {
@@ -1487,6 +1549,9 @@ int main(void) {
         nuke(root);
     }
 #else
+#ifdef SR_CD_TEST_FAT
+    case_fat_operations();
+#endif
     case_guarantees_are_declared();
     case_generic_path_grammar();
     case_rel_split_unit();
