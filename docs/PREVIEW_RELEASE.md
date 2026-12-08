@@ -661,6 +661,17 @@ Steps:
 
 Report the result in the release pull request: the ZIP SHA-256, the Windows build and VM type, the GPU, the time for extraction and for BUILD PACKAGE, and `PASS`, `FAIL` or `BLOCKED` for each step. Evidence about the title stays private (AGENTS.md section 5): report the title's catalog name and the step results only, with no captures, logs or paths from the run.
 
+## Check the final Windows player with a multi-engine scanner
+
+Before publishing, look up the SHA-256 of `nakagawa_player.exe` extracted from the final release ZIP on a
+multi-engine scanner. Submit only the hash for the lookup. If a scan is needed, upload only that exact release
+binary built by the project. Keep the SHA-256, scan date, detections out of the total engines, and each detecting
+engine's name and label with the release records. Report each false positive to the vendor of the detecting engine.
+
+In the release notes, point readers who get an antivirus detection to the download's checksum and build
+attestation checks. If both checks pass, ask them to report the detection as a possible false positive to their
+antivirus vendor. [Download guidance](../README.md#download)
+
 ## Withdraw a harmful release
 
 The maintainer decides whether to withdraw a release when a confirmed regression can lose or corrupt
