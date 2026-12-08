@@ -720,7 +720,9 @@ native-core-tests: ge-patch-tess-selftest
 # through-mode sprite) through ge_run_list() with a GPU backend stand-in. The record's vertices,
 # projected by ge.c's own T&L, must equal every triangle the backend received, bit for bit; the
 # same lists with no consumer must submit the same bytes; and the SR_GESCENE dump written to
-# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. No game input.
+# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. It also holds the fixed-function
+# plan of the fragment colour stage (src/rt/gpu_fixed/ff_plan.c, #3494) to ge.c's arithmetic over
+# every input of each row of its feature map. No game input.
 GE_SCENE_SELFTEST := $(BUILD_DIR)/ge_scene_selftest$(EXE_EXT)
 GE_SCENE_SELFTEST_DIR := $(BUILD_DIR)/ge-scene-selftest
 
@@ -728,7 +730,7 @@ ge-scene-selftest: $(RT_GE_O)
 	"$(PYTHON)" -c "import pathlib, sys; d = pathlib.Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True); [p.unlink() for p in d.glob('gescene_f*.bin')]" "$(GE_SCENE_SELFTEST_DIR)"
 	$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $(GE_SCENE_SELFTEST) \
 		tests/native/ge_scene_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
-		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm
+		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c src/rt/gpu_fixed/ff_plan.c -lm
 	$(GE_SCENE_SELFTEST) "$(GE_SCENE_SELFTEST_DIR)"
 
 native-core-tests: ge-scene-selftest
@@ -962,6 +964,9 @@ hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
+	done; exit $$status
 
 hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \

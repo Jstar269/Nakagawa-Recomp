@@ -52,6 +52,7 @@ import enhancement_package
 import entry_frame_balance
 import miss_seeds
 from imports import ImportTableError, format_boundary
+from lowering_plan import DCACHE_GPU_NOTICES
 
 
 CPU_STATE_ABI_VERSION = 3
@@ -1561,6 +1562,23 @@ _HELD_SP = -2
 #: value of GPR ``r`` is at ``_KNOWN + r``, set by `addiu`/`addi`, `lui`, `ori` and moves. A
 #: call forgets every one; the meet keeps one only where every path agrees on it (#3858).
 _KNOWN = 0x100
+#: _LOADED + r: a pseudo-register the walk keeps while, on every path to a word, GPR r holds a
+#: word loaded from memory that is no offset known here, or a copy of one. Writing it to $sp
+#: (`move sp, a1`, `addiu sp, a1, imm`) is a load of $sp in two steps, as a context switch that
+#: reads the other stack's pointer from a global makes it.
+_LOADED = 64
+
+
+def _moves_into_sp(w):
+    """True when ``w`` writes $sp from a register other than $sp itself: `addu` or `or` with $zero,
+    or `addiu sp, reg, imm`. These are the writes that move a loaded word to $sp."""
+    if w is None:
+        return False
+    op, fn = w >> 26, w & 0x3F
+    if op in (0x08, 0x09):
+        return rt(w) == 29 and rs(w) not in (0, 29)
+    return (op == 0 and fn in (0x21, 0x25) and rd(w) == 29 and 0 in (rs(w), rt(w))
+            and (rs(w) or rt(w)) not in (0, 29))
 
 
 def _writes_sp_from_registers(w, regs=None):
@@ -1645,16 +1663,17 @@ def _frame_step(w, regs, slots, before=None):
     op, fn = w >> 26, w & 0x3F
     displacement = s16(w & 0xFFFC) if op in (0x3A, 0x3D, 0x3E) else s16(w)
     offset = (regs[rs(w)] + displacement) & 0xFFFFFFFF if rs(w) in regs else None
-    target, value = None, None
+    target, value, from_reg = None, None, None
     if op in (0x08, 0x09):
-        target, value = rt(w), offset
+        target, value, from_reg = rt(w), offset, rs(w)
     elif op == 0x23:
         target, value = rt(w), slots.get(offset)
         # The frame's own slot: read through the $fp this body bound, where it saved $sp.
         if rt(w) == 29 and (rs(w) != 30 or offset not in slots):
             regs.pop(_OWN_SP, None)
     elif op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)):
-        target, value = rd(w), regs.get(rs(w) or rt(w))
+        from_reg = rs(w) or rt(w)
+        target, value = rd(w), regs.get(from_reg)
     known = None
     source = 0 if rs(w) == 0 else regs.get(_KNOWN + rs(w))
     if op in (0x08, 0x09) and source is not None:
@@ -1665,6 +1684,11 @@ def _frame_step(w, regs, slots, before=None):
         known = source | (w & 0xFFFF)
     elif op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)):
         known = 0 if rs(w) == rt(w) == 0 else regs.get(_KNOWN + (rs(w) or rt(w)))
+    # A word this body loaded and knows nothing of, or a copy of one, moved into $sp: a switch.
+    loaded = value is None and target and (
+        op == 0x23 or (from_reg is not None and _LOADED + from_reg in regs))
+    if loaded and target == 29 and op != 0x23:
+        regs.pop(_OWN_SP, None)
     if op in _STORE_OPCODES and offset is not None:
         width = 16 if op in (0x3D, 0x3E) else 4
         # The entry $sp's alignment is unknown: svl.q may write twelve bytes below its
@@ -1687,11 +1711,14 @@ def _frame_step(w, regs, slots, before=None):
     for reg in written:
         regs.pop(reg, None)
         regs.pop(_KNOWN + reg, None)
+        regs.pop(_LOADED + reg, None)
     if target and value is not None:
         regs[target] = value
     known_target = rd(w) if op == 0 else rt(w)
     if known is not None and known_target:
         regs[_KNOWN + known_target] = known
+    if loaded and target != 29:
+        regs[_LOADED + target] = 0
     if 29 in written:
         if raises_sp:
             regs.pop(_HELD_SP, None)
@@ -1706,8 +1733,9 @@ def guest_sp_exits(elf, start, insns, labels, ranges):
 
 
 def _loads_foreign_sp(w, regs, slots):
-    """True when ``w`` loads $sp from anything but the frame's own slot (_frame_step's test)."""
-    return (w is not None and w >> 26 == 0x23 and rt(w) == 29
+    """True when ``w`` loads $sp from anything but the frame's own slot, or moves a word this
+    body loaded into $sp (_frame_step's test)."""
+    return (w is not None and (w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w))
             and _OWN_SP not in _frame_step(w, {**regs, _OWN_SP: 0}, slots)[0])
 
 
@@ -1720,7 +1748,11 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     loaded, and restoring the entry $sp after it would undo it. So every exit a path through
     such a load reaches leaves $sp to the guest, as a resume body's exits do. The body's
     other exits keep the contract. A frame adjustment (`addiu sp, sp, imm`) or `move sp, fp`
-    keeps it too.
+    keeps it too. A load in two steps is such a load as well: a word this body loaded, which
+    the walk does not know as an offset, moved into $sp (`lw a1, 0x6148(a0); move sp, a1`),
+    the way a stack-swapping coroutine switch reads the other stack's pointer from a global.
+    A `move sp, fp` whose $fp this body did not load keeps the contract as before, and a body
+    with no `lw sp` whose moves into $sp load nothing gets the answer it had before: none.
 
     A sum or difference of two registers written to $sp (_writes_sp_from_registers) leaves $sp
     to the guest at the exits it reaches, as such a load does: the `addu sp, sp, v1` in the
@@ -1764,13 +1796,18 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     those, so the answer does not depend on the order paths are walked in (review of #3873).
     The known values depend on nothing the second pass decides. `work` counts the second.
     """
-    if not (any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
-                or _writes_sp_from_registers(read32(elf, addr))
-                for addr in insns)
+    explicit_sp_write = any(
+        ((w := read32(elf, addr)) or 0) >> 26 == 0x23 and rt(w) == 29
+        or _writes_sp_from_registers(w)
+        for addr in insns
+    )
+    if not (explicit_sp_write
+            or any(_moves_into_sp(read32(elf, addr)) for addr in insns)
             or _may_raise_sp_by_a_known_register(elf, insns)):
         return frozenset(), frozenset(), frozenset()
+    may_raise = _may_raise_sp_by_a_known_register(elf, insns)
     known = ({}, {})
-    if _may_raise_sp_by_a_known_register(elf, insns):
+    if may_raise:
         words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
         # A word that is both a delay slot and reached on its own (a branch into a slot) is
         # one address, checked or not as a whole: it keeps only what both ways agree on.
@@ -1779,7 +1816,12 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
                 met = {k: v for k, v in before.items() if words[addr + 4].get(k) == v}
                 slots[addr] = words[addr + 4] = met
         known = (words, slots)
-    return _sp_walk_pass(elf, start, insns, labels, ranges, known, work)[:3]
+    guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, work)[:3]
+    # A body whose only $sp writes are moves that load nothing gets the answer it had before
+    # #3700: none. A body that may raise $sp by a subu keeps the walk's answer (#3858).
+    if not (explicit_sp_write or may_raise or foreign):
+        return frozenset(), frozenset(), frozenset()
+    return guest, exits, foreign
 
 
 def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
@@ -1838,8 +1880,15 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
                 foreign.add(addr)
             reach(addr + 4, *_frame_step(w, regs, slots, before))
             continue
+        op, fn = w >> 26, w & 0x3F
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
         linked_branch = is_link(w) and not is_linked_call(elf, addr, w, ranges)
+        link_reg = 31 if op == 3 or is_link(w) else 0
+        if op == 0 and fn == 0x09:
+            link_reg = rd(w)
+        if link_reg and _LOADED + link_reg in regs:
+            # The link overwrites the loaded word before any read in the slot.
+            regs = {reg: offset for reg, offset in regs.items() if reg != _LOADED + link_reg}
         if (pc_read or linked_branch) and (31 in regs or _KNOWN + 31 in regs):
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg not in (31, _KNOWN + 31)}
@@ -1848,7 +1897,6 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
         if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot, before):
             foreign.add(addr + 4)
         after = _frame_step(slot, regs, slots, before) if slot is not None else (regs, slots)
-        op, fn = w >> 26, w & 0x3F
         if op == 2:
             reach(jump_target(addr, w), *after, exit_at=addr)
         elif (op == 0 and fn in (0x08, 0x09) and (fn == 0x08 or rd(w) == 0)):
@@ -1869,7 +1917,8 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
             reach(addr + 8, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
             kept = {k: v for k, v in after[0].items()
-                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP)}
+                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP)
+                    or k - _LOADED in _CALL_SAVED_GPRS}
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
@@ -2732,9 +2781,16 @@ def _effect_fpu(addr, w, options, delay_branch_pc):
 
 
 def _effect_cache(addr, w, options, delay_branch_pc):
-    if options.stale_detect:
-        return f"sr_stale_note_cache_op((uint32_t)({R(rs(w))} + {simm(w)}));", None, 0
-    return "(void)0;", None, 0
+    address = f"(uint32_t)({R(rs(w))} + {simm(w)})"
+    stmts = [f"sr_stale_note_cache_op({address});"] if options.stale_detect else []
+    # A data-cache write-back or invalidate tells the renderer, as the kernel call built from it
+    # does (lowering_plan.DCACHE_GPU_NOTICES, #3754); every other function emits what it did.
+    notice = DCACHE_GPU_NOTICES.get(rt(w))
+    if notice == "line":
+        stmts.append(f"sr_dcache_line_notify_gpu({address});")
+    elif notice == "all":
+        stmts.append("sr_dcache_all_notify_gpu();")
+    return " ".join(stmts) or "(void)0;", None, 0
 
 
 def _effect_vflush(addr, w, options, delay_branch_pc):

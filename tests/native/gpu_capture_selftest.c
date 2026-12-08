@@ -3,6 +3,7 @@
 
 #include "gpu_sdl3vk/sdl3vk.h"
 #include "gpu_sdl3vk/ge_gpu.h"
+#include "nk_shared_helpers.h"
 #include "perf.h"
 
 /* The present-mode, plan and scale checks below are assert()s, and the Makefile's CFLAGS may be
@@ -14,6 +15,68 @@
 #include <stdio.h>
 #include <string.h>
 
+/* #2151: the same request/capability policy the running presenter uses, with synthetic query
+ * results. No Vulkan device is needed for these cases; individual missing bits must survive
+ * beside one another, and an option the run did not request must not become a notice. */
+static void test_missing_device_features(void) {
+    const Sdl3VkFeatureSupport all = {
+        .extensions_known = true, .float_controls = true, .denorm_preserve_f32 = true,
+        .interlock = true, .pixel_interlock = true, .fragment_stores_atomics = true,
+        .rgba8_storage = true, .sampler_anisotropy = true, .max_sampler_anisotropy = 16.0f
+    };
+    Sdl3VkFeatureSupport have = all;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) == 0u);
+    have.sampler_anisotropy = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY));
+    assert(sdl3vk_missing_features_for(&have, true, true, 0, true) == 0u);
+    have = all;
+    have.max_sampler_anisotropy = 8.0f;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_ANISOTROPY_LEVEL));
+    assert(sdl3vk_missing_features_for(&have, true, true, 8, true) == 0u);
+    have.max_sampler_anisotropy = 1.0f;
+    assert(sdl3vk_missing_features_for(&have, true, true, 2, true) ==
+           (1u << NK_RENDER_FEATURE_ANISOTROPY_LEVEL));
+    have = all;
+    have.float_controls = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_FLOAT_CONTROLS));
+    assert(sdl3vk_missing_features_for(&have, true, false, 16, true) == 0u);
+    have = all;
+    have.denorm_preserve_f32 = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_DENORM_PRESERVE_F32));
+    have = all;
+    have.interlock = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_INTERLOCK));
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, false) == 0u);
+    have = all;
+    have.pixel_interlock = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_PIXEL_INTERLOCK));
+    have.fragment_stores_atomics = false;
+    have.rgba8_storage = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           ((1u << NK_RENDER_FEATURE_PIXEL_INTERLOCK) |
+            (1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS) | (1u << NK_RENDER_FEATURE_RGBA8_STORAGE)));
+    /* Explicit snapshot selection suppresses all of those missing interlock prerequisites. */
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, false) == 0u);
+    memset(&have, 0, sizeof(have));
+    have.extensions_known = true;
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           ((1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY) | (1u << NK_RENDER_FEATURE_FLOAT_CONTROLS) |
+            (1u << NK_RENDER_FEATURE_INTERLOCK)));
+    /* Absent extensions do not fabricate values for unqueried feature bits. */
+    assert(sdl3vk_missing_features_for(&have, true, false, 0, false) == 0u);
+    assert(sdl3vk_missing_features_for(&have, false, true, 16, true) == 0u);
+    have.extensions_known = false;
+    assert(sdl3vk_missing_features_for(&have, true, true, 0, true) == 0u);
+    assert(sdl3vk_missing_features_for(&have, true, true, 16, true) ==
+           (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY));
+}
+
 /* Deterministic present-source capture regression (issue #57): arms captures, drives the
  * production present path with synthetic pixels (CPU framebuffer and GPU render-target
  * paths), and byte-checks the published P6 PPMs. No game binaries, captures, or private
@@ -23,6 +86,7 @@
  * no validation layer installed); 1 = a capture/policy/validation failure. */
 int main(void) {
     sr_perf_init();
+    test_missing_device_features();
     /* Settings consumers that need no window: SR_VSYNC picks the swapchain
      * present mode, SR_RESOLUTION_SCALE/SR_GPU_SCALE pick the render scale. */
     /* Swapchain transform and extent (Android rotation): the presenter never pre-rotates its

@@ -200,6 +200,10 @@ The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.4.md) say what works, what doesn't, and
 [how to check the download](docs/RELEASE_NOTES_v0.0.4.md#checking-your-download).
 
+**If your antivirus flags the player**, use the commands in the release notes to compare the ZIP's SHA-256 with
+the published checksum and verify the build attestation for `nakagawa_player.exe`. If both checks pass, report
+the detection as a possible false positive to your antivirus vendor.
+
 **Updating from v0.0.3 or older:** extract v0.0.4 into a new folder. It finds your library, saves and settings, and
 **Rebuild all** in the library rebuilds the games an older version built. **CHECK FOR UPDATES** (Settings > Updates)
 asks GitHub for a newer version when you select it and links to its release page.
@@ -362,7 +366,7 @@ decoders come from FFmpeg. It is not endorsed by those upstream authors. Details
 
 ## Legal
 
-Nakagawa Recomp is an independent fan project. It is not affiliated with or endorsed by Sony Interactive
+Nakagawa Recomp is an unofficial fan project. It is not affiliated with or endorsed by Sony Interactive
 Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are trademarks of Sony Interactive
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc

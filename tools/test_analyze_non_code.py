@@ -1312,9 +1312,11 @@ class PublicFixtureTest(unittest.TestCase):
     # this one write identical files.
     # #3629 omits the three unreachable words at 0x08804b0c..0x08804b14 after BEQ v0,v0;
     # only the cosim guests' generated body and coverage change on otherwise identical input.
+    # The expanded cosim fixture adds 39 instruction words and removes three alignment
+    # words. The main and merged generators produce identical files on each expanded image.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "f1ead8ff2b413d546f25c0ed94d920331fbb3ce95081ba3e2d81d7b17e72ed92",
-        ("cosim", "exec"): "e0ef18558e361d65e820b4ecd5aadbaa3907febe613c60e60f98855bf72eae26",
+        ("cosim", "prx"): "9cb3b2b3305280b4e373f08ca981867c8c4f586756f2961d271c06e8cac3bedc",
+        ("cosim", "exec"): "23056c460be58ae0e83429f372f0182b8a5075ce653a1b64594f66955eaeaa45",
         ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",

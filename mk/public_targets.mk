@@ -245,7 +245,7 @@ PUBLIC_TARGETS := \
 
 PROJECT_LATIN_STYLE_TARGETS := $(foreach i,1 2 3 4 5 6 7 9 10 11 12 13 14 15,project-latin-$(i)-font)
 PROJECT_FONT_SLOT_TARGETS := project-japanese-font project-latin-font project-latin-small-font project-korean-font $(PROJECT_LATIN_STYLE_TARGETS)
-INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player
+INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit
 .PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)
 
 HELP_DESCRIPTION_help := list every public Make target and its purpose
@@ -384,13 +384,13 @@ HELP_DESCRIPTION_asset-index-selftest := run the asset-index selftest
 HELP_DESCRIPTION_fp-convert-selftest := run the FPU conversion selftest
 HELP_DESCRIPTION_ge-float24-selftest := run the GE float24/row-sum/reciprocal reference selftest
 HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile validator selftest on the production GE object
-HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills four broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM)
+HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills five broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM, no check that a VRAM target's rows end below main RAM)
 HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
-HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills nine broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function)
+HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills thirteen broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function, distance in float32, u scaled by the texture's height, a reversed line's side flipped, coverage before flat shading)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
-HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object
+HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object, and the fixed-function colour-stage plan (#3494) against ge.c's arithmetic
 HELP_DESCRIPTION_ge-flight-overhead := measure the disarmed flight recorder cost on the GE draw path (recorder linked vs absent; no game data)
 HELP_DESCRIPTION_vfpu-tables-selftest := run the VFPU table-loader selftest
 HELP_DESCRIPTION_watchpoints-file-selftest := run the watchpoints-file selftest
@@ -434,14 +434,14 @@ HELP_DESCRIPTION_audio-resampler-bench := run the synthetic-input audio resample
 HELP_DESCRIPTION_atrac3p-title-accept := run the optional ATRAC3+ title acceptance route
 HELP_DESCRIPTION_gpu-coherence-selftest := run the GPU coherence selftest
 HELP_DESCRIPTION_gpu-coherence-selftest-snapbar-mutants := prove the GPU coherence selftest kills three broken snapshot-copy barrier variants
-HELP_DESCRIPTION_gpu-coherence-twin-mutants := prove the GPU coherence selftest kills thirteen broken host-twin variants (builds thirteen binaries; not part of native-core-tests)
+HELP_DESCRIPTION_gpu-coherence-twin-mutants := prove the GPU coherence selftest kills fourteen broken host-twin variants (builds fourteen binaries; not part of native-core-tests)
 HELP_DESCRIPTION_gpu-coherence-selftest-movie-mutant := prove the GPU coherence selftest's movie cells kill a renderer that drops the movie provenance match (#2111)
 HELP_DESCRIPTION_gpu-coherence-pcache-mutant := prove pipeline-cache-cold fails when pipelines bypass the Vulkan pipeline cache
 HELP_DESCRIPTION_vram-view-identity-selftest := check that the sources and decode the pause menu's VRAM viewer runs name the expected surfaces and leave later frames, guest memory and the GE state unchanged (#314; needs a Vulkan device and fails without one)
-HELP_DESCRIPTION_gpu-dst-read-mutants := prove the GPU coherence dst-read cells kill nine broken destination-read variants
+HELP_DESCRIPTION_gpu-dst-read-mutants := prove the GPU coherence dst-read cells kill seventeen broken destination-read variants
 HELP_DESCRIPTION_gpu-stencil-once-mutants := prove the GPU coherence stencil-once case kills three broken write-once stencil batch variants
 HELP_DESCRIPTION_gpu-logic-op-mutants := prove the GPU coherence logic-op and fallback-reasons cases kill seven broken GPU logic-op variants
-HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill twelve broken textured-line variants
+HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill fourteen broken textured-line variants
 HELP_DESCRIPTION_gpu-snapsync-selftest := run the GPU snapshot-sync selftest
 HELP_DESCRIPTION_gpu-ace-selftest := run Ace Mode's texture filtering selftest on a real Vulkan device (SKIPs without one)
 HELP_DESCRIPTION_gpu-mips-selftest := run the host-built mip chain selftest (Enhanced mips=on) on a real Vulkan device (SKIPs without one)

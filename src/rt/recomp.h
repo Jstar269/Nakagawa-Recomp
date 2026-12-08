@@ -1256,6 +1256,11 @@ void     sr_swr_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
 void     sr_break(CpuState *s, uint32_t code, uint32_t pc);
 void     sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc);
 uint32_t sr_bitrev(uint32_t x);
+/* The renderer notices of an inline data-cache `cache` instruction (#3754), defined in
+ * hle_cache_dma.c beside the sceKernelDcache* handlers that give the same notices. */
+#define SR_DCACHE_LINE_BYTES 64u
+void     sr_dcache_line_notify_gpu(uint32_t addr);
+void     sr_dcache_all_notify_gpu(void);
 
 /* Fired-patch report (#1274), defined in title_config.c and declared in title_config.h
  * too: generated code calls it where a codegen temporary compatibility patch applies. */
@@ -1866,8 +1871,12 @@ void     dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
  * return without running its continuation (sr_aot_return_boundary_end). */
 int      dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc);
 /* The interpreter's linked call (guest_interp.c): 1 when the COSIM guest lane refused an
- * import under it and the interpreter must return with that fatal flow, else 0 (#2196). */
-int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc);
+ * import under it, or the call ended in a fatal flow, and the interpreter must return with
+ * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
+ * the unwind abandoned (the interpreter returns at once, running nothing more); else 0
+ * (#2196). `checked` is the interpreter's word that its own invoker honours such an unwind:
+ * the run is a TAIL step or a call a checked generated site began. */
+int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked);
 /* Set only by the COSIM guest lane (domain_mode.c): its refused import unwinds through
  * dispatch_call_checked, dispatch_call_continue, dispatch_call_interp, dispatch_tail_step
  * and dispatch instead of ending the run. */
@@ -1987,6 +1996,11 @@ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc);
 int sr_aot_return_boundary_end(CpuState *s);
+/* A computed TAIL transfer (dispatch_tail_step) onto the resume PC of the innermost live call
+ * that has it, before any dispatch-owned call, with $sp exactly that call's entry $sp: that
+ * call's return. Latches the target on the top call, whose end check unwinds to it, and
+ * returns 1; otherwise 0, and the transfer is dispatched as usual. */
+int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target);
 /* How many guest returns past their caller the runtime has unwound (#1034). */
 uint64_t sr_aot_return_unwind_count(void);
 void sr_aot_return_boundaries_reset(void);
@@ -2203,7 +2217,9 @@ static inline void sr_resume_unpark(CpuState *s) {
  * invoker clears it, since the body's caller is then native code that goes on in its own
  * frame (#1935).
  *
- * A transfer to a computed target is one dispatch (dispatch_tail_step). The direct transfers
+ * A transfer to a computed target is one dispatch (dispatch_tail_step), except a jump onto the
+ * resume PC of a live linked call at exactly that call's entry $sp: that is the call's return,
+ * and it ends the drain (sr_aot_return_boundary_capture_tail_return). The direct transfers
  * that follow it used to nest inside that dispatch, so the step drains them itself
  * (sr_tail_drain_segment): exception and ERET flow they raise is handled by the step's own
  * dispatch, at the SP the nested model had there. The step hands only the next computed
@@ -2379,6 +2395,19 @@ extern uint32_t g_ge_stall_addr;
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
 int ge_take_signal_fault(char *detail, size_t size);
+/* A SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) the run met while its list had a
+ * signal callback (g_ge_signal_handler != 0): the SIGNAL's 16-bit argument, the behaviour and
+ * the address of the word after the END that follows it. The run does not call the guest: it
+ * queues these, up to GE_SIGNAL_DISPATCH_MAX a run, and the caller makes the calls once the run
+ * has returned (hle_ge.c ge_list_run). A HANDLER_SUSPEND, or the dispatch that fills the queue,
+ * stops the run at the word after its END, as a stall does; the run resumes there. */
+enum { GE_SIGNAL_DISPATCH_MAX = 8 };
+typedef struct {
+    uint32_t id, behaviour, after_end;
+} GeSignalDispatch;
+/* Move the dispatches the last run queued into out[] (at most `max`) and return how many;
+ * *suspended is 1 when the run stopped after one of them rather than at a stall or its END. */
+unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended);
 /* Diagnostic counters the watchdog and statistics reports print (hle.c). The GE ones
  * are kept by ge.c, the MPEG ones by mpeg.c. */
 extern uint32_t g_frame_prims;
@@ -2976,6 +3005,12 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+/* Exact software scanout observation within the current VBLANK service batch. */
+int      sched_scanout_batch_clean(void);
+void     sched_scanout_mark_clean(void);
+void     sched_scanout_invalidate(void);
+#endif
 /* The buttons of the newest pad sample (hle_input.c): the state latched at the last VBLANK,
  * which every sample the guest reads until the next one carries, unless late pad sampling
  * (ace.h, pad=late) has refreshed that sample since (ctrl_refresh_newest). The cheats read it at

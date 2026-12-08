@@ -399,6 +399,147 @@ static bool launch_store_writable_dir(const char *candidate, char *out_path,
     return true;
 }
 
+NkMemstickRootVerdict nk_launch_memstick_root_verdict(NkMemstickRootOrigin origin, bool resolved,
+                                                      NkVolumeKind kind, bool is_volume_root) {
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    if (!resolved) return named ? NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED : NK_MEMSTICK_ROOT_ALLOWED;
+    if (is_volume_root) return NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT;
+    if (!named) return NK_MEMSTICK_ROOT_ALLOWED;
+    switch (kind) {
+        case NK_VOLUME_FIXED:
+        case NK_VOLUME_NOT_CHECKED: return NK_MEMSTICK_ROOT_ALLOWED;
+        case NK_VOLUME_REMOVABLE:   return NK_MEMSTICK_ROOT_REFUSED_REMOVABLE;
+        case NK_VOLUME_REMOTE:      return NK_MEMSTICK_ROOT_REFUSED_REMOTE;
+        default:                    return NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME;
+    }
+}
+
+/* Cuts `path` back to its parent folder, in place. A root stays whole ("/", "C:\", "\\?\C:\"),
+ * a UNC or extended path ends at its share or drive, and a lone relative name becomes ".".
+ * False when there is no parent left to try. */
+static bool launch_cut_to_parent(char *path) {
+    const size_t length = strlen(path);
+    size_t end = length;
+    while (end > 1u && nk_platform_is_path_separator(path[end - 1u])) end--;
+    size_t cut = end;
+    while (cut > 0u && !nk_platform_is_path_separator(path[cut - 1u])) cut--;
+    if (cut == 0u) {
+        if ((end == 1u && path[0] == '.') || memchr(path, ':', end) != NULL) return false;
+        path[0] = '.';
+        path[1] = '\0';
+        return true;
+    }
+    size_t keep = cut - 1u;
+    while (keep > 0u && nk_platform_is_path_separator(path[keep - 1u])) keep--;
+    if (keep == 0u || path[keep - 1u] == ':') keep = cut;
+    if (keep >= length) return false;
+    path[keep] = '\0';
+    if (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1])) {
+        const char *rest = path + 2;
+        while (*rest && !nk_platform_is_path_separator(*rest)) rest++;
+        if (*rest == '\0') return false; /* "\\server", "\\?" or "\\": no folder */
+    }
+    return true;
+}
+
+/* The reason= word of the MEMSTICK_ROOT_REFUSED log line. Lowercase like the player's other
+ * reason= values: these words name a log detail, not a problem-report code, and an uppercase
+ * literal in this file is read as one (tools/test_failure_codes.py). */
+static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict) {
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:  return "volume_root";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:    return "removable";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:       return "remote";
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME: return "other_volume";
+        case NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED:   return "unresolved";
+        default:                                    return "allowed";
+    }
+}
+
+/* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
+ * created or written through it (#3739). A candidate that does not exist yet is judged by its
+ * nearest existing folder, resolved through links, junctions and subst drives. On refusal
+ * last_error tells the user what to choose instead, a MEMSTICK_ROOT_REFUSED line goes to the
+ * log, and false is returned. */
+static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *candidate,
+                                         NkMemstickRootOrigin origin) {
+    char probe[NK_MAX_PATH * 2];
+    char resolved[NK_MAX_PATH * 2];
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    bool found = false;
+    bool is_candidate = true;
+    resolved[0] = '\0';
+    if (!nk_platform_absolute_path(candidate, probe, sizeof(probe))) {
+        size_t length = strlen(candidate);
+        if (length >= sizeof(probe)) length = 0u;
+        memcpy(probe, candidate, length);
+        probe[length] = '\0';
+    }
+    while (probe[0] != '\0') {
+        if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
+            found = true;
+            break;
+        }
+        if (!launch_cut_to_parent(probe)) break;
+        is_candidate = false;
+    }
+    /* A folder still to be made below an existing one is never a volume's top folder. */
+    const NkMemstickRootVerdict verdict = nk_launch_memstick_root_verdict(
+        origin, found, kind, found && is_candidate && is_root);
+    if (verdict == NK_MEMSTICK_ROOT_ALLOWED) return true;
+
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    const char *what = named ? "SR_MEMSTICK names" : "The save folder Nakagawa chose for this game is";
+    const char *fix = named
+        ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+          "this computer's own disk, such as a new folder in your Documents."
+        : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
+          "own on this computer's own disk and start the game again.";
+    const char *where = "";
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:
+            where = "the top folder of a whole drive or volume, not a folder of its own";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:
+            where = "a folder on a removable drive: a USB stick, or a card such as a PSP Memory "
+                    "Stick or an SD card. Nakagawa never uses a real card as its emulated Memory "
+                    "Stick";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:
+            where = "a folder on a network drive or share. Nakagawa keeps its emulated Memory "
+                    "Stick on this computer";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME:
+            where = "a folder on a drive that is not this computer's own disk (a CD or DVD "
+                    "drive, or a drive whose type Windows could not tell)";
+            break;
+        default:
+            where = "a folder whose drive could not be checked: no part of its path could be "
+                    "found";
+            break;
+    }
+    snprintf(session->last_error, sizeof(session->last_error),
+             "Emulated Memory Stick folder refused: %.600s. %s %s. %s",
+             candidate, what, where, fix);
+    fprintf(stderr, "[LAUNCH] MEMSTICK_ROOT_REFUSED reason=%s origin=%s path=%.600s "
+                    "resolved=%.600s\n",
+            launch_memstick_verdict_reason(verdict), named ? "SR_MEMSTICK" : "derived",
+            candidate, found ? resolved : "(none)");
+    return false;
+}
+
+/* A Memory Stick root candidate inside Nakagawa's own folders: checked
+ * (NK_MEMSTICK_ROOT_DERIVED), then stored when it is writable. False only when the check
+ * refuses it, with last_error set; an unwritable candidate leaves memstick_root empty for the
+ * next one. */
+static bool launch_store_derived_memstick(NkLaunchSession *session, const char *candidate) {
+    if (!launch_memstick_root_allowed(session, candidate, NK_MEMSTICK_ROOT_DERIVED)) return false;
+    (void)launch_store_writable_dir(candidate, session->memstick_root,
+                                    sizeof(session->memstick_root));
+    return true;
+}
+
 /* #366: nk_launch.c binds the shared contract's name sources onto the
  * validated catalog entry through GENERATED index macros only
  * (NK_LAUNCH_NAME_SOURCE_<SOURCE>_INDEX, emitted by title_catalog_codegen.py
@@ -1140,6 +1281,21 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
+        nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
+        game->is_sample || game->is_showcase_package) {
+        if (reason && reason_size) snprintf(reason, reason_size,
+            "An Android package requires a stock library disc with a valid source path.");
+        return false;
+    }
+    return nk_title_manifest_import_android_package(
+        inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path,
+        SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
     const char *user_data_root,
     const NkGameEntry *game,
@@ -1659,6 +1815,13 @@ NkResult nk_launch_prepare_session_with_declarations(
                 nk_title_catalog_snapshot_release(&title_snapshot);
                 return NK_ERROR_IO;
             }
+            /* A real card, a network share or a drive's top folder is refused before any
+               folder or probe file is made there (#3739). */
+            if (forced_state > 0 &&
+                !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
                                            sizeof(session->memstick_root))) {
@@ -1675,8 +1838,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(game->prepared_root, "memstick",
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     }
     if (!session->package_launch && session->memstick_root[0] == 0 &&
@@ -1684,8 +1849,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(session->working_directory, entry->memory_stick_root,
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     }
     if (session->memstick_root[0] == 0) {
@@ -1695,8 +1862,10 @@ NkResult nk_launch_prepare_session_with_declarations(
                              : (session->title_id[0] ? session->title_id : "unidentified");
             char cand_ms[NK_MAX_PATH * 2];
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
-                (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                                sizeof(session->memstick_root));
+                if (!launch_store_derived_memstick(session, cand_ms)) {
+                    nk_title_catalog_snapshot_release(&title_snapshot);
+                    return NK_ERROR_IO;
+                }
             }
         }
     }
@@ -1907,7 +2076,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     } else {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=%d", session->config.fps_cap);
     }
-    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=1");
+    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);
     snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d", session->config.resolution_scale);
     snprintf(env_present_scaling, sizeof(env_present_scaling), "SR_PRESENT_SCALING=%s",
              session->config.present_scaling == NK_PRESENT_SCALING_INTEGER ? "integer" :
@@ -2584,10 +2753,12 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->title, sizeof(out->title), "Windows blocked the %s", program_title);
             snprintf(out->message, sizeof(out->message),
                      "Windows refused to start %s (access denied). This is often a Microsoft "
-                     "Defender attack surface reduction rule. Those rules block programs that are "
-                     "new to Windows, and every game Nakagawa builds on this PC is new. Protection "
-                     "history in Windows Security names the rule. Whoever manages it can exclude "
-                     "Nakagawa's folders. Don't turn Windows Security off.",
+                     "Defender attack surface reduction rule, which blocks programs new to "
+                     "Windows; Nakagawa builds each game on this PC from your own disc, so each "
+                     "is new. Protection history in Windows Security names the rule. Check your "
+                     "Nakagawa download against the SHA-256 on its release page and rebuild the "
+                     "game's package. If it happens again, report it on Nakagawa's issue "
+                     "tracker. Don't turn Windows Security off.",
                      program);
             break;
         case NK_SPAWN_BLOCK_THREAT:
@@ -2596,9 +2767,11 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
                      program_title);
             snprintf(out->message, sizeof(out->message),
                      "Windows Security says %s contains a threat, so Windows would not start it. "
-                     "Protection history in Windows Security names the detection. If you checked "
-                     "your download, you can allow it there and try again. Don't turn "
-                     "Windows Security off.",
+                     "Protection history in Windows Security names the detection. Nakagawa "
+                     "builds each game on this PC from your own disc. Check your Nakagawa "
+                     "download against the SHA-256 on its release page and rebuild the game's "
+                     "package. If it is still flagged, report a possible false positive on "
+                     "Nakagawa's issue tracker and to Microsoft. Don't turn Windows Security off.",
                      program);
             break;
         case NK_SPAWN_BLOCK_POLICY:
@@ -2608,7 +2781,8 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "A Windows policy on this PC does not allow %s to start. Whoever manages "
                      "this PC sets that policy (AppLocker, App Control or a software restriction "
-                     "policy). Ask them to allow Nakagawa's folders.",
+                     "policy), and only they can change it. Show them this message and its "
+                     "details. Don't turn Windows Security off.",
                      program);
             break;
     }

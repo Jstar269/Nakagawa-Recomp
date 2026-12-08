@@ -25,6 +25,7 @@
 #include "sdl3vk.h"
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
+#include "../../core/nk_shared_helpers.h"
 #include "../perf.h"
 #include "../fbcap_policy.h"
 #include "../fbcap.h"
@@ -91,6 +92,9 @@ static VkInstance       s_inst;
 static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
 static bool             s_cpu_device;
+static Sdl3VkFeatureSupport s_feature_support;
+static int              s_requested_af;
+static bool             s_interlock_asked;
 static VkDevice         s_dev;
 static uint32_t         s_qfam;
 static VkQueue          s_queue;
@@ -1243,6 +1247,9 @@ static void sdl3vk_set_app_identity(void) {
 int sdl3vk_init(const char *title) {
     s_init_steps = 0;
     s_init_found_device = 0;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     sdl3vk_set_app_identity();
     /* Android (#3220): Back is the game's pause, not the end of the run. Untrapped, a Back that
      * reaches SDL's onBackPressed lets the system finish TitleActivity, and the game ends
@@ -1399,16 +1406,27 @@ int sdl3vk_init(const char *title) {
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
-        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS && nx)
-            xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+        int extensions_known = 0;
+        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS) {
+            if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+            else extensions_known = 1;
+        }
         int have = 0, have_interlock = 0;
-        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS)
+        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
+            extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
             }
+        }
         free(xs);
+        s_feature_support.extensions_known = extensions_known != 0;
+        s_feature_support.float_controls = have != 0;
+        s_feature_support.interlock = have_interlock != 0;
+        if (!extensions_known)
+            fprintf(stderr, "sdl3vk: optional device extensions could not be queried; "
+                            "missing extensions are unknown\n");
         /* The destination-read path (#2109, sdl3vk.h). A forced path the device lacks is refused
          * with its reason, and the snapshot runs. */
         s_dst_read = SDL3VK_DST_READ_SNAPSHOT;
@@ -1419,10 +1437,12 @@ int sdl3vk_init(const char *title) {
                             "default: the interlock where the device has it\n", dst_env);
             dst_want = -2;
         }
-        if (dst_want != SDL3VK_DST_READ_SNAPSHOT) {
+        s_interlock_asked = dst_want != SDL3VK_DST_READ_SNAPSHOT;
+        if (s_interlock_asked) {
             const char *why = NULL;
             if (!have_interlock) {
-                why = "no VK_EXT_fragment_shader_interlock";
+                why = extensions_known ? "no VK_EXT_fragment_shader_interlock"
+                                       : "device extensions could not be queried";
             } else {
                 VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT il = {
                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
@@ -1431,6 +1451,11 @@ int sdl3vk_init(const char *title) {
                 VkFormatProperties fp;
                 vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
                 vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+                /* Keep every queried prerequisite, not just the first log reason. */
+                s_feature_support.pixel_interlock = il.fragmentShaderPixelInterlock != VK_FALSE;
+                s_feature_support.fragment_stores_atomics = f2.features.fragmentStoresAndAtomics != VK_FALSE;
+                s_feature_support.rgba8_storage =
+                    (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
                 if (!il.fragmentShaderPixelInterlock) why = "no fragmentShaderPixelInterlock";
                 else if (!f2.features.fragmentStoresAndAtomics) why = "no fragmentStoresAndAtomics";
                 else if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
@@ -1450,6 +1475,7 @@ int sdl3vk_init(const char *title) {
                                                .pNext = &fc };
             vkGetPhysicalDeviceProperties2(s_pdev, &p2);
             s_denorm_preserve_f32 = fc.shaderDenormPreserveFloat32 == VK_TRUE;
+            s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
     const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
@@ -1471,8 +1497,11 @@ int sdl3vk_init(const char *title) {
     if (g_ace_on && ace_effective()->af > 0) {
         VkPhysicalDeviceFeatures have;
         VkPhysicalDeviceProperties pp;
+        s_requested_af = ace_effective()->af;
         vkGetPhysicalDeviceFeatures(s_pdev, &have);
         vkGetPhysicalDeviceProperties(s_pdev, &pp);
+        s_feature_support.sampler_anisotropy = have.samplerAnisotropy != VK_FALSE;
+        s_feature_support.max_sampler_anisotropy = pp.limits.maxSamplerAnisotropy;
         if (have.samplerAnisotropy && pp.limits.maxSamplerAnisotropy >= 2.0f) {
             int device_max = pp.limits.maxSamplerAnisotropy >= 16.0f ? 16
                            : pp.limits.maxSamplerAnisotropy >= 8.0f ? 8
@@ -1897,9 +1926,17 @@ static uint32_t gamepad_button(Uint8 button) {
 static uint64_t aim_clock_ns_default(void) { return SDL_GetTicksNS(); }
 /* Test seams: the clock, and the call that grabs or frees the pointer. */
 static uint64_t (*s_aim_clock_ns)(void) = aim_clock_ns_default;
+typedef struct AimRelativeCall { bool want, done; } AimRelativeCall;
+static void aim_relative_mode_on_this_stack(void *arg) {
+    AimRelativeCall *call = (AimRelativeCall *)arg;
+    call->done = SDL_SetWindowRelativeMouseMode(s_win, call->want);
+}
+/* Android grabs the pointer through Java: the thread stack, as in poll_input. */
 static bool aim_relative_mode_default(bool want) {
     if (!s_win || s_window_hidden) return false;   /* headless runs never grab the pointer */
-    return SDL_SetWindowRelativeMouseMode(s_win, want);
+    AimRelativeCall call = {want, false};
+    sr_coro_call_on_thread_stack(aim_relative_mode_on_this_stack, &call);
+    return call.done;
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
 static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
@@ -2285,11 +2322,81 @@ static void poll_input_on_this_stack(void *arg) {
    accepts a JNI call only from the stack it registered for the thread, so a present or a
    controller read made from a guest coroutine pumps on the thread's own stack (sr_coro.h). On
    the desktop backends this is a plain call. */
+/* The display may sleep unless the game is being played (#3750). SDL keeps it awake from video
+ * start; a paused game (sdl3vk_set_play_paused) or a minimised or backgrounded window gives the
+ * system its screen saver and display sleep back, and play takes them again. Checked after every
+ * event pump, so a minimise or restore is seen at the next frame; SDL is told only of a change. */
+static int s_play_paused;
+static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
+
+/* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the setting goes
+ * through Java. */
+static void display_awake_on_this_stack(void *arg) {
+    int *awake = (int *)arg;
+    if (!(*awake ? SDL_DisableScreenSaver() : SDL_EnableScreenSaver())) *awake = -1;
+}
+
+static void display_awake_sync(void) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    const int awake = !s_play_paused && !sdl3vk_window_minimized();
+    if (awake == s_display_kept_awake) return;
+    int result = awake;
+    sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
+    /* SDL records the request even when the video driver cannot pass it on (it then says the
+     * operation is unsupported), so the request is what is remembered; the log says it once. */
+    s_display_kept_awake = awake;
+    static int reported;
+    if (result < 0 && !reported) {
+        reported = 1;
+        fprintf(stderr, "sdl3vk: the display's sleep setting could not be passed on: %s\n",
+                SDL_GetError());
+    }
+}
+
+void sdl3vk_set_play_paused(int paused) {
+    s_play_paused = paused != 0;
+    display_awake_sync();
+}
+
 static void poll_input(int *quit) {
     sr_coro_call_on_thread_stack(poll_input_on_this_stack, quit);
+    display_awake_sync();
 }
 
 bool sdl3vk_uses_cpu(void) { return s_dev && s_cpu_device; }
+
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked) {
+    uint32_t missing = 0u;
+    if (!support || !gpu_ge_asked) return 0u;
+    if (requested_af > 0) {
+        if (!support->sampler_anisotropy)
+            missing |= 1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY;
+        else if (support->max_sampler_anisotropy < (float)requested_af)
+            missing |= 1u << NK_RENDER_FEATURE_ANISOTROPY_LEVEL;
+    }
+    /* A failed query is unknown, and an absent extension leaves its feature bits unqueried. */
+    if (support->extensions_known) {
+        if (gpu_tnl_asked) {
+            if (!support->float_controls) missing |= 1u << NK_RENDER_FEATURE_FLOAT_CONTROLS;
+            else if (!support->denorm_preserve_f32) missing |= 1u << NK_RENDER_FEATURE_DENORM_PRESERVE_F32;
+        }
+        if (interlock_asked) {
+            if (!support->interlock) missing |= 1u << NK_RENDER_FEATURE_INTERLOCK;
+            else {
+                if (!support->pixel_interlock) missing |= 1u << NK_RENDER_FEATURE_PIXEL_INTERLOCK;
+                if (!support->fragment_stores_atomics) missing |= 1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS;
+                if (!support->rgba8_storage) missing |= 1u << NK_RENDER_FEATURE_RGBA8_STORAGE;
+            }
+        }
+    }
+    return missing;
+}
+
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked) {
+    return s_dev ? sdl3vk_missing_features_for(&s_feature_support, gpu_ge_asked, gpu_tnl_asked,
+                                               s_requested_af, s_interlock_asked) : 0u;
+}
 
 int sdl3vk_get_vk(Sdl3VkInfo *out) {
     if (!s_dev || !out) return 0;
@@ -2362,6 +2469,14 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
 
 int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
 
+/* Android shows and hides its system keyboard through Java, so the switch goes through the
+ * thread stack as event pumping does (poll_input). The keyboard and the system dialogs claim the
+ * text input from the guest's VBLANK, on a guest coroutine. */
+static void set_text_input_on_this_stack(void *arg) {
+    if (*(const int *)arg) SDL_StartTextInput(s_win);
+    else SDL_StopTextInput(s_win);
+}
+
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
 void sdl3vk_set_text_claim(int on) {
@@ -2374,10 +2489,8 @@ void sdl3vk_set_text_claim(int on) {
         /* A finger holding a button lets go: the game keeps none of it while the keyboard is
          * open, nor after, as with a key held then. */
         nk_touch_controls_init(&s_touch);
-        if (s_win) SDL_StartTextInput(s_win);
-    } else if (s_win) {
-        SDL_StopTextInput(s_win);
     }
+    if (s_win) sr_coro_call_on_thread_stack(set_text_input_on_this_stack, &on);
 }
 
 int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
@@ -3811,8 +3924,14 @@ int sdl3vk_set_fullscreen(int on) {
     return 1;
 }
 
-void sdl3vk_wait_events(uint32_t timeout_ms) {
+static void wait_events_on_this_stack(void *arg) {
+    uint32_t timeout_ms = *(const uint32_t *)arg;
     (void)SDL_WaitEventTimeout(NULL, timeout_ms > (uint32_t)INT32_MAX ? INT32_MAX : (Sint32)timeout_ms);
+}
+
+/* Waiting pumps the events, which reaches Java on Android (poll_input). */
+void sdl3vk_wait_events(uint32_t timeout_ms) {
+    sr_coro_call_on_thread_stack(wait_events_on_this_stack, &timeout_ms);
 }
 
 int sdl3vk_present_scaling(void) { return s_scaling; }
@@ -4110,12 +4229,22 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
  * use this file's state directly, so they are included here rather than compiled separately. */
 #include "sdl3vk_selftest.inc"
 
+static void shutdown_on_this_stack(void *unused);
+
 /* Releases everything sdl3vk_init and the presenter created, in reverse creation order (each
  * child before its parent), and clears every handle and the renderer state. It is also
  * sdl3vk_init's unwind, so it acts only on what exists; a second call does nothing (#1377). Its
  * SDL_Init is undone with SDL_QuitSubSystem, not SDL_Quit, so the audio backend's subsystem
- * (audio_sdl3.c) stays up until that backend's own cleanup. */
+ * (audio_sdl3.c) stays up until that backend's own cleanup. Closing the window, the gamepad and
+ * the video subsystem reaches Java on Android, and a guest coroutine can end the run (a route
+ * stop, the pause menu's quit), so the teardown runs on the thread stack, as event pumping does
+ * (poll_input). */
 void sdl3vk_shutdown(void) {
+    sr_coro_call_on_thread_stack(shutdown_on_this_stack, NULL);
+}
+
+static void shutdown_on_this_stack(void *unused) {
+    (void)unused;
     if (s_present_busy_image || s_present_busy_slot) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown rather than waited for: %llu with "
                         "every swapchain image still held by the presentation engine, %llu with "
@@ -4196,6 +4325,9 @@ void sdl3vk_shutdown(void) {
     s_dev = VK_NULL_HANDLE;
     s_pdev = VK_NULL_HANDLE;
     s_cpu_device = false;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
     if (s_validation_msgr && s_validation_destroy) {
@@ -4224,6 +4356,8 @@ void sdl3vk_shutdown(void) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST
     s_window_minimized_fault = 0;

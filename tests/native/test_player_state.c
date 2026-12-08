@@ -1471,6 +1471,7 @@ static const NkPackageBuildIdentity *g_fixture_build_identity = NULL;
 /* Extra build-report members the next fixture package carries, each with its leading
  * comma; empty for none. */
 static const char *g_fixture_report_extra = "";
+static const char *g_fixture_guest_module_hash;
 static const char *g_fixture_runtime_extra = "";
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
@@ -1628,13 +1629,21 @@ static void write_runtime_package_fixture_variant(
                  disc_id, region);
     }
     if (!source_media_json) source_media_json = "null";
+    char identity_modules[160] = "[]", input_modules[192] = "[]";
+    if (g_fixture_guest_module_hash) {
+        snprintf(identity_modules, sizeof(identity_modules),
+                 "[{\"name\":\"fixture.prx\",\"sha256\":\"%s\"}]", g_fixture_guest_module_hash);
+        snprintf(input_modules, sizeof(input_modules),
+                 "[{\"load_address\":\"0x00000000\",\"name\":\"fixture.prx\",\"sha256\":\"%s\"}]",
+                 g_fixture_guest_module_hash);
+    }
     int identity_length = snprintf(identity_json, sizeof(identity_json),
         "{\"container\":null,\"disc\":%s,\"format\":\"nakagawa-title-input-identity\","
         "\"main_executable\":{\"name\":\"EBOOT.BIN\",\"sha256\":\"%s\"},"
         "\"manifest\":{\"id\":\"%s\",\"schema_version\":1},"
-        "\"modules\":[],\"param_sfo\":null,\"psp_header\":null,\"schema_version\":2,"
+        "\"modules\":%s,\"param_sfo\":null,\"psp_header\":null,\"schema_version\":2,"
         "\"source_media\":%s}",
-        disc_identity_json, input_executable_sha256, title_id, source_media_json);
+        disc_identity_json, input_executable_sha256, title_id, identity_modules, source_media_json);
     assert(identity_length > 0 && (size_t)identity_length < sizeof(identity_json));
     int identity_hash_length = snprintf(identity_hash_input,
         sizeof(identity_hash_input), "%s\n", identity_json);
@@ -1652,7 +1661,9 @@ static void write_runtime_package_fixture_variant(
              identity_dir, nk_platform_path_separator());
     write_text_file(identity_path, identity_json);
 
-    fixture_sha_bytes("[]\n", 3, modules_digest);
+    char modules_hash_input[sizeof(input_modules) + 2];
+    snprintf(modules_hash_input, sizeof(modules_hash_input), "%s\n", input_modules);
+    fixture_sha_bytes(modules_hash_input, strlen(modules_hash_input), modules_digest);
     int aot_components_length = snprintf(aot_components_json, sizeof(aot_components_json),
         "{\"analyzer_codegen_epoch\":\"analyzer-codegen-v1\","
         "\"analyzer_sha256\":\"%s\",\"codegen_options_sha256\":\"%s\","
@@ -1692,10 +1703,10 @@ static void write_runtime_package_fixture_variant(
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
         "\"input_hashes\":{\"manifest\":{\"sha256\":\"%064d\"},"
-        "\"executable\":{\"sha256\":\"%s\"},\"modules\":[],\"psp_header\":null},"
+        "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
-        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256,
+        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256, input_modules,
         g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
@@ -1714,7 +1725,7 @@ static void write_runtime_package_fixture_variant(
         "\"kind\":\"retail\",\"manifest_sha256\":\"%064d\","
         "\"protected_digest\":\"%064d\"},"
         "\"inputs\":{\"manifest\":{\"sha256\":\"%064d\"},"
-        "\"executable\":{\"sha256\":\"%s\"},\"modules\":[],\"psp_header\":null},"
+        "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"title_input_identity\":%s,"
         "\"runtime\":{\"abi\":\"CpuState\",\"abi_version\":%u,"
         "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x00000000\","
@@ -1723,7 +1734,7 @@ static void write_runtime_package_fixture_variant(
         "\"executable\":{\"path\":\"%s\",\"sha256\":\"%s\","
         "\"guest_entry\":\"0x00000000\"},\"generated_objects\":[],"
         "\"required_local_assets\":[],\"build_report\":\"build-report.json\"}\n",
-        cache_json, title_id, 0, 0, 0, input_executable_sha256, identity_json,
+        cache_json, title_id, 0, 0, 0, input_executable_sha256, input_modules, identity_json,
         (unsigned)abi_version, 0, g_fixture_runtime_extra, executable_relative_path,
         executable_hash);
     assert(package_length > 0 && (size_t)package_length < sizeof(package_json));
@@ -4308,8 +4319,6 @@ static void test_error_cards_are_plain(void) {
                   "video playback") == 0);
     assert(strcmp(player_runtime_stop_feature("unsupported-import-sceutilitysavedatainitstart"),
                   "a system dialog") == 0);
-    assert(strcmp(player_runtime_stop_feature("osk-host-unavailable"),
-                  "the on-screen keyboard") == 0);
     assert(strcmp(player_runtime_stop_feature("unsupported-interpreter-form"),
                   "a processor feature") == 0);
     assert(strcmp(player_runtime_stop_feature("host-fiber-stack-exhausted"),
@@ -4372,30 +4381,53 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
     assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit") != NULL);
     {
-        /* The log's path as Copy details shows it: an absolute build root (CMake's binary tree, or
-           a BUILD_ROOT under the profile) goes through the same "~" and "<user>" rewrite. */
+        /* The real run log is the one place this fixture can show a drive path. */
+        const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+        char profile[MAX_PATH_LEN];
+        char user[256];
         char shown_home[NATIVE_TEST_PATH_MAX + 128];
         char shown[NATIVE_TEST_PATH_MAX + 128];
         char expected[NATIVE_TEST_PATH_MAX + 160];
-        (void)player_display_text_with_home(report_run_log, nk_platform_env_home_dir(), shown_home,
+        if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
+            profile[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
+            user[0] = '\0';
+        (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, nk_platform_env_user_name(), shown,
-                                     sizeof(shown)));
+        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
-        assert(strstr(report, expected) != NULL);
-        assert(strstr(report, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        char *log_line = strstr(report, "\nLog file: ");
+        assert(log_line != NULL);
+        assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
+        /* Start at the checked line's trailing newline to include the next line. */
+        const char *log_end = log_line + strlen(expected);
+        assert(strstr(log_end, "\nLog file: ") == NULL);
+        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
+
+        /* Keep rejecting unrelated Windows paths before and after the checked line. */
+        *log_line = '\0';
+        assert(strchr(report, '\\') == NULL && strchr(log_end, '\\') == NULL);
+        assert(strstr(report, ":/") == NULL && strstr(log_end, ":/") == NULL);
+        *log_line = '\n';
     }
     assert(strstr(report, "Last boot events:\n"
                           "  BOOT_EVENT phase=boot reason=entry entry=0x08804000\n"
                           "  BOOT_EVENT phase=stop") != NULL);
     assert(strstr(report, "0x08a9c92c") == NULL);
     assert(strstr(report, "synthetic runtime output") == NULL);
-    /* Only the user's own log location: no other path, no profile folder. */
-    assert(strchr(report, '\\') == NULL);
-    assert(strstr(report, ":/") == NULL);
-    const char *profile = getenv("USERPROFILE");
-    if (!profile || !profile[0]) profile = getenv("HOME");
-    if (profile && strlen(profile) > 3) assert(strstr(report, profile) == NULL);
+    {
+        /* Check both replacements without relying on the build root or the host identity. */
+        static const char profile[] = "C:" "/nk-fixture-profile";
+        static const char user[] = "nk-fixture-user";
+        snprintf(app->last_error.details, sizeof(app->last_error.details),
+                 "Opened %s/cache for %s", profile, user);
+        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user,
+                                                  report, sizeof(report)) > 0);
+        assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, user) == NULL);
+    }
     remove(report_run_log);
 
     /* Restart game asks the main loop to relaunch the same game off the UI
@@ -4557,6 +4589,29 @@ static void test_windows_block_cards_name_the_block(void) {
         assert(strstr(app->last_error.boundary_text, expected) != NULL);
         assert(strstr(app->last_error.boundary_text, "test00042-v1.exe") != NULL);
     }
+    /* #3750: each block says what happened and gives only safe steps. It never suggests an
+       exclusion or allowing a detection, says not to turn Windows Security off, and fits whole
+       for the longest program name a caller passes (the updater's archive tool). */
+    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        NkSpawnBlockReport safe;
+        assert(nk_launch_describe_spawn_block(blocks[i].os_error,
+                                               "Windows' archive tool (tar.exe)", "archive tool",
+                                               "tar.exe", &safe));
+        assert(strlen(safe.message) + 1u < sizeof(safe.message));
+        assert(strstr(safe.message, "Don't turn Windows Security off.") != NULL);
+        assert(strstr(safe.message, "exclu") == NULL);
+        assert(strstr(safe.message, "allow it") == NULL);
+        assert(strstr(safe.message, "to allow") == NULL);
+        if (blocks[i].os_error < 1260) {
+            assert(strstr(safe.message, "from your own disc") != NULL);
+            assert(strstr(safe.message, "SHA-256 on its release page") != NULL);
+            assert(strstr(safe.message, "rebuild the game's package") != NULL);
+            assert(strstr(safe.message, "issue tracker") != NULL);
+        }
+        if (safe.block == NK_SPAWN_BLOCK_THREAT)
+            assert(strstr(safe.message, "false positive") != NULL &&
+                   strstr(safe.message, "Microsoft") != NULL);
+    }
 #endif
     /* Any other refusal keeps the plain launch-failure card. */
     work->session.process.spawn_error = 2;
@@ -4679,6 +4734,127 @@ static const char *android_demo_skip_line(PlayerApp *app, const char *disc) {
             strstr(line, "skipped: ")) return line;
     }
     return NULL;
+}
+
+static void test_android_package_import_validates_before_publish(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *entry = &nk_title_catalog_entries[i];
+        if (entry->id && strncmp(entry->id, "showcase-", 9) == 0 &&
+            entry->primary_disc_id) title = entry;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char path[NK_MAX_PATH + 128], library[NK_MAX_PATH + 128], image[NK_MAX_PATH + 128];
+    char installed[NK_MAX_PATH + 74], identity[NK_MAX_PATH + 139], reason[512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/android-import-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/android-import-destination", root);
+    snprintf(iso, sizeof(iso), "%s/android-import.iso", root);
+    snprintf(seed, sizeof(seed), "%s/android-import.seed", root);
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    char hash[65], media[256];
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    static const char module_bytes[] = "module fixture";
+    fixture_sha_bytes(module_bytes, sizeof(module_bytes) - 1, hash);
+    g_fixture_guest_module_hash = hash;
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION,
+        ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    g_fixture_guest_module_hash = NULL;
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(path, sizeof(path), "%s/%s.exe", package, title->id);
+    snprintf(library, sizeof(library), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(path, library) == 0);
+    snprintf(path, sizeof(path), "%s/%s_image.bin", package, title->id);
+    snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(path, image) == 0);
+
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
+             destination, disc);
+    /* The package and its completion record can otherwise agree while omitting a guest module. */
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    if (!strstr(reason, "modules/fixture.prx"))
+        fprintf(stderr, "Android import omission returned an unexpected reason: %s\n", reason);
+    assert(strstr(reason, "modules/fixture.prx") && nk_platform_path_missing(installed));
+    assert(nk_platform_path_missing(identity));
+
+    /* Add the module artifact and require the importer to verify and copy it. */
+    snprintf(path, sizeof(path), "%s/modules", package);
+    assert(nk_platform_mkdir_p_private(path));
+    char module[NK_MAX_PATH + 128];
+    snprintf(module, sizeof(module), "%s/modules/fixture.prx", package);
+    write_text_file(module, module_bytes);
+    fixture_sha_file(module, hash);
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
+    char *completion = read_text_file(path);
+    assert(completion);
+    char *end = strrchr(completion, ']');
+    assert(end);
+    *end = '\0';
+    char manifest[8192];
+    int written = snprintf(manifest, sizeof(manifest),
+                           "%s,{\"path\":\"modules/fixture.prx\",\"sha256\":\"%s\"}]}\n",
+                           completion, hash);
+    assert(written > 0 && (size_t)written < sizeof(manifest));
+    write_text_file(path, manifest);
+    free(completion);
+
+    assert(nk_title_manifest_validate_aot_package(destination, disc, NULL, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+        sizeof(reason)) == NK_RUNTIME_PACKAGE_MISSING);
+    write_text_file(module, "module changed");
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(strstr(reason, "modules/fixture.prx") && nk_platform_path_missing(installed));
+    assert(nk_platform_path_missing(identity));
+
+    write_text_file(module, module_bytes);
+    char identity_parent[NK_MAX_PATH + 85];
+    snprintf(identity_parent, sizeof(identity_parent), "%s/title-input-identities/%s",
+             destination, disc);
+    assert(nk_platform_mkdir_p_private(identity_parent));
+    write_text_file(identity, "different identity");
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    char *saved = read_text_file(identity);
+    assert(saved && strcmp(saved, "different identity") == 0 && nk_platform_path_missing(installed));
+    free(saved);
+    assert(nk_remove_utf8(identity) == 0);
+    assert(nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    snprintf(path, sizeof(path), "%s/modules/fixture.prx", installed);
+    char copied_hash[65];
+    fixture_sha_file(path, copied_hash);
+    assert(strcmp(hash, copied_hash) == 0 && nk_platform_file_exists(identity));
+    assert(nk_title_manifest_validate_aot_package(destination, disc, NULL, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
@@ -17143,6 +17319,7 @@ int main(int argc, char **argv) {
     test_windows_block_cards_name_the_block();
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
+    test_android_package_import_validates_before_publish();
     test_build_outcome_is_shown_once_per_session();
     test_display_path_hides_profile_folder();
     test_report_this_game();
@@ -20320,6 +20497,36 @@ int main(int argc, char **argv) {
         /* A later launch gets a fresh attempt once the loop clears the latch. */
         assert(player_app_should_attempt_window_handoff(true, true, false, true) == true);
 
+        /* #3740: a launcher no one sees draws nothing, and one behind a running game or out
+           of sight wakes no more than every 250 ms; one in use keeps the UI's own pace, and a
+           screenshot or UI-test run (no interactive window) is never slowed. */
+        {
+            PlayerLauncherPace pace;
+            /* In front, nothing running: the motion's 16 ms wake and drawing. */
+            pace = player_launcher_pace(true, true, true, false, 16u);
+            assert(pace.draw && pace.wait_ms == 16u);
+            /* In front while a game runs (the user went back to it): its own pace. */
+            pace = player_launcher_pace(true, true, true, true, 16u);
+            assert(pace.draw && pace.wait_ms == 16u);
+            /* Minimised, hidden or covered: no drawing and the long wait, with or
+               without a game. */
+            pace = player_launcher_pace(true, false, true, false, 16u);
+            assert(!pace.draw && pace.wait_ms == PLAYER_LAUNCHER_AWAY_WAIT_MS);
+            pace = player_launcher_pace(true, false, false, true, 50u);
+            assert(!pace.draw && pace.wait_ms == PLAYER_LAUNCHER_AWAY_WAIT_MS);
+            /* Seen behind a running game: it still draws, so a notice about the game
+               shows, but at the long wait. */
+            pace = player_launcher_pace(true, true, false, true, 16u);
+            assert(pace.draw && pace.wait_ms == PLAYER_LAUNCHER_AWAY_WAIT_MS);
+            /* A longer wait the UI asks for is kept. */
+            pace = player_launcher_pace(true, false, false, true, 1000u);
+            assert(!pace.draw && pace.wait_ms == 1000u);
+            /* No interactive window: drawn at its own pace even when "not seen". */
+            pace = player_launcher_pace(false, false, false, true, 16u);
+            assert(pace.draw && pace.wait_ms == 16u);
+            assert(PLAYER_LAUNCHER_AWAY_WAIT_MS >= 250u);
+        }
+
         /* The child requests foreground once only after the launcher handoff
            marker exists and a visible, non-headless window is available. */
         {
@@ -23390,6 +23597,126 @@ int main(int argc, char **argv) {
                    !rep->render_notice_hidden[NK_RENDER_FALLBACK_SOFTWARE_GE]);
             assert(dev_log_contains(rep, "render path: presenter=gdi ge=software "
                                          "fallback=gdi_presenter"));
+        }
+
+        /* #2151: extended records travel through the real session event reader. These use
+           the existing APIs and literal wire records: the missing-feature case must gain a
+           notice, and a CPU device must keep both its CPU fact and its missing features. */
+        {
+            static const char *const records[] = {
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy,fragmentStoresAndAtomics t_ns=77\n",
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,shaderDenormPreserveFloat32,"
+                "fragmentStoresAndAtomics t_ns=77\n"
+            };
+            for (size_t f = 0u; f < sizeof(records) / sizeof(records[0]); ++f) {
+                const char *heading = NULL;
+                const char *text = NULL;
+                char status[512];
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, 0) && rep->is_game_running);
+                (void)player_app_monitor_game_session(rep, 96000 + (uint64_t)f * 1000);
+                assert(!rep->render_path_known);
+                assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                assert(append_runtime_event(rep->boot_event_file_path, records[f]));
+                (void)player_app_monitor_game_session(rep, 96500 + (uint64_t)f * 1000);
+                bool shown = player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text);
+                assert(shown && heading != NULL && text != NULL);
+                assert(strstr(text, "anisotropic filtering") != NULL);
+                assert(strstr(text, "fragment storage") != NULL);
+                if (f == 1u) {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
+                    assert(strstr(text, "Vulkan is running on the CPU") != NULL);
+                    assert(strstr(text, "precise shader maths") != NULL);
+                } else {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
+                    assert(strcmp(heading, "Graphics features unavailable") == 0);
+                }
+                assert(nk_render_path_event_format(&rep->render_path, status, sizeof(status)) > 0);
+                assert(strstr(status, "missing_features=samplerAnisotropy") != NULL);
+                assert(strstr(status, "fragmentStoresAndAtomics") != NULL);
+                assert(rep->game_count > 1);
+                assert(!player_app_render_notice(rep, rep->games[1].disc_id, &heading, &text));
+                if (f == 1u) {
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                    assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+                    char after_hide[512];
+                    assert(nk_render_path_event_format(&rep->render_path, after_hide,
+                                                       sizeof(after_hide)) > 0);
+                    assert(strcmp(status, after_hide) == 0);  /* Hide keeps the reported facts. */
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+            /* A new feature shows without reviving the hidden feature or CPU warning. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 98000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,maxSamplerAnisotropy t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 98500);
+            const char *heading = NULL;
+            const char *text = NULL;
+            assert(player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(strcmp(heading, "Graphics features unavailable") == 0);
+            assert(strstr(text, "requested filtering level") != NULL);
+            assert(strstr(text, "Vulkan is running on the CPU") == NULL);
+            assert(strstr(text, "anisotropic filtering") == NULL);
+            assert(player_app_render_card_notice(rep, rep->games[0].disc_id));
+            assert(!player_app_render_card_notice(rep, rep->games[1].disc_id));
+            char mixed_status[512];
+            assert(nk_render_path_event_format(&rep->render_path, mixed_status,
+                                               sizeof(mixed_status)) > 0);
+            assert(strstr(mixed_status, "missing_features=samplerAnisotropy,maxSamplerAnisotropy")
+                   != NULL);
+            player_app_hide_render_notice(rep);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+
+            /* Dismissing the same feature on a second title must leave the first title's
+               dismissal intact. The second title still sees it until it uses Hide. */
+            static const char shared_feature[] =
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy t_ns=77\n";
+            const int titles[] = {second_index, first_index};
+            for (size_t i = 0u; i < sizeof(titles) / sizeof(titles[0]); ++i) {
+                const char *disc = i == 0u ? disc2 : disc_id;
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, titles[i]));
+                assert(append_runtime_event(rep->boot_event_file_path, shared_feature));
+                (void)player_app_monitor_game_session(rep, 98700 + (uint64_t)i * 100);
+                assert(rep->render_path_known);
+                const bool show_notice = i == 0u;
+                assert(player_app_render_notice(rep, disc, &heading, &text) == show_notice);
+                assert((player_app_render_card_notice(rep, disc) != NULL) == show_notice);
+                if (show_notice) {
+                    assert(strstr(text, "anisotropic filtering") != NULL);
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_card_notice(rep, disc));
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+
+            /* A legacy healthy launch must not inherit the preceding device's feature list. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 99000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 99500);
+            assert(rep->render_path_known);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            char legacy[512];
+            assert(nk_render_path_event_format(&rep->render_path, legacy, sizeof(legacy)) > 0);
+            assert(strstr(legacy, "missing_features=") == NULL);
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
         }
 
         /* #2151: while the GPU renderer draws, the runtime reports each effect it hands to the

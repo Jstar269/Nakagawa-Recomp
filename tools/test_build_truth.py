@@ -1137,9 +1137,11 @@ class PortableCoreSourceSetTests(unittest.TestCase):
     rides on the same set.  This test pins the set exactly: dropping (or
     silently reordering) an entry fails here, so no file can lose its Linux
     compile coverage without a deliberate, reviewed edit to this expectation.
-    It also keeps the documented exclusions honest: sched.c, the gpu_sdl3vk
-    backend and the *_selftest mains are deliberately NOT in the set (SDL3 or
-    Vulkan host dependencies; selftest mains, not library objects).
+    It also keeps the documented exclusions honest: the gpu_sdl3vk backend and
+    the *_selftest mains are deliberately NOT in the set (SDL3 or Vulkan host
+    dependencies; selftest mains, not library objects). sched.c is in it: the set
+    is the runtime's no-SDL3 configuration, and the scheduler builds there without
+    SDL3 (#3734; PortableCoreSdl3AuditTests).
     """
 
     EXPECTED_PORTABLE_SRCS = (
@@ -1166,6 +1168,7 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         "src/rt/ge.c",
         "src/rt/h264_null.c",
         "src/rt/sr_coro.c",
+        "src/rt/sched.c",
     )
 
     def test_portable_core_srcs_is_pinned(self):
@@ -1176,6 +1179,106 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         self.assertIsNotNone(match, "PORTABLE_CORE_SRCS missing from the Makefile")
         entries = tuple(match.group(1).replace("\\\n", " ").split())
         self.assertEqual(entries, self.EXPECTED_PORTABLE_SRCS)
+
+
+class PortableCoreSdl3AuditTests(unittest.TestCase):
+    """The no-SDL3 objects reach no SDL3 header, whether or not this host has SDL3 (#3734).
+
+    The portable-core objects are the runtime's no-SDL3 configuration. Compiling them on a host
+    with SDL3 installed passed while sched.c included SDL3 unconditionally, because the compiler
+    found SDL3 in its default include path; every build on a host without SDL3 then stopped at
+    sched.c. portable-core-objects now first runs portable-core-sdl3-audit, which has the
+    preprocessor list every header each source reaches, found or not (-M -MG). These cases run
+    the real Makefile, so they say the same on the hosted Python shards (no SDL3) and on a
+    developer machine that has it."""
+
+    def setUp(self) -> None:
+        self.make = shutil.which("mingw32-make") or shutil.which("make")
+        if not shutil.which("gcc"):
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required")
+        if not self.make:
+            self.skipTest("GNU Make is required")
+        if os.name == "nt" and not shutil.which("sh"):
+            self.skipTest("the audit recipe needs a POSIX sh on PATH (docs/SETUP.md, PATH order)")
+        self.build_root = _scratch_build_root(self, "portable-core-sdl3")
+
+    def _audit(self, *assignments: str) -> subprocess.CompletedProcess:
+        return _run_scratch_make(
+            cast(str, self.make), "CC=gcc", "GAME_NAME=probe", *assignments,
+            "portable-core-sdl3-audit",
+            build_root=self.build_root, log_dir=self.build_root.parent / "logs",
+        )
+
+    def test_the_no_sdl3_sources_reach_no_sdl3_header(self) -> None:
+        self.assertRegex(read_makefile(ROOT),
+                         r"(?m)^portable-core-objects: portable-core-sdl3-audit \$\(PORTABLE_CORE_OBJS\)$")
+        proc = self._audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS)
+        self.assertIn(f"portable-core-sdl3-audit: PASS: {count} no-SDL3 sources reach no SDL3 header",
+                      proc.stdout)
+
+    def test_an_sdl3_include_fails_by_name_and_a_guarded_one_does_not(self) -> None:
+        sources = self.build_root.parent / "sources"
+        sources.mkdir(parents=True)
+        reaches = sources / "reaches_sdl3.c"
+        reaches.write_text("#include <SDL3/SDL_timer.h>\nint reaches_sdl3;\n", encoding="ascii")
+        guarded = sources / "guarded_sdl3.c"
+        guarded.write_text("#ifdef SR_SDL3VK\n#include <SDL3/SDL_timer.h>\n#endif\n"
+                           "int guarded_sdl3;\n", encoding="ascii")
+        proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={guarded.as_posix()} {reaches.as_posix()}")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header: "
+                      f"{reaches.as_posix()}\n", proc.stderr)
+        self.assertNotIn(guarded.as_posix(), proc.stderr)
+        self.assertNotIn("fatal error", proc.stderr, "the audit must not depend on SDL3 being absent")
+
+        proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={guarded.as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_a_test_for_installed_sdl3_fails_by_name_on_every_host(self) -> None:
+        # Second reading of #3769: a source that includes SDL3 only where
+        # `__has_include(<SDL3/...>)` finds it reaches no SDL3 header on a host without SDL3
+        # and one on a host with it, so -M -MG alone answers differently on the two. The audit
+        # names it on both, here in the source and in a header the source includes.
+        sources = self.build_root.parent / "sources"
+        sources.mkdir(parents=True)
+        probe = ("#if defined(__has_include)\n#if __has_include(<SDL3/SDL_timer.h>)\n"
+                 "#include <SDL3/SDL_timer.h>\n#endif\n#endif\n")
+        direct = sources / "probes_sdl3.c"
+        direct.write_text(probe + "int probes_sdl3;\n", encoding="ascii")
+        (sources / "probes_sdl3.h").write_text(probe, encoding="ascii")
+        indirect = sources / "includes_a_probe.c"
+        indirect.write_text('#include "probes_sdl3.h"\nint includes_a_probe;\n', encoding="ascii")
+        # Review of b4dc24520: on a host with SDL3 the two probes above take their #include, so
+        # -M -MG names them even without the `__has_include` rule. A source that only tests for
+        # SDL3 and never includes it reaches no SDL3 header on any host: only that rule names it.
+        tests_only = sources / "tests_for_sdl3.c"
+        tests_only.write_text("#if defined(__has_include)\n#if __has_include(<SDL3/SDL.h>)\n"
+                              "#define TESTS_FOR_SDL3_FOUND 1\n#endif\n#endif\n"
+                              "int tests_for_sdl3;\n", encoding="ascii")
+        proc = self._audit("PORTABLE_CORE_SDL3_AUDIT_SRCS="
+                           f"{direct.as_posix()} {indirect.as_posix()} {tests_only.as_posix()}")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header: "
+                      f"{direct.as_posix()} {indirect.as_posix()} {tests_only.as_posix()}\n",
+                      proc.stderr)
+
+    def test_the_3ds_build_takes_its_clock_and_threads_from_sdl3(self) -> None:
+        # Review of b4dc24520 (M4): the 3DS Lite build compiles SDL3 for the 3DS, so sched.c's
+        # SCHED_HOST_SDL3 must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
+        # so the preprocessor answers here: the headers sched.c reaches under each definition.
+        def sdl3_headers(*defines: str) -> set[str]:
+            proc = subprocess.run(
+                ["gcc", "-std=c11", "-Isrc/rt", "-Isrc/core", *defines, "-M", "-MG", "src/rt/sched.c"],
+                cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return {word.split("SDL3/", 1)[1] for word in proc.stdout.split() if "SDL3/" in word}
+
+        wanted = {"SDL_mutex.h", "SDL_thread.h", "SDL_timer.h", "SDL_video.h"}
+        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost SCHED_HOST_SDL3")
+        self.assertLessEqual(wanted, sdl3_headers("-DSR_SDL3VK"))
+        self.assertEqual(sdl3_headers(), set(), "the no-SDL3 configuration reaches SDL3")
 
 
 class PortableCoreProfileTests(unittest.TestCase):

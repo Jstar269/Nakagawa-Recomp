@@ -14,16 +14,22 @@ it shares with the desktop build are checked here, without an SDK:
 - the app asks for no permission at all (the product is offline, AGENTS.md section 5);
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
+
+`AndroidShowcaseBuildTests` checks real libraries instead: the showcase packages that hosted
+android_build compiles for aarch64-linux-android with the NDK Clang (#3444), or a local build
+named by its environment variables.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -200,6 +206,52 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
+    # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
+    # manager, the text input shows the system keyboard, and window
+    # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
+    # would too, but the presenter refuses a fullscreen change on Android before SDL
+    # (sdl3vk_fullscreen), and the window is made full screen by the activity.
+    JAVA_REACHING_SDL_CALLS = (
+        "SDL_PollEvent", "SDL_PumpEvents", "SDL_WaitEvent", "SDL_WaitEventTimeout",
+        "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
+        "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
+        "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
+        "SDL_OpenGamepad", "SDL_CloseGamepad",
+        "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
+        "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
+        "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
+        "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
+    )
+
+    def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
+        """The JVM takes a JNI call made from a guest coroutine's stack, which lies outside the
+        stack it registered for the thread, for a stack overflow. SDL leaves that
+        StackOverflowError pending, and the thread's next JNI call aborts the process under
+        CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
+        So each such call in the presenter sits in a function that only
+        sr_coro_call_on_thread_stack runs, or in sdl3vk_init's window setup, which runs before the
+        scheduler starts a guest thread."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
+        source = re.sub(r"//[^\n]*", "", source)
+        lines = source.splitlines()
+        on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
+        before_the_guest = {"sdl3vk_init", "sdl3vk_create_window"}
+        definition = re.compile(r"^[A-Za-z_][\w \*]*?\b(\w+)\([^;{}]*\)\s*\{\s*$")
+        calls = re.compile(r"\b(" + "|".join(self.JAVA_REACHING_SDL_CALLS) + r")\s*\(")
+        found = 0
+        for number, line in enumerate(lines):
+            for call in calls.findall(line):
+                found += 1
+                owner = next((m.group(1) for m in (definition.match(text) for text in
+                              reversed(lines[:number])) if m), None)
+                with self.subTest(call=call, line=number + 1, function=owner):
+                    self.assertIn(owner, on_thread_stack | before_the_guest)
+        self.assertGreaterEqual(found, 6)
+        self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
+                         "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+
     def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
         """The default APK (no -Pnk.demos) must carry assets/vfpu: the launcher sets
         PSP_VFPU_TABLES=assets/vfpu and TitleActivity runs from the files folder. A Gradle Sync
@@ -249,6 +301,27 @@ class AndroidAppContractTests(unittest.TestCase):
 
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
+
+    def test_package_import_is_requested_from_the_title_card_and_checked_before_launch(self) -> None:
+        java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+        self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
+        ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
+        # The library opens its title card through the UI router while the player
+        # state stays on the library view. Only the actual title page may probe.
+        title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
+        android_gate = title_fill.split("bool android_import_ready =", 1)[1].split(";", 1)[0]
+        self.assertIn("on_title_page &&", android_gate)
+        self.assertNotIn("app->active_view", android_gate)
+        self.assertIn("player_ui_fill_title(player, app, index, true,", ui)
+        self.assertIn("player_ui_fill_title(player, app, (int)i, false,", ui)
+        state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
+        availability = state.split("bool player_app_android_package_available(", 1)[1]
+        availability = availability.split("void player_launch_work_run(", 1)[0]
+        self.assertIn("player_app_data_root(app, root, sizeof(root))", availability)
+        launch = state.split("void player_launch_work_run(", 1)[1]
+        self.assertLess(launch.index("nk_launch_import_android_package("),
+                        launch.index("nk_launch_validate_runtime_package_for_launch("))
 
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -367,6 +440,15 @@ class AndroidAppContractTests(unittest.TestCase):
         for manifest in manifests:
             text = manifest.read_text(encoding="utf-8")
             self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
+
+    def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
+        """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
+        Leanback launcher entry without one is an error. The entry was dropped until TV support
+        (#3897) adds the banner with it."""
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
+            text = manifest.read_text(encoding="utf-8")
+            if "android.intent.category.LEANBACK_LAUNCHER" in text:
+                self.assertTrue("android:banner=" in text, f"{manifest} has a TV launcher entry without a banner")
 
     def test_the_activities_have_no_title_bar(self) -> None:
         """The activities show only SDL's surface: the default theme's ActionBar put a separate
@@ -496,6 +578,33 @@ class AndroidAppContractTests(unittest.TestCase):
         assert block is not None
         self.assertIn('android:launchMode="singleTask"', block.group(1))
 
+    # The HTML elements a Javadoc comment may use; any other <word> is read as an unknown tag
+    # (Android Studio's inspection and javadoc -Xdoclint both report it).
+    JAVADOC_HTML_TAGS = frozenset((
+        "a", "b", "big", "blockquote", "br", "caption", "cite", "code", "dd", "div", "dl", "dt",
+        "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "kbd", "li", "ol", "p", "pre",
+        "s", "samp", "small", "span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th",
+        "thead", "tr", "tt", "u", "ul", "var",
+    ))
+
+    def test_javadoc_writes_angle_bracket_text_as_code(self) -> None:
+        """#3843 items 12-14: a placeholder such as <length> in a Javadoc comment is an unknown
+        HTML tag, and the rendered text loses it; it belongs in {@code ...}."""
+        java = ANDROID / "app" / "src" / "main" / "java"
+        sources = sorted(java.rglob("*.java"))
+        self.assertTrue(sources, "the app has Java sources")
+        found = []
+        for source in sources:
+            text = source.read_text(encoding="utf-8")
+            for comment in re.finditer(r"/\*\*.*?\*/", text, re.DOTALL):
+                body = re.sub(r"\{@(?:code|literal)\s[^{}]*\}", "", comment.group(0))
+                body = re.sub(r"@param\s+<\w+>", "", body)   # a type parameter's own tag
+                for tag in re.finditer(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>", body):
+                    if tag.group(1).lower() not in self.JAVADOC_HTML_TAGS:
+                        line = text.count("\n", 0, comment.start()) + body.count("\n", 0, tag.start()) + 1
+                        found.append(f"{source.relative_to(ROOT).as_posix()}:{line}: {tag.group(0)}")
+        self.assertEqual(found, [], "Javadoc text read as HTML tags; write it as {@code ...}")
+
     def test_native_and_java_names_agree(self) -> None:
         java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
         launcher = (java / "LauncherActivity.java").read_text(encoding="utf-8")
@@ -554,16 +663,19 @@ class AndroidAppContractTests(unittest.TestCase):
         only the runtime's handlers run (one registered with the C library itself does not), last
         registered first and once, a handler's own exit() goes on with the rest,
         a second thread's exit() waits for the first, and the exit file is written after the log
-        is drained, with the status the process ends with."""
+        is drained, with the status the process ends with. The handlers run inside one
+        thread-stack call ("[" to "]"): a guest coroutine's exit() closes the window and the
+        audio device, which reach Java, and the JVM refuses a call from a coroutine's stack. A
+        handler's own exit() is already on the thread stack and opens no second call."""
         with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
             work = Path(tmp)
             program = self._build_title_shim(work)
             cases = {
-                "order": (3, "b a shutdown(no-exit-file) "),
-                "nested": (5, "b nested a shutdown(no-exit-file) "),
+                "order": (3, "[b a ] shutdown(no-exit-file) "),
+                "nested": (5, "[b nested a shutdown(no-exit-file) "),
                 "_exit": (4, "shutdown(no-exit-file) "),
-                "race": (2, "slow racer slow-done a shutdown(no-exit-file) "),
-                "foreign": (6, "a shutdown(no-exit-file) "),
+                "race": (2, "[slow racer slow-done a ] shutdown(no-exit-file) "),
+                "foreign": (6, "[a ] shutdown(no-exit-file) "),
             }
             for mode, (status, trace) in cases.items():
                 with self.subTest(mode=mode):
@@ -612,9 +724,44 @@ class AndroidAppContractTests(unittest.TestCase):
             process = subprocess.Popen([str(program), "import"], env=env)
             self.assertEqual(process.wait(timeout=60), 7)
             self.assertEqual((work / "trace").read_text(encoding="utf-8"),
-                             f"import startup-app={app} shutdown(no-exit-file) ")
+                             f"import startup-app={app} [] shutdown(no-exit-file) ")
             self.assertEqual(pid_file.read_text(encoding="utf-8"), f"{process.pid}\n")
             self.assertEqual(exit_file.read_text(encoding="utf-8"), "7\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_gpu_ge_unless_it_names_one(self) -> None:
+        """In-app Play sets SR_GPU_GE to NK_PLAY_GPU_GE, 1 (nk_launch_start); a title started
+        straight through TitleActivity had none, so the runtime took its software default. The
+        title's process start now supplies 1 when the launch named no GE, and keeps a value it
+        named, whether the process had it or the import brought it: 0 and the empty value, which
+        the runtime reads as the software GE (src/rt/gui.c), included."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            # The thread-stack stub adds a pair of markers around the empty exit-handler list.
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            cases = {
+                "unset": ({}, None, "ge=1 "),
+                "process-zero": ({"SR_GPU_GE": "0"}, None, "ge=0 "),
+                "imported-zero": ({}, "SR_GPU_GE=0\n", "ge=0 "),
+                "imported-one": ({}, "SR_GPU_GE=1\n", "ge=1 "),
+                "process-empty": ({"SR_GPU_GE": ""}, None, "ge= "),
+                "imported-empty": ({}, "SR_GPU_GE=\n", "ge= "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_GPU_GE", "NK_TEST_IMPORTED_ENV", "NK_ANDROID_PID_FILE",
+                                          "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "gpu-ge"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 8)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
@@ -623,6 +770,16 @@ class AndroidAppContractTests(unittest.TestCase):
         statements = [line.strip() for line in body.splitlines()[1:] if line.strip()]
         self.assertEqual(statements[0], "(void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());")
         self.assertEqual(statements[1], 'write_number_file("NK_ANDROID_PID_FILE", (long)getpid());')
+        # A direct launch (start-title.py, adb am start) gets the GE in-app Play asks for: one
+        # constant for both paths, filled in only when the process and the import set none.
+        self.assertEqual(statements[2], 'set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);')
+        self.assertIn("(void)setenv(name, value, 0);", shim)
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);', launch)
+        self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
+        self.assertIn('#define NK_PLAY_GPU_GE "1"',
+                      (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
+        self.assertEqual(statements[3], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -1221,6 +1378,16 @@ class AndroidBundledDemoTests(unittest.TestCase):
     cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
     docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
 
+    def test_native_build_maps_host_paths_before_creating_targets(self) -> None:
+        """ELF stripping leaves source locations in diagnostic strings."""
+        before_dependencies = self.cmake.split('add_subdirectory("${NK_SDL3_DIR}"', 1)[0]
+        for root in ("NK_REPO_ROOT", "NK_ANDROID_DEPS_DIR", "CMAKE_CURRENT_BINARY_DIR", "CMAKE_ANDROID_NDK"):
+            with self.subTest(root=root):
+                self.assertIn(f"-ffile-prefix-map=${{{root}}}=", before_dependencies)
+        title_setup = self.cmake.split('foreach(pair IN LISTS NK_ANDROID_TITLES)', 1)[1]
+        before_runtime = title_setup.split("nk_add_title_runtime(", 1)[0]
+        self.assertIn("-ffile-prefix-map=${package_dir}=", before_runtime)
+
     def _demo_discs(self) -> dict[str, str]:
         """Each showcase demo's catalogue id and its disc id, from showcase.py's DEMOS."""
         sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
@@ -1262,6 +1429,33 @@ class AndroidBundledDemoTests(unittest.TestCase):
         for library, title, image_title in starts:
             self.assertEqual((library, title, image_title), (library, library, library))
             self.assertIn(library, demos)
+
+    def test_the_native_build_gets_one_list_entry_per_bundled_title(self) -> None:
+        """#3843 item 1: NK_ANDROID_TITLES is the nk.titles list as a CMake list, one
+        <title-id>=<code-name>=<package-dir> entry per title and empty without nk.titles. The
+        entries are joined at the top level of the script, where the receiver can only be the
+        titles list, not inside the cmake { } block, whose receiver is CmakeFlags."""
+        joined = re.search(r'^val nativeTitleEntries: String = titles\.joinToString\(";"\) \{\n'
+                           r'\s+"([^"\n]+)"\n\}$', self.gradle, re.MULTILINE)
+        self.assertIsNotNone(joined, "build.gradle.kts joins the nk.titles entries at the top level")
+        assert joined is not None
+        entry = joined.group(1)
+        self.assertEqual(entry, "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}")
+        dsl = self.gradle[self.gradle.index("        externalNativeBuild {\n            cmake {"):]
+        dsl = dsl[:dsl.index("targets += nativeTargets")]
+        self.assertIn('"-DNK_ANDROID_TITLES=$nativeTitleEntries",', dsl)
+        self.assertNotIn("joinToString", dsl, "the cmake { } block passes the joined value, not a call")
+        # The entry a title gives is the one the CMake loop takes apart.
+        pattern = re.search(r'if\(NOT pair MATCHES "([^"]+)"\)', self.cmake)
+        self.assertIsNotNone(pattern)
+        assert pattern is not None
+        sample = (entry.replace("${it.id}", "showcase-scene-v1").replace("${it.codeName}", "showcase-scene")
+                  .replace("${it.dir.invariantSeparatorsPath}", "C:/demos/packages/NPUG-00000"))
+        parts = re.fullmatch(pattern.group(1), sample)
+        self.assertIsNotNone(parts, sample)
+        assert parts is not None
+        self.assertEqual(parts.groups(), ("showcase-scene-v1", "showcase-scene", "C:/demos/packages/NPUG-00000"))
+        self.assertIn("foreach(pair IN LISTS NK_ANDROID_TITLES)", self.cmake)
 
     def test_nk_demos_bundles_the_listed_files_in_the_desktop_layout(self) -> None:
         self.assertIn('findProperty("nk.demos")', self.gradle)
@@ -1459,6 +1653,18 @@ void nk_platform_host_shutdown(void) {
     say(access(getenv("NK_ANDROID_EXIT_FILE"), F_OK) == 0 ? "shutdown(exit-file) " : "shutdown(no-exit-file) ");
 }
 
+/* The coroutine primitive (src/rt/sr_coro.c), as on Android: "[" and "]" mark a call moved to
+   the thread stack; a call made from inside one is already there and runs in place. */
+static int s_on_thread_stack;
+void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
+    if (s_on_thread_stack) { fn(arg); return; }
+    s_on_thread_stack = 1;
+    say("[");
+    fn(arg);
+    say("] ");
+    s_on_thread_stack = 0;
+}
+
 static void handler_a(void) { say("a "); }
 static void handler_b(void) { say("b "); }
 static void handler_foreign(void) { say("foreign "); }   /* registered with the C library itself */
@@ -1488,6 +1694,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
     if (strcmp(mode, "_exit") == 0) { atexit(handler_a); _exit(4); }
     if (strcmp(mode, "race") == 0) { atexit(handler_a); atexit(handler_slow); exit(2); }
     if (strcmp(mode, "foreign") == 0) { __real_atexit(handler_foreign); atexit(handler_a); exit(6); }
+    if (strcmp(mode, "gpu-ge") == 0) {
+        const char *ge = getenv("SR_GPU_GE");
+        say("ge=");
+        say(ge ? ge : "(unset)");
+        say(" ");
+        return 8;
+    }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
         if (s_startup_app_dir) say(s_startup_app_dir);
@@ -1499,6 +1712,363 @@ int nk_shim_runtime_main(int argc, char **argv) {
 
 int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 """
+
+
+# #3444 stage 1: what a title library built by `showcase.py build --target android` must be.
+# The libraries it may need are the ones the Makefile links (-lSDL3 -lvulkan -lm -llog
+# -landroid) and the two the NDK Clang adds itself.
+ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
+                                  "libc.so", "libdl.so"})
+ANDROID_TITLE_ENTRY = "nk_android_title_main"
+# The weak undefined symbols a title library may leave unresolved at its minSdk, the rule the
+# maintainer accepted on #3444: only memfd_create. It is a probe
+# that only tests its own address: compiler-rt's AArch64 FMV resolver
+# (cpu_model/aarch64/fmv/android.inc) declares memfd_create weak and reads a null address as
+# "API below 30". Any other weak symbol the API 29 stubs do not provide would be a null call.
+ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED = frozenset({"memfd_create"})
+# Set by the hosted android_build job after it builds the showcase packages: there a missing
+# build or library folder fails instead of reporting NOT_RUN.
+ANDROID_SHOWCASE_REQUIRED = "NK_ANDROID_SHOWCASE_REQUIRED"
+# The `showcase.py build --target android` demos folder, the folder holding the libSDL3.so the
+# packages linked against (the Makefile's ANDROID_SDL3_LIBDIR), and the NDK's stub libraries for
+# the API level the packages target (<sysroot>/usr/lib/aarch64-linux-android/<api>).
+ANDROID_SHOWCASE_DEMO_ROOT = "NK_ANDROID_SHOWCASE_DEMO_ROOT"
+ANDROID_SDL3_LIBDIR = "ANDROID_SDL3_LIBDIR"
+ANDROID_NDK_STUB_DIR = "NK_ANDROID_NDK_STUB_DIR"
+
+_EM_AARCH64 = 183
+_ET_DYN = 3
+_SHT_DYNSYM, _SHT_DYNAMIC = 11, 6
+_PT_LOAD, _PT_DYNAMIC = 1, 2
+_DT_NEEDED = 1
+_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE = 1, 2, 10
+_STV_HIDDEN, _STV_INTERNAL = 2, 1
+
+
+class ElfDynamicInfo:
+    """The dynamic linking facts of one little-endian ELF64 shared object: its sections, and the
+    program headers the loader maps it by."""
+
+    def __init__(self, path: Path) -> None:
+        data = path.read_bytes()
+        if len(data) < 64 or data[:4] != b"\x7fELF":
+            raise ValueError(f"{path.name}: not an ELF file")
+        if data[4] != 2 or data[5] != 1:
+            raise ValueError(f"{path.name}: not a little-endian ELF64 object")
+        self.elf_type, self.machine = struct.unpack_from("<HH", data, 16)
+        phoff, shoff = struct.unpack_from("<QQ", data, 0x20)
+        phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+        segments = [struct.unpack_from("<IIQ", data, phoff + index * phentsize) for index in range(phnum)]
+        self.load_segments = sum(1 for kind, _flags, _offset in segments if kind == _PT_LOAD)
+        self.dynamic_segments = [offset for kind, _flags, offset in segments if kind == _PT_DYNAMIC]
+        shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+        sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize) for index in range(shnum)]
+
+        def string(table: int, offset: int) -> str:
+            start = sections[table][4] + offset
+            return data[start:data.index(b"\0", start)].decode("utf-8", errors="replace")
+
+        self.needed: list[str] = []
+        self.exports: set[str] = set()
+        self.undefined_strong: set[str] = set()
+        self.undefined_weak: set[str] = set()
+        self.dynamic_sections = [s[4] for s in sections if s[1] == _SHT_DYNAMIC]
+        dynsym = [s for s in sections if s[1] == _SHT_DYNSYM]
+        if len(dynsym) != 1:
+            raise ValueError(f"{path.name}: expected one .dynsym section, found {len(dynsym)}")
+        for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
+            if kind == _SHT_DYNAMIC:
+                for position in range(offset, offset + size, entsize or 16):
+                    tag, value = struct.unpack_from("<qQ", data, position)
+                    if tag == 0:
+                        break
+                    if tag == _DT_NEEDED:
+                        self.needed.append(string(link, value))
+            elif kind == _SHT_DYNSYM:
+                for position in range(offset + (entsize or 24), offset + size, entsize or 24):
+                    name_offset, info, other, shndx = struct.unpack_from("<IBBH", data, position)
+                    binding, name = info >> 4, string(link, name_offset)
+                    if binding not in (_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE) or not name:
+                        continue
+                    if shndx == 0:
+                        (self.undefined_weak if binding == _STB_WEAK else self.undefined_strong).add(name)
+                    elif other & 3 not in (_STV_HIDDEN, _STV_INTERNAL):
+                        self.exports.add(name)
+
+
+def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path) -> list[str]:
+    """What keeps `library` from loading as an arm64 title library on a device, one line each.
+
+    It must be an AArch64 shared object with a loadable segment and one PT_DYNAMIC segment at
+    its .dynamic section, export nk_android_title_main, need only the
+    libraries in ANDROID_TITLE_NEEDED, and find each strong undefined dynamic symbol in a
+    library it needs: libSDL3.so from `sdl3_dir`, every other one from the NDK stubs in
+    `stub_dir`. Only a weak undefined symbol in ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED may stay
+    unresolved: the loader binds it to zero instead of refusing the library, and the NDK's own
+    runtime (libclang_rt.builtins) tests memfd_create's address that way, which API 29's libc
+    does not have. Any other would be a call through null on an API 29 device.
+    """
+    try:
+        info = ElfDynamicInfo(library)
+    except ValueError as exc:
+        return [str(exc)]
+    problems = []
+    if info.machine != _EM_AARCH64 or info.elf_type != _ET_DYN:
+        problems.append(f"{library.name}: ELF machine {info.machine}, type {info.elf_type}; "
+                        f"an arm64 title library is machine {_EM_AARCH64}, type {_ET_DYN}")
+    if not info.load_segments:
+        problems.append(f"{library.name}: has no PT_LOAD segment, so the loader maps nothing")
+    if len(info.dynamic_segments) != 1 or info.dynamic_segments != info.dynamic_sections:
+        problems.append(f"{library.name}: needs one PT_DYNAMIC segment at its .dynamic section "
+                        f"(segments at {info.dynamic_segments}, sections at {info.dynamic_sections})")
+    if ANDROID_TITLE_ENTRY not in info.exports:
+        problems.append(f"{library.name}: does not export {ANDROID_TITLE_ENTRY}")
+    extra = sorted(set(info.needed) - ANDROID_TITLE_NEEDED)
+    if extra:
+        problems.append(f"{library.name}: needs {', '.join(extra)}, outside {sorted(ANDROID_TITLE_NEEDED)}")
+    provided: set[str] = set()
+    for name in sorted(set(info.needed) & ANDROID_TITLE_NEEDED):
+        provider = (sdl3_dir if name == "libSDL3.so" else stub_dir) / name
+        try:
+            provided |= ElfDynamicInfo(provider).exports
+        except (OSError, ValueError) as exc:
+            problems.append(f"{library.name}: cannot read {name} at {provider}: {exc}")
+    missing = sorted(info.undefined_strong - provided)
+    if missing and not any("cannot read" in problem for problem in problems):
+        shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
+        problems.append(f"{library.name}: no library it needs provides {shown}")
+    weak_null = sorted(info.undefined_weak - provided - ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)
+    if weak_null and not any("cannot read" in problem for problem in problems):
+        problems.append(f"{library.name}: weak {', '.join(weak_null)} would bind to null at API 29; "
+                        f"only {sorted(ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)} may stay unresolved")
+    return problems
+
+
+def android_package_manifest_problems(package_dir: Path) -> list[str]:
+    """What the package's completion manifest fails to record about its library and its image.
+
+    The library is the executable package.json names; the image is `<library stem>_image.bin`
+    (title_codegen_plan.py, nk_title_manifest.c). Each must be listed with its file's SHA-256.
+    """
+    try:
+        package = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+        completion = json.loads((package_dir / "completion-manifest.json").read_text(encoding="utf-8"))
+        library = str(package["executable"]["path"])
+        listed = {str(item["path"]): str(item["sha256"]) for item in completion["artifacts"]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"{package_dir.name}: unreadable package metadata: {exc}"]
+    problems = []
+    for name in (library, f"{Path(library).stem}_image.bin"):
+        path = package_dir / name
+        if name not in listed:
+            problems.append(f"{package_dir.name}: completion-manifest.json does not list {name}")
+        elif not path.is_file():
+            problems.append(f"{package_dir.name}: {name} is listed but missing")
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != listed[name]:
+            problems.append(f"{package_dir.name}: {name} does not match its listed SHA-256")
+    return problems
+
+
+def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _ET_DYN,
+                   needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
+                   undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = (),
+                   load_segment: bool = True, dynamic_segments: int = 1,
+                   dynamic_segment_at_strtab: bool = False) -> Path:
+    """An ELF64 shared object with the given dynamic records, for the checker's cases: one PT_LOAD
+    over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves out the PT_LOAD, gives
+    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead."""
+    strtab = bytearray(b"\0")
+
+    def intern(text: str) -> int:
+        strtab.extend(text.encode() + b"\0")
+        return len(strtab) - len(text) - 1
+
+    symbols = bytearray(24)
+    for names, binding, shndx in ((exports, _STB_GLOBAL, 1), (undefined, _STB_GLOBAL, 0),
+                                  (weak_undefined, _STB_WEAK, 0)):
+        for name in names:
+            symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
+    dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
+    phnum = int(load_segment) + dynamic_segments
+    strtab_off = 64 + 56 * phnum
+    dynsym_off = strtab_off + len(strtab)
+    dynamic_off = dynsym_off + len(symbols)
+    shoff = dynamic_off + len(dynamic)
+    header = bytearray(64)
+    header[:8] = b"\x7fELF\x02\x01\x01\x00"
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 64 if phnum else 0, shoff, 0, 64,
+                     56, phnum, 64, 4, 0)
+    file_size = shoff + 4 * 64
+    program = b""
+    if load_segment:
+        program += struct.pack("<IIQQQQQQ", _PT_LOAD, 4, 0, 0, 0, file_size, file_size, 0x1000)
+    segment_off = strtab_off if dynamic_segment_at_strtab else dynamic_off
+    for _ in range(dynamic_segments):
+        program += struct.pack("<IIQQQQQQ", _PT_DYNAMIC, 6, segment_off, segment_off, segment_off,
+                               len(dynamic), len(dynamic), 8)
+    sections = bytes(64)
+    sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+    sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNSYM, 0, 0, dynsym_off, len(symbols), 1, 1, 8, 24)
+    sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNAMIC, 0, 0, dynamic_off, len(dynamic), 1, 0, 8, 16)
+    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + sections)
+    return path
+
+
+class AndroidTitleLibraryCheckTests(unittest.TestCase):
+    """The checks android_build applies to each showcase library, on synthetic ELF objects: each
+    case the check must refuse is refused, and what it must accept is accepted."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-elf-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        self.sdl3 = self.work / "sdl3"
+        self.stubs = self.work / "stubs"
+        self.sdl3.mkdir()
+        self.stubs.mkdir()
+        _synthetic_elf(self.sdl3 / "libSDL3.so", exports=("SDL_Init",))
+        _synthetic_elf(self.stubs / "libc.so", exports=("malloc", "free"))
+        _synthetic_elf(self.stubs / "libm.so", exports=("sinf",))
+
+    def _problems(self, **records: object) -> list[str]:
+        fields = {"needed": ("libSDL3.so", "libc.so", "libm.so"), "exports": (ANDROID_TITLE_ENTRY,),
+                  "undefined": ("SDL_Init", "malloc", "sinf")}
+        fields.update(records)  # type: ignore[arg-type]
+        library = _synthetic_elf(self.work / "libgame.so", **fields)  # type: ignore[arg-type]
+        return android_title_library_problems(library, self.sdl3, self.stubs)
+
+    def test_a_library_that_loads_is_accepted(self) -> None:
+        self.assertEqual(self._problems(), [])
+
+    def test_another_machine_or_a_program_is_refused(self) -> None:
+        self.assertIn("ELF machine 62", self._problems(machine=62)[0])  # x86_64
+        self.assertIn("type 2", self._problems(elf_type=2)[0])  # ET_EXEC
+
+    def test_a_library_the_loader_cannot_map_is_refused(self) -> None:
+        # Section headers alone are no evidence of loadability: the loader reads the program
+        # headers, so a library needs a PT_LOAD and its PT_DYNAMIC.
+        self.assertEqual(self._problems(load_segment=False),
+                         ["libgame.so: has no PT_LOAD segment, so the loader maps nothing"])
+        problems = self._problems(dynamic_segments=0)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_second_pt_dynamic_segment_is_refused(self) -> None:
+        problems = self._problems(dynamic_segments=2)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_pt_dynamic_segment_away_from_the_dynamic_section_is_refused(self) -> None:
+        # The loader reads the dynamic records where PT_DYNAMIC points, not where .dynamic is.
+        problems = self._problems(dynamic_segment_at_strtab=True)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_library_without_the_title_entry_is_refused(self) -> None:
+        self.assertEqual(self._problems(exports=("main",)),
+                         [f"libgame.so: does not export {ANDROID_TITLE_ENTRY}"])
+
+    def test_a_library_outside_the_set_is_refused(self) -> None:
+        problems = self._problems(needed=("libSDL3.so", "libc.so", "libm.so", "libc++_shared.so"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs libc++_shared.so", problems[0])
+
+    def test_a_symbol_no_needed_library_provides_is_refused(self) -> None:
+        # memfd_create is in API 30's libc and not in API 29's: a strong reference fails to load.
+        problems = self._problems(undefined=("SDL_Init", "malloc", "memfd_create"))
+        self.assertEqual(problems, ["libgame.so: no library it needs provides memfd_create"])
+        # A symbol is provided only by a library the title needs, not by any stub in the folder.
+        problems = self._problems(needed=("libSDL3.so", "libc.so"))
+        self.assertEqual(problems, ["libgame.so: no library it needs provides sinf"])
+
+    def test_the_builtins_weak_memfd_create_may_stay_unresolved(self) -> None:
+        # The maintainer's rule (#3444): the one weak undefined symbol the NDK's
+        # libclang_rt.builtins leaves, memfd_create, may stay unresolved at API 29.
+        self.assertEqual(self._problems(weak_undefined=("memfd_create",)), [])
+
+    def test_any_other_unresolved_weak_symbol_is_refused(self) -> None:
+        # A weak reference the loader leaves null is safe only where the code tests the address;
+        # a project-owned weak declaration that is called would crash on an API 29 device.
+        self.assertEqual(self._problems(weak_undefined=("memfd_create", "pthread_getname_np_x")),
+                         ["libgame.so: weak pthread_getname_np_x would bind to null at API 29; "
+                          "only ['memfd_create'] may stay unresolved"])
+
+    def test_an_unreadable_provider_is_named(self) -> None:
+        (self.stubs / "libm.so").unlink()
+        problems = self._problems()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("cannot read libm.so", problems[0])
+
+    def test_the_manifest_must_list_the_library_and_its_image(self) -> None:
+        package = self.work / "TEST00099"
+        package.mkdir()
+        (package / "libgame.so").write_bytes(b"library")
+        (package / "libgame_image.bin").write_bytes(b"image")
+        (package / "package.json").write_text(json.dumps({"executable": {"path": "libgame.so"}}),
+                                              encoding="utf-8")
+
+        def write_manifest(*names: str, digest: str | None = None) -> list[str]:
+            artifacts = [{"path": name, "sha256": digest or hashlib.sha256((package / name).read_bytes()).hexdigest()}
+                         for name in names]
+            (package / "completion-manifest.json").write_text(json.dumps({"artifacts": artifacts}),
+                                                              encoding="utf-8")
+            return android_package_manifest_problems(package)
+
+        self.assertEqual(write_manifest("libgame.so", "libgame_image.bin"), [])
+        self.assertEqual(write_manifest("libgame.so"),
+                         ["TEST00099: completion-manifest.json does not list libgame_image.bin"])
+        self.assertEqual(write_manifest("libgame_image.bin"),
+                         ["TEST00099: completion-manifest.json does not list libgame.so"])
+        self.assertIn("does not match its listed SHA-256",
+                      write_manifest("libgame.so", "libgame_image.bin", digest="0" * 64)[0])
+
+
+class AndroidShowcaseBuildTests(unittest.TestCase):
+    """#3444 stage 1: the showcase packages `showcase.py build --target android` built with the NDK
+    Clang, checked as a device would load them. Hosted android_build builds them and sets the
+    variables below; locally, build them as docs/ANDROID_DEVELOPMENT.md says and set the same."""
+
+    demo_root: Path
+    sdl3_dir: Path
+    stub_dir: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        values = {name: os.environ.get(name, "") for name in
+                  (ANDROID_SHOWCASE_DEMO_ROOT, ANDROID_SDL3_LIBDIR, ANDROID_NDK_STUB_DIR)}
+        missing = [f"{name} is not set" if not value else f"{name} ({value}) is not a folder"
+                   for name, value in values.items() if not value or not Path(value).is_dir()]
+        if missing:
+            reason = "NOT_RUN: no Android showcase build to check: " + "; ".join(missing)
+            if os.environ.get(ANDROID_SHOWCASE_REQUIRED) == "1":
+                raise AssertionError(f"{ANDROID_SHOWCASE_REQUIRED}=1: {reason}")
+            raise unittest.SkipTest(reason)
+        cls.demo_root = Path(values[ANDROID_SHOWCASE_DEMO_ROOT])
+        cls.sdl3_dir = Path(values[ANDROID_SDL3_LIBDIR])
+        cls.stub_dir = Path(values[ANDROID_NDK_STUB_DIR])
+
+    def _packages(self) -> list[Path]:
+        sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
+        try:
+            import showcase  # noqa: PLC0415
+        finally:
+            sys.path.remove(str(ROOT / "tests" / "fixtures" / "showcase"))
+        packages = [self.demo_root / "packages" / str(demo["disc_id"]) for demo in showcase.DEMOS]
+        for package in packages:
+            self.assertTrue((package / "package.json").is_file(), f"{package} holds no package")
+        return packages
+
+    def test_each_library_loads_as_an_arm64_title(self) -> None:
+        for package in self._packages():
+            library = package / json.loads((package / "package.json").read_text(encoding="utf-8"))["executable"]["path"]
+            with self.subTest(package=package.name):
+                self.assertRegex(library.name, r"^lib[^/]+\.so$")
+                self.assertEqual(android_title_library_problems(library, self.sdl3_dir, self.stub_dir), [])
+
+    def test_each_manifest_lists_the_library_and_its_image(self) -> None:
+        for package in self._packages():
+            with self.subTest(package=package.name):
+                self.assertEqual(android_package_manifest_problems(package), [])
 
 
 if __name__ == "__main__":

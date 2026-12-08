@@ -590,6 +590,13 @@ bool nk_platform_guest_memory_channel_read_notification(NkGuestMemoryChannel *ch
     return false;
 }
 
+static long long posix_elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)(now.tv_sec - start->tv_sec) * 1000LL +
+           (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms) {
     if (!lock) return false;
     memset(lock, 0, sizeof(*lock));
@@ -622,17 +629,14 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 flock(fd, LOCK_UN);
                 close(fd);
                 fd = -1;
+                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) return false;
                 continue;
             }
             break;
         }
         int error = errno;
         if (error == EINTR) continue;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long elapsed_ms = (long long)(now.tv_sec - start.tv_sec) * 1000LL +
-                               (now.tv_nsec - start.tv_nsec) / 1000000L;
-        if (error != EWOULDBLOCK || elapsed_ms >= (long long)timeout_ms) {
+        if (error != EWOULDBLOCK || posix_elapsed_ms(&start) >= (long long)timeout_ms) {
             close(fd);
             return false;
         }
@@ -996,8 +1000,48 @@ bool nk_platform_get_app_data_dir(char *out_path, size_t max_len) {
     return nk_platform_get_path(NK_PATH_DATA, out_path, max_len);
 }
 
+const char *nk_platform_android_package_inbox(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const char *path = getenv("NK_ANDROID_PACKAGE_INBOX");
+    return path && *path ? path : NULL;
+#else
+    return NULL;
+#endif
+}
+
 bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
     return nk_platform_absolute_path(path, out_path, max_len);
+}
+
+/* Removable and network volumes are not told apart here: nothing as cheap and as reliable as
+   Windows' drive type exists on every POSIX host, so the kind is NK_VOLUME_NOT_CHECKED. A
+   volume's top folder is: "/" (its parent is itself) or a mount point (its device differs
+   from its parent's), such as /media/<user>/<card> or /Volumes/<card>. */
+bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
+                             char *resolved, size_t resolved_size) {
+    if (!path || !*path || !kind || !is_volume_root || !resolved || resolved_size == 0) {
+        return false;
+    }
+    char real[PATH_MAX];
+    char parent[PATH_MAX + 4];
+    struct stat self_st;
+    struct stat parent_st;
+    if (!nk_platform_real_path(path, real, sizeof(real)) || strlen(real) >= resolved_size ||
+        stat(real, &self_st) != 0) {
+        return false;
+    }
+    bool root = false;
+    if (S_ISDIR(self_st.st_mode)) {
+        int written = snprintf(parent, sizeof(parent), "%s/..", real);
+        if (written <= 0 || (size_t)written >= sizeof(parent) || stat(parent, &parent_st) != 0) {
+            return false;
+        }
+        root = self_st.st_dev != parent_st.st_dev || self_st.st_ino == parent_st.st_ino;
+    }
+    *kind = NK_VOLUME_NOT_CHECKED;
+    *is_volume_root = root;
+    memcpy(resolved, real, strlen(real) + 1u);
+    return true;
 }
 
 FILE *nk_platform_open_regular_file(const char *path) {

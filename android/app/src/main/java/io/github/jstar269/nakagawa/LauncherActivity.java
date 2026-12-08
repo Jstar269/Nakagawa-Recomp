@@ -22,6 +22,7 @@ import android.widget.TextView;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
+import java.io.File;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -63,6 +64,9 @@ public class LauncherActivity extends SDLActivity {
             sClosing = false;
         }
         NakagawaHost.prepare(this);
+        File packageInbox = getExternalFilesDir("package-import");
+        NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
+                packageInbox == null ? "" : packageInbox.getAbsolutePath());
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);

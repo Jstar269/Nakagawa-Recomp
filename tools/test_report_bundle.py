@@ -401,6 +401,89 @@ class BundleTests(unittest.TestCase):
         self.assertNotIn("logs/game-TEST00001-prev.txt", {e.arcname for e in plan.entries})
         self.assertIn(("logs/game-TEST00001-prev.txt", "is not plain text"), plan.skipped)
 
+    def test_utf16_logs_are_included_as_redacted_utf8(self) -> None:
+        label = "logs/player-output.txt"
+        text = f"boot {WIN_HOME}{BS}data\r\nuser {USER} on {HOST}; caf\u00e9\r\n"
+        expected = f"boot ~{BS}data\r\nuser <user> on <host>; caf\u00e9\r\n"
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            with self.subTest(encoding=encoding):
+                (self.fx.logs / "player-output.txt").write_bytes(bom + text.encode(encoding))
+                plan = build(self.fx.inputs())
+                self.assertNotIn(label, {name for name, _ in plan.skipped})
+                with self.written(plan) as archive:
+                    self.assertIn(label, archive.namelist())
+                    self.assertEqual(archive.read(label), expected.encode("utf-8"))
+
+    def test_utf16_settings_are_scrubbed_after_decoding(self) -> None:
+        text = json.dumps({"library_dir": f"{WIN_HOME}\\Games", "volume": 5,
+                           "nickname": "Synthetic Bom User", "update_token": "SYNTHETIC-TOKEN"})
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            with self.subTest(encoding=encoding):
+                (self.fx.config / "settings.json").write_bytes(bom + text.encode(encoding))
+                plan = build(self.fx.inputs())
+                entries = {e.arcname: e.data for e in plan.entries}
+                self.assertIn("settings/settings.json", entries)
+                self.assertEqual(json.loads(entries["settings/settings.json"]), {
+                    "library_dir": "~\\Games", "volume": 5, "nickname": "<removed>",
+                    "update_token": "<removed>",
+                })
+
+    def test_utf16_logs_keep_aligned_tails_and_original_byte_counts(self) -> None:
+        # These characters also contain newline bytes at non-code-unit boundaries.
+        symbols = "\u0a41\u0100\u4100\u0a01"
+        cases = ("".join(f"line {i:04d} {symbols}\r\n" for i in range(40)), symbols * 40)
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            for text in cases:
+                with self.subTest(encoding=encoding, lines="\n" in text):
+                    raw = bom + text.encode(encoding)
+                    (self.fx.logs / "player-output.txt").write_bytes(raw)
+                    with mock.patch.object(rb, "MAX_LOG_BYTES", 193), \
+                            mock.patch.object(rb, "_LOG_TAIL_MARGIN", 8):
+                        plan = build(self.fx.inputs())
+                    entries = {e.arcname: e for e in plan.entries}
+                    self.assertIn("logs/player-output.txt", entries)
+                    entry = entries["logs/player-output.txt"]
+                    header, body = entry.data.decode("utf-8").split("\n", 1)
+                    retained = body.encode(encoding)
+                    cut = len(raw) - len(retained)
+                    self.assertLessEqual(len(retained), 193)
+                    self.assertTrue(text.endswith(body))
+                    self.assertTrue(body)
+                    self.assertEqual(header, f"[{cut} earlier bytes left out]")
+                    self.assertEqual(entry.note, f"first {cut} bytes left out")
+                    if "\n" in text:
+                        self.assertTrue(body.startswith("line "))
+                        self.assertTrue(body.endswith(f"line 0039 {symbols}\r\n"))
+                    else:
+                        self.assertEqual(body, text[-96:])
+
+    def test_utf16_tail_keeps_whole_surrogate_pairs(self) -> None:
+        label = "logs/player-output.txt"
+        text = "x" * 16 + "\U0001f642AB"
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            raw = bom + text.encode(encoding)
+            (self.fx.logs / "player-output.txt").write_bytes(raw)
+            for limit, expected in ((6, "AB"), (8, "\U0001f642AB")):
+                with self.subTest(encoding=encoding, limit=limit), \
+                        mock.patch.object(rb, "MAX_LOG_BYTES", limit), \
+                        mock.patch.object(rb, "_LOG_TAIL_MARGIN", 8):
+                    plan = build(self.fx.inputs())
+                    cut = len(raw) - len(expected.encode(encoding))
+                    with self.written(plan) as archive:
+                        self.assertEqual(archive.read(label).decode(), f"[{cut} earlier bytes left out]\n{expected}")
+
+    def test_utf16_marker_does_not_admit_binary_controls(self) -> None:
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            cases = (bom + "log\x00payload".encode(encoding),
+                     bom + ("line" + "\x07" * 5).encode(encoding),
+                     "unmarked log\r\n".encode(encoding))
+            for raw in cases:
+                with self.subTest(encoding=encoding, raw=raw):
+                    (self.fx.logs / "player-output.txt").write_bytes(raw)
+                    plan = build(self.fx.inputs())
+                    self.assertNotIn("logs/player-output.txt", {e.arcname for e in plan.entries})
+                    self.assertIn(("logs/player-output.txt", "is not plain text"), plan.skipped)
+
     def test_long_log_keeps_its_tail_from_a_whole_line(self) -> None:
         lines = "".join(f"line {i:07d}\n" for i in range(300000))
         (self.fx.logs / "player-output.txt").write_bytes(lines.encode("utf-8"))

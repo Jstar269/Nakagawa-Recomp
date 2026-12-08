@@ -621,16 +621,14 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     dialog_unlock();
     return 0;
 }
-/* The answer a message dialog confirmed at once gives: its default button. With nobody to
- * answer (a hidden, headless or automated run, or a presenter that cannot draw the dialog:
- * dialog_ui_host), the runtime presses the button the cursor starts on, which is what a person
- * pressing X straight away gets. PSPSDK psputility_msgdialog.h: options bit 0x10 asks for
+/* With nobody at a visible window (a hidden, headless or automated run), the runtime presses
+ * the button the cursor starts on, as if the person pressed Cross. PSPSDK
+ * psputility_msgdialog.h: options bit 0x10 asks for
  * YES/NO buttons and bit 0x100 puts the cursor on NO; buttonPressed reads 1 for YES (and OK) and
  * 2 for NO. A "delete this save? (default No)" prompt is therefore answered No, never Yes. */
 #define MSG_DIALOG_OPTION_YESNO      0x10u
 #define MSG_DIALOG_OPTION_DEFAULT_NO 0x100u
-static uint32_t msg_dialog_default_answer(uint32_t param) {
-    const uint32_t options = MEM_R32(param + 0x23c);
+static uint32_t msg_dialog_default_answer(uint32_t options) {
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
     fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
             "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
@@ -690,12 +688,26 @@ static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
  * Core/Dialog/PSPMsgDialog.cpp PSPMsgDialog::Init (SCE_UTILITY_MSGDIALOG_OPTION_NOCANCEL, read
  * only for SCE_UTILITY_MSGDIALOG_SIZE_V3). Its first use is logged once per run. */
 #define MSG_DIALOG_OPTION_NOCANCEL 0x80u
+static int msg_dialog_no_cancel(uint32_t param_size, uint32_t options) {
+    return param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+}
+
+static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
+    const uint32_t options = MEM_R32(param + 0x23c);
+    if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
+        !msg_dialog_no_cancel(param_size, options)) {
+        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+        return 2u;
+    }
+    return msg_dialog_default_answer(options);
+}
+
 static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
     uint16_t text[MSGDIALOG_TEXT_MAX];
     if (!dialog_ui_host()) return 0;
     const uint32_t options = param_size >= 0x244u ? MEM_R32(param + 0x23c) : 0u;
     const int error_mode = MEM_R32(param + 0x34) == 0u;
-    const int no_cancel = param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+    const int no_cancel = msg_dialog_no_cancel(param_size, options);
     if (no_cancel) {
         static int s_no_cancel_logged;
         if (!s_no_cancel_logged) {
@@ -943,15 +955,15 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     dialog_unlock();
 
     if (param && msg_poll) {
-        /* The person's answer, or the default button when the request went away without one.
-         * It goes to buttonPressed (+0x240), which a V1 block does not have (below). */
+        /* The person's answer, the presenter's No when cancel is allowed, or the fallback
+         * when the request went away without an answer. A V1 block has no buttonPressed. */
         int answer = sr_msgdialog_overlay_poll();
         if (!answer && sr_msgdialog_overlay_active()) return 0;     /* still choosing */
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
         if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_default_answer(param));
+            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
@@ -984,8 +996,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         else if (kind == UTILITY_NETCONF) {
             if (netconf_begin(param, &result, &adhoc_action, &adhoc_group)) adhoc = 1;
         }
-        /* The message dialog answers with its default button (msg_dialog_default_answer). The
-         * answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
+        /* The message dialog's answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
          * block on; +0x23c is the caller's options word (YES/NO, default NO, ...) and is
          * input, never written (PPSSPP Core/Dialog/PSPMsgDialog.h pspMessageDialog: V1 ends
          * at 572 bytes, V2 adds options and buttonPressed, V3 is 708 bytes). Writing the
@@ -993,9 +1004,9 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * version is the size InitStart proved, never a re-read of the guest's size word. */
         else if (kind == UTILITY_MSG) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
-             * lands on a later Update (above). Otherwise the default button answers now. */
+             * lands on a later Update (above). Otherwise the fallback answers now. */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_default_answer(param));
+            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
         }
     }
     if (param || adhoc) {
@@ -1315,17 +1326,74 @@ static int osk_read_utf16(uint32_t addr, wchar_t *out, int max) {
  * named on stderr, and nothing outside guest memory is touched. */
 #define OSK_DATA_BYTES 0x34u
 
+/* ---- a keyboard this host cannot show (#306) ---------------------------------------------------
+ * A host with no in-window keyboard and no native input box (Linux or macOS without the SDL3
+ * presenter's keyboard: no SDL3 build, a window that did not open, or a painter SDL refused)
+ * cannot ask a person for the text. The field is then declined: it ends CANCELLED (result 1)
+ * through osk_collect's cancel path, exactly as when a person cancels the keyboard, so the guest
+ * learns that no text was entered. Nothing the person did not type is written: the outtext
+ * buffer gets the guest's own initial text, as every cancelled field here does, and the common
+ * result is 0, as for a person's cancel. Those values are this runtime's existing cancel model
+ * (the field result names are the public PSPSDK SceUtilityOskResult ones); what a PSP writes on
+ * a cancelled keyboard is UNMEASURED (#363 measured the states and return codes only). The
+ * status sequence is the normal one: VISIBLE, QUIT, and FINISHED and NONE after ShutdownStart.
+ *
+ * Every declined field is named on stderr (OSK_HOST_UNAVAILABLE). When a person is at a window
+ * that can draw the in-game message dialog (dialog_ui_host, the #3441 rules) the window also
+ * says so, once per keyboard, and the keyboard stays VISIBLE until they close that notice; with
+ * nobody there (a hidden, headless or automated run, or no window at all) no notice is shown and
+ * the keyboard moves to QUIT on the poll that declined it, as a person's cancel does. */
+enum { OSK_NOTICE_NONE = 0, OSK_NOTICE_DUE, OSK_NOTICE_OPEN, OSK_NOTICE_DONE };
+static int s_osk_notice = OSK_NOTICE_NONE;  /* this keyboard's notice; scheduler thread */
+static const char k_osk_notice[] =
+    "This game asked for text from the on-screen keyboard, which cannot be shown on this "
+    "system. The game was told the entry was cancelled.";
+
+static void osk_decline_field(int field, int count) {
+    fprintf(stderr, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a live on-screen "
+                    "keyboard on this host; field %d of %d ends CANCELLED (result 1) with its "
+                    "initial text, as when a person cancels: no text was entered (#306)\n",
+            field, count);
+    if (s_osk_notice == OSK_NOTICE_NONE) s_osk_notice = OSK_NOTICE_DUE;
+}
+
+/* Called by GetStatus outside the dialog lock (opening the notice may make the window's UI).
+ * A notice that is due opens in the window when a person is there, or is skipped; an open one is
+ * polled until the person closes it. Returns 1 while the notice holds the keyboard VISIBLE. */
+static int osk_notice_step(void) {
+    if (s_osk_notice == OSK_NOTICE_DUE) {
+        uint16_t text[MSGDIALOG_TEXT_MAX];
+        size_t n = 0;
+        for (; k_osk_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
+            text[n] = (uint16_t)(unsigned char)k_osk_notice[n];
+        text[n] = 0;
+        const int shown = dialog_ui_host() && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+        s_osk_notice = shown ? OSK_NOTICE_OPEN : OSK_NOTICE_DONE;
+        fprintf(stderr, "OSK_HOST_UNAVAILABLE: %s\n",
+                shown ? "the window tells the person; the keyboard stays VISIBLE until they "
+                        "close the notice"
+                      : "nobody at the window to tell, no notice shown");
+    } else if (s_osk_notice == OSK_NOTICE_OPEN) {
+        if (!sr_msgdialog_overlay_poll() && sr_msgdialog_overlay_active()) return 1;
+        s_osk_notice = OSK_NOTICE_DONE;
+    }
+    return s_osk_notice == OSK_NOTICE_OPEN;
+}
+
 /* Close a person's request the keyboard no longer wants (the title shut the keyboard down,
- * or started a new one, before it was answered); a late answer is discarded. */
+ * or started a new one, before it was answered); a late answer is discarded. A notice still
+ * open goes with the keyboard. */
 void osk_abandon_request(void) {
     if (s_osk_request_open) sr_osk_text_entry_abandon();
     s_osk_request_open = 0;
+    if (s_osk_notice == OSK_NOTICE_OPEN) sr_msgdialog_overlay_abandon();
+    s_osk_notice = OSK_NOTICE_NONE;
 }
 
 /* Answer the keyboard's fields in order, from the script or from a person. Returns 1 once
- * every field holds its answer, 0 while a person's answer is pending, or
- * SR_OSK_TEXT_UNAVAILABLE if no live host can answer. Pending and unavailable fields
- * are left untouched. */
+ * every field holds its answer, 0 while a person's answer is pending (that field and the
+ * ones after it are left untouched until it arrives). A field no live host can answer is
+ * declined as a cancel (osk_decline_field). */
 static int osk_collect(void) {
     uint32_t p = s_osk_param;
     if (!p) return 1;
@@ -1374,7 +1442,7 @@ static int osk_collect(void) {
                 return 0;
             }
             s_osk_request_open = 0;
-            if (answer == SR_OSK_TEXT_UNAVAILABLE) return answer;
+            if (answer == SR_OSK_TEXT_UNAVAILABLE) osk_decline_field(i, nf);
             ok = answer == 1;
         } else {
             const char *ans = i < s_osk_answer_count ? s_osk_answers[i] : s_osk_repeat;
@@ -1426,28 +1494,10 @@ static uint32_t h_OskInitStart(CpuState *s) {
         s_utility_step_vcount = sr_display_vcount();
         s_osk_field = 0;
         s_osk_script_read = 0;                             /* a new keyboard re-reads its answers */
+        s_osk_notice = OSK_NOTICE_NONE;                    /* and tells the person afresh */
     }
     dialog_unlock();
     return claim;
-}
-/* No PSP result describes a keyboard the host could not present. Stop
- * outside the dialog lock without completing the unanswered guest field. */
-static _Noreturn void osk_stop_unavailable(void) {
-    fprintf(stderr, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a live "
-                    "on-screen keyboard on this host (#306)\n");
-    const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (path && *path) {
-        FILE *events = fopen(path, "ab");
-        if (events) {
-            fputs("BOOT_EVENT phase=stop reason=semantic-boundary boundary=osk-host-unavailable "
-                  "issue=306\n", events);
-            fclose(events);
-        }
-    }
-    sr_hit_hle = 1;
-    if (sr_sched_on)
-        sr_run_end(7, "osk_host_unavailable", "OSK_HOST_UNAVAILABLE stopped the run");
-    longjmp(g_hle_jmp, 1);
 }
 
 /* GetStatus with no OSK ever started (e.g. polled every boot frame while a savedata dialog
@@ -1455,17 +1505,26 @@ static _Noreturn void osk_stop_unavailable(void) {
 static uint32_t h_OskGetStatus(CpuState *s) {
     (void)s;
     if (s_utility_slot != UTILITY_SLOT_OSK) return SCE_ERROR_UTILITY_WRONG_TYPE;
-    /* VISIBLE moves to QUIT on the poll that finds every field answered; QUIT stands until
-     * ShutdownStart. The check and the move share one lock section, so a ShutdownStart on
-     * another thread sees either VISIBLE or QUIT, never a keyboard between the two.
-     * osk_collect neither yields nor takes the lock (osk_text_entry.c uses interlocked state). */
+    /* A declined field's notice (above) is settled first, outside the lock. */
+    const int notice_open = osk_notice_step();
+    /* VISIBLE moves to QUIT on the poll that finds every field answered and no notice due or
+     * open; QUIT stands until ShutdownStart. The check and the move share one lock section, so
+     * a ShutdownStart on another thread sees either VISIBLE or QUIT, never a keyboard between
+     * the two. osk_collect neither yields nor takes the lock (osk_text_entry.c uses interlocked
+     * state). */
     dialog_lock();
     utility_slot_settle_locked();
     const int ret = s_osk_status;
     const int collected = ret == OSK_VISIBLE ? osk_collect() : 0;
-    if (collected == 1) s_osk_status = OSK_QUIT;
+    if (collected == 1 && !notice_open && s_osk_notice != OSK_NOTICE_DUE) s_osk_status = OSK_QUIT;
     dialog_unlock();
-    if (collected == SR_OSK_TEXT_UNAVAILABLE) osk_stop_unavailable();
+    /* A field this poll declined: the notice is settled now, so with nobody to tell the keyboard
+     * reaches QUIT on this poll, as a person's cancel does. */
+    if (collected == 1 && s_osk_notice == OSK_NOTICE_DUE && !osk_notice_step()) {
+        dialog_lock();
+        if (s_osk_status == OSK_VISIBLE) s_osk_status = OSK_QUIT;
+        dialog_unlock();
+    }
     return (uint32_t)ret;
 }
 /* PSP-3000 measurements (#363): no keyboard returns WRONG_TYPE (0x80110005);

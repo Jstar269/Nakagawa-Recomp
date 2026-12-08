@@ -283,6 +283,11 @@ int main(void) {
         self.assertLess(transfer_report, slot_report)
 
 
+    def test_blezl_refuses_reserved_rt_through_body_emission(self):
+        branch = (22 << 26) | (4 << 21) | (5 << 16) | 2
+        with self.assertRaises(codegen.Unsupported):
+            self._emit({0x1000: branch, 0x1004: NOP, 0x1008: NOP, 0x100C: JR_RA, 0x1010: NOP})
+
 class TargetLowBitsTests(unittest.TestCase):
     """A jr/jalr latches its target with bits 1:0 clear.
 
@@ -345,6 +350,146 @@ class SelfLoopJumpTests(unittest.TestCase):
         text = self._emit({0x1000: j_self, 0x1004: NOP}, known={0x1000, 0x1004})
         self.assertNotIn("f_00001000(s)", text)
         self.assertIn("goto L_00001000;", text)
+
+
+@unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+class GeneratedTransferEffectsTests(unittest.TestCase):
+    def _run_body(self, words, main, *, direct=()):
+        assert GCC is not None
+        start = 0x1000
+        image = {start + 4 * i: word for i, word in enumerate(words)}
+        body = "\n".join(codegen.emit_function(
+            FakeElf(image), start, [(start, start + 4 * len(words))], {start, *direct}))
+        source = r"""
+#include "recomp.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#undef SR_YIELD
+#define SR_YIELD(s, pc) ((void)0)
+#undef SR_AOT_RETURN_CAPTURE
+#define SR_AOT_RETURN_CAPTURE(s, target) ((void)(target))
+#undef sr_begin
+#define sr_begin(s, pc, op) printf("%04" PRIx32 " ", (pc))
+#undef MEM_R32
+#define MEM_R32(addr) ((void)(addr), loaded_sp)
+static uint32_t loaded_sp;
+SrTailTransfer sr_tail_transfer;
+void sr_tail_fatal(const char *reason, uint32_t target) { (void)reason; (void)target; abort(); }
+void sr_null_code_pointer(CpuState *s, uint32_t pc) { (void)s; (void)pc; abort(); }
+void sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc) {
+    (void)s;
+    printf("syscall=%05" PRIx32 "@%04" PRIx32 " ", code, pc);
+}
+void f_00002000(CpuState *s) { (void)s; }
+""" + body + main
+        with scratch_dir.TemporaryDirectory(prefix="generated_transfer_") as name:
+            work = Path(name)
+            unit = work / "transfer.c"
+            exe = work / "transfer.exe"
+            unit.write_text(source, encoding="ascii")
+            compiled = subprocess.run(
+                [GCC, "-std=gnu11", "-O0", "-I", str(ROOT / "src" / "rt"), str(unit), "-o", str(exe)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(exe)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.splitlines()
+
+    def test_bc2_likely_annuls_only_on_false(self):
+        for likely in (False, True):
+            with self.subTest(likely=likely):
+                branch = (0x12 << 26) | (8 << 21) | (2 << 18) | (likely << 17) | (1 << 16) | 4
+                actual = self._run_body(
+                    [branch, 0x24E70001, 0x24020001, JR_RA, NOP, 0x24020002, JR_RA, NOP],
+                    r"""
+int main(void) {
+    for (unsigned cc = 0; cc <= 4; cc += 4) {
+        CpuState s = {0};
+        s.vfpuCtrl[3] = cc;
+        s.r[7] = 0x30;
+        f_00001000(&s);
+        printf("v0=%u a3=%u\n", s.r[2], s.r[7]);
+    }
+}
+""")
+                fall = "1000 1008 100c 1010 v0=1 a3=48" if likely else "1000 1004 1008 100c 1010 v0=1 a3=49"
+                self.assertEqual(actual, [fall, "1000 1004 1014 1018 101c v0=2 a3=49"])
+
+    def test_computed_jr_syscall_bridge_forwards_the_slot_pc_and_full_code(self):
+        # Only the bridge's syscall code and slot PC are asserted. Whether the
+        # body then transfers to the address in $t9 is the generator question
+        # #3790 tracks, so this test takes no side on it.
+        actual = self._run_body([jr(25), (0x54321 << 6) | 0x0C], r"""
+int main(void) {
+    CpuState s = {0};
+    s.r[25] = 0x2000;
+    s.r[31] = 0x3000;
+    f_00001000(&s);
+    printf("\n");
+}
+""")
+        self.assertEqual([line.strip() for line in actual], ["1000 syscall=54321@1004"])
+
+    def test_no_link_jalr_records_the_clean_stack_restore(self):
+        actual = self._run_body([jalr(0, 25), 0x27BDFFF0], r"""
+int main(void) {
+    CpuState s = {0};
+    s.r[25] = 0x2000;
+    s.r[29] = 0x8000;
+    s.r[31] = 0x3000;
+    f_00001000(&s);
+    printf("target=%04" PRIx32 " ra=%04" PRIx32 " sp=%04" PRIx32
+           " restore=%04" PRIx32 "/%u\n", sr_tail_transfer.target, s.r[31], s.r[29],
+           sr_tail_transfer.restore_sp, sr_tail_transfer.has_restore);
+}
+""")
+        self.assertEqual(actual, ["1000 1004 target=2000 ra=3000 sp=7ff0 restore=8000/1"])
+
+    def test_tail_stack_verdict_follows_the_executed_edge(self):
+        to_load = (4 << 26) | (8 << 21) | (9 << 16) | 3
+        jump = (2 << 26) | (0x2000 >> 2)
+        to_external = (5 << 26) | (8 << 21) | ((0x3000 - 0x1018) // 4)
+        main = r"""
+int main(void) {
+    for (unsigned i = 0; i < 3; ++i) {
+        CpuState s = {0};
+        sr_tail_transfer = (SrTailTransfer){0};
+        s.r[8] = (i != 0);
+        s.r[9] = 1;
+        s.r[29] = 0x8000;
+        loaded_sp = i == 1 ? 0x7ff0 : 0x8010;
+        f_00001000(&s);
+        printf("target=%04" PRIx32 " sp=%04" PRIx32 " restore=%04" PRIx32
+               " release=%04" PRIx32 " verdict=%u direct=%u\n",
+               sr_tail_transfer.target, s.r[29], sr_tail_transfer.restore_sp,
+               sr_tail_transfer.release_sp, sr_tail_transfer.has_restore,
+               sr_tail_transfer.fn == f_00002000);
+    }
+}
+"""
+        for route in ("external-branch", "unknown-jump", "known-jump"):
+            with self.subTest(route=route):
+                direct = route == "known-jump"
+                branch = route == "external-branch"
+                # The branch slot opens a 32-byte frame on both edges. On the loaded
+                # edge, only 0x7ff0 lies between that SP and the recorded entry SP.
+                # The clean unknown direct jump and the loaded external branch use
+                # separate emitter paths.
+                clean = (4 << 26) | (8 << 16) | ((0x2000 - 0x100C) // 4) if branch else jump
+                words = [to_load, 0x27BDFFE0, clean, NOP, 0x8C9D0000,
+                         to_external if branch else jump, NOP]
+                actual = self._run_body(words, main, direct=(0x2000,) if direct else ())
+                self.assertEqual(actual[0], "1000 1004 1008 100c target=2000 sp=7fe0 "
+                                           f"restore=8000 release=0000 verdict=1 direct={int(direct)}")
+                target = 0x3000 if branch else 0x2000
+                self.assertEqual(actual[1:], [
+                    f"1000 1004 1010 1014 1018 target={target:04x} sp=7ff0 "
+                    f"restore=8000 release=0000 verdict=1 direct={int(direct)}",
+                    f"1000 1004 1010 1014 1018 target={target:04x} sp=8010 "
+                    f"restore=0000 release=8010 verdict=2 direct={int(direct)}",
+                ])
 
 
 class NullCodePointerCheckTests(unittest.TestCase):

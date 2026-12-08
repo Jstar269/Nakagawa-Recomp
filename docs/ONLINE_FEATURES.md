@@ -106,8 +106,13 @@ opt-in and off by default.
 
 ## RetroAchievements
 
-Built for v0.0.4 (#1316): an opt-in client using the MIT-licensed rcheevos client, in Casual Mode only
-(the mode RetroAchievements formerly called Softcore). Hardcore is not offered.
+Nakagawa's opt-in integration shipped in v0.0.4 (#1316). It uses the MIT-licensed rcheevos client
+to load the original PSP game's existing achievement set as supplied by RetroAchievements. All unlocks
+use Casual Mode (formerly Softcore), and every request identifies Nakagawa in its User-Agent.
+
+RetroAchievements permits recompilations and decompilations to use existing sets in Casual Mode
+without prior approval. Its policy for Hardcore support is still under development and has no announced
+release date. [RetroAchievements announcement, December 6, 2026](https://retroachievements.org/forums/topic/38675?comment=453458).
 
 - **Settings > Online and developer options** has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists every data

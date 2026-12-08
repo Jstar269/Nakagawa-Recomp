@@ -1160,19 +1160,27 @@ class _WalkElf:
 
 def _stock_sp_exit_walk(elf, start, insns, labels):
     """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference, with
-    the register-sourced $sp writes of #3576 (_HELD_SP, and their run-time checks) added as
-    the walk has them, and the `subu sp, sp, reg` of a register known negative on every path,
-    found by a first pass as the walk's is (#3858, review of #3873)."""
+    the register-sourced $sp writes of #3576 (_HELD_SP, and their run-time checks) and the
+    two-step loads of #3700 added as the walk has them, and the `subu sp, sp, reg` of a
+    register known negative on every path, found by a first pass as the walk's is (#3858,
+    review of #3873)."""
     read32, rt = codegen.read32, codegen.rt
-    if not (any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
-                or codegen._writes_sp_from_registers(read32(elf, addr))
-                for addr in insns)
-            or codegen._may_raise_sp_by_a_known_register(elf, insns)):
+    explicit_sp_write = any(
+        ((w := read32(elf, addr)) or 0) >> 26 == 0x23 and rt(w) == 29
+        or codegen._writes_sp_from_registers(w)
+        for addr in insns
+    )
+    may_raise = codegen._may_raise_sp_by_a_known_register(elf, insns)
+    if not (explicit_sp_write or may_raise
+            or any(codegen._moves_into_sp(read32(elf, addr)) for addr in insns)):
         return frozenset(), frozenset(), frozenset()
     known: tuple = ({}, {})
-    if codegen._may_raise_sp_by_a_known_register(elf, insns):
+    if may_raise:
         known = _stock_sp_walk_pass(elf, start, insns, labels, None)[3]
-    return _stock_sp_walk_pass(elf, start, insns, labels, known)[:3]
+    guest, exits, foreign = _stock_sp_walk_pass(elf, start, insns, labels, known)[:3]
+    if not (explicit_sp_write or may_raise or foreign):
+        return frozenset(), frozenset(), frozenset()
+    return guest, exits, foreign
 
 
 def _stock_sp_walk_pass(elf, start, insns, labels, known):
@@ -1225,6 +1233,13 @@ def _stock_sp_walk_pass(elf, start, insns, labels, known):
                 foreign.add(addr)
             reach(addr + 4, *codegen._frame_step(w, regs, slots, before))
             continue
+        op, fn = w >> 26, w & 0x3F
+        link_reg = 31 if op == 3 or codegen.is_link(w) else 0
+        if op == 0 and fn == 0x09:
+            link_reg = rd(w)
+        if link_reg and codegen._LOADED + link_reg in regs:
+            regs = {reg: offset for reg, offset in regs.items()
+                    if reg != codegen._LOADED + link_reg}
         slot = read32(elf, addr + 4)
         before = fixed(1, addr, regs)
         if (codegen._loads_foreign_sp(slot, regs, slots)
@@ -1232,7 +1247,6 @@ def _stock_sp_walk_pass(elf, start, insns, labels, known):
             foreign.add(addr + 4)
         after = (codegen._frame_step(slot, regs, slots, before) if slot is not None
                  else (regs, slots))
-        op, fn = w >> 26, w & 0x3F
         if op == 2:
             reach(codegen.jump_target(addr, w), *after, exit_at=addr)
         elif (op == 0 and fn in (0x08, 0x09) and (fn == 0x08 or rd(w) == 0)):
@@ -1242,7 +1256,8 @@ def _stock_sp_walk_pass(elf, start, insns, labels, known):
                     reach(label, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or codegen.is_link(w):
             kept = {k: v for k, v in after[0].items()
-                    if k in codegen._CALL_SAVED_GPRS or k in (own_sp, held_sp)}
+                    if k in codegen._CALL_SAVED_GPRS or k in (own_sp, held_sp)
+                    or k - codegen._LOADED in codegen._CALL_SAVED_GPRS}
             reach(addr + 8, kept, after[1])
         else:
             reach(codegen.branch_target(addr, w), *after, exit_at=addr)

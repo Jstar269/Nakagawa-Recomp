@@ -1377,6 +1377,16 @@ struct PlayerApp {
     NkRenderPath render_path;
     char render_path_disc[MAX_DISC_ID_LEN];
     bool render_notice_hidden[NK_RENDER_FALLBACK_COUNT];
+    /* Missing device features appear on the page and trigger the library indicator.
+       Hide remembers each disc's dismissed features for this player session. */
+    char render_features_text[512];
+    char render_notice_with_features[1024];
+    char render_card_text[640];
+    struct {
+        char disc_id[MAX_DISC_ID_LEN];
+        uint32_t features;
+    } render_feature_dismissals[MAX_LIBRARY_GAMES];
+    int render_feature_dismissal_count;
     /* What the GPU renderer of the latest launch hands to the software renderer for long
        enough to slow the game, from its render_fallback boot events (#2151): one bit per
        NkRenderEffect, and the sentence that names them. Cleared by each launch. Hide on the
@@ -2368,6 +2378,23 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
                                               bool handoff_attempted,
                                               bool child_window_ready);
 
+/* How the launcher's loop runs one pass (#3740): whether it draws, and the longest it waits
+ * for an event before the next pass. A launcher no one can see (minimised, hidden or covered)
+ * draws nothing. One that is seen but not focused while a game runs still draws, so a notice
+ * about the game (a stall, its end) shows, but no more often than its wakes. Both wait at least
+ * PLAYER_LAUNCHER_AWAY_WAIT_MS, so neither keeps a CPU core and the GPU busy at the UI's 30 to
+ * 60 frames a second; input and worker events still wake the loop at once. A run with no
+ * interactive window (a screenshot, a UI test) keeps its pace. ui_wait_ms is the wait the UI's
+ * motion asks for. Pure, so the rule is tested without SDL. */
+#define PLAYER_LAUNCHER_AWAY_WAIT_MS 250u
+typedef struct {
+    bool draw;
+    uint32_t wait_ms;
+} PlayerLauncherPace;
+PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_seen,
+                                        bool window_focused, bool game_running,
+                                        uint32_t ui_wait_ms);
+
 /* The boot-event marker pathname the next interactive launch will use, without
  * consuming the sequence. Pure naming so tests can build a filesystem seam at
  * the exact path production will choose instead of assuming a sequence. */
@@ -2391,9 +2418,13 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity);
 /* The notice for disc_id's page when the latest launch started this disc and its render_path
    event has been read: its start-up fallback, or else, while the GPU renderer draws, the
-   effects it hands to the software renderer (render_fallback events), unless hidden. */
+   effects it hands to the software renderer (render_fallback events), plus requested device
+   features that are missing, unless hidden. A CPU fallback does not suppress the feature list. */
 bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
                               const char **text);
+/* The same visible facts in short form for the library card; NULL unless this disc has a
+   notice. Package status stays separate. */
+const char *player_app_render_card_notice(const PlayerApp *app, const char *disc_id);
 /* Hide: the notice shown stays hidden for the rest of this player session. */
 void player_app_hide_render_notice(PlayerApp *app);
 
@@ -2454,6 +2485,7 @@ typedef struct {
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
     /* Results, written by player_launch_work_run. */
+    bool installed_android_package;
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
@@ -2465,6 +2497,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 
