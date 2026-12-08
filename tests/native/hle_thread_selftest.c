@@ -3634,6 +3634,31 @@ static void test_runtime_placed_modules(void) {
                            strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") != NULL,
                        "runtime placement: LoadExec with no dialog passes the dialog check");
             }
+            /* The declared program's staged file is not the translated module: one named stop
+             * naming the file, not its path, instead of an error the title retries. */
+            {
+                FILE *capture = NULL;
+                int saved_fd = -1;
+                const uint32_t stops = sr_hle_test_unmodelled_stops();
+                expect(write_runtime_module_prx(alpha_path, 2u),
+                       "runtime placement: the declared program's file is replaced by other bytes");
+                int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+                memset(&lc, 0, sizeof(lc));
+                lc.r[4] = RT_PATH_ADDR;
+                const uint32_t rc = sr_syscall(&lc, NID_SCE_KERNEL_LOAD_EXEC);
+                log[0] = '\0';
+                if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+                expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                           strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PROGRAM_SOURCE_REFUSED") != NULL &&
+                           strstr(log, "program 'RT_ALPHA.PRX'") != NULL &&
+                           strstr(log, "the run stops here") != NULL &&
+                           strstr(log, "ms0:/NKRT") == NULL &&
+                           strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") == NULL,
+                       "runtime placement: LoadExec of a declared program whose file differs from the "
+                       "translation is one named stop naming the program's file");
+                expect(write_runtime_module_prx(alpha_path, 1u),
+                       "runtime placement: the declared program's translated file is restored");
+            }
         }
         /* The program a LoadExec boots decides from then on: the disc title replaced by
          * its ms0: program (the manifest's required runtime module) may load from ms0:. */
@@ -9060,6 +9085,28 @@ static void test_kernel_import_sweep_explicit_refusals(void) {
                "kernel import sweep refusal has a production registration");
         expect(sr_syscall(&cpu, refused[i].nid) == refused[i].error,
                "kernel import returns its named fail-closed error");
+    }
+    /* A LoadExec of a program the package cannot run stops the run by name, once per call, with
+     * the program's file name and not its whole path: returning an error let a title retry it
+     * forever on a black screen. */
+    {
+        char log[1024];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = outside_package_path;
+        const uint32_t rc = sr_syscall(&cpu, NID_SCE_KERNEL_LOAD_EXEC);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                   strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PACKAGE_PATH_REFUSED") != NULL &&
+                   strstr(log, "program 'LOADEXEC_B.PRX'") != NULL &&
+                   strstr(log, "the run stops here") != NULL &&
+                   strstr(log, "PSP/GAME/OUTSIDE") == NULL,
+               "sceKernelLoadExec outside the declared package is one named stop naming the program's file");
     }
 }
 
@@ -49394,6 +49441,108 @@ static uint32_t td1096_decode(uint32_t id, uint32_t pcm, uint32_t outN,
     return sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
 }
 
+/* A mono AT3 track of `frames` synthetic silent 96-byte frames (unit id 0x28, the frame the
+ * bridge selftest decodes): one channel, one sound unit per channel, frame factor 1. */
+enum { TD_MONO_FRAME = 96u };
+static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
+    const uint32_t file_size = TD1096_HEADER + frames * TD_MONO_FRAME;
+    td1096_build_at3_frames(base, 0x0270u, 0u, frames * ATRAC3_FRAME_SAMPLES, 0u);
+    td24c_wr32(base + 4u, file_size - 8u);
+    td24c_wr16(base + 22u, 1u);                   /* channels */
+    td24c_wr32(base + 28u, 4134u);                /* nAvgBytesPerSec */
+    td24c_wr16(base + 32u, TD_MONO_FRAME);        /* blockAlign */
+    td24c_wr32(base + 40u, 2048u);                /* 1 ch * 1024 * s16 */
+    td24c_wr16(base + 44u, 0u);                   /* one sound unit per channel */
+    td24c_wr16(base + 46u, 0u);
+    td24c_wr32(base + 72u, frames * TD_MONO_FRAME);
+    for (uint32_t f = 0; f < frames; f++) {
+        uint32_t frame = base - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME;
+        memset(&g_mem[frame], 0, TD_MONO_FRAME);
+        g_mem[frame] = 0xa0u;
+    }
+    return file_size;
+}
+
+/* A mono track set without a MOut call decodes to stereo: sceAtracDecodeData writes each sample
+ * on both channels, two words a sample, and sceAtracGetOutputChannel says 2. A MOut call keeps
+ * the output mono (PPSSPP-derived, not PSP-measured; atrac_output_channels). Writing the mono
+ * track mono filled half of a buffer the game plays as stereo, an octave high. */
+static void test_atrac_mono_track_decodes_stereo(void) {
+    enum {
+        TRACK = 0x08002000u,
+        PCM_OUT = 0x08003000u,
+        OUT_N = 0x08004100u,
+        OUT_END = 0x08004104u,
+        OUT_REMAIN = 0x08004108u,
+        OUT_CH = 0x0800410cu,
+        SENTINEL = 0x7777u,
+        WORDS = 2u * ATRAC3_FRAME_SAMPLES + 8u,
+    };
+    for (int mout = 0; mout <= 1; mout++) {
+        reset_fixture();
+        sr_hle_init();
+        const uint32_t size = td_build_at3_mono(TRACK, 2u);
+        const uint32_t id = td24b_dispatch4(mout ? 0x472e3825u /* sceAtracSetMOutDataAndGetID */
+                                                 : NID_SCE_ATRAC_SET_DATA_AND_GET_ID,
+                                            TRACK, size, 0u, 0u);
+        expect(id < 8u, mout ? "mono AT3: sceAtracSetMOutDataAndGetID takes the mono track"
+                             : "mono AT3: sceAtracSetDataAndGetID takes the mono track");
+        if (id >= 8u) continue;
+        MEM_W32(OUT_CH, 0xdeadbeefu);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_CHANNEL, id, OUT_CH, 0u, 0u) == 0u &&
+                   MEM_R32(OUT_CH) == 1u,
+               "mono AT3: sceAtracGetChannel reports the track's one channel");
+        MEM_W32(OUT_CH, 0xdeadbeefu);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_OUTPUT_CHANNEL, id, OUT_CH, 0u, 0u) == 0u &&
+                   MEM_R32(OUT_CH) == (mout ? 1u : 2u),
+               mout ? "mono AT3: sceAtracGetOutputChannel reports mono output after a MOut call"
+                    : "mono AT3: sceAtracGetOutputChannel reports stereo output without a MOut call");
+        for (uint32_t w = 0; w < WORDS; w++) MEM_W16(PCM_OUT + w * 2u, SENTINEL);
+        /* The stereo write of a mono track is PPSSPP-derived: its first use names that once. */
+        static const char kMonoAsStereoNote[] =
+            "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData writes mono ID";
+        char note_log[2048];
+        FILE *note_capture = NULL;
+        int note_saved_fd = -1;
+        int note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
+        const uint32_t rc = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
+        note_log[0] = '\0';
+        if (note_capturing)
+            hle_data_stderr_capture_end(note_capture, note_saved_fd, note_log, sizeof(note_log));
+        expect(note_capturing && count_occurrences(note_log, kMonoAsStereoNote) == (mout ? 0 : 1),
+               mout ? "mono AT3: a MOut track's decode writes no mono-as-stereo note"
+                    : "mono AT3: the first stereo decode of a mono track logs the PPSSPP-derived note once");
+        const uint32_t n = MEM_R32(OUT_N);
+        expect(rc == 0u && n > 0u && n <= ATRAC3_FRAME_SAMPLES,
+               "mono AT3: the first sceAtracDecodeData returns samples");
+        if (rc != 0u || n == 0u || n > ATRAC3_FRAME_SAMPLES) continue;
+        const uint32_t written = mout ? n : 2u * n;
+        int all_written = 1, past_untouched = 1;
+        for (uint32_t w = 0; w < written; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) == SENTINEL) all_written = 0;
+        for (uint32_t w = written; w < written + 8u; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) != SENTINEL) past_untouched = 0;
+        expect(all_written && past_untouched,
+               mout ? "mono AT3: after a MOut call DecodeData writes one word a sample and no more"
+                    : "mono AT3: without a MOut call DecodeData writes two words a sample and no more");
+        if (!mout) {
+            int pairs_equal = 1;
+            for (uint32_t i = 0; i < n; i++)
+                if (MEM_R16(PCM_OUT + i * 4u) != MEM_R16(PCM_OUT + i * 4u + 2u)) pairs_equal = 0;
+            expect(pairs_equal, "mono AT3: each stereo frame carries the mono sample on both channels");
+            note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
+            const uint32_t rc2 = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
+            note_log[0] = '\0';
+            if (note_capturing)
+                hle_data_stderr_capture_end(note_capture, note_saved_fd, note_log, sizeof(note_log));
+            expect(note_capturing && rc2 == 0u && MEM_R32(OUT_N) > 0u &&
+                       strstr(note_log, kMonoAsStereoNote) == NULL,
+                   "mono AT3: the next stereo decode of the mono track does not repeat the note");
+        }
+        (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+}
+
 static void test_at3_synthetic_decode_bookkeeping(void) {
     enum {
         TRACK = 0x08002000u,
@@ -49489,27 +49638,30 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
      * delay 0 or 955..1797 gives 1024 - ((delay + 69) mod 1024) samples, a
      * delay of 1..954 is refused by every decode with 0x80630002 and 0 samples,
      * and the next-sample query before the call already reports the length.
-     * The position after the call is the samples returned. */
+     * The position after the call is the samples returned. From delay 1387 the
+     * fact samples + delay + 69 must fit the data frames (#3703), so those rows
+     * use the frame and sample counts of the measured tracks. */
     {
-        static const struct { uint32_t delay, ret, samples; const char *what; } rows[] = {
-            {0u, 0u, 955u, "AT3 fact delay 0 gives a 955-sample first call"},
-            {1024u, 0u, 955u, "AT3 fact delay 1024 gives a 955-sample first call"},
-            {955u, 0u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
-            {956u, 0u, 1023u, "AT3 fact delay 956 gives a 1023-sample first call"},
-            {1387u, 0u, 592u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
-            {1797u, 0u, 182u, "AT3 fact delay 1797 gives a 182-sample first call"},
-            {500u, 0x80630002u, 0u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
-            {100u, 0x80630002u, 0u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
-            {1u, 0x80630002u, 0u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
+        static const struct { uint32_t delay, ret, samples, frames, fact; const char *what; } rows[] = {
+            {0u, 0u, 955u, 1u, 1024u, "AT3 fact delay 0 gives a 955-sample first call"},
+            {1024u, 0u, 955u, 1u, 1024u, "AT3 fact delay 1024 gives a 955-sample first call"},
+            {955u, 0u, 1024u, 1u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
+            {956u, 0u, 1023u, 1u, 1024u, "AT3 fact delay 956 gives a 1023-sample first call"},
+            {1387u, 0u, 592u, 3u, 1024u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
+            {1797u, 0u, 182u, 4u, 2048u, "AT3 fact delay 1797 gives a 182-sample first call"},
+            {500u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
+            {100u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
+            {1u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
         };
         for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
             uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3,
                                            0u, 0u, 0u);
             expect(rid < 8u, "AT3 fact-delay leg allocates a context");
             if (rid >= 8u) return;
-            td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES,
+            td1096_build_at3_frames(TRACK, 0x0270u, rows[r].frames, rows[r].fact,
                                     rows[r].delay);
-            expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, rid, TRACK, 380u, 0u) == 0u,
+            expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, rid, TRACK,
+                                   TD1096_HEADER + rows[r].frames * TD1096_FRAME, 0u) == 0u,
                    "AT3 SetData accepts the fact-delay leg's track");
             const uint32_t length = 1024u - (rows[r].delay + 69u) % 1024u;
             MEM_W32(OUT_N, 0xffffffffu);
@@ -49789,7 +49941,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
 
     td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 2048u);
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == AT1096_BAD_CODEC_PARAMS,
-           "#1096: sceAtracSetData refuses an 8-byte fact chunk with delay 2048 (0x80630008)");
+           "#1096: sceAtracSetData refuses a delay-2048 track whose samples overrun its one frame (0x80630008)");
     expect(td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA,
            "#1096: the DecodeData after the refused SetData returns 0x80630010");
 
@@ -49802,22 +49954,135 @@ static void test_at3_set_data_delay_2048_1096(void) {
            "#1096: and decodes it (955-sample first call)");
     (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 
-    /* The measured boundary (PSP-AT3-002, 2026-10-31): 1797 is accepted, 1855 and 2047 are refused. */
+    /* sceAtracSetData's fit rule, MEASURED on a PSP-3000 (system software 6.61, XMB context;
+     * #3703, PSP-AT3-002 at3-delay-sweep, 2026-12-04,
+     * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404): a plain
+     * stereo AT3 track of 304-byte frames is accepted exactly when its fact samples + delay + 69
+     * fit its data frames x 1024, with no upper delay bound; one sample over is refused with
+     * 0x80630008 and leaves no data. Each row is one measured track: SetData's result, and for an
+     * accepted track the next-sample count before the first decode and the per-call counts of up
+     * to five sceAtracDecodeData calls (the frames are silent, so which samples are output is not
+     * measured). The probe's header is plain stereo: the PSP refused the joint-stereo 304-byte
+     * header td1096_build_at3_frames writes. `checked` calls are compared, and the end flag
+     * only when every measured call is: where the data holds more than samples + delay + 69,
+     * the HLE ends a whole frame early (its position counts the first call's dropped samples),
+     * so only the calls before the PSP's last are pinned there (#3776). */
+    {
+        enum { M_TRACK = 0x08100000u, M_HALF = TD1096_FRAME / 2u };
+        static const struct {
+            uint32_t frames, samples, delay, ret;
+            uint32_t calls[5];
+            unsigned ncalls, checked;
+            int ends;
+            const char *what;
+        } measured[] = {
+            {3u, 1024u, 1387u, 0u, {592u, 432u}, 2u, 1u, 1, "#3703: 3 frames, 1024 samples, delay 1387 fits: accepted, first call 592"},
+            {4u, 2048u, 1797u, 0u, {182u, 1024u, 842u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1797 fits: accepted, 182, 1024"},
+            {4u, 2300u, 1797u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2300 samples, delay 1797 overruns: refused"},
+            {4u, 2048u, 1855u, 0u, {124u, 1024u, 900u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1855 fits: accepted, 124, 1024"},
+            {4u, 2172u, 1855u, 0u, {124u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2172 samples, delay 1855 fits exactly: 124, 1024, 1024 (end)"},
+            {4u, 2173u, 1855u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2173 samples, delay 1855 is one over: refused"},
+            {3u, 1089u, 1914u, 0u, {65u, 1024u}, 2u, 2u, 1, "#3703: 3 frames, 1089 samples, delay 1914 fits exactly: 65, 1024 (end)"},
+            {3u, 1090u, 1914u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 3 frames, 1090 samples, delay 1914 is one over: refused"},
+            {64u, 61440u, 1914u, 0u, {65u, 1024u, 1024u, 1024u, 1024u}, 5u, 5u, 0, "#3703: 64 frames, 61440 samples, delay 1914 fits: 65, then 1024 each"},
+            {4u, 2049u, 1978u, 0u, {1u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2049 samples, delay 1978 fits exactly: 1, 1024, 1024 (end)"},
+            {4u, 2050u, 1978u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2050 samples, delay 1978 is one over: refused"},
+            {4u, 2048u, 1979u, 0u, {1024u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1979 fits exactly: accepted, 1024, 1024 (end)"},
+            {4u, 2049u, 1979u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2049 samples, delay 1979 is one over: refused"},
+            {4u, 2027u, 2000u, 0u, {1003u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2027 samples, delay 2000 fits exactly: 1003, 1024 (end)"},
+            {5u, 2048u, 2047u, 0u, {956u, 1024u, 68u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2047 fits: accepted, 956, 1024"},
+            {5u, 2048u, 2048u, 0u, {955u, 1024u, 69u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2048 fits: accepted, 955, 1024"},
+            {5u, 2051u, 3000u, 0u, {3u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 5 frames, 2051 samples, delay 3000 fits exactly: 3, 1024, 1024 (end)"},
+            {6u, 1024u, 3072u, 0u, {955u, 69u}, 2u, 1u, 1, "#3703: 6 frames, 1024 samples, delay 3072 fits: accepted, first call 955"},
+        };
+        for (unsigned r = 0; r < sizeof(measured) / sizeof(measured[0]); r++) {
+            const uint32_t frames = measured[r].frames;
+            td1096_build_at3_frames(M_TRACK, 0x0270u, frames, measured[r].samples, measured[r].delay);
+            td24c_wr16(M_TRACK + 44u, 0u);   /* plain stereo, as the probe's tracks */
+            td24c_wr16(M_TRACK + 46u, 0u);
+            for (uint32_t f = 0; f < frames; f++) {
+                const uint32_t frame = M_TRACK - 0x08000000u + TD1096_HEADER + f * TD1096_FRAME;
+                g_mem[frame + TD1096_FRAME - 2u] = 0u;
+                g_mem[frame + M_HALF] = 0xa0u;   /* the second channel's own sound unit */
+            }
+            id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+            expect(id < 8u, "#3703: a context for the measured track");
+            if (id >= 8u) return;
+            const uint32_t set = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, M_TRACK,
+                                                 TD1096_HEADER + frames * TD1096_FRAME, 0u);
+            int ok = set == measured[r].ret;
+            if (ok && measured[r].ret) {
+                ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA;
+            } else if (ok) {
+                MEM_W32(OUT_N, 0xffffffffu);
+                ok = td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, OUT_N, 0u, 0u) == 0u &&
+                     MEM_R32(OUT_N) == measured[r].calls[0];
+                for (unsigned c = 0; ok && c < measured[r].checked; c++) {
+                    const int last = measured[r].ends && c + 1u == measured[r].ncalls;
+                    ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == 0u &&
+                         MEM_R32(OUT_N) == measured[r].calls[c] &&
+                         (measured[r].checked < measured[r].ncalls ||
+                          MEM_R32(OUT_END) == (last ? 1u : 0u));
+                }
+            }
+            expect(ok, measured[r].what);
+            (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+        }
+    }
+
+    /* Where the rule starts: from 1387, the lowest delay of the #3703 sweep, an overrun is
+     * refused (measured from 1797; at 1387 .. 1796 it follows from the rule holding at every
+     * delay tried). Below 1387 the rule is not applied: the #3703 synthetic delay-0 tracks were
+     * refused for a reason not yet established, so a low delay keeps its acceptance. */
     id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 2047u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0x80630008u,
-           "#1096: delay 2047 is refused by SetData with 0x80630008");
-    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1855u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0x80630008u,
-           "#1096: delay 1855, the lowest refused, is refused by SetData with 0x80630008");
-    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1797u);
+    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1386u);
     expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0u,
-           "#1096: delay 1797, the highest measured accepted, is accepted");
+           "#1096: delay 1386, below the fit rule, is accepted whatever the data length");
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1387u);
+    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) ==
+                          AT1096_BAD_CODEC_PARAMS,
+           "#3703: delay 1387 whose samples overrun the one frame is refused with 0x80630008");
+    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+
+    /* The measured 2026-10-31 stream's shape (#1096): 52964 bytes, frames from byte 76, so 52888
+     * data bytes, 173.97 frames of 304. With its 176256 fact samples 1797 was accepted and 1855
+     * refused on the PSP. Counting the partial last frame (174 frames, 178176 samples) keeps
+     * 1797 accepted, where 173 frames would refuse it; a delay-1914 track of that shape filling
+     * 174 frames exactly is accepted, one sample more refused (the round-up stays INFERRED:
+     * every #3703 track held whole frames). */
+    {
+        enum { BIG = 0x08100000u, BIG_FILE = 52964u, BIG_DATA = BIG_FILE - TD1096_HEADER,
+               BIG_FIT = 174u * 1024u - 1914u - 69u, FIT_FRAMES = 3u, FIT_DELAY = 1914u,
+               FIT_SAMPLES = FIT_FRAMES * 1024u - FIT_DELAY - 69u };
+        static const struct { uint32_t samples, delay, ret; const char *what; } big[] = {
+            {176256u, 1797u, 0u, "#1096: 52964-byte shape: delay 1797 is accepted, as measured"},
+            {176256u, 1855u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: delay 1855 is refused, as measured"},
+            {BIG_FIT, 1914u, 0u, "#1096: 52964-byte shape: delay 1914 filling 174 frames is accepted (the partial last frame counts)"},
+            {BIG_FIT + 1u, 1914u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: one sample past 174 frames is refused"},
+        };
+        for (unsigned r = 0; r < sizeof(big) / sizeof(big[0]); r++) {
+            td1096_build_at3_frames(BIG, 0x0270u, (BIG_DATA + TD1096_FRAME - 1u) / TD1096_FRAME,
+                                    big[r].samples, big[r].delay);
+            td24c_wr32(BIG + 4u, BIG_FILE - 8u);
+            td24c_wr32(BIG + 72u, BIG_DATA);
+            uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, BIG, BIG_FILE, 0u, 0u);
+            expect(big[r].ret ? rid == big[r].ret : rid < 8u, big[r].what);
+            if (rid < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, rid, 0u, 0u, 0u);
+        }
+        /* A data chunk claiming more bytes than the RIFF holds counts only up to the RIFF end
+         * (a project-authored bound). */
+        td1096_build_at3_frames(TRACK, 0x0270u, FIT_FRAMES, FIT_SAMPLES + 1024u, FIT_DELAY);
+        td24c_wr32(TRACK + 72u, (FIT_FRAMES + 1u) * TD1096_FRAME);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK,
+                               TD1096_HEADER + FIT_FRAMES * TD1096_FRAME, 0u, 0u) ==
+                   AT1096_BAD_CODEC_PARAMS,
+               "#1096: a data chunk size past the RIFF end does not let a delay-1914 overrun through");
+        id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+        expect(id == 0u, "#1096: the refused overrun tracks left every ID free");
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
 
     /* The *AndGetID call shares the analysis (UNMEASURED beyond SetData) and
      * hands out no ID for a refused track. */
@@ -80050,6 +80315,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_mp3_error_paths();
     test_mp3_low_level();
     test_at3_synthetic_decode_bookkeeping();
+    test_atrac_mono_track_decodes_stereo();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();
