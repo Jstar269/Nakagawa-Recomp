@@ -3837,9 +3837,10 @@ int main(int argc, char **argv) {
             identity = json.loads(Path(
                 command[command.index("--title-input-identity-file") + 1]
             ).read_text(encoding="utf-8"))
+            # command[1] is the planner script; the manifest it is given follows it.
             cache_key = nk_cli._current_package_cache_key(
                 manifest,
-                Path(command[1]),
+                Path(command[2]),
                 hashlib.sha256(eboot_bytes).hexdigest(),
                 module_path,
                 None,
