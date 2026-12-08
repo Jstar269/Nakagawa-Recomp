@@ -1835,6 +1835,9 @@
       "aot-return-target-mismatch": {
         "issue": 1034
       },
+      "graphics-device-lost": {
+        "issue": 3741
+      },
       "guest-deadlock": {
         "issue": 3382
       },
