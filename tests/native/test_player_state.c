@@ -6482,11 +6482,13 @@ static void test_package_build_lifecycle(const char *self_executable) {
            build for Android began ends: that build starts, with --target android and the APK
            chosen, not the PC's (review of #3996, mutant A9). A second Build while it builds
            starts nothing and leaves the running export alone (mutant A6). */
-        char apk[NATIVE_TEST_PATH_MAX + 64];
+        char apk[NK_MAX_PATH];
         bool had_android_apk = false;
         char *saved_android_apk = capture_environment_value(
             "NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", &had_android_apk);
-        snprintf(apk, sizeof(apk), "%s%csynthetic-nakagawa.apk", rebuild_root, sep);
+        const int apk_length = snprintf(apk, sizeof(apk), "%s%csynthetic-nakagawa.apk",
+                                        rebuild_root, sep);
+        assert(apk_length > 0 && (size_t)apk_length < sizeof(apk));
         write_text_file(apk, "fixture\n");
         nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
         nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", apk);
