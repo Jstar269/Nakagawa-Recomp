@@ -5114,12 +5114,35 @@ static int submit_batch_same(const char *what, uint32_t cap, const uint32_t *gpu
 static int coherence_run_submit_batch_snapshot(void);
 
 /* The case measures how snapshot copies are batched and what barriers they record, so it runs on
- * the snapshot path on every device: an interlock op (#2109) takes no snapshot copy. */
+ * the snapshot path on every device: an interlock op (#2109) takes no snapshot copy.
+ *
+ * With the host twin asked for (`--twin 1|native`, the 4x validation leg of #3559), the leg is
+ * there for the twin's passes, so a run without them must not pass as one: a device that refused
+ * the twin, or a twin that is not running, prints a SKIP line and runs nothing, and a twin that
+ * records no op in the case, or goes off during it, fails (#3774). */
 static int coherence_run_submit_batch(void) {
+    const char *name = "submit-batch";
+    const char *tc = getenv("SR_GPU_TWIN_COLOR");   /* it wins over the line's twin key, as in gegpu_init */
+    const int twin_asked = g_ace_on && (tc && tc[0] ? twin_mode_parse(tc) > 0 : ace_requested()->twin != 0);
+    if (twin_asked && (s_twin_unavailable || !s_twin)) {
+        printf("gpu coherence selftest: SKIP %s: the host twin was requested (SR_GPU_TWIN_COLOR=%s) but %s; "
+               "the twin's passes are not checked\n", name, tc ? tc : "(unset)",
+               s_twin_unavailable ? "this device refused it" : "it is not running");
+        return 1;
+    }
+    const unsigned long twin_ops0 = s_cnt_twin_ops;
     const int interlock = s_dst_interlock;
     s_dst_interlock = 0;
     int ok = coherence_run_submit_batch_snapshot();
     s_dst_interlock = interlock;
+    if (ok && twin_asked && (!s_twin || s_cnt_twin_ops == twin_ops0)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the host twin was requested but the case recorded "
+                "%lu twin ops (twin %s at the end)\n", name, s_cnt_twin_ops - twin_ops0, s_twin ? "on" : "off");
+        ok = 0;
+    } else if (ok && twin_asked) {
+        printf("gpu coherence selftest: PASS %s twin=on twin_ops=%lu scale=%d\n", name,
+               s_cnt_twin_ops - twin_ops0, s_scale);
+    }
     return ok;
 }
 

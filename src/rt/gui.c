@@ -2579,6 +2579,19 @@ static int display_cpu_source_current(uint32_t fbaddr, int fmt, uint32_t stride)
     return sr_guest_span_readable_current(fbaddr, total_bytes);
 }
 
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+static void gui_renderer_lost_check(void);
+
+/* gui_present's end with the SDL3 presenter, after whichever present ran (the GPU's, the CPU's
+ * or none): Ace's pacing step, the render-fallback window, and the stop of a renderer that has
+ * turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
+static void gui_present_end(int accepted, int display_busy) {
+    gui_ace_presented(accepted, display_busy);
+    gui_render_fallback_presented(accepted);
+    gui_renderer_lost_check();
+}
+#endif
+
 #if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* The VBLANK after an in-between: its held frame goes to the screen. Nothing of the guest runs
  * and no capture can be armed here, and the VBLANK's timing is the host's present cost, like any
@@ -2597,6 +2610,7 @@ void gui_ace_vblank(uint32_t vcount) {
     int result = sdl3vk_present_held();
     sync_sdl_input();
     if (result == 0) gui_quit_request();
+    gui_renderer_lost_check();
     /* Shown, or not: a display too busy to take it leaves the frame owed, tried again at the
      * next VBLANK or shown by the next flip (ace.h); a failed present or a closed window gives it
      * up, and it is counted. */
@@ -2805,8 +2819,7 @@ pace:
     if (accepted && s_ace_ui_ready && !s_ace_first_frame_ns) s_ace_first_frame_ns = SDL_GetTicksNS();
 #endif
 #ifdef SR_SDL3VK
-    gui_ace_presented(accepted, gui_present_busy(gpu_action, cpu_result));
-    gui_render_fallback_presented(accepted);
+    gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));
 #endif
     if (accepted) {
         s_shown_fb.addr = fbaddr;
@@ -3324,6 +3337,7 @@ void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
     s_pause_open = 1;
+    sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     s_pause_resume = 0;
     s_pause_dirty = 1;
@@ -3436,6 +3450,7 @@ void gui_pause_leave(void) {
     nk_overlay_host_close(s_pause_host);
     gui_pause_free_canvas();
     s_pause_open = 0;
+    sdl3vk_set_play_paused(0);
     s_pause_resume = 0;
     s_buttons = sdl3vk_buttons();
     sdl3vk_analog(&s_lx, &s_ly);
@@ -3510,6 +3525,39 @@ static int gui_dialog_automation(void) {
     }
     return 0;
 }
+
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+/* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost,
+ * or presenting could not be recovered) never shows another frame, so the game would go on
+ * running behind a frozen picture (#3741). The first present that finds it so makes it a named
+ * stop: one RENDERER_LOST line, the stop event the player names the run's end by
+ * (player_read_semantic_stop; written with no t_ns, the shape that reader accepts), and then the
+ * orderly quit that closing the window makes (gui_quit_request), so the guest's exit callback is
+ * still notified and the driver returns. The window closes, and the launcher shows the stop as
+ * its "Graphics device lost" card (player_app_set_game_stop_error). The runtime opens no box of
+ * its own: every message box opens through the player's host seam (player_host.c, #3533), and
+ * the lost device leaves the window nothing to draw one with. */
+#define GUI_RENDERER_LOST_BOUNDARY "graphics-device-lost"
+static int s_renderer_lost_stopped;
+
+static void gui_stop_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+static void gui_renderer_lost_check(void) {
+    if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
+    s_renderer_lost_stopped = 1;
+    fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more frames; "
+                    "the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_RENDERER_LOST_BOUNDARY);
+    gui_quit_request();
+}
+#endif
 
 #ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
@@ -5666,6 +5714,83 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }
 
+#ifdef SR_SDL3VK
+/* Lines of path that are exactly line. */
+static int selftest_count_lines(const char *path, const char *line) {
+    char text[512];
+    int n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    while (fgets(text, sizeof(text), f)) {
+        if (strcmp(text, line) == 0) n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* #3741: a renderer that turns terminal (the graphics device was lost) is a named, visible
+ * stop, not a frozen picture over a game that keeps running. The first present that finds it
+ * writes the stop event the player names the run's end by, in the exact shape its reader takes
+ * (no t_ns), and makes the quit request a closed window makes, once. Both presents check: a
+ * flip's (gui_present_end, the end of every gui_present) and Ace's held frame (gui_ace_vblank).
+ * A failed present from a renderer that can still present is not a stop. */
+static void selftest_renderer_lost_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=graphics-device-lost\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.lost.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    /* A flip, the present every run makes: a failed one from a renderer that can go on (an
+     * out-of-date swapchain) is no stop; the same failed flip with the device lost is. */
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 0;
+    gui_present_end(0, 0);
+    assert(!gui_quit_requested());
+    assert(selftest_count_lines(path, stop) == 0);
+    s_stub_terminal = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    /* Once: a later present says nothing more. */
+    gui_present_end(0, 0);
+    gui_renderer_lost_check();
+    assert(selftest_count_lines(path, stop) == 1);
+
+    /* Ace's held frame at the VBLANK: the same rule. */
+    (void)remove(path);
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 0;
+    selftest_hold_frame(-1);
+    gui_ace_vblank(1u);
+    assert(!gui_quit_requested());
+    assert(selftest_count_lines(path, stop) == 0);
+    s_stub_terminal = 1;
+    selftest_hold_frame(-1);
+    gui_ace_vblank(1u);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    /* After the quit no held frame is presented, and nothing more is said. */
+    selftest_hold_frame(-2);
+    gui_ace_vblank(1u);
+    assert(selftest_count_lines(path, stop) == 1);
+
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_stub_terminal = 0;
+    s_quit_requested = 0;
+    s_stub_held_result = -2;
+    g_ace_on = 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -5711,6 +5836,7 @@ int main(int argc, char **argv) {
     selftest_display_busy_frames();
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
+    selftest_renderer_lost_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();

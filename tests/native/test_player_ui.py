@@ -1256,6 +1256,16 @@ class ErrorCodeSourceTests(unittest.TestCase):
                          if code not in exact and not any(code.startswith(p) for p in prefixes))
         self.assertEqual(missing, [], "codes raised as cards with no badge in player_error_badge")
 
+    def test_each_code_has_one_badge_row(self) -> None:
+        """The first row that matches wins, so a second row for a code is never shown (#2744)."""
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = state[state.index("k_error_badges[]"):state.index("const char *player_error_badge")]
+        codes_part = table.split("k_error_badge_families")[0]
+        rows = re.findall(r'\{"([A-Z][A-Z0-9_]+)",', codes_part)
+        self.assertGreater(len(rows), 30)
+        repeated = sorted({code for code in rows if rows.count(code) > 1})
+        self.assertEqual(repeated, [], "codes with more than one row in k_error_badges")
+
 
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
@@ -2719,6 +2729,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("39", selected, "End reaches the last game")
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
+
+    def test_the_launcher_lets_the_display_sleep(self) -> None:
+        """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
+        stay open for hours, gives the system its screen saver and display sleep back."""
+        run = self.next_ui_run("library", ("WAIT_MS=50",))
+        self.assertIn("[PLAYER_UI_TEST] display_may_sleep=1", str(run["stdout"]),
+                      "the launcher keeps the display awake")
 
     def test_next_ui_library_follows_the_saved_sort(self) -> None:
         """The library's grid follows the saved sort: Recently added puts the last

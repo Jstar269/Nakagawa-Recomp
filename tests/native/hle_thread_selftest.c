@@ -81,6 +81,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #endif
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
+#include "../core/nk_memstick_layout.h" /* the saves claims record the runtime writes (#2744) */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
 #include "audio_resample.h"
 #include "vfpu_tables.h"        /* sr_vfpu_sha256: enhancement data-file digests */
@@ -327,6 +328,7 @@ extern int sr_hle_test_data_state(void);
 extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
+extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
 extern unsigned long long sr_hle_test_data_phase_ms(unsigned int phase);
 
@@ -1108,6 +1110,8 @@ static uint8_t s_psmf_synthetic[2048u + 21u];
 static uint32_t s_psmf_synthetic_size;
 static int s_psmf_synthetic_enabled;
 static int s_umd_io_synthetic_enabled;
+static const uint32_t s_pgd_fixture_lba = 47u;
+static const uint8_t s_pgd_fixture[0x90] = {0u, 'P', 'G', 'D'};
 static int s_umd_io_ms0_alias_enabled;
 static const char *const s_psmf_synthetic_path = "disc0:/media/synthetic.psmf";
 /* Disc files the module-identity test loads by path, present only while it asks: the
@@ -1132,6 +1136,12 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
                 return 0;
             }
         }
+    }
+    if (s_umd_io_synthetic_enabled && guest_path &&
+        strcmp(guest_path, "disc0:/synthetic-pgd.bin") == 0) {
+        if (out_lba) *out_lba = s_pgd_fixture_lba;
+        if (out_size) *out_size = sizeof(s_pgd_fixture);
+        return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path) {
         static const char *const paths[] = {
@@ -1176,6 +1186,8 @@ static atomic_uint s_umd_synthetic_reads;   /* reads of the synthetic disc */
 static uint8_t umd_synthetic_byte(uint64_t position) {
     static const uint8_t pvd[8] = {0x01u, 'C', 'D', '0', '0', '1', 0x01u, 0x00u};
     const uint64_t sector = position / 2048u, offset = position % 2048u;
+    if (sector == s_pgd_fixture_lba && offset < sizeof(s_pgd_fixture))
+        return s_pgd_fixture[offset];
     if (sector == 16u && offset < sizeof(pvd)) return pvd[offset];
     return (uint8_t)(sector * 31u + offset * 7u + 1u);
 }
@@ -5527,6 +5539,89 @@ static void test_io_memory_stick_cells_through_syscall(void) {
 #define IOCTL_DISC0_SENTINEL     0xa5a5a5a5u
 #define IOCTL_DISC0_OUT_OF_RANGE 0x80010005u
 
+/* The public runtime refuses a PGD setup on a disc-backed descriptor without
+ * reading the file or changing its position. The fixture has only a format marker. */
+extern void sr_hle_test_set_pgd_keys_available(int available);
+extern unsigned sr_hle_test_pgd_host_header_reads(void);
+static void test_io_ioctl_pgd_unavailable(void) {
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
+    expect(fd >= 3u && fd < 64u, "PGD boundary: synthetic protected open produces a descriptor");
+    if (fd < 3u || fd >= 64u) {
+        s_umd_io_synthetic_enabled = 0;
+        return;
+    }
+
+    uint32_t high = UINT32_MAX;
+    expect(ms_cell_seek64(fd, 8, 0u, &high) == 8u && high == 0u,
+           "PGD boundary: the test starts at byte eight");
+    const unsigned reads = atomic_load(&s_umd_synthetic_reads);
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing, "PGD boundary: capture production diagnostics");
+    uint32_t rc[2];
+    for (unsigned attempt = 0; attempt < 2u; attempt++) {
+        CpuState cpu = {0};
+        cpu.r[4] = fd;
+        cpu.r[5] = 0x04100001u;
+        cpu.r[6] = MS_CELL_IOCTL_IN;
+        cpu.r[7] = 16u;
+        rc[attempt] = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+    }
+    char output[2048] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
+    expect(rc[0] == 0x80510204u && rc[1] == 0x80510204u,
+           "PGD boundary: setup refuses with the established guest error");
+    if (capturing) {
+        const char *notice = strstr(output, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:");
+        expect(notice && !strstr(notice + 1, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:"),
+               "PGD boundary: two refused requests produce one named diagnostic");
+    }
+    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
+               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
+           "PGD boundary: refusal leaves the file untouched");
+
+    /* With a backend that reports its keys available (the selftest seam: it answers "available"
+     * and nothing else), a disc-backed descriptor has no host file to read the header from: the
+     * setup refuses with the same error, names no unavailable backend, reads nothing and keeps
+     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup tries to read
+     * the header through a NULL host file (the header-read count moves). */
+    const unsigned header_reads = sr_hle_test_pgd_host_header_reads();
+    sr_hle_test_set_pgd_keys_available(1);
+    capture = NULL;
+    saved_fd = -1;
+    const int capturing2 = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing2, "PGD boundary: capture production diagnostics with keys available");
+    uint32_t rc_keys;
+    {
+        CpuState cpu = {0};
+        cpu.r[4] = fd;
+        cpu.r[5] = 0x04100001u;
+        cpu.r[6] = MS_CELL_IOCTL_IN;
+        cpu.r[7] = 16u;
+        rc_keys = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+    }
+    char output2[2048] = "";
+    if (capturing2) hle_data_stderr_capture_end(capture, saved_fd, output2, sizeof(output2));
+    sr_hle_test_set_pgd_keys_available(0);
+    expect(rc_keys == 0x80510204u,
+           "PGD boundary: with keys available a disc-backed setup still refuses with 0x80510204");
+    expect(capturing2 && !strstr(output2, "PGD_SETUP_UNAVAILABLE") && !strstr(output2, "PGD "),
+           "PGD boundary: and names neither an unavailable backend nor a PGD open");
+    expect(sr_hle_test_pgd_host_header_reads() == header_reads,
+           "PGD boundary: and reads no PGD header from a host file it does not have");
+    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
+               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
+           "PGD boundary: and reads nothing and keeps the position");
+    expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
+           "PGD boundary: the descriptor closes after refusal");
+    s_umd_io_synthetic_enabled = 0;
+}
+
 static void test_io_ioctl_disc0_seek_range_and_position(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
@@ -6908,6 +7003,7 @@ static void test_fd_namespace(void) {
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
+    test_io_ioctl_pgd_unavailable();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
     test_io_pgd_read_checks();
@@ -43050,6 +43146,249 @@ static void test_savedata_thread_ended_inside_a_parked_save(void) {
     free(save_ms);
 }
 
+/* #2744: the saves claims record SR_SAVES_CLAIMS names. The production path: the savedata dialog
+ * (hle_utility.c: InitStart, Update, ShutdownStart) and sceIoOpen (hle_io.c -> hle_data.c) on a
+ * synthetic Memory Stick, with the record read back through the core reader the player uses.
+ * - A SAVE records its gameName; a new ms0: file outside PSP/SAVEDATA records its stick path;
+ *   reopening it, opening a file that was there before, and a file under PSP/SAVEDATA add
+ *   nothing, so the record stays byte-identical.
+ * - Unset, nothing is written and nothing is printed.
+ * - A damaged or newer record stays byte-identical, with one named note per run.
+ * - A record that cannot be written gives SAVES_CLAIMS_WRITE_FAILED and the guest the same
+ *   results as a run without the variable.
+ * No note holds a path or a save name.
+ *
+ * MUTANT: drop the sr_saves_claims_game_name call in h_SavedataUpdate -- the record has no game
+ *   name. MUTANT: drop the claims_new_file existence check -- reopening adds nothing still, but
+ *   the file that existed before is recorded. MUTANT: replace a damaged record -- its bytes
+ *   change. */
+#define CLAIMS_ROOT HLE_BUILD_ROOT "/hle_saves_claims"
+#define CLAIMS_PATH_ADDR 0x09037000u
+#define CLAIMS_DATA_ADDR 0x09037400u
+
+static uint32_t claims_test_call(const char *game, uint32_t mode);
+
+static uint32_t claims_test_save(const char *game) {
+    return claims_test_call(game, 3u);   /* SAVE */
+}
+
+/* One savedata dialog run of `mode` with this gameName and slot SLOT0; its result. */
+static uint32_t claims_test_call(const char *game, uint32_t mode) {
+    CpuState cpu;
+    static const char data[] = "CLAIMS-SAVE";
+    utility_param_block(UTILITY_SAVEDATA_PARAM_ADDR, 0x600u);
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x3cu, game, strlen(game) + 1u);
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x4cu, "SLOT0", sizeof("SLOT0"));
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+    fd_guest_copy(CLAIMS_DATA_ADDR, data, sizeof(data) - 1u);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x30u, mode);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x74u, CLAIMS_DATA_ADDR);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x78u, sizeof(data) - 1u);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x7cu, sizeof(data) - 1u);
+    if (utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) != 0u ||
+        !utility_poll_to_finished(&cpu, NID_SAVEDATA_DIALOG_UPDATE, NID_SAVEDATA_DIALOG_STATUS))
+        return 0xdeadbeefu;
+    const uint32_t result = MEM_R32(UTILITY_SAVEDATA_PARAM_ADDR + 0x1cu);
+    if (utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) != 0u) return 0xdeadbeefu;
+    for (int frame = 0; frame < 4; frame++)
+        if (utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u) return result;
+    return 0xdeadbeefu;
+}
+
+/* sceIoOpen(guest, flags) and, when it opened, sceIoClose: the open's result. */
+static uint32_t claims_test_open(const char *guest, uint32_t flags) {
+    CpuState cpu;
+    fd_set_path(&cpu, CLAIMS_PATH_ADDR, guest);
+    cpu.r[5] = flags;
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    if (fd < 0x80000000u) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fd;
+        (void)sr_hle_test_io_close(&cpu);
+    }
+    return fd;
+}
+
+/* The whole host file into buf (NUL-terminated): its length, or -1 when it cannot be read. */
+static long claims_test_read(const char *path, char *buf, size_t capacity) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1u, capacity - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (long)n;
+}
+
+static void claims_test_write(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static size_t claims_test_count(const char *haystack, const char *needle) {
+    size_t n = 0u;
+    for (const char *at = haystack; (at = strstr(at, needle)) != NULL; at += strlen(needle)) n++;
+    return n;
+}
+
+/* Run one SAVE of `game` and one create of `guest` with stderr captured. */
+static void claims_test_captured(const char *game, const char *guest, uint32_t *save_result,
+                                 uint32_t *open_result, char *log, size_t log_size) {
+    FILE *capture = NULL;
+    int saved = -1;
+    log[0] = '\0';
+    const int captured = hle_data_stderr_capture_begin(&capture, &saved);
+    *save_result = claims_test_save(game);
+    *open_result = guest ? claims_test_open(guest, 0x602u) : 0u;
+    if (captured) (void)hle_data_stderr_capture_end(capture, saved, log, log_size);
+    fputs(log, stderr);
+    expect(captured, "the saves claims case captures stderr");
+}
+
+static void test_saves_claims_record(void) {
+    static const char ms_root[] = CLAIMS_ROOT "/ms";
+    static const char claims_dir[] = CLAIMS_ROOT "/saves/.nakagawa-claims";
+    static const char record[] = CLAIMS_ROOT "/saves/.nakagawa-claims/ULUS99999.json";
+    static const char blocker[] = CLAIMS_ROOT "/blocker";
+    static const char blocked[] = CLAIMS_ROOT "/blocker/ULUS99999.json";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    char *saved_claims = hle_test_env_save("SR_SAVES_CLAIMS");
+    char host[600], before[4096], after[4096], log[4096];
+    uint32_t save_plain = 0u, open_plain = 0u, save_r = 0u, open_r = 0u;
+
+    nk_platform_remove_tree(CLAIMS_ROOT, NULL);
+    sr_hle_init();
+    nk_platform_mkdir_p(ms_root);
+    nk_platform_mkdir_p(CLAIMS_ROOT "/saves");
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON", ms_root);
+    nk_platform_mkdir_p(host);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON/OLD.BIN", ms_root);
+    claims_test_write(host, "made before the game ran");
+    sr_hle_test_osk_slot_reset();
+
+    /* Unset: the game's calls succeed, and nothing is written or printed. */
+    hle_test_setenv("SR_SAVES_CLAIMS", NULL);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/UNSET.BIN", &save_plain, &open_plain, log,
+                         sizeof(log));
+    expect(save_plain == 0u && open_plain < 0x80000000u,
+           "without SR_SAVES_CLAIMS the SAVE and the create succeed");
+    expect(nk_platform_path_missing(claims_dir) && !strstr(log, "SAVES_CLAIMS"),
+           "without SR_SAVES_CLAIMS no claims record is made and nothing is printed about it");
+
+    /* Set: the SAVE's gameName and the new file are recorded. */
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/NKNEW.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    expect(save_r == save_plain && open_r < 0x80000000u,
+           "with SR_SAVES_CLAIMS the SAVE and the create return what they return without it");
+    NkMemstickClaims claims;
+    char err[256];
+    NkMemstickClaimsResult read = nk_memstick_claims_read_file(record, &claims, err, sizeof(err));
+    if (read != NK_MEMSTICK_CLAIMS_OK) printf("  claims record: %s\n", err);
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+               strcmp(claims.game_names[0], "NKCLAIMA") == 0,
+           "a SAVE with SR_SAVES_CLAIMS set records its gameName");
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.path_count == 1u &&
+               strcmp(claims.paths[0], "PSP/COMMON/NKNEW.BIN") == 0,
+           "a new ms0: file outside PSP/SAVEDATA records its stick path");
+    nk_memstick_claims_free(&claims);
+    expect(!strstr(log, "SAVES_CLAIMS"), "a record that is written prints nothing");
+
+    /* Reopening that file, opening one that was there before, a file under PSP/SAVEDATA and
+     * the same gameName again add nothing: the record is not rewritten. */
+    long before_length = claims_test_read(record, before, sizeof(before));
+    snprintf(host, sizeof(host), "%s/PSP/SAVEDATA/NKCLAIMASLOT0", ms_root);
+    expect(claims_test_open("ms0:/PSP/COMMON/NKNEW.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/PSP/COMMON/OLD.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/PSP/SAVEDATA/NKCLAIMASLOT0/EXTRA.BIN", 0x602u) < 0x80000000u &&
+               claims_test_save("NKCLAIMA") == save_plain,
+           "the reopen, the old file, the PSP/SAVEDATA file and the second SAVE succeed");
+    long after_length = claims_test_read(record, after, sizeof(after));
+    expect(before_length > 0 && before_length == after_length && memcmp(before, after,
+                                                                        (size_t)after_length) == 0,
+           "reopening an existing file adds nothing: the claims record is byte-identical");
+
+    /* A game that only reads a save never claims it (#3375 review finding 11): LOAD of another
+     * game's save (NKCLAIMA's, just written) under its gameName, and LOAD and SIZES under a
+     * gameName of its own, leave the record byte-identical. Only a mode that writes, and a write
+     * that succeeded, names a game. MUTANT: record every mode's gameName, or record before the
+     * write's result is known -- the record gains NKREADER or a failed write's name. */
+    /* A save another game wrote while nothing recorded it: its gameName is not in the record,
+     * so a LOAD that succeeds and named it would add it. */
+    hle_test_setenv("SR_SAVES_CLAIMS", NULL);
+    sr_hle_test_saves_claims_reset();
+    uint32_t other_save = claims_test_save("NKOTHERG");
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+    uint32_t read_unrecorded = claims_test_call("NKOTHERG", 2u);      /* LOAD */
+    uint32_t read_other = claims_test_call("NKCLAIMA", 2u);           /* LOAD */
+    (void)claims_test_call("NKREADER", 2u);                           /* LOAD, no such save */
+    (void)claims_test_call("NKREADER", 8u);                           /* SIZES */
+    long read_length = claims_test_read(record, after, sizeof(after));
+    expect(other_save == save_plain && read_unrecorded == 0u && read_other == 0u,
+           "LOADs of saves other gameNames wrote succeed");
+    expect(read_length > 0 && read_length == before_length &&
+               memcmp(before, after, (size_t)read_length) == 0 && !strstr(after, "NKREADER") &&
+               !strstr(after, "NKOTHERG"),
+           "a game that only reads saves is not recorded as their owner");
+
+    /* A damaged record stays exactly as it was, with one named note. */
+    static const char damaged_text[] = "{\"schema_version\": 1, \"disc_id\": ";
+    claims_test_write(record, damaged_text);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMB", "ms0:/PSP/COMMON/DAMAGED.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    uint32_t again = claims_test_save("NKCLAIMC");
+    after_length = claims_test_read(record, after, sizeof(after));
+    expect(save_r == save_plain && open_r < 0x80000000u && again == save_plain,
+           "with a damaged claims record the guest's calls return what they return without it");
+    expect(after_length == (long)(sizeof(damaged_text) - 1u) && strcmp(after, damaged_text) == 0,
+           "a damaged claims record is left byte-identical");
+    expect(claims_test_count(log, "SAVES_CLAIMS_DAMAGED") == 1u,
+           "a damaged claims record is named once: SAVES_CLAIMS_DAMAGED");
+    expect(!strstr(log, "NKCLAIMB") && !strstr(log, CLAIMS_ROOT) && !strstr(log, "ULUS99999") &&
+               !strstr(log, "DAMAGED.BIN"),
+           "the claims note names no path and no save");
+
+    /* A newer record, the same. */
+    static const char newer_text[] = "{\"schema_version\": 2}\n";
+    claims_test_write(record, newer_text);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMB", NULL, &save_r, &open_r, log, sizeof(log));
+    after_length = claims_test_read(record, after, sizeof(after));
+    expect(save_r == save_plain && after_length == (long)(sizeof(newer_text) - 1u) &&
+               strcmp(after, newer_text) == 0 &&
+               claims_test_count(log, "SAVES_CLAIMS_NEWER") == 1u,
+           "a newer claims record is left byte-identical and named SAVES_CLAIMS_NEWER");
+
+    /* A record that cannot be written: the folder that would hold it is a file. */
+    claims_test_write(blocker, "not a folder");
+    hle_test_setenv("SR_SAVES_CLAIMS", blocked);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/BLOCKED.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    again = claims_test_open("ms0:/PSP/COMMON/BLOCKED2.BIN", 0x602u);
+    expect(save_r == save_plain && open_r < 0x80000000u && again < 0x80000000u,
+           "an unwritable claims record gives the guest the same results as no SR_SAVES_CLAIMS");
+    expect(claims_test_count(log, "SAVES_CLAIMS_WRITE_FAILED: ") == 1u && strstr(log, "(error "),
+           "an unwritable claims record is named once: SAVES_CLAIMS_WRITE_FAILED with its error "
+           "number");
+    expect(!strstr(log, CLAIMS_ROOT) && !strstr(log, "NKCLAIMA") && !strstr(log, "BLOCKED"),
+           "the write-failure note names no path and no save");
+
+    hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
+    hle_test_setenv("SR_MEMSTICK", saved_ms);
+    sr_hle_test_saves_claims_reset();
+    sr_hle_test_osk_slot_reset();
+    free(saved_claims);
+    free(saved_ms);
+}
+
 /* #3389: a LISTSAVE the person chose runs inside sceUtilitySavedataUpdate and parks at its first
  * preemption point, like any SAVE (#1296). A stronger thread that runs meanwhile and calls
  * Update must find a dialog whose work is in flight: it stays RUNNING until the SAVE ends, and
@@ -43141,9 +43480,14 @@ static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
     nk_platform_mkdir_p(ms_root);
     hle_test_setenv("SR_MEMSTICK", ms_root);
     hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+    /* #2744: the LISTSAVE the person chose is a write, so the saves claims record names it. */
+    static const char record[] = HLE_BUILD_ROOT "/hle_sd_list_preempt/claims.json";
+    char *saved_claims = hle_test_env_save("SR_SAVES_CLAIMS");
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
 
     reset_fixture();
     sr_hle_init();
+    sr_hle_test_saves_claims_reset();
     sr_hle_test_osk_slot_reset();
     sr_test_guest_fn_reset();
     sr_test_register_guest_fn(LPP_MAIN_ENTRY, lpp_main_fn);
@@ -43177,9 +43521,21 @@ static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
         if (f) fclose(f);
         expect(n == 9u && !strcmp(content, "LIST-SAVE"), "and the chosen row holds the save");
     }
+    {
+        NkMemstickClaims claims;
+        char err[256];
+        const NkMemstickClaimsResult read = nk_memstick_claims_read_file(record, &claims, err, sizeof(err));
+        if (read != NK_MEMSTICK_CLAIMS_OK) printf("  claims record: %s\n", err);
+        expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+                   strcmp(claims.game_names[0], "NAKAGAWA3389") == 0,
+               "the saves claims record names the gameName of the LISTSAVE chosen on the list (#2744)");
+    }
 
     s_test_dialog_host = 0;
     atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
+    sr_hle_test_saves_claims_reset();
+    free(saved_claims);
     sr_hle_test_osk_slot_reset();
     sr_test_guest_fn_reset();
     nk_platform_remove_tree(ms_root, NULL);
@@ -78997,6 +79353,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_blocking_sync_waits_for_stalled_list();
     test_ge_list_stops_for_a_stronger_thread();
     test_savedata_thread_ended_inside_a_parked_save();
+    test_saves_claims_record();
     test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();

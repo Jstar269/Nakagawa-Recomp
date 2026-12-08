@@ -1233,7 +1233,35 @@ def native_compile_flags(
     flags = "|".join(values)
     # The NaN trap adds -DSR_NAN_TRAP inside the Makefile, where CFLAGS above cannot see it.
     # It is appended only when on, so every untrapped key stays exactly what it was.
-    return flags + "|NAN_TRAP=1" if nan_trap_enabled(env) else flags
+    if nan_trap_enabled(env):
+        flags += "|NAN_TRAP=1"
+    # A renamed build (#3395) compiles its display name and application ID in, from NK_APP_NAME
+    # and NK_APP_ID (the Makefile reads them, and a renamed player hands them to the builds it
+    # starts). Two names with one application ID share the package folder, so the key carries
+    # the exact pair.
+    identity = _renamed_app_identity(env.get("NK_APP_NAME", ""), env.get("NK_APP_ID", ""))
+    if identity is not None:
+        flags += "|APP_IDENTITY=" + json.dumps(identity)
+    return flags
+
+
+def _renamed_app_identity(name: str, app_id: str) -> list[str] | None:
+    """The pair a renamed build's key carries, or ``None`` for a default build.
+
+    Nothing set, or Nakagawa Recomp's own two values spelled out, is the default build
+    (build_profile.app_identity), so either spelling keeps a default build's key exactly what
+    it was. A pair the validator refuses is carried as given: Make refuses that build by name,
+    and its key must not be a default build's.
+    """
+    if not name and not app_id:
+        return None
+    import build_profile  # tools/build_profile.py; only a build that sets either value needs it
+
+    try:
+        identity = build_profile.app_identity(name, app_id)
+    except build_profile.AppIdentityError:
+        return [name, app_id]
+    return [identity.name, identity.user_model_id] if identity.renamed else None
 
 
 def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
@@ -1999,6 +2027,8 @@ def validate_package_cache(
     key = _key_from_document(package)
     if not isinstance(cache, dict) or key is None:
         return False, "package cache metadata is missing"
+    if expected_key is not None and expected_key != key:
+        return False, "package cache key does not match the expected key"
     if set(cache) != {"format", "schema_version", "key", "codegen_options", "runtime_abi_compatibility"}:
         return False, "package cache fields do not match the cache contract"
     if cache.get("format") != CACHE_FORMAT or cache.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -2141,7 +2171,7 @@ def validate_package_cache(
         required.add(object_path)
     valid, reason, completion = validate_completion_manifest(
         package_dir,
-        expected_key=expected_key,
+        expected_key=key,
         required_paths=required,
         file_digests=file_digests,
     )

@@ -329,7 +329,30 @@ NK_PLAYER_IDENTITY_DEFS := $(if $(NK_PLAYER_BUILD_EPOCH),-DNK_PLAYER_BUILD_EPOCH
 PLAYER_IDENTITY_STAMP := $(BUILD_ROOT)/.player-identity-$(or $(subst $() ,_,$(strip $(NK_PLAYER_BUILD_COMMIT))),none)-$(or $(NK_PLAYER_BUILD_EPOCH),none)
 $(PLAYER_IDENTITY_STAMP):
 	@"$(PYTHON)" -c "from pathlib import Path; p = Path(r'$@'); p.parent.mkdir(parents=True, exist_ok=True); [s.unlink() for s in p.parent.glob('.player-identity-*') if s != p]; p.touch()"
+# The application identity (APP_NAME and APP_ID, #3395) the player, its UI test and the
+# version resources compile in. Each scope owns one stamp file holding the validated pair's
+# key (build_profile.app_identity_key), or "default": the build root's for the player, its UI
+# test and the player's resource; the title's build folder's for that title's resource. A
+# stamp is checked (FORCE) only when a build needs one of its outputs, and rewritten only when
+# the identity changed, so a newer stamp rebuilds exactly that scope: building a second title
+# never touches the player, a read-only goal or a dry run (-n) changes nothing, and nothing is
+# deleted. A folder that holds no stamp of its own has never had a renamed build, so a default
+# build there adds no stamp and no step and is unchanged; one that has goes back to "default".
+# A missing stamp with no FORCE would not do: .SECONDARY (mk/public_targets.mk) lets Make
+# skip a missing prerequisite instead of making it.
+nk_app_identity_stamp = $(if $(or $(NK_APP_IDENTITY_KEY),$(wildcard $(1))),$(1))
+NK_APP_PLAYER_IDENTITY_STAMP := $(call nk_app_identity_stamp,$(BUILD_ROOT)/.app-identity-player)
+NK_APP_TITLE_IDENTITY_STAMP := $(call nk_app_identity_stamp,$(BUILD_DIR)/.app-identity-title)
+ifneq ($(NK_APP_PLAYER_IDENTITY_STAMP)$(NK_APP_TITLE_IDENTITY_STAMP),)
+$(NK_APP_PLAYER_IDENTITY_STAMP) $(NK_APP_TITLE_IDENTITY_STAMP): FORCE
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob "$(notdir $@)" --value "$(or $(NK_APP_IDENTITY_KEY),default)"
+endif
 PLAYER_NK_UI_DEFS = -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL3 $(if $(filter yes,$(SDL3_TTF_AVAILABLE)),-DNK_UI_WITH_SDL_TTF,) $(NK_PLAYER_IDENTITY_DEFS)
+# A renamed build (APP_NAME and APP_ID, see the Makefile): the player compiles the same
+# identity defines as the runtime. A default build adds nothing here.
+ifdef NK_APP_IDENTITY_FLAGS
+PLAYER_NK_UI_DEFS += $(NK_APP_IDENTITY_FLAGS)
+endif
 # Check for updates verifies a minisign signature over each release's checksum file
 # (src/player/update_check.h) with nk_minisign_verify (src/core/nk_sig.c) on the
 # vendored Monocypher Ed25519 and BLAKE2b code.
@@ -387,15 +410,17 @@ $(PLAYER_ATRAC_O): $(PLAYER_ATRAC_SRC) src/player/ui/player_ui_at3.h src/player/
 PLAYER_LINK_SRCS = $(filter-out $(PLAYER_DISC_EXPAND_SRC),$(PLAYER_SRCS)) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS)
 
 # Both icon objects come from one rule over a per-target generated script: the player's
-# says "Nakagawa Recomp", a title's "<display name> (Nakagawa Recomp)" from its manifest
-# (or GAME_NAME when the build has no manifest). The version is NK_PLAYER_VERSION.
+# says the build's display name ("Nakagawa Recomp" unless APP_NAME renames it), a title's
+# "<display name> (<that name>)" from its manifest (or GAME_NAME when the build has no
+# manifest). The version is NK_PLAYER_VERSION. Each script has its scope's application
+# identity stamp as a prerequisite, so a build never keeps another name's script.
 # windres finds the icon through --include-dir.
 ifeq ($(OS),Windows_NT)
 NK_VERSION_RESOURCE_TOOL := tools/make_app_icon.py
-NK_VERSION_RESOURCE_DEPS := $(NK_VERSION_RESOURCE_TOOL) src/player/ui/player_ui_nk.h
-$(BUILD_ROOT)/nakagawa_icon.rc: $(NK_VERSION_RESOURCE_DEPS)
+NK_VERSION_RESOURCE_DEPS := $(NK_VERSION_RESOURCE_TOOL) tools/build_profile.py src/core/nk_platform.h src/player/ui/player_ui_nk.h
+$(BUILD_ROOT)/nakagawa_icon.rc: $(NK_VERSION_RESOURCE_DEPS) $(NK_APP_PLAYER_IDENTITY_STAMP)
 	"$(PYTHON)" $(NK_VERSION_RESOURCE_TOOL) --version-rc $@ --original-filename "$(notdir $(PLAYER_EXE))" --player
-$(BUILD_DIR)/nakagawa_icon.rc: $(NK_VERSION_RESOURCE_DEPS) $(strip $(TITLE_MANIFEST))
+$(BUILD_DIR)/nakagawa_icon.rc: $(NK_VERSION_RESOURCE_DEPS) $(NK_APP_TITLE_IDENTITY_STAMP) $(strip $(TITLE_MANIFEST))
 	"$(PYTHON)" $(NK_VERSION_RESOURCE_TOOL) --version-rc $@ --original-filename "$(GAME_NAME)$(EXE_EXT)" $(if $(strip $(TITLE_MANIFEST)),--manifest "$(strip $(TITLE_MANIFEST))",--title-name "$(GAME_NAME)")
 $(sort $(PLAYER_ICON_OBJ) $(TITLE_ICON_OBJ)): %/nakagawa_icon.o: %/nakagawa_icon.rc assets/brand/nakagawa.rc assets/brand/nakagawa.ico
 	$(WINDRES) --input-format=rc --output-format=coff --include-dir=assets/brand -i $< -o $@
@@ -403,7 +428,7 @@ endif
 
 $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
-$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(wildcard $(NK_UPDATE_KEY_FILE)) $(PLAYER_ICON_OBJ)
+$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(wildcard $(NK_UPDATE_KEY_FILE)) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(PLAYER_LINK_SRCS) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
@@ -414,7 +439,7 @@ $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLA
 player: $(PLAYER_EXE)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $(PLAYER_EXE))) --include-ui-fonts --refresh
 
-PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(wildcard $(NK_UPDATE_KEY_FILE))
+PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(wildcard $(NK_UPDATE_KEY_FILE))
 PLAYER_UI_TEST_LINK_FLAGS = $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB)
 PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) -lSDL3 $(PLAYER_EXTRA_LIBS)
 PLAYER_UI_PSEUDO_EXE := $(BUILD_ROOT)/nakagawa_player_ui_pseudo_test$(EXE_EXT)

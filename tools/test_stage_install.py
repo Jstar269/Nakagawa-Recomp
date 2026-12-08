@@ -427,6 +427,8 @@ class ShortcutRefusalThroughMainTests(unittest.TestCase):
         status, err, staging, writer, recorder = self._run("--desktop-shortcut", "--start-menu-shortcut")
         self.assertEqual(status, 1)
         self.assertIn("INSTALL_SHORTCUT_OTHER_COPY", err)
+        # A default build says what it always said (#3395 keeps the default's wording).
+        self.assertIn("already starts another copy of Nakagawa (", err)
         staging.assert_not_called()
         writer.assert_not_called()
         recorder.assert_not_called()
@@ -519,26 +521,32 @@ class ShortcutFlagTests(unittest.TestCase):
 
 
 class AppIdentityTests(unittest.TestCase):
-    """#2006: the launcher (src/core/nk_launch.h), the game window (sdl3vk.c, which does not
-    include that header) and the shortcuts this tool writes carry one identity."""
+    """#2006: the launcher, the game window (sdl3vk.c) and the shortcuts this tool writes carry
+    one identity. #3395: all three read it from one place, the defaults block of
+    src/core/nk_platform.h (tools/test_app_identity.py covers a renamed build)."""
 
     @staticmethod
     def _defines(path: Path, prefix: str) -> dict[str, str]:
         text = path.read_text(encoding="utf-8")
         return {name: value for name, value in
-                re.findall(rf'#define {prefix}(\w+) "([^"]*)"', text)}
+                re.findall(rf'#define {prefix}(\w+) (\S+)', text)}
 
     def test_launcher_game_and_shortcuts_share_one_identity(self):
+        shared = self._defines(stage_install.ROOT / "src" / "core" / "nk_platform.h", "NK_APP_")
+        self.assertEqual({name: shared[name] for name in ("USER_MODEL_ID", "DESKTOP_ID")},
+                         {"USER_MODEL_ID": '"Nakagawa.Recomp"', "DESKTOP_ID": '"nakagawa-recomp"'})
+        self.assertIn('#define NK_APP_NAME "Nakagawa Recomp"\n',
+                      (stage_install.ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
         launcher = self._defines(stage_install.ROOT / "src" / "core" / "nk_launch.h", "NK_APP_")
+        self.assertEqual(launcher, {}, "the launcher's header defines no copy")
         game = self._defines(stage_install.ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c",
                              "SDL3VK_APP_")
-        self.assertEqual(launcher, {"USER_MODEL_ID": "Nakagawa.Recomp",
-                                    "DESKTOP_ID": "nakagawa-recomp",
-                                    "NAME": "Nakagawa Recomp"})
-        self.assertEqual(game, launcher, "the game window's copies equal the launcher's")
-        self.assertEqual(stage_install.APP_USER_MODEL_ID, launcher["USER_MODEL_ID"])
-        self.assertEqual(stage_install.APP_DESKTOP_ID, launcher["DESKTOP_ID"])
-        self.assertEqual(stage_install.DESKTOP_ENTRY_NAME, launcher["DESKTOP_ID"] + ".desktop")
+        self.assertEqual(game, {"USER_MODEL_ID": "NK_APP_USER_MODEL_ID", "DESKTOP_ID": "NK_APP_DESKTOP_ID",
+                                "NAME": "NK_APP_NAME"}, "the game window's names are the launcher's macros")
+        self.assertEqual(stage_install.APP_USER_MODEL_ID, "Nakagawa.Recomp")
+        self.assertEqual(stage_install.APP_DESKTOP_ID, "nakagawa-recomp")
+        self.assertEqual(stage_install.DESKTOP_ENTRY_NAME, "nakagawa-recomp.desktop")
+        self.assertEqual(stage_install.SHORTCUT_NAME, "Nakagawa Recomp.lnk")
 
     def test_launcher_sets_the_identity_before_anything_else_in_main(self):
         # The launcher's process takes the shared ID (player_host.c) as main()'s first act after
@@ -1034,6 +1042,65 @@ class LinuxInstallTests(unittest.TestCase):
         # #2006: the window class SDL gives the launcher and the game, so the desktop puts
         # their windows under this entry.
         self.assertEqual(section["StartupWMClass"], "nakagawa-recomp")
+
+    def test_desktop_shortcut_starts_the_player_selected_on_the_command_line(self):
+        dest = self.root / "custom install"
+        player = self.root / "custom-player"
+        player.write_bytes(b"player")
+        real_stage = stage_install.stage_install
+
+        def stage_with_fixture(target, source, **kwargs):
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = stage_install.main(["--dest", str(dest), "--player", str(player),
+                                         "--desktop-shortcut"])
+        self.assertEqual(status, 0)
+        staged = (dest / "bin" / "custom-player").resolve()
+        self.assertTrue(staged.is_file())
+        entry = self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = str
+        parser.read_string(entry.read_text(encoding="utf-8"))
+        section = parser["Desktop Entry"]
+        self.assertEqual(shlex.split(section["Exec"]), [str(staged)])
+        self.assertEqual(section["TryExec"], str(staged))
+
+    def test_a_player_name_with_a_line_break_is_refused_before_staging(self):
+        """A line break would end the Exec and TryExec keys early: refuse it, stage nothing."""
+        dest = self.root / "custom install"
+        player = self.root / "custom\nplayer"
+        if os.name != "nt":  # Windows file names cannot hold a line break; the refusal comes first.
+            player.write_bytes(b"player")
+        real_stage = stage_install.stage_install
+        staged = []
+
+        def stage_with_fixture(target, source, **kwargs):
+            staged.append(source)
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            status = stage_install.main(["--dest", str(dest), "--player", str(player),
+                                         "--desktop-shortcut"])
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_LINE_BREAK", err.getvalue())
+        self.assertIn("player name", err.getvalue())
+        self.assertEqual(staged, [])
+        self.assertFalse(dest.exists())
+        self.assertFalse((self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME).exists())
+
+    def test_the_entry_writer_refuses_a_line_break_in_any_value(self):
+        dest = self.root / "install"
+        for kwargs in ({"player_name": "a\rb"}, {"arguments": "--x\n--y"}):
+            with self.subTest(**kwargs), self.assertRaisesRegex(
+                    stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINE_BREAK"):
+                stage_install.write_desktop_entry(dest, **kwargs)
+        with self.assertRaisesRegex(stage_install.InstallError, "install folder"):
+            stage_install.write_desktop_entry(self.root / "in\nstall")
+        self.assertFalse((self.data / "applications").exists())
 
     def test_desktop_icon_is_a_256_pixel_png(self):
         _, icon = stage_install.write_desktop_entry(self.root / "install")
@@ -1568,21 +1635,28 @@ class PortableZipTests(unittest.TestCase):
         (stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": head}}), encoding="utf-8")
         out = self.root / "out.zip"
         # The relative and upper-case spellings reach the same files (the latter on a
-        # case-insensitive file system only, where the comparison must agree).
-        cases = [(out, out, "PORTABLE_RECORD_IS_ZIP"),
-                 (out, Path(os.path.relpath(out)), "PORTABLE_RECORD_IS_ZIP"),
-                 (out, out / "record.json", "PORTABLE_RECORD_IS_ZIP"),
-                 (self.root / "rec" / "out.zip", self.root / "rec", "PORTABLE_RECORD_IS_ZIP"),
-                 (out, stage / "record.json", "PORTABLE_RECORD_INSIDE_STAGE")]
-        if os.name == "nt":
-            cases.append((out, Path(str(out).upper()), "PORTABLE_RECORD_IS_ZIP"))
-        for zip_path, record, code in cases:
-            with self.subTest(record=str(record)):
-                status, stderr = self._cli_zip(stage, zip_path, record, "HEAD")
-                self.assertEqual(status, 1)
-                self.assertIn(code, stderr)
-                self.assertFalse(zip_path.exists())
-                self.assertFalse((stage / "record.json").exists())
+        # case-insensitive file system only, where the comparison must agree). A relative
+        # record is resolved against the working directory, so this case runs from the
+        # fixture's volume: os.path.relpath() cannot cross drives on Windows.
+        original = Path.cwd()
+        os.chdir(self.root)
+        try:
+            cases = [(out, out, "PORTABLE_RECORD_IS_ZIP"),
+                     (out, Path("out.zip"), "PORTABLE_RECORD_IS_ZIP"),
+                     (out, out / "record.json", "PORTABLE_RECORD_IS_ZIP"),
+                     (self.root / "rec" / "out.zip", self.root / "rec", "PORTABLE_RECORD_IS_ZIP"),
+                     (out, stage / "record.json", "PORTABLE_RECORD_INSIDE_STAGE")]
+            if os.name == "nt":
+                cases.append((out, Path(str(out).upper()), "PORTABLE_RECORD_IS_ZIP"))
+            for zip_path, record, code in cases:
+                with self.subTest(record=str(record)):
+                    status, stderr = self._cli_zip(stage, zip_path, record, "HEAD")
+                    self.assertEqual(status, 1)
+                    self.assertIn(code, stderr)
+                    self.assertFalse(zip_path.exists())
+                    self.assertFalse((stage / "record.json").exists())
+        finally:
+            os.chdir(original)
 
     def _record_reference_inputs(self):
         stage = self.root / "stage"

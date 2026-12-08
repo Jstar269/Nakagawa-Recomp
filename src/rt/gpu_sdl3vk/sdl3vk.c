@@ -1207,7 +1207,7 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props) return NULL;
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
-                          title ? title : "Nakagawa Recomp");
+                          title ? title : NK_APP_NAME);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
                           SDL_WINDOWPOS_CENTERED_DISPLAY(display));
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
@@ -1224,11 +1224,11 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
 
 /* The launcher's identity (#2006), so the game's window joins the launcher's taskbar group on
  * Windows and its application on Linux instead of showing as an unrelated program. These are
- * NK_APP_USER_MODEL_ID, NK_APP_DESKTOP_ID and NK_APP_NAME in src/core/nk_launch.h, which the
- * runtime does not include; tools/test_stage_install.py keeps the copies equal. */
-#define SDL3VK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define SDL3VK_APP_DESKTOP_ID "nakagawa-recomp"
-#define SDL3VK_APP_NAME "Nakagawa Recomp"
+ * the launcher's own values, from the one place both read (src/core/nk_platform.h, "The
+ * application's identity"), so a renamed build (#3395) cannot give the two different IDs. */
+#define SDL3VK_APP_USER_MODEL_ID NK_APP_USER_MODEL_ID
+#define SDL3VK_APP_DESKTOP_ID NK_APP_DESKTOP_ID
+#define SDL3VK_APP_NAME NK_APP_NAME
 
 /* Before SDL_Init and before the window exists: Windows reads the process's ID when the
  * window's taskbar button is made, and SDL reads its metadata at initialisation. A refusal
@@ -1323,7 +1323,7 @@ int sdl3vk_init(const char *title) {
     VkDebugUtilsMessengerCreateInfoEXT inst_mci = mci;
     inst_mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "psp_recomp";
+    ai.pApplicationName = NK_APP_VULKAN_NAME;
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pNext = s_validation_on ? &inst_mci : NULL;
@@ -2322,8 +2322,45 @@ static void poll_input_on_this_stack(void *arg) {
    accepts a JNI call only from the stack it registered for the thread, so a present or a
    controller read made from a guest coroutine pumps on the thread's own stack (sr_coro.h). On
    the desktop backends this is a plain call. */
+/* The display may sleep unless the game is being played (#3750). SDL keeps it awake from video
+ * start; a paused game (sdl3vk_set_play_paused) or a minimised or backgrounded window gives the
+ * system its screen saver and display sleep back, and play takes them again. Checked after every
+ * event pump, so a minimise or restore is seen at the next frame; SDL is told only of a change. */
+static int s_play_paused;
+static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
+
+/* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the setting goes
+ * through Java. */
+static void display_awake_on_this_stack(void *arg) {
+    int *awake = (int *)arg;
+    if (!(*awake ? SDL_DisableScreenSaver() : SDL_EnableScreenSaver())) *awake = -1;
+}
+
+static void display_awake_sync(void) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    const int awake = !s_play_paused && !sdl3vk_window_minimized();
+    if (awake == s_display_kept_awake) return;
+    int result = awake;
+    sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
+    /* SDL records the request even when the video driver cannot pass it on (it then says the
+     * operation is unsupported), so the request is what is remembered; the log says it once. */
+    s_display_kept_awake = awake;
+    static int reported;
+    if (result < 0 && !reported) {
+        reported = 1;
+        fprintf(stderr, "sdl3vk: the display's sleep setting could not be passed on: %s\n",
+                SDL_GetError());
+    }
+}
+
+void sdl3vk_set_play_paused(int paused) {
+    s_play_paused = paused != 0;
+    display_awake_sync();
+}
+
 static void poll_input(int *quit) {
     sr_coro_call_on_thread_stack(poll_input_on_this_stack, quit);
+    display_awake_sync();
 }
 
 bool sdl3vk_uses_cpu(void) { return s_dev && s_cpu_device; }
@@ -4319,6 +4356,8 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST
     s_window_minimized_fault = 0;

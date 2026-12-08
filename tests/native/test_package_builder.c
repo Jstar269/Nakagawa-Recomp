@@ -766,6 +766,15 @@ static int run_python_probe_stub(int argc, char *argv[]) {
         "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
         "sysconfig.get_platform().startswith('mingw') or "
         "not ((3, 14) <= sys.version_info[:2] <= (3, 15)))";
+    /* Every start is written down when asked, so a case can prove that an interpreter
+     * outside the release's own folders was never started, not even for the probe. */
+    const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+    if (record && record[0]) {
+        FILE *log = nk_fopen_utf8(record, "ab");
+        if (!log) return 96;
+        fprintf(log, "%s\n", argv[0]);
+        fclose(log);
+    }
     if (argc != 3 || strcmp(argv[1], "-c") != 0) return 97;
     bool is_315_probe = strcmp(argv[2], probe_315) == 0;
     if (!is_315_probe && strcmp(argv[2], probe_314_or_315) != 0) return 97;
@@ -1762,6 +1771,151 @@ restore:
     free(saved_mode);
 }
 
+#if !defined(__ANDROID__)
+#if defined(_WIN32) || defined(_WIN64)
+#define OWN_PYTHON_PLANTED_NAME "python.exe"
+#define OWN_PYTHON_TOOL_NAME "python"
+#define own_python_chdir _chdir
+#define own_python_getcwd(buffer, size) _getcwd(buffer, (int)(size))
+#else
+#define OWN_PYTHON_PLANTED_NAME "python3"
+#define OWN_PYTHON_TOOL_NAME "python3"
+#define own_python_chdir chdir
+#define own_python_getcwd getcwd
+#endif
+
+/* How many starts the probe stub wrote to record whose program path contains needle
+   (every start for NULL); 0 when nothing was started. */
+static int own_python_starts(const char *record, const char *needle) {
+    FILE *file = nk_fopen_utf8(record, "rb");
+    if (!file) return 0;
+    char line[NATIVE_TEST_PATH_MAX + 16];
+    int count = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (!needle || strstr(line, needle)) count++;
+    }
+    fclose(file);
+    return count;
+}
+
+static void own_python_case(const char *case_name, const char *install_root,
+                            const char *data_root, const char *record,
+                            const char *expected_relative) {
+    char found[NK_MAX_PATH];
+    char expected[NK_MAX_PATH];
+    (void)nk_remove_utf8(record);
+    bool ok = package_builder_find_python_in_root(install_root, data_root, found, sizeof(found));
+    printf("[PACKAGE_BUILDER_OWN_PYTHON] case=%s found=%s path=%s outside_starts=%d\n", case_name,
+           ok ? "true" : "false", ok ? found : "", own_python_starts(record, "outside"));
+    fflush(stdout);
+    if (expected_relative) {
+        assert(ok);
+        assert(nk_platform_absolute_path(expected_relative, expected, sizeof(expected)));
+        assert(strcmp(found, expected) == 0);
+    } else {
+        assert(!ok);
+        assert(found[0] == '\0');
+    }
+}
+
+/* #3749: a Windows release install starts only the Python it came with (prereqs/) or the
+   one it downloaded into its own data folder. A runnable 3.15 planted outside them, named
+   by PYTHON and on PATH, is never started, not even for the version probe, and with no
+   Python of its own the lookup says none. A source checkout keeps the developer search,
+   and no host follows a relative PATH entry into the working directory. */
+static void test_release_install_runs_only_its_own_python(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a release install starts only its own Python (#3749)\n");
+    char *saved_path = copy_env_value("PATH");
+    char *saved_python = copy_env_value("PYTHON");
+    char *saved_isolation = copy_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON");
+    char *saved_mode = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE");
+    char *saved_record = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+
+    BundleFixture fx;
+    bundle_fixture_create(&fx, "release-own-python");
+    char outside[NATIVE_TEST_PATH_MAX];
+    char planted[NATIVE_TEST_PATH_MAX];
+    char record[NATIVE_TEST_PATH_MAX];
+    char data_root[NATIVE_TEST_PATH_MAX];
+    char checkout[NATIVE_TEST_PATH_MAX];
+    char found[NK_MAX_PATH];
+    bundle_test_path(outside, sizeof(outside), fx.root, "outside");
+    assert(nk_platform_mkdir_p(outside));
+    bundle_test_path(planted, sizeof(planted), outside, OWN_PYTHON_PLANTED_NAME);
+    copy_self_executable(planted);
+    bundle_test_path(record, sizeof(record), fx.root, "python-starts.txt");
+    bundle_test_path(data_root, sizeof(data_root), fx.root, "user");
+    assert(nk_platform_mkdir_p(data_root));
+    /* A checkout's player runs from <checkout>/build, with no source/ beside it. */
+    bundle_test_path(checkout, sizeof(checkout), fx.root, "checkout/build");
+    assert(nk_platform_mkdir_p(checkout));
+
+    native_test_set_env("PATH", outside);
+    native_test_set_env("PYTHON", planted);
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", NULL);
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_MODE", "cpython-315");
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", record);
+
+    /* The planted interpreter is a usable one: a checkout's search finds and probes it. */
+    assert(!package_builder_release_install(checkout));
+    own_python_case("checkout-keeps-the-search", checkout, data_root, record, planted);
+    assert(own_python_starts(record, "outside") >= 1);
+
+#if defined(_WIN32) || defined(_WIN64)
+    char own[NATIVE_TEST_PATH_MAX];
+    assert(package_builder_release_install(fx.install_root));
+    /* 1. The release's own prereqs/python, the one Report a problem never tried before. */
+    bundle_test_path(own, sizeof(own), fx.prereqs, kBundleFiles[0]);
+    own_python_case("release-own-prereqs", fx.install_root, data_root, record, own);
+    assert(own_python_starts(record, "outside") == 0);
+    /* 2. Without it, the pinned Python downloaded into the player's own data folder. */
+    assert(nk_remove_utf8(own) == 0);
+    bundle_test_path(own, sizeof(own), data_root, "prerequisites/python/python.exe");
+    fclose(bundle_test_open(data_root, "prerequisites/python/python.exe", "wb"));
+    copy_self_executable(own);
+    own_python_case("release-own-download", fx.install_root, data_root, record, own);
+    assert(own_python_starts(record, "outside") == 0);
+    /* 3. Neither: no Python, and nothing outside was started. */
+    assert(nk_remove_utf8(own) == 0);
+    own_python_case("release-no-own-python", fx.install_root, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+#else
+    /* No build-tools download exists off Windows: the build uses the system's Python by
+       design, so a release layout keeps the search. */
+    assert(!package_builder_release_install(fx.install_root));
+#endif
+
+    /* A relative PATH entry names a folder under the working directory: never followed,
+       for Python or for a tool, while the same folder written absolutely is. */
+    char saved_cwd[NATIVE_TEST_PATH_MAX];
+    assert(own_python_getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+    assert(own_python_chdir(fx.root) == 0);
+    native_test_set_env("PATH", "outside");
+    native_test_set_env("PYTHON", NULL);
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", "1");
+    own_python_case("relative-path-entry", checkout, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+    assert(!package_builder_find_tool(OWN_PYTHON_TOOL_NAME, found, sizeof(found)));
+    native_test_set_env("PATH", outside);
+    own_python_case("absolute-path-entry", checkout, data_root, record, planted);
+    assert(package_builder_find_tool(OWN_PYTHON_TOOL_NAME, found, sizeof(found)));
+    assert(own_python_chdir(saved_cwd) == 0);
+
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", NULL);
+    assert(native_test_remove_tree(fx.root));
+    restore_env_value("PATH", saved_path);
+    restore_env_value("PYTHON", saved_python);
+    restore_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", saved_isolation);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE", saved_mode);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD", saved_record);
+    free(saved_path);
+    free(saved_python);
+    free(saved_isolation);
+    free(saved_mode);
+    free(saved_record);
+}
+#endif
+
 /* #3480: a per-user install made before #3457 wrote installed.json without the
  * "package" object on MSYS2 (.pkg.tar.*) artifacts. Those artifacts must count
  * as not installed so the About screen and build flow offer to re-download. */
@@ -2511,6 +2665,12 @@ int main(int argc, char *argv[]) {
     test_remove_downloaded_tools_preserves_other_app_data();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
+#if !defined(__ANDROID__)
+    test_release_install_runs_only_its_own_python();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "
+         "the app's own libnk_python.so, which the Python probe cases above cover");
+#endif
     test_prereq_package_record_required();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();

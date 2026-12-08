@@ -116,6 +116,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+import build_profile  # noqa: E402
 import make_app_icon  # noqa: E402
 from nk_core.package_cache import sha256_file  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
@@ -126,14 +127,24 @@ import stage_runtime_dlls  # noqa: E402
 IS_WINDOWS = os.name == "nt"
 MARKER = ".nakagawa-install.json"
 SCHEMA_VERSION = 2
-SHORTCUT_NAME = "Nakagawa Recomp.lnk"
-#: The player's identity (#2006): NK_APP_USER_MODEL_ID and NK_APP_DESKTOP_ID in
-#: src/core/nk_launch.h, and their copies in src/rt/gpu_sdl3vk/sdl3vk.c for the game window.
-#: tools/test_stage_install.py keeps the four equal.
-APP_USER_MODEL_ID = "Nakagawa.Recomp"
-APP_DESKTOP_ID = "nakagawa-recomp"
+#: The player's identity (#2006, #3395): the values the launcher and the game window compile
+#: (NK_APP_NAME, NK_APP_USER_MODEL_ID and NK_APP_DESKTOP_ID in src/core/nk_platform.h), read
+#: from that header by tools/build_profile.py. A renamed build names itself with NK_APP_NAME
+#: and NK_APP_ID in the environment, which the Makefile exports to its recipes; staging one
+#: without them would write Nakagawa Recomp's shortcut for another program's windows.
+try:
+    APP_IDENTITY = build_profile.app_identity_from_env()
+except build_profile.AppIdentityError as _identity_error:
+    raise SystemExit(f"stage_install: {_identity_error}") from None
+APP_NAME = APP_IDENTITY.name
+#: What the messages call the program: "Nakagawa" in a default build, the display name in a
+#: renamed one (build_profile.app_prose_name).
+APP_PROSE_NAME = build_profile.app_prose_name(APP_IDENTITY)
+SHORTCUT_NAME = f"{APP_NAME}.lnk"
+APP_USER_MODEL_ID = APP_IDENTITY.user_model_id
+APP_DESKTOP_ID = APP_IDENTITY.desktop_id
 DESKTOP_ENTRY_NAME = f"{APP_DESKTOP_ID}.desktop"
-DESKTOP_ICON_NAME = "nakagawa-recomp.png"
+DESKTOP_ICON_NAME = f"{APP_DESKTOP_ID}.png"
 DEFAULT_ARGUMENTS = ""
 
 
@@ -487,18 +498,35 @@ def _exec_quote(value: str) -> str:
     return '"' + escaped.replace("%", "%%") + '"'
 
 
-def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS) -> list[Path]:
+def check_desktop_entry_values(**values: str) -> None:
+    """Refuse a value the desktop entry would have to hold with a line break in it.
+
+    Each entry key is one line, and the Exec quoting does not escape a line break, so such a
+    value would end the key early and leave a broken entry behind a successful install.
+    """
+    for name, value in values.items():
+        if "\n" in value or "\r" in value:
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_LINE_BREAK: the {name} {value!r} contains a line break, "
+                "which a desktop entry cannot hold; choose a name without one"
+            )
+
+
+def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
+                        player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
     dest = dest.resolve()
     data = xdg_data_home()
     entry = data / "applications" / DESKTOP_ENTRY_NAME
     icon = data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME
-    player = dest / "bin" / "nakagawa_player"
+    player = dest / "bin" / player_name
+    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
+                                  "player arguments": arguments, "data folder": str(data)})
     lines = [
         "[Desktop Entry]",
         "Type=Application",
-        "Name=Nakagawa Recomp",
-        "Comment=Nakagawa Recomp player",
+        f"Name={APP_NAME}",
+        f"Comment={APP_NAME} player",
         f"Exec={_exec_quote(str(player))} {arguments}".rstrip(),
         f"TryExec={player}",
         f"Path={dest / 'bin'}",
@@ -623,7 +651,7 @@ _SHORTCUT_SCRIPT = (
     "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:NK_LNK); "
     "$s.TargetPath = $env:NK_TARGET; $s.Arguments = $env:NK_ARGS; "
     "$s.WorkingDirectory = $env:NK_WORKDIR; $s.IconLocation = $env:NK_ICON + ',0'; "
-    "$s.Description = 'Nakagawa Recomp'; $s.Save(); "
+    "$s.Description = $env:NK_SHORTCUT_DESCRIPTION; $s.Save(); "
     "Add-Type -TypeDefinition $env:NK_APP_ID_CS; "
     "[NkShortcutAppId]::Set($env:NK_LNK, $env:NK_APP_ID)"
 )
@@ -684,7 +712,7 @@ def _check_shortcut_not_another_copys(shortcut: Path, dest: Path) -> None:
     if existing.is_file() and os.path.normcase(os.path.realpath(existing)) != os.path.normcase(
             os.path.realpath(ours)):
         raise InstallError(
-            f"INSTALL_SHORTCUT_OTHER_COPY: {shortcut} already starts another copy of Nakagawa ({existing}); "
+            f"INSTALL_SHORTCUT_OTHER_COPY: {shortcut} already starts another copy of {APP_PROSE_NAME} ({existing}); "
             "writing it here would replace that copy's shortcut. Uninstall or delete that copy and its "
             "shortcut first, or choose another shortcut with --shortcut")
 
@@ -704,6 +732,7 @@ def write_shortcut(shortcut: Path, dest: Path, arguments: str = DEFAULT_ARGUMENT
         "NK_WORKDIR": str(dest / "bin"),
         "NK_ICON": str(dest / "nakagawa.ico"),
         "NK_APP_ID": APP_USER_MODEL_ID,
+        "NK_SHORTCUT_DESCRIPTION": APP_NAME,
         "NK_APP_ID_CS": _APP_ID_CSHARP,
     })
     result = _run_powershell(_SHORTCUT_SCRIPT, "INSTALL_SHORTCUT_FAILED", environment)
@@ -1584,6 +1613,12 @@ def main(argv=None) -> int:
             # nothing half done.
             for shortcut in shortcuts:
                 _check_shortcut_not_another_copys(shortcut, args.dest.resolve())
+        elif args.desktop_shortcut or args.start_menu_shortcut:
+            # Before staging, so a name the entry cannot hold leaves nothing half done.
+            check_desktop_entry_values(**{"install folder": str(args.dest.resolve()),
+                                          # The staged name, which follows a link.
+                                          "player name": args.player.resolve().name,
+                                          "player arguments": args.arguments})
         record = stage_install(
             args.dest, args.player, revision=args.revision,
             allow_player_source_mismatch=args.allow_player_source_mismatch,
@@ -1592,7 +1627,8 @@ def main(argv=None) -> int:
               f"into {args.dest.resolve()}")
         if not IS_WINDOWS:
             if args.desktop_shortcut or args.start_menu_shortcut:
-                entry, icon = write_desktop_entry(args.dest, args.arguments)
+                entry, icon = write_desktop_entry(args.dest, args.arguments,
+                                                  Path(record["player"]).name)
                 record_integration(args.dest, [entry, icon])
                 print(f"stage_install: desktop entry {entry}")
         else:

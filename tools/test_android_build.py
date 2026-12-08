@@ -32,6 +32,8 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import types
+from typing import Any
 import unittest
 from unittest import mock
 import sys
@@ -221,6 +223,7 @@ class AndroidAppContractTests(unittest.TestCase):
         "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
         "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
         "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
+        "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
     )
 
     def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
@@ -1136,7 +1139,416 @@ class AndroidPackageTargetTests(unittest.TestCase):
         self.assertIn('planner.extend(("--target", package_target))', source)
 
 
-_TITLE_LIBRARY_PROBE = """package io.github.jstar269.nakagawa;
+def _elf_header(machine: int, elf_type: int = 3, elf_class: int = 2) -> bytes:
+    """A bare 64-byte ELF header, for the cases the header alone refuses."""
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4] = elf_class
+    header[5] = 1
+    struct.pack_into("<HH", header, 16, elf_type, machine)
+    return bytes(header)
+
+
+def _arm64_library(**options: Any) -> bytes:
+    """A whole synthetic AArch64 shared library (`_synthetic_elf` below), as bytes."""
+    with tempfile.TemporaryDirectory(prefix="nk-android-elf-") as scratch:
+        return _synthetic_elf(Path(scratch) / "libSDL3.so", **options).read_bytes()
+
+
+def _patched(data: bytes, offset: int, fmt: str, value: int) -> bytes:
+    patched = bytearray(data)
+    struct.pack_into(fmt, patched, offset, value)
+    return bytes(patched)
+
+
+def _fake_apk(path: Path, members: Mapping[str, bytes]) -> Path:
+    import zipfile  # noqa: PLC0415
+
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return path
+
+
+def _fake_ndk(root: Path) -> Path:
+    import nk_cli  # noqa: PLC0415
+
+    bin_dir = root / "toolchains" / "llvm" / "prebuilt" / nk_cli._android_ndk_host_tag() / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / f"aarch64-linux-android{nk_cli.ANDROID_TITLE_API}-clang").write_text("", encoding="ascii")
+    return root
+
+
+class AndroidPackageExportTests(unittest.TestCase):
+    """`nk_cli build-package --target android` on a PC (#3956, Experimental): the package is an
+    export laid out as the app's package inbox, beside the PC's own package and never over it,
+    built with the NDK the user installed and the SDL3 of the APK the user installs."""
+
+    def setUp(self) -> None:
+        import nk_cli  # noqa: PLC0415
+
+        self.nk_cli = nk_cli
+        temporary = tempfile.TemporaryDirectory(prefix="nk-android-export-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.user = self.root / "user"
+        self.user.mkdir()
+
+    def test_the_export_is_laid_out_as_the_app_inbox(self) -> None:
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998")
+        package = export / "packages" / "ULUS99998"
+        self.assertEqual(export, self.user / "exports" / "android" / "ULUS99998")
+        self.assertTrue(self.nk_cli._is_android_export_package(package))
+        self.assertFalse(self.nk_cli._is_android_export_package(self.user / "packages" / "ULUS99998"))
+        # The app's import reads exactly these two folders from its inbox.
+        source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")
+        self.assertIn('"packages/%s", disc', source)
+        self.assertIn('"title-input-identities/%s", disc', source)
+
+    def test_the_pinned_ndk_is_the_gradle_builds(self) -> None:
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
+        self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
+
+    def test_an_export_builds_only_the_stock_package(self) -> None:
+        stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
+                          code_hook_package=None, ace_cull=False)
+        self.nk_cli._refuse_android_export_variants(stock)
+        for name, value in (("enhancement_package", Path("p.json")), ("experimental_60hz", True),
+                            ("code_hook_package", Path("h.json")), ("ace_cull", True)):
+            args = mock.Mock(enhancement_package=None, experimental_60hz=False,
+                             code_hook_package=None, ace_cull=False)
+            setattr(args, name, value)
+            with self.subTest(option=name), self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+                self.nk_cli._refuse_android_export_variants(args)
+            self.assertIn("ANDROID_EXPORT_STOCK_ONLY", str(caught.exception))
+
+    def test_only_an_android_target_on_another_host_is_an_export(self) -> None:
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        cases = (("linux", "android", True), ("linux", None, False), ("linux", "host", False),
+                 ("android", "android", False), ("android", None, False))
+        for platform, target, export in cases:
+            with self.subTest(platform=platform, target=target), \
+                    mock.patch.object(plan.sys, "platform", platform):
+                self.assertEqual(self.nk_cli._android_export_build(mock.Mock(target=target)), export)
+
+    def test_an_export_backup_is_never_restored_as_the_pc_package(self) -> None:
+        cache = self.user / "cache" / "packages" / "ULUS99998"
+        cache.mkdir(parents=True)
+        host = self.user / "packages" / "ULUS99998"
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        # An export swap that stopped between its two renames left its old package aside.
+        export.mkdir(parents=True)
+        (export / "marker").write_text("android", encoding="ascii")
+        backup = self.nk_cli._swap_in_package_folder(self._staging("android-new"), export, cache)
+        self.assertIsNotNone(backup)
+        self.assertNotEqual(self.nk_cli._swap_backup_prefix(host),
+                            self.nk_cli._swap_backup_prefix(export))
+        self.assertIsNone(self.nk_cli._restore_interrupted_swap(host, cache))
+        self.assertFalse(host.exists())
+        # The PC's own interrupted swap is restored, and only into the PC's folder.
+        host.mkdir(parents=True)
+        (host / "marker").write_text("pc", encoding="ascii")
+        self.nk_cli._swap_in_package_folder(self._staging("pc-new"), host, cache)
+        shutil.rmtree(host)
+        shutil.rmtree(export)
+        restored = self.nk_cli._restore_interrupted_swap(host, cache)
+        self.assertIsNotNone(restored)
+        self.assertEqual((host / "marker").read_text(encoding="ascii"), "pc")
+        self.assertIsNotNone(self.nk_cli._restore_interrupted_swap(export, cache))
+        self.assertEqual((export / "marker").read_text(encoding="ascii"), "android")
+
+    def _staging(self, name: str) -> Path:
+        staging = self.root / name
+        staging.mkdir()
+        return staging
+
+    def test_an_android_package_carries_no_windows_runtime(self) -> None:
+        package = self.root / "package"
+        package.mkdir()
+        with mock.patch.object(self.nk_cli, "_windows_host", return_value=True), \
+                mock.patch.object(self.nk_cli, "_find_sdl3_runtime_dll", return_value=None):
+            self.nk_cli._stage_runtime_assets(package, target="android")
+            self.assertFalse(any(path.suffix == ".dll" for path in package.rglob("*")))
+            # The same host still needs them for its own package.
+            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "SDL3.dll"):
+                self.nk_cli._stage_runtime_assets(package, target="host")
+
+    def test_the_export_carries_its_identity_record(self) -> None:
+        identity = {"disc": {"id": "ULUS99998"}}
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        reporter = mock.Mock(is_json_stdout=True)
+        written: list[Path] = []
+        with mock.patch.object(self.nk_cli.package_cache, "write_local_title_input_identity",
+                               side_effect=lambda root, _identity: written.append(Path(root))):
+            self.nk_cli._record_title_input_identity(self.user, identity,
+                                                     self.user / "packages" / "ULUS99998", reporter)
+            self.assertEqual(written, [self.user])
+            written.clear()
+            self.nk_cli._record_title_input_identity(self.user, identity, export, reporter)
+        self.assertEqual(written, [self.user, self.nk_cli.android_export_root(self.user, "ULUS99998")])
+        self.assertIn("ANDROID_EXPORT:", reporter.log.call_args.args[0])
+
+    def test_a_pc_build_keeps_the_exports_cache_entry(self) -> None:
+        import nk_core.package_cache as package_cache  # noqa: PLC0415
+
+        cache = self.user / "cache" / "packages" / "ULUS99998"
+        cache.mkdir(parents=True)
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        export.mkdir(parents=True)
+        (export / "package.json").write_text('{"schema_version": 3}', encoding="utf-8")
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        entry = package_cache.cache_entry_root(cache, key)
+        entry.mkdir(parents=True)
+        with mock.patch.object(package_cache, "package_cache_key", return_value=key), \
+                mock.patch.object(package_cache, "aot_stage_cache_key", return_value="stage"):
+            references = self.nk_cli._installed_package_cache_references(cache)
+        self.assertIsNotNone(references)
+        entries, stages = references
+        self.assertIn(entry.resolve(), {path.resolve() for path in entries})
+        self.assertEqual(stages, {"stage"})
+
+    def test_the_ndk_is_found_where_the_sdk_manager_installs_it(self) -> None:
+        sdk = self.root / "sdk"
+        _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        clang = self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(sdk)})
+        self.assertEqual(clang.name, f"aarch64-linux-android{self.nk_cli.ANDROID_TITLE_API}-clang")
+        self.assertTrue(clang.is_relative_to(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION))
+        # ANDROID_NDK_HOME comes first; an explicit folder is used as it is, any version.
+        other = _fake_ndk(self.root / "ndk-other")
+        self.assertTrue(self.nk_cli._resolve_android_ndk_clang(
+            None, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": str(other)}).is_relative_to(other))
+        self.assertTrue(self.nk_cli._resolve_android_ndk_clang(other, {}).is_relative_to(other))
+
+    def test_a_missing_or_unusable_ndk_stops_by_name(self) -> None:
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_MISSING"):
+            self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(self.root / "none")})
+        # Another NDK version in the SDK is not taken on its own.
+        _fake_ndk(self.root / "sdk" / "ndk" / "27.0.1")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_MISSING"):
+            self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(self.root / "sdk")})
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_UNUSABLE"):
+            self.nk_cli._resolve_android_ndk_clang(self.root, {})
+
+    def test_the_apk_sdl3_is_taken_only_when_it_is_an_arm64_library(self) -> None:
+        library = _arm64_library(exports=("SDL_Init",))
+        apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: library})
+        folder = self.nk_cli._android_sdl3_from_apk(apk, self.user)
+        self.assertEqual((folder / "libSDL3.so").read_bytes(), library)
+        self.assertTrue(folder.is_relative_to(self.user / "cache" / "android-sdl3"))
+        self.assertEqual(self.nk_cli._android_sdl3_from_apk(apk, self.user), folder)
+        # A cached copy is used only while its bytes still have the name's digest.
+        (folder / "libSDL3.so").write_bytes(b"changed in the cache")
+        self.assertEqual(self.nk_cli._android_sdl3_from_apk(apk, self.user), folder)
+        self.assertEqual((folder / "libSDL3.so").read_bytes(), library)
+        refusals = {
+            "x86_64": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(62)},
+            "32-bit": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(183, elf_class=1)},
+            "executable": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(183, elf_type=2)},
+            "not elf": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: b"\0" * 64},
+            "no member": {"lib/x86_64/libSDL3.so": library},
+        }
+        for name, members in refusals.items():
+            bad = _fake_apk(self.root / f"{name}.apk", members)
+            with self.subTest(apk=name), \
+                    self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_UNUSABLE"):
+                self.nk_cli._android_sdl3_from_apk(bad, self.user)
+        not_zip = self.root / "not.apk"
+        not_zip.write_bytes(b"not a zip")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_UNREADABLE"):
+            self.nk_cli._android_sdl3_from_apk(not_zip, self.user)
+
+    def test_a_cut_short_or_malformed_apk_sdl3_is_refused_before_the_build(self) -> None:
+        """A libSDL3.so stored whole in the APK (its CRC holds) but short or malformed stops by
+        name here, before the build, instead of inside ld.lld (#3963 review)."""
+        library = _arm64_library(exports=("SDL_Init",), needed=("libc.so",))
+        self.assertIsNone(self.nk_cli._android_elf_refusal(library))
+        e_phoff, e_shoff = struct.unpack_from("<QQ", library, 32)
+        e_phnum, _shentsize, e_shnum = struct.unpack_from("<HHH", library, 56)
+        size = len(library)
+        load = e_phoff  # the PT_LOAD over the whole file is the first program header
+        name_table = e_shoff + 64  # section 1, the string table
+        # A SHT_NOBITS section (.bss) has no file bytes, so its size may run past the end.
+        bss = e_shoff + 3 * 64
+        self.assertIsNone(self.nk_cli._android_elf_refusal(
+            _patched(_patched(library, bss + 4, "<I", 8), bss + 32, "<Q", size * 2)))
+        cases = {
+            "cut short": (library[:-1], "past the end"),
+            "cut inside the program header table": (library[:e_phoff + 56 * e_phnum - 1], "past the end"),
+            "program header table past the end": (
+                _patched(library, 32, "<Q", size - 56 * e_phnum + 1), "program header table"),
+            "section header table past the end": (
+                _patched(library, 40, "<Q", size - 64 * e_shnum + 1), "section header table"),
+            "segment past the end": (
+                _patched(_patched(library, load + 32, "<Q", size + 1), load + 40, "<Q", size + 1),
+                "segment 0"),
+            "segment file bytes over its memory bytes": (
+                _patched(library, load + 40, "<Q", size - 1), "more file bytes than memory bytes"),
+            "section bytes past the end": (_patched(library, name_table + 32, "<Q", size), "section 1"),
+            "offset that wraps": (_patched(library, name_table + 24, "<Q", 2**64 - 1), "section 1"),
+            "no program header table": (_patched(library, 56, "<H", 0), "no program header table"),
+            "no section header table": (_patched(library, 60, "<H", 0), "no section header table"),
+            "name table index": (_patched(library, 62, "<H", e_shnum), "section name table index"),
+            "header size": (_patched(library, 52, "<H", 52), "header size"),
+            "no loadable segment": (_arm64_library(load_segment=False), "no loadable segment"),
+            "no dynamic segment": (_arm64_library(dynamic_segments=0), "0 dynamic segments"),
+        }
+        for index, (name, (data, reason)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                self.assertIn(reason, self.nk_cli._android_elf_refusal(data) or "accepted")
+                user = self.root / f"user-{index}"
+                apk = _fake_apk(self.root / "short.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: data})
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError,
+                                            f"ANDROID_APK_UNUSABLE: .*{re.escape(reason)}"):
+                    self.nk_cli._android_sdl3_from_apk(apk, user)
+                self.assertFalse((user / "cache").exists(), "a refused library is never cached")
+
+    def test_an_android_package_is_staged_without_the_windows_runtime(self) -> None:
+        """The validate stage stages an export's runtime assets for Android, so no Windows DLL
+        reaches it (a stubbed build: the stage stops at the package metadata it never wrote)."""
+        build = self.root / "build"
+        build.mkdir()
+        state = types.SimpleNamespace(
+            actual_hash="0" * 64, build_dir=build, cache_key={}, entry={}, manifest={},
+            module_dir=None, reporter=mock.Mock(), stage_observer=None, title_input_identity={},
+            args=types.SimpleNamespace(target="android"))
+        with mock.patch.object(self.nk_cli, "_windows_host", return_value=True), \
+                mock.patch.object(self.nk_cli, "_find_sdl3_runtime_dll", return_value=None), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "metadata is unreadable"):
+            self.nk_cli._package_validate(state)
+        self.assertEqual([path.name for path in build.rglob("*.dll")], [])
+
+    def test_an_export_is_staged_and_promoted_beside_the_pc_package(self) -> None:
+        """The promote stage stages an export inside the export's own packages/ folder and never
+        touches the PC's (a stubbed build: the copy into staging stops the stage)."""
+        build = self.root / "build"
+        build.mkdir()
+        (build / "package.json").write_text("{}", encoding="utf-8")
+        target = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="android"), build_dir=build,
+            cache_dir=self.user / "cache" / "packages" / "ULUS99998", cache_key={},
+            disc_id="ULUS99998", entry_root=None, native_only=False, package_started=0.0,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None, target_dir=target,
+            title_input_identity={}, user_root=self.user)
+        staged: list[Path] = []
+
+        def stop(_build: Path, staging: Path, *_rest: object) -> None:
+            staged.append(staging)
+            raise self.nk_cli.PackageBuildError("stopped after staging")
+
+        with mock.patch.object(self.nk_cli, "_copy_package_tree_with_space_diagnostics",
+                               side_effect=stop), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "stopped after staging"):
+            self.nk_cli._package_promote(state)
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].parent, target.parent)
+        self.assertFalse((self.user / "packages").exists())
+
+    def _host_include(self) -> Path:
+        include = self.root / "ucrt64" / "include"
+        (include / "SDL3").mkdir(parents=True)
+        (include / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n", encoding="ascii")
+        (include / "SDL3_ttf").mkdir()
+        (include / "SDL3_ttf" / "SDL_ttf.h").write_text("/* ttf */\n", encoding="ascii")
+        (include / "SDL3" / "SDL3Config.cmake").write_text("# not a header\n", encoding="ascii")
+        (include / "stdio.h").write_text("#error the host C library\n", encoding="ascii")
+        return include
+
+    def test_the_environment_names_the_ndk_the_apk_sdl3_and_only_sdl_headers(self) -> None:
+        sdk = self.root / "sdk"
+        _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        include = self._host_include()
+        apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
+        environ = {"ANDROID_HOME": str(sdk), "SDL3_DIR": str(include.parent), "PATH": ""}
+        args = mock.Mock(android_ndk=None, android_apk=apk)
+        overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+        self.assertTrue(overrides["CC"].endswith(f"aarch64-linux-android{self.nk_cli.ANDROID_TITLE_API}-clang"))
+        self.assertTrue((Path(overrides["ANDROID_SDL3_LIBDIR"]) / "libSDL3.so").is_file())
+        headers = Path(overrides["ANDROID_SDL3_INCLUDE"])
+        self.assertEqual(overrides["ANDROID_SDL3_TTF_INCLUDE"], overrides["ANDROID_SDL3_INCLUDE"])
+        # The copy holds SDL's headers alone: the host's C library must not shadow the NDK's.
+        self.assertTrue((headers / "SDL3" / "SDL_version.h").is_file())
+        self.assertTrue((headers / "SDL3_ttf" / "SDL_ttf.h").is_file())
+        self.assertFalse((headers / "stdio.h").exists())
+        self.assertEqual(sorted(path.relative_to(headers).as_posix() for path in headers.rglob("*")
+                                if path.is_file() and path.name != ".complete"),
+                         ["SDL3/SDL_version.h", "SDL3_ttf/SDL_ttf.h"])
+        self.assertNotEqual(headers.resolve(), include.resolve())
+        # Without the APK, nothing names the SDL3 the title must link.
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_REQUIRED"):
+            self.nk_cli._android_export_environment(mock.Mock(android_ndk=None, android_apk=None),
+                                                    self.user, environ)
+        # Without SDL3 headers it stops by name.
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_SDL3_HEADERS_MISSING"), \
+                mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()):
+            self.nk_cli._android_export_environment(args, self.user, {"ANDROID_HOME": str(sdk), "PATH": ""})
+
+    def test_the_overrides_last_only_for_the_build(self) -> None:
+        name = "NK_ANDROID_EXPORT_TEST_VALUE"
+        with mock.patch.dict(os.environ, {name: "before"}):
+            with self.nk_cli._environment_overrides({name: "during", name + "_NEW": "x"}):
+                self.assertEqual(os.environ[name], "during")
+            self.assertEqual(os.environ[name], "before")
+            self.assertNotIn(name + "_NEW", os.environ)
+
+
+# A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package
+# links, and the NDK (found as the build finds it). Without them the route reports NOT_RUN.
+ANDROID_EXPORT_APK = "NK_ANDROID_EXPORT_APK"
+
+
+class AndroidPackageExportRouteTests(unittest.TestCase):
+    """The export route end to end (#3956): a source-owned title built for Android on this PC."""
+
+    def test_a_pc_build_for_android_writes_the_inbox_and_keeps_the_pc_package(self) -> None:
+        import nk_cli  # noqa: PLC0415
+
+        apk = os.environ.get(ANDROID_EXPORT_APK)
+        if not apk:
+            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no arm64 Nakagawa APK")
+        try:
+            clang = nk_cli._resolve_android_ndk_clang(None, os.environ)
+        except nk_cli.PackageBuildError as exc:
+            self.skipTest(f"NOT_RUN: {exc}")
+        import test_player_package_route as route  # noqa: PLC0415
+
+        temporary = tempfile.TemporaryDirectory(prefix="nk-android-export-route-")
+        self.addCleanup(temporary.cleanup)
+        work = Path(temporary.name)
+        fixture = mock.Mock(root=work, fixture_dir=work / "fixture", user_root=work / "user",
+                            assertEqual=self.assertEqual)
+        fixture.user_root.mkdir()
+        fixture.stage_library = lambda *a: route.TestPlayerPackageRoute.stage_library(fixture, *a)
+        route.TestPlayerPackageRoute.generate_fixture(fixture)
+        host_package = fixture.user_root / "packages" / route.DISC_ID
+        host_package.mkdir(parents=True)
+        (host_package / "pc-package").write_text("kept", encoding="ascii")
+        environment = dict(os.environ, NK_BUILD_ROOT=str(work / "make"), BUILD_ROOT=str(work / "make"))
+        environment.pop("CC", None)
+        built = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", route.DISC_ID,
+             "--user-data-root", str(fixture.user_root), "--target", "android",
+             "--android-apk", apk, "--log-file", str(work / "build.log")],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=3600)
+        self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-4000:])
+        self.assertEqual((host_package / "pc-package").read_text(encoding="ascii"), "kept")
+        export = nk_cli.android_export_root(fixture.user_root, route.DISC_ID)
+        package = export / "packages" / route.DISC_ID
+        self.assertTrue((export / "title-input-identities" / route.DISC_ID /
+                         "title-input-identity.json").is_file())
+        self.assertEqual(android_package_manifest_problems(package), [])
+        self.assertEqual([path.name for path in package.rglob("*.dll")], [])
+        document = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        library = package / document["executable"]["path"]
+        sdl3 = next((fixture.user_root / "cache" / "android-sdl3").glob("*/libSDL3.so")).parent
+        stubs = (clang.parents[1] / "sysroot" / "usr" / "lib" / "aarch64-linux-android" /
+                 str(nk_cli.ANDROID_TITLE_API))
+        self.assertEqual(android_title_library_problems(library, sdl3, stubs), [])
+
+
+_TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
     public static void main(String[] args) {

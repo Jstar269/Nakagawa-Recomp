@@ -108,10 +108,16 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertEqual(verify_installer.egress_findings(shown), [])
 
     def test_the_app_id_is_the_one_the_verifier_and_upgrades_rely_on(self):
-        self.assertEqual(_directive(self.text, "AppId"), "{{" + verify_installer.APP_ID + "}")
+        # The script takes the AppId from the build's identity (#3395); a default build's is the
+        # one every released installer has used, which upgrades in place depend on.
+        self.assertEqual(_directive(self.text, "AppId"), "{{{#AppIdGuid}}")
+        self.assertEqual(build_installer.identity_defines()["AppIdGuid"], verify_installer.APP_ID)
+        self.assertEqual(verify_installer.APP_ID, "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02")
 
     def test_both_shortcuts_carry_the_players_taskbar_identity(self):
-        self.assertIn(f'#define AppUserModelID "{stage_install.APP_USER_MODEL_ID}"', self.text)
+        self.assertNotIn("#define AppUserModelID", self.text)
+        self.assertEqual(build_installer.identity_defines()["AppUserModelID"], stage_install.APP_USER_MODEL_ID)
+        self.assertEqual(stage_install.APP_USER_MODEL_ID, "Nakagawa.Recomp")
         icons = [line for line in _section(self.text, "Icons").splitlines() if line.startswith("Name:")]
         self.assertEqual(len(icons), 2)
         for line in icons:
@@ -202,7 +208,8 @@ class UninstallRuleTests(unittest.TestCase):
         resolve = resolve[:resolve.index("\n}\n")]
         resolved = re.findall(r'case NK_PATH_\w+:\s+subdir = "(\w+)";', resolve)
         self.assertEqual(sorted(names.values()), sorted(set(resolved)))
-        self.assertIn('"%s\\\\Nakagawa\\\\%s"', resolve)
+        self.assertIn('"%s\\\\" NK_APP_DATA_FOLDER "\\\\%s"', resolve)
+        self.assertEqual(build_installer.identity_defines()["DataFolder"], "Nakagawa")
         # The docs data-folder table lists the same five; a format change that the
         # pattern no longer matches fails here as an empty list.
         setup_doc = (ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
@@ -232,7 +239,7 @@ class UninstallRuleTests(unittest.TestCase):
         self.assertIn("IsReparsePoint(Folder)", body)
         # DelTree (which could follow a link) is used only on one named file, never on a folder.
         self.assertEqual(re.findall(r"DelTree\(([^)]*)\)", self.text), ["Path, False, True, False"])
-        self.assertIn("ExpandConstant('{localappdata}') + '\\Nakagawa'", self.text)
+        self.assertIn("ExpandConstant('{localappdata}') + '\\{#DataFolder}'", self.text)
         # A second, defaulting-to-No confirmation precedes it.
         self.assertIn("MB_YESNO or MB_DEFBUTTON2", self.text)
 
@@ -307,7 +314,10 @@ class UpgradeRuleTests(unittest.TestCase):
         owner = self._body("function IsSetupInstallIn", "procedure CurStepChanged")
         self.assertIn("unins000.dat", owner)
         self.assertIn("RegQueryStringValue(HKCU, UNINSTALL_KEY, 'InstallLocation', Location)", owner)
-        self.assertIn(f"UNINSTALL_KEY = '{verify_installer.UNINSTALL_KEY}';", self.release)
+        # The script's key is the verifier's, with the build's AppId where the compiler puts it.
+        self.assertIn("UNINSTALL_KEY = '" + verify_installer.UNINSTALL_KEY.replace(
+            verify_installer.APP_ID, "{#AppIdGuid}") + "';", self.release)
+        self.assertIn("{" + verify_installer.APP_ID + "}_is1", verify_installer.UNINSTALL_KEY)
         self.assertIn(f"MANIFEST_NAME = '{build_installer.SUMS_NAME}';", self.release)
 
     def test_a_file_is_deleted_only_when_dropped_unchanged_and_not_behind_a_link(self):
@@ -571,6 +581,21 @@ class BuildToolTests(unittest.TestCase):
     def test_a_missing_compiler_says_how_to_install_it(self):
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_COMPILER_MISSING"):
             self.build(iscc=self.root / "nowhere" / "ISCC.exe")
+
+    def test_duplicate_checksum_rows_are_refused_before_the_compile(self):
+        # #3659: a dictionary kept the later row, so a wrong earlier digest for the same path was ignored.
+        sums = self.package / build_installer.SUMS_NAME
+        rows = sums.read_text(encoding="utf-8")
+        correct = next(line for line in rows.splitlines() if line.endswith("  bin/nakagawa_player.exe"))
+        for first in ("0" * 64 + "  bin/nakagawa_player.exe", correct):
+            with self.subTest(first=first[:8]):
+                sums.write_text(f"{first}\n{rows}", encoding="utf-8")
+                line = 1 + rows.splitlines().index(correct) + 1
+                with self.assertRaisesRegex(build_installer.InstallerError,
+                                            f"INSTALLER_PACKAGE_INVALID: .*line {line} repeats bin/nakagawa_player.exe"):
+                    self.build()
+                self.assertEqual(self.calls, [])
+                self.assertFalse((self.root / "out").exists())
 
     def test_a_package_that_changed_after_its_checksums_is_refused(self):
         (self.package / "bin" / "nakagawa_player.exe").write_bytes(b"tampered")
