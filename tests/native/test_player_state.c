@@ -4589,6 +4589,29 @@ static void test_windows_block_cards_name_the_block(void) {
         assert(strstr(app->last_error.boundary_text, expected) != NULL);
         assert(strstr(app->last_error.boundary_text, "test00042-v1.exe") != NULL);
     }
+    /* #3750: each block says what happened and gives only safe steps. It never suggests an
+       exclusion or allowing a detection, says not to turn Windows Security off, and fits whole
+       for the longest program name a caller passes (the updater's archive tool). */
+    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        NkSpawnBlockReport safe;
+        assert(nk_launch_describe_spawn_block(blocks[i].os_error,
+                                               "Windows' archive tool (tar.exe)", "archive tool",
+                                               "tar.exe", &safe));
+        assert(strlen(safe.message) + 1u < sizeof(safe.message));
+        assert(strstr(safe.message, "Don't turn Windows Security off.") != NULL);
+        assert(strstr(safe.message, "exclu") == NULL);
+        assert(strstr(safe.message, "allow it") == NULL);
+        assert(strstr(safe.message, "to allow") == NULL);
+        if (blocks[i].os_error < 1260) {
+            assert(strstr(safe.message, "from your own disc") != NULL);
+            assert(strstr(safe.message, "SHA-256 on its release page") != NULL);
+            assert(strstr(safe.message, "rebuild the game's package") != NULL);
+            assert(strstr(safe.message, "issue tracker") != NULL);
+        }
+        if (safe.block == NK_SPAWN_BLOCK_THREAT)
+            assert(strstr(safe.message, "false positive") != NULL &&
+                   strstr(safe.message, "Microsoft") != NULL);
+    }
 #endif
     /* Any other refusal keeps the plain launch-failure card. */
     work->session.process.spawn_error = 2;
@@ -20473,6 +20496,36 @@ int main(int argc, char **argv) {
         assert(player_app_should_attempt_window_handoff(true, true, true, true) == false);
         /* A later launch gets a fresh attempt once the loop clears the latch. */
         assert(player_app_should_attempt_window_handoff(true, true, false, true) == true);
+
+        /* #3740: a launcher no one sees draws nothing, and one behind a running game or out
+           of sight wakes no more than every 250 ms; one in use keeps the UI's own pace, and a
+           screenshot or UI-test run (no interactive window) is never slowed. */
+        {
+            PlayerLauncherPace pace;
+            /* In front, nothing running: the motion's 16 ms wake and drawing. */
+            pace = player_launcher_pace(true, true, true, false, 16u);
+            assert(pace.draw && pace.wait_ms == 16u);
+            /* In front while a game runs (the user went back to it): its own pace. */
+            pace = player_launcher_pace(true, true, true, true, 16u);
+            assert(pace.draw && pace.wait_ms == 16u);
+            /* Minimised, hidden or covered: no drawing and the long wait, with or
+               without a game. */
+            pace = player_launcher_pace(true, false, true, false, 16u);
+            assert(!pace.draw && pace.wait_ms == PLAYER_LAUNCHER_AWAY_WAIT_MS);
+            pace = player_launcher_pace(true, false, false, true, 50u);
+            assert(!pace.draw && pace.wait_ms == PLAYER_LAUNCHER_AWAY_WAIT_MS);
+            /* Seen behind a running game: it still draws, so a notice about the game
+               shows, but at the long wait. */
+            pace = player_launcher_pace(true, true, false, true, 16u);
+            assert(pace.draw && pace.wait_ms == PLAYER_LAUNCHER_AWAY_WAIT_MS);
+            /* A longer wait the UI asks for is kept. */
+            pace = player_launcher_pace(true, false, false, true, 1000u);
+            assert(!pace.draw && pace.wait_ms == 1000u);
+            /* No interactive window: drawn at its own pace even when "not seen". */
+            pace = player_launcher_pace(false, false, false, true, 16u);
+            assert(pace.draw && pace.wait_ms == 16u);
+            assert(PLAYER_LAUNCHER_AWAY_WAIT_MS >= 250u);
+        }
 
         /* The child requests foreground once only after the launcher handoff
            marker exists and a visible, non-headless window is available. */

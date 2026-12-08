@@ -2720,6 +2720,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
 
+    def test_the_launcher_lets_the_display_sleep(self) -> None:
+        """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
+        stay open for hours, gives the system its screen saver and display sleep back."""
+        run = self.next_ui_run("library", ("WAIT_MS=50",))
+        self.assertIn("[PLAYER_UI_TEST] display_may_sleep=1", str(run["stdout"]),
+                      "the launcher keeps the display awake")
+
     def test_next_ui_library_follows_the_saved_sort(self) -> None:
         """The library's grid follows the saved sort: Recently added puts the last
         game added first, where the first focus lands."""

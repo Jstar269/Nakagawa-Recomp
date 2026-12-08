@@ -298,6 +298,9 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass);
 
 /* Pumps the SDL event loop without presenting a frame. Returns 0 on quit, 1 otherwise. */
 int  sdl3vk_poll(void);
+/* Nonzero while the game is paused (the pause overlay): the display may sleep then, as it may
+ * while the window is minimised; in play the game keeps it awake (#3750). */
+void sdl3vk_set_play_paused(int paused);
 
 /* Present one 480x272 frame. px points to 480*272 little-endian BGRA words (the same
  * packing gui.c already produces for StretchDIBits: (r<<16)|(g<<8)|b). Pumps the SDL
