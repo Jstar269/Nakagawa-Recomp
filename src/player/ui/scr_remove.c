@@ -672,13 +672,13 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         uint32_t build_flags = !has_apk || blocked ? NK_UI_BUTTON_DISABLED
                              : model->stage == PLAYER_UI_ANDROID_READY ? 0u
                                                                        : NK_UI_BUTTON_PRIMARY;
-        /* Stop build is never the first focus: Back is, while it builds. */
-        const uint32_t stop_flags = NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT;
+        /* Stop build, a DANGER button, is never the first focus: Back is, while it builds. */
+        const uint32_t stop_flags = NK_UI_BUTTON_DANGER;
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
             nk_ui_flow_item(ui, &flow,
                             nk_ui_button_width(ui, NK_UI_STR(REMOVE_ANDROID_CHOOSE), choose_flags));
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_CHOOSE, NK_UI_STR(REMOVE_ANDROID_CHOOSE),
-                             choose_flags) && !building) {
+                             choose_flags)) {
                 result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_CHOOSE_APK);
             }
@@ -692,8 +692,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                 }
             } else {
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, build_label, build_flags));
-                if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_BUILD, build_label, build_flags) &&
-                    has_apk && !blocked) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_BUILD, build_label, build_flags)) {
                     result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                     (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_BUILD);
                 }
