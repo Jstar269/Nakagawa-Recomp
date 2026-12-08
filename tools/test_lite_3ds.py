@@ -6,8 +6,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import hle_sources  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
@@ -15,6 +20,57 @@ CC = shutil.which("gcc")
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
+    def test_virtual_pad_latch_ignores_host_pump_order(self) -> None:
+        assert CC is not None
+        presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+        route = hle_sources.function_text("void sr_ctrl_sample(void) {")
+        pump = presenter.split("void gui_pump(void) {", 1)[1].split("\n}\n", 1)[0]
+        latch = route.split("void sr_ctrl_sample(void) {", 1)[1].split("/* The left stick.", 1)[0]
+        fixture_code = r"""
+#include <stdint.h>
+#include <string.h>
+#define __3DS__ 1
+#define LITE_OS_QUIT 2
+static int s_ready = 1, s_quit, deterministic = 1, reads;
+static uint32_t fresh, held, sampled;
+static int aptMainLoop(void) { return 1; }
+static int sched_clock_deterministic(void) { return deterministic; }
+static int sched_pause_pending(void) { return 0; }
+static int sr_replay_pad_skip(int pause) { return pause; }
+static void lite_quit(const char *why, int how) { (void)why; (void)how; s_quit = 1; }
+static void nk_lite_poll_pad(void) { ++reads; held = fresh; }
+static void lite_poll_present(void) {}
+"""
+        exercise = r"""
+int main(void) {
+    fresh = 0x4000;
+    gui_pump();
+    if (reads != 0) return 1;
+    sample();
+    if (reads != 1 || sampled != 0x4000) return 2;
+    fresh = 0;
+    gui_pump();
+    if (reads != 1) return 3;
+    sample();
+    if (reads != 2 || sampled != 0) return 4;
+    deterministic = 0;
+    gui_pump();
+    sample();
+    return reads != 3;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "pad.c"
+            exe = Path(scratch) / "pad.exe"
+            source.write_text(
+                fixture_code + "void gui_pump(void) {" + pump + "\n}\n"
+                + "void sample(void) {" + latch + "\nsampled = held;\n}\n" + exercise,
+                encoding="utf-8",
+            )
+            subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                           check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_title_log_flushes_on_period_and_stop(self) -> None:
         assert CC is not None
         code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
