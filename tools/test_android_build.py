@@ -2755,9 +2755,11 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
         import xml.etree.ElementTree as ET
         return ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
 
-    def _resource(self, reference: str, folder: str) -> Any:
+    def _resource(self, reference: str | None, folder: str) -> Any:
         """The root element of the XML resource a manifest reference such as @xml/name names."""
         import xml.etree.ElementTree as ET
+        self.assertIsNotNone(reference, f"the manifest names no {folder} resource")
+        assert reference is not None
         match = re.fullmatch(r"@([a-z]+)/([a-z0-9_]+)", reference)
         self.assertIsNotNone(match, reference)
         assert match is not None
