@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **568** (declared in `recomp.h`: 483)
-- reach class: emitter-reached 93, production-runtime-only 434, selftest-only 0, address-only 7, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 486
+- helpers: **569** (declared in `recomp.h`: 484)
+- reach class: emitter-reached 93, production-runtime-only 434, selftest-only 0, address-only 7, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 487
 
 ## Helpers
 
@@ -184,7 +184,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_mark_code_pointer_entry` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_module_range_busy` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_note_import_return` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
-| `sched_partition_alloc_high` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_partition_alloc_high` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
+| `sched_partition_alloc_high_aligned` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_partition_release_high` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_pause_active` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_pause_count` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
