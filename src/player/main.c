@@ -2271,7 +2271,8 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     int exit_code;
     memset(&process, 0, sizeof(process));
     player_report_command(job->title_id, out->command, sizeof(out->command));
-    if (!package_builder_find_python_in_root(job->data_root, python_path, sizeof(python_path))) {
+    if (!package_builder_find_python_in_root(job->install_root, job->data_root, python_path,
+                                             sizeof(python_path))) {
         out->phase = PLAYER_REPORT_NO_PYTHON;
         goto finished;
     }
@@ -5433,7 +5434,8 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
 
     char python_path[NK_MAX_PATH];
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_python_in_root(data_root, python_path, sizeof(python_path))) {
+    if (!package_builder_find_python_in_root(app->install_root, data_root, python_path,
+                                             sizeof(python_path))) {
         player_app_prereq_fail(app, "PYTHON_NOT_FOUND",
             "The downloaded Python isn't available. Download the build tools again.");
         return;
