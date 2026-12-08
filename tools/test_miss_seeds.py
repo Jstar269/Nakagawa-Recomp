@@ -15,6 +15,8 @@ no longer misses (the run also exits with the same result both times).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -559,6 +561,95 @@ class SeedFileTests(unittest.TestCase):
         self.assertEqual(miss_seeds.parse_seed_text(text).seeds, {0x10: "a"})
         self.assertNotIn("overflow", miss_seeds.format_seed_file({0x10: "a"}))
 
+    def test_parse_accepts_uppercase_hex_tabs_punctuation_labels_and_padding(self):
+        """Hand-edited or tool-emitted seed files may use uppercase hex, tab separators,
+        dots/underscores in run labels, and surrounding whitespace."""
+        parsed = miss_seeds.parse_seed_text(
+            "  # leading-space comment  \n"
+            "  0x0880ABCD\trun=smoke_1.0  \n"
+            "  0x00010028  \n")
+        self.assertEqual(parsed.seeds, {0x0880ABCD: "smoke_1.0", 0x00010028: "unknown"})
+        self.assertEqual(parsed.overflow, 0)
+
+    def test_parse_refuses_overwide_addresses_trailing_tokens_and_inline_comments(self):
+        """A seed file must fail closed on non-32-bit addresses, trailing junk, or inline
+        comments, quoting the offending line so the user can fix the file."""
+        for bad in ("0x100000000", "0x00010028 extra", "0x00010028 # inline"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(miss_seeds.SeedFileError) as ctx:
+                    miss_seeds.parse_seed_text(f"{bad}\n", "bad.txt")
+                self.assertIn(f"bad.txt:1: not a seed record: {bad!r}", str(ctx.exception))
+
+    def test_parse_sums_overflow_comments_on_word_boundaries_only(self):
+        """Multiple runtime overflow comments accumulate so incomplete runs are not understated,
+        while unrelated comment keys ending in the same suffix are ignored."""
+        parsed = miss_seeds.parse_seed_text(
+            "# entry_points_overflow=2\n"
+            "# not_entry_points_overflow=9\n"
+            "# miss_targets=1 entry_points_overflow=5\n")
+        self.assertEqual(parsed.overflow, 7)
+
+    def test_parse_keeps_the_first_run_label_for_duplicate_addresses(self):
+        """When the same address appears twice in one seed file, the first run that found it
+        must be preserved rather than overwritten by later lines."""
+        parsed = miss_seeds.parse_seed_text(
+            "0x00010028 run=first\n0x00010028 run=second\n")
+        self.assertEqual(parsed.seeds, {0x00010028: "first"})
+
+    def test_seed_file_copies_caller_seed_mapping(self):
+        """SeedFile owns its own seed dictionary so later caller mutations cannot corrupt it."""
+        original = {0x10: "first"}
+        sf = miss_seeds.SeedFile(original)
+        original[0x20] = "mutated"
+        self.assertEqual(sf.seeds, {0x10: "first"})
+
+    def test_read_seed_file_requires_ascii_and_names_the_path_on_parse_error(self):
+        """Seed files are documented as ASCII; non-ASCII bytes and malformed lines must both
+        raise SeedFileError naming the file path so callers handle them uniformly."""
+        with tempfile.TemporaryDirectory(prefix="miss_seeds_read_") as tmp:
+            non_ascii = Path(tmp) / "utf8.txt"
+            non_ascii.write_bytes(b"# caf\xc3\xa9\n0x00010028\n")
+            with self.assertRaisesRegex(miss_seeds.SeedFileError, r"cannot read the seed file"):
+                miss_seeds.read_seed_file(non_ascii)
+
+            bad = Path(tmp) / "malformed.txt"
+            bad.write_text("not_hex\n", encoding="ascii", newline="\n")
+            with self.assertRaises(miss_seeds.SeedFileError) as ctx:
+                miss_seeds.read_seed_file(bad)
+            self.assertIn(str(bad), str(ctx.exception))
+
+    def test_merge_preserves_and_sums_overflow_and_sorts_added_per_file(self):
+        """Merging must retain prior overflow, sum overflow across all input miss files even
+        when a later file has zero overflow, and return newly added addresses in sorted order."""
+        existing = miss_seeds.SeedFile({0x10: "old"}, overflow=4)
+        first = miss_seeds.SeedFile({0x50: "unknown", 0x20: "unknown"}, overflow=3)
+        second = miss_seeds.SeedFile({0x40: "unknown", 0x30: "unknown"}, overflow=0)
+        seeds, added, dropped, overflow = miss_seeds.merge(existing, [first, second], "run-2")
+        self.assertEqual(seeds, {0x10: "old", 0x20: "run-2", 0x30: "run-2",
+                                 0x40: "run-2", 0x50: "run-2"})
+        self.assertEqual(added, [0x20, 0x50, 0x30, 0x40])
+        self.assertEqual(dropped, [])
+        self.assertEqual(overflow, 7)
+
+    def test_report_outcome_prefixes_and_sorts_ignored_lines_on_stderr(self):
+        """Callers grepping logs rely on ignored seeds being sorted by address and prefixed
+        with the caller's reporting tag on stderr."""
+        outcome = {
+            0x30: "unaligned",
+            0x10: analyze.SEED_APPLIED,
+            0x20: "not-code",
+        }
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            miss_seeds.report_outcome(outcome, prefix="CUSTOM_PREFIX")
+        self.assertEqual(
+            stderr.getvalue(),
+            "CUSTOM_PREFIX: ignored 0x00000020: not-code\n"
+            "CUSTOM_PREFIX: ignored 0x00000030: unaligned\n")
+        self.assertEqual(
+            stdout.getvalue(),
+            "CUSTOM_PREFIX seeds=3 applied=1 known=0 ignored=2\n")
+
 
 class AnalysisSeedTests(_Fixture):
     def test_without_seeds_the_target_is_not_a_function_entry(self):
@@ -903,6 +994,93 @@ class MergeCommandTests(_Fixture):
         )
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.work / "never.txt").exists())
+
+    def test_known_entries_forwards_extra_spans_to_analysis(self):
+        """Functions outside .text declared via extra_spans must be recognized as known entries
+        so merge does not keep redundant seeds for them."""
+        words = {
+            ENTRY: 0x03E00008,        # jr ra
+            ENTRY + 4: 0x00000000,    # nop
+            TARGET: 0x27BDFFF0,       # addiu sp, sp, -16
+            TARGET + 4: 0xAFBF0000,   # sw ra, 0(sp)
+            TARGET + 8: 0x8FBF0000,   # lw ra, 0(sp)
+            TARGET + 12: 0x03E00008,  # jr ra
+            TARGET + 16: 0x27BD0010,  # addiu sp, sp, 16
+        }
+        elf = analyze.Elf(_text_ends_at(_synthetic_elf(words, ENTRY), ENTRY + 8))
+        self.assertNotIn(TARGET, miss_seeds.known_entries(elf))
+        self.assertIn(TARGET, miss_seeds.known_entries(elf, extra_spans=[(TARGET, TARGET + 20)]))
+
+    def test_merge_rejects_invalid_run_label_with_exit_code_2(self):
+        """Invalid --run labels would produce unparseable seed records, so merge must reject
+        both fully invalid labels and labels with invalid trailing characters with exit code 2."""
+        miss = self.write_seeds("valid_for_run_check.txt", "0x00010028\n")
+        for label in ("bad!", "ok bad"):
+            with self.subTest(label=label):
+                out = self.work / f"never_{label.replace(' ', '_')}.txt"
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "miss_seeds.py"), "merge",
+                     f"--out={out}", f"--run={label}", str(miss)],
+                    cwd=ROOT, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--run takes letters, digits", result.stderr)
+                self.assertFalse(out.exists())
+
+    def test_merge_reports_seed_file_error_on_stderr(self):
+        """When merge fails on a malformed seed file, it must explain why on stderr rather than
+        exiting silently."""
+        miss = self.write_seeds("bad_stderr.txt", "not a seed\n")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "miss_seeds.py"), "merge",
+             f"--out={self.work / 'never_stderr.txt'}", "--run=r", str(miss)],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("miss_seeds:", result.stderr)
+        self.assertIn("not a seed record", result.stderr)
+
+    def test_merge_rebases_relocatable_elf_with_hex_base(self):
+        """Relocatable PRX images require --base in hex so merge drops known entries at their
+        rebased guest addresses instead of their link-time offsets."""
+        base = 0x0880A000
+        blob = bytearray(_synthetic_elf(WORDS, 0))
+        struct.pack_into("<H", blob, 16, 0xFFA0)  # ET_SCE_PRX
+        prx = self.work / "rebased.prx"
+        prx.write_bytes(blob)
+        rebased_entry = ENTRY + base
+        rebased_target = TARGET + base
+        miss = self.write_seeds(
+            "rebased_miss.txt", f"0x{rebased_entry:08x}\n0x{rebased_target:08x}\n")
+        out = self.work / "rebased_seeds.txt"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "miss_seeds.py"), "merge",
+             f"--out={out}", "--run=prx-1", f"--elf={prx}", f"--base=0x{base:08x}", str(miss)],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("added=1 dropped_known=1 total=1", result.stdout)
+        self.assertEqual(
+            miss_seeds.read_seed_file(out).seeds, {rebased_target: "prx-1"})
+
+    def test_merge_creates_output_parent_writes_lf_and_prints_basename_only(self):
+        """merge must create missing parent directories, write LF line endings across platforms,
+        print only the output basename (never leaking local directory paths), and emit no
+        overflow warning when overflow is zero."""
+        miss = self.write_seeds("clean_miss.txt", "0x00010028\n")
+        out = self.work / "nested" / "sub" / "clean_seeds.txt"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "miss_seeds.py"), "merge",
+             f"--out={out}", "--run=r1", str(miss)],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("out=clean_seeds.txt", result.stdout)
+        self.assertNotIn(str(out.parent), result.stdout)
+        raw = out.read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        self.assertEqual(raw, b"# nakagawa-miss-seeds-v1\n0x00010028 run=r1\n")
 
 
 class CodegenSeedTests(_Fixture):

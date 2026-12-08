@@ -5985,10 +5985,48 @@ class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
     def test_required_job_name_action_pin_and_permissions_are_unchanged(self) -> None:
         self.assertIn("  dependency-review:\n    runs-on: ubuntu-26.04", self.text)
         self.assertIn(
-            "uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0",
+            "uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1",
             self.text,
         )
         self.assertIn("permissions:\n  contents: read\n", self.text)
+
+    def test_the_merge_group_note_names_the_pinned_release(self) -> None:
+        # The note describes the pinned release's src/git-refs.ts, so a bump re-checks it.
+        pinned = re.search(r"uses: actions/dependency-review-action@[0-9a-f]{40} # (v\S+)\n", self.text)
+        noted = re.search(r"# The pinned (v\S+) reads both refs from the merge_group payload", self.text)
+        assert pinned is not None and noted is not None
+        self.assertEqual(noted.group(1), pinned.group(1))
+
+
+class ThirdPartyActionPinTests(unittest.TestCase):
+    """Every action a workflow runs from another repository is pinned to a full commit SHA.
+
+    A tag or branch can be moved to other code after review; a 40-hex commit cannot. The
+    comment names the release the SHA was taken from, which Dependabot reads and updates.
+    """
+
+    USES = re.compile(r"(?m)^[ \t]*(?:- )?uses:[ \t]*(\S+)(.*)$")
+    ACTION_PIN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@\s]+)?@[0-9a-f]{40}")
+    DOCKER_PIN = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
+    RELEASE = re.compile(r"[ \t]+# v[0-9]+(?:\.[0-9]+)*[ \t]*")
+
+    def test_every_remote_action_is_pinned_to_a_commit_sha_and_names_its_release(self) -> None:
+        files = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        files += sorted((ROOT / ".github" / "actions").glob("**/*.y*ml"))
+        checked = 0
+        for path in files:
+            for match in self.USES.finditer(path.read_text(encoding="utf-8")):
+                reference, rest = match.group(1), match.group(2)
+                if reference.startswith("./"):
+                    continue
+                with self.subTest(path=path.relative_to(ROOT).as_posix(), uses=reference):
+                    if reference.startswith("docker://"):
+                        self.assertRegex(reference, rf"\A{self.DOCKER_PIN.pattern}\Z")
+                    else:
+                        self.assertRegex(reference, rf"\A{self.ACTION_PIN.pattern}\Z")
+                        self.assertRegex(rest, rf"\A{self.RELEASE.pattern}\Z")
+                checked += 1
+        self.assertGreater(checked, 0, "no workflow uses an action: the scan reads nothing")
 
 
 class MergeQueueCodeqlWiringTests(unittest.TestCase):
