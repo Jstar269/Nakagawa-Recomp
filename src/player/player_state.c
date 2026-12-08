@@ -2301,12 +2301,18 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* The play modes (#2055): "enhanced" and "title_play". Without "enhanced" the library
        keeps the fresh defaults, the development builds' "ace", "ace_titles" and
        "enhancement_60hz_discs" are mapped, and "title_play" is read after them, so its choice
-       for a title wins. Nothing but a title's Ace turns its 60 FPS game logic on: the global
-       "experimental_60hz" switch of earlier builds is not read. */
+       for a title wins. A present but malformed "enhanced" keeps the fresh defaults and still
+       honours "title_play", but suppresses the legacy mapping: contract 10.9 migrates only a
+       file with no "enhanced" member (#3666). Nothing but a title's Ace turns its 60 FPS game
+       logic on: the global "experimental_60hz" switch of earlier builds is not read. */
     {
         NkJsonNode *enhanced = nk_json_obj_get(root, "enhanced");
-        if (enhanced && nk_json_is_object(enhanced)) {
-            play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
+        if (enhanced) {
+            if (nk_json_is_object(enhanced)) {
+                play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
+            } else {
+                play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
+            }
         } else {
             play_settings_read_legacy(&app->settings, root);
             play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
