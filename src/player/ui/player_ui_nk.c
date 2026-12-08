@@ -1734,12 +1734,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                release's Setup.exe: the release page, never a ZIP unpacked beside it. */
             model.update_installed_by_setup = nk_update_installed_by_setup(app->install_root);
             if (nk_update_install_supported() && !model.update_installed_by_setup) {
-                /* Download is offered only when the ZIP can be checked: a key in this
-                   build and a signature in the release (update_check.h). */
+                /* Download is offered only when the ZIP can be checked: both keys in
+                   this build and both signatures in the release (update_check.h). */
                 model.update_unverifiable = !update->can_verify;
-                model.update_unsigned = !newest->has_signature;
+                model.update_unsigned = !nk_update_release_signed(newest);
                 model.update_can_download = newest->has_zip && update->check.newer &&
-                                            update->can_verify && newest->has_signature;
+                                            update->can_verify && nk_update_release_signed(newest);
             }
             model.update_zip_name = newest->zip_name;
             model.update_zip_bytes = newest->zip_size;
@@ -2469,7 +2469,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                         focus = nk_update_install_supported() &&
                                 !nk_update_installed_by_setup(app->install_root) &&
                                 app->update.check.newest.has_zip &&
-                                app->update.check.newest.has_signature &&
+                                nk_update_release_signed(&app->update.check.newest) &&
                                 app->update.can_verify
                             ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
                         break;

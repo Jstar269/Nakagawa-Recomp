@@ -355,14 +355,14 @@ The **Where** column of each table names the places a code can appear:
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
 | `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
-| `UPDATE_NO_SIGNING_KEY` | player | This build carries no update signing key, so it fetches no update. |
+| `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no Windows ZIP. |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
 | `UPDATE_PLATFORM_UNSUPPORTED` | player | Checking for updates works on Windows only. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |
-| `UPDATE_SIGNATURE_MISSING` | player | The release has no signature for its checksum file. |
+| `UPDATE_SIGNATURE_MISSING` | player | The release lacks one or both signatures of its checksum file (`.minisig`, post-quantum `.minisig2`). |
 | `UPDATE_SIGNATURE_UNKNOWN_KEY` | player | The release is signed with a key this build does not know. |
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |

@@ -2012,6 +2012,14 @@ class ReleaseAssetContractTests(unittest.TestCase):
         self.assertEqual(stage_install.check_release_assets(_GOOD_ASSETS), [])
         # The signature is optional: a release without it falls back to its page in the player.
         self.assertEqual(stage_install.check_release_assets([n for n in _GOOD_ASSETS if "minisig" not in n]), [])
+        # The post-quantum .minisig2 (#3949) sits beside the .minisig; a name filter drops it like the
+        # .minisig, and it needs the checksum file and the archive like the .minisig.
+        self.assertEqual(stage_install.check_release_assets(_GOOD_ASSETS + [f"{_PLAYER}.sha256.minisig2"]), [])
+        self.assertTrue(stage_install.is_auxiliary_asset(f"{_PLAYER}.sha256.minisig2"))
+        self.assertEqual(self._codes([n for n in _GOOD_ASSETS if n != f"{_PLAYER}.sha256"]
+                                     + [f"{_PLAYER}.sha256.minisig2"]),
+                         ["ASSET_CHECKSUM_MISSING", "ASSET_ORPHAN", "ASSET_ORPHAN"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + [f"{_PLAYER}.sha256.minisig3"]), ["ASSET_NAME_UNKNOWN"])
 
     def test_linux_archive_and_checksum_are_accepted(self):
         linux = f"nakagawa-recomp-{_V}-linux-x64.tar.gz"

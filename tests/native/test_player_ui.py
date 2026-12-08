@@ -8,6 +8,7 @@ import atexit
 from contextlib import contextmanager, nullcontext
 import os
 import hashlib
+import hmac
 import itertools
 import json
 import math
@@ -1711,18 +1712,206 @@ class TestOnlyMinisigner:
                 f"{base64.b64encode(global_signature).decode('ascii')}\n").encode("utf-8")
 
 
+# A TEST-ONLY minisign 2 signer for the synthetic releases' post-quantum .minisig2:
+# SLH-DSA-SHA2-128s key generation and signing (FIPS 205, Algorithms 18 and 19 with
+# the SHA2 functions of its section 11.2.1), in plain Python with hashlib only. Its key
+# is derived from a fixed label at run time, the same one tests/native/test_nk_sig.c
+# uses, which checks the public key line below with the C signer. It is not the
+# update-signing key: the player accepts it only in the regression build, from
+# NK_UI_TEST_UPDATE_DIR's update_signing_key_pq.pub. One signing takes a few seconds,
+# so signatures are kept per message for the run.
+TEST_ONLY_PQ_SIGNER_LABEL = b"Nakagawa Recomp TEST-ONLY post-quantum update signing key; never for releases"
+TEST_ONLY_PQ_PUBLIC_KEY_LINE = "U0z7SEbtFknfl8IE+9TtdBSuyfqGxBStgKIL1LMB4q7hFr5uzBzoXoJQ"
+_SLH_N, _SLH_H, _SLH_D, _SLH_HP, _SLH_A, _SLH_K, _SLH_W, _SLH_LEN = 16, 63, 7, 9, 12, 14, 16, 35
+_SLH_WOTS_HASH, _SLH_WOTS_PK, _SLH_TREE, _SLH_FORS_TREE, _SLH_FORS_ROOTS, _SLH_WOTS_PRF, _SLH_FORS_PRF = range(7)
+
+
+class _SlhAddress:
+    """The compressed 22-byte ADRS of FIPS 205 section 11.2."""
+
+    def __init__(self, layer: int = 0, tree: int = 0) -> None:
+        self.layer, self.tree, self.kind, self.key_pair, self.word1, self.word2 = layer, tree, 0, 0, 0, 0
+
+    def typed(self, kind: int) -> "_SlhAddress":
+        """A copy of this address with another type, keeping layer, tree and key pair."""
+        other = _SlhAddress(self.layer, self.tree)
+        other.kind, other.key_pair = kind, self.key_pair
+        return other
+
+    def set_type(self, kind: int) -> None:
+        self.kind, self.key_pair, self.word1, self.word2 = kind, 0, 0, 0
+
+    def encode(self) -> bytes:
+        return (bytes([self.layer]) + self.tree.to_bytes(8, "big") + bytes([self.kind])
+                + self.key_pair.to_bytes(4, "big") + self.word1.to_bytes(4, "big")
+                + self.word2.to_bytes(4, "big"))
+
+
+def _slh_base_2b(data: bytes, bits: int, count: int) -> list[int]:
+    out, index, held, total = [], 0, 0, 0
+    for _ in range(count):
+        while held < bits:
+            total, index, held = (total << 8) | data[index], index + 1, held + 8
+        held -= bits
+        out.append((total >> held) & ((1 << bits) - 1))
+    return out
+
+
+class _SlhKey:
+    def __init__(self, sk_seed: bytes, sk_prf: bytes, pk_seed: bytes) -> None:
+        self.sk_seed, self.sk_prf, self.pk_seed = sk_seed, sk_prf, pk_seed
+        self._seeded = hashlib.sha256(pk_seed + bytes(64 - _SLH_N))
+        self.pk_root = self._xmss_node(0, _SLH_HP, _SlhAddress(_SLH_D - 1))
+
+    def _hash(self, address: _SlhAddress, data: bytes) -> bytes:
+        h = self._seeded.copy()
+        h.update(address.encode() + data)
+        return h.digest()[:_SLH_N]
+
+    def _wots_digits(self, message: bytes) -> list[int]:
+        digits = _slh_base_2b(message, 4, 32)
+        checksum = sum(_SLH_W - 1 - d for d in digits) << 4
+        return digits + _slh_base_2b(checksum.to_bytes(2, "big"), 4, 3)
+
+    def _wots(self, address: _SlhAddress, steps: Callable[[int], int]) -> list[bytes]:
+        """Each WOTS+ chain from its secret value, steps(i) steps up."""
+        secret_address = address.typed(_SLH_WOTS_PRF)
+        out = []
+        for i in range(_SLH_LEN):
+            secret_address.word1 = address.word1 = i
+            value = self._hash(secret_address, self.sk_seed)
+            for j in range(steps(i)):
+                address.word2 = j
+                value = self._hash(address, value)
+            out.append(value)
+        return out
+
+    def _xmss_node(self, i: int, z: int, address: _SlhAddress) -> bytes:
+        if z == 0:
+            address.set_type(_SLH_WOTS_HASH)
+            address.key_pair = i
+            return self._hash(address.typed(_SLH_WOTS_PK), b"".join(self._wots(address, lambda _: _SLH_W - 1)))
+        left = self._xmss_node(2 * i, z - 1, address)
+        right = self._xmss_node(2 * i + 1, z - 1, address)
+        address.set_type(_SLH_TREE)
+        address.word1, address.word2 = z, i
+        return self._hash(address, left + right)
+
+    def _xmss_sign(self, message: bytes, leaf: int, address: _SlhAddress) -> tuple[bytes, bytes]:
+        """The XMSS signature of message at leaf, and the tree's root."""
+        auth = [self._xmss_node((leaf >> j) ^ 1, j, address) for j in range(_SLH_HP)]
+        address.set_type(_SLH_WOTS_HASH)
+        address.key_pair = leaf
+        digits = self._wots_digits(message)
+        signature = b"".join(self._wots(address, lambda i: digits[i])) + b"".join(auth)
+        node = self._xmss_node(leaf, 0, address)
+        address.set_type(_SLH_TREE)
+        for j in range(_SLH_HP):
+            address.word1, address.word2 = j + 1, leaf >> (j + 1)
+            node = self._hash(address, auth[j] + node if (leaf >> j) & 1 else node + auth[j])
+        return signature, node
+
+    def _fors_leaf(self, address: _SlhAddress, index: int) -> bytes:
+        secret_address = address.typed(_SLH_FORS_PRF)
+        secret_address.word2 = index
+        return self._hash(secret_address, self.sk_seed)
+
+    def _fors_node(self, i: int, z: int, address: _SlhAddress) -> bytes:
+        if z == 0:
+            secret = self._fors_leaf(address, i)
+            address.word1, address.word2 = 0, i
+            return self._hash(address, secret)
+        left = self._fors_node(2 * i, z - 1, address)
+        right = self._fors_node(2 * i + 1, z - 1, address)
+        address.word1, address.word2 = z, i
+        return self._hash(address, left + right)
+
+    def sign(self, message: bytes, context: bytes, hedge: bytes) -> bytes:
+        """slh_sign (FIPS 205 Algorithm 22) over message with context, hedged with hedge."""
+        mprime = bytes([0, len(context)]) + context + message
+        r = hmac.new(self.sk_prf, hedge + mprime, hashlib.sha256).digest()[:_SLH_N]
+        inner = hashlib.sha256(r + self.pk_seed + self.pk_root + mprime).digest()
+        digest = hashlib.sha256(r + self.pk_seed + inner + bytes(4)).digest()[:30]
+        tree = int.from_bytes(digest[21:28], "big") & ((1 << (_SLH_H - _SLH_HP)) - 1)
+        leaf = int.from_bytes(digest[28:30], "big") & ((1 << _SLH_HP) - 1)
+        address = _SlhAddress(0, tree)
+        address.set_type(_SLH_FORS_TREE)
+        address.key_pair = leaf
+        fors, roots = [], []
+        for i, index in enumerate(_slh_base_2b(digest[:21], _SLH_A, _SLH_K)):
+            fors.append(self._fors_leaf(address, (i << _SLH_A) + index))
+            auth = [self._fors_node((i << (_SLH_A - j)) + ((index >> j) ^ 1), j, address) for j in range(_SLH_A)]
+            fors.extend(auth)
+            node = self._fors_node((i << _SLH_A) + index, 0, address)
+            for j in range(_SLH_A):
+                address.word1, address.word2 = j + 1, ((i << _SLH_A) + index) >> (j + 1)
+                node = self._hash(address, auth[j] + node if (index >> j) & 1 else node + auth[j])
+            roots.append(node)
+        root = self._hash(address.typed(_SLH_FORS_ROOTS), b"".join(roots))
+        out = [r, *fors]
+        for layer in range(_SLH_D):
+            signature, root = self._xmss_sign(root, leaf, _SlhAddress(layer, tree))
+            out.append(signature)
+            leaf, tree = tree & ((1 << _SLH_HP) - 1), tree >> _SLH_HP
+        return b"".join(out)
+
+
+class TestOnlyMinisigner2:
+    """minisign 2.0.0's SLH-DSA formats (src/core/nk_sig.h) over the TEST-ONLY key."""
+
+    _key: _SlhKey | None = None
+    _signatures: dict[tuple[bytes, str], bytes] = {}
+
+    def __init__(self) -> None:
+        label = TEST_ONLY_PQ_SIGNER_LABEL
+        seed = hashlib.sha256(label + b"|seed").digest() + hashlib.sha256(label + b"|seed2").digest()[:16]
+        # minisign calls these 8 bytes the key ID; they are public.
+        self.signer_id = hashlib.sha256(label + b"|id").digest()[:8]
+        if TestOnlyMinisigner2._key is None:
+            TestOnlyMinisigner2._key = _SlhKey(seed[:16], seed[16:32], seed[32:])
+        self._slh = TestOnlyMinisigner2._key
+
+    def public_line(self) -> str:
+        import base64
+        return base64.b64encode(b"SL" + self.signer_id + self._slh.pk_seed + self._slh.pk_root).decode("ascii")
+
+    def public_file(self) -> bytes:
+        number = int.from_bytes(self.signer_id, "little")
+        return f"untrusted comment: minisign2 public key {number:016X}\n{self.public_line()}\n".encode("ascii")
+
+    def minisig2(self, data: bytes, comment_text: str) -> bytes:
+        """What `minisign -S -t comment_text` (2.0.0) writes with an SLH-DSA key: SHA-256
+        of the file and the trusted comment signed under the context "minisign". A fixed
+        TEST-ONLY hedge stands in for minisign's 16 random bytes."""
+        import base64
+        cached = TestOnlyMinisigner2._signatures.get((data, comment_text))
+        if cached is None:
+            message = hashlib.sha256(data).digest() + comment_text.encode("utf-8")
+            signature = self._slh.sign(message, b"minisign", b"TEST-ONLY hedge!")
+            line = base64.b64encode(b"SL" + self.signer_id + signature).decode("ascii")
+            cached = (f"untrusted comment: signature from minisign2 secret key\n{line}\n"
+                      f"trusted comment: {comment_text}\n").encode("utf-8")
+            TestOnlyMinisigner2._signatures[(data, comment_text)] = cached
+        return cached
+
+
 def write_update_fixture(
     folder: Path, version: str = UPDATE_NEWER_VERSION, *, wrong_checksum: bool = False,
     missing_file: bool = False, signed: bool = True, bad_signature: bool = False,
-    player_key: bool = True,
+    player_key: bool = True, signed_pq: bool = True, bad_signature_pq: bool = False,
+    player_key_pq: bool = True,
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
     the Releases API, then each asset by its file name. The ZIP has the release
-    ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt). The checksum file
-    is signed with the TEST-ONLY signer (unless signed is False; bad_signature
-    signs other bytes), and update_signing_key.pub gives the regression player
-    that signer's public key (unless player_key is False: a build with no key)."""
+    ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt), with fixed dates so
+    one release's files are the same bytes in every run. The checksum file is signed
+    both ways with the TEST-ONLY signers: a .minisig (unless signed is False;
+    bad_signature signs other bytes) and a post-quantum .minisig2 (unless signed or
+    signed_pq is False; bad_signature_pq signs other bytes). update_signing_key.pub
+    and update_signing_key_pq.pub give the regression player those signers' public
+    keys (unless player_key is False: a build with no keys; player_key_pq False
+    leaves out the second, which the player treats the same way)."""
     import io
     import zipfile
 
@@ -1734,21 +1923,28 @@ def write_update_fixture(
     sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {path}\n" for path, data in listed.items())
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as package:
-        for path, data in files.items():
-            package.writestr(path, data)
-        package.writestr("SHA256SUMS.txt", sums)
+        for path, data in [*files.items(), ("SHA256SUMS.txt", sums.encode("ascii"))]:
+            package.writestr(zipfile.ZipInfo(path, date_time=(2026, 11, 4, 12, 0, 0)), data)
     data = archive.getvalue()
     (folder / name).write_bytes(data)
     digest = "0" * 64 if wrong_checksum else hashlib.sha256(data).hexdigest()
     checksum = f"{digest}  {name}".encode("ascii") + b"\r\n"
     (folder / f"{name}.sha256").write_bytes(checksum)
     signer = TestOnlyMinisigner()
+    signer_pq = TestOnlyMinisigner2()
     if player_key:
         (folder / "update_signing_key.pub").write_bytes(signer.public_file())
-    signature = signer.minisig(checksum + (b"tampered" if bad_signature else b""),
-                               f"nakagawa-recomp {version} windows-x64 zip checksum")
+        if player_key_pq:
+            (folder / "update_signing_key_pq.pub").write_bytes(signer_pq.public_file())
+    comment = f"nakagawa-recomp {version} windows-x64 zip checksum"
+    signature = signer.minisig(checksum + (b"tampered" if bad_signature else b""), comment)
     if signed:
         (folder / f"{name}.sha256.minisig").write_bytes(signature)
+    signed_pq = signed and signed_pq
+    signature_pq = b""
+    if signed_pq:
+        signature_pq = signer_pq.minisig2(checksum + (b"tampered" if bad_signature_pq else b""), comment)
+        (folder / f"{name}.sha256.minisig2").write_bytes(signature_pq)
     tag = f"v{version}"
     release = {
         "tag_name": tag,
@@ -1768,6 +1964,10 @@ def write_update_fixture(
         release["assets"].append(  # type: ignore[union-attr]
             {"name": f"{name}.sha256.minisig", "size": len(signature), "state": "uploaded",
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig"})
+    if signed_pq:
+        release["assets"].append(  # type: ignore[union-attr]
+            {"name": f"{name}.sha256.minisig2", "size": len(signature_pq), "state": "uploaded",
+             "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig2"})
     (folder / "releases.json").write_text(json.dumps([release]), encoding="utf-8")
 
 
@@ -6835,8 +7035,9 @@ class NativePlayerUiTests(unittest.TestCase):
             requests[1:],
             [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
              UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
+             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2",
              UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip"],
-            "the checksum file and its signature first, then the ZIP, each once")
+            "the checksum file and its two signatures first, then the ZIP, each once")
         installed = steps[-1]
         # The player writes its own separator, not the one of the Python running this test
         # (MSYS2's python has os.sep "/" on Windows), so compare the path's last components.
@@ -7014,27 +7215,33 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
 
     def test_update_download_with_a_bad_signature_is_refused(self) -> None:
-        """Owner request (v0.0.2): the checksum is trusted only under a valid signature
-        from the player's key; a bad one stops before the ZIP is asked for."""
+        """Owner request (v0.0.2): the checksum is trusted only under valid signatures
+        from the player's keys; a bad one, classic or post-quantum (#3949), stops before
+        the ZIP is asked for."""
         if sys.platform != "win32":
             self.skipTest("the update download runs on Windows only")
-        _, steps, requests = self.update_run(
-            "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
-            {"bad_signature": True})
-        self.assertEqual(steps[-1]["update"], "failed", steps)
-        self.assertEqual(steps[-1]["error"], "UPDATE_SIGNATURE_INVALID")
-        self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
-        self.assertEqual(
-            requests[1:],
-            [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig"],
-            "the ZIP is never requested")
+        for fixture in ({"bad_signature": True}, {"bad_signature_pq": True}):
+            with self.subTest(fixture=fixture):
+                _, steps, requests = self.update_run(
+                    "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
+                    fixture)
+                self.assertEqual(steps[-1]["update"], "failed", steps)
+                self.assertEqual(steps[-1]["error"], "UPDATE_SIGNATURE_INVALID")
+                self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
+                self.assertEqual(
+                    requests[1:],
+                    [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2"],
+                    "the ZIP is never requested")
 
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
-        """A build with no update-signing key, or a release with no signature, still
-        shows the newer version, but Download is not offered: Enter opens the release
-        page, and nothing past the release list is requested."""
-        for fixture in ({"player_key": False}, {"signed": False}):
+        """A build without both update-signing keys, or a release without both
+        signatures (a classic-only .minisig included, #3949), still shows the newer
+        version, but Download is not offered: Enter opens the release page, and nothing
+        past the release list is requested."""
+        for fixture in ({"player_key": False}, {"player_key_pq": False}, {"signed": False},
+                        {"signed_pq": False}):
             with self.subTest(fixture=fixture):
                 run, steps, requests = self.update_run(
                     "updates", self.UPDATE_TO_DOWNLOAD + ("WAIT_MS=500",), fixture)
@@ -10664,7 +10871,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     # File names and download fields the update check formats, never shown as words.
     UPDATE_CHECK_FILE_NAMES = frozenset({
-        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.partial"',
+        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.minisig2"',
+        '"%s.partial"',
         '"%.*s%cSTART HERE.txt"', '"%.*s%cunins000.exe"', '"%s\\\\SHA256SUMS.txt"', '"SHA256SUMS.txt"',
         '"%s\\\\tar.exe"', '"%s\\\\bin\\\\nakagawa_player.exe"', '"bin\\\\nakagawa_player.exe"',
         '"nakagawa-update"', '"github.com"',
