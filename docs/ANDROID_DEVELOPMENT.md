@@ -61,6 +61,13 @@ repository's top-level CMake project and links each bundled title with `nk_add_t
 merges `android/app/src/debug/AndroidManifest.xml`, which lets `adb shell am start` open `TitleActivity` for
 device tests; a release build keeps that activity private.
 
+The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
+number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
+refuses an update with a lower one, so the code follows the version's order: `(MAJOR*100 + MINOR)*100 + PATCH`,
+times 1000, plus 0 for `X.Y.Z-dev`, N for `X.Y.Z-rc.N` and 999 for the release, so `0.0.4` is 4999, `0.1.0-dev`
+100000 and `0.1.0` 100999. A version of any other form stops the build with the version it read. A release
+freeze changes only the header.
+
 1. Build the launcher-only APK once, for the SDL3 library the demo packages link against, and
    take that library out of it:
 

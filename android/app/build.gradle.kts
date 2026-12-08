@@ -152,6 +152,45 @@ val nativeTargets: List<String> =
 val nativeTitleEntries: String = titles.joinToString(";") {
     "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}"
 }
+// The app's version is the player's: NK_PLAYER_VERSION in src/player/ui/player_ui_nk.h, the
+// number the About page shows and the Windows executables carry (tools/make_app_icon.py reads it
+// there too). Android shows versionName in Settings > Apps; it compares versionCode, and refuses
+// an update whose code is lower than the installed one's, so the code follows the version's
+// order: (MAJOR*100 + MINOR)*100 + PATCH, times 1000, plus 0 for X.Y.Z-dev, N for X.Y.Z-rc.N
+// and 999 for the release X.Y.Z. So 0.0.4 is 4999, 0.1.0-dev is 100000, 0.1.0-rc.1 is 100001,
+// and 0.1.0 is 100999. Any other form of version stops the build here, with the version it read.
+val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")
+val playerVersion: String = Regex("(?m)^#define\\s+NK_PLAYER_VERSION\\s+\"([^\"]+)\"")
+    .find(playerVersionHeader.readText())?.groupValues?.get(1)
+    ?: throw IllegalArgumentException("$playerVersionHeader defines no NK_PLAYER_VERSION")
+
+/** The versionCode of a player version (above), or a refusal naming the version. */
+fun androidVersionCode(version: String): Int {
+    val parts = Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(dev|rc\\.([1-9][0-9]*)))?")
+        .matchEntire(version)?.groupValues
+        ?: throw IllegalArgumentException(
+            "NK_PLAYER_VERSION '$version' is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N; android/app/build.gradle.kts " +
+                "has no versionCode for it")
+    val (major, minor, patch) = parts.subList(1, 4).map { it.toLong() }
+    require(major <= 209 && minor <= 99 && patch <= 99) {
+        "NK_PLAYER_VERSION '$version' is past the versionCode scheme's range (MAJOR 209, MINOR and PATCH 99)"
+    }
+    val stage = when {
+        parts[4].isEmpty() -> 999L
+        parts[4] == "dev" -> 0L
+        else -> parts[5].toLong().also {
+            require(it <= 998) { "NK_PLAYER_VERSION '$version': a release candidate number above 998" }
+        }
+    }
+    return (((major * 100 + minor) * 100 + patch) * 1000 + stage).toInt()
+}
+
+// The scheme orders the project's versions as the update check does (tests/native/test_update_check.c).
+listOf("0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0", "0.1.1-dev", "0.2.0-dev", "1.0.0")
+    .map { androidVersionCode(it) }.zipWithNext().forEach { (older, newer) ->
+        check(older < newer) { "the versionCode scheme does not increase from $older to $newer" }
+    }
+
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
     require(File(dir, "toolchain-manifest.json").isFile) {
@@ -234,8 +273,8 @@ android {
         // scoped storage. 32-bit ABIs are out of scope (#360).
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.0.4"
+        versionCode = androidVersionCode(playerVersion)
+        versionName = playerVersion
         ndk {
             abiFilters += abis
         }

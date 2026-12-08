@@ -37,6 +37,7 @@ from typing import Any
 import unittest
 from unittest import mock
 import sys
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
@@ -882,6 +883,107 @@ class AndroidAppContractTests(unittest.TestCase):
         for entry in ("/android/local.properties", "/android/.gradle/", "/android/app/.cxx/",
                       "/android/.idea/", "/android/app/build/"):
             self.assertIn(entry, ignore.splitlines())
+
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+def _android_version_code(version: str) -> int:
+    """The versionCode android/app/build.gradle.kts gives a player version: (MAJOR*100 + MINOR)*100
+    + PATCH, times 1000, plus 0 for -dev, N for -rc.N and 999 for the release."""
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(dev|rc\.([1-9][0-9]*)))?", version)
+    if match is None:
+        raise ValueError(f"{version!r} is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N")
+    major, minor, patch = (int(part) for part in match.group(1, 2, 3))
+    if major > 209 or minor > 99 or patch > 99:
+        raise ValueError(f"{version!r} is past the scheme's range")
+    stage = 999 if match.group(4) is None else 0 if match.group(4) == "dev" else int(match.group(5))
+    if match.group(5) is not None and stage > 998:
+        raise ValueError(f"{version!r}: a release candidate number above 998")
+    return ((major * 100 + minor) * 100 + patch) * 1000 + stage
+
+
+class AndroidDeviceMetadataTests(unittest.TestCase):
+    """What a device, its launcher, Settings and the package installer read from the APK (the
+    device-metadata audit): the version, the game category and the application's description.
+
+    A device run showed versionName change from 0.1.0-dev to 0.0.4 with versionCode 1 both times:
+    both were typed into the Gradle file at each release freeze, apart from the player's version."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    MANIFEST = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+    STRINGS = ANDROID / "app" / "src" / "main" / "res" / "values" / "strings.xml"
+
+    def _application(self) -> Any:
+        application = ET.parse(self.MANIFEST).getroot().find("application")
+        self.assertIsNotNone(application)
+        return application
+
+    def _strings(self) -> dict[str, str]:
+        return {node.attrib["name"]: node.text or "" for node in ET.parse(self.STRINGS).getroot().iter("string")}
+
+    def test_the_app_version_is_the_players(self) -> None:
+        gradle = self.GRADLE.read_text(encoding="utf-8")
+        self.assertIn('File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
+        self.assertIn("NK_PLAYER_VERSION", gradle)
+        self.assertRegex(gradle, r"(?m)^\s*versionName = playerVersion$")
+        self.assertRegex(gradle, r"(?m)^\s*versionCode = androidVersionCode\(playerVersion\)$")
+        # No other assignment anywhere, a build type's or a flavour's, puts a typed number back.
+        self.assertEqual(len(re.findall(r"\bversionName\s*=", gradle)), 1)
+        self.assertEqual(len(re.findall(r"\bversionCode\s*=", gradle)), 1)
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        version = re.search(r'(?m)^#define\s+NK_PLAYER_VERSION\s+"([^"]+)"', header)
+        assert version is not None
+        # The player's version has a code: a freeze to a form the scheme lacks fails here first.
+        self.assertGreater(_android_version_code(version.group(1)), 1)
+
+    def test_version_codes_increase_in_release_order(self) -> None:
+        """Android refuses an update with a lower versionCode, so the code must follow the order
+        the update check gives the project's versions (tests/native/test_update_check.c)."""
+        ordered = ["0.0.1", "0.0.2-dev", "0.0.2-rc.1", "0.0.2", "0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1",
+                   "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0", "0.1.1-dev", "0.1.1", "0.2.0-dev", "0.10.0", "1.0.0",
+                   "209.99.99"]
+        codes = [_android_version_code(v) for v in ordered]
+        self.assertEqual(codes, sorted(set(codes)))
+        self.assertLessEqual(codes[-1], 2_100_000_000)  # the highest versionCode Google Play takes
+        for refused in ("0.1", "0.1.0-preview.1", "0.1.0+build.7", "v0.1.0", "0.100.0", "0.1.0-rc.0",
+                        "210.0.0", "0.1.0-rc.999"):
+            with self.assertRaises(ValueError, msg=refused):
+                _android_version_code(refused)
+        # The examples the Gradle file gives are the codes this scheme gives.
+        gradle = self.GRADLE.read_text(encoding="utf-8")
+        examples = re.findall(r"(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?) (?:is )?(\d{4,})\b", gradle)
+        self.assertGreaterEqual(len(examples), 4, examples)
+        for version, code in examples:
+            self.assertEqual(_android_version_code(version), int(code), version)
+
+    def test_the_app_is_declared_a_game(self) -> None:
+        """appCategory="game" is the flag the system reads (isGame is the older one): it groups the
+        app with games, and it keeps TitleActivity's landscape on a large screen, where Android 16
+        and later ignore the orientation of an app that targets API 36 or later."""
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}appCategory"), "game")
+        self.assertEqual(application.get(f"{ANDROID_NS}isGame"), "true")
+        gradle = self.GRADLE.read_text(encoding="utf-8")
+        target = re.search(r"(?m)^\s*targetSdk = (\d+)$", gradle)
+        assert target is not None
+        self.assertGreaterEqual(int(target.group(1)), 36)  # the reason the flag is needed
+
+    def test_the_application_says_what_it_is(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}label"), "@string/app_name")
+        self.assertEqual(application.get(f"{ANDROID_NS}description"), "@string/app_description")
+        strings = self._strings()
+        description = strings.get("app_description", "")
+        for fact in ("PSP games you own", "no game data", "Experimental on Android"):
+            self.assertIn(fact, description)
+        for name, text in strings.items():
+            self.assertNotRegex(text, r"(?i)\b(sony|playstation)\b", name)
+
+    def test_uninstall_offers_to_keep_the_users_data_and_nothing_is_backed_up(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}hasFragileUserData"), "true")
+        self.assertEqual(application.get(f"{ANDROID_NS}allowBackup"), "false")
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
