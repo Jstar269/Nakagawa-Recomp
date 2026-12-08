@@ -756,7 +756,9 @@ static int partition_high_block_overlaps(uint32_t base, uint32_t end) {
 }
 
 /* `align` is a power of two of at least 0x100: the block's low address is rounded down to it
- * (HighAligned, PSP-KERNEL-PARTITION-001); 0x100 places it as every other High block. */
+ * (HighAligned, PSP-KERNEL-PARTITION-001); 0x100 places it as every other High block. A free block
+ * that holds the size only unaligned is passed over for the next lower one: inferred, not measured
+ * (the measurement had one free range). */
 static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t *base_out) {
     if (!base_out || size == 0u || (size & 0xFFu) != 0u || align < 0x100u ||
         (align & (align - 1u)) != 0u)
@@ -849,11 +851,14 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
     return uid;
 }
 
-/* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two), at least
- * the 256 bytes of every Low block, that holds the size rounded up to 256 bytes. Measured by
- * PSP-KERNEL-PARTITION-001: alignment 0x10000 with the lowest free address 0x0a0ef000 gives
- * 0x0a0f0000, and a later Low block takes the gap left below it. The block is reserved at that
- * address (sr_alloc_block_at), which returns a gap skipped above the bump pointer to the free list. */
+/* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two) that holds
+ * the size rounded up to 256 bytes. Measured by PSP-KERNEL-PARTITION-001: alignment 0x10000 with
+ * the lowest free address 0x0a0ef000 gives 0x0a0f0000, and a later Low block takes the gap left
+ * below it. Inferred, not measured: an alignment under 0x100 still places the block on 256 bytes,
+ * as every Low block (the PSP's lowest free address was 4 KiB aligned, so its 0x10 to 0x1000 rows
+ * do not tell); and with fragmented free memory the first free block in address order that holds
+ * the aligned block is taken. The block is reserved at that address (sr_alloc_block_at), which
+ * returns a gap skipped above the bump pointer to the free list. */
 uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align) {
     user_partition_init();
     if (size == 0u || size > 0xFFFFFF00u || align == 0u || (align & (align - 1u)) != 0u)

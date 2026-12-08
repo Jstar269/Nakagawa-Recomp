@@ -146,7 +146,11 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
  *                   (the 5th argument).
  *   4 HighAligned -> alloc_block_high_aligned: (top - size) rounded down to the alignment.
  *   For 3 and 4 an alignment of 0 or one that is not a power of two (measured: 0, 3, 0x60) is
- *   ILLEGAL_ALIGNMENT_SIZE (0x800200E4), and 0x1000000 is accepted.
+ *   ILLEGAL_ALIGNMENT_SIZE (0x800200E4), and 0x1000000 is accepted (measured; where the PSP
+ *   places that block was not recorded, so the rules above placing it are inferred).
+ *   Inferred, not measured: LowAligned's 256-byte minimum for an alignment under 0x100, and which
+ *   free range either aligned type takes when free memory is fragmented (alloc_block_low_aligned,
+ *   sched_partition_alloc_high_aligned).
  * Partitions (pspautotests tests/sysmem/partition.expected at f573fe8c, recorded on a PSP): 2,
  * 5 and 6 allocate; 1, 3 and 4 answer ILLEGAL_PARTITION (0x800200D6) and every other number
  * ILLEGAL_ARGUMENT (0x800200D2), and a type past 4 ILLEGAL_MEMBLOCKTYPE. Partition 5 is the

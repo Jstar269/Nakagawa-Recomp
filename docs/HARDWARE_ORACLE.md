@@ -1651,6 +1651,16 @@ One console is one data point; see §11. Nothing here closes issue #70
   the alignment of types 3 and 4, accepting any; it now follows the rules above, and
   `tests/native/hle_thread_selftest.c` (`test_psp_measured_partition_place_20261208`) replays them relative to its
   own partition's top and lowest free address.
+
+  Three rules the runtime follows are inferred, not measured, and this run is no evidence for them:
+  - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
+    lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
+  - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
+    block, and HighAligned passes over a free range that holds the block only unaligned for the next lower one.
+    The run had one free range.
+  - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
+
+  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
