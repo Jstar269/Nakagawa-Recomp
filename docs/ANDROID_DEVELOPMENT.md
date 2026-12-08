@@ -629,7 +629,9 @@ holding the import lock can refuse another disc import until its call returns or
   uses.
 - **Store texts and images.** `fastlane/metadata/android/en-US/` is the layout F-Droid and
   fastlane read: `title.txt`, `short_description.txt` (80 characters at most),
-  `full_description.txt` (4000), one `changelogs/<versionCode>.txt` per release (500), and
+  `full_description.txt` (4000), one `changelogs/<versionCode>.txt` per release (500;
+  `changelogs/100999.txt` is 0.1.0's, the versionCode the release scheme of
+  [#4017](https://github.com/Jstar269/Nakagawa-Recomp/issues/4017) gives it), and
   `images/icon.png` (512 px, drawn by `tools/make_app_icon.py` as the Windows icon is) and
   `images/featureGraphic.png` (1024 x 500, the mark and the wordmark of
   `docs/images/brand/og-card-2.png`).
