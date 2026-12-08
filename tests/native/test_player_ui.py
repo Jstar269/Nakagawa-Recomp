@@ -5265,14 +5265,15 @@ class NativePlayerUiTests(unittest.TestCase):
         stdout = str(run["stdout"])
         self.assert_next_ui_active(stdout)
         idle = self.frames_after(stdout, "[PLAYER_UI_TEST] wait_ms=4000 started")
-        presented = [int(frame["ticks_ms"]) for frame in idle if frame["presented"] == "1"]
+        presented = [frame for frame in idle if frame["presented"] == "1"]
+        # The library's package check runs again now and then on a worker; its result is an
+        # event, which presents (test_every_event_presents_its_frame).
+        lines = stdout.splitlines()
+        start = lines.index("[PLAYER_UI_TEST] wait_ms=4000 started")
+        checks = sum(line.startswith("[PLAYER_UI_TEST] package_check ") for line in lines[start:])
         self.assertGreaterEqual(len(idle), 40, stdout)
-        self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1, stdout)
+        self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1 + checks, stdout)
         self.assertGreaterEqual(len(presented), 4000 // heartbeat_ms - 1, stdout)
-        # One present a heartbeat. A frame's ticks_ms is read after it is drawn, not when its
-        # present was decided, so two of them may stand a little under a heartbeat apart.
-        for earlier, later in zip(presented, presented[1:]):
-            self.assertGreaterEqual(later - earlier, heartbeat_ms - 50, stdout)
         # Nothing changed, so every frame shows the same picture, drawn or not.
         self.assertEqual(len({frame["pixels"] for frame in idle}), 1, stdout)
 
