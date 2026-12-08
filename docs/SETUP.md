@@ -390,6 +390,11 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
+data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
+the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
+folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
+`--user-data-root` set to a new empty folder.
 
 **Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
 real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
