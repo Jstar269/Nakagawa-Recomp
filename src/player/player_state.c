@@ -9173,8 +9173,13 @@ static bool player_saves_stamp_after(const char *stamp, char out[16]) {
             }
         }
     }
-    if (year > 9999) return false;
-    snprintf(out, 16u, "%04d%02d%02d-%02d%02d%02d", year, month, day, hour, minute, second);
+    /* Formatted wide first (-Wformat-truncation cannot see the ranges); past year 9999 the stamp
+       is longer than 15 characters, so no name is left. */
+    char text[72];
+    int written = snprintf(text, sizeof(text), "%04d%02d%02d-%02d%02d%02d", year, month, day, hour,
+                           minute, second);
+    if (written != 15) return false;
+    memcpy(out, text, 16u);
     return true;
 }
 
