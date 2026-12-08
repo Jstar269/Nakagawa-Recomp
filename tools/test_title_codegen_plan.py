@@ -780,7 +780,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                                       return_value={"key": "synthetic"}) as cache_metadata, \
                     mock.patch.object(package_cache, "validate_package_cache",
                                       return_value=(True, "ok")), \
-                    mock.patch("package_notices.generate_package_notices"):
+                    mock.patch("package_notices.generate_package_notices") as notices:
                 # Without the library the build stops by name before Make runs.
                 with mock.patch.dict(os.environ, {"ANDROID_SDL3_LIBDIR": str(root)}), \
                         self.assertRaises(title_codegen_plan.PackageRouteError) as missing:
@@ -800,6 +800,16 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     target="android",
                 )
             self.assertEqual(package["executable"]["path"], "libsynthetic.so")
+            # #3957 hosted Android run: the notices treat the linked title library as the
+            # project's output, which the real notice step then accepts without a third-party record.
+            self.assertEqual(notices.call_args.kwargs["project_outputs"], ("libsynthetic.so",))
+            import package_notices
+            notice_kwargs = {key: value for key, value in notices.call_args.kwargs.items() if key != "repo_root"}
+            result = package_notices.generate_package_notices(
+                output_dir, repo_root=title_codegen_plan.ROOT, toolchain_root=output_dir / "no-toolchain",
+                **notice_kwargs)
+            self.assertEqual([(c["binary"], c["disposition"]) for c in result["components"] if c.get("binary")],
+                             [("libsynthetic.so", "project_output")])
             self.assertTrue((output_dir / "libsynthetic.so").is_file())
             self.assertEqual(cache_metadata.call_args.args[1], cache_options)
             # Every package reader (package_cache.validate_package_cache, the player's

@@ -444,9 +444,26 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
+Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
+since the last automatic backup. On the shared Memory Stick these are only this game's saves,
+the ones **Back up** on that page takes, so another game's saves never start or fill one.
+**Settings > Game > Auto save backups** keeps five versions per game by
+default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
+automatic backups. Only **Before play**
+backups count toward this limit. To recover an older version, open the game's **Saves** page,
+find the backup in the list and choose **Restore**. If a backup fails, the game still starts
+and the Library shows a notice. A developer launch using a different Memory Stick folder
+uses its own saves and skips the automatic backup. If that folder holds files and automatic
+backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
+
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
+data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
+the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
+folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
+`--user-data-root` set to a new empty folder.
 
 **Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
 real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that

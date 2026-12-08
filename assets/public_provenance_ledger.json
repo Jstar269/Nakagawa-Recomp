@@ -16785,6 +16785,18 @@
       }
     },
     {
+      "path": "third_party/licenses/freetype/FTL-VER-2-13-2.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-freetype-ftl-sdl-ttf-vendored-20261208",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "FTL",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
       "path": "third_party/licenses/freetype/bdf-README.txt",
       "classification": "upstream_derived",
       "evidence": {
@@ -16877,6 +16889,30 @@
         "evidence_tier": "S",
         "upstream": "documented upstream family",
         "license": "libpng-2.0",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "third_party/licenses/plutosvg/plutosvg-LICENSE.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-plutosvg-sdl-ttf-vendored-20261208",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "MIT",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "third_party/licenses/plutovg/plutovg-LICENSE.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-plutovg-sdl-ttf-vendored-20261208",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "MIT",
         "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
       }
     },
