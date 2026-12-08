@@ -18156,6 +18156,7 @@ extern void sr_hle_test_set_host_capacity(const uint32_t info[5]);
 extern void sr_hle_test_fail_host_query(int fails);
 extern int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                                    uint64_t *free_clusters);
+static long hle_test_host_file_size(const char *path);
 static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) {
     static const char dir[] = HLE_BUILD_ROOT "/hle_det_memstick";
     static const char sub[] = HLE_BUILD_ROOT "/hle_det_memstick/PSP";
@@ -18188,28 +18189,53 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
 
     /* A host volume whose free space cannot be read gives no guessed figure: the capacity query
      * and a growing write both answer a host I/O error, after one named stderr line each; a
-     * write that grows nothing needs no figure. Under the clock the host is never asked.
+     * write that grows nothing needs no figure. Under the clock the host is never asked. The
+     * guest's own sceIoWrite that grows a file gets 0x80010005 and no host byte is written.
      * MUTANT: the failure branch keeps the card's figure instead of answering the error -- the
      *   capacity query succeeds and the first check fails.
-     * MUTANT: the failure branch drops its stderr line -- the note check fails. */
+     * MUTANT: the failure branch drops its stderr line -- the note check fails.
+     * MUTANT: io_memstick_write_admitted answers 0 (admitted) when the figure cannot be read --
+     *   the guest write returns 1 and the host file holds the byte. */
     {
         static const char note[] = "HLE: the host volume of the Memory Stick folder could not be "
                                    "queried for its free space; answering a host I/O error";
-        char log[1024];
+        static const char grow_guest[] = "ms0:/HOSTQ.BIN";
+        enum { GROW_PATH = 0x09010000u, GROW_BYTE = 0x09020000u };
+        char log[1024], grow_host[512];
         FILE *capture = NULL;
         int saved_fd = -1;
         uint64_t need = 0, avail = 0;
-        uint32_t got[5];
+        uint32_t got[5], io_rc = 0u;
+        CpuState io_cpu;
         log[0] = '\0';
+        fd_host_path(grow_host, sizeof grow_host, grow_guest);
+        remove(grow_host);
         sr_hle_test_fail_host_query(1);
         const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
         const int cap_ok = io_memstick_capacity(got);
         const int grow = io_memstick_card_admits(0u, 1u, &need, &avail);
         const int same = io_memstick_card_admits(1u, 1u, &need, &avail);
+        fd_set_path(&io_cpu, GROW_PATH, grow_guest);
+        const uint32_t io_fd = sr_hle_test_io_open(&io_cpu);
+        if (io_fd < 64u) {
+            MEM_W8(GROW_BYTE, 0x5au);
+            fd_set_write(&io_cpu, io_fd, GROW_BYTE, 1u);
+            io_rc = sr_hle_test_io_write(&io_cpu);
+            memset(&io_cpu, 0, sizeof io_cpu);
+            io_cpu.r[4] = io_fd;
+            (void)sr_hle_test_io_close(&io_cpu);
+        }
         if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
         expect(!cap_ok, "a failed host free-space query fails the capacity query (no guessed figure)");
         expect(grow < 0, "and a growing write gets the host I/O answer, not a card-only admission");
         expect(same == 1, "a write that grows nothing needs no free-space figure");
+        expect(io_fd < 64u, "the host-query case opens a file on the Memory Stick");
+        expect(io_rc == 0x80010005u,
+               "a guest sceIoWrite that grows a file answers 0x80010005 when the host free space "
+               "cannot be read");
+        expect(hle_test_host_file_size(grow_host) == 0,
+               "and that refused write leaves no host byte");
+        remove(grow_host);
         const char *first = capturing ? strstr(log, note) : NULL;
         expect(first != NULL && strstr(first + 1, note) != NULL,
                "each refused answer names the failed host query on stderr");
@@ -20610,6 +20636,22 @@ static void test_savedata_save_respects_the_card(void) {
                hle_test_host_file_size(fill) == (long)sizeof(fill_bytes),
            "no staged byte is left behind and the other file is untouched");
     expect(remove(fill) == 0, "the test removes the filling file");
+    /* A SAVE whose new files cannot be measured against the host volume (its free space cannot
+     * be read) creates none of them: it fails as a host I/O error, not as a full card.
+     * MUTANT: sd_write_new ignores the failed figure (fits < 0) -- the SAVE answers 0 and the
+     *   save directory appears. */
+    {
+        const int saved_det_clock = s_det_clock;
+        s_det_clock = 0;
+        sr_hle_test_fail_host_query(1);
+        const uint32_t unmeasured = sdt_full_save("NEWSAVE");
+        sr_hle_test_fail_host_query(0);
+        s_det_clock = saved_det_clock;
+        expect(unmeasured == 0x80110385u,
+               "a SAVE whose host free space cannot be read answers the SAVE access error, not "
+               "the full-volume one");
+        expect(!nk_platform_dir_exists(slot), "and creates no save file or directory");
+    }
     expect(sdt_full_save("NEWSAVE") == 0u && sdt_all(slot, 2),
            "the same SAVE fits the emptied card");
     sr_hle_test_set_host_capacity(NULL);
