@@ -165,7 +165,8 @@ typedef enum {
     PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS, /* the title page's font note: Get fonts from my PSP,
                                              which opens Settings > PSP fonts and looks for a PSP */
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
-    PLAYER_UI_ACTION_OPEN_LOVE_ALL      /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE  /* the start card's Cancel while the saves move (#2744) */
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -397,6 +398,14 @@ typedef struct {
        size; the title page holds the full text. Last so positional fixtures retain their
        existing fields. */
     const char *render_notice;
+    /* While this title's start moves the old save folders to the shared Memory Stick (#2744):
+       the start card shows the saves copied of all and offers Cancel, which stops after the
+       save being copied (saves_move_cancelling once asked). Last, so positional fixture lists
+       stay valid. */
+    bool saves_move_active;
+    bool saves_move_cancelling;
+    unsigned long saves_move_done;
+    unsigned long saves_move_total;
 } PlayerUiTitle;
 
 typedef struct {
@@ -1659,8 +1668,12 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_NONE = 0,
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
-    PLAYER_UI_SAVES_ASK_BRING_IN    /* Bring in the older player's save? */
+    PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
 } PlayerUiSavesAsk;
+
+/* On a READY shared stick the card lists the game's saves there, a few at a time. */
+#define PLAYER_UI_SAVES_UNIT_CAP 4u
 
 typedef struct {
     const char *title;
@@ -1679,6 +1692,16 @@ typedef struct {
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
+    const char *const *units;   /* on a READY shared stick, the game's saves there, one line
+                                   each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
+    size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t units_more;          /* the game's saves there not listed */
+    const char *units_note;     /* how many saves there belong to no game, or NULL */
+    const char *const *kept;    /* the game's kept copies from the first move, relative to the
+                                   saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
+    size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t kept_more;           /* the game's kept copies not listed */
+    const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
     const char *blocked;        /* why the saves can't change now, or NULL */

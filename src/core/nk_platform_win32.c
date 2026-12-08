@@ -1067,6 +1067,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     memset(lock, 0, sizeof(*lock));
     lock->fd = -1;
     WCHAR wpath[32768];
+    lock->failure = NK_FILE_LOCK_IO;
     if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
@@ -1094,19 +1095,27 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 UnlockFileEx(handle, 0, 1, 0, &at_zero);
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
-                if (GetTickCount64() - start >= timeout_ms) return false;
+                /* Another holder deleted the file while this one waited: the lock was in use
+                   for the whole wait, not a file that cannot be locked. */
+                if (GetTickCount64() - start >= timeout_ms) {
+                    lock->failure = NK_FILE_LOCK_HELD;
+                    return false;
+                }
                 continue;
             }
             break;
         }
-        if (GetLastError() != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
             CloseHandle(handle);
+            if (error == ERROR_LOCK_VIOLATION) lock->failure = NK_FILE_LOCK_HELD;
             return false;
         }
         Sleep(50);
     }
     lock->native_handle = handle;
     lock->held = true;
+    lock->failure = NK_FILE_LOCK_OK;
     return true;
 }
 
@@ -1118,6 +1127,11 @@ void nk_platform_file_lock_release(NkFileLock *lock) {
     CloseHandle((HANDLE)lock->native_handle);
     lock->native_handle = NULL;
     lock->held = false;
+}
+
+/* Nothing inherits the handle here: dropping it releases the lock. */
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    nk_platform_file_lock_release(lock);
 }
 
 /* FNV-1a over the name as Windows compares paths: ASCII case folded, '/' read as '\\', and
@@ -1350,7 +1364,7 @@ static bool resolve_windows_path(NkPathType type, char *out_path,
         default:             subdir = "data"; break;
     }
 
-    int written = snprintf(out_path, max_len, "%s\\Nakagawa\\%s", base, subdir);
+    int written = snprintf(out_path, max_len, "%s\\" NK_APP_DATA_FOLDER "\\%s", base, subdir);
     return written > 0 && (size_t)written < max_len;
 }
 
@@ -1396,7 +1410,7 @@ bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len) {
     if (!out_path || max_len == 0) return false;
     char profile[32768];
     if (!env_get_utf8(L"USERPROFILE", profile, sizeof(profile))) return false;
-    int written = snprintf(out_path, max_len, "%s\\Nakagawa\\data", profile);
+    int written = snprintf(out_path, max_len, "%s\\" NK_APP_DATA_FOLDER "\\data", profile);
     return written > 0 && (size_t)written < max_len;
 }
 
@@ -1636,6 +1650,22 @@ bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPrior
     if (priority_class == 0) return false;
     *out = priority_class == BELOW_NORMAL_PRIORITY_CLASS || priority_class == IDLE_PRIORITY_CLASS
         ? NK_PROCESS_PRIORITY_LOW : NK_PROCESS_PRIORITY_NORMAL;
+    return true;
+}
+
+/* The launcher's LockFileEx handle holds the stick; the child runs in its kill-on-close job, so
+   a launcher that ends takes the game and the lock with it. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
+}
+
+/* The game dies with the launcher's job, and the lock with the launcher (nk_platform.h). */
+bool nk_platform_title_holds_launch_lock(void) {
     return true;
 }
 

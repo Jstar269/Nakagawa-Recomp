@@ -215,7 +215,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`.
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Every game's saves are on one shared Memory
+  Stick in the `saves` folder, as on a PSP: [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
 - **If you used an earlier Linux or macOS build.** While any of its folders exists, Nakagawa keeps
   using it, even an empty one: on Linux `~/.local/share/nakagawa-recomp` (or
   `$XDG_DATA_HOME/nakagawa-recomp`), its `saves` folder, and `~/.config/nakagawa-recomp` (or
@@ -304,6 +305,62 @@ Two known limits:
   the earlier layout and the `Nakagawa` folder goes unused, until you move the earlier folders away
   with the steps above. The library screen names both folders while this lasts.
 
+### Your saves: the shared Memory Stick
+
+A built game starts on one Memory Stick that every game shares, as on a PSP: `saves/Memory Stick`
+in the data folder ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The `saves`
+folder holds:
+
+| In `saves/` | What it is |
+| --- | --- |
+| `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds every game's saves |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.3. Nakagawa copies from them once and never changes or deletes them, so an older player still reads them |
+| `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
+| `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
+| `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
+
+**One game at a time.** A game holds the stick while it runs. Starting another game, from this or
+another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
+that is running: close it, then start the other. While a game runs, the Saves page does not change
+the stick either.
+
+**The first start moves your saves.** The first time a built game starts, Nakagawa copies the saves
+from the old per-game folders onto the shared stick before the game starts. The start screen shows
+"Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops
+after the save being copied and goes back to the library; the next start carries on from there,
+and so does the next start after a crash. The old folders are only read, and they stay your saves
+until the move finishes, so when one changed in between (an older player saved into it, say), the
+next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and moves
+the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). When the
+move finishes, the game starts, and from then on each game's Saves page works on its saves on the
+shared stick. When two old folders held different versions of one save, the library says once which
+copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
+
+**Start without these saves.** When old folders cannot be read, or change while the move is being
+planned or copied, the game does not start, and the card (`SAVES_NOT_MOVED`) names the folders.
+**Start without these saves** moves the rest and leaves those folders as they are. You can bring their saves
+in later with **Bring in** on the game's Saves page, which copies a save from the game's old folder
+and never overwrites one: when the stick already has a different version, the stick's stays and the
+old folder's goes to `Kept copies`.
+
+**Before you go back to an older player.** An older player (v0.0.3 or earlier) does not know the
+shared stick and reads only the per-game folders, which hold your saves as they were before the
+move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
+`saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
+you come back, **Bring in** offers what the older player saved since.
+
+**`SR_MEMSTICK` still wins.** A Memory Stick folder named with `SR_MEMSTICK` in the environment
+Nakagawa starts with is used as it is: no
+move, no lock and no shared stick, and a folder that cannot be written is refused rather than
+replaced by the shared stick.
+
+**Android keeps each game's own folder for now.** On Android the game runs in an app process of
+its own. The shared stick's lock stays in the launcher's process, which Android may end while
+the game is still playing. So that a Saves action or a second launcher never writes the stick
+under a running game, an Android launch keeps the game's own folder, `saves/<DISC_ID>`, as
+before. The log names this once with `SHARED_STICK_DEFERRED`. The shared stick comes to Android
+when the lock can be handed to the game's process.
+
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
@@ -383,7 +440,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | --- | --- | --- |
 | `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
-| `saves/` | each game's Memory Stick folder | **Remove from library** keeps it unless you tick the saves (it backs them up first); otherwise delete the folder by hand |
+| `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
@@ -702,6 +759,12 @@ For automated or pre-loaded runs that require installed game data:
   a real Memory Stick, an SD card or a network drive. Title-specific cached
   assets and save identities are private inputs; this public guide
   deliberately does not enumerate them.
+- `SR_SAVES_CLAIMS`, a launcher-owned path, names the game's saves claims
+  record (`<saves>/.nakagawa-claims/<DISC_ID>.json`, #2744). The runtime
+  writes into it, names only, the savedata game names of saves the game wrote
+  (never one it only read) and the `ms0:` files
+  outside `PSP/SAVEDATA` that the game creates. Unset or empty, nothing is
+  recorded.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified
   root, but write/create never creates under `fs/`.
