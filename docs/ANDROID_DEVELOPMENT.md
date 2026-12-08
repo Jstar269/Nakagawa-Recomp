@@ -47,6 +47,8 @@ below are the ones this was built and tested with.
 - A JDK 17 or later (Android Studio's bundled JBR works).
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`).
+- GNU Make and Python, which generate the project's replacement PSP fonts the APK carries
+  ([Storage](#storage)): the ones the desktop build uses ([`SETUP.md`](SETUP.md)).
 - For the showcase demos: PSPDEV, or prebuilt demo PRXs, as for the desktop showcase
   ([`SHOWCASE.md`](SHOWCASE.md)).
 
@@ -563,11 +565,22 @@ leave the folder, damaged headers and archives that end early.
 
 The player's data, settings, caches, logs and saves are in `Nakagawa/` in the app's private
 files folder (`NK_ANDROID_DATA_DIR`, set by the activities), the folder name every host uses. The files the APK bundles (`assets/`
-with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
+with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `font/` with the project's
+replacement PSP fonts, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
 unpacked into the files folder itself on the first start after an install or update, and it is
 the working directory: SDL resolves a relative path against that folder, so `SDL_GetBasePath()`
 (`./` on Android) finds them, and the launcher finds `demos/` there as the desktop player finds
 it beside its program.
+
+The project fonts are the 18 PGFs `make project-fonts` generates (`mk/housekeeping.mk`), each
+with its licence text (`<name>-OFL.txt`) and manifest (`<name>.json`), as the desktop player ships
+them ([`font/README.md`](../font/README.md)). The Gradle build runs that target itself
+(`generateProjectFonts`), so it needs GNU Make and the Python the repository uses: `mingw32-make`
+and `python` on Windows, `make` and `python3` elsewhere, or the programs `-Pnk.make=` and
+`-Pnk.python=` name. A title launch names `<files>/font` as `SR_FONTDIR` when its data folder holds
+no `font/` (`nk_launch_project_font_root`, #4012), a title started straight through
+`TitleActivity` gets the same folder, and the title page's font check reads it too, so a game the
+user has not imported their PSP's fonts for draws its text with these stand-ins.
 
 The unpack deletes each bundled folder before it copies the new one, and writes its stamp last,
 so an interrupted one is done again on the next start. It is not atomic: until then a demo
