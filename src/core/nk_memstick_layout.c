@@ -3316,13 +3316,14 @@ NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_roo
             return NK_MEMSTICK_LAYOUT_IO;
         }
         for (unsigned n = 1u; n < 100u && !folder[0]; ++n) {
-            char candidate[NK_MAX_PATH];
-            if (n == 1u) snprintf(candidate, sizeof(candidate), "set-aside-%s", stamp);
-            else snprintf(candidate, sizeof(candidate), "set-aside-%s-%u", stamp, n);
-            if (strlen(candidate) + 1u < SET_ASIDE_NAME_MAX &&
+            char candidate[SET_ASIDE_NAME_MAX];
+            int written = n == 1u
+                ? snprintf(candidate, sizeof(candidate), "set-aside-%s", stamp)
+                : snprintf(candidate, sizeof(candidate), "set-aside-%s-%u", stamp, n);
+            if (written > 0 && (size_t)written < sizeof(candidate) &&
                 layout_join(paths.migration, candidate, directory) &&
                 nk_platform_path_missing(directory))
-                snprintf(folder, sizeof(folder), "%s", candidate);
+                memcpy(folder, candidate, sizeof(candidate));
         }
         LayoutText text = {0};
         if (folder[0]) {

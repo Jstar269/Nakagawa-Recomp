@@ -18305,27 +18305,35 @@ typedef struct {
     char prefix[NK_MAX_PATH];
 } MemstickListing;
 
+/* snprintf that must fit: a listing never holds a cut path. */
+#define MEMSTICK_FIT(buffer, ...)                                                            \
+    do {                                                                                     \
+        int fit_n = snprintf((buffer), sizeof(buffer), __VA_ARGS__);                         \
+        assert(fit_n >= 0 && (size_t)fit_n < sizeof(buffer));                                \
+    } while (0)
+
 static bool memstick_listing_entry(const char *name, bool is_dir, void *ctx) {
     MemstickListing *listing = ctx;
     const char sep = nk_platform_path_separator();
     char saved_base[sizeof(listing->base)], saved_prefix[sizeof(listing->prefix)];
-    snprintf(saved_base, sizeof(saved_base), "%s", listing->base);
-    snprintf(saved_prefix, sizeof(saved_prefix), "%s", listing->prefix);
-    char path[sizeof(listing->base) + 128], relative[sizeof(listing->prefix) + 128];
-    snprintf(path, sizeof(path), "%s%c%s", saved_base, sep, name);
-    snprintf(relative, sizeof(relative), "%s%s%s", saved_prefix, saved_prefix[0] ? "/" : "", name);
+    MEMSTICK_FIT(saved_base, "%s", listing->base);
+    MEMSTICK_FIT(saved_prefix, "%s", listing->prefix);
+    char path[sizeof(listing->base)], relative[sizeof(listing->prefix)];
+    MEMSTICK_FIT(path, "%s%c%s", saved_base, sep, name);
+    MEMSTICK_FIT(relative, "%s%s%s", saved_prefix, saved_prefix[0] ? "/" : "", name);
     if (is_dir) {
-        snprintf(listing->base, sizeof(listing->base), "%s", path);
-        snprintf(listing->prefix, sizeof(listing->prefix), "%s", relative);
+        MEMSTICK_FIT(listing->base, "%s", path);
+        MEMSTICK_FIT(listing->prefix, "%s", relative);
         assert(nk_platform_list_dir(path, memstick_listing_entry, listing));
-        snprintf(listing->base, sizeof(listing->base), "%s", saved_base);
-        snprintf(listing->prefix, sizeof(listing->prefix), "%s", saved_prefix);
+        MEMSTICK_FIT(listing->base, "%s", saved_base);
+        MEMSTICK_FIT(listing->prefix, "%s", saved_prefix);
         return true;
     }
     assert(listing->count < sizeof(listing->lines) / sizeof(listing->lines[0]));
     char sha[65];
     fixture_sha_file(path, sha);
-    snprintf(listing->lines[listing->count++], sizeof(listing->lines[0]), "%s\t%s", relative, sha);
+    MEMSTICK_FIT(listing->lines[listing->count], "%s\t%s", relative, sha);
+    ++listing->count;
     return true;
 }
 
