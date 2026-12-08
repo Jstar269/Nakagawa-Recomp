@@ -5,13 +5,16 @@ Failing-before evidence (spec section 11, PR 3): on the base tree generated
 imports call sr_syscall directly, there is no per-domain LLE selection, no
 domain_mode.h/.c, no --lle-import-seam flag, no import_stub_text helper, and
 the Makefile has no domain-mode-selftest target. Every LLE test below fails
-there and passes here; the HLE-default tests pin the behavior that must not
-move (default generated stubs stay byte-identical so the production-smoke,
-hle-thread, sched, dispatch, and cosim gates pass unchanged).
+there and passes here; the HLE-default tests pin the default direct-syscall
+stub path (no import seam) so the production-smoke, hle-thread, sched,
+dispatch, and cosim gates pass unchanged.
 """
 
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -30,18 +33,20 @@ MAKEFILE = read_makefile(ROOT)
 
 
 class DefaultStubsUnchangedTests(unittest.TestCase):
-    """Default-profile codegen still emits the historical sr_syscall stub."""
+    """Default-profile codegen emits the direct sr_syscall stub (no import seam)."""
 
-    LEGACY_STUB = (
+    DEFAULT_STUB = (
         "void f_00001000(CpuState *s) {  /* import: ThreadManForUser nid 0x27a6b7cd */\n"
+        "    sr_begin(s, 0x00001000u, MEM_R32(0x00001000u)); sr_end(s, 0u, 0);\n"
+        "    sr_begin(s, 0x00001004u, MEM_R32(0x00001004u));\n"
         "    sr_syscall(s, 0x27a6b7cdu);\n"
         "    sr_end(s, 0u, 0);\n}"
     )
 
-    def test_helper_default_is_byte_identical_to_legacy_stub(self):
+    def test_helper_default_emits_direct_syscall_stub(self):
         self.assertEqual(
             codegen.import_stub_text(0x1000, "ThreadManForUser", 0x27A6B7CD),
-            self.LEGACY_STUB,
+            self.DEFAULT_STUB,
         )
 
     def test_seam_is_off_by_default(self):
@@ -280,6 +285,129 @@ class MakefileWiringTests(unittest.TestCase):
         offenders = [name for name, constants in harnesses.items()
                      if not _names_source(constants, "domain_mode.c")]
         self.assertEqual(offenders, [])
+
+class ImportStubTraceTests(unittest.TestCase):
+    """Import stubs begin and end trace steps for both of their guest words."""
+
+    def test_default_and_seam_stubs_emit_sr_begin_for_both_stub_words(self):
+        for seam in (False, True):
+            with self.subTest(lle_import_seam=seam):
+                text = codegen.import_stub_text(
+                    0x1000, "ThreadManForUser", 0x27A6B7CD, lle_import_seam=seam)
+                first = "    sr_begin(s, 0x00001000u, MEM_R32(0x00001000u)); sr_end(s, 0u, 0);\n"
+                second = "    sr_begin(s, 0x00001004u, MEM_R32(0x00001004u));\n"
+                call = "sr_import_call(" if seam else "sr_syscall("
+                self.assertIn(first, text)
+                self.assertIn(second, text)
+                self.assertLess(text.index(first), text.index(second))
+                self.assertLess(text.index(second), text.index(call))
+
+    def test_relocatable_stub_uses_address_space_for_both_stub_words(self):
+        class RelocModel:
+            relocatable = True
+
+            def site(self, _address):
+                return None
+
+        previous = codegen.ADDRESS_SPACE
+        self.addCleanup(setattr, codegen, "ADDRESS_SPACE", previous)
+        codegen.ADDRESS_SPACE = codegen.AddressSpace(
+            base_symbol="sr_m0_base", prefix="m0", relocations=RelocModel())
+        text = codegen.import_stub_text(0x1000, "ThreadManForUser", 0x27A6B7CD)
+        self.assertIn(
+            "sr_begin(s, (sr_m0_base + 0x00001000u), MEM_R32((sr_m0_base + 0x00001000u))); sr_end(s, 0u, 0);",
+            text,
+        )
+        self.assertIn(
+            "sr_begin(s, (sr_m0_base + 0x00001004u), MEM_R32((sr_m0_base + 0x00001004u)));",
+            text,
+        )
+
+    def test_null_page_guard_reads_stub_words_with_sr_r32(self):
+        options = codegen.CodegenOptions(null_page_guard=True)
+        text = codegen.import_stub_text(
+            0x1000, "ThreadManForUser", 0x27A6B7CD, options=options)
+        self.assertIn("sr_begin(s, 0x00001000u, sr_r32(0x00001000u)); sr_end(s, 0u, 0);", text)
+        self.assertIn("sr_begin(s, 0x00001004u, sr_r32(0x00001004u));", text)
+        self.assertNotIn("MEM_R32", text)
+
+    def test_trace_attributes_import_syscall_to_stub_pc_and_traces_delay_slot_once(self):
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc not on PATH to build the import-stub trace harness")
+        stub_pc = 0x08802000
+        stub_c = codegen.import_stub_text(stub_pc, "ThreadManForUser", 0x27A6B7CD)
+        harness = f"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct CpuState {{
+    uint32_t r[32];
+    uint32_t flow_kind;
+}} CpuState;
+
+static uint32_t s_r[32];
+static uint32_t s_pc, s_op;
+
+static inline uint32_t MEM_R32(uint32_t addr) {{
+    if (addr == 0x{stub_pc:08x}u) return 0x03e00008u; /* jr ra */
+    if (addr == 0x{stub_pc + 4:08x}u) return 0x0008000cu; /* syscall 0x2000 */
+    return 0u;
+}}
+
+static void sr_begin(CpuState *s, uint32_t pc, uint32_t op) {{
+    memcpy(s_r, s->r, sizeof(s_r));
+    s_pc = pc;
+    s_op = op;
+}}
+
+static void sr_end(CpuState *s, uint32_t mem_addr, int mem_size) {{
+    (void)mem_addr;
+    (void)mem_size;
+    printf("pc=0x%08x op=0x%08x", s_pc, s_op);
+    for (int i = 1; i < 32; i++) {{
+        if (s_r[i] != s->r[i]) printf(" r%d=0x%08x", i, s->r[i]);
+    }}
+    putchar('\\n');
+}}
+
+static void sr_syscall(CpuState *s, uint32_t nid) {{
+    (void)nid;
+    s->r[2] = 0x00001234u;
+}}
+
+{stub_c}
+
+int main(void) {{
+    CpuState st;
+    memset(&st, 0, sizeof(st));
+    /* Caller jal + delay slot addiu a0, zero, 7, then the generated import stub. */
+    sr_begin(&st, 0x08801000u, 0x0e200800u); st.r[31] = 0x08801008u; sr_end(&st, 0u, 0);
+    sr_begin(&st, 0x08801004u, 0x24040007u); st.r[4] = 0x00000007u; sr_end(&st, 0u, 0);
+    f_{stub_pc:08x}(&st);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory(prefix="import_stub_trace_") as tmp:
+            src = Path(tmp) / "trace_test.c"
+            exe = Path(tmp) / "trace_test"
+            src.write_text(harness, encoding="ascii")
+            comp = subprocess.run(
+                [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.strip().splitlines()
+            self.assertEqual(lines, [
+                "pc=0x08801000 op=0x0e200800 r31=0x08801008",
+                "pc=0x08801004 op=0x24040007 r4=0x00000007",
+                "pc=0x08802000 op=0x03e00008",
+                "pc=0x08802004 op=0x0008000c r2=0x00001234",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()
