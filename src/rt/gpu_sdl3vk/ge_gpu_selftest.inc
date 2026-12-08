@@ -19678,9 +19678,10 @@ static int tif_slots_empty(void) {
 /* target-image-fail (#3783): a render target, then a depth surface, whose image's memory cannot be
  * allocated (injected) for three primitives each, then two textures the same. Each primitive goes
  * to ge.c, and the next one tries again; no Vulkan object is left in a slot; a primitive with
- * memory then makes the surface. Each surface's failure is said once, naming it, every other
- * image's failure is said at most once, and every failure is counted in the exit line. Failing
- * before: the failure was said at every try, naming no surface, and no count reached the line. */
+ * memory then makes the surface. Each surface's failure is said once, naming it, the textures'
+ * failure exactly once when no other image's failure was said before the case (none after, as an
+ * earlier case already said it), and every failure is counted in the exit line. Failing before:
+ * the failure was said at every try, naming no surface, and no count reached the line. */
 static int coherence_run_target_image_fail(void) {
     const char *name = "target-image-fail";
     enum { TRIES = 3, TEX_TRIES = 2 };
@@ -19692,6 +19693,7 @@ static int coherence_run_target_image_fail(void) {
     if (s_nbatch) (void)submit_pending();
     GeState saved = *s_ge;
     const long counted0 = tif_image_failed();
+    const unsigned want_any = s_image_failed_said_other ? 0u : 1u;   /* the first one is said */
     TifCapture cap;
     const int capturing = tif_capture_begin(&cap);
     int hook_c[TRIES], tried_c[TRIES], hook_d[TRIES], tried_d[TRIES], white[TEX_TRIES], tried_t[TEX_TRIES];
@@ -19760,11 +19762,12 @@ static int coherence_run_target_image_fail(void) {
                 tried_d[2], empty_d, made_d, white[0], white[1], tried_t[0], tried_t[1]);
         return 0;
     }
-    if (n_c != 1u || n_d != 1u || n_any > 1u || counted0 < 0 || counted - counted0 != want) {
+    if (n_c != 1u || n_d != 1u || n_any != want_any || counted0 < 0 || counted - counted0 != want) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %ld failed images: said naming the render target %u "
-                "times, the depth surface %u times (want 1, 1), unnamed %u times (want at most 1); the exit line's "
-                "count went from %ld to %ld (want %ld more)%s\n", name, want, n_c, n_d, n_any, counted0, counted,
-                want, n_any > 1u ? " -- every try said it again" : counted0 < 0 || counted < 0 ?
+                "times, the depth surface %u times (want 1, 1), unnamed %u times (want %u); the exit line's "
+                "count went from %ld to %ld (want %ld more)%s\n", name, want, n_c, n_d, n_any, want_any, counted0,
+                counted, want, n_any > 1u ? " -- every try said it again" : n_any < want_any ?
+                " -- the first texture failure was not said" : counted0 < 0 || counted < 0 ?
                 " -- the exit line counts no failed image" : "");
         return 0;
     }
