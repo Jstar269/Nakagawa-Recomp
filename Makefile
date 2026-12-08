@@ -442,11 +442,15 @@ LIBS       ?= -lSDL3 $(VULKAN_LIB_NAME) $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
 # adds nk_android_title.c, whose nk_android_title_main runs the runtime's main(), and the
 # exit wrappers there end the title's process the way a desktop child's exit does. Every
 # object a shared library links is position independent (GE_CFLAGS and RECOMP_FLAGS take
-# the same flag where they are defined).
+# the same flag where they are defined). Every object also hides its symbols, and -Bsymbolic
+# binds the library's own references, so the library exports only what is declared visible
+# (nk_android_title_main, JNI_OnLoad, the Java_* entry points) and a call between generated
+# bodies or a read of a runtime global goes through no PLT or GOT entry (#3968); CMake's
+# nk_add_title_runtime does the same.
 ifeq ($(NK_TARGET_OS),android)
-override CFLAGS += -fPIC
+override CFLAGS += -fPIC -fvisibility=hidden
 TITLE_OUTPUT = $(BUILD_DIR)/lib$(GAME_NAME).so
-TITLE_LINK_FLAGS := -shared -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=atexit
+TITLE_LINK_FLAGS := -shared -Wl,-Bsymbolic -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=atexit
 TITLE_ANDROID_OBJ = $(BUILD_DIR)/nk_android_title.o
 else
 TITLE_OUTPUT = $(BUILD_DIR)/$(GAME_NAME)$(EXE_EXT)
