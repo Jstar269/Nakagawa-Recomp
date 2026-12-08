@@ -2896,7 +2896,9 @@ def build_package(
         from package_notices import generate_package_notices
         # Notices live beside package.json (THIRD_PARTY_NOTICES/, RELINK.md); the local input
         # identity is package metadata and remains in the user's data root.
-        generate_package_notices(build_workspace, repo_root=ROOT)
+        # The linked title (an executable, or Android's lib<title>.so) is the build's own
+        # output, not a third-party library.
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")

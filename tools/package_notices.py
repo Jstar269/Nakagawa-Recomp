@@ -25,7 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any, NamedTuple
+from typing import Any, Collection, NamedTuple
 
 # Python's embeddable distribution, which the release ZIP bundles for BUILD PACKAGE, never puts the
 # script's own folder on sys.path (its ._pth file wins). tools/copy_build_assets.ps1 runs this script at
@@ -1101,8 +1101,15 @@ def generate_package_notices(
     repo_root: Path = ROOT,
     toolchain_root: Path | None = None,
     custom_license_map: dict[str, dict[str, Any]] | None = None,
+    project_outputs: Collection[str] = (),
 ) -> dict[str, Any]:
     """Generate THIRD_PARTY_NOTICES bundle, copy verbatim license texts, and enforce licensing gates.
+
+    ``project_outputs`` names the files in ``package_dir`` that the build itself linked from
+    the project's runtime and the title's generated code, such as the ``lib<title>.so`` an
+    Android package loads. Each is covered by ``native.project_output`` like the package's
+    executable, not by a third-party record. A name that is also a recorded third-party
+    runtime library is refused, so a caller cannot relabel one.
 
     Raises:
         PackageRouteError("PACKAGE_LICENSE_RECORD_MISSING", ...): if any bundled binary lacks a license.
@@ -1160,6 +1167,14 @@ def generate_package_notices(
     )
     h264_enabled = _h264_feature_enabled(repo_root, h264_object_glob, package_dir)
     runtime_dlls = known_runtime_dlls()
+    project_output_names = {name.lower() for name in project_outputs}
+    relabelled = sorted(name for name in project_outputs if name.lower() in runtime_dlls)
+    if relabelled:
+        raise PackageRouteError(
+            "PACKAGE_LICENSE_RECORD_MISSING",
+            f"PROJECT_OUTPUT_IS_THIRD_PARTY: {', '.join(relabelled)} named as the build's own output "
+            f"but recorded as a third-party runtime library in {COMPONENTS_IDENTITY}",
+        )
     for linked in inventory["native"].get("linked_components", []):
         if linked.get("id") == "ffmpeg-h264" and not h264_enabled:
             continue
@@ -1223,9 +1238,10 @@ def generate_package_notices(
         bin_name = binary.name
         bin_lower = bin_name.lower()
 
-        if _is_package_executable(binary):
-            # Recompiled executable: governed by the project license recorded for
-            # the package output, and by the LGPL relink obligations above.
+        if bin_lower in project_output_names or _is_package_executable(binary):
+            # Recompiled executable, or the library the build linked in its place (Android's
+            # lib<title>.so): governed by the project license recorded for the package
+            # output, and by the LGPL relink obligations above.
             runtime_record = inventory["native"].get("project_output")
             if runtime_record is None:
                 raise PackageRouteError(

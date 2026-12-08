@@ -1046,7 +1046,9 @@ class LinuxInstallTests(unittest.TestCase):
     def test_desktop_shortcut_starts_the_player_selected_on_the_command_line(self):
         dest = self.root / "custom install"
         player = self.root / "custom-player"
-        player.write_bytes(b"player")
+        # The Linux install stages the player's libraries and its runtime manifest (#306), which
+        # takes an ELF executable, so the player is the fixture's ELF under another name.
+        player.write_bytes(self.player.read_bytes())
         real_stage = stage_install.stage_install
 
         def stage_with_fixture(target, source, **kwargs):

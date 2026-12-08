@@ -1473,6 +1473,33 @@ class LinuxPackageNoticeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_RECORD_MISSING")
         self.assertIn("nkfixture", str(ctx.exception))
 
+    def test_the_title_library_the_build_links_is_the_project_output(self) -> None:
+        """#3957 hosted Android run: an Android package's lib<title>.so is linked by the build from the
+        project's runtime and the title's generated code, so it is the project's output, not a third-party
+        library; the build names it, and an unnamed shared object still needs its record."""
+        package = self.pkg_dir / "android"
+        package.mkdir()
+        title = package / "libshowcase-scene.so"
+        title.write_bytes(synthetic_elf(soname="libshowcase-scene.so", needed=("libSDL3.so", "libc.so")))
+        with self.assertRaisesRegex(PackageRouteError, r"bundled binary 'libshowcase-scene\.so' lacks a license"):
+            package_notices.generate_package_notices(package, repo_root=ROOT, toolchain_root=self.no_toolchain)
+        result = package_notices.generate_package_notices(
+            package, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libshowcase-scene.so",))
+        by_binary = {c["binary"]: c for c in result["components"] if c.get("binary")}
+        self.assertEqual(set(by_binary), {"libshowcase-scene.so"})
+        self.assertEqual(by_binary["libshowcase-scene.so"]["disposition"], "project_output")
+        self.assertTrue((package / "THIRD_PARTY_NOTICES" / by_binary["libshowcase-scene.so"]["license_file"]).is_file())
+        # Naming the build's output covers that file only; another unrecorded library still refuses.
+        (package / "libnkfixture.so.1").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        with self.assertRaisesRegex(PackageRouteError, r"bundled binary 'libnkfixture\.so\.1' lacks a license"):
+            package_notices.generate_package_notices(
+                package, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libshowcase-scene.so",))
+
+    def test_a_recorded_third_party_library_cannot_be_named_the_project_output(self) -> None:
+        with self.assertRaisesRegex(PackageRouteError, r"PROJECT_OUTPUT_IS_THIRD_PARTY: libSDL3\.so\.0 named"):
+            package_notices.generate_package_notices(
+                self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libSDL3.so.0",))
+
 
 if __name__ == "__main__":
     unittest.main()
