@@ -159,14 +159,30 @@ val nativeTitleEntries: String = titles.joinToString(";") {
 // order: (MAJOR*100 + MINOR)*100 + PATCH, times 1000, plus 0 for X.Y.Z-dev, N for X.Y.Z-rc.N
 // and 999 for the release X.Y.Z. So 0.0.4 is 4999, 0.1.0-dev is 100000, 0.1.0-rc.1 is 100001,
 // and 0.1.0 is 100999. Any other form of version stops the build here, with the version it read.
+// The header must define it once, as one string literal with at most a comment after it: C joins
+// adjacent literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev, and a reader that took the
+// first literal would give that dev build the release's versionCode. Any other form stops too.
 val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")
-val playerVersion: String = Regex("(?m)^#define\\s+NK_PLAYER_VERSION\\s+\"([^\"]+)\"")
-    .find(playerVersionHeader.readText())?.groupValues?.get(1)
-    ?: throw IllegalArgumentException("$playerVersionHeader defines no NK_PLAYER_VERSION")
+
+/** The version NK_PLAYER_VERSION's one definition in [header] spells, or a refusal saying why. */
+fun playerVersionFrom(header: String, source: String): String {
+    val definitions = Regex("""(?m)^[ \t]*#[ \t]*define[ \t]+NK_PLAYER_VERSION\b.*$""")
+        .findAll(header.replace("\r\n", "\n")).map { it.value }.toList()
+    require(definitions.size == 1) {
+        "$source defines NK_PLAYER_VERSION ${definitions.size} times; the Android build reads exactly one definition"
+    }
+    return Regex("""#define[ \t]+NK_PLAYER_VERSION[ \t]+"([^"\\]+)"[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?""")
+        .matchEntire(definitions[0])?.groupValues?.get(1)
+        ?: throw IllegalArgumentException(
+            "$source: '${definitions[0]}' is not #define NK_PLAYER_VERSION \"<version>\" with at most a comment " +
+                "after it; the Android build reads no other form")
+}
+
+val playerVersion: String = playerVersionFrom(playerVersionHeader.readText(), playerVersionHeader.path)
 
 /** The versionCode of a player version (above), or a refusal naming the version. */
 fun androidVersionCode(version: String): Int {
-    val parts = Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(dev|rc\\.([1-9][0-9]*)))?")
+    val parts = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(dev|rc\.([1-9][0-9]*)))?""")
         .matchEntire(version)?.groupValues
         ?: throw IllegalArgumentException(
             "NK_PLAYER_VERSION '$version' is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N; android/app/build.gradle.kts " +
@@ -185,10 +201,50 @@ fun androidVersionCode(version: String): Int {
     return (((major * 100 + minor) * 100 + patch) * 1000 + stage).toInt()
 }
 
-// The scheme orders the project's versions as the update check does (tests/native/test_update_check.c).
-listOf("0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0", "0.1.1-dev", "0.2.0-dev", "1.0.0")
+// Checked on every build, so a change to either reader or to the scheme fails here, not on a
+// device. The reader takes these headers, and the version each spells:
+mapOf(
+    "#define NK_PLAYER_VERSION \"0.1.0\"\n" to "0.1.0",
+    "/* the player */\r\n#define NK_PLAYER_VERSION \"0.1.0-dev\" /* the next release */\r\n" to "0.1.0-dev",
+    "#define NK_PLAYER_VERSION\t\"0.1.0-rc.2\"  // a candidate\n" to "0.1.0-rc.2",
+).forEach { (header, version) ->
+    check(playerVersionFrom(header, "a check") == version) { "the version reader does not read $version" }
+}
+// and refuses these: a second literal or a macro after the first, a continued line or comment, an
+// escape, a second definition, and none.
+listOf(
+    "#define NK_PLAYER_VERSION \"0.1.0\" \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" NK_SUFFIX\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" /* a */ \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" \\\n    \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" /* to be\n   continued */\n",
+    "#define NK_PLAYER_VERSION \"0.1\\x2e0\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\"\n#define NK_PLAYER_VERSION \"0.2.0\"\n",
+    "#define NK_PLAYER_VERSION_MAJOR 0\n",
+).forEach { header ->
+    check(runCatching { playerVersionFrom(header, "a check") }.isFailure) {
+        "the version reader takes a header it must refuse: $header"
+    }
+}
+// The scheme orders the project's versions as the update check does (tests/native/test_update_check.c),
+// edges included: a two-digit and the last release candidate come before their release, and the
+// last version the range allows comes last.
+listOf("0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998", "0.1.0",
+    "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99")
     .map { androidVersionCode(it) }.zipWithNext().forEach { (older, newer) ->
         check(older < newer) { "the versionCode scheme does not increase from $older to $newer" }
+    }
+// The codes the comment above names, and the largest, under Google Play's 2,100,000,000.
+mapOf("0.0.4" to 4999, "0.1.0-dev" to 100000, "0.1.0-rc.1" to 100001, "0.1.0-rc.998" to 100998,
+    "0.1.0" to 100999, "209.99.99" to 2099999999).forEach { (version, code) ->
+    check(androidVersionCode(version) == code) { "the versionCode of $version is not $code" }
+}
+// The versions the scheme refuses.
+listOf("0.1", "v0.1.0", "0.1.0-beta.1", "0.1.0+build.7", "0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0")
+    .forEach { version ->
+        check(runCatching { androidVersionCode(version) }.isFailure) {
+            "the versionCode scheme takes $version, which it must refuse"
+        }
     }
 
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile

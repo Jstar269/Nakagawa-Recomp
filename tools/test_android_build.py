@@ -888,21 +888,6 @@ class AndroidAppContractTests(unittest.TestCase):
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
-def _android_version_code(version: str) -> int:
-    """The versionCode android/app/build.gradle.kts gives a player version: (MAJOR*100 + MINOR)*100
-    + PATCH, times 1000, plus 0 for -dev, N for -rc.N and 999 for the release."""
-    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(dev|rc\.([1-9][0-9]*)))?", version)
-    if match is None:
-        raise ValueError(f"{version!r} is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N")
-    major, minor, patch = (int(part) for part in match.group(1, 2, 3))
-    if major > 209 or minor > 99 or patch > 99:
-        raise ValueError(f"{version!r} is past the scheme's range")
-    stage = 999 if match.group(4) is None else 0 if match.group(4) == "dev" else int(match.group(5))
-    if match.group(5) is not None and stage > 998:
-        raise ValueError(f"{version!r}: a release candidate number above 998")
-    return ((major * 100 + minor) * 100 + patch) * 1000 + stage
-
-
 class AndroidDeviceMetadataTests(unittest.TestCase):
     """What a device, its launcher, Settings and the package installer read from the APK (the
     device-metadata audit): the version, the game category and the application's description.
@@ -922,40 +907,129 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
     def _strings(self) -> dict[str, str]:
         return {node.attrib["name"]: node.text or "" for node in ET.parse(self.STRINGS).getroot().iter("string")}
 
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _kotlin_function(self, name: str) -> str:
+        match = re.search(rf"(?ms)^fun {name}\(.*?^\}}$", self._gradle())
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        return match.group(0)
+
+    @staticmethod
+    def _kotlin_strings(text: str) -> list[str]:
+        """The Kotlin string literals in text, their escapes read."""
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+        return [re.sub(r"\\(.)", lambda m: escapes[m.group(1)], literal)
+                for literal in re.findall(r'"((?:[^"\\]|\\.)*)"', text)]
+
+    def _gradle_version_reader(self, header: str) -> str:
+        """Gradle's playerVersionFrom, run with the two patterns the Gradle file itself holds (Kotlin
+        raw strings, the same syntax in Python's re), so a change to either pattern is what is tested
+        here, not a copy of it."""
+        function = self._kotlin_function("playerVersionFrom")
+        self.assertIn("require(definitions.size == 1)", function)
+        self.assertIn(".matchEntire(definitions[0])", function)
+        definitions_pattern, definition_pattern = re.findall(r'Regex\("""(.*?)"""\)', function)
+        definitions = [m.group(0) for m in re.finditer(definitions_pattern, header.replace("\r\n", "\n"))]
+        if len(definitions) != 1:
+            raise ValueError(f"{len(definitions)} definitions")
+        match = re.fullmatch(definition_pattern, definitions[0])
+        if match is None:
+            raise ValueError(f"{definitions[0]!r} is not one literal")
+        return match.group(1)
+
     def test_the_app_version_is_the_players(self) -> None:
-        gradle = self.GRADLE.read_text(encoding="utf-8")
-        self.assertIn('File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
-        self.assertIn("NK_PLAYER_VERSION", gradle)
+        gradle = self._gradle()
+        self.assertIn('val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
+        self.assertRegex(gradle, r"(?m)^val playerVersion: String = playerVersionFrom\(playerVersionHeader\.readText\(\), ")
         self.assertRegex(gradle, r"(?m)^\s*versionName = playerVersion$")
         self.assertRegex(gradle, r"(?m)^\s*versionCode = androidVersionCode\(playerVersion\)$")
         # No other assignment anywhere, a build type's or a flavour's, puts a typed number back.
         self.assertEqual(len(re.findall(r"\bversionName\s*=", gradle)), 1)
         self.assertEqual(len(re.findall(r"\bversionCode\s*=", gradle)), 1)
+        # The header as it stands reads, and its version is of a form the scheme has a code for.
         header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        version = re.search(r'(?m)^#define\s+NK_PLAYER_VERSION\s+"([^"]+)"', header)
-        assert version is not None
-        # The player's version has a code: a freeze to a form the scheme lacks fails here first.
-        self.assertGreater(_android_version_code(version.group(1)), 1)
+        version = self._gradle_version_reader(header)
+        self.assertIn(f'\n#define NK_PLAYER_VERSION "{version}"\n', header)
+        scheme = re.findall(r'Regex\("""(.*?)"""\)', self._kotlin_function("androidVersionCode"))
+        self.assertEqual(len(scheme), 1)
+        self.assertIsNotNone(re.fullmatch(scheme[0], version), version)
+
+    def test_the_version_reader_refuses_what_it_does_not_understand(self) -> None:
+        """C joins adjacent string literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev. A reader
+        that took the first literal gave that dev build the release's versionCode (review of #4019).
+        The expectations are written here by hand; the patterns are the Gradle file's."""
+        taken = {
+            '#define NK_PLAYER_VERSION "0.1.0"\n': "0.1.0",
+            '#define NK_PLAYER_VERSION "0.1.0-dev" /* the next release */\r\n': "0.1.0-dev",
+            '/* a */\n#define NK_PLAYER_VERSION\t"0.1.0-rc.2"  // a candidate\n': "0.1.0-rc.2",
+        }
+        for header, version in taken.items():
+            with self.subTest(header=header):
+                self.assertEqual(self._gradle_version_reader(header), version)
+        refused = [
+            '#define NK_PLAYER_VERSION "0.1.0" "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0""-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" NK_SUFFIX\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev" /* b */\n',
+            '#define NK_PLAYER_VERSION "0.1.0" \\\n    "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* to be\n   continued */\n',
+            '#define NK_PLAYER_VERSION "0.1\\x2e0"\n',
+            '#define NK_PLAYER_VERSION ("0.1.0")\n',
+            '#define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#  define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#define NK_PLAYER_VERSION_MAJOR 0\n',
+            "",
+        ]
+        for header in refused:
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+        # Gradle checks the same on every build: the two-literal form is among its refusals.
+        gradle = self._gradle()
+        check = re.search(r"(?s)\nlistOf\((.*?)\)\.forEach \{ header ->", gradle)
+        self.assertIsNotNone(check)
+        assert check is not None
+        gradle_refused = self._kotlin_strings(check.group(1))
+        self.assertIn('#define NK_PLAYER_VERSION "0.1.0" "-dev"\n', gradle_refused)
+        for header in gradle_refused:
+            with self.subTest(gradle_refuses=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
 
     def test_version_codes_increase_in_release_order(self) -> None:
         """Android refuses an update with a lower versionCode, so the code must follow the order
-        the update check gives the project's versions (tests/native/test_update_check.c)."""
-        ordered = ["0.0.1", "0.0.2-dev", "0.0.2-rc.1", "0.0.2", "0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1",
-                   "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0", "0.1.1-dev", "0.1.1", "0.2.0-dev", "0.10.0", "1.0.0",
-                   "209.99.99"]
-        codes = [_android_version_code(v) for v in ordered]
-        self.assertEqual(codes, sorted(set(codes)))
-        self.assertLessEqual(codes[-1], 2_100_000_000)  # the highest versionCode Google Play takes
-        for refused in ("0.1", "0.1.0-preview.1", "0.1.0+build.7", "v0.1.0", "0.100.0", "0.1.0-rc.0",
-                        "210.0.0", "0.1.0-rc.999"):
-            with self.assertRaises(ValueError, msg=refused):
-                _android_version_code(refused)
-        # The examples the Gradle file gives are the codes this scheme gives.
-        gradle = self.GRADLE.read_text(encoding="utf-8")
-        examples = re.findall(r"(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?) (?:is )?(\d{4,})\b", gradle)
-        self.assertGreaterEqual(len(examples), 4, examples)
-        for version, code in examples:
-            self.assertEqual(_android_version_code(version), int(code), version)
+        the update check gives the project's versions (tests/native/test_update_check.c). Gradle
+        checks its own formula on every build against the lists read here; the codes and the
+        order below are written by hand, not computed by a copy of the formula."""
+        gradle = self._gradle()
+        order = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.map \{ androidVersionCode\(it\) \}\.zipWithNext\(\)", gradle)
+        self.assertIsNotNone(order)
+        assert order is not None
+        # The edges a broken stage survives elsewhere: the release stage 999 made 998, or rc.N made
+        # N + 1, gives rc.998 the release's code; rc.10 sorts after rc.2 only by number.
+        self.assertEqual(self._kotlin_strings(order.group(1)),
+                         ["0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998",
+                          "0.1.0", "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99"])
+        codes = re.search(r"(?s)\nmapOf\(([^)]*)\)\.forEach \{ \(version, code\) ->", gradle)
+        self.assertIsNotNone(codes)
+        assert codes is not None
+        expected = {"0.0.4": 4999, "0.1.0-dev": 100000, "0.1.0-rc.1": 100001, "0.1.0-rc.998": 100998,
+                    "0.1.0": 100999, "209.99.99": 2_099_999_999}
+        self.assertEqual({v: int(c) for v, c in re.findall(r'"([^"]+)" to (\d+)', codes.group(1))}, expected)
+        self.assertLess(max(expected.values()), 2_100_000_000)  # the highest versionCode Google Play takes
+        refused = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.forEach \{ version ->", gradle)
+        self.assertIsNotNone(refused)
+        assert refused is not None
+        self.assertLessEqual({"0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0", "0.1.0-beta.1"},
+                             set(self._kotlin_strings(refused.group(1))))
+        # The examples the Gradle comment and the Android page give are those codes.
+        documentation = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        for text in (gradle, documentation):
+            examples = re.findall(r"`?(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?)`?\s+(?:is\s+)?(\d{4,})\b", text)
+            self.assertGreaterEqual(len(examples), 3, examples)
+            for version, code in examples:
+                self.assertEqual(expected[version], int(code), version)
 
     def test_the_app_is_declared_a_game(self) -> None:
         """appCategory="game" is the flag the system reads (isGame is the older one): it groups the
