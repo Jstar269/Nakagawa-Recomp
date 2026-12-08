@@ -225,6 +225,54 @@ folders from the PC's Nakagawa data folder to the app's external
 - `packages/<disc-id>/`, including the completion manifest and the modules it lists.
 - `title-input-identities/<disc-id>/`, including `title-input-identity.json`.
 
+#### Build the package on the PC (Experimental)
+
+A disc already in the PC player's library builds for the app with:
+
+```bash
+python tools/nk_cli.py build-package <disc-id> --target android --android-apk <Nakagawa APK>
+```
+
+The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
+the two folders above and nothing else: copy both into `files/package-import/`. The PC's own
+package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
+the export's cache entry, so building again for either is not a full rebuild.
+
+- **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
+  that APK's `libSDL3.so`, which the build checks is an AArch64 shared library and keeps in
+  `cache/android-sdl3/` by its SHA-256. A package built against one APK is for that APK.
+- **The compiler** is the Android NDK's Clang for `aarch64-linux-android29`. Nakagawa does not
+  download the NDK; install it with the Android SDK manager (under Google's terms). The build
+  takes the NDK `--android-ndk` names, else `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else NDK
+  `30.0.16248370`, the version the Gradle build pins, in the Android SDK (`ANDROID_HOME`,
+  `ANDROID_SDK_ROOT`, or the SDK manager's default folder). Another NDK version is used only
+  when named.
+- **SDL3's headers** come from the PC's build tools (the player's toolchain, or the
+  distribution's SDL3 development package). The build copies the `SDL3/` and `SDL3_ttf/`
+  header folders alone into `cache/android-sdl3/`, so the host's own C library headers never
+  shadow the NDK's.
+
+A missing piece stops the build by name: `ANDROID_NDK_MISSING`, `ANDROID_NDK_UNUSABLE`,
+`ANDROID_APK_REQUIRED`, `ANDROID_APK_UNUSABLE`, `ANDROID_APK_UNREADABLE` or
+`ANDROID_SDL3_HEADERS_MISSING`. An export is the stock package only: the app imports no enhanced
+or Ace package, so the build refuses `--enhancement-package`, `--experimental-60hz`,
+`--code-hook-package` and `--ace-cull` with `ANDROID_EXPORT_STOCK_ONLY`. The package carries none
+of the Windows runtime DLLs a PC package does. `CC`, `ANDROID_SDL3_INCLUDE` and
+`ANDROID_SDL3_LIBDIR` set in the environment (the developer route above) are used when the
+command names no NDK or APK.
+
+The route is Experimental and unmeasured on a device: a source-owned test title builds through
+it on Windows, and its library passes the same ELF, dependency and symbol check as the CI
+showcase libraries; no retail title has been played from an export on a phone yet. That check
+runs locally with the NDK installed as above and the APK named:
+
+```bash
+NK_ANDROID_EXPORT_APK=<Nakagawa APK> \
+python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
+```
+
+Without the APK or the NDK it reports `NOT_RUN` as a skip.
+
 For the default app ID on the primary Android user, a PC with USB debugging can run:
 
 ```bash
@@ -532,7 +580,7 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | Picking the user's own ISO through the system document picker (SAF) is not wired. |
-| Packages from a PC | A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
+| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); not yet measured with a retail title on a device. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
