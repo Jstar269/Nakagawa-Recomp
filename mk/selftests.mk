@@ -959,7 +959,7 @@ $(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui
 hle-dialog-render-selftest: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
 hle-dialog-render-selftest: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
 hle-dialog-render-selftest: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
-hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread-selftest-build
+hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
@@ -968,7 +968,12 @@ hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
-hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+# One link recipe for the plain HLE selftest and the dialog variant. The dialog
+# variant's link reads gui_dialog_render_selftest.o through HLE_THREAD_SELFTEST_EXTRA,
+# and a target-specific variable cannot add a prerequisite to a shared rule. On a clean
+# Windows tree that link ran before the object was built (#3753), so the dialog links
+# through a target of its own that names the object.
+define HLE_THREAD_SELFTEST_LINK
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
@@ -978,6 +983,19 @@ hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HE
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
+endef
+
+HLE_THREAD_SELFTEST_DEPS := $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+
+hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_DEPS)
+	$(HLE_THREAD_SELFTEST_LINK)
+
+# Its binary, flags and extra sources are inherited from hle-dialog-render-selftest above;
+# this target exists to give the link the object prerequisite that rule cannot add. It
+# keeps the shared prerequisites too: the link compiles title_config.c against the
+# generated header and reads ge.o and the H.264 objects.
+hle-dialog-render-selftest-build: $(HLE_THREAD_SELFTEST_DEPS) $(BUILD_DIR)/gui_dialog_render_selftest.o
+	$(HLE_THREAD_SELFTEST_LINK)
 
 hle-thread-selftest: hle-thread-selftest-build
 	$(BUILD_DIR)/hle_thread_selftest.exe
