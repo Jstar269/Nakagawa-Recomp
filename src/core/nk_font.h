@@ -238,6 +238,11 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
                            const char *const choose[NK_FONT_SLOT_COUNT],
                            NkFontImportResult *result, char *out_error, size_t error_len);
 
+/* Import just the named .pgf in folder, using the same classification and cache
+ * write as a folder import. The name must be a single file component. */
+bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
+                               NkFontImportResult *result, char *out_error, size_t error_len);
+
 /* Remove the imported font for each slot with remove[slot] set. Deletes only the cache's slot
  * files. A slot's manifest entry is dropped once its file is gone, deleted now or already
  * absent; a file that cannot be deleted keeps its entry, and the other named slots are still
@@ -246,6 +251,12 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
  * named file could not be deleted or the manifest could not be rewritten or removed; out_error
  * then names each file that stayed and the manifest problem, and gives the count of files that
  * were removed when there were any. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Observe the import with its manifest snapshot and transaction lock held. */
+void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx);
+/* Observe the selected staging path before it is opened for exclusive creation. */
+void nk_font_test_on_manifest_stage(void (*hook)(const char *, void *), void *ctx);
+#endif
 int nk_font_remove_imports(const char *user_data_root,
                            const bool remove[NK_FONT_SLOT_COUNT],
                            char *out_error, size_t error_len);

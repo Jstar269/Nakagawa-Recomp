@@ -28,9 +28,11 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import package_notices  # noqa: E402
 import stage_install  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+from test_package_notices import synthetic_elf  # noqa: E402
 
 
 def _windows_path(path: Path) -> str:
@@ -579,8 +581,64 @@ class AppIdentityTests(unittest.TestCase):
         self.assertGreaterEqual(value.count("."), 1)
 
 
+def _add_notice_sources(repo: Path) -> None:
+    """The licence texts and project notices the notice bundle reads from ``repo``, so a Linux install of the
+    fixture repository writes the same THIRD_PARTY_NOTICES as one of this checkout."""
+    native = package_notices.load_component_inventory()["native"]
+    records = [*native["dlls"].values(), *native.get("linked_components", []),
+               *native.get("host_resolved_components", []), native["project_output"]]
+    names = {entry["file"] for record in records for entry in record.get("license_texts", [])}
+    for relative in sorted(names | set(package_notices.PROJECT_NOTICE_FILES)):
+        destination = repo / relative
+        if destination.exists():
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(str(stage_install.ROOT / relative), str(destination))
+
+
+class LinuxLibrarySearchTests(unittest.TestCase):
+    def test_linux_search_follows_pkg_config_then_the_library_folders(self):
+        answers = {("pkg-config", "--variable=libdir", "sdl3"): "/opt/sdl/lib",
+                   ("pkg-config", "--variable=libdir", "sdl3-ttf"): "/opt/sdl/lib",
+                   ("gcc", "-print-multiarch"): "aarch64-linux-gnu"}
+        dirs = stage_runtime_dlls.default_linux_search_dirs(lambda command: answers.get(tuple(command), ""))
+        self.assertEqual([d.as_posix() for d in dirs],
+                         ["/opt/sdl/lib", "/usr/local/lib", "/usr/local/lib64", "/usr/lib/aarch64-linux-gnu",
+                          "/usr/lib64", "/usr/lib"])
+        dirs = stage_runtime_dlls.default_linux_search_dirs(lambda command: "")
+        self.assertEqual([d.as_posix() for d in dirs],
+                         ["/usr/local/lib", "/usr/local/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib64",
+                          "/usr/lib"])
+
+
+def _release_file(soname: str, release: str) -> str:
+    """The file an SDL3 or SDL3_ttf build installs for ``release`` (``3.4.22`` -> ``<soname>.4.22``)."""
+    _major, minor, micro = release.split(".")
+    return f"{soname}.{minor}.{micro}"
+
+
+def _sdl_revision(release: str) -> bytes:
+    """The ``SDL_GetRevision`` string an SDL3 build of ``release`` carries in its read-only data, as
+    NUL-terminated bytes (synthetic: never taken from a real SDL3 file)."""
+    return b"\0SDL-" + release.encode("ascii") + b"-0fixture\0"
+
+
+def _symlink_or_copy(target: Path, link: Path) -> bool:
+    """``link`` -> ``target`` as a symbolic link, or a copy where the host cannot make one; True for a link."""
+    try:
+        os.symlink(target.name, link)
+        return True
+    except (OSError, NotImplementedError):
+        shutil.copyfile(target, link)
+        return False
+
+
 class LinuxInstallTests(unittest.TestCase):
-    """The Linux branch, exercised on any host by patching the platform flag."""
+    """The Linux branch, exercised on any host by patching the platform flag.
+
+    The libraries are synthetic ELF files (no compiler) in a folder the stager is pointed at, so the host's
+    own SDL3 never feeds them.
+    """
 
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
@@ -588,16 +646,61 @@ class LinuxInstallTests(unittest.TestCase):
         self.root = Path(self._temp.name)
         self.repo = _fixture_repo(self.root)
         _add_player_assets(self.repo)
+        _add_notice_sources(self.repo)
         self.player = self.root / "nakagawa_player"
-        self.player.write_bytes(b"player")
+        self.player.write_bytes(synthetic_elf(needed=("libSDL3.so.0", "libm.so.6", "libc.so.6")))
+        # The library folder as an SDL3 install lays it out: the soname is a link to the versioned file,
+        # of the release each licence record describes.
+        self.libs = self.root / "lib"
+        self.libs.mkdir()
+        records = package_notices.known_runtime_dlls()
+        self.sdl3_release = records["libsdl3.so.0"]["version"]
+        self.sdl3_file = _release_file("libSDL3.so.0", self.sdl3_release)
+        self.ttf_file = _release_file("libSDL3_ttf.so.0", records["libsdl3_ttf.so.0"]["version"])
+        self.sdl3_bytes = self.sdl3_of(self.sdl3_release)
+        (self.libs / self.sdl3_file).write_bytes(self.sdl3_bytes)
+        self.sdl3_is_link = _symlink_or_copy(self.libs / self.sdl3_file, self.libs / "libSDL3.so.0")
+        self.write_ttf(("libSDL3.so.0", "libm.so.6", "libgcc_s.so.1", "libc.so.6"))
+        if not self.sdl3_is_link:
+            # A host that cannot make a link holds copies under the sonames; the file each would
+            # resolve to is the one fact it cannot show, so only that answer is supplied.
+            copies: dict[str, str] = {"libSDL3.so.0": self.sdl3_file, "libSDL3_ttf.so.0": self.ttf_file}
+            real_name = stage_runtime_dlls._linux_real_file_name
+
+            def resolved_name(path: Path) -> str:
+                path = Path(path)
+                name: str = copies[path.name] if path.parent == self.libs and path.name in copies else real_name(path)
+                return name
+
+            patcher = mock.patch.object(stage_runtime_dlls, "_linux_real_file_name", side_effect=resolved_name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         # A space in the data home exercises quoting of every path the entry holds.
         self.data = self.root / "xdg data"
+        environment = {key: value for key, value in os.environ.items() if key not in ("SDL3_SO", "SDL3_TTF_SO")}
+        environment["XDG_DATA_HOME"] = str(self.data)
         for patcher in (
             mock.patch.object(stage_install, "IS_WINDOWS", False),
-            mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.data)}),
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[self.libs]),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def sdl3_of(*releases: str) -> bytes:
+        """A synthetic libSDL3.so.0 whose content carries the revision string of each of ``releases``."""
+        data: bytes = synthetic_elf(soname="libSDL3.so.0", needed=("libm.so.6", "libc.so.6"))
+        return data + b"".join(_sdl_revision(release) for release in releases)
+
+    def write_ttf(self, needed: tuple[str, ...], soname: str = "libSDL3_ttf.so.0") -> bytes:
+        data: bytes = synthetic_elf(soname=soname, needed=needed)
+        (self.libs / self.ttf_file).write_bytes(data)
+        link = self.libs / "libSDL3_ttf.so.0"
+        if not link.is_symlink():
+            link.unlink(missing_ok=True)
+            _symlink_or_copy(self.libs / self.ttf_file, link)
+        return data
 
     def test_default_player_follows_the_host(self):
         self.assertEqual(stage_install.default_player_path(False).name, "nakagawa_player")
@@ -625,15 +728,284 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["integration"],
                          [str(first), str(second)])
 
-    def test_linux_stage_skips_the_pe_runtime(self):
+    def test_linux_stage_puts_the_sdl3_libraries_beside_the_player(self):
+        """#306: bin/ holds libSDL3.so.0 and libSDL3_ttf.so.0, which the player's $ORIGIN run path finds, as
+        regular files under their sonames, with their notices and a runtime manifest; the host's libraries stay
+        the host's."""
         dest = self.root / "install"
         record = stage_install.stage_install(dest, self.player, repo=self.repo)
-        self.assertEqual(record["runtime_stage"], "SKIPPED_NOT_PE")
-        self.assertFalse([name for name in record["runtime_files"] if name.lower().endswith(".dll")])
+        bin_dir = dest / "bin"
+        self.assertEqual(record["runtime_stage"], "STAGED")
         self.assertEqual(record["player"], "bin/nakagawa_player")
-        self.assertTrue((dest / "bin" / "nakagawa_player").is_file())
-        self.assertEqual(sorted(p.name for p in (dest / "bin").iterdir()), ["assets", "nakagawa_player"])
+        self.assertIn("libSDL3.so.0", record["runtime_files"])
+        self.assertIn("libSDL3_ttf.so.0", record["runtime_files"])
+        self.assertFalse([name for name in record["runtime_files"] if name.lower().endswith(".dll")])
+        for name in ("libSDL3.so.0", "libSDL3_ttf.so.0"):
+            with self.subTest(library=name):
+                self.assertTrue((bin_dir / name).is_file())
+                self.assertFalse((bin_dir / name).is_symlink())
+        # The soname link was followed: the staged file holds the versioned file's bytes. (A host that cannot
+        # make a link stages a copy, so the link case runs on Linux and on Windows with links enabled.)
+        self.assertEqual((self.libs / "libSDL3.so.0").is_symlink(), self.sdl3_is_link)
+        self.assertEqual((bin_dir / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+        for host in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"):
+            self.assertFalse((bin_dir / host).exists(), host)
+        self.assertEqual(
+            sorted(p.name for p in bin_dir.iterdir() if not p.name.startswith(("THIRD_PARTY_NOTICES", "assets"))),
+            ["CREDITS.md", "NOTICE.md", "RELINK.md", "SOURCE.txt", "libSDL3.so.0", "libSDL3_ttf.so.0",
+             "nakagawa_player", "runtime-manifest.json"])
+        manifest = stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        kinds = {entry["path"]: (entry["kind"], entry["imports"]) for entry in manifest["files"]}
+        self.assertEqual(kinds, {
+            "libSDL3.so.0": ("runtime-library", ["libc.so.6", "libm.so.6"]),
+            "libSDL3_ttf.so.0": ("runtime-library", ["libc.so.6", "libgcc_s.so.1", "libm.so.6", "libSDL3.so.0"]),
+            "nakagawa_player": ("executable", ["libc.so.6", "libm.so.6", "libSDL3.so.0"]),
+        })
+        self.assertEqual(manifest["host_libraries"], ["libc.so.6", "libgcc_s.so.1", "libm.so.6"])
+        index = json.loads((bin_dir / "THIRD_PARTY_NOTICES" / "index.json").read_text(encoding="utf-8"))
+        licensed = {component.get("binary") for component in index["components"]}
+        self.assertLessEqual({"nakagawa_player", "libSDL3.so.0", "libSDL3_ttf.so.0"}, licensed)
         self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
+
+    def test_linux_stage_takes_the_soname_overrides(self):
+        """SDL3_SO and SDL3_TTF_SO name the exact files (the SDL3_DLL pattern); each is staged under its soname."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / self.sdl3_file).write_bytes(self.sdl3_bytes)
+        ttf = synthetic_elf(soname="libSDL3_ttf.so.0", needed=("libSDL3.so.0", "libc.so.6"))
+        (elsewhere / self.ttf_file).write_bytes(ttf)
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(elsewhere / self.sdl3_file),
+                                          "SDL3_TTF_SO": str(elsewhere / self.ttf_file)}), \
+                mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[]):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        bin_dir = self.root / "install" / "bin"
+        self.assertEqual((bin_dir / "libSDL3_ttf.so.0").read_bytes(), ttf)
+        self.assertEqual((bin_dir / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+        self.assertFalse(list(bin_dir.glob("*.so.0.*")))
+
+    def test_linux_stage_fails_closed_on_a_library_that_resolves_to_no_file(self):
+        self.write_ttf(("libSDL3.so.0", "libnkfixture-absent.so.9", "libc.so.6"))
+        dest = self.root / "install"
+        with self.assertRaisesRegex(
+                stage_install.InstallError,
+                r"INSTALL_RUNTIME_STAGE_FAILED: RUNTIME_LIBRARY_UNRESOLVED: "
+                r"libnkfixture-absent\.so\.9 \(needed by libSDL3_ttf\.so\.0\)"):
+            stage_install.stage_install(dest, self.player, repo=self.repo)
+        self.assertFalse((dest / "bin").exists())
+
+    def test_linux_stage_refuses_a_library_with_no_licence_record(self):
+        (self.libs / "libnkfixture.so.1").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        self.write_ttf(("libSDL3.so.0", "libnkfixture.so.1"))
+        with self.assertRaisesRegex(
+                stage_install.InstallError,
+                r"RUNTIME_LIBRARY_LICENCE_RECORD_MISSING: libnkfixture\.so\.1 \(needed by libSDL3_ttf\.so\.0\)"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_linux_stage_refuses_a_file_whose_soname_is_not_its_name(self):
+        self.write_ttf(("libSDL3.so.0",), soname="libSDL3_ttf.so.1")
+        with self.assertRaisesRegex(stage_install.InstallError, r"RUNTIME_LIBRARY_SONAME_MISMATCH: .*'libSDL3_ttf\.so\.1'"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def _stage_with(self, variable: str, file: Path, message: str | None) -> None:
+        """Stage with ``variable`` naming ``file``: refused with ``message`` and nothing left, or (``None``)
+        staged with ``file``'s bytes under its soname."""
+        dest = self.root / "install"
+        with mock.patch.dict(os.environ, {variable: str(file)}):
+            if message is None:
+                stage_install.stage_install(dest, self.player, repo=self.repo)
+                soname = "libSDL3.so.0" if variable == "SDL3_SO" else "libSDL3_ttf.so.0"
+                self.assertEqual((dest / "bin" / soname).read_bytes(), file.read_bytes())
+                shutil.rmtree(dest)
+                return
+            with self.assertRaisesRegex(stage_install.InstallError, message):
+                stage_install.stage_install(dest, self.player, repo=self.repo)
+        self.assertFalse((dest / "bin").exists())
+
+    def test_linux_stage_refuses_a_library_of_another_release_than_its_record(self):
+        """#306 review: the notices describe libSDL3.so.0 by its record (release, upstream revision, licence
+        texts), so a libSDL3 of another release is never shipped under that notice, and an SDL3_ttf whose file
+        name does not carry its release is refused."""
+        other = self.root / "other"
+        other.mkdir()
+        record = re.escape(self.sdl3_release)
+        self.assertNotEqual(self.sdl3_release, "3.4.18")
+        (other / "libSDL3.so.0.4.18").write_bytes(self.sdl3_of("3.4.18"))
+        self._stage_with("SDL3_SO", other / "libSDL3.so.0.4.18",
+                         r"RUNTIME_LIBRARY_VERSION_MISMATCH: libSDL3\.so\.0 resolved to .*libSDL3\.so\.0\.4\.18 "
+                         r"\(libSDL3\.so\.0\.4\.18\), release 3\.4\.18 read from its content \(the SDL_GetRevision "
+                         r"string, SDL-<major>\.<minor>\.<micro>\), but its licence record in "
+                         rf"assets/third_party_components\.json describes {record}; set SDL3_SO")
+        (other / "libSDL3_ttf.so.0").write_bytes(
+            synthetic_elf(soname="libSDL3_ttf.so.0", needed=("libSDL3.so.0", "libc.so.6")))
+        self._stage_with("SDL3_TTF_SO", other / "libSDL3_ttf.so.0",
+                         r"RUNTIME_LIBRARY_VERSION_UNKNOWN: libSDL3_ttf\.so\.0 resolved to .*, whose file "
+                         r"'libSDL3_ttf\.so\.0' does not name its release .*describes 3\.2\.2, so set SDL3_TTF_SO")
+
+    def test_linux_stage_reads_the_sdl3_release_from_its_content_not_its_name(self):
+        """#306 second review: an SDL3 3.4.18 copied to a file named for the recorded release staged under a
+        notice naming that release. Its own revision string decides now; a name that names a release must
+        agree with it, and an SDL3 that carries no single revision string is refused."""
+        other = self.root / "renamed"
+        other.mkdir()
+        record = re.escape(self.sdl3_release)
+        self.assertNotEqual(self.sdl3_release, "3.4.18")
+        renamed = other / self.sdl3_file
+        unknown = (r"RUNTIME_LIBRARY_VERSION_UNKNOWN: libSDL3\.so\.0 resolved to .*, whose content carries {what} "
+                   r"of the SDL_GetRevision string, SDL-<major>\.<minor>\.<micro>, so the release staged cannot be "
+                   rf"read from the library itself; .*describes {record}, so set SDL3_SO")
+        for label, data, message in (
+                ("3.4.18 renamed to the record's file name", self.sdl3_of("3.4.18"),
+                 r"RUNTIME_LIBRARY_VERSION_MISMATCH: .*, release 3\.4\.18 read from its content "),
+                ("no revision string", self.sdl3_of(), unknown.format(what="none")),
+                ("two revision strings", self.sdl3_of(self.sdl3_release, "3.4.18"),
+                 unknown.format(what=re.escape("more than one ("
+                                               + ", ".join(sorted([self.sdl3_release, "3.4.18"])) + ")"))),
+                ("a revision string inside a longer name", self.sdl3_of()
+                 + b"\0libSDL-" + self.sdl3_release.encode() + b"-x\0", unknown.format(what="none")),
+                ("a longer release than the record's", self.sdl3_of()
+                 + b"\0SDL-" + self.sdl3_release.encode() + b".1\0", unknown.format(what="none")),
+                ("the record's release with a vendor note", self.sdl3_of()
+                 + b"\0SDL-" + self.sdl3_release.encode() + b" (nk fixture)\0", None),
+                ("the record's release", self.sdl3_of(self.sdl3_release), None)):
+            with self.subTest(label):
+                renamed.write_bytes(data)
+                self._stage_with("SDL3_SO", renamed, message)
+        # A name that names another release than the content is refused, even when the content is the record's.
+        (other / "libSDL3.so.0.4.18").write_bytes(self.sdl3_bytes)
+        self._stage_with("SDL3_SO", other / "libSDL3.so.0.4.18",
+                         r"RUNTIME_LIBRARY_VERSION_MISMATCH: libSDL3\.so\.0 resolved to .*\(libSDL3\.so\.0\.4\.18\), "
+                         rf"whose file name names release 3\.4\.18 but whose content carries {record}; set SDL3_SO")
+        # A plain copy under the soname names no release; its content suffices.
+        (other / "libSDL3.so.0").write_bytes(self.sdl3_bytes)
+        self._stage_with("SDL3_SO", other / "libSDL3.so.0", None)
+
+    def test_linux_stage_follows_a_chain_of_links_to_the_release_file(self):
+        """#306 review mutant R2: the release a file name gives is the name of the file at the end of every
+        link (libSDL3_ttf.so -> libSDL3_ttf.so.0 -> libSDL3_ttf.so.0.2.2), not the first link's target."""
+        if not self.sdl3_is_link:
+            self.skipTest("this host cannot make a symbolic link")
+        os.symlink("libSDL3_ttf.so.0", self.libs / "libSDL3_ttf.so")
+        self._stage_with("SDL3_TTF_SO", self.libs / "libSDL3_ttf.so", None)
+        chain = self.root / "chain"
+        chain.mkdir()
+        (chain / "libSDL3.so.0.4.18").write_bytes(self.sdl3_bytes)
+        os.symlink("libSDL3.so.0.4.18", chain / "libSDL3.so.0")
+        os.symlink("libSDL3.so.0", chain / "libSDL3.so")
+        self._stage_with("SDL3_SO", chain / "libSDL3.so",
+                         r"RUNTIME_LIBRARY_VERSION_MISMATCH: libSDL3\.so\.0 resolved to .*libSDL3\.so "
+                         r"\(libSDL3\.so\.0\.4\.18\), whose file name names release 3\.4\.18")
+
+    def test_linux_stage_refuses_a_library_that_is_not_elf(self):
+        (self.libs / "libSDL3_ttf.so.0").write_bytes(b"not an ELF file\n")
+        with self.assertRaisesRegex(stage_install.InstallError,
+                                    r"RUNTIME_LIBRARY_NOT_ELF: libSDL3_ttf\.so\.0 resolved to .*libSDL3_ttf\.so\.0"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_linux_stage_names_a_root_it_cannot_resolve_and_a_missing_override(self):
+        (self.libs / "libSDL3_ttf.so.0").unlink()
+        with self.assertRaisesRegex(stage_install.InstallError,
+                                    r"RUNTIME_LIBRARY_UNRESOLVED: libSDL3_ttf\.so\.0 could not be resolved; "
+                                    r"set SDL3_TTF_SO to the exact file"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(self.root / "absent" / "libSDL3.so.0")}):
+            with self.assertRaisesRegex(stage_install.InstallError,
+                                        r"RUNTIME_LIBRARY_UNRESOLVED: libSDL3\.so\.0 override SDL3_SO=.* does not "
+                                        r"name an existing file"):
+                stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_restaging_replaces_a_stale_copy_and_a_link_and_refuses_a_folder(self):
+        """A bin/ staged before: a copy with other bytes is replaced, a link is replaced by a regular file
+        without writing through it, and a folder under a library's name is a named collision."""
+        target = self.root / "bin"
+
+        def stage():
+            return stage_runtime_dlls.stage_linux_runtime_libraries(target, search_dirs=[self.libs], notices=False)
+
+        self.assertEqual(stage(), ["libSDL3.so.0", "libSDL3_ttf.so.0"])
+        (target / "libSDL3.so.0").write_bytes(b"stale")
+        stage()
+        self.assertEqual((target / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+
+        decoy = self.root / "decoy.so"
+        decoy.write_bytes(b"decoy")
+        (target / "libSDL3.so.0").unlink()
+        if _symlink_or_copy(decoy, target / "libSDL3.so.0"):
+            stage()
+            self.assertFalse((target / "libSDL3.so.0").is_symlink())
+            self.assertEqual((target / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+            self.assertEqual(decoy.read_bytes(), b"decoy")
+        (target / "libSDL3.so.0").unlink()
+        (target / "libSDL3.so.0").mkdir()
+        with self.assertRaisesRegex(stage_runtime_dlls.StagingCollisionError,
+                                    r"libSDL3\.so\.0 staging collision: libSDL3\.so\.0 is a directory"):
+            stage()
+
+    def test_the_manifest_records_each_elf_file_by_its_own_kind(self):
+        """Verification checks an ELF entry's recorded kind against the file's DT_SONAME, refuses a kind no
+        binary has, and a damaged ELF file is a named manifest error."""
+        bin_dir = self.root / "install" / "bin"
+        stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        manifest_path = bin_dir / stage_runtime_dlls.RUNTIME_MANIFEST_NAME
+        original = manifest_path.read_bytes()
+        for kind, message in (
+                ("runtime-library", r"RUNTIME_MANIFEST_INVALID: nakagawa_player is recorded as runtime-library "
+                                    r"but the file is executable"),
+                ("plugin", r"RUNTIME_MANIFEST_INVALID: .*entry 'nakagawa_player' is not a plain \.exe, \.dll or "
+                           r"ELF name of its recorded kind")):
+            with self.subTest(kind=kind):
+                manifest = json.loads(original)
+                next(e for e in manifest["files"] if e["path"] == "nakagawa_player")["kind"] = kind
+                manifest_path.write_bytes(stage_runtime_dlls._manifest_bytes(manifest))
+                with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, message):
+                    stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        manifest_path.write_bytes(original)
+        stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+
+        broken = self.root / "broken"
+        broken.mkdir()
+        shutil.copyfile(self.player, broken / "nakagawa_player")
+        (broken / "libbroken.so.1").write_bytes(synthetic_elf(soname="libbroken.so.1")[:100])
+        with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError,
+                                    r"RUNTIME_FILE_UNREADABLE: libbroken\.so\.1: .*ELF_TRUNCATED"):
+            stage_runtime_dlls.build_runtime_manifest(broken, imports_of=lambda path: [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "an ELF loader runs only on Linux")
+    def test_the_staged_player_starts_with_only_its_origin(self):
+        """Compile a library with the libSDL3.so.0 soname and an executable whose run path is $ORIGIN, stage
+        them, and run the staged executable through the loader with its cache off, so only bin/ can supply
+        the library."""
+        loader = Path("/lib64/ld-linux-x86-64.so.2")
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is not on PATH")
+        if not loader.is_file():
+            self.skipTest("needs the x86-64 loader /lib64/ld-linux-x86-64.so.2")
+        build = self.root / "build"
+        build.mkdir()
+        # The revision string SDL3 carries, so the stager reads the release from the compiled library's content.
+        (build / "sdl.c").write_text(
+            f"const char nk_fixture_revision[] = \"SDL-{self.sdl3_release}-0fixture\";\n"
+            "int nk_fixture_sdl(void) { return 42; }\n", encoding="utf-8")
+        (build / "main.c").write_text(
+            "#include <stdio.h>\nint nk_fixture_sdl(void);\n"
+            "int main(void) { printf(\"fixture %d\\n\", nk_fixture_sdl()); return 0; }\n", encoding="utf-8")
+        library = build / self.sdl3_file
+        subprocess.run([gcc, "-shared", "-fPIC", "-Wl,-soname,libSDL3.so.0", "-o", str(library),
+                        str(build / "sdl.c")], check=True, capture_output=True)
+        os.symlink(library.name, build / "libSDL3.so.0")
+        player = build / "nakagawa_player"
+        subprocess.run([gcc, "-o", str(player), str(build / "main.c"), str(build / "libSDL3.so.0"),
+                        "-Wl,-rpath,$ORIGIN", "-Wl,--enable-new-dtags"], check=True, capture_output=True)
+        dest = self.root / "install"
+        with mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[build]):
+            stage_install.stage_install(dest, player, repo=self.repo, stage_dlls=lambda target: (
+                stage_runtime_dlls.stage_linux_runtime_libraries(
+                    target, roots=["libSDL3.so.0"], include_ui_fonts=True, repo_root=self.repo,
+                    runtime_manifest=True)))
+        result = subprocess.run([str(loader), "--inhibit-cache", str(dest / "bin" / "nakagawa_player")],
+                                capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "")})
+        self.assertEqual((result.returncode, result.stdout), (0, "fixture 42\n"), result.stderr)
+        stage_runtime_dlls.verify_runtime_manifest(dest / "bin")
 
     def test_linux_install_carries_the_launcher_fonts_music_and_redump_list(self):
         """The player reads its UI fonts from beside itself; without them the launcher is unavailable."""
@@ -670,6 +1042,67 @@ class LinuxInstallTests(unittest.TestCase):
         # #2006: the window class SDL gives the launcher and the game, so the desktop puts
         # their windows under this entry.
         self.assertEqual(section["StartupWMClass"], "nakagawa-recomp")
+
+    def test_desktop_shortcut_starts_the_player_selected_on_the_command_line(self):
+        dest = self.root / "custom install"
+        player = self.root / "custom-player"
+        # The Linux install stages the player's libraries and its runtime manifest (#306), which
+        # takes an ELF executable, so the player is the fixture's ELF under another name.
+        player.write_bytes(self.player.read_bytes())
+        real_stage = stage_install.stage_install
+
+        def stage_with_fixture(target, source, **kwargs):
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = stage_install.main(["--dest", str(dest), "--player", str(player),
+                                         "--desktop-shortcut"])
+        self.assertEqual(status, 0)
+        staged = (dest / "bin" / "custom-player").resolve()
+        self.assertTrue(staged.is_file())
+        entry = self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = str
+        parser.read_string(entry.read_text(encoding="utf-8"))
+        section = parser["Desktop Entry"]
+        self.assertEqual(shlex.split(section["Exec"]), [str(staged)])
+        self.assertEqual(section["TryExec"], str(staged))
+
+    def test_a_player_name_with_a_line_break_is_refused_before_staging(self):
+        """A line break would end the Exec and TryExec keys early: refuse it, stage nothing."""
+        dest = self.root / "custom install"
+        player = self.root / "custom\nplayer"
+        if os.name != "nt":  # Windows file names cannot hold a line break; the refusal comes first.
+            player.write_bytes(b"player")
+        real_stage = stage_install.stage_install
+        staged = []
+
+        def stage_with_fixture(target, source, **kwargs):
+            staged.append(source)
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            status = stage_install.main(["--dest", str(dest), "--player", str(player),
+                                         "--desktop-shortcut"])
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_LINE_BREAK", err.getvalue())
+        self.assertIn("player name", err.getvalue())
+        self.assertEqual(staged, [])
+        self.assertFalse(dest.exists())
+        self.assertFalse((self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME).exists())
+
+    def test_the_entry_writer_refuses_a_line_break_in_any_value(self):
+        dest = self.root / "install"
+        for kwargs in ({"player_name": "a\rb"}, {"arguments": "--x\n--y"}):
+            with self.subTest(**kwargs), self.assertRaisesRegex(
+                    stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINE_BREAK"):
+                stage_install.write_desktop_entry(dest, **kwargs)
+        with self.assertRaisesRegex(stage_install.InstallError, "install folder"):
+            stage_install.write_desktop_entry(self.root / "in\nstall")
+        self.assertFalse((self.data / "applications").exists())
 
     def test_desktop_icon_is_a_256_pixel_png(self):
         _, icon = stage_install.write_desktop_entry(self.root / "install")
@@ -1204,21 +1637,28 @@ class PortableZipTests(unittest.TestCase):
         (stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": head}}), encoding="utf-8")
         out = self.root / "out.zip"
         # The relative and upper-case spellings reach the same files (the latter on a
-        # case-insensitive file system only, where the comparison must agree).
-        cases = [(out, out, "PORTABLE_RECORD_IS_ZIP"),
-                 (out, Path(os.path.relpath(out)), "PORTABLE_RECORD_IS_ZIP"),
-                 (out, out / "record.json", "PORTABLE_RECORD_IS_ZIP"),
-                 (self.root / "rec" / "out.zip", self.root / "rec", "PORTABLE_RECORD_IS_ZIP"),
-                 (out, stage / "record.json", "PORTABLE_RECORD_INSIDE_STAGE")]
-        if os.name == "nt":
-            cases.append((out, Path(str(out).upper()), "PORTABLE_RECORD_IS_ZIP"))
-        for zip_path, record, code in cases:
-            with self.subTest(record=str(record)):
-                status, stderr = self._cli_zip(stage, zip_path, record, "HEAD")
-                self.assertEqual(status, 1)
-                self.assertIn(code, stderr)
-                self.assertFalse(zip_path.exists())
-                self.assertFalse((stage / "record.json").exists())
+        # case-insensitive file system only, where the comparison must agree). A relative
+        # record is resolved against the working directory, so this case runs from the
+        # fixture's volume: os.path.relpath() cannot cross drives on Windows.
+        original = Path.cwd()
+        os.chdir(self.root)
+        try:
+            cases = [(out, out, "PORTABLE_RECORD_IS_ZIP"),
+                     (out, Path("out.zip"), "PORTABLE_RECORD_IS_ZIP"),
+                     (out, out / "record.json", "PORTABLE_RECORD_IS_ZIP"),
+                     (self.root / "rec" / "out.zip", self.root / "rec", "PORTABLE_RECORD_IS_ZIP"),
+                     (out, stage / "record.json", "PORTABLE_RECORD_INSIDE_STAGE")]
+            if os.name == "nt":
+                cases.append((out, Path(str(out).upper()), "PORTABLE_RECORD_IS_ZIP"))
+            for zip_path, record, code in cases:
+                with self.subTest(record=str(record)):
+                    status, stderr = self._cli_zip(stage, zip_path, record, "HEAD")
+                    self.assertEqual(status, 1)
+                    self.assertIn(code, stderr)
+                    self.assertFalse(zip_path.exists())
+                    self.assertFalse((stage / "record.json").exists())
+        finally:
+            os.chdir(original)
 
     def _record_reference_inputs(self):
         stage = self.root / "stage"

@@ -781,14 +781,16 @@ def title_runtime_sources(names: set[str]) -> set[str]:
 
     The Android `nk.titles` route (docs/ANDROID_DEVELOPMENT.md) builds a title's runtime
     library from the package it is pointed at: `<id>_recomp.c`, `<id>_recomp_*.c`,
-    `nk_lib_*.c` and `sr_title_config.h`, plus the generated header they include. Those
+    `nk_lib_*.c` and `sr_title_config.h`, plus the generated header they include and
+    `<id>_recomp_opt.mk`, which names the units that compile at a lower level (#3968). Those
     are not run-time files of the PC player but they hold no builder path, so the trim keeps
     them. `names` are file names at the top of the package folder.
     """
     return {name for name in names
             if fnmatch.fnmatchcase(name, "*_recomp.c") or fnmatch.fnmatchcase(name, "*_recomp_*.c")
             or fnmatch.fnmatchcase(name, "nk_lib_*.c") or name == "sr_title_config.h"
-            or fnmatch.fnmatchcase(name, "*_recomp_funcs.h")}
+            or fnmatch.fnmatchcase(name, "*_recomp_funcs.h")
+            or fnmatch.fnmatchcase(name, "*_recomp_opt.mk")}
 
 
 def package_game_name(demo: dict[str, object]) -> str:

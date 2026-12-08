@@ -450,6 +450,8 @@ typedef struct {
    pixels of 1x before supersampling multiplies them by 16 (contract section 10.21, Cost). */
 #define PLAYER_SSAA_GUARD_SCALE 3
 
+#define PLAYER_SAVE_BACKUP_KEEP_MAX 20
+
 typedef struct {
     int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p */
     int present_scaling;  /* NK_PRESENT_SCALING_*: how the game window scales its frames */
@@ -474,6 +476,7 @@ typedef struct {
        from the game's volume, as the menu sounds are. */
     bool launcher_music;
     int launcher_music_volume; /* 0..100 */
+    int save_backup_keep;      /* before-launch backups per title, 0 switches them off */
     /* A game's own startup clip on its page (its disc's PSP_GAME/SND0.AT3), at the
        Music volume (player_ui_snd0.h): "launcher_game_music" in settings.json, on by
        default, as a PSP's home menu plays it. */
@@ -1231,6 +1234,10 @@ struct PlayerApp {
        renderer has no SDL_Window and must stay free of platform dialog calls,
        so it raises this and the event loop in main.c consumes it. */
     bool request_file_picker;
+    unsigned content_flow_serial;
+    PlayerStageImportLease *pending_content_import;
+    char pending_content_path[NK_MAX_PATH];
+    char content_import_notice[96];
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
@@ -1354,6 +1361,7 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
+    bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -1554,6 +1562,7 @@ typedef struct {
     uint64_t saves_bytes;
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
+    char imported_discs[2][NK_MAX_PATH];
     /* Another image in the library has this disc ID (a retail disc beside its
        fan translation) and uses the same folders and saves, so only the
        record goes and paths stays empty. */
@@ -1598,16 +1607,17 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
  * A backup is a store-only
  * ZIP (src/core/nk_zip.h) in <user data>/titles/<disc ID>/save-backups, a folder Remove from
  * library and a disc-copy removal leave alone; its name is
- * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove][-n].zip".
+ * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove|-before-launch][-n].zip".
  * Nothing is uploaded: saves never leave this PC (AGENTS.md section 5). */
 typedef enum {
     PLAYER_SAVE_BACKUP_MANUAL = 0,      /* Back up saves */
     PLAYER_SAVE_BACKUP_BEFORE_RESTORE,  /* the saves a restore replaced */
     PLAYER_SAVE_BACKUP_BEFORE_ADD,      /* the saves before Add a save replaced one */
-    PLAYER_SAVE_BACKUP_BEFORE_REMOVE    /* the saves Remove from library deleted */
+    PLAYER_SAVE_BACKUP_BEFORE_REMOVE,   /* the saves Remove from library deleted */
+    PLAYER_SAVE_BACKUP_BEFORE_LAUNCH   /* automatic snapshot before Play */
 } PlayerSaveBackupKind;
 
-#define PLAYER_SAVE_BACKUP_KIND_COUNT 4
+#define PLAYER_SAVE_BACKUP_KIND_COUNT 5
 
 typedef struct {
     char path[NK_MAX_PATH];
@@ -1832,9 +1842,11 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
-/* The Library screen's one notice line into out: the data folder notice, the library file's
-   notice, the drop summary, what the command line had that was ignored (cli_notice) and the
-   first move's kept copies (#2744), in that order, each one that is set, joined by a space.
+/* The Library screen's one notice line into out: the content import notice, a failed automatic
+   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
+   library file's notice, the drop summary, what the command line had that was ignored
+   (cli_notice) and the first move's kept copies (#2744), in that order, each one that is set,
+   joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out. */
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
@@ -2466,6 +2478,7 @@ void player_app_cycle_build_speed(PlayerApp *app);
 void player_app_adjust_volume(PlayerApp *app, int delta);
 /* Steps the launcher music's level, kept within 0 to 100, and saves it. */
 void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta);
+void player_app_adjust_save_backup_keep(PlayerApp *app, int delta);
 
 /* Index of the library entry carrying this disc ID, or -1 if there is none.
    nk_library_add_or_update updates an existing record IN PLACE, so the entry
@@ -2615,6 +2628,13 @@ typedef struct {
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
+    char save_backup_stamp[16];
+    /* Every library game's disc ID, title ID and disc image, copied when the automatic save
+       backup is on: on the shared Memory Stick the title's saves are the units its ownership
+       reader gives it (#3951), and that reader weighs the whole library. Owned by the work;
+       player_app_launch_finish or player_launch_work_release frees it. */
+    struct PlayerStickLibraryGame *save_backup_library;
+    size_t save_backup_library_count;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
     PlayerLaunchStep failed_step;
@@ -2622,6 +2642,8 @@ typedef struct {
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
+    char save_backup_error[256];
+    bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the
@@ -2638,6 +2660,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
+/* Frees what player_app_launch_begin gave the work, for a work that never reaches
+   player_app_launch_finish (a launch dropped at shutdown). Safe to call twice. */
+void player_launch_work_release(PlayerLaunchWork *work);
 
 /* Ask the event loop to start game `game_index` (see request_launch). */
 void player_app_request_launch(PlayerApp *app, int game_index);
@@ -2797,6 +2822,13 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 /* Setup Wizard API */
 void player_app_start_setup_wizard(PlayerApp *app);
 void player_app_wizard_next(PlayerApp *app);
+/* An async pick can complete only in the same flow that started it. */
+bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
+                                     WizardStep step, unsigned serial);
+bool player_app_content_import_matches(const PlayerApp *app, const char *path);
+void player_app_finish_content_import(PlayerApp *app, bool committed);
+void player_app_content_import_inspected(PlayerApp *app);
+void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);
@@ -2828,6 +2860,7 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,
@@ -3053,13 +3086,18 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * "<folder>-backup-<stamp>", so the move is a rename on the same disk and the
  * user can move it back. Logs stay: the player is writing to them.
  *
- * player_factory_reset_folders lists the folders that would move (at most
- * `cap`). player_app_factory_reset refuses while a game, a launch, a build or
- * a tool download runs; otherwise it renames each folder, and when one rename
+ * player_app_open_factory_reset opens the confirmation for separate config and
+ * data folders or a collocated, platform-selected legacy Linux folder. For a
+ * rooted layout (--user-data-root, portable mode, Android), both opening and
+ * executing report FACTORY_RESET_UNVERIFIED_ROOT before moving anything (#3742).
+ * player_app_factory_reset_folders lists the folders that would move (at most
+ * `cap`). player_app_factory_reset refuses while
+ * a game, a launch, a build or a tool download runs. When one rename
  * fails it moves the earlier ones back and raises FACTORY_RESET_FAILED naming
  * the folder. On success it sets factory_reset_done and should_quit. `stamp`
  * is the backup suffix (YYYYMMDD-HHMMSS). */
 #define PLAYER_FACTORY_RESET_FOLDERS 5
+void player_app_open_factory_reset(PlayerApp *app);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);

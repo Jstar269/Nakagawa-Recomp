@@ -6,11 +6,15 @@
 
 #include "setup_staging.h"
 
+#include "nk_disc_expand.h"
 #include "nk_iso.h"
+#include "nk_library.h"
+#include "nk_json.h"
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 #include "nk_xb.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -1503,4 +1507,737 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
     stage_lock_release(&lock);
     return NK_OK;
+}
+
+/* ---- Android content:// document import (#3444, stage 4) ------------------ */
+
+#define STAGE_IMPORT_NAME_MAX 243u /* 255 bytes minus "." and ".sha256.tmp" */
+
+bool player_stage_is_content_uri(const char *path) {
+    return path != NULL && strncmp(path, "content://", 10) == 0;
+}
+
+static int stage_hex_value(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static bool stage_import_byte_refused(unsigned char ch) {
+    return ch < 0x20 || ch == 0x7f || strchr("/\\:*?\"<>|", ch) != NULL;
+}
+
+static bool stage_import_filename_safe(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return false;
+    size_t len = strlen(name);
+    if (!nk_json_validate_utf8((const uint8_t *)name, len) ||
+        name[len - 1] == '.' || name[len - 1] == ' ') return false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        if (stage_import_byte_refused(*p)) return false;
+    }
+    /* Win32 device aliases also reserve the stem when an extension is present. */
+    char stem[6] = {0};
+    size_t stem_len = strcspn(name, ".");
+    while (stem_len && name[stem_len - 1] == ' ') --stem_len;
+    if (stem_len >= 3 && stem_len <= 5) {
+        for (size_t i = 0; i < stem_len; ++i) {
+            char ch = name[i];
+            stem[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+        }
+        if (strcmp(stem, "con") == 0 || strcmp(stem, "prn") == 0 ||
+            strcmp(stem, "aux") == 0 || strcmp(stem, "nul") == 0 ||
+            ((strncmp(stem, "com", 3) == 0 || strncmp(stem, "lpt", 3) == 0) &&
+             ((stem_len == 4 && stem[3] >= '0' && stem[3] <= '9') ||
+              (stem_len == 5 && (strcmp(stem + 3, "\xc2\xb9") == 0 ||
+                                 strcmp(stem + 3, "\xc2\xb2") == 0 ||
+                                 strcmp(stem + 3, "\xc2\xb3") == 0))))) return false;
+    }
+    return true;
+}
+
+static bool stage_import_refuse(char *error, size_t error_size, const char *message) {
+    if (error && error_size) snprintf(error, error_size, "%s", message);
+    return false;
+}
+
+static bool stage_import_document_filename(const char *uri, const char *display_name,
+                                          const char *fallback_name, char *out_name,
+                                          size_t out_size, char *error, size_t error_size) {
+    if (!out_name || out_size == 0) return false;
+    out_name[0] = '\0';
+    if (error && error_size) error[0] = '\0';
+    const char *fallback = stage_import_filename_safe(fallback_name)
+        ? fallback_name : "picked-image.iso";
+    const char *raw = "";
+    size_t raw_len = 0;
+    if (display_name && *display_name) {
+        raw = display_name;
+        raw_len = strlen(display_name);
+    } else if (player_stage_is_content_uri(uri)) {
+        /* Strip query/fragment, then skip the authority and earlier path parts. */
+        const char *path = uri + 10;
+        size_t len = strcspn(path, "?#");
+        for (size_t i = 0; i < len; ++i) {
+            if (path[i] == '/') {
+                raw = path + i + 1;
+                raw_len = len - i - 1;
+            }
+        }
+    }
+    char *decoded = (char *)malloc(raw_len + 1);
+    if (!decoded) return stage_import_refuse(error, error_size, "Out of memory reading the picked file name.");
+    size_t used = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        char ch = raw[i];
+        if (!display_name && ch == '%' && raw_len - i > 2) {
+            int hi = stage_hex_value(raw[i + 1]);
+            int lo = stage_hex_value(raw[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                ch = (char)((hi << 4) | lo);
+                i += 2;
+            }
+        }
+        /* Some document IDs embed an encoded path and volume name. */
+        if (!display_name && (ch == '/' || ch == '\\' || ch == ':')) used = 0;
+        else if (ch != '\0') decoded[used++] = ch;
+    }
+    decoded[used] = '\0';
+    if (!nk_json_validate_utf8((const uint8_t *)decoded, used)) {
+        free(decoded);
+        return stage_import_refuse(error, error_size, "The picked file name contains invalid UTF-8.");
+    }
+
+    size_t clean = 0;
+    for (size_t i = 0; i < used; ++i) {
+        if (!stage_import_byte_refused((unsigned char)decoded[i]) &&
+            (clean || decoded[i] != '.')) decoded[clean++] = decoded[i];
+    }
+    while (clean && (decoded[clean - 1] == ' ' || decoded[clean - 1] == '.')) --clean;
+    decoded[clean] = '\0';
+    const char *name = stage_import_filename_safe(decoded) ? decoded : fallback;
+    size_t len = strlen(name);
+    size_t limit = out_size - 1 < STAGE_IMPORT_NAME_MAX ? out_size - 1 : STAGE_IMPORT_NAME_MAX;
+    const char *extension = strrchr(name, '.');
+    if (!extension) extension = name + len;
+    size_t suffix = strlen(extension);
+    if (len > limit && suffix < limit) {
+        size_t stem = limit - suffix;
+        /* Back up to a code point boundary before adding the extension. */
+        while (stem && ((unsigned char)name[stem] & 0xc0) == 0x80) --stem;
+        while (stem && (name[stem - 1] == ' ' || name[stem - 1] == '.')) --stem;
+        if (stem) {
+            memcpy(out_name, name, stem);
+            memcpy(out_name + stem, extension, suffix + 1);
+        }
+    } else if (len <= limit) {
+        memcpy(out_name, name, len + 1);
+    }
+    free(decoded);
+    if (stage_import_filename_safe(out_name)) return true;
+    out_name[0] = '\0';
+    return stage_import_refuse(error, error_size, "The picked file name is too long to import.");
+}
+
+bool player_stage_content_uri_filename(const char *uri, const char *fallback_name,
+                                       char *out_name, size_t out_size,
+                                       char *error, size_t error_size) {
+    return stage_import_document_filename(uri, NULL, fallback_name, out_name, out_size,
+                                          error, error_size);
+}
+
+static bool stage_import_pgf_name(const char *name) {
+    size_t len = strlen(name);
+    return len >= 5 && name[len - 4] == '.' &&
+        tolower((unsigned char)name[len - 3]) == 'p' &&
+        tolower((unsigned char)name[len - 2]) == 'g' &&
+        tolower((unsigned char)name[len - 1]) == 'f';
+}
+
+bool player_stage_prepare_document(const char *uri, const char *display_name, int64_t provider_size,
+                                   bool font, PlayerStageImportOptions *options,
+                                   char *name, size_t name_size, char *error, size_t error_size) {
+    options->expected_bytes = provider_size;
+    if (display_name && !*display_name) display_name = NULL;
+    if (!stage_import_document_filename(uri, display_name, NULL, name, name_size,
+                                        error, error_size)) return false;
+    if (!font || stage_import_pgf_name(name)) return true;
+    if (error && error_size) {
+        snprintf(error, error_size,
+                 "The provider's file name \"%.100s\" does not identify a .pgf font. "
+                 "Choose it from a location that supplies its .pgf name.", name);
+    }
+    name[0] = '\0';
+    return false;
+}
+
+bool player_stage_content_uri_font_filename(const char *uri, char *name, size_t name_size,
+                                            char *error, size_t error_size) {
+    PlayerStageImportOptions options = {0};
+    return player_stage_prepare_document(uri, NULL, -1, true, &options,
+                                         name, name_size, error, error_size);
+}
+
+static void stage_format_sha256_hex(const uint8_t digest[32], char out_hex[65]) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        out_hex[i * 2] = hex[(digest[i] >> 4) & 0x0f];
+        out_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out_hex[64] = '\0';
+}
+
+typedef struct {
+    const char *dir;
+    bool fonts;
+} StageImportSweep;
+
+static bool stage_import_sweep_entry(const char *name, bool is_dir, void *ctx) {
+    const StageImportSweep *sweep = (const StageImportSweep *)ctx;
+    size_t len = strlen(name);
+    bool temp = name[0] == '.' && len > 5u && strcmp(name + len - 4, ".tmp") == 0;
+    /* The font inbox holds only unpublished copies, including a copy left by
+     * a crash during font-cache import. The same lock guards consumption. */
+    if (!is_dir && (temp || (sweep->fonts && strcmp(name, ".import.lock") != 0))) {
+        char path[NK_MAX_PATH];
+        if (stage_title_join(path, sizeof(path), sweep->dir, name)) (void)nk_remove_utf8(path);
+    }
+    return true;
+}
+
+static bool stage_import_cancelled(const PlayerStageImportOptions *options) {
+    return options->cancelled && options->cancelled(options->callback_ctx);
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static unsigned s_import_sync_fail_at;
+static unsigned s_import_sync_calls;
+
+void player_stage_import_test_fail_sync(unsigned nth) {
+    s_import_sync_fail_at = nth;
+    s_import_sync_calls = 0;
+}
+
+static bool stage_import_sync_allowed(void) {
+    return !s_import_sync_fail_at || ++s_import_sync_calls != s_import_sync_fail_at;
+}
+#else
+#define stage_import_sync_allowed() true
+#endif
+
+static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
+                              const PlayerStageImportOptions *options, const char *tmp_path,
+                              char sha[65], uint64_t *bytes, char *error, size_t error_size) {
+    const size_t chunk_size = 65536u;
+    uint8_t *buf = (uint8_t *)malloc(chunk_size);
+    if (!buf) return stage_import_refuse(error, error_size, "Out of memory while importing the file.");
+    FILE *out = nk_fopen_utf8(tmp_path, "wbx");
+    if (!out) {
+        free(buf);
+        return stage_import_refuse(error, error_size, "Nakagawa could not create a temporary import file.");
+    }
+
+    const char *failure = NULL;
+    uint64_t total = 0;
+    NkSha256 written;
+    nk_sha256_init(&written);
+    while (!stage_import_cancelled(options)) {
+        ptrdiff_t got = read_fn(read_ctx, buf, chunk_size);
+        if (got < 0 || (size_t)got > chunk_size) {
+            failure = "The picked file could not be read completely. Try choosing it again.";
+            break;
+        }
+        if (got == 0) break;
+        if ((uint64_t)got > options->max_bytes - total) {
+            failure = "The picked file is larger than the supported import limit.";
+            break;
+        }
+        if (fwrite(buf, 1, (size_t)got, out) != (size_t)got) {
+            failure = "Nakagawa could not write the imported file. Check free space and try again.";
+            break;
+        }
+        nk_sha256_update(&written, buf, (size_t)got);
+        total += (uint64_t)got;
+        if (options->progress) options->progress(options->callback_ctx, total, options->expected_bytes);
+    }
+    if (!failure && options->expected_bytes >= 0 && total != (uint64_t)options->expected_bytes) {
+        failure = "The picked file did not match the size reported by its provider.";
+    }
+    if (!failure && total == 0) failure = "The picked file is empty.";
+    if (!failure && !stage_import_cancelled(options) &&
+        (!stage_import_sync_allowed() || !nk_platform_sync_file(out))) {
+        failure = "Nakagawa could not sync the copied file to storage.";
+    }
+    if (fclose(out) != 0 && !failure) failure = "Nakagawa could not finish writing the imported file.";
+
+    uint8_t write_digest[32];
+    nk_sha256_finish(&written, write_digest);
+    /* Check the local copy against the received bytes before promotion. */
+    if (!failure && !stage_import_cancelled(options)) {
+        FILE *verify = nk_fopen_utf8(tmp_path, "rb");
+        if (!verify) {
+            failure = "Nakagawa could not reopen the copied file for its write check.";
+        } else {
+            NkSha256 read_sha;
+            nk_sha256_init(&read_sha);
+            uint64_t count = 0;
+            size_t got;
+            while (!stage_import_cancelled(options) && count <= total &&
+                   (got = fread(buf, 1, chunk_size, verify)) > 0) {
+                nk_sha256_update(&read_sha, buf, got);
+                count += got;
+            }
+            bool read_err = ferror(verify) != 0;
+            fclose(verify);
+            uint8_t read_digest[32];
+            nk_sha256_finish(&read_sha, read_digest);
+            if (read_err || count != total || memcmp(write_digest, read_digest, sizeof(write_digest)) != 0) {
+                failure = "The copied file failed its write check. Try choosing it again.";
+            }
+        }
+    }
+    free(buf);
+    if (stage_import_cancelled(options)) failure = "Import cancelled.";
+    if (failure) {
+        (void)nk_remove_utf8(tmp_path);
+        return stage_import_refuse(error, error_size, failure);
+    }
+    *bytes = total;
+    stage_format_sha256_hex(write_digest, sha);
+    return true;
+}
+
+typedef struct {
+    uint64_t bytes;
+    uint64_t volume;
+    uint64_t file_id;
+    char sha[65];
+    char name[STAGE_IMPORT_NAME_MAX + 1];
+} StageImportRecord;
+
+struct PlayerStageImportLease {
+    PlayerStageLock lock;
+    char lock_path[NK_MAX_PATH];
+    char dir[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char pending[NK_MAX_PATH];
+    char record[NK_MAX_PATH];
+    char library_path[NK_MAX_PATH];
+};
+
+static bool stage_import_receipt_path(char path[NK_MAX_PATH], const char *dir,
+                                      const char *name, const char *suffix) {
+    int n = snprintf(path, NK_MAX_PATH, "%s%c.%s%s", dir, nk_platform_path_separator(),
+                     name, suffix);
+    return n > 0 && n < NK_MAX_PATH;
+}
+
+static bool stage_import_save_digest(const char *tmp, const char *final,
+                                     const StageImportRecord *record) {
+    FILE *out = nk_fopen_utf8(tmp, "wbx");
+    if (!out) return false;
+    bool ok = fprintf(out, "NKIMPORT1 %llu %llu %llu %s\n%s\n",
+                      (unsigned long long)record->bytes, (unsigned long long)record->volume,
+                      (unsigned long long)record->file_id, record->sha, record->name) > 0 &&
+              nk_platform_sync_file(out);
+    if (fclose(out) != 0) ok = false;
+    if (ok) ok = nk_rename_noreplace_utf8(tmp, final) == 0;
+    if (!ok) (void)nk_remove_utf8(tmp);
+    return ok;
+}
+
+static bool stage_import_read_digest(const char *receipt, StageImportRecord *record) {
+    FILE *f = nk_platform_open_regular_file(receipt);
+    if (!f) return false;
+    char header[160], name[sizeof(record->name) + 1];
+    unsigned long long bytes, volume, file_id;
+    int used = 0;
+    bool ok = fgets(header, sizeof(header), f) &&
+              sscanf(header, "NKIMPORT1 %llu %llu %llu %64[0-9a-f]%n",
+                     &bytes, &volume, &file_id, record->sha, &used) == 4 &&
+              strcmp(header + used, "\n") == 0 && strlen(record->sha) == 64 &&
+              fgets(name, sizeof(name), f) && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!ok || bytes == 0 || file_id == 0) return false;
+    size_t len = strlen(name);
+    if (!len || name[len - 1] != '\n') return false;
+    name[len - 1] = '\0';
+    if (!stage_import_filename_safe(name)) return false;
+    memcpy(record->name, name, len);
+    record->bytes = bytes;
+    record->volume = volume;
+    record->file_id = file_id;
+    return true;
+}
+
+typedef enum {
+    STAGE_IMPORT_OTHER_FILE,
+    STAGE_IMPORT_MATCHED_FILE,
+    STAGE_IMPORT_UNREADABLE_FILE
+} StageImportMatch;
+
+static StageImportMatch stage_import_match_record(const char *path, const StageImportRecord *record) {
+    if (nk_platform_path_missing(path)) return STAGE_IMPORT_OTHER_FILE;
+    uint64_t change, volume, id;
+    nk_platform_file_change_identity(path, &change, &volume, &id);
+    if (id == 0) return STAGE_IMPORT_UNREADABLE_FILE;
+    /* A no-replace collision can leave the record beside someone else's file,
+     * even when that file happens to have the same bytes. */
+    if (volume != record->volume || id != record->file_id) return STAGE_IMPORT_OTHER_FILE;
+    FILE *regular = nk_platform_open_regular_file(path);
+    if (!regular) return STAGE_IMPORT_UNREADABLE_FILE;
+    fclose(regular);
+    uint64_t bytes;
+    char sha[65];
+    if (!nk_disc_file_identity(path, NULL, sha, &bytes, NULL)) return STAGE_IMPORT_UNREADABLE_FILE;
+    uint64_t after_change, after_volume, after_id;
+    nk_platform_file_change_identity(path, &after_change, &after_volume, &after_id);
+    if (after_id != id || after_volume != volume || after_change != change) {
+        return STAGE_IMPORT_UNREADABLE_FILE;
+    }
+    return bytes == record->bytes && strcmp(sha, record->sha) == 0
+        ? STAGE_IMPORT_MATCHED_FILE : STAGE_IMPORT_OTHER_FILE;
+}
+
+bool player_stage_same_import_path(const char *left, const char *right) {
+    if (!left || !*left || !right || !*right) return false;
+    if (nk_platform_compare_file_names(left, right) == 0) return true;
+    char a[NK_MAX_PATH], b[NK_MAX_PATH];
+    return nk_platform_real_path(left, a, sizeof(a)) &&
+           nk_platform_real_path(right, b, sizeof(b)) &&
+           nk_platform_compare_file_names(a, b) == 0;
+}
+
+static bool stage_import_library_uses(const NkLibrary *library, const char *path) {
+    for (int i = 0; i < library->count; ++i) {
+        const NkGameEntry *entry = &library->entries[i];
+        if (player_stage_same_import_path(path, entry->iso_path) ||
+            player_stage_same_import_path(path, entry->source_image_path)) return true;
+    }
+    return false;
+}
+
+static bool stage_import_resolve(const char *dir, const char *path, const char *pending,
+                                 const char *record, const char *name, bool keep) {
+    StageImportRecord receipt;
+    if (!stage_import_read_digest(pending, &receipt) ||
+        nk_platform_compare_file_names(name, receipt.name) != 0) return false;
+    if (keep) {
+        int renamed = nk_rename_noreplace_utf8(pending, record);
+        if (renamed == 1) {
+            /* POSIX no-replace promotion may have linked the new name
+             * just before the previous process died. */
+            uint64_t pending_volume, pending_id, record_volume, record_id;
+            nk_platform_file_change_identity(pending, NULL, &pending_volume, &pending_id);
+            nk_platform_file_change_identity(record, NULL, &record_volume, &record_id);
+            if (pending_id == 0 || pending_id != record_id || pending_volume != record_volume ||
+                nk_remove_utf8(pending) != 0) return false;
+        } else if (renamed != 0) return false;
+    } else {
+        StageImportMatch match = stage_import_match_record(path, &receipt);
+        if (match == STAGE_IMPORT_UNREADABLE_FILE ||
+            (match == STAGE_IMPORT_MATCHED_FILE && nk_remove_utf8(path) != 0) ||
+            !nk_platform_sync_dir(dir) || nk_remove_utf8(pending) != 0) return false;
+    }
+    return nk_platform_sync_dir(dir);
+}
+
+typedef struct {
+    const char *dir;
+    NkLibrary *library;
+    bool ok;
+} StageImportRecovery;
+
+#define STAGE_IMPORT_PENDING ".pending"
+#define STAGE_IMPORT_INCOMING ".incoming"
+
+static bool stage_import_recover_entry(const char *name, bool is_dir, void *ctx) {
+    StageImportRecovery *recovery = (StageImportRecovery *)ctx;
+    size_t suffix = sizeof(STAGE_IMPORT_PENDING) - 1;
+    size_t len = strlen(name);
+    if (is_dir || name[0] != '.' || len <= suffix + 1 ||
+        len - suffix - 1 > STAGE_IMPORT_NAME_MAX ||
+        strcmp(name + len - suffix, STAGE_IMPORT_PENDING) != 0) return true;
+    char filename[STAGE_IMPORT_NAME_MAX + 1];
+    memcpy(filename, name + 1, len - suffix - 1);
+    filename[len - suffix - 1] = '\0';
+    if (!stage_import_filename_safe(filename)) return true;
+    char path[NK_MAX_PATH], pending[NK_MAX_PATH], record[NK_MAX_PATH];
+    if (!stage_title_join(path, sizeof(path), recovery->dir, filename) ||
+        !stage_title_join(pending, sizeof(pending), recovery->dir, name) ||
+        !stage_import_receipt_path(record, recovery->dir, filename, ".sha256") ||
+        !stage_import_resolve(recovery->dir, path, pending, record, filename,
+                              stage_import_library_uses(recovery->library, path))) {
+        recovery->ok = false;
+    }
+    return true;
+}
+
+static NkLibrary *stage_import_load_library(const char *library_path) {
+    NkLibrary *library = (NkLibrary *)malloc(sizeof(*library));
+    if (library && nk_library_load(library, library_path && *library_path ? library_path : NULL) != NK_OK) {
+        free(library);
+        library = NULL;
+    }
+    return library;
+}
+
+static bool stage_import_recover_locked(const char *dir, const char *library_path) {
+    StageImportRecovery recovery = { dir, stage_import_load_library(library_path), true };
+    if (!recovery.library) return false;
+    bool listed = nk_platform_list_dir(dir, stage_import_recover_entry, &recovery);
+    free(recovery.library);
+    char incoming[NK_MAX_PATH], real_incoming[NK_MAX_PATH], real_dir[NK_MAX_PATH];
+    char expected[NK_MAX_PATH];
+    if (!listed || !recovery.ok ||
+        !stage_title_join(incoming, sizeof(incoming), dir, STAGE_IMPORT_INCOMING)) return false;
+    if (nk_platform_path_missing(incoming)) return true;
+    if (!nk_platform_real_path(dir, real_dir, sizeof(real_dir)) ||
+        !stage_title_join(expected, sizeof(expected), real_dir, STAGE_IMPORT_INCOMING) ||
+        !nk_platform_real_path(incoming, real_incoming, sizeof(real_incoming)) ||
+        nk_platform_compare_file_names(expected, real_incoming) != 0) return false;
+    StageImportSweep sweep = { incoming, false };
+    return nk_platform_list_dir(incoming, stage_import_sweep_entry, &sweep);
+}
+
+static bool stage_import_directory_owned(const char *dir) {
+    char root[NK_MAX_PATH], real_root[NK_MAX_PATH], real_dir[NK_MAX_PATH], expected[NK_MAX_PATH];
+    return nk_platform_get_app_data_dir(root, sizeof(root)) &&
+           nk_platform_real_path(root, real_root, sizeof(real_root)) &&
+           stage_title_join(expected, sizeof(expected), real_root, "imports") &&
+           nk_platform_real_path(dir, real_dir, sizeof(real_dir)) &&
+           nk_platform_compare_file_names(expected, real_dir) == 0;
+}
+
+bool player_stage_recover_imports(const char *library_path) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], lock_path[NK_MAX_PATH];
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !stage_title_join(dir, sizeof(dir), root, "imports")) return false;
+    if (nk_platform_path_missing(dir)) return true;
+    if (!stage_import_directory_owned(dir) ||
+        !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock")) return false;
+    PlayerStageLock lock;
+    int acquired = stage_lock_acquire(dir, lock_path, &lock);
+    if (acquired != 1) return acquired == 0; /* The live importer owns recovery. */
+    bool ok = stage_import_recover_locked(dir, library_path);
+    stage_lock_release(&lock);
+    return ok;
+}
+
+bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed) {
+    if (!lease) return true;
+    const char *name = strrchr(lease->path, nk_platform_path_separator()) + 1;
+    NkLibrary *library = committed ? NULL : stage_import_load_library(lease->library_path);
+    bool ok = (committed || library) &&
+              stage_import_resolve(lease->dir, lease->path, lease->pending, lease->record, name,
+                                   committed || stage_import_library_uses(library, lease->path));
+    free(library);
+    stage_lock_release(&lease->lock);
+    free(lease);
+    return ok;
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Model the OS releasing a process's lock without running its finalizer. */
+void player_stage_test_crash_import(PlayerStageImportLease *lease) {
+    if (!lease) return;
+    stage_lock_release(&lease->lock);
+    free(lease);
+}
+#endif
+
+bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_ctx,
+                                         const char *dest_dir, const char *filename,
+                                         const PlayerStageImportOptions *options,
+                                         char *out_path, size_t out_path_size, char out_sha256[65],
+                                         char *error, size_t error_size) {
+    if (options && options->lease) *options->lease = NULL;
+    if (out_path && out_path_size) out_path[0] = '\0';
+    if (out_sha256) out_sha256[0] = '\0';
+    if (error && error_size) error[0] = '\0';
+    if (!read_fn || !dest_dir || !*dest_dir || !options || options->max_bytes == 0 ||
+        !stage_import_filename_safe(filename) || (options->keep_digest && options->consume) ||
+        (options->lease && !options->keep_digest)) {
+        return stage_import_refuse(error, error_size, "The picked file name or destination folder is invalid.");
+    }
+    if (options->expected_bytes >= 0 && (uint64_t)options->expected_bytes > options->max_bytes) {
+        return stage_import_refuse(error, error_size, "The picked file is larger than the supported import limit.");
+    }
+
+    char final[NK_MAX_PATH], temp[NK_MAX_PATH], digest[NK_MAX_PATH], digest_temp[NK_MAX_PATH];
+    char lock_path[NK_MAX_PATH], pending[NK_MAX_PATH], incoming_dir[NK_MAX_PATH];
+    const char *temp_dir = dest_dir;
+    if (options->lease) {
+        if (!stage_title_join(incoming_dir, sizeof(incoming_dir), dest_dir, STAGE_IMPORT_INCOMING)) {
+            return stage_import_refuse(error, error_size, "The imports folder path is too long.");
+        }
+        temp_dir = incoming_dir;
+    }
+    if (strlen(filename) > STAGE_IMPORT_NAME_MAX ||
+        !stage_title_join(final, sizeof(final), dest_dir, filename) ||
+        (out_path && strlen(final) >= out_path_size)) {
+        return stage_import_refuse(error, error_size, "The imported file name or path is too long.");
+    }
+    if (!stage_import_receipt_path(temp, temp_dir, filename, ".tmp") ||
+        !stage_import_receipt_path(digest, dest_dir, filename, ".sha256") ||
+        !stage_import_receipt_path(digest_temp, temp_dir, filename, ".sha256.tmp") ||
+        !stage_title_join(lock_path, sizeof(lock_path), dest_dir, ".import.lock") ||
+        !stage_import_receipt_path(pending, dest_dir, filename, STAGE_IMPORT_PENDING)) {
+        return stage_import_refuse(error, error_size, "The imported file path is too long.");
+    }
+    if (!nk_platform_mkdir_p_private(dest_dir)) {
+        return stage_import_refuse(error, error_size, "Nakagawa could not create its imports folder.");
+    }
+    if (options->lease && !stage_import_directory_owned(dest_dir)) {
+        return stage_import_refuse(error, error_size, "Nakagawa's imports folder is redirected.");
+    }
+    PlayerStageImportLease *lease = options->lease ? calloc(1, sizeof(*lease)) : NULL;
+    if (options->lease && !lease) {
+        return stage_import_refuse(error, error_size, "Out of memory starting the disc import.");
+    }
+    PlayerStageLock local_lock;
+    PlayerStageLock *lock = lease ? &lease->lock : &local_lock;
+    if (lease) {
+        snprintf(lease->lock_path, sizeof(lease->lock_path), "%s", lock_path);
+        snprintf(lease->library_path, sizeof(lease->library_path), "%s",
+                 options->library_path ? options->library_path : "");
+    }
+    if (stage_lock_acquire(dest_dir, lease ? lease->lock_path : lock_path, lock) != 1) {
+        free(lease);
+        return stage_import_refuse(error, error_size, "The imports folder is in use or could not be locked.");
+    }
+    const char *receipt = lease ? pending : digest;
+    /* Resolve pending receipts before sweeping their temporary names. */
+    StageImportSweep sweep = { dest_dir, options->consume != NULL };
+    const char *failure = NULL;
+    if (lease ? !stage_import_recover_locked(dest_dir, options->library_path)
+              : !nk_platform_list_dir(dest_dir, stage_import_sweep_entry, &sweep)) {
+        failure = "An interrupted import could not be recovered.";
+    }
+    StageImportRecord record = {0};
+    bool copied = false, saved_digest = false, promoted = false;
+    if (!failure && !nk_platform_path_missing(final)) {
+        failure = "An import with that file name already exists. Choose a file with a different name.";
+    }
+    if (!failure && options->keep_digest &&
+        (!nk_platform_path_missing(receipt) || !nk_platform_path_missing(digest))) {
+        failure = "A write record already exists for that import name.";
+    }
+    if (!failure && lease && !nk_platform_mkdir_p_private(temp_dir)) {
+        failure = "Nakagawa could not create the pending imports folder.";
+    }
+    if (!failure) {
+        copied = stage_import_copy(read_fn, read_ctx, options, temp, record.sha, &record.bytes,
+                                   error, error_size);
+    }
+    if (copied && stage_import_cancelled(options)) failure = "Import cancelled.";
+    if (copied && !failure && options->keep_digest) {
+        snprintf(record.name, sizeof(record.name), "%s", filename);
+        nk_platform_file_change_identity(temp, NULL, &record.volume, &record.file_id);
+        saved_digest = record.file_id != 0 && stage_import_save_digest(digest_temp, receipt, &record);
+        if (!saved_digest || !nk_platform_sync_dir(dest_dir)) {
+            failure = "Nakagawa could not save the copy's SHA-256 write record.";
+        }
+    }
+    if (copied && !failure) {
+        int moved = nk_rename_noreplace_utf8(temp, final);
+        promoted = moved == 0;
+        if (moved == 1) failure = "An import with that file name already exists. Choose a file with a different name.";
+        else if (moved != 0) failure = "Nakagawa could not move the imported file into place.";
+        else if (!stage_import_sync_allowed() || !nk_platform_sync_dir(dest_dir)) failure = "Nakagawa could not sync the imports folder to storage.";
+    }
+
+    bool consumed = true;
+    if (promoted && !failure && options->consume) {
+        if (stage_import_cancelled(options)) {
+            failure = "Import cancelled.";
+        } else {
+            consumed = options->consume(options->callback_ctx, final, filename, error, error_size);
+            bool removed = nk_remove_utf8(final) == 0;
+            bool synced = nk_platform_sync_dir(dest_dir);
+            if (!removed || !synced) {
+                stage_import_refuse(error, error_size, "Nakagawa could not clear the temporary font copy.");
+                consumed = false;
+            }
+        }
+    }
+    if (failure) {
+        if (copied && !promoted) (void)nk_remove_utf8(temp);
+        if (promoted && saved_digest) {
+            /* Retain the pending record when rollback is blocked so the next launch can retry. */
+            (void)stage_import_resolve(dest_dir, final, receipt, digest, filename, false);
+        } else {
+            if (promoted) (void)nk_remove_utf8(final);
+            if (saved_digest) (void)nk_remove_utf8(receipt);
+            if (promoted || saved_digest) (void)nk_platform_sync_dir(dest_dir);
+        }
+        stage_import_refuse(error, error_size, failure);
+    }
+    if (lease && promoted && !failure) {
+        snprintf(lease->dir, sizeof(lease->dir), "%s", dest_dir);
+        snprintf(lease->path, sizeof(lease->path), "%s", final);
+        snprintf(lease->pending, sizeof(lease->pending), "%s", pending);
+        snprintf(lease->record, sizeof(lease->record), "%s", digest);
+        *options->lease = lease;
+    } else {
+        stage_lock_release(lock);
+        free(lease);
+    }
+    if (!promoted || failure || !consumed) return false;
+    if (out_path && !options->consume) snprintf(out_path, out_path_size, "%s", final);
+    if (out_sha256) memcpy(out_sha256, record.sha, sizeof(record.sha));
+    return true;
+}
+
+/* Match one direct child of the player's own imports directory. Resolve the
+ * parent's aliases, but require imports itself to be under the real app-data
+ * root so a redirected imports directory does not grant deletion rights. */
+static bool stage_import_disc_path(const char *path, char dir[NK_MAX_PATH],
+                                   char actual[NK_MAX_PATH], char digest[NK_MAX_PATH]) {
+    if (!path || !*path) return false;
+    const char *name = strrchr(path, '/');
+    if (nk_platform_path_separator() == '\\') {
+        const char *backslash = strrchr(path, '\\');
+        if (backslash && (!name || backslash > name)) name = backslash;
+    }
+    if (!name || !stage_import_filename_safe(name + 1)) return false;
+    size_t parent_len = (size_t)(name - path);
+    char root[NK_MAX_PATH], real_root[NK_MAX_PATH], parent[NK_MAX_PATH], real_parent[NK_MAX_PATH];
+    if (parent_len == 0 || parent_len >= sizeof(parent)) return false;
+    memcpy(parent, path, parent_len);
+    parent[parent_len] = '\0';
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !nk_platform_real_path(root, real_root, sizeof(real_root)) ||
+        !stage_title_join(dir, NK_MAX_PATH, real_root, "imports") ||
+        !nk_platform_real_path(parent, real_parent, sizeof(real_parent)) ||
+        nk_platform_compare_file_names(dir, real_parent) != 0 ||
+        !stage_title_join(actual, NK_MAX_PATH, dir, name + 1)) return false;
+    int n = snprintf(digest, NK_MAX_PATH, "%s%c.%s.sha256", dir, nk_platform_path_separator(), name + 1);
+    return n > 0 && n < NK_MAX_PATH;
+}
+
+static bool stage_import_owned(const char *actual, const char *digest) {
+    StageImportRecord record;
+    const char *name = strrchr(actual, nk_platform_path_separator()) + 1;
+    return stage_import_read_digest(digest, &record) &&
+           nk_platform_compare_file_names(name, record.name) == 0 &&
+           stage_import_match_record(actual, &record) == STAGE_IMPORT_MATCHED_FILE;
+}
+
+bool player_stage_path_is_imported_disc(const char *path) {
+    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
+    return stage_import_disc_path(path, dir, actual, digest) && stage_import_owned(actual, digest);
+}
+
+bool player_stage_remove_imported_disc(const char *path) {
+    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH], lock_path[NK_MAX_PATH];
+    if (!stage_import_disc_path(path, dir, actual, digest) ||
+        !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock")) return false;
+    PlayerStageLock lock;
+    if (stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
+    bool ok = stage_import_owned(actual, digest) && nk_remove_utf8(actual) == 0 &&
+              nk_platform_sync_dir(dir) && nk_remove_utf8(digest) == 0 &&
+              nk_platform_sync_dir(dir);
+    stage_lock_release(&lock);
+    return ok;
 }
