@@ -806,8 +806,8 @@ is the `addu`'s. Under the census it keeps the run-time verdict as that `addu` d
 alloca free written that way keeps the restore (#3858). The walk finds those values in a pass of
 its own before it decides any write of `$sp`, so a subu where a path that gives its register
 another value joins one that gives it a negative one is an alloca, whichever path it walks
-first; a subu that is a delay slot and a branch target is decided by both ways in (review of
-#3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
+first; a subu that is a delay slot and a branch target is decided by both ways in (review
+of #3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
 a value it cannot see stays an alloca. Once a restore is void, the first restore recorded after
 the release is the chain's. A body that leaves that way by returning tells the drain that ran it
 (`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
