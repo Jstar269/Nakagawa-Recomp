@@ -55,7 +55,8 @@ The doctor requires Windows 11 x64, PowerShell 7.6+ (`pwsh`), and CPython 3.15.x
 `mingw32-make`, `gcc`, and `g++`, records their first version line, and fails when they do not
 resolve from an MSYS2 UCRT64 path. It checks the SDL3 import library and discovers a usable Vulkan
 SDK using `-vulkan-sdk`, `VULKAN_SDK`, then the newest numerically named `C:\VulkanSDK\<version>`
-installation. SDK validity requires the headers and loader import library needed by the build,
+installation, then the MSYS2 UCRT64 Vulkan packages
+([the order](SETUP.md#supported-development-baseline)). SDK validity requires the headers and loader import library needed by the build,
 not just a directory name. `glslc` is not required when the checked-in shader source, embedding,
 and manifest hashes pass `shader_embed.py verify`; it is checked when that authoritative
 provenance gate reports that regeneration is required.

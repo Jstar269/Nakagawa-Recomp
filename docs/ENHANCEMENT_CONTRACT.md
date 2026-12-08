@@ -2803,6 +2803,15 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   `software_ge`. An explicitly selected GDI or software GE path alone does not trigger the notice.
   The notice shares the player's "Drawn in software" heading and explains why the game may run slower and
   how to hide the notice.
+- **Device features in the player.** The same event can append `missing_features`, a list of Vulkan
+  capabilities the run requested but its device lacks. It leaves the existing presenter, GE and fallback
+  values unchanged, so an older player still reads the path. The game page names the missing features and can
+  also explain that Vulkan is running on the CPU. The library card shows a Graphics Note indicator without
+  changing its size. Graphics notices are separate from package status. Hide keeps the recorded status and
+  hides the named features for this game during the player session. If a later launch reports a newly missing
+  feature alongside hidden ones, the game page names the new feature and keeps the others hidden. Each launch
+  reads a fresh status. A record without the optional field has no feature list. The feature list is not
+  added to the in-window overlay.
 - **Not in the window.** An effect the GPU renderer hands to the software rasterizer while the game runs (a
   `render_fallback` event) is named on the game's page in the player, not over the picture: the in-game UI is made
   at start so that no present pays for it, an authentic run with nothing to say at start makes none, and the notice

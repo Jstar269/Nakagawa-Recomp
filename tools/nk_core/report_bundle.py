@@ -31,6 +31,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 import zipfile
 
 try:
@@ -232,15 +233,28 @@ def _decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _tail(data: bytes, limit: int) -> tuple[bytes, int]:
+def _tail(data: bytes, limit: int, newline: bytes = b"\n") -> tuple[bytes, int]:
     """The last ``limit`` bytes from the first whole line, and how many bytes were cut."""
     if len(data) <= limit:
         return data, 0
     cut = len(data) - limit
-    newline = data.find(b"\n", cut)
-    if newline == -1:
-        return data[cut:], cut
-    return data[newline + 1:], newline + 1
+    # A UTF-16 newline occupies one two-byte code unit; neither a cut nor a match
+    # may split a code unit or mistake a neighbouring character's byte for LF.
+    width = len(newline)
+    cut += -cut % width
+    end = data.find(newline, cut)
+    while end != -1 and end % width:
+        end = data.find(newline, end + 1)
+    if end != -1:
+        return data[end + width:], end + width
+    if width == 2:
+        # A complete UTF-16 character can span two code units at the cutoff.
+        byteorder: Literal["little", "big"] = "little" if newline == b"\n\x00" else "big"
+        before = int.from_bytes(data[cut - 2:cut], byteorder)
+        after = int.from_bytes(data[cut:cut + 2], byteorder)
+        if 0xD800 <= before <= 0xDBFF and 0xDC00 <= after <= 0xDFFF:
+            cut += 2
+    return data[cut:], cut
 
 
 # --------------------------------------------------------------------------------------------
@@ -309,18 +323,23 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
         size = path.stat().st_size
         start = max(0, size - limit - _LOG_TAIL_MARGIN)
         with path.open("rb") as stream:
-            if start:
-                stream.seek(start)
+            # Remember the byte order even when the retained window omits the BOM.
+            encoding = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(stream.read(2))
+            if encoding:
+                start += start % 2
+            stream.seek(start)
             raw = stream.read(limit + _LOG_TAIL_MARGIN)
     except OSError as exc:
         plan.skipped.append((label, f"could not be read ({exc.strerror or exc})"))
         return None
-    raw, window_cut = _tail(raw, limit)
+    newline = "\n".encode(encoding) if encoding else b"\n"
+    raw, window_cut = _tail(raw, limit, newline)
     cut = start + window_cut
-    if not looks_like_text(raw):
+    text = raw.decode(encoding, errors="replace") if encoding and cut else _decode(raw)
+    if not looks_like_text(text.encode("utf-8") if encoding else raw):
         plan.skipped.append((label, "is not plain text"))
         return None
-    text = redact_text(_decode(raw), identity)
+    text = redact_text(text, identity)
     note = f"first {cut} bytes left out" if cut else ""
     if cut:
         text = f"[{cut} earlier bytes left out]\n" + text

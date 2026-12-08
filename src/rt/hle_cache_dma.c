@@ -67,7 +67,20 @@ static void dcache_range_notify_gpu(uint32_t addr, uint32_t size) {
     sr_gpu_vram_dirty(addr, size);
 }
 
+/* The whole-cache forms report every guest RAM byte the arena holds, not only main RAM at
+ * SR_RAM_BASE. An executable linked at address zero keeps its data, and with it any RAM
+ * texture it builds, in the flat arena below the VRAM window. Hot Shots Tennis is one such
+ * title: it copies its glyph atlas there and then calls sceKernelDcacheWritebackAll, and while
+ * the notice named main RAM only, new glyphs stayed blank. Nothing is mapped below
+ * SR_PSP_UNMAPPED_END. Everything from the VRAM window up to SR_RAM_BASE is skipped: VRAM for
+ * the reason the range form skips it, and the renderer reads any 0x04xxxxxx address as VRAM,
+ * so a notice past the window's end would mark every render target CPU-written and draw
+ * stale CPU bytes over the GPU's pictures. The compact arena maps only main RAM, VRAM and the
+ * scratchpad, so it has no such low data and keeps the main-RAM notice. */
 static void dcache_all_notify_gpu(void) {
+#ifndef SR_LITE_COMPACT_MEMORY
+    sr_gpu_vram_dirty(SR_PSP_UNMAPPED_END, SR_VRAM_CPU_BASE - SR_PSP_UNMAPPED_END);
+#endif
     sr_gpu_vram_dirty(SR_RAM_BASE, SR_GUEST_RAM_SIZE);
 }
 
@@ -143,6 +156,32 @@ void hle_register_dcache_handlers(void) {
      * real successes on this coherent memory like the writebacks above. */
     sr_hle_register(0xbfa98062u, "sceKernelDcacheInvalidateRange", h_DcacheRangeMaintenance);
     sr_hle_register(0x34b9fa9eu, "sceKernelDcacheWritebackInvalidateRange", h_DcacheWritebackInvalidateRange);
+}
+
+/* An inline data-cache `cache` instruction (#3754). The kernel's own data-cache calls are loops of
+ * these instructions, one per 64-byte line (uOFW's sysmem, src/kd/sysmem/start.S at f7b06231,
+ * behaviour reference: sceKernelDcacheWritebackRange is op 0x1A, sceKernelDcacheInvalidateRange
+ * 0x19, sceKernelDcacheWritebackInvalidateRange 0x1B, each at the line's address, and
+ * sceKernelDcacheWritebackInvalidateAll is op 0x14 over every cache index). A title that runs
+ * such a loop itself, instead of calling the kernel, gets the same renderer notice those calls
+ * give above, for what each instruction covers. Codegen emits these calls for exactly those four
+ * ops (tools/lowering_plan.py, DCACHE_GPU_NOTICES); every other `cache` function is in none of
+ * those calls and still translates to nothing. Nothing here is guest-visible: the instruction
+ * still changes no guest state, as before. */
+
+/* Ops 0x19, 0x1A and 0x1B name a guest address: the 64-byte line holding it (PPSSPP's
+ * interpreter treats the line as 0x40 bytes too, behaviour reference only). A line outside the
+ * guest arena is no guest RAM, so it reports nothing. */
+void sr_dcache_line_notify_gpu(uint32_t addr) {
+    const uint32_t line = addr & ~(SR_DCACHE_LINE_BYTES - 1u);
+    if (!sr_inrange_n(line, SR_DCACHE_LINE_BYTES)) return;
+    dcache_range_notify_gpu(line, SR_DCACHE_LINE_BYTES);
+}
+
+/* Op 0x14 picks its line by cache index, so the address does not name the memory it writes back:
+ * all of RAM, as sceKernelDcacheWritebackInvalidateAll, built from it, reports. */
+void sr_dcache_all_notify_gpu(void) {
+    dcache_all_notify_gpu();
 }
 
 void sr_stale_note_cache_op(uint32_t addr) {

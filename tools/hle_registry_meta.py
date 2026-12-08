@@ -3266,6 +3266,22 @@ for _kind, _oracle_cell, _selftest_cell, *_kind_handlers in _UTILITY_NONE_KINDS:
             ),
         }
 
+# The gamedata install's first Update while RUNNING declines the install (#3387): nothing is copied
+# from PSP_GAME/INSDIR and nothing is created on the Memory Stick, and the dialog finishes with the
+# common result 1 (CANCEL) instead of the result 0 it once gave after copying nothing.
+HANDLER_METADATA["h_GamedataDialogUpdate"]["limitation"] += (
+    "; after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is "
+    "copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on "
+    "stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the "
+    "dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that "
+    "stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from "
+    "hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, "
+    "Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status "
+    "sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog "
+    "model, UNMEASURED for this dialog (selftest: "
+    "test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)"
+)
+
 # Opt-in online ad hoc handlers (#1139): PPSSPP-derived, not PSP-measured; fail closed with
 # 0x80010086 unless SR_ADHOC_ENABLED=1.
 _ADHOC_ONLINE_HANDLERS = (

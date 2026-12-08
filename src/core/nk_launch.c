@@ -86,9 +86,8 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
    So the launcher asks the executable: a runtime that reads the switch holds the name of the
    variable its file comes from in its data. An executable that cannot be read (or no memory
    to read it with) answers true, so the launch itself reports what is wrong with it. */
-bool nk_launch_runtime_reads_cheats(const char *executable_path) {
-    static const char marker[] = "SR_CHEATS_" "FILE";
-    const size_t marker_len = sizeof(marker) - 1u;
+static bool launch_runtime_names(const char *executable_path, const char *marker) {
+    const size_t marker_len = strlen(marker);
     const size_t block_size = 65536u;
     unsigned char *block;
     size_t kept = 0u;
@@ -122,26 +121,37 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path) {
     return found;
 }
 
+bool nk_launch_runtime_reads_cheats(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_CHEATS_" "FILE");
+}
+
+/* The same question for the Cheats panel's saved choices: a runtime built before them reads the
+   cheat file and ignores the choices, so it would run a cheat the user turned off. */
+bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
    does. False, with `out_path` empty, when the session names none and has no per-user
    data directory or no PSP disc ID, or the path does not fit; the runtime then says that no
    file is named and applies nothing. */
-static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, size_t out_size) {
+static bool launch_cheats_file_for(const char *named, const char *user_data_root, const char *disc_id,
+                                   char *out_path, size_t out_size) {
     int written;
     if (!out_path || out_size == 0u) return false;
     out_path[0] = '\0';
-    if (session->config.cheats_file[0]) {
-        written = snprintf(out_path, out_size, "%s", session->config.cheats_file);
+    if (named && named[0]) {
+        written = snprintf(out_path, out_size, "%s", named);
     } else {
         char disc[NK_MAX_DISC_ID_LEN + 8];
         char sep = nk_platform_path_separator();
-        if (!session->user_data_root[0] ||
-            !nk_title_manifest_package_dir_name(session->disc_id, NULL, disc, sizeof(disc))) {
+        if (!user_data_root || !user_data_root[0] || !disc_id ||
+            !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
             return false;
         }
-        written = snprintf(out_path, out_size, "%s%ccheats%c%s.ini", session->user_data_root, sep,
+        written = snprintf(out_path, out_size, "%s%ccheats%c%s.ini", user_data_root, sep,
                            sep, disc);
         /* No file of the title's own, but a cheat database (cheats/cheat.db, which Settings
            downloads or imports; src/player/cheat_db.h): the runtime reads this disc's _S
@@ -149,7 +159,7 @@ static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, s
         if (written >= 0 && (size_t)written < out_size && !nk_platform_file_exists(out_path)) {
             char database[NK_MAX_PATH];
             int db_written = snprintf(database, sizeof(database), "%s%ccheats%ccheat.db",
-                                      session->user_data_root, sep, sep);
+                                      user_data_root, sep, sep);
             if (db_written > 0 && (size_t)db_written < sizeof(database) &&
                 (size_t)db_written < out_size && nk_platform_file_exists(database)) {
                 memcpy(out_path, database, (size_t)db_written + 1u);
@@ -157,6 +167,35 @@ static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, s
             }
         }
     }
+    if (written < 0 || (size_t)written >= out_size) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, size_t out_size) {
+    return launch_cheats_file_for(session->config.cheats_file, session->user_data_root, session->disc_id,
+                                  out_path, out_size);
+}
+
+bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
+                                 size_t out_size) {
+    return launch_cheats_file_for(NULL, user_data_root, disc_id, out_path, out_size);
+}
+
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
+                                  size_t out_size) {
+    char disc[NK_MAX_DISC_ID_LEN + 8];
+    char sep = nk_platform_path_separator();
+    int written;
+    if (!out_path || out_size == 0u) return false;
+    out_path[0] = '\0';
+    if (!user_data_root || !user_data_root[0] || !disc_id ||
+        !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
+        return false;
+    }
+    written = snprintf(out_path, out_size, "%s%ccheats%c%s.choices", user_data_root, sep, sep, disc);
     if (written < 0 || (size_t)written >= out_size) {
         out_path[0] = '\0';
         return false;
@@ -357,6 +396,147 @@ static bool launch_store_writable_dir(const char *candidate, char *out_path,
         return false;
     }
     safe_copy_path(out_path, out_size, absolute);
+    return true;
+}
+
+NkMemstickRootVerdict nk_launch_memstick_root_verdict(NkMemstickRootOrigin origin, bool resolved,
+                                                      NkVolumeKind kind, bool is_volume_root) {
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    if (!resolved) return named ? NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED : NK_MEMSTICK_ROOT_ALLOWED;
+    if (is_volume_root) return NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT;
+    if (!named) return NK_MEMSTICK_ROOT_ALLOWED;
+    switch (kind) {
+        case NK_VOLUME_FIXED:
+        case NK_VOLUME_NOT_CHECKED: return NK_MEMSTICK_ROOT_ALLOWED;
+        case NK_VOLUME_REMOVABLE:   return NK_MEMSTICK_ROOT_REFUSED_REMOVABLE;
+        case NK_VOLUME_REMOTE:      return NK_MEMSTICK_ROOT_REFUSED_REMOTE;
+        default:                    return NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME;
+    }
+}
+
+/* Cuts `path` back to its parent folder, in place. A root stays whole ("/", "C:\", "\\?\C:\"),
+ * a UNC or extended path ends at its share or drive, and a lone relative name becomes ".".
+ * False when there is no parent left to try. */
+static bool launch_cut_to_parent(char *path) {
+    const size_t length = strlen(path);
+    size_t end = length;
+    while (end > 1u && nk_platform_is_path_separator(path[end - 1u])) end--;
+    size_t cut = end;
+    while (cut > 0u && !nk_platform_is_path_separator(path[cut - 1u])) cut--;
+    if (cut == 0u) {
+        if ((end == 1u && path[0] == '.') || memchr(path, ':', end) != NULL) return false;
+        path[0] = '.';
+        path[1] = '\0';
+        return true;
+    }
+    size_t keep = cut - 1u;
+    while (keep > 0u && nk_platform_is_path_separator(path[keep - 1u])) keep--;
+    if (keep == 0u || path[keep - 1u] == ':') keep = cut;
+    if (keep >= length) return false;
+    path[keep] = '\0';
+    if (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1])) {
+        const char *rest = path + 2;
+        while (*rest && !nk_platform_is_path_separator(*rest)) rest++;
+        if (*rest == '\0') return false; /* "\\server", "\\?" or "\\": no folder */
+    }
+    return true;
+}
+
+/* The reason= word of the MEMSTICK_ROOT_REFUSED log line. Lowercase like the player's other
+ * reason= values: these words name a log detail, not a problem-report code, and an uppercase
+ * literal in this file is read as one (tools/test_failure_codes.py). */
+static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict) {
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:  return "volume_root";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:    return "removable";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:       return "remote";
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME: return "other_volume";
+        case NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED:   return "unresolved";
+        default:                                    return "allowed";
+    }
+}
+
+/* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
+ * created or written through it (#3739). A candidate that does not exist yet is judged by its
+ * nearest existing folder, resolved through links, junctions and subst drives. On refusal
+ * last_error tells the user what to choose instead, a MEMSTICK_ROOT_REFUSED line goes to the
+ * log, and false is returned. */
+static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *candidate,
+                                         NkMemstickRootOrigin origin) {
+    char probe[NK_MAX_PATH * 2];
+    char resolved[NK_MAX_PATH * 2];
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    bool found = false;
+    bool is_candidate = true;
+    resolved[0] = '\0';
+    if (!nk_platform_absolute_path(candidate, probe, sizeof(probe))) {
+        size_t length = strlen(candidate);
+        if (length >= sizeof(probe)) length = 0u;
+        memcpy(probe, candidate, length);
+        probe[length] = '\0';
+    }
+    while (probe[0] != '\0') {
+        if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
+            found = true;
+            break;
+        }
+        if (!launch_cut_to_parent(probe)) break;
+        is_candidate = false;
+    }
+    /* A folder still to be made below an existing one is never a volume's top folder. */
+    const NkMemstickRootVerdict verdict = nk_launch_memstick_root_verdict(
+        origin, found, kind, found && is_candidate && is_root);
+    if (verdict == NK_MEMSTICK_ROOT_ALLOWED) return true;
+
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    const char *what = named ? "SR_MEMSTICK names" : "The save folder Nakagawa chose for this game is";
+    const char *fix = named
+        ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+          "this computer's own disk, such as a new folder in your Documents."
+        : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
+          "own on this computer's own disk and start the game again.";
+    const char *where = "";
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:
+            where = "the top folder of a whole drive or volume, not a folder of its own";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:
+            where = "a folder on a removable drive: a USB stick, or a card such as a PSP Memory "
+                    "Stick or an SD card. Nakagawa never uses a real card as its emulated Memory "
+                    "Stick";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:
+            where = "a folder on a network drive or share. Nakagawa keeps its emulated Memory "
+                    "Stick on this computer";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME:
+            where = "a folder on a drive that is not this computer's own disk (a CD or DVD "
+                    "drive, or a drive whose type Windows could not tell)";
+            break;
+        default:
+            where = "a folder whose drive could not be checked: no part of its path could be "
+                    "found";
+            break;
+    }
+    snprintf(session->last_error, sizeof(session->last_error),
+             "Emulated Memory Stick folder refused: %.600s. %s %s. %s",
+             candidate, what, where, fix);
+    fprintf(stderr, "[LAUNCH] MEMSTICK_ROOT_REFUSED reason=%s origin=%s path=%.600s "
+                    "resolved=%.600s\n",
+            launch_memstick_verdict_reason(verdict), named ? "SR_MEMSTICK" : "derived",
+            candidate, found ? resolved : "(none)");
+    return false;
+}
+
+/* A Memory Stick root candidate inside Nakagawa's own folders: checked
+ * (NK_MEMSTICK_ROOT_DERIVED), then stored when it is writable. False only when the check
+ * refuses it, with last_error set; an unwritable candidate leaves memstick_root empty for the
+ * next one. */
+static bool launch_store_derived_memstick(NkLaunchSession *session, const char *candidate) {
+    if (!launch_memstick_root_allowed(session, candidate, NK_MEMSTICK_ROOT_DERIVED)) return false;
+    (void)launch_store_writable_dir(candidate, session->memstick_root,
+                                    sizeof(session->memstick_root));
     return true;
 }
 
@@ -1101,6 +1281,21 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
+        nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
+        game->is_sample || game->is_showcase_package) {
+        if (reason && reason_size) snprintf(reason, reason_size,
+            "An Android package requires a stock library disc with a valid source path.");
+        return false;
+    }
+    return nk_title_manifest_import_android_package(
+        inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path,
+        SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
     const char *user_data_root,
     const NkGameEntry *game,
@@ -1620,6 +1815,13 @@ NkResult nk_launch_prepare_session_with_declarations(
                 nk_title_catalog_snapshot_release(&title_snapshot);
                 return NK_ERROR_IO;
             }
+            /* A real card, a network share or a drive's top folder is refused before any
+               folder or probe file is made there (#3739). */
+            if (forced_state > 0 &&
+                !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
                                            sizeof(session->memstick_root))) {
@@ -1636,8 +1838,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(game->prepared_root, "memstick",
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     }
     if (!session->package_launch && session->memstick_root[0] == 0 &&
@@ -1645,8 +1849,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(session->working_directory, entry->memory_stick_root,
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     }
     if (session->memstick_root[0] == 0) {
@@ -1656,8 +1862,10 @@ NkResult nk_launch_prepare_session_with_declarations(
                              : (session->title_id[0] ? session->title_id : "unidentified");
             char cand_ms[NK_MAX_PATH * 2];
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
-                (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                                sizeof(session->memstick_root));
+                if (!launch_store_derived_memstick(session, cand_ms)) {
+                    nk_title_catalog_snapshot_release(&title_snapshot);
+                    return NK_ERROR_IO;
+                }
             }
         }
     }
@@ -1847,6 +2055,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     char env_adhoc_off_file[NK_MAX_PATH + 32];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
+    char env_cheats_choices[NK_MAX_PATH + 24];
     char sep = nk_platform_path_separator();
 
     if (!memchr(session->config.guest_memory_channel, '\0',
@@ -1867,7 +2076,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     } else {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=%d", session->config.fps_cap);
     }
-    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=1");
+    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);
     snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d", session->config.resolution_scale);
     snprintf(env_present_scaling, sizeof(env_present_scaling), "SR_PRESENT_SCALING=%s",
              session->config.present_scaling == NK_PRESENT_SCALING_INTEGER ? "integer" :
@@ -2114,12 +2323,14 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     snprintf(env_guest_memory_channel, sizeof env_guest_memory_channel,
              "SR_GUEST_MEMORY_CHANNEL=%s", session->config.guest_memory_channel);
     envp[env_count++] = env_guest_memory_channel;
-    /* Cheats (#2639, src/rt/cheats.h): the switch and the file, both always exported so an
-       inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
+    /* Cheats (#2639, src/rt/cheats.h): the switch, the file and the saved choices, all always
+       exported so an inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
        of the game as it is, so a session with one refuses to launch with cheats on. */
     {
         char cheats_file[NK_MAX_PATH];
+        char cheats_choices[NK_MAX_PATH];
         cheats_file[0] = '\0';
+        cheats_choices[0] = '\0';
         if (session->config.cheats) {
             if (session->config.headless_accept_presented_frames > 0u) {
                 snprintf(session->last_error, sizeof(session->last_error),
@@ -2135,10 +2346,29 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                 return NK_ERROR_GENERIC;
             }
             (void)launch_cheats_file(session, cheats_file, sizeof(cheats_file));
+            /* The Cheats panel's saved choices for the title (nk_cheats.h), when it has any and
+               the file is the title's own or the database's: a file the session names
+               (--cheats-file) is read as it is written. A package built before the choices
+               existed would read the cheat file and ignore them. It is not started that way. */
+            if (session->config.cheats_file[0] ||
+                !nk_launch_cheat_choices_path(session->user_data_root, session->disc_id, cheats_choices,
+                                              sizeof(cheats_choices)) ||
+                !nk_platform_file_exists(cheats_choices)) {
+                cheats_choices[0] = '\0';
+            }
+            if (cheats_choices[0] && !nk_launch_runtime_reads_cheat_choices(session->executable_path)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "Cheats are on with choices from the Cheats panel, but this game's package was "
+                         "built before the panel existed and would ignore them. Rebuild the package, or "
+                         "turn cheats off.");
+                return NK_ERROR_GENERIC;
+            }
         }
         envp[env_count++] = session->config.cheats ? "SR_CHEATS=1" : "SR_CHEATS=0";
         snprintf(env_cheats_file, sizeof(env_cheats_file), "SR_CHEATS_FILE=%s", cheats_file);
         envp[env_count++] = env_cheats_file;
+        snprintf(env_cheats_choices, sizeof(env_cheats_choices), "SR_CHEATS_CHOICES=%s", cheats_choices);
+        envp[env_count++] = env_cheats_choices;
     }
     /* What the pause overlay shows and draws with, beside the game's name (SR_GAME_TITLE
      * below): the disc ID and the player's folder for the UI fonts. Always exported, so an

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 import os
 import re
@@ -58,19 +59,72 @@ def _version_key(name: str) -> tuple[int, ...] | None:
     return tuple(int(part) for part in name.split("."))
 
 
+#: Where discover_vulkan_sdk_source found the SDK, in the order it looks.
+SOURCE_EXPLICIT = "explicit path"
+SOURCE_ENVIRONMENT = "VULKAN_SDK"
+SOURCE_INSTALL_ROOT = "Vulkan SDK install folder"
+SOURCE_UCRT64 = "MSYS2 UCRT64 packages"
+
+_DEFAULT_UCRT64_PREFIX = r"C:\msys64\ucrt64"
+
+
+def default_ucrt64_prefixes() -> list[Path]:
+    """The MSYS2 UCRT64 prefixes to look in, in the order the build picks its toolchain.
+
+    A ``bin`` folder of a prefix named ``ucrt64`` already on PATH, then MSYS_PATH (the
+    prefix or its ``bin``), then the default MSYS2 install. Windows only: elsewhere the
+    Vulkan headers are system headers and there is no SDK folder by default.
+    """
+
+    if os.name != "nt":
+        return []
+    prefixes: list[Path] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        folder = Path(entry.strip().strip('"'))
+        if folder.name.lower() == "bin" and folder.parent.name.lower() == "ucrt64":
+            prefixes.append(folder.parent)
+    msys_path = os.environ.get("MSYS_PATH", "").strip()
+    if msys_path:
+        folder = Path(msys_path)
+        prefixes.append(folder.parent if folder.name.lower() == "bin" else folder)
+    prefixes.append(Path(_DEFAULT_UCRT64_PREFIX))
+    return prefixes
+
+
 def discover_vulkan_sdk(
     explicit: Path | str | None = None,
     *,
     environment: str | None = None,
     install_root: Path | str = r"C:\VulkanSDK",
+    ucrt64_prefixes: Iterable[Path | str] | None = None,
 ) -> Path:
-    """Resolve an SDK in explicit, environment, then newest-valid-install order."""
+    """Resolve an SDK: explicit, environment, newest valid install, then MSYS2 UCRT64."""
+
+    return discover_vulkan_sdk_source(
+        explicit, environment=environment, install_root=install_root,
+        ucrt64_prefixes=ucrt64_prefixes,
+    )[0]
+
+
+def discover_vulkan_sdk_source(
+    explicit: Path | str | None = None,
+    *,
+    environment: str | None = None,
+    install_root: Path | str = r"C:\VulkanSDK",
+    ucrt64_prefixes: Iterable[Path | str] | None = None,
+) -> tuple[Path, str]:
+    """The SDK discover_vulkan_sdk resolves, and which of the ``SOURCE_*`` places held it.
+
+    An explicit path or VULKAN_SDK that is unusable is an error, never a reason to look
+    further. The MSYS2 UCRT64 prefixes (*ucrt64_prefixes*; ``default_ucrt64_prefixes()``
+    when None) are tried only after no installed SDK was found.
+    """
 
     explicit_value = str(explicit) if explicit is not None else ""
     if explicit_value.strip():
         candidate = _resolve(Path(explicit_value))
         if is_usable_vulkan_sdk(candidate):
-            return candidate
+            return candidate, SOURCE_EXPLICIT
         raise VulkanSdkError(
             f"Explicit -vulkan-sdk path is not usable: {explicit_value}. "
             "It must contain Include/vulkan/vulkan.h and Lib/vulkan-1.lib."
@@ -80,7 +134,7 @@ def discover_vulkan_sdk(
     if environment_value and environment_value.strip():
         candidate = _resolve(Path(environment_value))
         if is_usable_vulkan_sdk(candidate):
-            return candidate
+            return candidate, SOURCE_ENVIRONMENT
         raise VulkanSdkError(
             f"VULKAN_SDK points to an unusable Vulkan SDK: {environment_value}. "
             "Clear it, correct it, or pass --vulkan-sdk with a current SDK."
@@ -99,11 +153,19 @@ def discover_vulkan_sdk(
 
     for _version, candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
         if is_usable_vulkan_sdk(candidate):
-            return _resolve(candidate)
+            return _resolve(candidate), SOURCE_INSTALL_ROOT
+
+    # The project's own Windows setup installs the loader and its headers as MSYS2 UCRT64
+    # packages, which are a usable SDK without a separate Vulkan SDK install.
+    prefixes = default_ucrt64_prefixes() if ucrt64_prefixes is None else ucrt64_prefixes
+    for prefix in prefixes:
+        if is_usable_vulkan_sdk(Path(prefix)):
+            return _resolve(Path(prefix)), SOURCE_UCRT64
 
     raise VulkanSdkError(
-        "No usable Vulkan SDK found. Pass --vulkan-sdk <path> or set VULKAN_SDK to a current "
-        "SDK containing Include/vulkan/vulkan.h and Lib/vulkan-1.lib."
+        "No usable Vulkan SDK found. Pass --vulkan-sdk <path>, set VULKAN_SDK to a current "
+        "SDK containing Include/vulkan/vulkan.h and Lib/vulkan-1.lib, or install the MSYS2 "
+        "UCRT64 vulkan-headers and vulkan-loader packages."
     )
 
 

@@ -121,10 +121,13 @@ PUBLIC_TARGETS := \
 	launcher-secret-selftest \
 	coro-selftest \
 	coro-selftest-asm \
+	hle-dialog-render-selftest \
 	hle-thread-selftest \
 	aot-return-boundary-thread-selftest \
 	hle-thread-selftest-build \
 	hle-thread-compact-selftest \
+	sdl3-headless-shim \
+	sdl3-headless-selftest \
 	hle-title-selftest \
 	hle-title-selftest-one \
 	dispatch-selftest \
@@ -358,10 +361,13 @@ HELP_DESCRIPTION_nk-ui-focus-selftest := build and run the nk_ui focus graph, in
 HELP_DESCRIPTION_launcher-secret-selftest := build and run the launcher's hidden moment, its themes and the Love All table, SDL-free
 HELP_DESCRIPTION_coro-selftest := run the coroutine selftest
 HELP_DESCRIPTION_coro-selftest-asm := run the coroutine selftest on the Android stack-switch backend (POSIX hosts)
+HELP_DESCRIPTION_hle-dialog-render-selftest := check utility dialog acknowledgement through SDL3/Vulkan and savedata
 HELP_DESCRIPTION_hle-thread-selftest := build and run the HLE thread selftest
 HELP_DESCRIPTION_aot-return-boundary-thread-selftest := run the real recomp/scheduler thread-boundary regression
 HELP_DESCRIPTION_hle-thread-selftest-build := build the HLE thread selftest only
 HELP_DESCRIPTION_hle-thread-compact-selftest := build and run the HLE thread selftest in Lite's compact layout
+HELP_DESCRIPTION_sdl3-headless-shim := build the headless SDL3 stand-in for hosts without SDL3 (NK_HEADLESS_SDL3=1)
+HELP_DESCRIPTION_sdl3-headless-selftest := check the headless SDL3 stand-in's contracts
 HELP_DESCRIPTION_hle-title-selftest := run title-configured HLE selftests
 HELP_DESCRIPTION_hle-title-selftest-one := run one title-configured HLE selftest
 HELP_DESCRIPTION_dispatch-selftest := run the production dispatch selftest
@@ -384,7 +390,7 @@ HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills n
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
-HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object
+HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object, and the fixed-function colour-stage plan (#3494) against ge.c's arithmetic
 HELP_DESCRIPTION_ge-flight-overhead := measure the disarmed flight recorder cost on the GE draw path (recorder linked vs absent; no game data)
 HELP_DESCRIPTION_vfpu-tables-selftest := run the VFPU table-loader selftest
 HELP_DESCRIPTION_watchpoints-file-selftest := run the watchpoints-file selftest

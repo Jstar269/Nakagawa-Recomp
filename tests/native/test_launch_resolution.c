@@ -337,6 +337,7 @@ static int write_launch_environment_probe(void) {
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
     const char *cheats_file = getenv("SR_CHEATS_FILE");
+    const char *cheats_choices = getenv("SR_CHEATS_CHOICES");
     int ok = fprintf(f,
                      "PSP_ISO=%s\n"
                      "NK_LAUNCH_TEST_UNRELATED=%s\n"
@@ -420,6 +421,7 @@ static int write_launch_environment_probe(void) {
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
+    if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
     /* Subtest 21 sets NK_LAUNCH_TEST_DIE so the probe ends without an exit status the wait can
      * tell from a timeout's: killed by a signal on POSIX, exit code 0xFFFFFFFF on Windows. */
@@ -616,6 +618,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_cheats, had_cheats_file;
     char *old_cheats = capture_environment_value("SR_CHEATS", &had_cheats);
     char *old_cheats_file = capture_environment_value("SR_CHEATS_FILE", &had_cheats_file);
+    bool had_cheats_choices;
+    char *old_cheats_choices = capture_environment_value("SR_CHEATS_CHOICES", &had_cheats_choices);
+    set_environment_value("SR_CHEATS_CHOICES", "poisoned-parent-choices");
     set_environment_value("SR_CHEATS", "1");
     set_environment_value("SR_CHEATS_FILE", "poisoned-parent-cheats");
     /* Nor an inherited Ace Mode line (src/rt/ace.h): a session the player did not resolve on
@@ -895,6 +900,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_CHEATS=0\n") != NULL);
     assert(strstr(observed, "SR_CHEATS_FILE=\n") != NULL);
     assert(strstr(observed, "poisoned-parent-cheats") == NULL);
+    /* Nor an inherited choices file: with cheats off the variable is exported empty. */
+    assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+    assert(strstr(observed, "poisoned-parent-choices") == NULL);
     assert(strcmp(session.config.ace_spec, "off") == 0);   /* prepare_session's default */
     assert(strstr(observed, "SR_ACE=off\n") != NULL);
     assert(strstr(observed, "SR_ACE_REPORT=\n") != NULL);   /* the parent's path is masked */
@@ -1011,6 +1019,53 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_CHEATS=1\n") != NULL);
         assert(strstr(observed, expected) != NULL);
         assert(strstr(observed, "poisoned-parent-cheats") == NULL);
+        /* The title has no saved choices yet: the variable is exported empty, so the cheat
+           file's own _C lines decide and an inherited value names nothing. */
+        assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        assert(strstr(observed, "poisoned-parent-choices") == NULL);
+    }
+    {
+        /* The Cheats panel's saved choices (src/core/nk_cheats.h): once the title has the
+           file, a launch with cheats on names it; a package built before the panel existed
+           refuses to start rather than ignore it; and a session that names its own cheat file
+           (--cheats-file) is read as written, without the choices. */
+        char cheats_dir[NK_MAX_PATH + 16];
+        char choices[NK_MAX_PATH];
+        char expected[NK_MAX_PATH * 2 + 64];
+        char kept[NK_MAX_PATH + 8];
+        assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", per_user_root, sep) < (int)sizeof(cheats_dir));
+        assert(nk_platform_mkdir_p(cheats_dir));
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(expected));
+        assert(strcmp(choices, expected) == 0);
+        assert(!nk_launch_cheat_choices_path("", session.disc_id, choices, sizeof(choices)) && choices[0] == '\0');
+        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, 8u) && choices[0] == '\0');
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        write_file(choices, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(nk_launch_runtime_reads_cheat_choices(session.executable_path));
+        assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
+        assert(rename(session.executable_path, kept) == 0);
+        write_file(session.executable_path,
+                   "a runtime from before the panel: it names SR_CHEATS_FILE and SR_CHEATS_CHOICE, never the choices");
+        assert(nk_launch_runtime_reads_cheats(session.executable_path));
+        assert(!nk_launch_runtime_reads_cheat_choices(session.executable_path));
+        assert(nk_launch_start(&session) != NK_OK);
+        assert(strstr(session.last_error, "choices from the Cheats panel") != NULL &&
+               strstr(session.last_error, "Rebuild the package, or turn cheats off") != NULL);
+        assert(remove(session.executable_path) == 0 && rename(kept, session.executable_path) == 0);
+        snprintf(session.config.cheats_file, sizeof(session.config.cheats_file), "named-cheats.ini");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_CHEATS_FILE=named-cheats.ini\n") != NULL);
+        assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        session.config.cheats_file[0] = '\0';
+        session.config.cheats = false;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_CHEATS=0\n") != NULL && strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        session.config.cheats = true;
+        assert(remove(choices) == 0);
     }
     {
         /* A cheat database (cheats/cheat.db, src/player/cheat_db.h) is read when the title has
@@ -1685,6 +1740,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);
+    restore_environment_value("SR_CHEATS_CHOICES", old_cheats_choices, had_cheats_choices);
+    free(old_cheats_choices);
     free(old_cheats);
     free(old_cheats_file);
     free(old_developer);
@@ -5739,6 +5796,177 @@ static void test_launch_allows_windows_device_names_on_posix(const char *root1,
 }
 #endif
 
+/* #3739: which Memory Stick roots a launch may use. A volume's top folder is refused from any
+ * origin; an explicit SR_MEMSTICK is refused on a removable, network or other volume and when it
+ * cannot be resolved; Nakagawa's own derived folders stay usable on any volume, so a portable
+ * copy run from a USB stick keeps its saves. */
+static void test_memstick_root_verdict_table(void) {
+    printf("[LAUNCH_TEST] Memory Stick root verdicts\n");
+    fflush(stdout);
+    static const struct {
+        NkMemstickRootOrigin origin;
+        bool resolved;
+        NkVolumeKind kind;
+        bool is_root;
+        NkMemstickRootVerdict expected;
+        const char *label;
+    } cases[] = {
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_FIXED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "SR_MEMSTICK: a folder on this computer's disk" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOVABLE, false,
+          NK_MEMSTICK_ROOT_REFUSED_REMOVABLE, "SR_MEMSTICK: a folder on a card or USB stick" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOTE, false,
+          NK_MEMSTICK_ROOT_REFUSED_REMOTE, "SR_MEMSTICK: a folder on a network share" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_OTHER, false,
+          NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME, "SR_MEMSTICK: a CD or an unknown drive" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_FIXED, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK: a fixed drive's top folder" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOVABLE, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK: a card's top folder" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_NOT_CHECKED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "SR_MEMSTICK on POSIX: a folder below a mount point" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_NOT_CHECKED, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK on POSIX: / or a mount point" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, false, NK_VOLUME_FIXED, false,
+          NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED, "SR_MEMSTICK: nothing on the path resolves" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_FIXED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: the per-user data folder" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOVABLE, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: a portable copy run from a USB stick" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOTE, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: a data folder on a network share" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOVABLE, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "default: a derived folder that is a drive root" },
+        { NK_MEMSTICK_ROOT_DERIVED, false, NK_VOLUME_OTHER, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: the writability check decides an unresolved derived folder" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        NkMemstickRootVerdict actual = nk_launch_memstick_root_verdict(
+            cases[i].origin, cases[i].resolved, cases[i].kind, cases[i].is_root);
+        if (actual != cases[i].expected) {
+            printf("[LAUNCH_TEST] verdict %zu (%s): expected %d, got %d\n", i, cases[i].label,
+                   (int)cases[i].expected, (int)actual);
+        }
+        assert(actual == cases[i].expected);
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The drive types GetDriveTypeW reports, as the drive scan reads them. */
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_FIXED) == NK_VOLUME_FIXED);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_RAMDISK) == NK_VOLUME_FIXED);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_REMOVABLE) == NK_VOLUME_REMOVABLE);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_REMOTE) == NK_VOLUME_REMOTE);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_CDROM) == NK_VOLUME_OTHER);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_UNKNOWN) == NK_VOLUME_OTHER);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_NO_ROOT_DIR) == NK_VOLUME_OTHER);
+#endif
+}
+
+/* Removes a folder link made by make_folder_link as itself, never what it leads to. */
+static void remove_folder_link(const char *link_path) {
+#if defined(_WIN32) || defined(_WIN64)
+    assert(test_rmdir(link_path) == 0);
+#else
+    assert(unlink(link_path) == 0);
+#endif
+}
+
+/* #3739 on the launch path: an SR_MEMSTICK that is, or links to, the top folder of the fixture's
+ * own drive is refused by name before any folder or probe file is made through it, and a link to
+ * an ordinary folder is judged by where it leads. A removable or network drive cannot be made by
+ * a test; the verdict table above covers those kinds, and this leg shows the kind and the top
+ * folder are read from the link's target, not from the link. */
+static void test_memstick_root_guard(const char *root1, const char *good_iso) {
+    printf("[LAUNCH_TEST] Memory Stick root guard on the launch path\n");
+    fflush(stdout);
+    char sep = nk_platform_path_separator();
+    NkGameEntry game;
+    static NkLaunchSession session;
+    make_game(&game, good_iso);
+    char absolute_root[NK_MAX_PATH];
+    assert(nk_platform_absolute_path(root1, absolute_root, sizeof(absolute_root)));
+
+    /* The top folder of the fixture's volume, as the host spells it. */
+    char volume_top[NK_MAX_PATH];
+#if defined(_WIN32) || defined(_WIN64)
+    if (!(absolute_root[1] == ':' && (absolute_root[2] == '\\' || absolute_root[2] == '/'))) {
+        printf("[LAUNCH_TEST] NOT_RUN: the fixture is not on a drive letter (%s)\n",
+               absolute_root);
+        s_link_legs_not_run++;
+        return;
+    }
+    snprintf(volume_top, sizeof(volume_top), "%c:\\", absolute_root[0]);
+#else
+    snprintf(volume_top, sizeof(volume_top), "/");
+#endif
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    char resolved[NK_MAX_PATH * 2];
+    assert(nk_platform_volume_info(volume_top, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(is_root);
+    assert(nk_platform_volume_info(absolute_root, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(!is_root);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(kind == NK_VOLUME_FIXED);
+#else
+    assert(kind == NK_VOLUME_NOT_CHECKED);
+#endif
+
+    /* The drive's top folder named directly is refused before a probe file is written. */
+    char probe[NK_MAX_PATH * 2];
+    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_IO);
+    printf("[LAUNCH_TEST] top folder refused: %s\n", session.last_error);
+    assert(strstr(session.last_error, "Emulated Memory Stick folder refused") != NULL);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+    assert(strstr(session.last_error, "Unset SR_MEMSTICK") != NULL);
+    assert(session.memstick_root[0] == '\0');
+#if defined(_WIN32) || defined(_WIN64)
+    /* Its extended-length spelling is the same folder. */
+    char extended_top[NK_MAX_PATH + 8];
+    prefix_path(extended_top, sizeof(extended_top), "\\\\?\\", volume_top);
+    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_IO);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+#endif
+
+    /* A link to the drive's top folder is followed: refused, and nothing is made through it. */
+    char top_link[NK_MAX_PATH + 32];
+    launch_join_path(top_link, sizeof(top_link), root1, sep, "stick-to-top");
+    if (!make_folder_link(top_link, volume_top)) {
+        printf("[LAUNCH_TEST] NOT_RUN: this host cannot make a folder link\n");
+        s_link_legs_not_run++;
+        return;
+    }
+    assert(nk_platform_volume_info(top_link, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(is_root);
+    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_IO);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+    assert(strstr(session.last_error, "stick-to-top") != NULL);
+    assert(session.memstick_root[0] == '\0');
+    launch_join_path(probe, sizeof(probe), top_link, sep, ".nk_write_probe");
+    assert(!nk_platform_file_exists(probe));
+    remove_folder_link(top_link);
+
+    /* A link to an ordinary folder on this computer's disk is judged by its target, and used. */
+    char target[NK_MAX_PATH + 32];
+    char folder_link[NK_MAX_PATH + 32];
+    launch_join_path(target, sizeof(target), root1, sep, "stick-target");
+    launch_join_path(folder_link, sizeof(folder_link), root1, sep, "stick-link");
+    assert(nk_platform_mkdir_p(target));
+    assert(make_folder_link(folder_link, target));
+    char target_real[NK_MAX_PATH * 2];
+    assert(nk_platform_real_path(target, target_real, sizeof(target_real)));
+    assert(nk_platform_volume_info(folder_link, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(!is_root);
+    assert(strcmp(resolved, target_real) == 0);
+    assert(prepare_with_memstick(&session, &game, root1, folder_link) == NK_OK);
+    assert(session.memstick_root[0] != '\0');
+    /* A folder still to be made below the link is judged by the link's target and made. */
+    char new_child[NK_MAX_PATH + 64];
+    launch_join_path(new_child, sizeof(new_child), folder_link, sep, "new-stick");
+    assert(prepare_with_memstick(&session, &game, root1, new_child) == NK_OK);
+    assert(nk_platform_dir_exists(session.memstick_root));
+    remove_folder_link(folder_link);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -5835,6 +6063,8 @@ int main(int argc, char **argv) {
 #else
     test_launch_allows_windows_device_names_on_posix(root1, iso_path);
 #endif
+    test_memstick_root_verdict_table();
+    test_memstick_root_guard(root1, iso_path);
 
     /* 2. A writable, title-specific memory stick root must be resolved.
      *
