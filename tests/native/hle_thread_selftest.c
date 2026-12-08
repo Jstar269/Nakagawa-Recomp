@@ -5540,6 +5540,7 @@ static void test_io_memory_stick_cells_through_syscall(void) {
 /* The public runtime refuses a PGD setup on a disc-backed descriptor without
  * reading the file or changing its position. The fixture has only a format marker. */
 extern void sr_hle_test_set_pgd_keys_available(int available);
+extern unsigned sr_hle_test_pgd_host_header_reads(void);
 static void test_io_ioctl_pgd_unavailable(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
@@ -5585,8 +5586,9 @@ static void test_io_ioctl_pgd_unavailable(void) {
     /* With a backend that reports its keys available (the selftest seam: it answers "available"
      * and nothing else), a disc-backed descriptor has no host file to read the header from: the
      * setup refuses with the same error, names no unavailable backend, reads nothing and keeps
-     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup reads the
-     * header through a NULL host file. */
+     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup tries to read
+     * the header through a NULL host file (the header-read count moves). */
+    const unsigned header_reads = sr_hle_test_pgd_host_header_reads();
     sr_hle_test_set_pgd_keys_available(1);
     capture = NULL;
     saved_fd = -1;
@@ -5608,6 +5610,8 @@ static void test_io_ioctl_pgd_unavailable(void) {
            "PGD boundary: with keys available a disc-backed setup still refuses with 0x80510204");
     expect(capturing2 && !strstr(output2, "PGD_SETUP_UNAVAILABLE") && !strstr(output2, "PGD "),
            "PGD boundary: and names neither an unavailable backend nor a PGD open");
+    expect(sr_hle_test_pgd_host_header_reads() == header_reads,
+           "PGD boundary: and reads no PGD header from a host file it does not have");
     expect(atomic_load(&s_umd_synthetic_reads) == reads &&
                ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
            "PGD boundary: and reads nothing and keeps the position");

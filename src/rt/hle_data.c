@@ -2835,6 +2835,25 @@ static int pgd_setup_keys_available(void) {
     return sr_pgd_keys_available();
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only count of PGD header reads from a host file, so a test can tell that a setup with
+ * no host file read nothing. */
+static unsigned s_test_pgd_host_header_reads;
+unsigned sr_hle_test_pgd_host_header_reads(void) { return s_test_pgd_host_header_reads; }
+#endif
+/* The PGD header from the start of a descriptor's host file, its position kept: 1 when all
+ * 0x90 bytes were read. */
+static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_test_pgd_host_header_reads++;
+#endif
+    long save = ftell(host);
+    fseek(host, 0, SEEK_SET);
+    size_t got = fread(header, 1, 0x90, host);
+    if (save >= 0) fseek(host, save, SEEK_SET);
+    return got == 0x90;
+}
+
 /* sceIoIoctl (NID 0x63632449): device control on an open fd. First hit live
  * 2026-07-18, right after the first real savegame started existing (boot now
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
@@ -2967,11 +2986,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         uint8_t vkey[16];
         for (int i = 0; i < 16; i++) vkey[i] = (uint8_t)MEM_R8(in + (uint32_t)i);
         uint8_t header[0x90];
-        long save = ftell(f->host);
-        fseek(f->host, 0, SEEK_SET);
-        size_t got = fread(header, 1, sizeof(header), f->host);
-        if (save >= 0) fseek(f->host, save, SEEK_SET);
-        if (got != sizeof(header)) return 0x80510204;
+        if (!pgd_read_host_header(f->host, header)) return 0x80510204;
         SrPgd *p = sr_pgd_open(header, vkey);
         if (!p) {
             /* Wrong key, corrupt header, or a DRM type that needs a per-console
