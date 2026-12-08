@@ -52,6 +52,57 @@ static int cap_test_setenv(const char *name, const char *value) {
 #endif
 }
 
+/* ---- the game window's mode (#4001): sdl3vk_apply_window_mode, the step sdl3vk_init takes once
+ * the window exists, with SDL's fullscreen call recorded instead of made. A desktop host asks for
+ * fullscreen only when Settings > Fullscreen (SR_FULLSCREEN) is set and not 0; an Android host
+ * asks for it whatever the setting says, which SDL turns into immersive mode there. */
+static int  s_wm_calls;
+static bool s_wm_last;
+static bool SDLCALL wm_record_fullscreen(SDL_Window *window, bool on) {
+    (void)window;
+    s_wm_calls++;
+    s_wm_last = on;
+    return true;
+}
+
+static void profile_test_setenv(const char *name, const char *value);
+
+static int sdl3vk_window_mode_selftest(void) {
+    static const struct { int android; const char *value; int want; } cases[] = {
+        { 0, NULL, 0 }, { 0, "0", 0 }, { 0, "1", 1 }, { 0, "2", 1 },
+        { 1, NULL, 1 }, { 1, "0", 1 }, { 1, "1", 1 },
+    };
+    const char *saved = getenv("SR_FULLSCREEN");
+    char keep[64];
+    snprintf(keep, sizeof keep, "%s", saved ? saved : "");
+    SDL_Window *const saved_win = s_win;
+    const int saved_host = s_host_android;
+    int ok = 1;
+    s_set_window_fullscreen = wm_record_fullscreen;
+    s_win = NULL;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        profile_test_setenv("SR_FULLSCREEN", cases[i].value);
+        s_host_android = cases[i].android;
+        s_wm_calls = 0;
+        s_wm_last = false;
+        sdl3vk_apply_window_mode();
+        const int asked = s_wm_calls == 1 && s_wm_last;
+        if (asked != cases[i].want || s_wm_calls > 1) {
+            fprintf(stderr, "window_mode_selftest: %s host, SR_FULLSCREEN=%s: %d fullscreen "
+                            "call(s), want %s\n", cases[i].android ? "an Android" : "a desktop",
+                    cases[i].value ? cases[i].value : "(unset)", s_wm_calls,
+                    cases[i].want ? "one" : "none");
+            ok = 0;
+        }
+    }
+    s_set_window_fullscreen = SDL_SetWindowFullscreen;
+    s_host_android = saved_host;
+    s_win = saved_win;
+    profile_test_setenv("SR_FULLSCREEN", keep);
+    if (ok) printf("window_mode_selftest: OK\n");
+    return ok;
+}
+
 static void profile_test_setenv(const char *name, const char *value) {
 #ifdef _WIN32
     if (value && value[0]) {
@@ -3503,6 +3554,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* Every profile cell starts from the default bindings: no developer's profile reaches it. */
     profile_test_use_defaults();
     sdl3vk_reset_input_profile();
+
+    /* ---- the game window's mode (#4001); no Vulkan needed --------------------------- */
+    if (!sdl3vk_window_mode_selftest()) {
+        fprintf(stderr, "gpu capture selftest: window mode selftest failed\n");
+        return 1;
+    }
 
     /* ---- input profile mapping selftest (#357); no Vulkan needed ------------------- */
     if (!sdl3vk_input_profile_selftest()) {

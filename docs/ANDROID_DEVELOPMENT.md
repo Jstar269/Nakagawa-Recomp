@@ -19,6 +19,16 @@ This page covers building and running the Android app from source. The plan it b
   (`nk_platform_spawn_process`, Android section of `src/core/nk_platform_posix.c`). The activity
   loads the title's runtime library, `libnk_title_<id>.so`, runs the runtime's `main()`, and its
   process ends when the run ends, as a desktop child's does. The guest sees no difference.
+- **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
+  (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
+  immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
+  an edge shows them for a moment, over the game), and the window covers the whole display, the
+  bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
+  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that whole
+  window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
+  Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
+  slightly narrower than 16:9, and Integer draws 1440x816. The
+  launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while
