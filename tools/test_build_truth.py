@@ -1250,10 +1250,35 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
         (sources / "probes_sdl3.h").write_text(probe, encoding="ascii")
         indirect = sources / "includes_a_probe.c"
         indirect.write_text('#include "probes_sdl3.h"\nint includes_a_probe;\n', encoding="ascii")
-        proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={direct.as_posix()} {indirect.as_posix()}")
+        # Review of b4dc24520: on a host with SDL3 the two probes above take their #include, so
+        # -M -MG names them even without the `__has_include` rule. A source that only tests for
+        # SDL3 and never includes it reaches no SDL3 header on any host: only that rule names it.
+        tests_only = sources / "tests_for_sdl3.c"
+        tests_only.write_text("#if defined(__has_include)\n#if __has_include(<SDL3/SDL.h>)\n"
+                              "#define TESTS_FOR_SDL3_FOUND 1\n#endif\n#endif\n"
+                              "int tests_for_sdl3;\n", encoding="ascii")
+        proc = self._audit("PORTABLE_CORE_SDL3_AUDIT_SRCS="
+                           f"{direct.as_posix()} {indirect.as_posix()} {tests_only.as_posix()}")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header: "
-                      f"{direct.as_posix()} {indirect.as_posix()}\n", proc.stderr)
+                      f"{direct.as_posix()} {indirect.as_posix()} {tests_only.as_posix()}\n",
+                      proc.stderr)
+
+    def test_the_3ds_build_takes_its_clock_and_threads_from_sdl3(self) -> None:
+        # Review of b4dc24520 (M4): the 3DS Lite build compiles SDL3 for the 3DS, so sched.c's
+        # SCHED_HOST_SDL3 must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
+        # so the preprocessor answers here: the headers sched.c reaches under each definition.
+        def sdl3_headers(*defines: str) -> set[str]:
+            proc = subprocess.run(
+                ["gcc", "-std=c11", "-Isrc/rt", "-Isrc/core", *defines, "-M", "-MG", "src/rt/sched.c"],
+                cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return {word.split("SDL3/", 1)[1] for word in proc.stdout.split() if "SDL3/" in word}
+
+        wanted = {"SDL_mutex.h", "SDL_thread.h", "SDL_timer.h", "SDL_video.h"}
+        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost SCHED_HOST_SDL3")
+        self.assertLessEqual(wanted, sdl3_headers("-DSR_SDL3VK"))
+        self.assertEqual(sdl3_headers(), set(), "the no-SDL3 configuration reaches SDL3")
 
 
 class PortableCoreProfileTests(unittest.TestCase):
