@@ -281,12 +281,12 @@ class StoreArmedWordTests(unittest.TestCase):
                      "-DSR_FLIGHT_RECORDER_LINKED", f"-I{RT}", os.fspath(path)],
                     capture_output=True, text=True, timeout=120,
                 )
-        self.assertEqual(results["reads"].returncode, 0, results["reads"].stderr)
         error_lines = {int(m.group(1)) for m in
                        re.finditer(r"writes\.c:(\d+):\d+: error:", results["writes"].stderr)}
         compiled = [f"{name}: {form}" for (name, form), lines in expected.items()
                     if not lines & error_lines]
         self.assertEqual(compiled, [], "writes through a state's read name that compiled")
+        self.assertEqual(results["reads"].returncode, 0, results["reads"].stderr)
 
     def test_the_word_is_defined_wherever_its_instruments_are(self):
         """Each stub set that stands in for debug.c defines the word beside the watch count,
