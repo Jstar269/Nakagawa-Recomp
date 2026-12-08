@@ -770,12 +770,13 @@ static int coherence_run_vertex_vram_quiet(void) {
     /* 3. Only the padding over drawn pixels: a vertex whose colour and position end where the first
      * drawn row of b's drawn box starts has only its two padding bytes there. Its span is not quiet,
      * and its fields, read one at a time, read nothing back. The box's first column must be odd so
-     * that the vertex, 10 bytes before it, starts on a word. */
+     * that the vertex, 10 bytes before it, starts on a word: the sprite starts at x 13, and its box
+     * with it (verts_span). */
     if (ok) {
         coherence_reset_targets();
         memset(SR_HOST(base_b), 0, 272u * row_b);
         sr_gpu_vram_dirty(base_b, 272u * row_b);
-        ok = vq_queue_box(base_b, stride_b, 1u, 12.0f, 10.0f, 20.0f, 20.0f) && submit_pending();
+        ok = vq_queue_box(base_b, stride_b, 1u, 13.0f, 10.0f, 20.0f, 20.0f) && submit_pending();
         Target *b = target_find_by_fba(base_b & 0x00FFFFFFu);
         ok = ok && b && (b->draw_x0 & 1) && b->draw_y0 > 0 && b->clean_gen != b->render_gen;
         const uint32_t padded = ok ? base_b + (uint32_t)b->draw_y0 * row_b + (uint32_t)b->draw_x0 * 2u - 10u
@@ -20075,7 +20076,7 @@ static int coherence_run_near_end_readback_clamp(void) {
     if (saved) {
         for (size_t i = 0; i < words; i++) src[i] = ink;
         coherence_fill_raw(SR_HOST(base), NVE_STRIDE * NVE_ROWS, 4u, g0);
-        wrote = write_guest_fb(src, NVE_FBA, NVE_STRIDE, 3u, 0, (int)FB_H);
+        wrote = write_guest_fb(src, NVE_FBA, NVE_STRIDE, 3u, 0, 0, (int)FB_W, (int)FB_H);
         last = MEM_R32(base + ((NVE_ROWS - 1u) * NVE_STRIDE + 7u) * 4u);
         kept = nve_sentinel_kept(sentinel);
     }
@@ -20265,7 +20266,9 @@ static int coherence_run_near_end_texture_rows(void) {
 
 /* A clear-mode box at (x, y)-(x + 8, y + 8) of colour `raw` (8888) into the 512-stride target at
  * VRAM offset `fba`, scissored to (1, 1)-(x2, y2); then, when `tex_fba` is not ~0, a sprite at
- * (40, 40)-(56, 56) textured from the 128x128 tile at `tex_fba`. Returns 1 when the GPU drew both. */
+ * (40, 40)-(56, 56) textured from the 128x128 tile at `tex_fba`. Returns 1 when the GPU drew both.
+ * Each state is announced as the GE commands that set it would announce it: without that, state_get
+ * kept the previous draw's state, and a tile's clear drew with the sprite state before it (#3758). */
 static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, uint32_t tex_fba) {
     memset(s_ge, 0, sizeof(*s_ge));
     s_ge->fbp = 0x04000000u | fba;
@@ -20280,6 +20283,7 @@ static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, ui
     s_ge->maxz = 65535;
     s_ge->clear = 1;
     s_ge->clear_mode = 0x301;
+    ge_state_note_external_write();
     GeVtx p0 = { (float)x, (float)y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu),
                  (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
     GeVtx p1 = p0;
@@ -20295,6 +20299,7 @@ static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, ui
     s_ge->tex_fmt = 3u;
     s_ge->tex_w = 128;
     s_ge->tex_h = 128;
+    ge_state_note_external_write();
     GeVtx t0 = { 40.0f, 40.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
     GeVtx t1 = t0;
     t1.x = 56.0f; t1.y = 56.0f; t1.u = 16.0f; t1.v = 16.0f;
@@ -20309,9 +20314,11 @@ static uint32_t tch_colour(uint32_t k, uint32_t f) {
 /* tile-chain-cached: ten targets drawn over six frames, the working set of a LittleBigPlanet level.
  * Each is made and seeded from guest VRAM once; after the first frame no target is made, seeded
  * or written back while the guest reads nothing, and the tiles are sampled from their images. A
- * guest read after the last frame then sees each display buffer's pixels. (The tiles are not read:
- * a guest read of a tile that shares its rows with other tiles is #3758, with eight slots or
- * sixteen.) Failing before (eight slots):
+ * guest read after the last frame then sees each target's pixels, and so does a second read of
+ * each, made once every target has been written back. The tiles share their rows, and a write-back
+ * writes its own box alone (#3758). Failing before that, the second read of six tiles saw frame 0's
+ * colour: a later neighbour's write-back had put the copy it was seeded with over the box. Failing
+ * before (eight slots):
  * every frame evicted targets round robin, each eviction writing one back, draining the GPU and
  * making and seeding a new one (40 more targets made, as many uploads, and write-backs). */
 static int coherence_run_tile_chain_cached(void) {
@@ -20350,14 +20357,15 @@ static int coherence_run_tile_chain_cached(void) {
         made1 -= made0;
         up1 -= up0;
     }
-    /* the guest reads each display buffer's box: the last frame's colour, through the CPU read path */
-    uint32_t got = 0, want = 0, at = 0;
-    for (uint32_t k = 0; ok && k < 2u; k++) {
-        at = 0x04000000u | (fbas[k] + (14u * 512u + 14u) * 4u);
-        got = MEM_R32(at);
-        want = tch_colour(k, frames - 1u);
-        if (got != want) { ok = 0; bad_k = k; bad_f = frames; }
-    }
+    /* the guest reads each target's box, twice: the last frame's colour, through the CPU read path */
+    uint32_t got = 0, want = 0, at = 0, bad_read = 0;
+    for (uint32_t read = 1; ok && read <= 2u; read++)
+        for (uint32_t k = 0; ok && k < 10u; k++) {
+            at = 0x04000000u | (fbas[k] + (14u * 512u + 14u) * 4u);
+            got = MEM_R32(at);
+            want = tch_colour(k, frames - 1u);
+            if (got != want) { ok = 0; bad_k = k; bad_f = frames; bad_read = read; }
+        }
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
@@ -20367,8 +20375,10 @@ static int coherence_run_tile_chain_cached(void) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target 0x%06x: the GPU did not draw it\n",
                     name, bad_f, fbas[bad_k]);
         else if (!ok)
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL guest read of target 0x%06x at 0x%08x = 0x%08x, "
-                    "want 0x%08x\n", name, fbas[bad_k], at, got, want);
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL guest read %u of target 0x%06x at 0x%08x = 0x%08x, "
+                    "want 0x%08x%s\n", name, bad_read, fbas[bad_k], at, got, want,
+                    got == tch_colour(bad_k, 0u) ? " -- frame 0's colour: a write-back of a target sharing these "
+                    "rows put its seeded copy over the box" : "");
         else
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL over %u frames of 10 targets: made %lu (%lu in the "
                     "first frame), uploads %lu (%lu), write-backs after the first frame %lu, direct tile reads "
@@ -20378,7 +20388,7 @@ static int coherence_run_tile_chain_cached(void) {
         return 0;
     }
     printf("gpu coherence selftest: PASS %s 10 targets over %u frames were made and seeded once, never written "
-           "back while the guest read nothing; the display buffers read back to the guest's pixels\n",
+           "back while the guest read nothing; every target read back to its pixels, twice\n",
            name, frames);
     return 1;
 }
@@ -20433,6 +20443,97 @@ static int coherence_run_tile_chain_evict(void) {
     }
     printf("gpu coherence selftest: PASS %s %u targets over %u frames evicted (made %lu, write-backs %lu) and "
            "every frame's box reached guest VRAM\n", name, n, frames, made, readbacks);
+    return 1;
+}
+
+/* tile-present-commit: the commit of a present's readback writes back what target_readback does, the
+ * box alone (#3758). Two tiles 128 pixels apart in one 512-pixel stride share their rows. Each draws
+ * two frames, so the second tile's image holds the first tile's frame-0 box: it was seeded from guest
+ * VRAM after that box was written back. The guest reads the first tile, which writes it back; the
+ * second tile is presented and its readback's commit lands; then the guest reads the first tile
+ * again. Failing before: the commit wrote the second tile's whole rows, and that read saw frame 0. */
+static int coherence_run_tile_present_commit(void) {
+    const char *name = "tile-present-commit";
+    static const uint32_t fbas[2] = { 0x158000u, 0x158200u };
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (uint32_t f = 0; ok && f < 2u; f++)
+        for (uint32_t k = 0; ok && k < 2u; k++) ok = tch_draw(fbas[k], 126, 126, 10, 10, tch_colour(k, f), ~0u);
+    ok = ok && submit_pending();
+    const uint32_t at0 = 0x04000000u | (fbas[0] + (14u * 512u + 14u) * 4u);
+    const uint32_t at1 = 0x04000000u | (fbas[1] + (14u * 512u + 14u) * 4u);
+    const uint32_t want0 = tch_colour(0, 1), want1 = tch_colour(1, 1);
+    const uint32_t first = ok ? MEM_R32(at0) : 0u;
+    Target *t = ok ? target_find_by_fba(fbas[1]) : NULL;
+    ReadbackSlot *r = NULL;
+    if (t && target_prepare_present(t))
+        for (int i = 0; i < READBACK_FRAMES; i++)
+            if (s_readback[i].pending && s_readback[i].image == t->img && s_readback[i].commit) r = &s_readback[i];
+    const int committed = r && readback_finish(r, 1, 1) > 0 && t->clean_gen == t->render_gen;
+    const uint32_t second = committed ? MEM_R32(at0) : 0u, presented = committed ? MEM_R32(at1) : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || first != want0 || !committed || second != want0 || presented != want1) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, first read 0x%08x, commit landed=%d, second "
+                "read 0x%08x (want 0x%08x), presented tile 0x%08x (want 0x%08x)%s\n", name, ok, first, committed,
+                second, want0, presented, want1,
+                committed && second == tch_colour(0, 0u) ? " -- the commit put the presented tile's seeded copy "
+                "over the box" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a present's commit wrote back its own tile's box, not the rows it "
+           "shares with the tile beside it\n", name);
+    return 1;
+}
+
+/* tile-box-margin (#3969): a write-back covers the target's drawn box, and that box holds the
+ * draw's pixels and no more. Tile B starts 128 pixels into tile A's 512-pixel rows. A draws at x
+ * 10..17 and the guest reads it (A is written back and clean); B draws at its x 1..8 and the
+ * guest reads it (B is written back: A's columns 129..136 now hold B's colour in guest VRAM, not
+ * in A's image); then A draws at x 120..127, with a scissor past 130, and the guest reads it.
+ * The guest then reads A's x 120 and 127 (the draw's edge pixels reach guest VRAM) and B's
+ * column 1 (A's x 129) again. Failing before: verts_rect widened A's box to x 130, and A's
+ * write-back put its seeded copy over B's columns 0 and 1. */
+static int coherence_run_tile_box_margin(void) {
+    const char *name = "tile-box-margin";
+    static const uint32_t fbas[2] = { 0x158000u, 0x158200u };
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const uint32_t a0 = tch_colour(0, 0), b0 = tch_colour(1, 0), a1 = tch_colour(0, 1);
+    const uint32_t at_a = 0x04000000u | (fbas[0] + (14u * 512u + 14u) * 4u);
+    const uint32_t at_a2 = 0x04000000u | (fbas[0] + (14u * 512u + 120u) * 4u);
+    const uint32_t at_a3 = 0x04000000u | (fbas[0] + (14u * 512u + 127u) * 4u);
+    const uint32_t at_b = 0x04000000u | (fbas[1] + (14u * 512u + 1u) * 4u);
+    int ok = tch_draw(fbas[0], 200, 126, 10, 10, a0, ~0u) && submit_pending();
+    const uint32_t r_a = ok ? MEM_R32(at_a) : 0u;
+    ok = ok && tch_draw(fbas[1], 126, 126, 1, 10, b0, ~0u) && submit_pending();
+    const uint32_t r_b = ok ? MEM_R32(at_b) : 0u;
+    ok = ok && tch_draw(fbas[0], 200, 126, 120, 10, a1, ~0u) && submit_pending();
+    Target *ta = ok ? target_find_by_fba(fbas[0]) : NULL;
+    const int box_x1 = ta ? ta->draw_x1 : -1;
+    const uint32_t r_a2 = ok ? MEM_R32(at_a2) : 0u;
+    const uint32_t r_a3 = ok ? MEM_R32(at_a3) : 0u;
+    const uint32_t r_b2 = ok ? MEM_R32(at_b) : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || r_a != a0 || r_b != b0 || r_a2 != a1 || r_a3 != a1 || r_b2 != b0 || box_x1 != 128) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, A 0x%08x (want 0x%08x), B 0x%08x (want 0x%08x), "
+                "A again at x 120 0x%08x and x 127 0x%08x (want 0x%08x), B again 0x%08x (want 0x%08x)%s\n", name, ok,
+                r_a, a0, r_b, b0, r_a2, r_a3, a1, r_b2, b0,
+                r_b2 == 0u ? " -- A's write-back put its seeded copy over B's column 1"
+                           : (r_a3 != a1 ? " -- A's box stopped short of its draw" : ""));
+        fprintf(stderr, "gpu coherence selftest [%s]: A's drawn box ended at x %d (want 128)\n", name, box_x1);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s A's box ended at x %d with its draw; its write-back reached x 120 and "
+           "127 and kept the tile beside it\n", name, box_x1);
     return 1;
 }
 
@@ -20649,6 +20750,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
         if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
+        if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
+        if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
@@ -20732,6 +20835,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
     if (!coherence_run_tile_chain_evict()) ok = 0;
+    if (!coherence_run_tile_box_margin()) ok = 0;
+    if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
