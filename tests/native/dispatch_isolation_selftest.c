@@ -37,6 +37,12 @@
  * is expected; the exit code is the result.
  */
 
+#include <stdint.h>
+/* recomp.c's lookup-cache seam: test_lookup_cache_entry_survives_aba replays the review's ABA
+ * interleaving between one reader's loads (#3986). */
+static void lookup_cache_read_step(int step, uint32_t addr);
+#define SR_LOOKUP_CACHE_READ_STEP(step, addr) lookup_cache_read_step((step), (addr))
+
 #include "sr_coro.h"
 #include "recomp.c"   /* white-box: the real dispatch() and its hook tables */
 #include "title_config.h"   /* this harness names its build's configuration; recomp.c reads none */
@@ -51,9 +57,11 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 #include <string.h>
 #ifdef _WIN32
 #include <io.h>
+#include <process.h>
 #include <windows.h>
 #include <wchar.h>
 #else
+#include <pthread.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -725,6 +733,125 @@ static void test_lookup_cache_follows_every_table_change(void) {
     CHECK(sr_lookup(at) == module_static_body_2, "a re-registration replaces the cached body");
     sr_register(at, module_static_body);
     sr_module_code_reset();
+}
+
+/* #3986 review: X and Y share one lookup-cache entry. A reader for X matches the entry; before
+ * it loads the body, a lookup of Y claims the entry and publishes Y's body; before the reader
+ * checks again, a lookup of X publishes X's. A key checked before and after reads as X's both
+ * times, so that protocol handed the reader Y's body for X. The entry's sequence has moved on,
+ * so the reader must fall back to the tables. MUTANT: drop the reader's second sequence check,
+ * or compare it with the address instead of the sequence -- Y's body is returned for X. */
+#define LOOKUP_SHARED_X 0x08b00000u
+#define LOOKUP_SHARED_Y (LOOKUP_SHARED_X + 4u * SR_LOOKUP_CACHE_SIZE)
+static void lookup_shared_x(CpuState *s) { s->r[2] = 0x58u; s->pc = s->r[31]; }
+static void lookup_shared_y(CpuState *s) { s->r[2] = 0x59u; s->pc = s->r[31]; }
+static int s_lookup_aba_armed;
+static int s_lookup_aba_steps;
+
+static void lookup_cache_read_step(int step, uint32_t addr) {
+    if (!s_lookup_aba_armed || addr != LOOKUP_SHARED_X) return;
+    s_lookup_aba_steps++;
+    if (step == 1) {
+        (void)sr_lookup(LOOKUP_SHARED_Y);   /* a miss: claims the entry, publishes Y's body */
+    } else {
+        s_lookup_aba_armed = 0;
+        (void)sr_lookup(LOOKUP_SHARED_X);   /* a miss: publishes X's body again */
+    }
+}
+
+static void lookup_shared_pair_register(void) {
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    own_synthetic_aot_word(LOOKUP_SHARED_X);
+    own_synthetic_aot_word(LOOKUP_SHARED_Y);
+    sr_register(LOOKUP_SHARED_X, lookup_shared_x);
+    sr_register(LOOKUP_SHARED_Y, lookup_shared_y);
+}
+
+static void test_lookup_cache_entry_survives_aba(void) {
+    lookup_shared_pair_register();
+    CHECK(&s_lookup_cache[(LOOKUP_SHARED_X >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)] ==
+              &s_lookup_cache[(LOOKUP_SHARED_Y >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)],
+          "the two addresses share one cache entry");
+    CHECK(sr_lookup(LOOKUP_SHARED_X) == lookup_shared_x, "X is found and cached");
+    s_lookup_aba_steps = 0;
+    s_lookup_aba_armed = 1;
+    RecompFn got = sr_lookup(LOOKUP_SHARED_X);
+    s_lookup_aba_armed = 0;
+    CHECK(s_lookup_aba_steps == 2, "the reader reached both of its loads (%d)", s_lookup_aba_steps);
+    CHECK(got == lookup_shared_x, "a reader whose entry changed hands twice returned %s",
+          got == lookup_shared_y ? "Y's body for X" : "another body");
+    CHECK(sr_lookup(LOOKUP_SHARED_X) == lookup_shared_x &&
+              sr_lookup(LOOKUP_SHARED_Y) == lookup_shared_y,
+          "both addresses still find their own bodies");
+    sr_exec_span_reset();
+}
+
+/* The same race between threads, as the review measured it (#3986): readers look up X and Y in
+ * turn, so their misses keep claiming the shared entry, and every answer must be the address's
+ * own body. Before the sequence lock, three readers got the other address's body 43 to 1115
+ * times in about 22 million lookups; the tables alone, 0. */
+#define LOOKUP_RACE_READERS 3
+static atomic_int s_lookup_race_go;
+static atomic_uint_fast64_t s_lookup_race_wrong;
+static uint32_t s_lookup_race_rounds;
+
+#ifdef _WIN32
+static unsigned __stdcall lookup_race_reader(void *arg)
+#else
+static void *lookup_race_reader(void *arg)
+#endif
+{
+    (void)arg;
+    while (!atomic_load_explicit(&s_lookup_race_go, memory_order_acquire)) {}
+    uint64_t wrong = 0;
+    for (uint32_t i = 0; i < s_lookup_race_rounds; i++) {
+        wrong += sr_lookup(LOOKUP_SHARED_X) != lookup_shared_x;
+        wrong += sr_lookup(LOOKUP_SHARED_Y) != lookup_shared_y;
+    }
+    atomic_fetch_add_explicit(&s_lookup_race_wrong, wrong, memory_order_relaxed);
+    return 0;
+}
+
+static uint64_t lookup_race_run(uint32_t rounds) {
+    lookup_shared_pair_register();
+    s_lookup_race_rounds = rounds;
+    atomic_store(&s_lookup_race_go, 0);
+    atomic_store(&s_lookup_race_wrong, 0u);
+    int started = 0;
+#ifdef _WIN32
+    HANDLE threads[LOOKUP_RACE_READERS];
+    for (int i = 0; i < LOOKUP_RACE_READERS; i++) {
+        threads[i] = (HANDLE)_beginthreadex(NULL, 0, lookup_race_reader, NULL, 0, NULL);
+        if (threads[i]) started++;
+    }
+#else
+    pthread_t threads[LOOKUP_RACE_READERS];
+    for (int i = 0; i < LOOKUP_RACE_READERS; i++)
+        if (pthread_create(&threads[started], NULL, lookup_race_reader, NULL) == 0) started++;
+#endif
+    CHECK(started == LOOKUP_RACE_READERS, "started %d of %d lookup readers", started,
+          LOOKUP_RACE_READERS);
+    atomic_store_explicit(&s_lookup_race_go, 1, memory_order_release);
+#ifdef _WIN32
+    for (int i = 0; i < LOOKUP_RACE_READERS; i++) {
+        if (!threads[i]) continue;
+        WaitForSingleObject(threads[i], INFINITE);
+        CloseHandle(threads[i]);
+    }
+#else
+    for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+#endif
+    sr_exec_span_reset();
+    return (uint64_t)atomic_load(&s_lookup_race_wrong);
+}
+
+static void test_lookup_cache_concurrent_readers(void) {
+    const uint32_t rounds = 200000u;
+    const uint64_t wrong = lookup_race_run(rounds);
+    CHECK(wrong == 0u, "%llu of %llu concurrent lookups returned another address's body",
+          (unsigned long long)wrong,
+          (unsigned long long)rounds * 2u * LOOKUP_RACE_READERS);
 }
 
 static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
@@ -3101,6 +3228,14 @@ int main(int argc, char **argv) {
 #endif
     atomic_store(&sr_timeslice, 0);
 
+    /* `--lookup-race ROUNDS`: the concurrent-reader race alone, longer, with its count. */
+    if (argc == 3 && strcmp(argv[1], "--lookup-race") == 0) {
+        const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 0);
+        const uint64_t wrong = lookup_race_run(rounds);
+        printf("lookup race: %llu wrong of %llu lookups\n", (unsigned long long)wrong,
+               (unsigned long long)rounds * 2u * LOOKUP_RACE_READERS);
+        return wrong == 0u && g_failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--unregistered-dispatch-child") == 0) {
         CpuState s = reject_state();
         sr_exec_span_reset();
@@ -3178,6 +3313,8 @@ int main(int argc, char **argv) {
     test_call_boundary_keeps_callee_register_writes();
     test_historical_call_target_fails_at_named_boundary();
     test_lookup_cache_follows_every_table_change();
+    test_lookup_cache_entry_survives_aba();
+    test_lookup_cache_concurrent_readers();
     test_runtime_module_binding_is_the_authority_for_its_range();
     test_runtime_module_non_code_is_named();
     test_runtime_module_spans_are_searched();

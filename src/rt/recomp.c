@@ -1709,32 +1709,55 @@ void sr_register(uint32_t addr, RecompFn fn) {
 
 uint32_t sr_register_count(void) { return s_register_count; }
 
-/* sr_lookup's found bodies (#3986), direct-mapped by address. An entry's key is the address
- * and the sr_code_generation it was read under, so one probe answers a repeated target and
- * any change to the tables retires every entry at once. Only found bodies are kept: an
- * unknown or unowned target always reads the tables and reaches its named stop. A writer
- * claims the entry by swapping its key for SR_LOOKUP_CACHE_BUSY (one writer at a time; a
- * writer that finds it claimed leaves it), changes the body, and publishes the key last; a
- * reader takes the body only when the key matches before and after, so it never pairs a key
- * with another address's body. */
+/* sr_lookup's found bodies (#3986), direct-mapped by address. An entry holds an address, the
+ * sr_code_generation its body was read under, and the body, so one probe answers a repeated
+ * target and any change to the tables retires every entry at once. Only found bodies are
+ * kept: an unknown or unowned target always reads the tables and reaches its named stop.
+ *
+ * The cache keeps the dispatch table's concurrency contract (dispatch_table.h): lookups may
+ * run at once on host worker threads, and a reader never pairs one address with another's
+ * body. So each entry is a sequence lock that any thread may read or fill. The sequence only
+ * ever increases: odd while a writer changes the entry, even otherwise. A writer claims the
+ * entry by moving an even sequence to the next odd one (one writer at a time; a writer that
+ * finds it odd, or loses the race, leaves it), stores the fields, and publishes the next even
+ * sequence. A reader takes the body only when the sequence was even and unchanged across its
+ * reads of the fields. A key checked before and after was not enough: two writers can bring
+ * it back to its old value while the body belongs to another address (the ABA case
+ * dispatch_isolation_selftest replays). The sequence cannot come back, short of 2^31 writes
+ * to one entry while a reader sits between two of its loads. */
 #define SR_LOOKUP_CACHE_SIZE 1024u
-#define SR_LOOKUP_CACHE_BUSY UINT64_MAX   /* no generation reaches 2^32 - 1 */
 typedef struct {
-    atomic_uint_least64_t key;
+    atomic_uint_least32_t seq;
+    atomic_uint_least32_t addr;
+    atomic_uint_least32_t generation;  /* 0 in an empty entry: sr_code_generation starts at 1 */
     atomic_uintptr_t fn;
 } SrLookupCacheEntry;
 static SrLookupCacheEntry s_lookup_cache[SR_LOOKUP_CACHE_SIZE];
 
+/* A white-box harness may run code between a cache reader's loads (dispatch_isolation_selftest
+ * replays the ABA interleaving there); empty otherwise. */
+#ifndef SR_LOOKUP_CACHE_READ_STEP
+#define SR_LOOKUP_CACHE_READ_STEP(step, addr) ((void)0)
+#endif
+
 RecompFn sr_lookup(uint32_t addr) {
-    const uint64_t key =
-        ((uint64_t)(uint32_t)atomic_load_explicit(&sr_code_generation, memory_order_acquire)
-         << 32) | addr;
+    /* Relaxed: a hit is checked against the entry's own sequence. A miss reads the tables
+     * after the acquire fence below, so it sees every change the generation it read covers. */
+    const uint32_t generation =
+        (uint32_t)atomic_load_explicit(&sr_code_generation, memory_order_relaxed);
     SrLookupCacheEntry *entry = &s_lookup_cache[(addr >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)];
-    if (atomic_load_explicit(&entry->key, memory_order_acquire) == key) {
+    const uint32_t seq = (uint32_t)atomic_load_explicit(&entry->seq, memory_order_acquire);
+    if ((seq & 1u) == 0u &&
+        (uint32_t)atomic_load_explicit(&entry->addr, memory_order_relaxed) == addr &&
+        (uint32_t)atomic_load_explicit(&entry->generation, memory_order_relaxed) == generation) {
+        SR_LOOKUP_CACHE_READ_STEP(1, addr);
         const uintptr_t fn = atomic_load_explicit(&entry->fn, memory_order_relaxed);
+        SR_LOOKUP_CACHE_READ_STEP(2, addr);
         atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&entry->key, memory_order_relaxed) == key) return (RecompFn)fn;
+        if ((uint32_t)atomic_load_explicit(&entry->seq, memory_order_relaxed) == seq)
+            return (RecompFn)fn;
     }
+    atomic_thread_fence(memory_order_acquire);
     /* The tables, in their order of authority. A bound runtime-placed module is the only
      * authority for its image range (src/rt/guest_interp.c): a static registration at the
      * same address belongs to some other image and must never run there. Outside every
@@ -1745,13 +1768,16 @@ RecompFn sr_lookup(uint32_t addr) {
         fn = (RecompFn)sr_dtab_lookup(&g_dtab, addr);
         if (fn && !sr_exec_span_owns_static_fetch(addr)) fn = NULL;
     }
-    uint64_t held = atomic_load_explicit(&entry->key, memory_order_relaxed);
-    if (fn && held != SR_LOOKUP_CACHE_BUSY &&
-        atomic_compare_exchange_strong_explicit(&entry->key, &held, SR_LOOKUP_CACHE_BUSY,
+    uint_least32_t held = atomic_load_explicit(&entry->seq, memory_order_relaxed);
+    if (fn && (held & 1u) == 0u &&
+        atomic_compare_exchange_strong_explicit(&entry->seq, &held, held + 1u,
                                                 memory_order_relaxed, memory_order_relaxed)) {
+        /* The odd sequence is ordered before the fields, the fields before the even one. */
         atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&entry->addr, addr, memory_order_relaxed);
+        atomic_store_explicit(&entry->generation, generation, memory_order_relaxed);
         atomic_store_explicit(&entry->fn, (uintptr_t)fn, memory_order_relaxed);
-        atomic_store_explicit(&entry->key, key, memory_order_release);
+        atomic_store_explicit(&entry->seq, held + 2u, memory_order_release);
     }
     return fn;
 }
