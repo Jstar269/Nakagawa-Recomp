@@ -24537,7 +24537,11 @@ int main(int argc, char **argv) {
                  native_test_get_root(), component);
         assert(mkdir(deep[0], 0700) == 0);
         for (size_t i = 1; i < 5u; ++i) {
-            snprintf(deep[i], sizeof(deep[i]), "%.*s/%s", (int)sizeof(deep[i]) - 130, deep[i - 1],
+            /* The rows of deep are one object to GCC's -Wrestrict, so the parent path is copied
+               out first and each level is formatted from a separate source buffer. */
+            char parent[sizeof(deep[0])];
+            memcpy(parent, deep[i - 1], sizeof(parent));
+            snprintf(deep[i], sizeof(deep[i]), "%.*s/%s", (int)sizeof(deep[i]) - 130, parent,
                      component);
             assert(mkdir(deep[i], 0700) == 0);
         }
