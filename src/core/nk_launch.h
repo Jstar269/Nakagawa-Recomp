@@ -30,12 +30,12 @@ extern "C" {
  * NK_APP_USER_MODEL_ID is the Windows AppUserModelID; tools/stage_install.py writes it on
  * the shortcuts too, so a pinned shortcut groups with the running windows.
  * NK_APP_DESKTOP_ID is SDL's app identifier (the Wayland app ID and X11 class), the name
- * of the .desktop entry stage_install.py writes. The game window sets the same two from
- * src/rt/gpu_sdl3vk/sdl3vk.c, which does not include this header; the copies must stay
- * equal, and tools/test_stage_install.py checks that they do. */
-#define NK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define NK_APP_DESKTOP_ID "nakagawa-recomp"
-#define NK_APP_NAME "Nakagawa Recomp"
+ * of the .desktop entry stage_install.py writes. NK_APP_NAME is the display name.
+ * The three are defined in nk_platform.h ("The application's identity", #3395), the one
+ * place the launcher, the game window (src/rt/gpu_sdl3vk/sdl3vk.c, src/rt/recomp.h) and
+ * the Python tools read them from. A renamed build (APP_NAME and APP_ID in the Makefile
+ * or CMake) changes them there and nowhere else, so the launcher and the games it starts
+ * cannot disagree. */
 
 /* How the child scales game frames into its window (SR_PRESENT_SCALING, issue #1129). */
 enum {

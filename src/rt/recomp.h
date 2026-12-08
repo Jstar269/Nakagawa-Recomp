@@ -2427,11 +2427,14 @@ uint32_t ge_framebuffer(void);
  * which is indistinguishable from a stored GE_NOP word. */
 uint32_t ge_get_cmd(uint32_t cmd);
 
-/* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the
- * explicit offscreen sink; gui_present is called from sceDisplaySetFrameBuf to accept a frame,
- * pump messages, and sample live input on interactive routes. */
-#define SR_APP_TITLE "Nakagawa Recomp"   /* canonical window caption; see also gpu_sdl3vk/sdl3vk.c */
-/* Window caption for the running game: "Nakagawa Recomp - <game title>". The launcher hands the
+/* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
+ * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
+ * NK_APP_NAME, this build's display name (#3395), comes from nk_platform.h's identity block alone. */
+#define NK_PLATFORM_IDENTITY_ONLY 1
+#include "../core/nk_platform.h"
+#undef NK_PLATFORM_IDENTITY_ONLY
+#define SR_APP_TITLE NK_APP_NAME  /* the window caption of a run with no game title */
+/* Window caption for the running game: "<SR_APP_TITLE> - <game title>". The launcher hands the
  * title of the user's own disc (PARAM.SFO TITLE) to the runtime in SR_GAME_TITLE; these turn it
  * into a safe caption. No game names live here: with no title, or one that sanitises to nothing,
  * the caption is the plain SR_APP_TITLE. */
