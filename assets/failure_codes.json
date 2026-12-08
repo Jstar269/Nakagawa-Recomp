@@ -1354,6 +1354,12 @@
         "player"
       ]
     },
+    "DISC_IMPORT_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISC_PATH_TOO_LONG": {
       "stage": "host",
       "in": [

@@ -343,9 +343,10 @@ struct PlayerUiNk {
     bool rebuild_focus_pending;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* the data folder notice, the library file's notice, the drop summary, what the command
-       line had that was ignored (player_cli_notice) and the first move's kept copies, together */
-    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 1024u + 6u];
+    /* the content import notice, the data folder notice, the library file's notice, the drop
+       summary, what the command line had that was ignored (player_cli_notice) and the first
+       move's kept copies, together */
+    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 7u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -5178,9 +5179,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored and the first
-           move's kept copies (#2744), in that order (player_state.c). */
+        /* The content import notice first, then the data folder notice (#324), the library
+           file's notice, the one summary of files dropped together (#2007), what the command
+           line had that was ignored and the first move's kept copies (#2744), in that order
+           (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -5554,6 +5556,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            for (size_t i = 0; i < sizeof(model.imported_discs) / sizeof(model.imported_discs[0]); i++) {
+                const char *path = player->remove_plan.imported_discs[i];
+                const char *name = path + strlen(path);
+                while (name > path && name[-1] != '/' && name[-1] != '\\') name--;
+                model.imported_discs[i] = name;
+            }
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
             action = player_ui_screen_remove(player->ui, &model);
