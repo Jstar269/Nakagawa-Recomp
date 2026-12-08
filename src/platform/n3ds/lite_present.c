@@ -139,6 +139,9 @@ void gui_shutdown(void) {
 int gui_dialog_host(void) { return 0; }
 
 void gui_pump(void) {
+#ifdef SR_LITE_TITLE_DISC_ID
+    nk_lite_log_checkpoint();
+#endif
     if (!s_ready || s_quit) return;
     if (!aptMainLoop()) {
         lite_quit("LITE_APT_EXIT", LITE_OS_QUIT);

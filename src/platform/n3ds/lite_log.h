@@ -11,6 +11,9 @@
 void nk_lite_exit_reason(const char *reason, int failure);
 void nk_lite_frame_queued(uint64_t start, uint64_t end);
 void nk_lite_frame_retired(void);
+#ifdef SR_LITE_TITLE_DISC_ID
+void nk_lite_log_checkpoint(void);
+#endif
 void nk_lite_display_waited(uint64_t ticks);
 void nk_lite_hid_report(void);
 

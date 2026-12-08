@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef SR_LITE_TITLE_DISC_ID
+#include <sys/iosupport.h>
+#endif
 
 #include "lite_log.h"
 #include "recomp.h"
@@ -18,6 +21,18 @@
 
 /* libctru uses the strong definition when provisioning the main stack. */
 uint32_t __stacksize__ = SR_LITE_MAIN_STACK_BYTES;
+#ifdef SR_LITE_LINEAR_HEAP_BYTES
+/* The software presenter needs less linear memory than libctru's default. */
+u32 __ctru_linear_heap_size = SR_LITE_LINEAR_HEAP_BYTES;
+#endif
+
+#define LITE_SD_HOME "sdmc:/3ds/nakagawa-lite"
+#ifdef SR_LITE_TITLE_DISC_ID
+#define LITE_SD_TITLE LITE_SD_HOME "/" SR_LITE_TITLE_DISC_ID
+#define LITE_SD_LOG LITE_SD_TITLE "/log.txt"
+#else
+#define LITE_SD_LOG LITE_SD_HOME "/log.txt"
+#endif
 
 static NkLiteFrameLog frame_log;
 static NkLiteFrameTotals frame_totals;
@@ -30,8 +45,91 @@ static int result = EXIT_FAILURE;
 static int mounted, log_open;
 int nk_lite_driver_main(int argc, char **argv);
 
+#ifdef SR_LITE_TITLE_DISC_ID
+/* Runtime flushes reach a memory device. Only checkpoints write to SD. */
+static FILE *card_log;
+static LightLock card_log_lock = 1;
+static char pending_log[512 * 1024];
+static size_t pending_log_size, dropped_log_bytes;
+static uint64_t card_log_tick;
+static unsigned card_log_batches;
+
+static int lite_log_open(struct _reent *reent, void *file, const char *path, int flags, int mode) {
+    (void)reent; (void)file; (void)path; (void)flags; (void)mode;
+    return 0;
+}
+
+static int lite_log_close(struct _reent *reent, void *file) {
+    (void)reent; (void)file;
+    return 0;
+}
+
+static ssize_t lite_log_write(struct _reent *reent, void *file, const char *bytes, size_t size) {
+    (void)file;
+    LightLock_Lock(&card_log_lock);
+    if (size > sizeof pending_log - pending_log_size) {
+        dropped_log_bytes += size <= SIZE_MAX - dropped_log_bytes ? size : SIZE_MAX - dropped_log_bytes;
+        LightLock_Unlock(&card_log_lock);
+        reent->_errno = ENOSPC;
+        return -1;
+    }
+    memcpy(pending_log + pending_log_size, bytes, size);
+    pending_log_size += size;
+    LightLock_Unlock(&card_log_lock);
+    return (ssize_t)size;
+}
+
+static const devoptab_t lite_log_device = {
+    .name = "nklitelog",
+    .open_r = lite_log_open,
+    .close_r = lite_log_close,
+    .write_r = lite_log_write,
+};
+
+static void lite_log_flush(int force) {
+    if (!card_log) return;
+    const uint64_t now = svcGetSystemTick();
+    if (!force && now - card_log_tick < 3u * (uint64_t)SYSCLOCK_ARM11) return;
+    card_log_tick = now;
+    LightLock_Lock(&card_log_lock);
+    if (pending_log_size) {
+        const size_t written = fwrite(pending_log, 1, pending_log_size, card_log);
+        if (written) {
+            pending_log_size -= written;
+            if (pending_log_size) memmove(pending_log, pending_log + written, pending_log_size);
+            ++card_log_batches;
+        }
+    }
+    if (!pending_log_size && dropped_log_bytes &&
+        fprintf(card_log, "LITE_LOG_BUFFER_FULL dropped_bytes=%zu\n", dropped_log_bytes) >= 0)
+        dropped_log_bytes = 0;
+    clearerr(card_log);
+    LightLock_Unlock(&card_log_lock);
+    clearerr(stderr);
+}
+
+void nk_lite_log_checkpoint(void) { lite_log_flush(0); }
+
+static int lite_open_title_log(void) {
+    card_log = fopen(LITE_SD_LOG, "w");
+    if (!card_log) return 0;
+    setvbuf(card_log, NULL, _IONBF, 0);
+    if (AddDevice(&lite_log_device) < 0 || !freopen("nklitelog:/", "w", stderr)) {
+        fclose(card_log);
+        card_log = NULL;
+        return 0;
+    }
+    setvbuf(stderr, NULL, _IONBF, 0);
+    card_log_tick = svcGetSystemTick();
+    return 1;
+}
+#endif
+
 void nk_lite_exit_reason(const char *reason, int failure) {
     nk_lite_remember_exit(&outcome, reason, failure);
+#ifdef SR_LITE_TITLE_DISC_ID
+    if (failure) lite_log_flush(1);
+#endif
 }
 
 /* libctru calls this after receiving a top-screen VBlank event. */
@@ -104,7 +202,14 @@ static void finish_log(void) {
                 outcome.reason[0] ? outcome.reason : "runtime_exit", result, frame_log.frames,
                 nk_lite_ms(elapsed, SYSCLOCK_ARM11), nk_lite_ms(frame_log.ge_total_ticks, SYSCLOCK_ARM11),
                 nk_lite_ms(total_present_ticks, SYSCLOCK_ARM11));
+#ifdef SR_LITE_TITLE_DISC_ID
+        fprintf(stderr, "LITE_LOG_CARD prior_batches=%u\n", card_log_batches);
+        lite_log_flush(1);
+        fclose(card_log);
+        card_log = NULL;
+#else
         fflush(stderr);
+#endif
     }
     if (mounted) {
         mounted = 0;
@@ -167,16 +272,41 @@ static int report_memory(void) {
 }
 
 static int fail_start(const char *reason) {
-    nk_lite_exit_reason(reason, 1);
     fprintf(stderr, "%s\n", reason);
+    nk_lite_exit_reason(reason, 1);
     result = EXIT_FAILURE;
     return result;
 }
 
+static int run_driver(void) {
+#ifdef SR_LITE_TITLE_DISC_ID
+    const char *disc = LITE_SD_TITLE "/disc.iso";
+    struct stat info;
+    if (stat(disc, &info) != 0 || !S_ISREG(info.st_mode))
+        return fail_start("LITE_TITLE_DISC_UNAVAILABLE");
+    if (stat(LITE_SD_TITLE "/program.bin", &info) != 0 || !S_ISREG(info.st_mode))
+        return fail_start("LITE_TITLE_IMAGE_UNAVAILABLE");
+    if (setenv("PSP_ISO", disc, 1) != 0 ||
+        setenv("PSP_VFPU_TABLES", "romfs:/vfpu", 1) != 0 ||
+        setenv("SR_MODULE_DIR", LITE_SD_TITLE "/modules", 1) != 0 ||
+        setenv("SR_BOOT_PATH", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN", 1) != 0)
+        return fail_start("LITE_TITLE_ENVIRONMENT_UNAVAILABLE");
+    char *args[] = { "nakagawa-lite", "--image", LITE_SD_TITLE "/program.bin",
+                     SR_LITE_TITLE_BASE, SR_LITE_TITLE_ENTRY, "none", "none", "--sched", "--gui", NULL };
+#else
+    char *args[] = { "nakagawa-lite", "romfs:/program.elf", "none", "none", "--sched", "--gui", NULL };
+#endif
+    return nk_lite_driver_main((int)(sizeof(args) / sizeof(args[0]) - 1u), args);
+}
+
 int main(void) {
     boot_tick = svcGetSystemTick();
-    if (!make_dir("sdmc:/3ds") || !make_dir("sdmc:/3ds/nakagawa-lite") ||
-        !freopen("sdmc:/3ds/nakagawa-lite/log.txt", "w", stderr)) {
+    if (!make_dir("sdmc:/3ds") || !make_dir(LITE_SD_HOME) ||
+#ifdef SR_LITE_TITLE_DISC_ID
+        !make_dir(LITE_SD_TITLE) || !lite_open_title_log()) {
+#else
+        !freopen(LITE_SD_LOG, "w", stderr)) {
+#endif
         /* The requested log itself is unavailable. Use the console device
          * only on this startup failure, so the owner can see the reason. */
         gfxInitDefault();
@@ -191,7 +321,9 @@ int main(void) {
         return EXIT_FAILURE;
     }
     log_open = 1;
+#ifndef SR_LITE_TITLE_DISC_ID
     setvbuf(stderr, NULL, _IOLBF, 0);
+#endif
     if (atexit(finish_log) != 0) return fail_start("LITE_EXIT_HANDLER_UNAVAILABLE");
     bool new_model = false;
     if (R_FAILED(APT_CheckNew3DS(&new_model)) || !new_model)
@@ -202,8 +334,7 @@ int main(void) {
     if (!report_memory()) return fail_start("LITE_MEMORY_QUERY_UNAVAILABLE");
     if (setenv("SR_AUDIO_BACKEND", "null", 1) != 0) return fail_start("LITE_NULL_AUDIO_SELECTION_FAILED");
     osSetSpeedupEnable(true);
-    char *args[] = { "nakagawa-lite", "romfs:/program.elf", "none", "none", "--sched", "--gui", NULL };
-    int driver_status = nk_lite_driver_main(6, args);
+    int driver_status = run_driver();
     result = nk_lite_status(&outcome, driver_status);
     if (!outcome.reason[0]) nk_lite_exit_reason(result ? "driver_refusal" : "driver_returned", result != 0);
     return result;

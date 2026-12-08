@@ -15,6 +15,115 @@ CC = shutil.which("gcc")
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
+    def test_title_log_flushes_on_period_and_stop(self) -> None:
+        assert CC is not None
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+        start = code.index("static void lite_log_flush(")
+        flush = code[start:code.index("\n}\n", start) + 3]
+        support = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define SYSCLOCK_ARM11 100
+typedef int LightLock;
+static LightLock card_log_lock;
+static void LightLock_Lock(LightLock *lock) { assert((*lock)++ == 0); }
+static void LightLock_Unlock(LightLock *lock) { assert(--(*lock) == 0); }
+static uint64_t tick, card_log_tick;
+static uint64_t svcGetSystemTick(void) { return tick; }
+static FILE *card_log;
+static char pending_log[16] = "boot";
+static size_t pending_log_size = 4, dropped_log_bytes;
+static unsigned card_log_batches;
+"""
+        exercise = r"""
+int main(void) {
+    card_log = tmpfile();
+    assert(card_log);
+    tick = 299;
+    lite_log_flush(0);
+    assert(card_log_batches == 0 && pending_log_size == 4);
+    tick = 300;
+    lite_log_flush(0);
+    assert(card_log_batches == 1 && pending_log_size == 0);
+    memcpy(pending_log, "stop", 4);
+    pending_log_size = 4;
+    tick = 301;
+    lite_log_flush(0);
+    assert(card_log_batches == 1 && pending_log_size == 4);
+    lite_log_flush(1);
+    assert(card_log_batches == 2 && pending_log_size == 0);
+    rewind(card_log);
+    char actual[8];
+    assert(fread(actual, 1, sizeof actual, card_log) == sizeof actual);
+    assert(memcmp(actual, "bootstop", sizeof actual) == 0);
+    fclose(card_log);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "lite_log.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(support + flush + exercise, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_random_service_closes_after_each_open(self) -> None:
+        assert CC is not None
+        code = (ROOT / "src/core/nk_platform_n3ds.c").read_text(encoding="utf-8")
+        start = code.index("bool nk_platform_random_bytes(")
+        implementation = code[start:code.index("\n}\n", start) + 3]
+        support = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+typedef int Result;
+#define R_FAILED(result) ((result) < 0)
+#define R_SUCCEEDED(result) ((result) >= 0)
+static unsigned opens, reads, closes;
+static Result open_result, read_result;
+static Result psInit(void) { ++opens; return open_result; }
+static void psExit(void) { ++closes; }
+static Result PS_GenerateRandomBytes(void *out, size_t n) {
+    ++reads;
+    if (read_result >= 0) memset(out, 42, n);
+    return read_result;
+}
+"""
+        exercise = r"""
+int main(void) {
+    unsigned char bytes[16] = {0};
+    assert(nk_platform_random_bytes(NULL, 0) && !nk_platform_random_bytes(NULL, 1));
+    assert(opens == 0 && reads == 0 && closes == 0);
+    open_result = -1;
+    assert(!nk_platform_random_bytes(bytes, sizeof bytes));
+    assert(opens == 1 && reads == 0 && closes == 0);
+    open_result = 0;
+    read_result = -1;
+    assert(!nk_platform_random_bytes(bytes, sizeof bytes));
+    assert(opens == 2 && reads == 1 && closes == 1);
+    read_result = 0;
+    assert(nk_platform_random_bytes(bytes, sizeof bytes));
+    assert(opens == 3 && reads == 2 && closes == 2);
+    for (size_t i = 0; i < sizeof bytes; ++i) assert(bytes[i] == 42);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "random.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(support + implementation + exercise, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
     def test_frame_scaler_and_pad(self) -> None:
         assert CC is not None
         with tempfile.TemporaryDirectory() as scratch:

@@ -307,6 +307,9 @@ extern uint8_t *g_mem;
 #define SR_LITE_VRAM_SIZE    0x00200000u
 #define SR_LITE_SCRATCH_BASE 0x00010000u
 #define SR_LITE_SCRATCH_SIZE 0x00004000u
+#ifndef SR_LITE_FLAT_IMAGE_BYTES
+#define SR_LITE_FLAT_IMAGE_BYTES 0u
+#endif
 
 /* A guest span may cross CPU VRAM views, but never a gap between windows. */
 static inline uint32_t sr_lite_window_remaining(uint32_t address) {
@@ -315,6 +318,10 @@ static inline uint32_t sr_lite_window_remaining(uint32_t address) {
         return SR_RAM_BASE + SR_GUEST_RAM_SIZE - phys;
     if (phys >= SR_VRAM_CPU_BASE && phys < SR_VRAM_CPU_END)
         return SR_VRAM_CPU_END - phys;
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    if (phys < SR_LITE_FLAT_IMAGE_BYTES)
+        return SR_LITE_FLAT_IMAGE_BYTES - phys;
+#endif
     if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
         return SR_LITE_SCRATCH_BASE + SR_LITE_SCRATCH_SIZE - phys;
     return 0u;
@@ -399,6 +406,12 @@ static inline uint8_t *sr_host_address(uint32_t address) {
         return g_mem + (phys - SR_RAM_BASE);
     if (sr_vram_cpu_aperture(phys))
         return g_mem + SR_GUEST_RAM_SIZE + (sr_vram_cpu_address(phys) - SR_VRAM_CPU_BASE);
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    /* The low flat image uses the same address for its scratch intersection as
+     * the full arena does. The layout generator never splits the scratchpad. */
+    if (phys < SR_LITE_FLAT_IMAGE_BYTES)
+        return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + phys;
+#endif
     if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
         return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + (phys - SR_LITE_SCRATCH_BASE);
     fprintf(stderr, "LITE_GUEST_ADDRESS_OUT_OF_RANGE addr=0x%08" PRIx32 "\n", address);
@@ -1219,8 +1232,8 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
  * that stay valid for the life of the process. False, and private memory as always, when memory
  * is already set up or the arena does not fit. recomp.c neither knows nor asks where it is from. */
 #ifdef SR_LITE_COMPACT_MEMORY
-/* Packed host backing, in RAM / eDRAM / scratchpad order. */
-#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE)
+/* Packed host backing in RAM / eDRAM / scratchpad / optional flat-image order. */
+#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + SR_LITE_FLAT_IMAGE_BYTES)
 #else
 #define SR_GUEST_ARENA_SIZE 0x0c000000u
 #endif
