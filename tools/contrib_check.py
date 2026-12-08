@@ -33,7 +33,12 @@ unittest's ``OK``.  A module past its limit is stopped and named, with the last
 test it started, and no further module starts; an interrupt or ``SIGTERM`` stops
 the running modules the same way.
 With ``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel lanes
-planned from the measured weights (``plan_unit_batches``).
+planned from the measured weights (``plan_unit_batches``).  A module on the reviewed
+``NARROWABLE_MODULES`` list, selected only for naming a changed ``src/`` or
+``tests/native/`` file, leaves out the classes its review lets it drop that do not
+name it (``python_test_selection``; ``CONTRIB_WHOLE_MODULES=1`` runs it whole),
+and the gates that do not depend on the test modules run alongside them unless a
+selected module edits tracked files.
 The publication audit's provenance self-consistency leg compares the working
 tree against the checked-in ledger, which only a maintainer holding the private
 trusted ledger can regenerate.  Those findings are therefore reported as
@@ -46,13 +51,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import lru_cache
 import math
 import os
 from pathlib import Path, PurePosixPath
-from typing import IO
+from typing import IO, Callable
 import re
 import shutil
 import signal
@@ -154,7 +161,10 @@ class StrictUnit:
 STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/hle_thread_selftest.c": StrictUnit(
         recipes=("hle-thread-selftest-build", "$(PSP_ORACLE_SMOKE_EXE)"),
-        defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST"),
+        # SR_SDL3VK comes from $(CFLAGS): the harness includes sched.c, whose SDL3 host
+        # services exist only in an SDL3 build (#3734), and it is one by design.
+        defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST",
+                 "SR_SDL3VK"),
         # The Makefile's audited suppression list for this source: the
         # intr_conformance.h IcProbe rows omit the trailing `skip` field on purpose.
         warnings=("-Wno-missing-field-initializers",),
@@ -165,7 +175,8 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
     ),
     "tests/native/sched_selftest.c": StrictUnit(
         recipes=("sched-selftest-one",),
-        defines=("SR_SCHED_LIVENESS_TEST",),
+        # As for hle_thread_selftest.c: it includes sched.c and tests its SDL3 path.
+        defines=("SR_SCHED_LIVENESS_TEST", "SR_SDL3VK"),
     ),
     "tests/native/gpu_coherence_selftest.c": StrictUnit(
         recipes=("$(GPU_COHERENCE_BIN)",),
@@ -486,6 +497,62 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
     ),
 }
 
+#: Changed paths that select a ``tools/test_*.py`` module which reads a ``src/`` or ``tests/native/``
+#: tree without naming the changed file (#3609): it globs the folder itself (``tools.test_env_registry``
+#: walks ``src/rt``) or through a tools helper (``tools.test_hle_sources`` through
+#: ``hle_sources.unlisted_hle_files()``).  A key ending in ``/`` matches every path below it; any other
+#: key is a glob over one folder, whose ``*`` stays inside that folder.  Only cheap readers belong here.
+#: A ``tools.test_x.TestClass`` entry runs one class of a module otherwise left to hosted CI
+#: (``TREE_READER_HOSTED_ONLY``): the AGENTS.md Section 5 egress scan of every ``src/`` file.
+TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
+    "src/": ("tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
+             "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
+             "tools.test_third_party_notices"),
+    "src/core/": ("tools.test_dispatch_fatal_policy",),
+    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy"),
+    "src/rt/*.c": ("tools.test_perf_attribution",),
+    "src/rt/*.h": ("tools.test_perf_attribution",),
+    "src/rt/hle*.c": ("tools.test_hle_sources",),
+    "tests/native/*_selftest.c": ("tools.test_env_registry",),
+}
+
+#: Tree reads ``tree_reading_modules`` cannot see in a module's source, each as
+#: ``(directory, pattern, recursive)`` scans with how the module reaches the folder (review of #3706).
+#: They count as the module's scans, so ``tree_reader_drift`` holds them to the keys above, and it
+#: reports a declared module that no longer globs at all.
+TREE_READER_DECLARED_SCANS: dict[str, tuple[tuple[tuple[str, str, bool], ...], str]] = {
+    "tools.test_platform_seam": (
+        (("src", "*", True),),
+        "tree_sources() rglobs root / scope for each scope its caller passes, the default SCOPES or, "
+        "for the message-box guard, src",
+    ),
+}
+
+#: Tree readers that a ``src/`` or ``tests/native/`` change does not select locally: each heavy module
+#: reads the tree in a few of its tests, so locally it costs more than it catches before the push;
+#: hosted CI runs the whole Python suite for a native change
+#: (``ci_paths``: ``python_scope=all``).  Each reason gives the module's hosted weight
+#: (``tools/ci_test_weights.json``).  A module that names the changed file is still selected
+#: (``_source_tests_for_paths``).  ``tools/test_contrib_check.py`` fails when a module that reads a tree
+#: is in neither this list nor ``TREE_READER_TESTS``, and when an entry here no longer reads one.
+TREE_READER_HOSTED_ONLY: dict[str, str] = {
+    "tools.test_build_system_parity": "rglobs src/**/*.[ch] for a few of its tests; 7.7 s hosted",
+    "tools.test_build_truth": "globs src/rt/**/*.c and tests/native/*.c for a few of its tests; 88 s hosted",
+    "tools.test_compat_manifest": "globs src/rt/*.c for a few of its tests; 47 s hosted",
+    "tools.test_contrib_check": (
+        "globs src/player/*.h and tests/native/*.c for its strict-compile cases, which contrib-check "
+        "runs itself (c_gate); 42 s hosted"),
+    "tools.test_cpu_lle": "rglobs src/**/*.c for a few of its tests; 12 s hosted",
+    "tools.test_enhancement_package": "globs src/rt/*.c for a few of its tests; 8.5 s hosted",
+    "tools.test_native_host_backends": "rglobs src/rt for a few of its tests; 39 s hosted",
+    "tools.test_nk_core": "globs src/player/*.c and src/player/ui/*.c for a few of its tests; 6.7 s hosted",
+    "tools.test_prereq_fetcher": (
+        "rglobs src, src/player and src/rt for a few of its tests (its TestNetworkEgressAllowlist class is "
+        "in TREE_READER_TESTS); 39 s hosted"),
+    "tools.test_title_runtime_config": (
+        "globs src/rt/*.c and tests/native/*.c for a few of its tests; 13 s hosted"),
+}
+
 PASS, FAIL, SKIP, NOT_RUN, MAINTAINER_SIDE = "PASS", "FAIL", "SKIP", "NOT_RUN", "MAINTAINER-SIDE"
 
 #: The interpreter that runs the sub-gates. It defaults to the one running
@@ -543,6 +610,23 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args], cwd=ROOT, capture_output=True, text=True, check=check,
     )
+
+
+def source_set_changes(base: str) -> list[str]:
+    """The ``src/`` and ``tests/native/`` files a change adds or removes against the merge base
+    with *base*, committed or not; a rename counts as both."""
+    merge_base = _git("merge-base", base, "HEAD", check=False).stdout.strip()
+    found: set[str] = set()
+    if merge_base:
+        committed = _git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=AD",
+                         merge_base, "HEAD").stdout.split("\0")
+        found.update(committed)
+    status = _git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+                  check=False).stdout
+    for entry in status.split("\0"):
+        if len(entry) >= 4 and ("A" in entry[:2] or "D" in entry[:2] or entry[:2] == "??"):
+            found.add(entry[3:])
+    return sorted(path for path in found if _normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS))
 
 
 def changed_paths(base: str) -> list[str]:
@@ -644,7 +728,79 @@ def _docstring_node_ids(tree: ast.AST) -> set[int]:
     return docs
 
 
-def _resolve_path_div(node: ast.BinOp, env: dict[str, str]) -> str | None:
+#: Names another module gives the checkout's root (``hle_sources.ROOT``, ``from x import ROOT``).
+_ROOT_NAMES = frozenset({"ROOT", "REPO_ROOT"})
+
+
+def _is_checkout_root(node: ast.AST, anchors: frozenset[str]) -> bool:
+    """True when *node* in a ``tools/`` module is the checkout's root: ``Path(__file__)...parent.parent``,
+    ``Path(__file__)...parents[1]``, a name in *anchors* (``_root_anchors``), ``<module>.ROOT``, or
+    ``str()`` or ``Path()`` of one."""
+    if _file_parent_depth(node) == 2:
+        return True
+    if isinstance(node, ast.Subscript):
+        return (isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
+                and isinstance(node.slice, ast.Constant) and node.slice.value == 1
+                and any(isinstance(n, ast.Name) and n.id == "__file__" for n in ast.walk(node.value)))
+    if isinstance(node, ast.Name):
+        return node.id in anchors
+    if isinstance(node, ast.Attribute):
+        return node.attr in _ROOT_NAMES
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"str", "Path"}
+            and len(node.args) == 1 and not node.keywords):
+        return _is_checkout_root(node.args[0], anchors)
+    return False
+
+
+def _root_anchors(tree: ast.AST) -> frozenset[str]:
+    """Names a ``tools/`` module binds to the checkout's root: ``ROOT = Path(__file__).resolve().parents[1]``,
+    ``ROOT = TOOLS.parent``, ``from x import ROOT``, ``REPO = ROOT``, and a parameter whose default is one
+    (``def unlisted_hle_files(root: Path = ROOT)``).  A temporary folder (``tmp = Path(d)``) is not one,
+    so ``tmp / "src" / "rt"`` is not the checkout's ``src/rt`` (#3609)."""
+    anchors: set[str] = set()
+    tools_dirs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            anchors.update(alias.asname or alias.name for alias in node.names if alias.name in _ROOT_NAMES)
+    assigns = [(n.targets[0].id, n.value) for n in ast.walk(tree)
+               if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    for _ in range(3):
+        for name, value in assigns:
+            if _file_parent_depth(value) == 1:
+                tools_dirs.add(name)
+            elif (_is_checkout_root(value, frozenset(anchors))
+                  or (isinstance(value, ast.Attribute) and value.attr == "parent"
+                      and isinstance(value.value, ast.Name) and value.value.id in tools_dirs)
+                  or (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                      and value.func.attr == "dirname" and len(value.args) == 1
+                      and isinstance(value.args[0], ast.Name) and value.args[0].id in tools_dirs)):
+                anchors.add(name)
+    names = frozenset(anchors)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            positional = [*args.posonlyargs, *args.args]
+            pairs: list[tuple[ast.arg, ast.expr | None]] = list(
+                zip(positional[len(positional) - len(args.defaults):], args.defaults, strict=True))
+            pairs += list(zip(args.kwonlyargs, args.kw_defaults, strict=True))
+            anchors.update(arg.arg for arg, default in pairs
+                           if default is not None and _is_checkout_root(default, names))
+    return frozenset(anchors)
+
+
+def _attribute_key(attr: str, anchors: frozenset[str] | None) -> str:
+    """The ``_source_path_env`` key of ``x.<attr>``.  With *anchors* an attribute (``self.root``) is its
+    own name, apart from a plain name (``root = ROOT / "src" / "rt"`` in another function)."""
+    return attr if anchors is None else "." + attr
+
+
+def _join_path_div(node: ast.BinOp, env: dict[str, str], anchors: frozenset[str] | None) -> str | None:
+    """The repository path ``base / "part" / ...`` names, before ``_extract_source_prefix``.
+
+    Without *anchors* any base the module did not bind is taken as the root, as the literal file
+    scan of ``_module_source_paths`` always has (a missed exact file name costs more than a module
+    selected by mistake).  With *anchors* that base must be the checkout's root (``_is_checkout_root``),
+    a name in *env* or a relative string, or there is no path."""
     parts: list[str] = []
     cur: ast.AST = node
     while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
@@ -657,21 +813,38 @@ def _resolve_path_div(node: ast.BinOp, env: dict[str, str]) -> str | None:
         parts.append(cur.value)
     elif isinstance(cur, ast.Name) and cur.id in env:
         parts.append(env[cur.id])
-    elif isinstance(cur, ast.Attribute) and cur.attr in env:
-        parts.append(env[cur.attr])
+    elif isinstance(cur, ast.Attribute) and _attribute_key(cur.attr, anchors) in env:
+        parts.append(env[_attribute_key(cur.attr, anchors)])
+    elif anchors is not None and not _is_checkout_root(cur, anchors):
+        return None
     parts.reverse()
-    joined = "/".join(_normalise_repo_path(p) for p in parts if p)
-    return _extract_source_prefix(joined)
+    return "/".join(_normalise_repo_path(p) for p in parts if p)
 
 
-def _resolve_path_call(node: ast.Call, env: dict[str, str]) -> str | None:
+def _resolve_path_div(
+    node: ast.BinOp, env: dict[str, str], anchors: frozenset[str] | None = None,
+) -> str | None:
+    joined = _join_path_div(node, env, anchors)
+    return None if joined is None else _extract_source_prefix(joined)
+
+
+def _resolve_path_call(
+    node: ast.Call, env: dict[str, str], anchors: frozenset[str] | None = None,
+) -> str | None:
+    """The ``src/`` or ``tests/native/`` path a ``joinpath``, ``os.path.join`` or ``Path(...)`` call names;
+    *anchors* as in ``_join_path_div``."""
     fn = node.func
     base: str | None = None
     if isinstance(fn, ast.Attribute) and fn.attr == "joinpath":
-        if isinstance(fn.value, ast.Name) and fn.value.id in env:
-            base = env[fn.value.id]
-        elif isinstance(fn.value, ast.BinOp) and isinstance(fn.value.op, ast.Div):
-            base = _resolve_path_div(fn.value, env)
+        owner = fn.value
+        if isinstance(owner, ast.Name) and owner.id in env:
+            base = env[owner.id]
+        elif isinstance(owner, ast.BinOp) and isinstance(owner.op, ast.Div):
+            base = _resolve_path_div(owner, env) if anchors is None else _join_path_div(owner, env, anchors)
+        elif anchors is not None and _is_checkout_root(owner, anchors):
+            base = ""
+        if anchors is not None and base is None:
+            return None
     elif isinstance(fn, ast.Attribute) and fn.attr == "join":
         pass
     elif isinstance(fn, ast.Name) and fn.id in {"Path", "PurePosixPath", "PurePath"}:
@@ -684,7 +857,7 @@ def _resolve_path_call(node: ast.Call, env: dict[str, str]) -> str | None:
             parts.append(arg.value)
         elif isinstance(arg, ast.Name) and arg.id in env:
             parts.append(env[arg.id])
-        elif index == 0 and base is None:
+        elif index == 0 and base is None and (anchors is None or _is_checkout_root(arg, anchors)):
             # Leading anchor such as ROOT or str(ROOT) in os.path.join(ROOT, "src", ...)
             continue
         else:
@@ -695,64 +868,684 @@ def _resolve_path_call(node: ast.Call, env: dict[str, str]) -> str | None:
     return _extract_source_prefix(joined)
 
 
-@lru_cache(maxsize=512)
-def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[str]:
-    """Extract existing ``src/`` and ``tests/native/`` paths referenced by *module_path*."""
-    existing, by_basename = _existing_source_files(root)
-    tree = ast.parse(text, filename=str(module_path))
-    docs = _docstring_node_ids(tree)
+def _source_path_env(tree: ast.AST, anchors: frozenset[str] | None = None) -> dict[str, str]:
+    """Names a test module assigns a path under ``src/`` or ``tests/native/`` (``RT = ROOT / "src" / "rt"``);
+    *anchors* as in ``_join_path_div``.  With *anchors* an attribute is keyed apart from a plain name
+    (``_attribute_key``), and a class attribute is both."""
     env: dict[str, str] = {}
     assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1]
+    in_class = {id(stmt) for node in ast.walk(tree) if isinstance(node, ast.ClassDef) for stmt in node.body}
     for _ in range(2):
         for assign in assigns:
             target = assign.targets[0]
-            name = (
-                target.id if isinstance(target, ast.Name)
-                else target.attr if isinstance(target, ast.Attribute)
-                else None
+            keys = (
+                [target.id] + ([_attribute_key(target.id, anchors)] if id(assign) in in_class else [])
+                if isinstance(target, ast.Name)
+                else [_attribute_key(target.attr, anchors)] if isinstance(target, ast.Attribute)
+                else []
             )
-            if not name:
+            if not keys:
                 continue
             resolved: str | None = None
             if isinstance(assign.value, ast.BinOp) and isinstance(assign.value.op, ast.Div):
-                resolved = _resolve_path_div(assign.value, env)
+                resolved = _resolve_path_div(assign.value, env, anchors)
             elif isinstance(assign.value, ast.Call):
-                resolved = _resolve_path_call(assign.value, env)
+                resolved = _resolve_path_call(assign.value, env, anchors)
             elif isinstance(assign.value, ast.Constant) and isinstance(assign.value.value, str):
                 candidate = _normalise_repo_path(assign.value.value)
                 if candidate in {"src", "tests/native"} or candidate.startswith(SOURCE_TEST_ROOTS):
                     resolved = candidate
             if resolved:
-                env[name] = resolved
+                env.update(dict.fromkeys(keys, resolved))
+    return env
 
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if id(node) in docs:
+
+@lru_cache(maxsize=512)
+def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[str]:
+    """Extract existing ``src/`` and ``tests/native/`` paths referenced by *module_path*."""
+    return frozenset().union(*_module_source_scopes(root, module_path, text).values())
+
+
+#: The scope of a reference made outside every top-level class: module constants, helpers,
+#: ``setUpModule``. Such a reference can reach any test in the module.
+MODULE_SCOPE = ""
+
+
+@lru_cache(maxsize=512)
+def _module_source_scopes(root: Path, module_path: Path, text: str) -> dict[str, frozenset[str]]:
+    """Existing ``src/`` and ``tests/native/`` paths referenced by *module_path*, by scope.
+
+    The key is the name of the top-level class whose body (its decorators and bases included)
+    holds the reference, or ``MODULE_SCOPE`` for one anywhere else.  Name resolution is the
+    same for every scope: a path bound to a name anywhere in the module resolves everywhere,
+    so the union of the scopes is exactly what the whole-module scan finds."""
+    existing, by_basename = _existing_source_files(root)
+    tree = ast.parse(text, filename=str(module_path))
+    docs = _docstring_node_ids(tree)
+    env = _source_path_env(tree)
+
+    scopes: dict[str, set[str]] = {MODULE_SCOPE: set()}
+    for statement in tree.body:
+        scope = statement.name if isinstance(statement, ast.ClassDef) else MODULE_SCOPE
+        found = scopes.setdefault(scope, set())
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if id(node) in docs:
+                    continue
+                literal = _normalise_repo_path(node.value)
+                if literal in existing:
+                    found.add(literal)
+                if "#include" in node.value:
+                    for match in _INLINE_C_INCLUDE.finditer(node.value):
+                        inc = match.group(1).replace("\\", "/")
+                        if inc.endswith((".c", ".inc")):
+                            matches = by_basename.get(inc, ())
+                            if len(matches) == 1:
+                                found.add(matches[0])
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                div_resolved = _resolve_path_div(node, env)
+                if div_resolved and div_resolved in existing:
+                    found.add(div_resolved)
+            elif isinstance(node, ast.Call):
+                call_resolved = _resolve_path_call(node, env)
+                if call_resolved and call_resolved in existing:
+                    found.add(call_resolved)
+    return {scope: frozenset(paths) for scope, paths in scopes.items()}
+
+
+#: The base-class names that make a top-level class a unittest test case.
+_TESTCASE_BASES = re.compile(r"(?:^|\.)(?:Isolated(?:Asyncio)?)?TestCase$")
+
+
+@dataclass(frozen=True)
+class NarrowableModule:
+    """The review of one test module whose classes may be left out (#3928, #3930).
+
+    ``drop`` maps each class that may be left out, when it names no changed file, to the
+    run-time reads ``_run_time_reads`` finds in it and why none of them can see a changed
+    ``src/`` or ``tests/native/`` file.  ``keep`` maps each class that always runs to why.
+    A class in neither, or one whose reads no longer match its review, always runs."""
+
+    keep: dict[str, str]
+    drop: dict[str, tuple[tuple[str, ...], str]]
+
+
+#: The ``src/`` files a parse of the Makefile reads: ``CPU_STATE_ABI_HEADER``, whose bytes the
+#: build profiles hash.  A dropped class that starts a process still runs when one changes
+#: (``TestNarrowableModuleReviews`` checks the list against the Makefile's ``$(shell ...)``).
+MAKE_PARSE_SOURCES = frozenset({"src/rt/recomp.h"})
+
+_MAKE_PROBES = (
+    "starts make only in a scratch build root, for goals that compile nothing: a parse of the "
+    "Makefile reads mk/, the set of src/ paths its wildcards list and MAKE_PARSE_SOURCES, never "
+    "another source's content; a change that adds or removes a source runs every module whole")
+
+#: The only test modules whose classes are narrowed; every other module runs whole when
+#: selected.  Listing a module is a review of every class in it (``NarrowableModule``);
+#: ``TestNarrowableModuleReviews`` fails when a listed module gains a class or a dropped
+#: class gains a run-time read the review did not cover.
+NARROWABLE_MODULES: dict[str, NarrowableModule] = {
+    # Reviewed against the per-class times of one local run of the whole module (1114 s): the
+    # eight dropped classes took 769 s of it.
+    "tools.test_build_truth": NarrowableModule(
+        keep={
+            "NestedFramesLinkDependencyTests": "globs every src/ and tests/native/ C file for callers",
+            "MachinePortabilityTests": "reads every tracked file git ls-files lists",
+            "CheckoutDeletionGuardTests": "reads the test-only C sources and suite files it lists",
+            "HlePsmfPlayerBackendLinkDependencyTests": "hle_sources.text() reads the runtime HLE sources",
+            "Atrac3pBuildPortabilityTests": "compiles the ATRAC3plus sources",
+            "PortableCoreProfileTests": "compiles sr_coro.c and the headers it includes",
+            "PortableCoreSdl3AuditTests": "runs the preprocessor over the portable-core sources (-M -MG)",
+            "LibchdrHeaderDependencyTests": "compiles libchdr objects",
+            "BuildTruthTests": "builds through the profile tool and make (not reviewed for dropping)",
+            "CpuStateAbiTests": "compiles a generated header against the runtime (not reviewed)",
+            "RecipeShellGuardTests": "runs selftest goals that stop before compiling only while the "
+                                     "manifest stays missing (not reviewed)",
+            "ShellPortabilityAndRecipeTruthTests": "runs real recipes (not reviewed)",
+            "ToolsModuleImportPathTests": "imports every tools/*.py, whose import-time reads are not "
+                                          "reviewed",
+            "GuestInputSourcePrecedenceTests": "lists and builds (not reviewed; seconds)",
+            "DoctorRefusesTrackedCodeCaptureTests": "starts git and the doctor (not reviewed; seconds)",
+            "ProfileEntriesEnvTransportTests": "starts the profile tool (not reviewed; seconds)",
+            "Sdl3MakeFragmentTests": "starts make and Python (not reviewed; under a second)",
+            "CompilerIdentityTests": "calls the profile tool (not reviewed; under a second)",
+            "CpuStateAbiProfileTests": "reads the Makefile (not reviewed; under a second)",
+            "Sdl3vkLinkDependencyTests": "reads the Makefile (not reviewed; under a second)",
+            "FlightRecorderLinkDependencyTests": "reads the Makefile (not reviewed; under a second)",
+            "PortableCoreSourceSetTests": "reads the Makefile (not reviewed; under a second)",
+            "StrbufSafetyTests": "reads the files it names (not reviewed; under a second)",
+            "PspDisplaySizeHeaderTests": "reads the files it names (not reviewed; under a second)",
+        },
+        drop={
+            "GuestInputTransportTests": (
+                ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
+                "builds <game>_image.bin from a synthetic ELF with tools/prxload.py and the guest-input "
+                "stamp with tools/build_profile.py, which read no source; lists only its own scratch "
+                "build folder; reads the Makefile; " + _MAKE_PROBES),
+            "BuildArtifactLifecycleTests": (
+                ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
+                "runs the clean goals and -n probes against scratch roots; lists only its own scratch "
+                "build root; reads the Makefile; " + _MAKE_PROBES),
+            "CodegenProfileTransportTests": (
+                ("process",),
+                "--eval and -n -p probes of the codegen profile; " + _MAKE_PROBES),
+            "BuildIdentityTests": (
+                ("enumerate", "imported:title_codegen_plan", "process"),
+                "--eval and -p -q probes and the identity stamp goal, which touches a file; lists only "
+                "its scratch build root; " + _MAKE_PROBES),
+            "OptimizationProfileContractTests": (
+                ("imported:build_profile", "parse", "process"),
+                "compiler-info probes, profile JSON its own scratch build wrote, build_profile on "
+                "entries and stamps only; " + _MAKE_PROBES),
+            "GpuSelftestHiddenWindowTests": (
+                ("imported:makefile_text", "process"),
+                "gpu-selftest-status with its prerequisites emptied and a synthetic child script; reads "
+                "the Makefile; " + _MAKE_PROBES),
+            "LinkerSpellingTests": (
+                ("enumerate", "process"),
+                "globs mk/*.mk only; --eval probes; " + _MAKE_PROBES),
+            "H264WrapperWarningTests": (
+                ("imported:title_codegen_plan", "process"),
+                "a -n probe of the H.264 wrapper's compile commands; " + _MAKE_PROBES),
+        },
+    ),
+}
+
+#: Calls that list a directory or a tree.
+_ENUMERATING_CALLS = frozenset({"glob", "iglob", "rglob", "iterdir", "walk", "listdir", "scandir"})
+#: ``subprocess`` and ``os`` calls that start a process.
+_PROCESS_CALLS = frozenset({
+    "run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
+    "system", "popen", "startfile", "execv", "execve", "execvp", "execvpe", "execl", "execle",
+    "execlp", "execlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle",
+    "spawnlp", "spawnlpe", "posix_spawn", "posix_spawnp", "create_subprocess_exec",
+    "create_subprocess_shell",
+})
+#: Modules whose calls parse a file (a manifest or an inventory can list sources).
+_PARSING_MODULES = frozenset({"json", "tomllib", "tomli", "csv", "configparser", "plistlib", "yaml"})
+
+
+@lru_cache(maxsize=64)
+def _module_run_time_reads(module_path: Path, text: str) -> dict[str, frozenset[str]]:
+    """For each top-level class of a test module, the kinds of run-time read it can reach.
+
+    ``enumerate``: a directory or tree listing (``glob``, ``rglob``, ``iterdir``, ``os.walk``,
+    ``listdir``, ``scandir``) or a ``git ls-files``.  ``process``: a started process
+    (``subprocess``, ``os.system`` and kin).  ``parse``: a parsed data file (``json``,
+    ``tomllib``, ``csv`` and kin).  ``imported:<name>``: a call into the project module
+    ``tools/<name>.py``, whose own reads are not followed.  A class reaches its own body
+    (decorators and bases included) and, to a fixed point, every module-level function, class
+    and assignment it names.
+
+    It cannot see what a started process or an imported module reads, a call made through a
+    name bound at run time (``getattr``, a callable passed in from elsewhere), or a module
+    imported inside a function; ``NarrowableModule`` reviews record why those reads are safe."""
+    tree = ast.parse(text, filename=str(module_path))
+    local_modules = {path.stem for path in module_path.parent.glob("*.py")}
+    imported: dict[str, str] = {}
+    process_names: set[str] = set()
+    enumerating_names: set[str] = set()
+    parsing_names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[-1] if alias.name.startswith("tools.") else alias.name
+                if top in local_modules:
+                    imported[alias.asname or alias.name.split(".")[0]] = top
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            source = node.module.split(".")[-1]
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if node.level or source in local_modules or node.module.startswith("tools"):
+                    imported[bound] = source if source in local_modules else alias.name
+                if source in {"subprocess", "asyncio"} and alias.name in _PROCESS_CALLS:
+                    process_names.add(bound)
+                if source in {"glob", "os"} and alias.name in _ENUMERATING_CALLS:
+                    enumerating_names.add(bound)
+                if source in _PARSING_MODULES:
+                    parsing_names.add(bound)
+    definitions: dict[str, list[ast.AST]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            definitions.setdefault(node.name, []).append(node)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        definitions.setdefault(name.id, []).append(node)
+
+    def kinds_of(node: ast.AST) -> set[str]:
+        found: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str) and "ls-files" in child.value:
+                found.add("enumerate")
+            if isinstance(child, ast.Name) and child.id in imported:
+                found.add(f"imported:{imported[child.id]}")
+            if not isinstance(child, ast.Call):
                 continue
-            literal = _normalise_repo_path(node.value)
-            if literal in existing:
-                found.add(literal)
-            if "#include" in node.value:
-                for match in _INLINE_C_INCLUDE.finditer(node.value):
-                    inc = match.group(1).replace("\\", "/")
-                    if inc.endswith((".c", ".inc")):
-                        matches = by_basename.get(inc, ())
-                        if len(matches) == 1:
-                            found.add(matches[0])
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            div_resolved = _resolve_path_div(node, env)
-            if div_resolved and div_resolved in existing:
-                found.add(div_resolved)
-        elif isinstance(node, ast.Call):
-            call_resolved = _resolve_path_call(node, env)
-            if call_resolved and call_resolved in existing:
-                found.add(call_resolved)
+            func = child.func
+            if isinstance(func, ast.Name):
+                if func.id in process_names:
+                    found.add("process")
+                if func.id in enumerating_names:
+                    found.add("enumerate")
+                if func.id in parsing_names:
+                    found.add("parse")
+            elif isinstance(func, ast.Attribute):
+                owner = func.value.id if isinstance(func.value, ast.Name) else None
+                if func.attr in _ENUMERATING_CALLS:
+                    found.add("enumerate")
+                if owner in {"subprocess", "os", "asyncio"} and func.attr in _PROCESS_CALLS:
+                    found.add("process")
+                if owner in _PARSING_MODULES:
+                    found.add("parse")
+        return found
+
+    result: dict[str, frozenset[str]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        reached: list[ast.AST] = [node]
+        seen_names: set[str] = {node.name}
+        kinds: set[str] = set()
+        while reached:
+            current = reached.pop()
+            kinds |= kinds_of(current)
+            for child in ast.walk(current):
+                if isinstance(child, ast.Name) and child.id not in seen_names and child.id in definitions:
+                    seen_names.add(child.id)
+                    reached.extend(definitions[child.id])
+        result[node.name] = frozenset(kinds)
+    return result
+
+
+def _droppable_classes(module_name: str, module_path: Path, text: str, targets: set[str]) -> frozenset[str]:
+    """The classes of *module_name* its ``NARROWABLE_MODULES`` review lets narrowing leave
+    out of a change to *targets*: each one listed under ``drop`` whose run-time reads are
+    still exactly the reviewed ones, less those that start a process when a target is one of
+    the ``MAKE_PARSE_SOURCES``.  Empty for a module that is not listed."""
+    review = NARROWABLE_MODULES.get(module_name)
+    if review is None:
+        return frozenset()
+    reads = _module_run_time_reads(module_path, text)
+    parse_source_changed = bool(targets & MAKE_PARSE_SOURCES)
+    return frozenset(
+        name for name, (reviewed, _why) in review.drop.items()
+        if name in reads and reads[name] == frozenset(reviewed)
+        and not (parse_source_changed and "process" in reviewed)
+    )
+
+
+def _narrowed_classes(module_name: str, module_path: Path, text: str, scopes: dict[str, frozenset[str]],
+                      targets: set[str]) -> tuple[str, ...] | None:
+    """The test classes of one module that must run for a change to *targets*, or ``None``
+    when only the whole module is safe.
+
+    Only a module listed in ``NARROWABLE_MODULES`` is narrowed, and only its classes the
+    review lets it drop (``_droppable_classes``) can be left out: every other class runs.  A
+    droppable class still runs when its own body references a target, when it subclasses a
+    class that runs, or when its body names one (a helper it calls); that closure is followed
+    to a fixed point.  The whole module runs when a target is referenced at module scope, when
+    anything at module scope names a class that runs (a module-level helper, ``load_tests``, a
+    ``del``), or when such a class is not provably a ``unittest.TestCase`` from this module's
+    own bases (a mixin, or a base imported from elsewhere), since naming it alone could leave
+    tests out."""
+    droppable = _droppable_classes(module_name, module_path, text, targets)
+    if not droppable or "def load_tests(" in text:
+        return None
+    if scopes.get(MODULE_SCOPE, frozenset()) & targets:
+        return None
+    selected = {scope for scope, found in scopes.items() if scope != MODULE_SCOPE and found & targets}
+    if not selected:
+        return None
+    tree = ast.parse(text, filename=str(module_path))
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+
+    def is_testcase(name: str, seen: frozenset[str] = frozenset()) -> bool:
+        if name in seen:
+            return False
+        for base in classes[name].bases:
+            spelled = ast.unparse(base)
+            if _TESTCASE_BASES.search(spelled):
+                return True
+            if spelled in classes and is_testcase(spelled, seen | {name}):
+                return True
+        return False
+
+    selected |= {name for name in classes if name not in droppable and is_testcase(name)}
+    names = {
+        name: {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} - {name}
+        for name, node in classes.items()
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, named in names.items():
+            if name not in selected and named & selected:
+                selected.add(name)
+                changed = True
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            continue
+        if any(isinstance(n, ast.Name) and n.id in selected for n in ast.walk(node)):
+            return None
+    if not all(is_testcase(name) for name in selected):
+        return None
+    if selected >= {name for name in classes if is_testcase(name)}:
+        return None
+    return tuple(sorted(selected))
+
+
+#: One ``glob`` or ``rglob`` of a checkout folder: ``(directory, pattern, recursive)``.
+_Scan = tuple[str, str, bool]
+
+
+def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str]) -> str | None:
+    """The ``src/`` or ``tests/native/`` folder an expression names (see ``_scan_of``), or None."""
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Attribute):
+        return env.get(_attribute_key(node.attr, anchors))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _resolve_path_div(node, env, anchors)
+    if isinstance(node, ast.Call):
+        return _resolve_path_call(node, env, anchors)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        candidate = _normalise_repo_path(node.value)
+        if candidate in {"src", "tests/native"} or candidate.startswith(SOURCE_TEST_ROOTS):
+            return candidate
+    return None
+
+
+def _loop_scans(tree: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> set[_Scan]:
+    """The scans of a loop over a written list of folders, for each folder the loop name takes
+    (``for directory in (RT, CORE): directory.rglob("*.c")``; review of #3706).  A list the module
+    computes, or a parameter, is not followed."""
+    found: set[_Scan] = set()
+    for loop in ast.walk(tree):
+        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                and isinstance(loop.iter, (ast.Tuple, ast.List))):
+            continue
+        for element in loop.iter.elts:
+            folder = _folder_of(element, env, anchors)
+            if folder is None:
+                continue
+            bound = {**env, loop.target.id: folder}
+            found.update(scan for stmt in loop.body for node in ast.walk(stmt)
+                         if (scan := _scan_of(node, bound, anchors, root)) is not None)
+    return found
+
+
+def _scan_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> _Scan | None:
+    """The checkout folder a ``glob`` or ``rglob`` call *node* lists, or None.
+
+    The owner is a name or attribute bound to a ``src/`` or ``tests/native/`` path (``RT.glob``,
+    ``self.rt.glob``), a ``/``, ``joinpath`` or ``Path(...)`` path built on the checkout's root, or the
+    root itself with a constant pattern (``ROOT.glob("src/rt/*.c")``).  A pattern the module computes
+    could match anything, so it is ``*``.  A folder the checkout does not have is left out."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"glob", "rglob"}):
+        return None
+    owner = node.func.value
+    first = node.args[0] if node.args else None
+    pattern = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+    directory = _folder_of(owner, env, anchors)
+    if directory is None and pattern is not None and _is_checkout_root(owner, anchors):
+        # ROOT.glob("src/rt/*.c"): the pattern's leading plain folders are the directory.
+        pieces = pattern.split("/")
+        folders: list[str] = []
+        while len(pieces) > 1 and not any(ch in pieces[0] for ch in "*?["):
+            folders.append(pieces.pop(0))
+        joined = "/".join(folders)
+        if joined and _extract_source_prefix(joined) == joined:
+            directory, pattern = joined, "/".join(pieces)
+    if directory is None or not (root / directory).is_dir():
+        return None
+    return (directory, "*" if pattern is None else pattern, node.func.attr == "rglob")
+
+
+@lru_cache(maxsize=512)
+def _module_scanned_trees(root: Path, module_path: Path, text: str) -> frozenset[_Scan]:
+    """Every ``glob`` or ``rglob`` of a ``src/`` or ``tests/native/`` folder of the checkout in *module_path*
+    (see ``_scan_of``).  A folder built on a temporary directory (``tmp / "src" / "rt"``) is not the
+    checkout's, so it is left out."""
+    tree = ast.parse(text, filename=str(module_path))
+    anchors = _root_anchors(tree)
+    env = _source_path_env(tree, anchors)
+    scans = {scan for node in ast.walk(tree) if (scan := _scan_of(node, env, anchors, root)) is not None}
+    return frozenset(scans | _loop_scans(tree, env, anchors, root))
+
+
+@lru_cache(maxsize=4)
+def _helper_tree_scans(root: Path) -> dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]]]]:
+    """The tools helpers (``tools/*.py`` other than tests) that glob a ``src/`` or ``tests/native/``
+    folder.  For each: the scans importing it runs, and the scans each of its top-level functions runs,
+    itself or through another of its functions (``hle_sources.unlisted_hle_files`` globs
+    ``src/rt/hle*.c``)."""
+    helpers: dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]]]] = {}
+    tools_dir = root / "tools"
+    if not tools_dir.is_dir():
+        return helpers
+    for path in sorted(tools_dir.glob("*.py")):
+        if path.name.startswith("test_") or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "glob(" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
+        anchors = _root_anchors(tree)
+        env = _source_path_env(tree, anchors)
+        functions = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        on_import = frozenset(
+            scan for stmt in tree.body
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            for node in ast.walk(stmt) if (scan := _scan_of(node, env, anchors, root)) is not None)
+        reads = {
+            name: {scan for node in ast.walk(fn) if (scan := _scan_of(node, env, anchors, root)) is not None}
+            for name, fn in functions.items()
+        }
+        calls = {
+            name: {n.func.id for n in ast.walk(fn)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in functions}
+            for name, fn in functions.items()
+        }
+        changed = True
+        while changed:
+            changed = False
+            for name, callees in calls.items():
+                for callee in callees:
+                    if not reads[callee] <= reads[name]:
+                        reads[name] |= reads[callee]
+                        changed = True
+        per_function = {name: frozenset(scans) for name, scans in reads.items() if scans}
+        if on_import or per_function:
+            helpers[path.stem] = (on_import, per_function)
+    return helpers
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        return None if base is None else f"{base}.{node.attr}"
+    return None
+
+
+def _helper_scans_used(
+    tree: ast.AST, helpers: dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]]]],
+) -> frozenset[_Scan]:
+    """The helper scans a test module runs: those of importing a helper, and those of each helper
+    function it names (``hle_sources.unlisted_hle_files``, ``from hle_sources import ...``)."""
+    local: dict[str, str] = {}
+    found: set[_Scan] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                helper = alias.name.removeprefix("tools.")
+                if helper in helpers:
+                    local[alias.asname or alias.name] = helper
+                    found |= helpers[helper][0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "tools":
+                for alias in node.names:
+                    if alias.name in helpers:
+                        local[alias.asname or alias.name] = alias.name
+                        found |= helpers[alias.name][0]
+                continue
+            module = node.module.removeprefix("tools.")
+            if module in helpers:
+                on_import, functions = helpers[module]
+                found |= on_import
+                for alias in node.names:
+                    found |= functions.get(alias.name, frozenset())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            used = local.get(_dotted_name(node.value) or "")
+            if used is not None:
+                found |= helpers[used][1].get(node.attr, frozenset())
     return frozenset(found)
+
+
+def tree_reading_modules(
+    root: Path | None = None,
+    declared: Mapping[str, tuple[tuple[_Scan, ...], str]] | None = None,
+) -> dict[str, frozenset[_Scan]]:
+    """Every ``tools/test_*.py`` module that globs a ``src/`` or ``tests/native/`` folder of the checkout,
+    itself or through a tools helper, with the scans it runs (#3609).
+
+    Not seen: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" / "rt" / "*.c"))``),
+    a glob of the root whose pattern the module computes, a folder from a parameter or a computed
+    list, a helper loaded with ``importlib``, and a helper chain: a helper that reaches the tree
+    through another helper module or through a method of one of its classes (only calls between a
+    helper's own top-level functions are followed).  *declared* (``TREE_READER_DECLARED_SCANS`` for
+    this checkout, none for another *root*) adds the scans of such a read to a module that still
+    globs.  This only checks ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY``
+    (``tree_reader_drift``); it selects nothing."""
+    active_root = ROOT if root is None else root
+    if declared is None:
+        declared = TREE_READER_DECLARED_SCANS if root is None else {}
+    helpers = _helper_tree_scans(active_root)
+    found: dict[str, frozenset[_Scan]] = {}
+    for module_name, module_path, text in _test_module_texts(active_root):
+        scans = set(_module_scanned_trees(active_root, module_path, text)) if "glob(" in text else set()
+        if any(helper in text for helper in helpers):
+            scans |= _helper_scans_used(ast.parse(text, filename=str(module_path)), helpers)
+        if module_name in declared and "glob(" in text:
+            scans |= set(declared[module_name][0])
+        if scans:
+            found[module_name] = frozenset(scans)
+    return found
+
+
+def _scan_matches(directory: str, pattern: str, recursive: bool, path: str) -> bool:
+    """True when ``Path(directory).glob(pattern)`` (``rglob`` when *recursive*) would list *path*."""
+    if not path.startswith(directory + "/"):
+        return False
+    relative = path[len(directory) + 1:]
+    if recursive:
+        return fnmatch.fnmatchcase(relative, pattern) or fnmatch.fnmatchcase(PurePosixPath(relative).name, pattern)
+    if "/" in pattern:
+        return fnmatch.fnmatchcase(relative, pattern)
+    return "/" not in relative and fnmatch.fnmatchcase(relative, pattern)
+
+
+def _scan_examples(scan: _Scan) -> list[str]:
+    """Paths the scan lists: one in its folder and, for ``rglob``, one in a subfolder."""
+    directory, pattern, recursive = scan
+    name = re.sub(r"\[[!^][^\]]*\]", "z", pattern)
+    name = re.sub(r"\[([^\]])[^\]]*\]", r"\1", name).replace("*", "zz_drift").replace("?", "z")
+    return [f"{directory}/{name}"] + ([f"{directory}/zz_sub/{name}"] if recursive else [])
+
+
+def _tree_reader_key_matches(key: str, path: str) -> bool:
+    """A ``TREE_READER_TESTS`` key: ``dir/`` matches every path below it, any other key is a glob over
+    one folder."""
+    if key.endswith("/"):
+        return path.startswith(key)
+    folder, _, pattern = key.rpartition("/")
+    parent, _, name = path.rpartition("/")
+    return parent == folder and fnmatch.fnmatchcase(name, pattern)
+
+
+def tree_reader_drift(
+    root: Path | None = None,
+    table: Mapping[str, tuple[str, ...]] | None = None,
+    hosted_only: Mapping[str, str] | None = None,
+    declared: Mapping[str, tuple[tuple[_Scan, ...], str]] | None = None,
+) -> list[str]:
+    """Where ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY`` disagree with ``tree_reading_modules``:
+    a tree reader in neither, a reader in the table whose keys miss a folder it lists, an entry that
+    no longer reads a tree, and a module in both.  A ``tools.test_x.TestClass`` entry names one class
+    of a module in ``TREE_READER_HOSTED_ONLY``; the class must exist.  The keys are checked against
+    sample paths, one in each folder a scan lists and, for ``rglob``, one in a subfolder, not against
+    every file a pattern matches; a class entry's keys are not checked against its module's scans
+    (the module is hosted-only), so ``tools/test_contrib_check.py`` pins what they select."""
+    active_root = ROOT if root is None else root
+    table = TREE_READER_TESTS if table is None else table
+    hosted_only = TREE_READER_HOSTED_ONLY if hosted_only is None else hosted_only
+    if declared is None:
+        declared = TREE_READER_DECLARED_SCANS if root is None else {}
+    readers = tree_reading_modules(active_root, declared)
+    entries = {entry for modules in table.values() for entry in modules}
+    cheap = {entry for entry in entries if entry.count(".") == 1}
+    problems = [f"{module} is in both TREE_READER_TESTS and TREE_READER_HOSTED_ONLY"
+                for module in sorted(cheap & hosted_only.keys())]
+    for entry in sorted(entries - cheap):
+        module, _, class_name = entry.rpartition(".")
+        if module not in hosted_only:
+            problems.append(f"{entry} runs one class of {module}, which is not in TREE_READER_HOSTED_ONLY")
+        module_path = active_root / "tools" / f"{module.removeprefix('tools.')}.py"
+        defined = module_path.is_file() and any(
+            isinstance(node, ast.ClassDef) and node.name == class_name
+            for node in ast.parse(module_path.read_text(encoding="utf-8")).body)
+        if not defined:
+            problems.append(f"{entry}: tools/{module_path.name} defines no class {class_name}")
+    for module, scans in sorted(readers.items()):
+        if module in hosted_only:
+            continue
+        if module not in cheap:
+            listed = ", ".join(f"{d} ({'rglob' if r else 'glob'} {p!r})" for d, p, r in sorted(scans))
+            problems.append(
+                f"{module} reads {listed} but is in neither TREE_READER_TESTS (cheap: selected locally) "
+                "nor TREE_READER_HOSTED_ONLY (with its reason and hosted weight)")
+            continue
+        for scan in sorted(scans):
+            for example in _scan_examples(scan):
+                if not _scan_matches(*scan, example):
+                    problems.append(f"{module}: no example path for {scan}; name it in TREE_READER_TESTS by hand")
+                elif not any(module in modules and _tree_reader_key_matches(key, example)
+                             for key, modules in table.items()):
+                    problems.append(f"{module} lists {example} ({scan}); no TREE_READER_TESTS key selects it there")
+    problems.extend(
+        f"{module} is listed as a tree reader but no longer globs a src/ or tests/native/ folder"
+        for module in sorted(cheap | hosted_only.keys()) if module not in readers)
+    problems.extend(
+        f"{module} has TREE_READER_DECLARED_SCANS but no longer globs a folder"
+        for module in sorted(declared) if module not in readers)
+    return problems
+
+
+def _tree_reader_tests_for_paths(paths: list[str]) -> set[str]:
+    """The ``TREE_READER_TESTS`` modules (or single classes) a changed path selects (#3609)."""
+    modules: set[str] = set()
+    for raw_path in paths:
+        path = _normalise_repo_path(raw_path)
+        for key, key_modules in TREE_READER_TESTS.items():
+            if _tree_reader_key_matches(key, path):
+                modules.update(key_modules)
+    return modules
 
 
 def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
     """Select ``tools/test_*.py`` modules that reference changed ``src/`` or ``tests/native/`` files."""
+    return set(_source_test_classes(paths, root))
+
+
+def _source_test_classes(paths: list[str], root: Path | None = None) -> dict[str, tuple[str, ...] | None]:
+    """The modules ``_source_tests_for_paths`` selects, each with the classes that must run
+    (``_narrowed_classes``), or ``None`` for the whole module."""
     active_root = ROOT if root is None else root
     targets = {
         _normalise_repo_path(path)
@@ -760,16 +1553,17 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
         if _normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS)
     }
     if not targets:
-        return set()
+        return {}
     basenames = {PurePosixPath(path).name for path in targets}
-    modules: set[str] = set()
+    modules: dict[str, tuple[str, ...] | None] = {}
     for module_name, module_path, text in _test_module_texts(active_root):
         if module_name in SOURCE_TEST_EXCLUSIONS:
             continue
         if not any(name in text for name in basenames):
             continue
-        if _module_source_paths(active_root, module_path, text) & targets:
-            modules.add(module_name)
+        scopes = _module_source_scopes(active_root, module_path, text)
+        if frozenset().union(*scopes.values()) & targets:
+            modules[module_name] = _narrowed_classes(module_name, module_path, text, scopes, targets)
     return modules
 
 
@@ -903,13 +1697,58 @@ def _doc_reader_tests_for_paths(paths: list[str], root: Path | None = None) -> s
     }
 
 
+#: Set to ``1`` to run every selected module whole, as before class-level routing (#3928).
+WHOLE_MODULES_ENV = "CONTRIB_WHOLE_MODULES"
+
+
+def python_test_selection(paths: list[str], *, source_set_changed: bool = False,
+                          ) -> dict[str, tuple[str, ...] | None]:
+    """The modules ``python_test_modules`` selects, each mapped to the test classes that must run,
+    or ``None`` to run it whole (#3928).
+
+    Only a module listed in ``NARROWABLE_MODULES`` and selected by nothing but its ``src/`` or
+    ``tests/native/`` references is narrowed, and only its reviewed classes that reference no
+    changed file are left out (``_narrowed_classes``).  A module selected by any other rule (a
+    changed tool, its own test file, a data file or a document it reads, or a tree it scans,
+    ``TREE_READER_TESTS``, even for one of its classes) runs whole, as does
+    every module when ``CONTRIB_WHOLE_MODULES=1`` or when *source_set_changed* says a change
+    adds or removes a ``src/`` or ``tests/native/`` file (``source_set_changes``), since a
+    class that lists those trees would see the new set."""
+    whole = set(_python_test_modules_without_sources(paths))
+    # An entry can be one class (``tools.test_x.TestClass``, a tree reader); its module counts too.
+    whole_modules = {entry if entry.count(".") == 1 else entry.rpartition(".")[0] for entry in whole}
+    by_source = _source_test_classes(paths, ROOT)
+    narrow = os.environ.get(WHOLE_MODULES_ENV, "").strip() != "1" and not source_set_changed
+    selection: dict[str, tuple[str, ...] | None] = {module: None for module in whole}
+    for module, classes in by_source.items():
+        selection[module] = classes if narrow and module not in whole_modules else None
+    # A class whose whole module is selected already runs with it (``python_test_modules``).
+    return {
+        entry: classes for entry, classes in sorted(selection.items())
+        if entry.count(".") == 1 or entry.rpartition(".")[0] not in selection
+    }
+
+
 def python_test_modules(paths: list[str]) -> list[str]:
     """Map changed ``tools/``, ``src/``, and ``tests/native/`` paths onto covering test modules.
 
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
     that name it, as hosted CI runs the Python job for it.  A changed document selects the
     test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
-    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351)."""
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351).  A changed ``src/`` or
+    ``tests/native/`` file selects the modules that name it and the cheap tree readers that
+    ``TREE_READER_TESTS`` declares for its path; the other tree readers are left to hosted CI
+    (``TREE_READER_HOSTED_ONLY``, #3609)."""
+    modules = set(_python_test_modules_without_sources(paths))
+    modules.update(_source_tests_for_paths(paths, ROOT))
+    # A class whose whole module is selected already runs with it.
+    return sorted(entry for entry in modules if entry.count(".") == 1 or entry.rpartition(".")[0] not in modules)
+
+
+def _python_test_modules_without_sources(paths: list[str]) -> list[str]:
+    """Every rule of ``python_test_modules`` but the ``src/`` and ``tests/native/`` reader scan.
+    The tree readers (``TREE_READER_TESTS``) are among them, so a module selected because it
+    scans a tree always runs whole (``python_test_selection``)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
@@ -928,10 +1767,18 @@ def python_test_modules(paths: list[str]) -> list[str]:
             continue
         if (ROOT / f"tools/test_{name}").is_file():
             modules.add(f"tools.test_{name[:-3]}")
-    modules.update(_source_tests_for_paths(paths, ROOT))
+    modules.update(_tree_reader_tests_for_paths(paths))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
     modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)
+
+
+def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
+    """The ``TREE_READER_HOSTED_ONLY`` modules a ``src/`` or ``tests/native/`` change leaves to hosted CI:
+    every one that *modules* (the local selection) does not run whole."""
+    if not any(_normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS) for path in paths):
+        return []
+    return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
 
 
 def _run(label: str, command: list[str], *, timeout: int) -> Gate:
@@ -1299,9 +2146,14 @@ def _exit_status(returncode: int) -> str:
     return str(returncode)
 
 
-def _run_test_module(module: str, planned: float, limit: int) -> ModuleRun:
-    """One test module in a process of its own, under a limit that starts with it."""
-    command = [GATE_PYTHON, "-m", "unittest", "-v", module]
+def _run_test_module(module: str, planned: float, limit: int,
+                     classes: tuple[str, ...] | None = None) -> ModuleRun:
+    """One test module in a process of its own, under a limit that starts with it.
+
+    With *classes* only those test classes of the module run (``python_test_selection``)."""
+    command = [GATE_PYTHON, "-m", "unittest", "-v",
+               *([f"{module}.{name}" for name in classes] if classes else [module])]
+    shown = f"{module} ({len(classes)} class(es): {', '.join(classes)})" if classes else module
     started = time.monotonic()
     try:
         result = _bounded_process(command, timeout=limit)
@@ -1337,12 +2189,13 @@ def _run_test_module(module: str, planned: float, limit: int) -> ModuleRun:
             elif result.returncode == 0:
                 detail += "\n    exited with status 0 without unittest's OK line"
             gate = Gate("python-unittest", FAIL, detail, text)
-    print(f"  unittest: {module} {gate.status} in {time.monotonic() - started:.0f}s (limit {limit}s)",
+    print(f"  unittest: {shown} {gate.status} in {time.monotonic() - started:.0f}s (limit {limit}s)",
           flush=True)
     return ModuleRun(module, gate)
 
 
-def _unit_lane(unit: UnitBatch, data: ci_test_shards.WeightData) -> list[ModuleRun]:
+def _unit_lane(unit: UnitBatch, data: ci_test_shards.WeightData,
+               classes: dict[str, tuple[str, ...]] | None = None) -> list[ModuleRun]:
     runs: list[ModuleRun] = []
     for module, limit in zip(unit.modules, unit.limits, strict=True):
         if _UNIT_INTERRUPTED.is_set():
@@ -1352,7 +2205,8 @@ def _unit_lane(unit: UnitBatch, data: ci_test_shards.WeightData) -> list[ModuleR
             runs.append(ModuleRun(module, Gate("python-unittest", NOT_RUN, "not started")))
             continue
         try:
-            runs.append(_run_test_module(module, _module_weight(module, data), limit))
+            runs.append(_run_test_module(module, _module_weight(module, data), limit,
+                                         (classes or {}).get(module)))
         except _UnitInterrupted:
             break
     return runs
@@ -1369,7 +2223,8 @@ def _await_lanes(futures: list[Future[list[ModuleRun]]]) -> list[list[ModuleRun]
     return [future.result() for future in futures]
 
 
-def unit_gate(modules: list[str]) -> Gate:
+def unit_gate(modules: list[str], classes: dict[str, tuple[str, ...]] | None = None) -> Gate:
+    """Run *modules*, each in a process of its own; a module *classes* maps runs only those classes."""
     if not modules:
         return Gate("python-unittest", NOT_RUN, "no matching test module for changed paths")
     try:
@@ -1390,9 +2245,9 @@ def unit_gate(modules: list[str]) -> Gate:
     try:
         with ThreadPoolExecutor(max_workers=max(1, len(parallel))) as pool:
             try:
-                lanes = _await_lanes([pool.submit(_unit_lane, unit, data) for unit in parallel])
+                lanes = _await_lanes([pool.submit(_unit_lane, unit, data, classes) for unit in parallel])
                 if alone:
-                    lanes += _await_lanes([pool.submit(_unit_lane, alone[0], data)])
+                    lanes += _await_lanes([pool.submit(_unit_lane, alone[0], data, classes)])
             except BaseException:
                 # Every lane stops starting modules, and every module still running is stopped with
                 # all it started, before the pool waits for its lanes to return.
@@ -1658,19 +2513,76 @@ def run(base: str) -> list[Gate]:
         f"{key}={routing[key]}"
         for key in ("docs_only", "python_tools", "native_runtime", "markdown")
     ))
-    modules = python_test_modules(paths)
+    set_changes = source_set_changes(base)
+    selection = python_test_selection(paths, source_set_changed=bool(set_changes))
+    modules = list(selection)
+    narrowed = {module: classes for module, classes in selection.items() if classes}
     if modules:
         print("  test modules: " + ", ".join(modules))
-    gates = [
-        ruff_gate(python_paths),
-        unit_gate(modules),
-        c_gate(paths),
-        markdown_gate(present),
-        docs_gate(paths),
-        purity_gate(paths),
-    ]
-    gates.extend(publication_gate())
+    if set_changes and modules:
+        print(f"  every test module runs whole: the change adds or removes {', '.join(set_changes)}")
+    for module, classes in narrowed.items():
+        print(f"  {module}: only the classes that name a changed file or always run: {', '.join(classes)}")
+    left = hosted_tree_readers(paths, modules)
+    if left:
+        print("  tree readers left to hosted CI: " + ", ".join(left))
+    gates = [ruff_gate(python_paths)]
+
+    def other_gates() -> list[Gate]:
+        return [c_gate(paths), markdown_gate(present), docs_gate(paths), purity_gate(paths),
+                *publication_gate()]
+
+    apart = _modules_that_edit_tracked_files(modules)
+    if not modules or apart is None or apart:
+        if modules:
+            why = ("the test weights could not be read" if apart is None
+                   else f"{', '.join(apart)} edit(s) tracked files")
+            print(f"  the other gates run after the Python step: {why}")
+        gates.append(unit_gate(modules, classes=narrowed))
+        gates.extend(other_gates())
+        return gates
+    print("  the other gates run alongside the Python step")
+    others = _Background(other_gates)
+    gates.append(unit_gate(modules, classes=narrowed))
+    gates.extend(others.result())
     return gates
+
+
+class _Background:
+    """Run *work* in a daemon thread, so an interrupt of the main thread is not held up by it."""
+
+    def __init__(self, work: Callable[[], list[Gate]]) -> None:
+        self._work = work
+        self._value: list[Gate] = []
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, name="contrib-check-gates", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self._value = self._work()
+        except BaseException as error:  # noqa: BLE001 -- handed to the main thread as raised
+            self._error = error
+
+    def result(self) -> list[Gate]:
+        # Wake every half second so Ctrl+C reaches the main thread on Windows too.
+        while self._thread.is_alive():
+            self._thread.join(0.5)
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
+def _modules_that_edit_tracked_files(modules: list[str]) -> list[str] | None:
+    """The selected modules the test weights' ``separate`` groups name, which edit tracked files
+    (hosted runners keep them on checkouts of their own); ``None`` when the weights cannot be
+    read.  The publication audit reads the tracked tree, so it must not run while they do."""
+    try:
+        data = ci_test_shards.load_weight_data()
+    except ci_test_shards.ShardDataError:
+        return None
+    names = frozenset().union(*data.separate) if data.separate else frozenset()
+    return [module for module in modules if module.rsplit(".", 1)[-1] in names]
 
 
 def set_gate_python(interpreter: str) -> None:

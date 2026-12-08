@@ -257,6 +257,192 @@ class DriverUnitTests(unittest.TestCase):
         self.assertIn("merge_append: no git on an absolute PATH entry", err.getvalue())
         self.assertIn("mk/selftests.mk left as ours, without conflict markers", err.getvalue())
 
+    def test_tab_indented_list_items_merge_under_other_make_assignment_forms(self) -> None:
+        """Tab-indented list items under +=, no-space :=, and dotted/hyphenated names must still union."""
+        bsl = chr(92)
+        for header in ("LIST +=", "LIST:=", "SRC-FILES.1 :="):
+            with self.subTest(header=header):
+                base = f"{header} {bsl}\n\tone {bsl}\n\ttwo\n"
+                ours = f"{header} {bsl}\n\tone {bsl}\n\tA {bsl}\n\ttwo\n"
+                theirs = f"{header} {bsl}\n\tone {bsl}\n\tB {bsl}\n\ttwo\n"
+                rc, out = self._merge(base, ours, theirs)
+                self.assertEqual((rc, out), (0, f"{header} {bsl}\n\tone {bsl}\n\tA {bsl}\n\tB {bsl}\n\ttwo\n"))
+
+    def test_git_executable_honors_explicit_cwd_and_rejects_subdirs_and_relative_entries(self) -> None:
+        """Callers rely on _git_executable refusing git in cwd, its subdirs, or relative PATH entries."""
+        name = "git.exe" if os.name == "nt" else "git"
+        real = merge_append._git_executable()
+        self.assertIsNotNone(real)
+        assert real is not None
+        real_dir = str(Path(real).resolve().parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            sub = work / "sub"
+            sibling = root / "sibling-bin"
+            for folder in (work, sub, sibling):
+                folder.mkdir(parents=True)
+                fake = folder / name
+                fake.write_bytes(b"not git")
+                if os.name != "nt":
+                    fake.chmod(0o755)
+            # Explicit cwd without chdir must still reject git inside work and work/sub.
+            for untrusted in (work, sub):
+                picked = merge_append._git_executable(os.pathsep.join([str(untrusted), real_dir]), cwd=work)
+                self.assertIsNotNone(picked)
+                assert picked is not None
+                self.assertEqual(Path(picked).resolve(), Path(real).resolve())
+            # A relative PATH entry resolving outside cwd must still be rejected.
+            old = Path.cwd()
+            os.chdir(work)
+            try:
+                self.assertIsNone(merge_append._git_executable("../sibling-bin", cwd=work))
+            finally:
+                os.chdir(old)
+
+    def test_git_executable_strips_quotes_skips_directories_and_adds_exe_on_windows(self) -> None:
+        """Quoted PATH entries, directories named git, and PATHEXT without .EXE must not break git lookup."""
+        name = "git.exe" if os.name == "nt" else "git"
+        real = merge_append._git_executable()
+        self.assertIsNotNone(real)
+        assert real is not None
+        real_dir = str(Path(real).resolve().parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp).resolve() / "bin"
+            (fake_bin / name).mkdir(parents=True)
+            picked = merge_append._git_executable(os.pathsep.join([str(fake_bin), f'"{real_dir}"']))
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(Path(picked).resolve(), Path(real).resolve())
+        if os.name == "nt":
+            with mock.patch.dict(os.environ, {"PATHEXT": ".CMD"}):
+                picked_win = merge_append._git_executable(real_dir)
+            self.assertIsNotNone(picked_win)
+            assert picked_win is not None
+            self.assertEqual(Path(picked_win).resolve(), Path(real).resolve())
+
+    def test_whitespace_only_lines_act_as_blank_lines(self) -> None:
+        """Spaces-only lines are blank, so repeating them unions while recipe ownership still crosses them."""
+        rc, out = self._merge("a\nz\n", "a\n   \nA\nz\n", "a\n   \nB\nz\n")
+        self.assertEqual((rc, out), (0, "a\n   \nA\n   \nB\nz\n"))
+        base = "T1:\n\tstep1\nall: T1\n"
+        rc2, out2 = self._merge(base, "T1:\n\tstep1\nT2:\n\tbuild2\nall: T1\n",
+                                "T1:\n\tstep1\n   \n\tstep2\nall: T1\n")
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn("<<<<<<<", out2)
+
+    def test_tab_indented_insert_with_no_owner_above_stays_a_conflict(self) -> None:
+        """A tab-indented insert with no non-blank, non-comment owner above it cannot safely union."""
+        rc, out = self._merge("# header\n\nend:\n", "# header\n\n\tstep_a\nend:\n", "# header\n\n\tstep_b\nend:\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("<<<<<<<", out)
+
+    def test_theirs_tab_line_under_ours_assignment_stays_a_conflict(self) -> None:
+        """A tab-indented line from theirs must not be adopted by an assignment inserted by ours."""
+        base = "t:\n\tone\n\nend:\n"
+        rc, out = self._merge(base, "t:\n\tone\n\nVAR := 1\n\nend:\n", "t:\n\tone\n\n\ttwo\n\nend:\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("<<<<<<<", out)
+
+    def test_content_lines_resembling_conflict_markers_do_not_corrupt_merge(self) -> None:
+        """Content lines starting with runs of <, |, or > must force a longer internal diff3 marker size."""
+        line = "|||||||| base"
+        rc, out = self._merge("a\nz\n", f"a\n{line}\nours_line\nz\n", "a\ntheirs_line\nz\n", "docs/DEBUGGING.md")
+        self.assertEqual((rc, out), (0, f"a\n{line}\nours_line\ntheirs_line\nz\n"))
+        # An unchanged line above the inserts that looks like the opening marker.
+        line = "<<<<<<<< ours"
+        rc, out = self._merge(f"{line}\na\nz\n", f"{line}\na\nours_line\nz\n", f"{line}\na\ntheirs_line\nz\n",
+                              "docs/DEBUGGING.md")
+        self.assertEqual((rc, out), (0, f"{line}\na\nours_line\ntheirs_line\nz\n"))
+        # A line of theirs that looks like the closing marker.
+        line = ">>>>>>>> theirs"
+        rc, out = self._merge("a\nz\n", "a\nours_line\nz\n", f"a\n{line}\ntheirs_line\nz\n", "docs/DEBUGGING.md")
+        self.assertEqual((rc, out), (0, f"a\nours_line\n{line}\ntheirs_line\nz\n"))
+        # An ancestor line that both sides edit and that looks like the separator: still an edit, so a conflict.
+        line = "========"
+        rc, out = self._merge(f"a\n{line}\nz\n", "a\nours_line\nz\n", "a\ntheirs_line\nz\n", "docs/DEBUGGING.md")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("<<<<<<<", out)
+
+    def test_union_pure_inserts_rejects_malformed_or_truncated_diff3_blocks(self) -> None:
+        """union_pure_inserts must ignore wrong-label open lines and fail closed on bad mid markers or EOF."""
+        # A line starting with '<<<<<<< ' that does not end with 'ours' is ordinary content, not a conflict.
+        plain = b"a\n<<<<<<< other\nb\n"
+        self.assertEqual(merge_append.union_pure_inserts(plain, 7), plain)
+        # A base line starting with '=======' plus trailing text is base content, so the edit stays a conflict.
+        bad_mid = b"<<<<<<< ours\nA\n||||||| base\n======= extra\n=======\nB\n>>>>>>> theirs\n"
+        self.assertIsNone(merge_append.union_pure_inserts(bad_mid, 7))
+        # A truncated conflict block missing its closing marker must return None, not drop the block.
+        truncated = b"a\n<<<<<<< ours\nA\n||||||| base\n=======\nB\n"
+        self.assertIsNone(merge_append.union_pure_inserts(truncated, 7))
+
+    def test_union_pure_inserts_refuses_ours_without_trailing_newline(self) -> None:
+        """If ours ends without a trailing newline, concatenating theirs would join two lines into one."""
+        diff3 = b"<<<<<<< ours\nA\r||||||| base\n=======\nB\n>>>>>>> theirs\n"
+        self.assertIsNone(merge_append.union_pure_inserts(diff3, 7))
+
+    def test_inserts_sharing_a_line_with_mixed_line_endings_stay_a_conflict(self) -> None:
+        """Duplicate-line detection must ignore CRLF vs LF differences so identical inserts stay a conflict."""
+        rc, out = self._merge("a\nz\n", "a\nSHARED\r\nA\nz\n", "a\nSHARED\nB\nz\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("<<<<<<<", out)
+
+    def test_merge_unions_at_127_conflicts_and_fails_closed_above_127(self) -> None:
+        """Status 127 is git merge-file's capped conflict count (valid), while >127 leaves ours untouched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, body in (("base", "a\nb\n"), ("cur", "a\nours\nb\n"), ("other", "a\ntheirs\nb\n")):
+                (d / name).write_bytes(body.encode())
+            diff3 = b"a\n<<<<<<<< ours\nours\n|||||||| base\n========\ntheirs\n>>>>>>>> theirs\nb\n"
+            with mock.patch.object(merge_append, "_merge_file", side_effect=[(127, b"markers"), (127, diff3)]):
+                rc = merge_append.merge(d / "base", d / "cur", d / "other", 7, "mk/selftests.mk")
+            self.assertEqual(rc, 0)
+            self.assertEqual((d / "cur").read_text(), "a\nours\ntheirs\nb\n")
+
+            (d / "cur").write_bytes(b"a\nours\nb\n")
+            err = io.StringIO()
+            with mock.patch.object(merge_append, "_merge_file", return_value=(128, b"")), \
+                    contextlib.redirect_stderr(err):
+                rc_err = merge_append.merge(d / "base", d / "cur", d / "other", 7, "")
+            self.assertEqual(rc_err, 1)
+            self.assertEqual((d / "cur").read_text(), "a\nours\nb\n")
+            self.assertIn("git merge-file failed with status 128", err.getvalue())
+            self.assertIn(str(d / "cur"), err.getvalue())
+
+    def test_merge_falls_back_to_markers_when_diff3_pass_fails(self) -> None:
+        """If the second --diff3 merge-file call fails, merge must write ordinary conflict markers, not empty."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, body in (("base", "a\nb\n"), ("cur", "a\nours\nb\n"), ("other", "a\ntheirs\nb\n")):
+                (d / name).write_bytes(body.encode())
+            markers = b"a\n<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\nb\n"
+            with mock.patch.object(merge_append, "_merge_file", side_effect=[(1, markers), (128, b"")]):
+                rc = merge_append.merge(d / "base", d / "cur", d / "other", 7, "mk/selftests.mk")
+            self.assertEqual(rc, 1)
+            self.assertEqual((d / "cur").read_bytes(), markers)
+
+    def test_main_cli_argument_handling(self) -> None:
+        """main() must exit 2 on too few args, default non-numeric marker to 7, and omit path safely."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc_usage = merge_append.main(["merge_append.py", "base", "cur"])
+        self.assertEqual(rc_usage, 2)
+        self.assertIn("usage:", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, body in (("base", "a\nb\n"), ("cur", "a\nours\nb\n"), ("other", "a\ntheirs\nb\n")):
+                (d / name).write_bytes(body.encode())
+            rc_non_num = merge_append.main(["merge_append.py", str(d / "base"), str(d / "cur"), str(d / "other"),
+                                            "not-a-number", "mk/selftests.mk"])
+            self.assertEqual(rc_non_num, 0)
+            self.assertEqual((d / "cur").read_text(), "a\nours\ntheirs\nb\n")
+
+            (d / "cur").write_bytes(b"a\nours\nb\n")
+            rc_no_path = merge_append.main(["merge_append.py", str(d / "base"), str(d / "cur"), str(d / "other"), "7"])
+            self.assertEqual(rc_no_path, 1)
+            self.assertIn("<<<<<<<", (d / "cur").read_text())
+
 
 class RealMergeTests(unittest.TestCase):
     """Run through Git itself: the attribute, the configured driver and a merge of two branches."""

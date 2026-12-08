@@ -780,7 +780,16 @@ evidence. The LLE lane keeps its existing delay-slot exception path.
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs
 the direct transfers that follow it and handles the exception and ERET flow they raise. It hands
-only the next computed transfer back to the enclosing drain.
+only the next computed transfer back to the enclosing drain. One computed transfer is a return,
+not a dispatch: a jump onto the resume PC of a live linked call, with `$sp` exactly that call's
+entry `$sp`, as a swapcontext-style switch ends with `jr $a1`. It ends the drain as that call's
+return (`sr_aot_return_boundary_capture_tail_return`), and the call site's end check unwinds the
+frames in between. Only the innermost live call with that resume PC counts, and never past a
+dispatch-owned call or a callback or interrupt floor. A linked call the interpreter makes from a
+TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
+can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
+of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
+in its destination register before the delay slot can read it.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
@@ -1331,6 +1340,7 @@ the maintained references for exact behavior.
 | `PSP_VFPU_TABLES` | path | Override VFPU lookup-table directory |
 | `PSP_ISO` | path | Private ISO path where a route consumes it |
 | `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive |
+| `SR_SAVES_CLAIMS` | path, unset or empty | The saves claims record, `<saves>/.nakagawa-claims/<DISC_ID>.json`, set by the launcher ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The runtime records in it, names only, each savedata game name of a save the game wrote (a write mode that succeeded; never a name it only read, listed or sized) and each file it creates on `ms0:` outside `PSP/SAVEDATA`, rewriting it only when a new name appears (`src/rt/hle_data.c`, `src/core/nk_memstick_layout.h`). Unset or empty records nothing. A newer or damaged record is never replaced, and a failure is one named note on stderr (`SAVES_CLAIMS_NEWER`, `SAVES_CLAIMS_DAMAGED`, `SAVES_CLAIMS_WRITE_FAILED`, ...) that names no path or save; the guest's call returns what it would without the variable |
 | `SR_FSDIR` | path | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root (default `fs/`) |
 | `SR_HOST_TIME_ZONE` | `<minutes>,<0\|1>` | The host's standard offset from UTC and whether daylight saving is on now, set by the launcher; adopted as the console's time zone only on the first run, when the registry overlay does not exist yet or is invalid (the invalid file is moved to `system.json.corrupt`), never over an overlay that cannot be read (#1382) |
 | `SR_SYSTEM_REGISTRY` | path | Per-user overlay file of the virtual PSP system registry that `sceRegFlush*` writes (default `registry/system.json` in the per-user data directory) |

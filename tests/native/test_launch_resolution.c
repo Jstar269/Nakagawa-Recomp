@@ -39,6 +39,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -100,6 +101,12 @@ static void write_file(const char *path, const char *data) {
 /* Link-escape legs (review of #2426, N2/m1) this host could not run because it cannot make
    a folder link. Any such leg makes the run end in SKIP (exit 77), never a pass. */
 static int s_link_legs_not_run;
+
+/* Bring In legs this host could not run because a path they publish passes its file-path
+   limit (#3854): MAX_PATH on Windows without long paths, NK_MAX_PATH elsewhere. Each leg
+   first checks that Bring In names the limit (BRING_IN_PATH_TOO_LONG) and writes nothing;
+   any such leg makes the run end in SKIP (exit 77), never a pass. */
+static int s_path_limit_legs_not_run;
 
 /* A folder link at link_path leading to target: a symlink on POSIX, a junction (which needs
    no rights) on Windows. False where the host cannot make one. */
@@ -2311,11 +2318,11 @@ static void test_posix_data_directory_rule(void) {
 
     char data_root[256];
     assert(nk_platform_resolve_app_data_dir(data_root, sizeof(data_root)));
-    assert(strcmp(data_root, "/synthetic/xdg/Nakagawa/data") == 0);
+    assert(strcmp(data_root, "/synthetic/xdg/" NK_APP_DATA_FOLDER "/data") == 0);
     set_environment_value("XDG_DATA_HOME", "");
     assert(nk_platform_resolve_app_data_dir(data_root, sizeof(data_root)));
     assert(strcmp(data_root,
-                  "/synthetic/profile/.local/share/Nakagawa/data") == 0);
+                  "/synthetic/profile/.local/share/" NK_APP_DATA_FOLDER "/data") == 0);
 
     restore_environment_value("HOME", saved_home, home_was_set);
     restore_environment_value("XDG_DATA_HOME", saved_xdg, xdg_was_set);
@@ -4131,6 +4138,71 @@ static bool memstick_bring_test_receipt(const char *name, bool is_dir, void *opa
     return true;
 }
 
+/* Whether a Bring In of the save `name` from `slot` fits this host's path limit, computed
+   here from the documented layout rather than asked of the code under test. The binding
+   paths are the deepest published file, <name>/<file>, at its destination (KEEP: Kept
+   copies/<slot>/Bring In/<64-hex generation>/PSP/SAVEDATA; otherwise the stick's
+   PSP/SAVEDATA) and the completion receipt <journal>/bring-in/<slot>/<64-hex>.json. Every
+   other path Bring In makes for these fixtures is shorter, and a folder it makes in place
+   sits at least 12 characters above the deepest file. *deepest is the longer of the two. */
+static bool memstick_bring_in_fits(const NkMemstickPaths *paths, const char *slot,
+                                   const char *name, const char *file, bool keep,
+                                   size_t *deepest) {
+    static const char generation[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    const char sep = nk_platform_path_separator();
+    char folded[64], published[NK_MAX_PATH * 2], receipt[NK_MAX_PATH * 2];
+    size_t length = strlen(slot);
+    assert(length < sizeof(folded));
+    for (size_t i = 0; i <= length; ++i)
+        folded[i] = (char)tolower((unsigned char)slot[i]);
+    int a = keep
+        ? snprintf(published, sizeof(published), "%s%c%s%cBring In%c%s%cPSP%cSAVEDATA%c%s%c%s",
+                   paths->kept_copies, sep, slot, sep, sep, generation, sep, sep, sep, name,
+                   sep, file)
+        : snprintf(published, sizeof(published), "%s%cPSP%cSAVEDATA%c%s%c%s", paths->stick,
+                   sep, sep, sep, name, sep, file);
+    int b = snprintf(receipt, sizeof(receipt), "%s%cbring-in%c%s%c%s.json", paths->migration,
+                     sep, sep, folded, sep, generation);
+    assert(a > 0 && (size_t)a < sizeof(published) && b > 0 && (size_t)b < sizeof(receipt));
+    *deepest = strlen(published) > strlen(receipt) ? strlen(published) : strlen(receipt);
+    return strlen(published) < NK_MAX_PATH && strlen(receipt) < NK_MAX_PATH &&
+           !nk_platform_path_exceeds_limit(published, false) &&
+           !nk_platform_path_exceeds_limit(receipt, false);
+}
+
+/* The leg cannot run here: Bring In must name the limit, write nothing, and the run ends in
+   SKIP. `offer` is the offer the leg was about to bring in. */
+static void memstick_bring_in_skip_leg(const char *leg, const char *root, const char *slot,
+                                       const NkMemstickPaths *paths,
+                                       const NkMemstickPlanUnit *offer, size_t deepest) {
+    char journal[NK_MAX_PATH], folded[64], kept[NK_MAX_PATH], relative[NK_MAX_PATH];
+    size_t length = strlen(slot);
+    assert(length < sizeof(folded));
+    for (size_t i = 0; i <= length; ++i)
+        folded[i] = (char)tolower((unsigned char)slot[i]);
+    int written = snprintf(relative, sizeof(relative), "bring-in%c%s",
+                           nk_platform_path_separator(), folded);
+    assert(written > 0 && (size_t)written < sizeof(relative));
+    memstick_fixture_path(journal, paths->migration, relative);
+    written = snprintf(relative, sizeof(relative), "%s%cBring In", slot,
+                       nk_platform_path_separator());
+    assert(written > 0 && (size_t)written < sizeof(relative));
+    memstick_fixture_path(kept, paths->kept_copies, relative);
+    bool journal_before = nk_platform_path_missing(journal);
+    bool kept_before = nk_platform_path_missing(kept);
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, offer);
+    assert(got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+    assert(!strcmp(nk_memstick_bring_in_result_code(got), "BRING_IN_PATH_TOO_LONG"));
+    assert(nk_platform_path_missing(journal) == journal_before);
+    assert(nk_platform_path_missing(kept) == kept_before);
+    ++s_path_limit_legs_not_run;
+    printf("[LAUNCH_TEST] SKIP %s: its Bring In publishes a %lu-character path, past this "
+           "host's file-path limit; Bring In returned BRING_IN_PATH_TOO_LONG and wrote nothing "
+           "(#3854). Rerun with a shorter TEMP or TMPDIR to run it\n", leg,
+           (unsigned long)deepest);
+}
+
 static void test_memstick_bring_in(const char *base) {
     puts("[LAUNCH_TEST] READY Memory Stick Bring In preserves active progress and resumes");
     char root[NK_MAX_PATH], path[NK_MAX_PATH], journal[NK_MAX_PATH], receipt[NK_MAX_PATH];
@@ -4194,6 +4266,12 @@ static void test_memstick_bring_in(const char *base) {
     assert(nk_memstick_savedata_bring_in(root, slot, &stale) == NK_MEMSTICK_COLLISION_SOURCE_CHANGING);
     assert(nk_platform_path_missing(journal));
     memstick_bring_test_write(root, slot, "A-BOTH", "AOLD", "AM01");
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, slot, "A-BOTH", "PARAM.SFO", true, &deepest)) {
+        memstick_bring_in_skip_leg("memstick-bring-in", root, slot, &paths, &stale, deepest);
+        free(ready);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(root, slot, &stale) == NK_MEMSTICK_COLLISION_COPIED);
 
     BringInReceipts found = {0};
@@ -4266,6 +4344,175 @@ static void test_memstick_bring_in(const char *base) {
     free(ready);
 }
 
+/* #3854: a Bring In whose retained copy would pass this host's file-path limit is refused by
+   name, BRING_IN_PATH_TOO_LONG, before anything is written. It used to stop part-way with
+   BRING_IN_DESTINATION_CONFLICT when a folder of Kept copies/<slot>/Bring In/<generation>
+   could not be made, or to publish a copy whose files no later read could open. One
+   character shorter, the same Bring In completes. The saves folder is padded to a chosen
+   length; the limit is MAX_PATH on Windows without long paths and NK_MAX_PATH elsewhere.
+   A KEEP leg (the slot's save collides with the stick's copy) is bound by its retained file,
+   saves + 126 characters; a STAGE leg (no stick copy of that save; another save on the stick)
+   publishes to the stick and is bound by its completion receipt, saves + 109. A wide STAGE
+   leg adds two files to the save: 60 two-byte characters (120 UTF-8 bytes, 60 UTF-16 units)
+   and 70 ASCII characters. Windows counts UTF-16 units, so the ASCII file binds: in the unit's
+   scratch copy it is saves + 113. */
+static void memstick_bring_in_at_length(const char *base, const char *name, size_t length,
+                                        bool keep, bool wide, bool fits) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    memstick_fixture_path(root, base, name);
+    size_t used = strlen(root);
+    if (used + 2u > length) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a %lu-character "
+               "saves folder cannot be built here (#3854). Rerun with a shorter TEMP or TMPDIR\n",
+               name, (unsigned long)used, (unsigned long)length);
+        return;
+    }
+    /* Pad with folders of at most 50 characters until the saves folder is `length` long. */
+    while (length - used > 61u) {
+        root[used++] = sep;
+        memset(root + used, 'p', 50u);
+        used += 50u;
+        root[used] = '\0';
+    }
+    root[used++] = sep;
+    memset(root + used, 'q', length - used);
+    used = length;
+    root[used] = '\0';
+    assert(strlen(root) == length);
+    assert(nk_platform_mkdir_p(root));
+
+    const char *slot = "TEST00003";
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    int written;
+    assert(nk_memstick_layout_paths(root, &paths));
+    /* The save brought in, and the stick's own save beside it. */
+    const char *unit = keep ? "A-BOTH" : "B-STAGE";
+    const char *other = keep ? "A-BOTH" : "A-OTHER";
+    memstick_bring_test_write(root, slot, unit, "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, other, "ANEW", "AM02");
+    char ascii[71], accented[121];
+    memset(ascii, 'F', 70u);
+    ascii[70] = '\0';
+    for (size_t i = 0; i < 60u; ++i) memcpy(accented + 2u * i, "\xc3\xa9", 2u);
+    accented[120] = '\0';
+    if (wide) {
+        char folder[NK_MAX_PATH], file[NK_MAX_PATH];
+        written = snprintf(file, sizeof(file), "%s/PSP/SAVEDATA/%s", slot, unit);
+        assert(written > 0 && (size_t)written < sizeof(file));
+        memstick_fixture_path(folder, root, file);
+        memstick_fixture_path(file, folder, ascii);
+        write_file_utf8(file, "FFFF");
+        memstick_fixture_path(file, folder, accented);
+        write_file_utf8(file, "EEEE");
+    }
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, unit) &&
+           offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
+    char published[NK_MAX_PATH];
+    written = snprintf(published, sizeof(published), "%s%cPSP%cSAVEDATA%c%s", paths.stick, sep,
+                       sep, sep, unit);
+    assert(written > 0 && (size_t)written < sizeof(published));
+
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, &offer);
+    if (!fits) {
+        if (got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
+            fprintf(stderr, "Bring In with a %lu-character saves folder: %s, expected "
+                    "BRING_IN_PATH_TOO_LONG\n", (unsigned long)length,
+                    nk_memstick_bring_in_result_code(got));
+        assert(got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(got), "BRING_IN_PATH_TOO_LONG"));
+        assert(nk_platform_path_missing(paths.kept_copies));
+        memstick_fixture_path(path, paths.migration, "bring-in");
+        assert(nk_platform_path_missing(path));
+        if (!keep) assert(nk_platform_path_missing(published));
+    } else {
+        if (got != NK_MEMSTICK_COLLISION_COPIED)
+            fprintf(stderr, "Bring In with a %lu-character saves folder: %s, expected %s\n",
+                    (unsigned long)length, nk_memstick_bring_in_result_code(got),
+                    nk_memstick_bring_in_result_code(NK_MEMSTICK_COLLISION_COPIED));
+        assert(got == NK_MEMSTICK_COLLISION_COPIED);
+        /* The deepest retained file reads back: the limit is the host's, not one of ours. */
+        char journal[NK_MAX_PATH], relative[NK_MAX_PATH];
+        BringInReceipts found = {0};
+        memstick_fixture_path(journal, paths.migration, "bring-in/test00003");
+        assert(nk_platform_list_dir(journal, memstick_bring_test_receipt, &found));
+        assert(found.count == 1u);
+        if (keep) {
+            written = snprintf(relative, sizeof(relative),
+                               "TEST00003/Bring In/%.64s/PSP/SAVEDATA/A-BOTH/PARAM.SFO",
+                               found.first);
+            assert(written > 0 && (size_t)written < sizeof(relative));
+            memstick_fixture_path(path, paths.kept_copies, relative);
+            assert(strlen(path) == length + 126u);
+        } else {
+            /* The receipt is the deepest path; the copy is published to the stick. */
+            memstick_fixture_path(path, journal, found.first);
+            assert(strlen(path) == length + 109u);
+            assert(nk_platform_path_missing(paths.kept_copies));
+            if (wide) {
+                memstick_fixture_path(path, published, ascii);
+                assert_file_text(path, "FFFF");
+                /* read_text_file opens narrow names only; Bring In verified its bytes. */
+                memstick_fixture_path(path, published, accented);
+                assert(!nk_platform_path_missing(path));
+            }
+            memstick_fixture_path(path, published, "PARAM.SFO");
+        }
+        assert_file_text(path, "AM01");
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!offer.name[0]);
+    }
+    char source[NK_MAX_PATH];
+    written = snprintf(source, sizeof(source), "TEST00003/PSP/SAVEDATA/%s/DATA.BIN", unit);
+    assert(written > 0 && (size_t)written < sizeof(source));
+    memstick_fixture_path(path, root, source);
+    assert_file_text(path, "AOLD");
+    written = snprintf(path, sizeof(path), "%s%cPSP%cSAVEDATA%c%s%cDATA.BIN", paths.stick,
+                       sep, sep, sep, other, sep);
+    assert(written > 0 && (size_t)written < sizeof(path));
+    assert_file_text(path, "ANEW");
+}
+
+static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
+    puts("[LAUNCH_TEST] Bring In names a retained copy past the path limit before writing (#3854)");
+    char probe[301];
+    memset(probe, 'a', 300u);
+    probe[300] = '\0';
+    /* The retained file <saves>/Kept copies/TEST00003/Bring In/<64>/PSP/SAVEDATA/A-BOTH/
+       PARAM.SFO is the saves folder plus 126 characters. */
+    if (nk_platform_path_exceeds_limit(probe, false)) {
+        /* Windows without long paths: a file path of at most 259 characters. */
+        memstick_bring_in_at_length(base, "ms-limit-fit", 133u, true, false, true);
+        memstick_bring_in_at_length(base, "ms-limit-over", 134u, true, false, false);
+        /* Past the folder creation limit too: this is the BRING_IN_DESTINATION_CONFLICT of
+           #3854. */
+        memstick_bring_in_at_length(base, "ms-limit-far", 145u, true, false, false);
+        /* A STAGE unit: the receipt, saves + 109, binds at 259 characters. */
+        memstick_bring_in_at_length(base, "ms-stage-fit", 150u, false, false, true);
+        memstick_bring_in_at_length(base, "ms-stage-over", 151u, false, false, false);
+        /* The deepest file is the longest in UTF-16 units, not in UTF-8 bytes. */
+        memstick_bring_in_at_length(base, "ms-wide-fit", 146u, false, true, true);
+        memstick_bring_in_at_length(base, "ms-wide-over", 147u, false, true, false);
+    } else {
+        /* Every path here is held to NK_MAX_PATH, 511 characters. */
+        memstick_bring_in_at_length(base, "ms-limit-fit", NK_MAX_PATH - 127u, true, false, true);
+        memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, true, false,
+                                    false);
+        /* A STAGE unit's receipt, saves + 109, is the longest path that still fits. One
+           character longer, the receipt cannot be named at all, so the offer, which reads
+           receipts, is refused before any Bring In; there is no over leg to run here. */
+        memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
+    }
+}
+
 static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
     puts("[LAUNCH_TEST] Bring In supersedes an unpublished version after the legacy source changes");
     char root[NK_MAX_PATH], journal[NK_MAX_PATH], receipt[NK_MAX_PATH], path[NK_MAX_PATH];
@@ -4288,6 +4535,11 @@ static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
 
     assert(nk_memstick_savedata_bring_in_offer(root, slot, &obsolete) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(obsolete.name, "A-OLDER") && obsolete.decision == NK_MEMSTICK_PLAN_KEEP);
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, slot, "A-OLDER", "PARAM.SFO", true, &deepest)) {
+        memstick_bring_in_skip_leg("ms-retry", root, slot, &paths, &obsolete, deepest);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(root, slot, &obsolete) ==
            NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT);
     memstick_fixture_path(journal, paths.migration, "bring-in/test00002");
@@ -4387,6 +4639,12 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
            NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "BETA00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE &&
            offer.kind == NK_MEMSTICK_UNIT_TREE && !strcmp(offer.parent, "PSP/SAVEDATA"));
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, "TEST02001", "BETA00001", "DATA.BIN", false, &deepest)) {
+        memstick_bring_in_skip_leg("memstick-bring-in-full", saves, "TEST02001", &paths, &offer,
+                                   deepest);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(saves, "TEST02001", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     memstick_fixture_path(file, paths.stick, "PSP/SAVEDATA/BETA00001/DATA.BIN");
@@ -4402,6 +4660,491 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
     assert(nk_memstick_savedata_bring_in_offer(saves, "TEST02001", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     assert(!offer.name[0]);
+}
+
+/* A claims record's text with `count` generated entries in one list (#2744). */
+static char *claims_fixture_text(const char *game_names, const char *paths) {
+    size_t length = strlen(game_names) + strlen(paths) + 128u;
+    char *text = malloc(length);
+    assert(text);
+    snprintf(text, length, "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+             "\"game_names\": [%s], \"paths\": [%s]}", game_names, paths);
+    return text;
+}
+
+static char *claims_fixture_list(size_t count, const char *format) {
+    size_t capacity = count * 32u + 1u, used = 0u;
+    char *list = malloc(capacity);
+    assert(list);
+    list[0] = '\0';
+    for (size_t i = 0; i < count; ++i) {
+        /* Each piece must fit whole: a cut list is not the fixture the test names. */
+        int n = snprintf(list + used, capacity - used, i ? ",\"" : "\"");
+        if (n < 0 || (size_t)n >= capacity - used) abort();
+        used += (size_t)n;
+        n = snprintf(list + used, capacity - used, format, (unsigned)i);
+        if (n < 0 || (size_t)n >= capacity - used) abort();
+        used += (size_t)n;
+        n = snprintf(list + used, capacity - used, "\"");
+        if (n < 0 || (size_t)n >= capacity - used) abort();
+        used += (size_t)n;
+    }
+    return list;
+}
+
+static NkMemstickClaimsResult claims_fixture_parse(const char *text) {
+    NkMemstickClaims claims;
+    char err[256];
+    NkMemstickClaimsResult result = nk_memstick_claims_parse(text, strlen(text), &claims, err,
+                                                             sizeof(err));
+    if (result == NK_MEMSTICK_CLAIMS_OK) nk_memstick_claims_free(&claims);
+    else assert(claims.game_name_count == 0u && claims.path_count == 0u && !claims.disc_id[0]);
+    return result;
+}
+
+static NkMemstickClaimsResult claims_fixture_lists(const char *game_names, const char *paths) {
+    char *text = claims_fixture_text(game_names, paths);
+    NkMemstickClaimsResult result = claims_fixture_parse(text);
+    free(text);
+    return result;
+}
+
+/* The claims record's reader against hostile text, and its writer's refusal to replace a
+   record it cannot read (#2744). */
+/* #2744 "Start without these saves": an old folder the user left out stays out of the first
+   move while it is unchanged, comes back into the plan when it changes, is never touched, and
+   Bring In offers its saves once the stick is READY. Failing before: nothing could record the
+   choice, so one unreadable folder refused every plan; and the stock planner and a frozen
+   plan's rescans would disagree about a left-out folder. */
+static void test_memstick_leave_out_by_choice(const char *base) {
+    puts("[LAUNCH_TEST] Start without these saves: left-by-choice folders and Bring In");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], file[NK_MAX_PATH], left[NK_MAX_PATH];
+    char error[512];
+    memstick_fixture_path(saves, base, "memstick-leave-out");
+    memstick_fixture_path(path, saves, "TEST02101/PSP/SAVEDATA/ALPHA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    write_file_utf8(file, "moved save");
+    /* A plain file where an old stick folder would be: the plan cannot read it as one. */
+    memstick_fixture_path(left, saves, "TEST09999");
+    write_file_utf8(left, "not a folder");
+
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    bool named = false;
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (!strcmp(plan.sources[i].slot, "TEST09999"))
+            named = plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
+    }
+    assert(named);
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"));
+    nk_memstick_save_plan_free(&plan);
+
+    /* The choice is recorded with the folder's fingerprint; the folder is not touched. */
+    const char *const slots[] = {"TEST09999"};
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, "TEST09999");
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING && source &&
+           source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE &&
+           !strcmp(source->record, ".nakagawa-migration/left-by-choice/TEST09999.json") &&
+           !strcmp(source->reason, "MIGRATION_SOURCE_UNREADABLE"));
+    nk_memstick_layout_free(&layout);
+    assert_file_text(left, "not a folder");
+
+    /* Unchanged, it is left out of the next plan: no question again. */
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    for (size_t i = 0; i < plan.source_count; ++i)
+        assert(strcmp(plan.sources[i].slot, "TEST09999") != 0);
+    nk_memstick_save_plan_free(&plan);
+
+    /* Changed, it is planned again, and refused again while it still cannot be read. */
+    write_file_utf8(left, "not a folder, and longer now");
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    named = false;
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (!strcmp(plan.sources[i].slot, "TEST09999"))
+            named = plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
+    }
+    assert(named);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+
+    /* The move runs without it, in steps, and the stick is READY with the choice kept. */
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    size_t done = 9u, total = 9u;
+    assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+           NK_MEMSTICK_COLLISION_COPIED && done == 0u && total == 1u);
+    /* A frozen plan's choice cannot change. */
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_INVALID);
+    /* Its rescans still leave the folder out, even after it changes again. */
+    write_file_utf8(left, "changed while the move runs");
+    bool complete = false;
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) == NK_MEMSTICK_COLLISION_COPIED &&
+           complete);
+    assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+           NK_MEMSTICK_COLLISION_COPIED && done == 1u && total == 1u);
+    assert(nk_memstick_prepare_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    source = nk_memstick_layout_find_source(&layout, "TEST09999");
+    assert(layout.state == NK_MEMSTICK_STATE_READY && source &&
+           source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    assert(nk_memstick_layout_find_source(&layout, "TEST02101")->status ==
+           NK_MEMSTICK_SOURCE_MOVED);
+    nk_memstick_layout_free(&layout);
+    assert_file_text(left, "changed while the move runs");
+
+    /* Reversible: once the folder holds a save that can be read, Bring In offers it. */
+    assert(nk_remove_utf8(left) == 0);
+    memstick_fixture_path(path, left, "PSP/SAVEDATA/LEFT00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    write_file_utf8(file, "left out, then brought in");
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_savedata_bring_in_offer(saves, "TEST09999", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "LEFT00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    assert(nk_memstick_savedata_bring_in(saves, "TEST09999", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/LEFT00001/DATA.BIN");
+    assert_file_text(path, "left out, then brought in");
+    assert_file_text(file, "left out, then brought in");
+}
+
+static void test_memstick_claims_record(const char *base) {
+    puts("[LAUNCH_TEST] The saves claims record refuses hostile text and keeps what it cannot read");
+    /* A valid record round-trips; members a version-1 reader does not know are skipped. */
+    NkMemstickClaims claims;
+    bool added = false;
+    assert(nk_memstick_claims_init(&claims, "ULUS90001"));
+    assert(nk_memstick_claims_add_game_name(&claims, "NKSAVE", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           added);
+    assert(nk_memstick_claims_add_game_name(&claims, "nksave", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           !added);
+    assert(nk_memstick_claims_add_path(&claims, "PSP/COMMON/a \"b\".bin", &added) ==
+           NK_MEMSTICK_CLAIMS_OK && added);
+    char *text = NULL;
+    size_t length = 0u;
+    assert(nk_memstick_claims_format(&claims, &text, &length) == NK_MEMSTICK_CLAIMS_OK);
+    NkMemstickClaims back;
+    assert(nk_memstick_claims_parse(text, length, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(!strcmp(back.disc_id, "ULUS90001") && back.game_name_count == 1u &&
+           !strcmp(back.game_names[0], "NKSAVE") && back.path_count == 1u &&
+           !strcmp(back.paths[0], "PSP/COMMON/a \"b\".bin"));
+    nk_memstick_claims_free(&back);
+    free(text);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                                "\"game_names\": [], \"paths\": [], \"later\": {\"x\": 1}}") ==
+           NK_MEMSTICK_CLAIMS_OK);
+
+    /* Names the record never holds: refused on the way in, and damage in a record. */
+    static const char *const bad_names[] = {"", "a/b", "a\\b", "ms0:x", ".", "..", "\x01x",
+                                            "caf\xc3\xa9",
+                                            "0123456789012345678901234567890123456789012345678901234567890123"};
+    for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); ++i) {
+        assert(nk_memstick_claims_add_game_name(&claims, bad_names[i], &added) ==
+               NK_MEMSTICK_CLAIMS_INVALID && !added);
+    }
+    static const char *const bad_paths[] = {"", "/PSP/x", "PSP//x", "PSP/./x", "PSP/../x",
+                                            "PSP/x/", "a\\b", "C:/x", "PSP/SAVEDATA/NK/DATA.BIN",
+                                            "psp/savedata/NK", "\x7f"};
+    for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); ++i) {
+        assert(nk_memstick_claims_add_path(&claims, bad_paths[i], &added) ==
+               NK_MEMSTICK_CLAIMS_INVALID && !added);
+    }
+    assert(claims_fixture_lists("\"a/b\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"..\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"\\u0001x\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"NK\\u0000HIDDEN\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"NKSAVE\", \"nksave\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("1", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("", "\"PSP/../x\"") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("", "\"PSP/SAVEDATA/NK/DATA.BIN\"") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"..\", "
+                                "\"game_names\": [], \"paths\": []}") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                                "\"game_names\": []}") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"schema_version\": 1, \"disc_id\": "
+                                "\"ULUS90001\", \"game_names\": [], \"paths\": []}") ==
+           NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 0, \"disc_id\": \"ULUS90001\", "
+                                "\"game_names\": [], \"paths\": []}") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("[]") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("not json") == NK_MEMSTICK_CLAIMS_DAMAGED);
+
+    /* Too many entries: one past each bound is damage, the bound itself is a record. */
+    char *names = claims_fixture_list(NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES, "NK%04u");
+    assert(claims_fixture_lists(names, "") == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_parse(NULL, 0u, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    free(names);
+    names = claims_fixture_list(NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES + 1u, "NK%04u");
+    assert(claims_fixture_lists(names, "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    free(names);
+    char *paths = claims_fixture_list(NK_MEMSTICK_CLAIMS_MAX_PATHS + 1u, "PSP/COMMON/F%04u");
+    assert(claims_fixture_lists("", paths) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    free(paths);
+    for (unsigned i = (unsigned)claims.game_name_count; i < NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "NK%04u", i);
+        assert(nk_memstick_claims_add_game_name(&claims, name, &added) == NK_MEMSTICK_CLAIMS_OK);
+    }
+    assert(nk_memstick_claims_add_game_name(&claims, "ONEMORE", &added) == NK_MEMSTICK_CLAIMS_FULL &&
+           !added);
+    nk_memstick_claims_free(&claims);
+
+    /* Oversize: one byte past the bound is damage, whatever it holds. */
+    size_t oversize = NK_MEMSTICK_CLAIMS_MAX_BYTES + 1u;
+    char *big = malloc(oversize + 1u);
+    assert(big);
+    memset(big, ' ', oversize);
+    big[oversize] = '\0';
+    static const char head[] = "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                               "\"game_names\": [], \"paths\": []}";
+    memcpy(big, head, sizeof(head) - 1u);
+    assert(nk_memstick_claims_parse(big, oversize, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(nk_memstick_claims_parse(big, oversize - 1u, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&back);
+    free(big);
+
+    /* A newer schema is NEWER whatever the rest holds. */
+    assert(claims_fixture_parse("{\"schema_version\": 2}") == NK_MEMSTICK_CLAIMS_NEWER);
+    assert(claims_fixture_parse("{\"schema_version\": 7, \"disc_id\": 3, \"paths\": \"x\"}") ==
+           NK_MEMSTICK_CLAIMS_NEWER);
+
+    /* The file: its name is its disc ID, and the writer replaces only a record it can read. */
+    char saves[NK_MAX_PATH], file[NK_MAX_PATH], other[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-claims-record");
+    (void)nk_platform_remove_tree(saves, NULL);
+    assert(nk_platform_mkdir_p(saves));
+    assert(nk_memstick_claims_file(saves, "ULUS90001", file));
+    assert(!nk_memstick_claims_file(saves, "../x", other));
+    assert(nk_memstick_claims_read_file(file, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_ABSENT);
+    assert(nk_memstick_claims_init(&claims, "ULUS90001"));
+    assert(nk_memstick_claims_add_game_name(&claims, "NKSAVE", &added) == NK_MEMSTICK_CLAIMS_OK);
+    int os_error = -1;
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_read_file(file, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK &&
+           back.game_name_count == 1u);
+    nk_memstick_claims_free(&back);
+    assert(nk_memstick_claims_file(saves, "ULES90002", other));
+    assert(nk_memstick_claims_write_file(other, &claims, &os_error) == NK_MEMSTICK_CLAIMS_INVALID);
+    write_file_utf8(other, "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                           "\"game_names\": [], \"paths\": []}");
+    assert(nk_memstick_claims_read_file(other, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    static const char damaged[] = "{\"schema_version\": 1, \"disc_id\"";
+    write_file_utf8(file, damaged);
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert_file_text(file, damaged);
+    static const char newer[] = "{\"schema_version\": 2, \"future\": true}";
+    write_file_utf8(file, newer);
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_NEWER);
+    assert_file_text(file, newer);
+    assert(nk_remove_utf8(file) == 0);
+    assert(nk_platform_mkdir_p(file));
+    assert(nk_memstick_claims_read_file(file, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    /* The folder that holds the record is made only below an existing folder. */
+    memstick_fixture_path(folder, saves, "missing/deeper/ULUS90001.json");
+    os_error = 0;
+    assert(nk_memstick_claims_write_file(folder, &claims, &os_error) == NK_MEMSTICK_CLAIMS_IO &&
+           os_error != 0);
+    memstick_fixture_path(folder, saves, "missing");
+    assert(nk_platform_path_missing(folder));
+    nk_memstick_claims_free(&claims);
+}
+
+/* Find `path` among a reader's units. */
+static const NkMemstickOwnedUnit *owner_fixture_find(const NkMemstickOwnedUnit *units,
+                                                     size_t count, const char *path) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!strcmp(units[i].path, path)) return &units[i];
+    }
+    return NULL;
+}
+
+static void owner_fixture_file(const char *root, const char *relative, const char *text) {
+    char path[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(path, root, relative);
+    snprintf(folder, sizeof(folder), "%s", path);
+    /* The relative part keeps its '/' on every host, so cut at the last separator of either kind. */
+    char *cut = strrchr(folder, '/');
+    char *native = strrchr(folder, nk_platform_path_separator());
+    if (!cut || (native && native > cut)) cut = native;
+    assert(cut);
+    *cut = '\0';
+    assert(nk_platform_mkdir_p(folder));
+    write_file_utf8(path, text);
+}
+
+/* The live-stick ownership reader (#2744) on a synthetic READY stick: each rule alone, a unit
+   two games share, an unclaimed unit, and the refusals that keep a damaged claims record or an
+   unreadable plan from turning into "no owner". */
+static void test_memstick_ownership(const char *base) {
+    puts("[LAUNCH_TEST] The ownership reader classifies a READY stick's units by rules a to d");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], error[512], plan_path[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-ownership");
+    (void)nk_platform_remove_tree(saves, NULL);
+    /* Old per-game folders: one save only Alpha had, and one both had with the same bytes. */
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/OLDSAVE1/DATA.BIN", "alpha's old save");
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/SHARED01/DATA.BIN", "the same save");
+    owner_fixture_file(saves, "ULES90002/PSP/SAVEDATA/SHARED01/DATA.BIN", "the same save");
+    const NkMemstickPlanInput inputs[] = {{"ULES90002", "ULES90002"}, {"ULUS90001", "ULUS90001"}};
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_legacy(saves, inputs, 2u, NULL, 0u, &plan));
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+
+    /* Units the games made on the shared stick after the move. */
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/ULUS90001DATA00/DATA.BIN", "alpha's new save");
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/NKNAMEXYZ01/DATA.BIN", "beta's named save");
+    owner_fixture_file(paths.stick, "PSP/COMMON/BETA.CFG", "beta's settings");
+    owner_fixture_file(paths.stick, "PSP/GAME/HBGAME/EBOOT.PBP", "the homebrew program");
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's save");
+    owner_fixture_file(paths.stick, "ROOTFILE.BIN", "nobody's file");
+    NkMemstickClaims claims;
+    bool added;
+    char file[NK_MAX_PATH];
+    assert(nk_memstick_claims_init(&claims, "ULES90002"));
+    assert(nk_memstick_claims_add_game_name(&claims, "NKNAMEXYZ", &added) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_add_path(&claims, "psp/common/beta.cfg", &added) ==
+           NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_file(saves, "ULES90002", file));
+    assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+
+    const char *const alpha_slots[] = {"ULUS90001"};
+    const char *const beta_slots[] = {"ULES90002"};
+    const char *const homebrew_slots[] = {"XHBW00001"};
+    const char *const homebrew_folders[] = {"HBGAME"};
+    const NkMemstickOwnerGame games[] = {
+        {"ULUS90001", "ULUS90001", alpha_slots, 1u, NULL, 0u},
+        {"ULES90002", "ULES90002", beta_slots, 1u, NULL, 0u},
+        {"XHBW00001", NULL, homebrew_slots, 1u, homebrew_folders, 1u},
+    };
+    NkMemstickGameUnits units;
+    const NkMemstickOwnedUnit *unit;
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 3u);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/OLDSAVE1");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_PLAN &&
+           unit->kind == NK_MEMSTICK_UNIT_TREE);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/SHARED01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_SHARED && unit->rules == NK_MEMSTICK_RULE_PLAN);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/ULUS90001DATA00");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN &&
+           unit->rules == NK_MEMSTICK_RULE_DISC_PREFIX);
+    assert(units.unclaimed_count == 2u);
+    unit = owner_fixture_find(units.unclaimed, units.unclaimed_count, "PSP/SAVEDATA/STRAY00001");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_UNCLAIMED && unit->rules == 0u);
+    unit = owner_fixture_find(units.unclaimed, units.unclaimed_count, "ROOTFILE.BIN");
+    assert(unit && unit->kind == NK_MEMSTICK_UNIT_FILE);
+    assert(units.name_count == 1u && !strcmp(units.names[0], "ULUS90001"));
+    nk_memstick_game_units_free(&units);
+
+    assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 3u);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/SHARED01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_SHARED);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/NKNAMEXYZ01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_CLAIMS);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/COMMON/BETA.CFG");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_CLAIMS &&
+           unit->kind == NK_MEMSTICK_UNIT_FILE);
+    assert(units.name_count == 2u && !strcmp(units.names[0], "ULES90002") &&
+           !strcmp(units.names[1], "NKNAMEXYZ"));
+    nk_memstick_game_units_free(&units);
+
+    assert(nk_memstick_read_game_units(saves, games, 3u, 2u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 1u && !strcmp(units.units[0].path, "PSP/GAME/HBGAME") &&
+           units.units[0].owner == NK_MEMSTICK_OWNER_OWN &&
+           units.units[0].rules == NK_MEMSTICK_RULE_HOMEBREW && units.name_count == 0u);
+    nk_memstick_game_units_free(&units);
+
+    /* Another game's damaged or newer claims record refuses the whole reading: it could hide
+       that game's claim on a unit this one would then call its own. */
+    char homebrew_file[NK_MAX_PATH];
+    assert(nk_memstick_claims_file(saves, "XHBW00001", homebrew_file));
+    write_file_utf8(homebrew_file, "{\"schema_version\": 1, \"disc_id\": \"XHBW00001\"");
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_CLAIMS_DAMAGED);
+    assert(strstr(error, "SAVES_CLAIMS_DAMAGED") && strstr(error, "XHBW00001") &&
+           units.unit_count == 0u && !units.units && units.unclaimed_count == 0u);
+    write_file_utf8(homebrew_file, "{\"schema_version\": 9}");
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_CLAIMS_NEWER);
+    assert(nk_remove_utf8(homebrew_file) == 0);
+
+    /* An unreadable or missing plan is named, never read as "no plan, so no owner". */
+    memstick_fixture_path(plan_path, paths.migration, "psp-savedata/plan.json");
+    char *plan_text = read_text_file(plan_path);
+    assert(plan_text);
+    write_file_utf8(plan_path, "{\"schema_version\":2}");
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE);
+    assert(strstr(error, "MIGRATION_PLAN_UNREADABLE") && units.unit_count == 0u);
+    assert(nk_remove_utf8(plan_path) == 0);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE);
+    write_file_utf8(plan_path, plan_text);
+    free(plan_text);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    nk_memstick_game_units_free(&units);
+
+    /* Rule a counts Bring In too: a save the older player wrote after the move, brought in
+       from Alpha's old folder, is Alpha's by its receipt, though its name is no game's. */
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/LATER001/DATA.BIN", "alpha's later save");
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_savedata_bring_in_offer(saves, "ULUS90001", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "LATER001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    assert(nk_memstick_savedata_bring_in(saves, "ULUS90001", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_PLAN);
+    assert(!owner_fixture_find(units.unclaimed, units.unclaimed_count, "PSP/SAVEDATA/LATER001"));
+    nk_memstick_game_units_free(&units);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(!owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001"));
+    nk_memstick_game_units_free(&units);
+
+    /* A stick that is not READY, and input the reader refuses. */
+    memstick_fixture_path(path, base, "memstick-ownership-none");
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_memstick_read_game_units(path, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_NOT_READY);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 3u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_INVALID);
+    const char *const bad_slots[] = {"../ULUS90001"};
+    const NkMemstickOwnerGame bad[] = {{"ULUS90001", "ULUS90001", bad_slots, 1u, NULL, 0u}};
+    assert(nk_memstick_read_game_units(saves, bad, 1u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_INVALID);
 }
 
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -5263,6 +6006,148 @@ static void test_developer_executable_path_fit(const char *base, const char *iso
     assert(nk_platform_remove_tree(container, NULL));
 }
 
+static bool memstick_set_aside_entry(const char *name, bool is_dir, void *ctx) {
+    size_t *count = ctx;
+    if (is_dir && strncmp(name, "set-aside-", 10) == 0) ++*count;
+    return true;
+}
+
+/* #2744: an unfinished first move is set aside whole, by renames, and the next plan starts
+   from the old folders; the frozen plan's rescan names a changed folder; and the first move's
+   kept copies are named from its plan, after promotion too. Synthetic folders only. */
+static void test_memstick_set_aside_unfinished_move(const char *base) {
+    puts("[LAUNCH_TEST] An unfinished first move is set aside and planned again");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], own[NK_MAX_PATH], other[NK_MAX_PATH];
+    char name[64], again[64], error[512];
+    memstick_fixture_path(saves, base, "memstick-set-aside");
+    memstick_fixture_path(path, saves, "TEST06001/PSP/SAVEDATA/COMMON01");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(own, path, "DATA.BIN");
+    memstick_write_aged_file(own, "older copy", 1700000000u);
+    memstick_fixture_path(path, saves, "TEST06002/PSP/SAVEDATA/COMMON01");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(other, path, "DATA.BIN");
+    memstick_write_aged_file(other, "newer copy", 1700005000u);
+    memstick_fixture_path(path, saves, "TEST06001/PSP/SAVEDATA/TEST06001ZZ");
+    assert(nk_platform_mkdir_p(path));
+    char second[NK_MAX_PATH];
+    memstick_fixture_path(second, path, "DATA.BIN");
+    memstick_write_aged_file(second, "second group", 1700001000u);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+
+    /* Nothing to set aside yet, and no record: refused by name. */
+    assert(nk_memstick_savedata_move_set_aside(saves, name, sizeof(name), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_ABSENT);
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    bool complete = true;
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+           NK_MEMSTICK_COLLISION_COPIED && !complete);
+
+    /* The kept copy is named from the frozen plan: the newer copy is on the stick. */
+    NkMemstickKeptCopy *kept = NULL;
+    size_t kept_count = 0u;
+    assert(nk_memstick_first_move_kept(saves, &kept, &kept_count) ==
+           NK_MEMSTICK_COLLISION_COPIED && kept_count == 1u);
+    assert(!strcmp(kept[0].path, "PSP/SAVEDATA/COMMON01") &&
+           !strcmp(kept[0].stick_slot, "TEST06002") && !strcmp(kept[0].kept_slot, "TEST06001"));
+    free(kept);
+    memstick_fixture_path(path, paths.kept_copies, "TEST06001/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(path, "older copy");
+
+    /* The rescan names the folder that changed since the plan, and only it. */
+    memstick_write_aged_file(own, "older copy, edited", 1700000000u);
+    NkMemstickSavePlan frozen, now;
+    assert(nk_memstick_savedata_move_rescan(saves, &frozen, &now) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(frozen.source_count == now.source_count && frozen.unit_count == now.unit_count);
+    size_t differ = 0u;
+    for (size_t i = 0; i < frozen.unit_count; ++i) {
+        for (size_t j = 0; j < now.unit_count; ++j) {
+            if (!strcmp(frozen.units[i].slot, now.units[j].slot) &&
+                !strcmp(frozen.units[i].name, now.units[j].name) &&
+                memcmp(frozen.units[i].digest, now.units[j].digest, 32u) != 0) {
+                assert(!strcmp(frozen.units[i].slot, "TEST06001"));
+                ++differ;
+            }
+        }
+    }
+    assert(differ == 1u);
+    nk_memstick_save_plan_free(&frozen);
+    nk_memstick_save_plan_free(&now);
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+           NK_MEMSTICK_COLLISION_SOURCE_CHANGING);
+
+    /* Set aside: the staged stick, the journal and the kept copies move whole into one folder,
+       by renames; the record stays MOVING and the old folders are untouched. */
+    assert(nk_memstick_savedata_move_set_aside(saves, name, sizeof(name), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(!strncmp(name, "set-aside-", 10));
+    assert(nk_platform_path_missing(paths.staging) && nk_platform_path_missing(paths.kept_copies));
+    memstick_fixture_path(path, paths.migration, "psp-savedata");
+    assert(nk_platform_path_missing(path));
+    char aside[NK_MAX_PATH], inside[NK_MAX_PATH];
+    memstick_fixture_path(aside, paths.migration, name);
+    memstick_fixture_path(inside, aside, "Memory Stick.moving/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(inside, "newer copy");
+    memstick_fixture_path(inside, aside, "Kept copies/TEST06001/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(inside, "older copy");
+    memstick_fixture_path(inside, aside, "psp-savedata/plan.json");
+    assert(!nk_platform_path_missing(inside));
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&layout);
+    assert_file_text(own, "older copy, edited");
+    assert_file_text(other, "newer copy");
+
+    /* With nothing left of the attempt, setting aside does nothing, and the stick needs a plan
+       again: the next plan starts from the old folders as they are now. */
+    assert(nk_memstick_savedata_move_set_aside(saves, again, sizeof(again), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_OK &&
+           !again[0]);
+    assert(nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_NEEDS_PLAN);
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+
+    /* A second attempt set aside in the same second gets its own folder. */
+    assert(nk_memstick_savedata_move_set_aside(saves, again, sizeof(again), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(again[0] && strcmp(again, name) != 0);
+    size_t folders = 0u;
+    assert(nk_platform_list_dir(paths.migration, memstick_set_aside_entry, &folders));
+    assert(folders == 2u);
+
+    /* Finished, the move is promoted, the kept copies are still named, and nothing is set
+       aside any more: the stick is the saves now. */
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_savedata_move_resume(saves, 0u, &complete) ==
+           NK_MEMSTICK_COLLISION_COPIED && complete);
+    assert(nk_memstick_prepare_shared(saves, NULL, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    assert(nk_memstick_first_move_kept(saves, &kept, &kept_count) ==
+           NK_MEMSTICK_COLLISION_COPIED && kept_count == 1u);
+    free(kept);
+    assert(nk_memstick_savedata_move_set_aside(saves, again, sizeof(again), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_INVALID);
+    assert(strstr(error, "SAVES_LAYOUT_INVALID"));
+    nk_platform_file_lock_release(&lock);
+}
+
 /* UTF-8 spellings of the superscript digits 1, 2, 3 and of an acute accent, kept out of
  * the path literals so each literal reads as a path. */
 #define UTF8_SUP1 "\xC2\xB9"
@@ -5796,6 +6681,177 @@ static void test_launch_allows_windows_device_names_on_posix(const char *root1,
 }
 #endif
 
+/* #3739: which Memory Stick roots a launch may use. A volume's top folder is refused from any
+ * origin; an explicit SR_MEMSTICK is refused on a removable, network or other volume and when it
+ * cannot be resolved; Nakagawa's own derived folders stay usable on any volume, so a portable
+ * copy run from a USB stick keeps its saves. */
+static void test_memstick_root_verdict_table(void) {
+    printf("[LAUNCH_TEST] Memory Stick root verdicts\n");
+    fflush(stdout);
+    static const struct {
+        NkMemstickRootOrigin origin;
+        bool resolved;
+        NkVolumeKind kind;
+        bool is_root;
+        NkMemstickRootVerdict expected;
+        const char *label;
+    } cases[] = {
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_FIXED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "SR_MEMSTICK: a folder on this computer's disk" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOVABLE, false,
+          NK_MEMSTICK_ROOT_REFUSED_REMOVABLE, "SR_MEMSTICK: a folder on a card or USB stick" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOTE, false,
+          NK_MEMSTICK_ROOT_REFUSED_REMOTE, "SR_MEMSTICK: a folder on a network share" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_OTHER, false,
+          NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME, "SR_MEMSTICK: a CD or an unknown drive" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_FIXED, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK: a fixed drive's top folder" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_REMOVABLE, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK: a card's top folder" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_NOT_CHECKED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "SR_MEMSTICK on POSIX: a folder below a mount point" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, true, NK_VOLUME_NOT_CHECKED, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "SR_MEMSTICK on POSIX: / or a mount point" },
+        { NK_MEMSTICK_ROOT_EXPLICIT, false, NK_VOLUME_FIXED, false,
+          NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED, "SR_MEMSTICK: nothing on the path resolves" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_FIXED, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: the per-user data folder" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOVABLE, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: a portable copy run from a USB stick" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOTE, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: a data folder on a network share" },
+        { NK_MEMSTICK_ROOT_DERIVED, true, NK_VOLUME_REMOVABLE, true,
+          NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT, "default: a derived folder that is a drive root" },
+        { NK_MEMSTICK_ROOT_DERIVED, false, NK_VOLUME_OTHER, false, NK_MEMSTICK_ROOT_ALLOWED,
+          "default: the writability check decides an unresolved derived folder" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        NkMemstickRootVerdict actual = nk_launch_memstick_root_verdict(
+            cases[i].origin, cases[i].resolved, cases[i].kind, cases[i].is_root);
+        if (actual != cases[i].expected) {
+            printf("[LAUNCH_TEST] verdict %zu (%s): expected %d, got %d\n", i, cases[i].label,
+                   (int)cases[i].expected, (int)actual);
+        }
+        assert(actual == cases[i].expected);
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The drive types GetDriveTypeW reports, as the drive scan reads them. */
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_FIXED) == NK_VOLUME_FIXED);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_RAMDISK) == NK_VOLUME_FIXED);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_REMOVABLE) == NK_VOLUME_REMOVABLE);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_REMOTE) == NK_VOLUME_REMOTE);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_CDROM) == NK_VOLUME_OTHER);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_UNKNOWN) == NK_VOLUME_OTHER);
+    assert(nk_platform_volume_kind_from_drive_type(DRIVE_NO_ROOT_DIR) == NK_VOLUME_OTHER);
+#endif
+}
+
+/* Removes a folder link made by make_folder_link as itself, never what it leads to. */
+static void remove_folder_link(const char *link_path) {
+#if defined(_WIN32) || defined(_WIN64)
+    assert(test_rmdir(link_path) == 0);
+#else
+    assert(unlink(link_path) == 0);
+#endif
+}
+
+/* #3739 on the launch path: an SR_MEMSTICK that is, or links to, the top folder of the fixture's
+ * own drive is refused by name before any folder or probe file is made through it, and a link to
+ * an ordinary folder is judged by where it leads. A removable or network drive cannot be made by
+ * a test; the verdict table above covers those kinds, and this leg shows the kind and the top
+ * folder are read from the link's target, not from the link. */
+static void test_memstick_root_guard(const char *root1, const char *good_iso) {
+    printf("[LAUNCH_TEST] Memory Stick root guard on the launch path\n");
+    fflush(stdout);
+    char sep = nk_platform_path_separator();
+    NkGameEntry game;
+    static NkLaunchSession session;
+    make_game(&game, good_iso);
+    char absolute_root[NK_MAX_PATH];
+    assert(nk_platform_absolute_path(root1, absolute_root, sizeof(absolute_root)));
+
+    /* The top folder of the fixture's volume, as the host spells it. */
+    char volume_top[NK_MAX_PATH];
+#if defined(_WIN32) || defined(_WIN64)
+    if (!(absolute_root[1] == ':' && (absolute_root[2] == '\\' || absolute_root[2] == '/'))) {
+        printf("[LAUNCH_TEST] NOT_RUN: the fixture is not on a drive letter (%s)\n",
+               absolute_root);
+        s_link_legs_not_run++;
+        return;
+    }
+    snprintf(volume_top, sizeof(volume_top), "%c:\\", absolute_root[0]);
+#else
+    snprintf(volume_top, sizeof(volume_top), "/");
+#endif
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    char resolved[NK_MAX_PATH * 2];
+    assert(nk_platform_volume_info(volume_top, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(is_root);
+    assert(nk_platform_volume_info(absolute_root, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(!is_root);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(kind == NK_VOLUME_FIXED);
+#else
+    assert(kind == NK_VOLUME_NOT_CHECKED);
+#endif
+
+    /* The drive's top folder named directly is refused before a probe file is written. */
+    char probe[NK_MAX_PATH * 2];
+    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_IO);
+    printf("[LAUNCH_TEST] top folder refused: %s\n", session.last_error);
+    assert(strstr(session.last_error, "Emulated Memory Stick folder refused") != NULL);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+    assert(strstr(session.last_error, "Unset SR_MEMSTICK") != NULL);
+    assert(session.memstick_root[0] == '\0');
+#if defined(_WIN32) || defined(_WIN64)
+    /* Its extended-length spelling is the same folder. */
+    char extended_top[NK_MAX_PATH + 8];
+    prefix_path(extended_top, sizeof(extended_top), "\\\\?\\", volume_top);
+    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_IO);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+#endif
+
+    /* A link to the drive's top folder is followed: refused, and nothing is made through it. */
+    char top_link[NK_MAX_PATH + 32];
+    launch_join_path(top_link, sizeof(top_link), root1, sep, "stick-to-top");
+    if (!make_folder_link(top_link, volume_top)) {
+        printf("[LAUNCH_TEST] NOT_RUN: this host cannot make a folder link\n");
+        s_link_legs_not_run++;
+        return;
+    }
+    assert(nk_platform_volume_info(top_link, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(is_root);
+    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_IO);
+    assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
+    assert(strstr(session.last_error, "stick-to-top") != NULL);
+    assert(session.memstick_root[0] == '\0');
+    launch_join_path(probe, sizeof(probe), top_link, sep, ".nk_write_probe");
+    assert(!nk_platform_file_exists(probe));
+    remove_folder_link(top_link);
+
+    /* A link to an ordinary folder on this computer's disk is judged by its target, and used. */
+    char target[NK_MAX_PATH + 32];
+    char folder_link[NK_MAX_PATH + 32];
+    launch_join_path(target, sizeof(target), root1, sep, "stick-target");
+    launch_join_path(folder_link, sizeof(folder_link), root1, sep, "stick-link");
+    assert(nk_platform_mkdir_p(target));
+    assert(make_folder_link(folder_link, target));
+    char target_real[NK_MAX_PATH * 2];
+    assert(nk_platform_real_path(target, target_real, sizeof(target_real)));
+    assert(nk_platform_volume_info(folder_link, &kind, &is_root, resolved, sizeof(resolved)));
+    assert(!is_root);
+    assert(strcmp(resolved, target_real) == 0);
+    assert(prepare_with_memstick(&session, &game, root1, folder_link) == NK_OK);
+    assert(session.memstick_root[0] != '\0');
+    /* A folder still to be made below the link is judged by the link's target and made. */
+    char new_child[NK_MAX_PATH + 64];
+    launch_join_path(new_child, sizeof(new_child), folder_link, sep, "new-stick");
+    assert(prepare_with_memstick(&session, &game, root1, new_child) == NK_OK);
+    assert(nk_platform_dir_exists(session.memstick_root));
+    remove_folder_link(folder_link);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -5832,13 +6888,18 @@ int main(int argc, char **argv) {
     test_memstick_journal_restart(base);
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
+    test_memstick_bring_in_names_a_too_long_path(base);
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
+    test_memstick_leave_out_by_choice(base);
+    test_memstick_claims_record(base);
+    test_memstick_ownership(base);
     test_memstick_first_move_refuses_an_unjournalled_stick(base);
     test_memstick_first_move_names_a_damaged_journal(base);
     test_memstick_promotion_verifies_the_whole_stick(base);
     test_memstick_first_move_names_a_stale_plan(base);
+    test_memstick_set_aside_unfinished_move(base);
     test_memstick_stock_plan_source_limit(base);
 #if !defined(_WIN32) && !defined(_WIN64)
     test_memstick_stock_discovery_reports_a_linked_slot(base);
@@ -5892,6 +6953,8 @@ int main(int argc, char **argv) {
 #else
     test_launch_allows_windows_device_names_on_posix(root1, iso_path);
 #endif
+    test_memstick_root_verdict_table();
+    test_memstick_root_guard(root1, iso_path);
 
     /* 2. A writable, title-specific memory stick root must be resolved.
      *
@@ -6818,11 +7881,17 @@ int main(int argc, char **argv) {
            "which Android does through TitleActivity; every other subtest passed\n");
     return 77;
 #else
-    if (s_link_legs_not_run > 0) {
+    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0) {
         native_test_assert_real_config_untouched();
-        printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review of "
-               "#2426 (N2/m1) were NOT_RUN because this host cannot make a folder link; every "
-               "other subtest passed\n", s_link_legs_not_run);
+        if (s_link_legs_not_run > 0)
+            printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review "
+                   "of #2426 (N2/m1) were NOT_RUN because this host cannot make a folder link\n",
+                   s_link_legs_not_run);
+        if (s_path_limit_legs_not_run > 0)
+            printf("SKIP launch_resolution_test (exit 77): %d Memory Stick Bring In leg(s) were "
+                   "NOT_RUN because their paths pass this host's file-path limit; each is named "
+                   "above (#3854)\n", s_path_limit_legs_not_run);
+        printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }
     printf("[LAUNCH_TEST] ALL LAUNCH RESOLUTION TESTS PASSED!\n");

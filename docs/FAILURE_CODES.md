@@ -233,6 +233,7 @@ The **Where** column of each table names the places a code can appear:
 | `GUEST_THREADS_ASLEEP` | report | After presenting frames, every remaining game thread went to sleep (`sceKernelSleepThread`) and nothing was left to wake one, so the runtime ended with status 0 (`GUEST_THREADS_ASLEEP` in its output). |
 | `GUEST_THREADS_ENDED` | report | After presenting frames, every game thread ended, so nothing was left to run and the runtime ended with status 0 (`GUEST_THREADS_ENDED` in its output). |
 | `HEADLESS_UNAVAILABLE` | report | The run needs video output, and none is available. |
+| `HOMEBREW_FOLDER_TAKEN` | player | The homebrew program was not started: the shared Memory Stick already has a `PSP/GAME` folder of its name that another program owns, or one that could not be read. Nothing was changed. |
 | `LAUNCH_DETAILS_UNAVAILABLE` | player | The player could not create the boot-event file it follows the launch with, so the game was not started. |
 | `LAUNCH_FAILED` | report | The runtime exited with an error its output does not name, or could not be started. |
 | `LAUNCH_TIMEOUT` | report | The launch did not finish within its time limit. |
@@ -240,6 +241,11 @@ The **Where** column of each table names the places a code can appear:
 | `LAUNCH_TIMEOUT_PRESENTING` | report | The launch's time limit stopped the game while it was still presenting new frames: one arrived in the last 10 seconds of the launch (or the last half of a shorter limit). Nothing had stopped the game. |
 | `LOOSE_CONTENT_ROOTS_UNAVAILABLE` | report | The manifest's loose-content folders could not be resolved against the title's data folder for the launch. |
 | `MANIFEST_MISMATCH` | player | Launch preparation failed with an error about the title's manifest, profile or catalogue entry. |
+| `MIGRATION_COPY_INCOMPLETE` | player | Named with `SAVES_NOT_MOVED`: a save could not be copied to the shared Memory Stick during the first move, for a reason no more specific code names. The old save folders are unchanged, and the next start carries on from the last save copied whole. |
+| `MIGRATION_DESTINATION_CONFLICT` | player | Named with `SAVES_NOT_MOVED`: the place a save was to be copied to (on the Memory Stick being built, or in `Kept copies`) already holds something different, and the move never replaces it. The old save folders are unchanged. |
+| `MIGRATION_JOURNAL_DAMAGED` | player | Named with `SAVES_NOT_MOVED`: the first move's own plan or progress record in the saves folder is damaged, so the move does not go on. The old save folders are unchanged. |
+| `MIGRATION_SOURCE_CHANGING` | player | Named with `SAVES_NOT_MOVED`: old save folders changed while their saves were being moved. When the card can name them, it offers **Start without these saves**. |
+| `MIGRATION_SOURCE_UNREADABLE` | player | Named with `SAVES_NOT_MOVED`: old save folders cannot be read. When the card can name them, it offers **Start without these saves**. |
 | `MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP` | report | The game module unloaded itself before it set up its display. |
 | `NATIVE_RUNTIME_CRASH` | report | The native runtime reported a crash. |
 | `NO_FRAME_SUBMISSIONS` | report | No checked frame reached the presenter. |
@@ -256,7 +262,11 @@ The **Where** column of each table names the places a code can appear:
 | `RUNTIME_START_TIMEOUT` | player | The game's process wrote no boot event within the start time limit, so the player stopped it. |
 | `RUNTIME_TRACE_UNAVAILABLE` | report | The runtime could not read a usable reference trace. |
 | `RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP` | report | The run's time budget ended while the game was still running, before it set up its display. |
+| `SAVES_LAYOUT_IO` | player | The saves folder's layout record (`nakagawa-saves.json`) is there but cannot be opened or read, for example because another program holds it, or the saves folder's paths cannot be named. No game starts on the shared Memory Stick and every Saves page action refuses; the record is left as it is. |
+| `SAVES_MOVE_CANCELLED` | player | **Cancel** was chosen while the saves were being moved to the shared Memory Stick. The game is not started and no error card is shown; the next start carries on from the last save copied whole. |
+| `SAVES_NOT_MOVED` | player | The game was not started because the saves could not be moved to the shared Memory Stick; the details name the reason (a `MIGRATION_*` or `SAVES_LAYOUT_*` code). Nothing was lost or changed. While the move is under way, Restore, Add a save and Remove with saves on the Saves page refuse with this code. |
 | `STAGED_EXECUTABLE_INVALID` | player | The staged executable is missing, unreadable, or not a PSP executable the title manifest accepts. |
+| `STICK_IN_USE` | player | Another game, or another copy of Nakagawa, has the shared Memory Stick, so this game was not started or the Saves page change was refused. The card names the running game when it can; close it and try again. |
 | `TITLE_DATA_MISSING` | player | The data folder the title manifest names was not found when the game was launched. |
 | `TITLE_PROFILE_INVALID` | player | The title's settings file is invalid. |
 | `UNRESOLVED_DISPATCH_TARGET` | report | The runtime refused a jump to code it has no translation for. |
@@ -379,6 +389,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
 | `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |

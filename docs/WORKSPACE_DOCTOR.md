@@ -315,7 +315,7 @@ Tools write these fixed paths outside `BUILD_ROOT` and `LOG_DIR`:
 | `visual_regression_report.json` | `tools/ppmdiff.py` | Written to the working directory, where the hosted visual regression step reads it. Gitignored at the checkout root. |
 | `third_party/ghidra/projects` | `tools/ghidra_headless.py` | The local Ghidra project of a private title, inside the ignored `third_party/` tree; it never leaves the machine. |
 | `third_party/ghidra/exports` | `tools/ghidra_headless.py` | That project's exports, beside it. |
-| `%LOCALAPPDATA%\Nakagawa` | `tools/verify_installer.py` | The installer check plants marker files in the per-user data folders to prove an uninstall keeps them, and removes them and any folder it made. |
+| `%LOCALAPPDATA%` | `tools/verify_installer.py` | The installer check plants marker files in the build's per-user data folders under it (`Nakagawa` in a default build, the `APP_ID` in a renamed one, #3395) to prove an uninstall keeps them, and removes them and any folder it made. |
 
 The generators that `python tools/regen_all.py --list` names write tracked files across the
 tree by design: those files are their output, and the generated-file check proves them

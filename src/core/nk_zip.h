@@ -239,6 +239,18 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
                                 uint16_t dos_time, size_t *out_entries, uint64_t *out_bytes,
                                 NkZipError *err);
 
+/* nk_zip_write_folder for a chosen part of `folder`: each of the `count` paths, relative to it
+   with '/' between folders, is archived under that name, a folder whole and a file as itself,
+   and every folder above it gets one folder entry, so the archive's names are those a whole-folder
+   archive of `folder` would give them. The same rules and caps hold: an entry that cannot be
+   archived fails the whole archive, and nothing is left at zip_path on failure. A path that is
+   empty, absolute, holds "." or "..", or names nothing in the folder is NK_ZIP_ERR_ARGUMENT or the
+   name's own status; two paths that are the same, or one inside another, are
+   NK_ZIP_ERR_NAME_DUPLICATE or NK_ZIP_ERR_NAME_CONFLICT. */
+NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
+                               const char *zip_path, uint16_t dos_date, uint16_t dos_time,
+                               size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
+
 /* What a folder holds, by nk_zip_write_folder's rules: EMPTY only when it
    lists whole with nothing in it, not even an entry the archive would leave
    out; UNREADABLE when it cannot be listed whole. Only EMPTY is safe to

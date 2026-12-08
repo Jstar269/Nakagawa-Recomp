@@ -8,9 +8,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -108,6 +110,166 @@ class RelocateTests(unittest.TestCase):
             (out,) = json.loads(db.read_text(encoding="utf-8"))
             self.assertEqual(out["directory"], Path(tmp).resolve().as_posix())
             self.assertEqual(out["file"], "src/rt/a.c")
+
+    def test_additional_glued_and_assignment_flags_are_relocated(self) -> None:
+        """Compilers glue checkout paths to -include, -isysroot, -MT/-MQ, and -name= flags."""
+        entry = {
+            "directory": OLD,
+            "file": OLD + "/a.c",
+            "arguments": [
+                "gcc",
+                "-include" + OLD + "/cfg.h",
+                "-isysroot" + OLD + "/sdk",
+                "-MT" + OLD + "/build/a.o",
+                "-MQ" + OLD + "/build/a.o",
+                "-DFOO=" + OLD + "/data",
+                "-fmacro-prefix-map=" + OLD + "/src",
+            ],
+        }
+        (out,) = compdb_relocate.relocate([entry], OLD, "/n")
+        self.assertEqual(
+            out["arguments"],
+            [
+                "gcc",
+                "-includecfg.h",
+                "-isysrootsdk",
+                "-MTbuild/a.o",
+                "-MQbuild/a.o",
+                "-DFOO=data",
+                "-fmacro-prefix-map=src",
+            ],
+        )
+
+    def test_exact_root_path_becomes_dot_standalone_and_glued(self) -> None:
+        """An argument equal to the checkout root (standalone or glued) must become '.'."""
+        entry = {
+            "directory": OLD,
+            "file": OLD + "/a.c",
+            "arguments": ["gcc", "-I" + OLD, OLD],
+        }
+        (out,) = compdb_relocate.relocate([entry], OLD, "/n")
+        self.assertEqual(out["arguments"], ["gcc", "-I.", "."])
+
+    def test_non_flag_substring_and_unrelated_backslash_paths_stay_untouched(self) -> None:
+        """Paths that contain the old root after a non-flag prefix or live outside it stay verbatim."""
+        external_inc = "-I" + "D:" + BS + "sdk" + BS + "inc"
+        entry = {
+            "directory": OLD,
+            "file": "/mnt" + OLD + "/a.c",
+            "arguments": ["gcc", "prefix" + OLD + "/a.c", external_inc],
+        }
+        (out,) = compdb_relocate.relocate([entry], OLD, "/n")
+        self.assertEqual(out["file"], "/mnt" + OLD + "/a.c")
+        self.assertEqual(out["arguments"], ["gcc", "prefix" + OLD + "/a.c", external_inc])
+
+    def test_command_single_quotes_and_unchanged_quoted_words_are_preserved(self) -> None:
+        """Single-quoted checkout paths in command strings relocate while unrelated quoted words keep quotes."""
+        entry = {
+            "directory": "C:/a b",
+            "file": "C:/a b/x.c",
+            "command": "gcc '-IC:/a b/src' 'C:/a b/sub dir/x.c' '-DMSG=keep me' \"/other/path\"",
+        }
+        (out,) = compdb_relocate.relocate([entry], "C:/a b", "D:/m")
+        self.assertEqual(
+            out["command"],
+            "gcc -Isrc \"sub dir/x.c\" '-DMSG=keep me' \"/other/path\"",
+        )
+
+    def test_lowercase_drive_root_is_refused(self) -> None:
+        """Windows drive roots are case-insensitive and must be refused in lowercase too."""
+        for root in ("c:/", "c:" + BS, "c:"):
+            with self.subTest(root=root), self.assertRaisesRegex(
+                compdb_relocate.RelocateError, "COMPDB_ROOT_INVALID"
+            ):
+                compdb_relocate.relocate([_entry()], root, "/n")
+
+    def test_directory_trailing_slash_sibling_and_external_backslashes(self) -> None:
+        """Directories under the old root ignore trailing slashes; sibling and external ones stay verbatim."""
+        external_dir = "D:" + BS + "elsewhere"
+        entries = [
+            {"directory": OLD + "/", "file": OLD + "/a.c"},
+            {"directory": OLD + "/build/", "file": "../a.c"},
+            {"directory": OLD + "-other", "file": "b.c"},
+            {"directory": external_dir, "file": "c.c"},
+        ]
+        reanchored_root, reanchored_sub, sibling, external = compdb_relocate.relocate(entries, OLD, "/new")
+        self.assertEqual(reanchored_root["directory"], "/new")
+        self.assertEqual(reanchored_sub["directory"], "/new/build")
+        self.assertEqual(sibling["directory"], OLD + "-other")
+        self.assertEqual(external["directory"], external_dir)
+
+    def test_default_old_root_handles_trailing_slashes_backslashes_invalid_entries_and_siblings(self) -> None:
+        """default_old_root normalises slashes, skips invalid entries, and stops at component boundaries."""
+        self.assertEqual(compdb_relocate.default_old_root([{"directory": OLD + "/"}]), OLD)
+        win_entries = [
+            {"directory": "C:" + BS + "w" + BS + "nk" + BS + "a"},
+            {"directory": "C:" + BS + "w" + BS + "nk" + BS + "b"},
+        ]
+        self.assertEqual(compdb_relocate.default_old_root(win_entries), "C:/w/nk")
+        self.assertEqual(
+            compdb_relocate.default_old_root([{"directory": ""}, {"directory": OLD + "/src"}]),
+            OLD + "/src",
+        )
+        mixed: list[Any] = ["not-a-dict", {"directory": OLD + "/src"}]
+        self.assertEqual(compdb_relocate.default_old_root(mixed), OLD + "/src")
+        self.assertEqual(
+            compdb_relocate.default_old_root([{"directory": OLD + "/a"}, {"directory": OLD + "/b"}]),
+            OLD,
+        )
+        self.assertEqual(
+            compdb_relocate.default_old_root([{"directory": OLD}, {"directory": OLD + "-other"}]),
+            "/old",
+        )
+
+    def test_relocate_normalises_new_root_and_handles_optional_fields(self) -> None:
+        """relocate normalises new_root, defaults missing directory, allows missing file, and relocates output."""
+        entries = [
+            {"directory": OLD + "/build", "output": OLD + "/build/a.o"},
+            {"file": OLD + "/src/a.c"},
+        ]
+        first, second = compdb_relocate.relocate(entries, OLD, "D:" + BS + "moved" + BS)
+        self.assertEqual(first["directory"], "D:/moved/build")
+        self.assertEqual(first["output"], "build/a.o")
+        self.assertNotIn("file", first)
+        self.assertEqual(second["directory"], "D:/moved")
+        self.assertEqual(second["file"], "src/a.c")
+
+    def test_main_cli_defaults_old_root_override_errors_and_trailing_newline(self) -> None:
+        """main defaults --root to cwd, honours --old-root, reports errors to stderr, and ends output with newline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "compile_commands.json"
+            db.write_text(json.dumps([_entry()]), encoding="utf-8")
+            previous_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                self.assertEqual(compdb_relocate.main([str(db)]), 0)
+            finally:
+                os.chdir(previous_cwd)
+            raw = db.read_text(encoding="utf-8")
+            self.assertTrue(raw.endswith("\n"))
+            (out,) = json.loads(raw)
+            self.assertEqual(out["directory"], Path(tmp).resolve().as_posix())
+
+            subdir_entry = {"directory": OLD + "/build", "file": OLD + "/src/a.c"}
+            db.write_text(json.dumps([subdir_entry]), encoding="utf-8")
+            self.assertEqual(compdb_relocate.main([str(db), "--old-root", OLD, "--root", tmp]), 0)
+            (out,) = json.loads(db.read_text(encoding="utf-8"))
+            self.assertEqual(out["directory"], Path(tmp).resolve().as_posix() + "/build")
+            self.assertEqual(out["file"], "src/a.c")
+
+            not_a_list = '{"not": "a list"}'
+            db.write_text(not_a_list, encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(compdb_relocate.main([str(db), "--root", tmp]), 1)
+            self.assertIn("not a JSON list", err.getvalue())
+            self.assertEqual(db.read_text(encoding="utf-8"), not_a_list)
+
+            db.write_text(json.dumps([_entry()]), encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(compdb_relocate.main([str(db), "--old-root", "/", "--root", tmp]), 1)
+            self.assertIn("COMPDB_ROOT_INVALID", err.getvalue())
 
 
 if __name__ == "__main__":
