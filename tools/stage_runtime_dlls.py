@@ -86,14 +86,34 @@ LINUX_RUNTIME_ROOTS: tuple[tuple[str, str], ...] = (
     ("libSDL3_ttf.so.0", "SDL3_TTF_SO"),
 )
 
-#: How a staged Linux library's release is read, by soname: SDL3 and SDL3_ttf build with
-#: CMake ``SOVERSION 0`` and ``VERSION 0.<minor>.<micro>``, so the file a soname link
-#: resolves to is ``<soname>.<minor>.<micro>`` for release ``<major>.<minor>.<micro>``. The
-#: value is the major release the soname stands for. A library with a recorded ``version``
-#: and no rule here cannot be staged: its notice would claim a release nothing checked.
+#: How a staged Linux library's release is read from its file name, by soname: SDL3 and
+#: SDL3_ttf build with CMake ``SOVERSION 0`` and ``VERSION 0.<minor>.<micro>``, so the file a
+#: soname link resolves to is ``<soname>.<minor>.<micro>`` for release
+#: ``<major>.<minor>.<micro>``. The value is the major release the soname stands for. A name
+#: is only a name: where :data:`LINUX_LIBRARY_CONTENT_RELEASE` has a rule, the library's own
+#: bytes decide, and a name that names a release must agree with them.
 LINUX_LIBRARY_RELEASE_MAJOR: Mapping[str, str] = {
     "libSDL3.so.0": "3",
     "libSDL3_ttf.so.0": "3",
+}
+
+#: Libraries whose own bytes carry their release, by soname, as ``(pattern, description)``.
+#: SDL3 compiles ``SDL_GetRevision``'s string into its read-only data: ``SDL-`` and the
+#: release, then ``-`` and the git description or the source release's ``REVISION.txt``, or
+#: `` (<vendor>)``, NUL-terminated (``SDL-3.4.22-4efb4a0``). The bytes are only read, never
+#: run. For these the release staged is the one the content carries: none, or more than one,
+#: is ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` (an ``SDL_REVISION`` set by hand without the
+#: ``SDL-<release>`` form is too). SDL3_ttf carries no such string (``TTF_Version`` returns a
+#: constant compiled into code, and its symbol version is ``SDL3_ttf_0.0.0`` in every
+#: release), so its release is read from its file name only (:data:`LINUX_LIBRARY_RELEASE_MAJOR`):
+#: a file of another release renamed to the recorded one is not detected. A library with a
+#: recorded ``version`` and neither rule cannot be staged: its notice would claim a release
+#: nothing checked.
+LINUX_LIBRARY_CONTENT_RELEASE: Mapping[str, tuple[re.Pattern[bytes], str]] = {
+    "libSDL3.so.0": (
+        re.compile(rb"(?<![0-9A-Za-z])SDL-([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})(?=[-\0 ])"),
+        "the SDL_GetRevision string, SDL-<major>.<minor>.<micro>",
+    ),
 }
 
 #: Default toolchain bin directory used when no override resolves.
@@ -526,10 +546,10 @@ def _linux_real_file_name(path: Path) -> str:
     return Path(os.path.realpath(path)).name
 
 
-def linux_library_release(name: str, path: Path) -> str | None:
-    """The release of the library staged as ``name`` from ``path``, read from the name of the
-    file it resolves to (:data:`LINUX_LIBRARY_RELEASE_MAJOR`), or ``None`` when that name does
-    not carry one (a plain copy under the soname, or a soname with no rule)."""
+def linux_library_file_name_release(name: str, path: Path) -> str | None:
+    """The release the name of the file ``path`` resolves to gives the library staged as
+    ``name`` (:data:`LINUX_LIBRARY_RELEASE_MAJOR`), or ``None`` when that name does not carry
+    one (a plain copy under the soname, or a soname with no rule)."""
     major = LINUX_LIBRARY_RELEASE_MAJOR.get(name)
     if major is None:
         return None
@@ -539,13 +559,28 @@ def linux_library_release(name: str, path: Path) -> str | None:
     return f"{major}.{match.group(1)}.{match.group(2)}"
 
 
+def linux_library_content_releases(name: str, path: Path) -> tuple[str, ...] | None:
+    """The distinct releases the bytes of the library staged as ``name`` carry, sorted
+    (:data:`LINUX_LIBRARY_CONTENT_RELEASE`), or ``None`` for a soname with no content rule.
+    The file is read, never loaded or run."""
+    rule = LINUX_LIBRARY_CONTENT_RELEASE.get(name)
+    if rule is None:
+        return None
+    pattern, _description = rule
+    data = Path(path).read_bytes()
+    return tuple(sorted({b".".join(match.groups()).decode("ascii") for match in pattern.finditer(data)}))
+
+
 def _check_linux_library_releases(resolved: Mapping[str, Path], records: Mapping[str, Mapping[str, object]]) -> None:
     """Every staged library whose licence record names a ``version`` must be that release.
 
     The notices describe each library by its record (version, upstream revision, licence
     texts read at that revision); a library of another release would ship under a notice
-    that names a different source. Raises ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when the
-    release cannot be read and ``RUNTIME_LIBRARY_VERSION_MISMATCH`` when it differs.
+    that names a different source. Where the library's bytes carry its release
+    (:data:`LINUX_LIBRARY_CONTENT_RELEASE`, SDL3) that release decides, and a file name that
+    names a release must agree with it; elsewhere (SDL3_ttf) the file name is all there is.
+    Raises ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when the release cannot be read and
+    ``RUNTIME_LIBRARY_VERSION_MISMATCH`` when it differs.
     """
     overrides = dict(LINUX_RUNTIME_ROOTS)
     for name in sorted(resolved):
@@ -553,21 +588,46 @@ def _check_linux_library_releases(resolved: Mapping[str, Path], records: Mapping
         if not expected:
             continue
         path = resolved[name]
+        file_name = _linux_real_file_name(path)
         hint = f"set {overrides[name]} to that file, or " if name in overrides else ""
-        found = linux_library_release(name, path)
-        if found is None:
+        remedy = f"{hint}install release {expected} as docs/LINUX_DEVELOPMENT.md builds it"
+        named = linux_library_file_name_release(name, path)
+        try:
+            carried = linux_library_content_releases(name, path)
+        except OSError as exc:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path}, which cannot be read ({exc})"
+            ) from exc
+        if carried is not None:
+            description = LINUX_LIBRARY_CONTENT_RELEASE[name][1]
+            if len(carried) != 1:
+                what = "none" if not carried else "more than one (" + ", ".join(carried) + ")"
+                raise StageError(
+                    f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path} ({file_name}), whose "
+                    f"content carries {what} of {description}, so the release staged cannot be read from "
+                    f"the library itself; its licence record in {package_notices.COMPONENTS_IDENTITY} "
+                    f"describes {expected}, so {remedy}"
+                )
+            found, source = carried[0], f"read from its content ({description})"
+        elif named is not None:
+            found, source = named, "read from its file name"
+        else:
             raise StageError(
                 f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path}, whose file "
-                f"{_linux_real_file_name(path)!r} does not name its release ({name}.<minor>.<micro>); "
+                f"{file_name!r} does not name its release ({name}.<minor>.<micro>); "
                 f"its licence record in {package_notices.COMPONENTS_IDENTITY} describes {expected}, "
-                f"so {hint}install that release as docs/LINUX_DEVELOPMENT.md builds it"
+                f"so {remedy}"
             )
         if found != expected:
             raise StageError(
-                f"RUNTIME_LIBRARY_VERSION_MISMATCH: {name} resolved to {path} "
-                f"({_linux_real_file_name(path)}), release {found}, but its licence record in "
-                f"{package_notices.COMPONENTS_IDENTITY} describes {expected}; {hint}install release "
-                f"{expected} as docs/LINUX_DEVELOPMENT.md builds it"
+                f"RUNTIME_LIBRARY_VERSION_MISMATCH: {name} resolved to {path} ({file_name}), release "
+                f"{found} {source}, but its licence record in {package_notices.COMPONENTS_IDENTITY} "
+                f"describes {expected}; {remedy}"
+            )
+        if named is not None and named != found:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_MISMATCH: {name} resolved to {path} ({file_name}), whose file "
+                f"name names release {named} but whose content carries {found}; {remedy}"
             )
 
 
@@ -586,8 +646,9 @@ def resolve_linux_closure(
     in ``assets/third_party_components.json`` (``RUNTIME_LIBRARY_LICENCE_RECORD_MISSING``):
     a half closure would fail on the user's machine instead. A library whose record names a
     ``version`` must be that release (``RUNTIME_LIBRARY_VERSION_MISMATCH``, or
-    ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when its file does not name one), so the notices never
-    describe a library other than the one staged.
+    ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when it cannot be read), read from the library's bytes
+    where they carry it and from its file name elsewhere, so the notices never describe a
+    library other than the one staged.
     """
     resolved: dict[str, Path] = {}
     importer: dict[str, str] = {}
