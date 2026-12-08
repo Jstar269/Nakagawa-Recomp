@@ -1976,7 +1976,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         launched = self.run_launch(self.sandbox / "probe-perf.csv", user_data_root=self.user_root)
         output = launched.stdout + launched.stderr
         self.assertEqual(launched.returncode, 0, output[-4000:])
-        stick = self.user_root / "saves" / key
+        # A package launch uses the shared Memory Stick (#2744).
+        stick = self.user_root / "saves" / "Memory Stick"
         seen = (stick / "NAKAGAWA_TEST" / "HOMEBREW_VIEW.TXT").read_text(encoding="utf-8")
         self.assertIn("ARGV0=ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP\n", seen)
         self.assertIn("DATA=shipped beside the program\n", seen)

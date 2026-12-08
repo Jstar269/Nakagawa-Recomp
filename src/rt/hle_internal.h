@@ -1201,6 +1201,8 @@ int sreg_find_path(const char *path);
 void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
 int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
+/* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
+void sr_saves_claims_game_name(const char *game_name);
 char *sreg_overlay_path(void);
 /* sreg_read_file's result. INVALID is a file that can never load (larger than the 1 MiB bound);
  * UNREADABLE is one that cannot be read now (it cannot be opened or read, or there is no memory to

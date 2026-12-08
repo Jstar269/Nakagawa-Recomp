@@ -1721,11 +1721,12 @@ class GenericLauncherHostileTests(unittest.TestCase):
 
 #: What nk_launch.c links beyond the launcher core: it starts a homebrew program from its
 #: Memory Stick folder (nk_pbp_homebrew.c), whose package reader reports through the PSP
-#: crypto engine (nk_psp_fail), which reads the key store.
+#: crypto engine (nk_psp_fail), which reads the key store; and a package launch prepares
+#: and locks the shared Memory Stick (nk_memstick_layout.c, #2744).
 LAUNCH_HOMEBREW_SOURCES = tuple(
     REPO_ROOT / "src" / "core" / name
     for name in ("nk_adhoc_relay.c", "nk_pbp_homebrew.c", "nk_psp_crypto.c",
-                 "nk_psp_keystore.c", "nk_psp_builtin_keys.c")
+                 "nk_psp_keystore.c", "nk_psp_builtin_keys.c", "nk_memstick_layout.c")
 )
 #: The Windows libraries those harnesses link.
 LAUNCH_WINDOWS_LIBS = ("-lshell32", "-lole32", "-luuid")

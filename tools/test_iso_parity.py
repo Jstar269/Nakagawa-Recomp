@@ -675,6 +675,8 @@ class IsoParityTests(unittest.TestCase):
             *(ROOT / "src" / "core" / name
               for name in ("nk_pbp_homebrew.c", "nk_psp_crypto.c",
                            "nk_psp_keystore.c", "nk_psp_builtin_keys.c")),
+            # A package launch prepares and locks the shared Memory Stick (#2744).
+            ROOT / "src" / "core" / "nk_memstick_layout.c",
         ]
         if sys.platform == "win32":
             core_srcs.append(ROOT / "src" / "core" / "nk_platform_win32.c")
