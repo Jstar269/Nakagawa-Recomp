@@ -297,7 +297,12 @@ class TraceWindowProbeTests(unittest.TestCase):
 
 PARSE_HARNESS = r"""
 #include "flight_recorder.h"
+#include "debug.h"
 #include <stdio.h>
+
+/* Arming SR_WATCH sets its bit of the store instruments' armed word, which the runtime
+ * defines in debug.c (#3978). */
+atomic_uint_least32_t g_sr_store_armed;
 
 int main(void) {
     sr_trace_window_configure();

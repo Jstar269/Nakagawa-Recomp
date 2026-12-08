@@ -161,7 +161,9 @@ class StoreArmedWordTests(unittest.TestCase):
 
     def test_the_word_is_defined_wherever_its_instruments_are(self):
         """Each stub set that stands in for debug.c defines the word beside the watch count,
-        so every program that links the store accessors resolves it."""
+        so every program that links the store accessors resolves it. A harness that links
+        flight_recorder.c without them (tools/test_trace_window_probe.py) defines the word
+        alone."""
         mismatched = []
         for rel, lines in _store_armed_sources():
             counts = sum(
@@ -169,7 +171,7 @@ class StoreArmedWordTests(unittest.TestCase):
                 if (m := _DEFINE.match(line)) and m.group(1) == "g_sr_mem_watch_count"
             )
             armed = sum(1 for line in lines if _ARMED_DEFINE.match(line))
-            if counts != armed:
+            if armed != counts and not (counts == 0 and armed == 1):
                 mismatched.append(f"{rel}: {counts} watch-count, {armed} armed-word definitions")
         self.assertEqual(mismatched, [])
 
