@@ -1453,7 +1453,10 @@ function(nk_title_unit_fallbacks package_dir title_id out_var)
             message(FATAL_ERROR "nk_title_unit_fallbacks: cannot read '${row}' in ${opt_mk}")
         endif()
         set(unit "${package_dir}/${CMAKE_MATCH_1}.c")
-        if(NOT unit IN_LIST ARGN)
+        # list(FIND), not if(IN_LIST): IN_LIST needs policy CMP0057, which a caller that sets
+        # no policy version (a script run by cmake -P) leaves unset before CMake 4.
+        list(FIND ARGN "${unit}" unit_index)
+        if(unit_index EQUAL -1)
             message(FATAL_ERROR "nk_title_unit_fallbacks: ${opt_mk} names ${CMAKE_MATCH_1}, "
                 "which is not a generated source of the package")
         endif()

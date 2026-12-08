@@ -1642,7 +1642,12 @@ class AndroidTitleOptimizationTests(unittest.TestCase):
 
     def _run(self, root: Path) -> subprocess.CompletedProcess[str]:
         script = self.work / "probe.cmake"
-        script.write_text(self.functions + "\n" + "\n".join((
+        # The project's own policy version, as the functions run under it in CMakeLists.txt.
+        minimum = re.search(r"^cmake_minimum_required\(VERSION [0-9.]+\)$",
+                            (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"), re.M)
+        if minimum is None:
+            raise AssertionError("CMakeLists.txt has no cmake_minimum_required(VERSION ...)")
+        script.write_text(minimum.group(0) + "\n" + self.functions + "\n" + "\n".join((
             'nk_package_optimization("${ROOT}" runtime recomp)',
             'message(STATUS "LEVELS ${runtime} ${recomp}")',
             'nk_title_unit_fallbacks("${PACKAGE}" demo pairs ${SOURCES})',
