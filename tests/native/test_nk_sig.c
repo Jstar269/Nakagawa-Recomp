@@ -1097,6 +1097,27 @@ static void test_slhdsa(void) {
         free(ctx);
         free(msg);
     }
+    /* A context of 256 bytes cannot be encoded: its length byte would wrap to 0, so
+       M' = 0 || 0 || ctx || M would equal the M' of an empty context over ctx || M.
+       A valid TEST-ONLY signature of that second message must not verify as the first. */
+    {
+        uint8_t seed[48];
+        uint8_t sk[64];
+        uint8_t pub[32];
+        uint8_t joined[256u + 5u];
+        memset(seed, 0x5a, sizeof(seed));
+        memset(joined, 'C', 256u);
+        memcpy(joined + 256u, "hello", 5u);
+        check(nk_slhdsa_sha2_128s_test_keygen(seed, sk, pub) &&
+                  nk_slhdsa_sha2_128s_test_sign(sig, joined, sizeof(joined), NULL, 0u, sk, NULL),
+              "the TEST-ONLY key signs the joined message", "context length");
+        check(nk_slhdsa_sha2_128s_verify(sig, NK_SLHDSA_SIGNATURE_BYTES, joined, sizeof(joined),
+                                         NULL, 0u, pub),
+              "the joined message verifies with an empty context", "context length");
+        check(!nk_slhdsa_sha2_128s_verify(sig, NK_SLHDSA_SIGNATURE_BYTES, joined + 256u, 5u,
+                                          joined, 256u, pub),
+              "a 256-byte context is refused, not wrapped to an empty one", "context length");
+    }
     printf("nk_sig selftest: SLH-DSA-SHA2-128s NIST ACVP vectors OK\n");
 }
 
