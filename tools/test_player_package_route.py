@@ -393,6 +393,40 @@ def synthetic_required_module() -> bytes:
     ))
 
 
+def write_failing_prepare_cli(
+    root: Path,
+    *,
+    stage: str = "compile",
+    exit_code: int = 7,
+    message: str = "Synthetic build failure for --prepare exit-4 test.",
+) -> Path:
+    """Create a synthetic NK_INSTALL_ROOT whose tools/nk_cli.py fails a build-package call.
+
+    Used by test_prepare_build_failure_stops_with_code_4 (#3299) so the test causes its own
+    build failure instead of depending on the TEST00007 fixture failing preflight.
+    """
+    cli = root / "tools" / "nk_cli.py"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "progress = None\n"
+        "for index, token in enumerate(args):\n"
+        "    if token == '--progress-json' and index + 1 < len(args):\n"
+        "        progress = Path(args[index + 1])\n"
+        "if progress is not None:\n"
+        "    progress.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    with progress.open('a', encoding='utf-8') as handle:\n"
+        f"        handle.write(json.dumps({{'stage': {stage!r}, 'status': 'START', 'message': 'Starting synthetic compile'}}) + '\\n')\n"
+        f"        handle.write(json.dumps({{'stage': {stage!r}, 'status': 'FAIL', 'message': {message!r}}}) + '\\n')\n"
+        f"sys.stderr.write({message!r} + '\\n')\n"
+        f"sys.exit({exit_code!r})\n"
+    )
+    cli.write_text(script, encoding="utf-8")
+    return root
+
+
 class TestPackageRuntimeDependencies(unittest.TestCase):
     def test_embeddable_cli_restores_tools_directory_to_import_path(self):
         tools_directory = str(Path(nk_cli.__file__).resolve().parent)
@@ -555,6 +589,36 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
                 with patch("nk_cli.sys.executable", str(interpreter)):
                     path = nk_cli._runtime_build_environment()["PATH"].split(os.pathsep)
             self.assertEqual(path[:2], [str(toolchain_bin), str(python_bin)])
+
+    def test_failing_prepare_cli_emits_compile_failure_and_nonzero_exit(self):
+        with tempfile.TemporaryDirectory(prefix="nk-failing-prepare-cli-") as temporary:
+            root = Path(temporary)
+            install_root = write_failing_prepare_cli(root / "install")
+            progress = root / "logs" / "build_TEST00007_progress.jsonl"
+            log_file = root / "logs" / "build_TEST00007.log"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(install_root / "tools" / "nk_cli.py"),
+                    "build-package",
+                    "TEST00007",
+                    "--progress-json",
+                    str(progress),
+                    "--log-file",
+                    str(log_file),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(completed.returncode, 7)
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                [(event["stage"], event["status"]) for event in events],
+                [("compile", "START"), ("compile", "FAIL")],
+            )
+            self.assertIn("Synthetic build failure", events[-1]["message"])
 
 
 def tracked_status() -> str:
@@ -1687,12 +1751,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
             self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
                           "Windows-only; elsewhere a missing tool stops the build from starting")
 
-    def run_prepare_build(self, iso_path: Path, path: str | None = None
+    def run_prepare_build(self, iso_path: Path, path: str | None = None,
+                          install_root: Path | None = None
                           ) -> subprocess.CompletedProcess:
-        """--prepare on iso_path with this checkout's tools/ (NK_INSTALL_ROOT: the scratch
-        build root has none beside the player), and PATH replaced when path is given."""
+        """--prepare on iso_path with this checkout's tools/ (or install_root when given,
+        via NK_INSTALL_ROOT: the scratch build root has none beside the player), and PATH
+        replaced when path is given."""
         environment = self._isolated_profile_env()
-        environment["NK_INSTALL_ROOT"] = str(ROOT)
+        environment["NK_INSTALL_ROOT"] = str(install_root or ROOT)
         if path is not None:
             environment["PATH"] = path
         return subprocess.run(
@@ -1725,9 +1791,19 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def test_prepare_build_failure_stops_with_code_4(self):
         """A build --prepare starts and that fails stops with code 4, naming the stage it
-        stopped at and its log, with no package and no PASS line (#3183 review)."""
+        stopped at and its log, with no package and no PASS line (#3183 review, #3299)."""
         self.skip_if_toolchain_unavailable()
-        completed = self.run_prepare_build(self.showcase_disc("showcase-build.iso"))
+        failure_message = "Synthetic build failure for --prepare exit-4 test."
+        failing_root = write_failing_prepare_cli(
+            self.root / "failing-prepare-install",
+            stage="compile",
+            exit_code=7,
+            message=failure_message,
+        )
+        completed = self.run_prepare_build(
+            self.showcase_disc("showcase-build.iso"),
+            install_root=failing_root,
+        )
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
@@ -1736,8 +1812,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)
         assert failed is not None
-        self.assertNotIn(failed.group(1), ("tools", "start"), output)
+        self.assertEqual(failed.group(1), "compile", output)
+        self.assertEqual(failed.group(2), "7", output)
         self.assertIn("[PLAYER] The build stopped", completed.stderr)
+        self.assertIn(failure_message, completed.stderr)
         self.assertIn("Its log: ", completed.stderr)
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
@@ -1898,7 +1976,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         launched = self.run_launch(self.sandbox / "probe-perf.csv", user_data_root=self.user_root)
         output = launched.stdout + launched.stderr
         self.assertEqual(launched.returncode, 0, output[-4000:])
-        stick = self.user_root / "saves" / key
+        # A package launch uses the shared Memory Stick (#2744).
+        stick = self.user_root / "saves" / "Memory Stick"
         seen = (stick / "NAKAGAWA_TEST" / "HOMEBREW_VIEW.TXT").read_text(encoding="utf-8")
         self.assertIn("ARGV0=ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP\n", seen)
         self.assertIn("DATA=shipped beside the program\n", seen)
@@ -2751,18 +2830,30 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # 6. Nothing this route did reached a repository-tracked file.
         self.assertEqual(tracked_status(), before)
 
-        # The same finite source-owned fixture exits after FRAMES presents.
-        # Asking for one more must fail as an early guest exit, never become a
-        # success merely because the child happened to return code zero.
+        # The first flip activates scanout. Each later frame writes PIXELS words
+        # and flips once. Even a static-scanout present after every pixel store
+        # cannot reach one more than all those stores and all FRAMES flips.
+        requested_frames = (FRAMES - 1) * display_smoke_generator.PIXELS + FRAMES + 1
         short = self.run_launch(
             self.sandbox / "short-acceptance-perf.csv",
-            accept_presented_frames=FRAMES + 1,
+            accept_presented_frames=requested_frames,
         )
         short_output = short.stdout + short.stderr
         self.assertEqual(short.returncode, 8,
                          short_output[-4000:])
-        self.assertIn("HEADLESS_ACCEPTANCE status=FAIL", short_output)
-        self.assertIn("reason=checkpoint_not_reached", short_output)
+        # The line names the count the caller asked for as requested, never as
+        # frames the child presented (#3357). Exit 44 is the runtime's
+        # NK_LAUNCH_EXIT_ACCEPTANCE_NOT_REACHED (src/core/nk_launch.h).
+        self.assertIn(
+            "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
+            f"child_exit=44 requested_presented_frames={requested_frames}\n",
+            short.stderr)
+        events = "\n".join(path.read_text(encoding="utf-8") for path in self.player_boot_event_files())
+        actual = re.search(r"^BOOT_EVENT phase=headless_acceptance status=FAIL "
+                           r"reason=checkpoint_not_reached presented_frames=(\d+)\b", events, re.MULTILINE)
+        self.assertIsNotNone(actual, "expected the short run's actual present count")
+        assert actual is not None
+        self.assertLess(int(actual[1]), requested_frames)
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
 

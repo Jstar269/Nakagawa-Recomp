@@ -31,6 +31,7 @@
     X("NK_ANDROID_APP_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the folder the app unpacked its bundled files to; host startup makes it the working directory.") \
     X("NK_ANDROID_DATA_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the app's private files folder, under which the per-user settings, data, saves, cache and logs are laid out.") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
+    X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
     X("NK_VIDEOREC_FAKE_FFMPEG", "string", "unset (the self-test sets it per case)", "videorec_selftest.c", "How the videorec self-test, run as a fake FFmpeg, ends: enc= and mux= each ok, slow:MS, fail, dead or crash.") \
     X("NK_VIDEOREC_FAKE_STALLS", "path", "unset (the self-test and the display smoke set it)", "videorec_selftest.c", "Test only: file the stalling fake FFmpeg (the videorec self-test) writes its stall count, the stalls that held the recorder and their time to.") \
@@ -69,6 +70,7 @@
     X("SR_CBLOG", "flag-presence", "off", "debug.h,hle.c,hle_kernel_module.c,hle_kernel_thread.c,hle_umd.c", "Logs kernel callback creation, notification and registration events and enables the misc debug class.") \
     X("SR_CBSNAP", "flag-presence", "off", "sched.c", "Diagnostic switch read in sched.c that enables callback snapshots at each delivered vblank.") \
     X("SR_CHEATS", "string", "off", "cheats.c", "Set to exactly 1 to apply the user's CWCheat file each VBLANK; set by the launcher from the player's Cheats setting (#2639).") \
+    X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names cheats/<DISC-ID>.choices, or exports it empty (#2639).") \
     X("SR_CHEATS_FILE", "path", "unset (no cheats)", "cheats.c", "The CWCheat file SR_CHEATS=1 reads; the launcher names cheats/<DISC-ID>.ini in the user data folder, or the --cheats-file path.") \
     X("SR_CODE_CAPTURE", "path", "unset (no capture written)", "recomp.c", "Folder to which a run stopped by a call into unowned RAM writes the code around the target, for tools/code_capture.py (#1933).") \
     X("SR_DATAROOT", "path", "unset", "hle_thread_selftest.c", "Extracted data root directory used to serve guest files from the host; the self-test saves and restores it.") \
@@ -247,6 +249,7 @@
     X("SR_SAVEDATA_LIST_SELECT", "string", "unset: the user picks from the list", "savedata.c", "Save name to choose automatically in the savedata list dialog; CANCEL cancels it.") \
     X("SR_SAVESTATE_AT", "list", "unset (F2 only)", "replay_checkpoint.c", "Up to 8 ascending VBLANK numbers, comma-separated, at which the run saves a state as F2 does; needs SR_SAVESTATE_DIR.") \
     X("SR_SAVESTATE_DIR", "path", "unset (save states off)", "cheats.c,replay_checkpoint.c", "Folder save states are written to (#2146): the run keeps its recording from boot and F2 saves <disc>.nkstate there; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_SAVES_CLAIMS", "path", "unset: no names are recorded", "hle_data.c", "The game's saves claims record, set by the launcher: the savedata game names of saves it wrote and new ms0: files outside PSP/SAVEDATA it creates.") \
     X("SR_SMART_2D", "string", "unset", "ace.c", "Retired (the smart 2D filter is the SR_ACE line's smart2d=on key): any non-empty value refuses the run at start with a line that names the key.") \
     X("SR_STALE_DETECT", "flag-nonzero", "off", "stale_code.c", "When nonzero, enables stale translated-code detection.") \
     X("SR_STATLOG", "flag-presence", "off", "debug.h,hle_io.c", "Logs memory stick Getstat results to stderr.") \

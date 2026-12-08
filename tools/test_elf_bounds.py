@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -24,6 +25,8 @@ from analyze import (  # noqa: E402
     branch_target, branch_kind, BRANCH_LINK, BRANCH_UNCOND,
 )
 import prxload  # noqa: E402
+from psp_import_table import ImportTableError, parse_export_table  # noqa: E402
+import elf_bounds  # noqa: E402
 from elf_bounds import checked_mul, checked_span, image_extent, validate_elf32_envelope  # noqa: E402
 from test_import_name_safety import build_synthetic_import_prx  # noqa: E402
 
@@ -372,6 +375,30 @@ class TestElfEnvelopeEdges(unittest.TestCase):
                 path.write_bytes(blob)
                 with self.assertRaisesRegex(ValueError, "section"):
                     prxload.Prx(str(path), 0)
+
+    def test_nobits_conceptual_offset_may_be_past_eof(self) -> None:
+        offset = 0x1000
+        for size in (0, 16):
+            blob, _ = elf32_with_shdrs(
+                sec_type=8, sec_off=offset, sec_size=size, sec_flags=0x2
+            )
+            struct.pack_into("<H", blob, 18, 8)  # EM_MIPS
+            self.assertGreater(offset, len(blob))
+            with self.subTest(reader="analyzer", size=size):
+                elf = analyze.Elf(blob)
+                self.assertEqual(elf.envelope_findings, [])
+            with self.subTest(reader="export table", size=size):
+                self.assertIsNone(parse_export_table(blob))
+
+            # The same offset is still invalid for a file-backed section.
+            blob, _ = elf32_with_shdrs(sec_off=offset, sec_size=size, sec_flags=0x2)
+            struct.pack_into("<H", blob, 18, 8)  # EM_MIPS
+            with self.subTest(reader="analyzer", size=size):
+                with self.assertRaisesRegex(ValueError, "section 0"):
+                    analyze.Elf(blob)
+            with self.subTest(reader="export table", size=size):
+                with self.assertRaisesRegex(ImportTableError, "section header 0"):
+                    parse_export_table(blob)
 
     def test_unread_section_past_eof_is_read_empty(self) -> None:
         # A packer that drops the last byte of a trailing .strtab (a non-loaded
@@ -1746,6 +1773,205 @@ class CanonicalCfgVerifierTests(unittest.TestCase):
         # Ten times the functions should cost about ten times the work; a
         # per-node scan of the delay-slot or edge list grows ~30-45x here.
         self.assertLess(large_lines, 15 * small_lines, (small_lines, large_lines))
+
+
+def envelope_blob(phdrs=(), shdrs=(), *, phentsize=32, shentsize=40, shstrndx=0, payload=b""):
+    """Header, program table, section table and payload, packed back to back."""
+    phoff = 52
+    shoff = phoff + phentsize * len(phdrs)
+    blob = bytearray(shoff + shentsize * len(shdrs))
+    blob[:8] = b"\x7fELF\x01\x01\x01\x00"
+    struct.pack_into("<HH", blob, 16, 2, 8)
+    struct.pack_into("<III", blob, 24, 0x1234, phoff, shoff)
+    struct.pack_into(
+        "<HHHHH", blob, 42, phentsize, len(phdrs), shentsize, len(shdrs), shstrndx
+    )
+    for index, fields in enumerate(phdrs):
+        struct.pack_into("<8I", blob, phoff + index * phentsize, *fields)
+    for index, fields in enumerate(shdrs):
+        struct.pack_into("<10I", blob, shoff + index * shentsize, *fields)
+    return blob + payload
+
+
+class TestElfEnvelopeMutationGuards(unittest.TestCase):
+    """Behaviours a mutation survey of elf_bounds.py found unguarded."""
+
+    def test_identity_bytes_are_each_refused(self) -> None:
+        """A non-ELF, ELF64 or big-endian file must be refused with a named reason,
+        not parsed as if it were little-endian ELF32."""
+        good = bytes(envelope_blob())
+        for label, offset, value, message in (
+            ("magic", 0, 0x7E, "not an ELF"),
+            ("class", 4, 2, "little-endian ELF32"),
+            ("data encoding", 5, 2, "little-endian ELF32"),
+        ):
+            blob = bytearray(good)
+            blob[offset] = value
+            with self.subTest(label), self.assertRaisesRegex(ValueError, message):
+                validate_elf32_envelope(bytes(blob), "ident")
+
+    def test_header_only_file_is_valid_and_input_bound_is_inclusive(self) -> None:
+        """A bare 52-byte header with no tables is a complete envelope, and the
+        input bound refuses only what exceeds it."""
+        blob = bytes(envelope_blob())
+        self.assertEqual(len(blob), 52)
+        envelope = validate_elf32_envelope(blob, "bare")
+        self.assertEqual((envelope["phdrs"], envelope["shdrs"], envelope["findings"]), ([], [], []))
+        with mock.patch.object(elf_bounds, "MAX_ELF_FILE_BYTES", len(blob)):
+            validate_elf32_envelope(blob, "at the bound")
+        with mock.patch.object(elf_bounds, "MAX_ELF_FILE_BYTES", len(blob) - 1):
+            with self.assertRaisesRegex(ValueError, "256 MiB"):
+                validate_elf32_envelope(blob, "past the bound")
+        with self.assertRaisesRegex(ValueError, "256 MiB"):
+            validate_elf32_envelope(bytes(256 * 1024 * 1024 + 1), "oversized")
+
+    def test_decoded_envelope_reports_every_header_and_table_field(self) -> None:
+        """Callers slice by these decoded fields, so each must carry the value
+        read from its own position, with entry sizes larger than the minimum."""
+        phdrs = [
+            (1, 0x200, 0x100, 0x180, 4, 8, 5, 0x10),
+            (6, 0x204, 0x300, 0x380, 2, 3, 6, 0x20),
+        ]
+        shdrs = [
+            (1, 1, 3, 0x1000, 0x208, 4, 5, 6, 7, 8),
+            (0, 3, 0, 0, 0x20C, 3, 0, 0, 1, 0),
+        ]
+        blob = envelope_blob(phdrs, shdrs, phentsize=36, shentsize=48, shstrndx=1)
+        blob = bytearray(blob)
+        blob.extend(bytes(0x200 - len(blob)))
+        blob.extend(b"abcdefghijklmno\0")
+        blob[0x20C:0x20F] = b"\0a\0"
+        envelope = validate_elf32_envelope(bytes(blob), "fields")
+        header = {key: envelope[key] for key in (
+            "e_type", "machine", "entry", "phoff", "shoff", "phentsize", "phnum",
+            "shentsize", "shnum", "shstrndx",
+        )}
+        self.assertEqual(header, dict(
+            e_type=2, machine=8, entry=0x1234, phoff=52, shoff=52 + 72,
+            phentsize=36, phnum=2, shentsize=48, shnum=2, shstrndx=1,
+        ))
+        self.assertEqual(
+            [tuple(row.values()) for row in envelope["phdrs"]],
+            [(1, 0x200, 0x100, 0x180, 4, 8, 5, 0x10, 0), (6, 0x204, 0x300, 0x380, 2, 3, 6, 0x20, 1)],
+        )
+        self.assertEqual(list(envelope["phdrs"][0]), [
+            "type", "off", "vaddr", "paddr", "filesz", "memsz", "flags", "align", "idx"])
+        self.assertEqual(list(envelope["shdrs"][0]), [
+            "name", "typ", "flags", "addr", "off", "size", "link", "info", "align", "entsz", "idx"])
+        self.assertEqual(
+            [tuple(row.values()) for row in envelope["shdrs"]],
+            [(1, 1, 3, 0x1000, 0x208, 4, 5, 6, 7, 8, 0), (0, 3, 0, 0, 0x20C, 3, 0, 0, 1, 0, 1)],
+        )
+
+    def test_undersized_entries_and_unreachable_tables_are_value_errors(self) -> None:
+        """Hostile entry sizes and table offsets must surface as ValueError, never
+        as a struct error or an out-of-bounds read."""
+        phdr = (1, 0, 0, 0, 0, 0, 5, 4)
+        for entsize in (0, 31):
+            with self.subTest(phentsize=entsize), self.assertRaisesRegex(
+                ValueError, "program-header entry is too small"
+            ):
+                validate_elf32_envelope(
+                    bytes(self._with_entsize(envelope_blob([phdr]), 42, entsize)), "p")
+        shdr = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        for entsize in (39,):
+            with self.subTest(shentsize=entsize), self.assertRaisesRegex(
+                ValueError, "section-header entry is too small"
+            ):
+                validate_elf32_envelope(
+                    bytes(self._with_entsize(envelope_blob([], [shdr]), 46, entsize)), "s")
+        blob = envelope_blob([], [shdr])
+        struct.pack_into("<I", blob, 32, len(blob) - 39)
+        with self.assertRaisesRegex(ValueError, "section-header table"):
+            validate_elf32_envelope(bytes(blob), "short table")
+        blob = envelope_blob([], [shdr, shdr], shstrndx=2)
+        with self.assertRaisesRegex(ValueError, "section-string-table index"):
+            validate_elf32_envelope(bytes(blob), "index == shnum")
+
+    @staticmethod
+    def _with_entsize(blob, offset, value):
+        blob = bytearray(blob)
+        struct.pack_into("<H", blob, offset, value)
+        return blob
+
+    def test_loaded_sections_never_tolerate_missing_bytes(self) -> None:
+        """A relocation, allocated or section-string section the loader reads must
+        stay refused when its bytes are missing, whatever its size."""
+        for label, typ, flags in (
+            ("SHT_RELA", 4, 0), ("SHT_REL", 9, 0), ("PSP type A", 0x700000A0, 0),
+            ("PSP type B", 0x700000A1, 0), ("allocated", 1, 2),
+        ):
+            for size, message in ((0x1000, "section 0 out of range"), (0, "section 0 offset is outside")):
+                blob, _ = elf32_with_shdrs(sec_type=typ, sec_flags=flags, sec_off=0x100000, sec_size=size)
+                with self.subTest(label, size=size), self.assertRaisesRegex(ValueError, message):
+                    validate_elf32_envelope(bytes(blob), "loaded")
+        blob, shstr_off = elf32_with_shdrs()
+        struct.pack_into("<I", blob, shstr_off - 20, 0x100000)  # shstr sh_size
+        with self.assertRaisesRegex(ValueError, "section 1 out of range"):
+            validate_elf32_envelope(bytes(blob), "string table past EOF")
+
+    def test_unread_section_edges_are_read_empty_and_reported(self) -> None:
+        """An unread section is only emptied, and only when its bytes are missing:
+        one that ends exactly at the file end, or is NOBITS, stays as written."""
+        blob, _ = elf32_with_shdrs(sec_type=3, sec_off=0x100000, sec_size=1)
+        total = len(blob)
+        envelope = validate_elf32_envelope(bytes(blob), "starts past")
+        section = envelope["shdrs"][0]
+        self.assertEqual((section["off"], section["size"]), (total, 0))
+        self.assertEqual(len(envelope["findings"]), 1)
+        self.assertIn("ends past the end", envelope["findings"][0])
+
+        blob, _ = elf32_with_shdrs(sec_type=3, sec_off=0x100000, sec_size=0)
+        envelope = validate_elf32_envelope(bytes(blob), "empty past")
+        section = envelope["shdrs"][0]
+        self.assertEqual((section["off"], section["size"]), (total, 0))
+        self.assertEqual(len(envelope["findings"]), 1)
+        self.assertIn("starts past the end", envelope["findings"][0])
+
+        for typ, flags in ((3, 0), (4, 0), (1, 2)):
+            blob, _ = elf32_with_shdrs(sec_type=typ, sec_flags=flags, sec_off=total, sec_size=0)
+            envelope = validate_elf32_envelope(bytes(blob), "empty at EOF")
+            self.assertEqual(envelope["findings"], [], (typ, flags))
+            self.assertEqual(envelope["shdrs"][0]["off"], total)
+
+        blob, _ = elf32_with_shdrs(sec_type=8, sec_flags=2, sec_off=0, sec_size=0x100000)
+        envelope = validate_elf32_envelope(bytes(blob), "nobits")
+        self.assertEqual(envelope["shdrs"][0]["size"], 0x100000)
+        self.assertEqual(envelope["findings"], [])
+
+    def test_unnamed_table_must_not_carry_name_offsets(self) -> None:
+        """With no section-string table (shstrndx 0) a nonzero sh_name points
+        nowhere, so the file is refused rather than read with a bogus name."""
+        blob, _ = elf32_with_shdrs(name_off=1)
+        struct.pack_into("<H", blob, 50, 0)
+        with self.assertRaisesRegex(ValueError, "unnamed section table"):
+            validate_elf32_envelope(bytes(blob), "unnamed")
+        blob, _ = elf32_with_shdrs(name_off=0)
+        struct.pack_into("<H", blob, 50, 0)
+        envelope = validate_elf32_envelope(bytes(blob), "unnamed zero")
+        self.assertEqual((envelope["shstrndx"], envelope["findings"]), (0, []))
+
+    def test_name_terminator_must_lie_inside_the_string_table(self) -> None:
+        """A name is terminated only by a NUL between its start and the table's
+        end: an earlier NUL, or a NUL in the bytes after the table, does not count."""
+        blob, shstr_off = elf32_with_shdrs()
+        blob[shstr_off:shstr_off + 2] = b"\0A"  # name 1 is "A", then the table ends
+        blob.extend(b"\0")                       # a NUL beyond the table
+        envelope = validate_elf32_envelope(bytes(blob), "unterminated")
+        self.assertEqual(envelope["shstrndx"], 0)
+        self.assertEqual(len(envelope["findings"]), 1)
+        self.assertIn("unterminated", envelope["findings"][0])
+
+    def test_image_extent_edges_and_reasons(self) -> None:
+        """The flat-image bound counts from the image base, an image may end exactly
+        at the top of the address space, and each bad input names its own reason."""
+        self.assertEqual(image_extent(0xFFFF0000, 0, 0x10000, "top"), (0xFFFF0000, 0x1_0000_0000))
+        self.assertEqual(image_extent(0, 0, 0x10000000, "at bound"), (0, 0x10000000))
+        with self.assertRaisesRegex(ValueError, "256 MiB"):
+            image_extent(0, 0x10000000, 1, "vaddr pushes past bound")
+        for args in ((0, -1, 5), (0, 0, -1)):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "negative address/size"):
+                image_extent(*args, "extent")
 
 
 if __name__ == "__main__":

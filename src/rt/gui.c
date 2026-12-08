@@ -177,6 +177,20 @@ static void sr_gui_boot_event(const char *format, ...) {
     nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
     va_end(args);
 }
+
+#if defined(SR_SDL3VK) || defined(_WIN32)
+/* Shared by startup and gui-present-selftest: assemble the status and write the real event
+ * before any overlay is created. The in-window notice uses the same returned fallback. */
+static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
+                                          bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
+    NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
+                                                 gpu_ge_started, vulkan_cpu);
+    path.missing_features = path.vulkan ? missing_features : 0u;
+    char line[512];
+    if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
+    return path;
+}
+#endif
 #endif /* SR_GUI_INPUT_PATH */
 
 #ifndef SR_GUI_PRESENT_SELFTEST
@@ -1569,6 +1583,14 @@ static void gui_ace_ui_done(int presented, int terminal) {
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("the renderer is terminal");
     } else if (asked && presented) {
+        if (sr_dialog_ui_msg_awaiting_draw()) {
+            /* present_common polls before drawing. Collect events that arrived while drawing
+             * too, then forget the queued dialogue input. SDL quit remains latched for gui_pump. */
+            (void)sdl3vk_poll();
+            Sdl3VkKeyEvent queued[32];
+            while (sdl3vk_take_key_events(queued, 32) == 32) { }
+            (void)sdl3vk_take_pad_pulses();
+        }
         gui_dialog_draw_result(asked, drawn);
         if (drawn) sr_dialog_ui_drawn(1);
     }
@@ -2012,13 +2034,9 @@ void gui_shutdown(void) {
  * path than the one asked for. */
 #if defined(SR_SDL3VK) || defined(_WIN32)
 static void gui_report_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
-                                   bool gpu_ge_started, bool vulkan_cpu) {
-    NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
-                                                 gpu_ge_started, vulkan_cpu);
-    char line[128];
-    if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) {
-        sr_gui_boot_event("%s", line);
-    }
+                                   bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
+    NkRenderPath path = gui_emit_render_path(vulkan_asked, vulkan_started, gpu_ge_asked,
+                                              gpu_ge_started, vulkan_cpu, missing_features);
     /* The same fact goes over the picture (#2151). On the Vulkan presenter the UI pass draws it:
      * the UI is made here, at start, unless an Ace run made it already, so no present pays for
      * it. A run that cannot make it says so; the boot event above still carries the fact. */
@@ -2167,7 +2185,9 @@ void gui_init(const char *title) {
                      * CPU, which the movie upscaler takes without them. */
                     if (!gpu_ge_started) sr_movie_set_tracking(0);
                     gui_report_render_path(true, true, gpu_ge_asked, gpu_ge_started,
-                                           sdl3vk_uses_cpu());
+                                           sdl3vk_uses_cpu(),
+                                           sdl3vk_missing_features(gpu_ge_asked,
+                                                                   ge_tnl_enabled() != 0));
                     /* Soft shadows (shadow=soft) are made only by the Vulkan GE renderer. */
                     if (!gpu_ge_started && g_ace_on && ace_effective()->shadow)
                         ace_feature_unavailable(ACE_FEATURE_SHADOW, ACE_SOFT_SHADOW_SOFTWARE);
@@ -2275,7 +2295,7 @@ void gui_init(const char *title) {
         IsWindowVisible(s_hwnd), s_hwnd,
         sr_gui_raise_gdi_window, "gdi");
     /* Here when SR_VIDEO=gdi asked for this window, or when Vulkan did not start. */
-    gui_report_render_path(vulkan_asked, false, gpu_ge_asked, false, false);
+    gui_report_render_path(vulkan_asked, false, gpu_ge_asked, false, false, 0u);
     /* This window has no in-game UI pass, so it cannot show the cheats marker (cheats.h). */
     sr_cheats_marker_unavailable("the GDI window has no in-game UI");
 #ifdef SR_SDL3VK
@@ -2559,6 +2579,19 @@ static int display_cpu_source_current(uint32_t fbaddr, int fmt, uint32_t stride)
     return sr_guest_span_readable_current(fbaddr, total_bytes);
 }
 
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+static void gui_renderer_lost_check(void);
+
+/* gui_present's end with the SDL3 presenter, after whichever present ran (the GPU's, the CPU's
+ * or none): Ace's pacing step, the render-fallback window, and the stop of a renderer that has
+ * turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
+static void gui_present_end(int accepted, int display_busy) {
+    gui_ace_presented(accepted, display_busy);
+    gui_render_fallback_presented(accepted);
+    gui_renderer_lost_check();
+}
+#endif
+
 #if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* The VBLANK after an in-between: its held frame goes to the screen. Nothing of the guest runs
  * and no capture can be armed here, and the VBLANK's timing is the host's present cost, like any
@@ -2577,6 +2610,7 @@ void gui_ace_vblank(uint32_t vcount) {
     int result = sdl3vk_present_held();
     sync_sdl_input();
     if (result == 0) gui_quit_request();
+    gui_renderer_lost_check();
     /* Shown, or not: a display too busy to take it leaves the frame owed, tried again at the
      * next VBLANK or shown by the next flip (ace.h); a failed present or a closed window gives it
      * up, and it is counted. */
@@ -2785,8 +2819,7 @@ pace:
     if (accepted && s_ace_ui_ready && !s_ace_first_frame_ns) s_ace_first_frame_ns = SDL_GetTicksNS();
 #endif
 #ifdef SR_SDL3VK
-    gui_ace_presented(accepted, gui_present_busy(gpu_action, cpu_result));
-    gui_render_fallback_presented(accepted);
+    gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));
 #endif
     if (accepted) {
         s_shown_fb.addr = fbaddr;
@@ -3304,6 +3337,7 @@ void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
     s_pause_open = 1;
+    sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     s_pause_resume = 0;
     s_pause_dirty = 1;
@@ -3416,6 +3450,7 @@ void gui_pause_leave(void) {
     nk_overlay_host_close(s_pause_host);
     gui_pause_free_canvas();
     s_pause_open = 0;
+    sdl3vk_set_play_paused(0);
     s_pause_resume = 0;
     s_buttons = sdl3vk_buttons();
     sdl3vk_analog(&s_lx, &s_ly);
@@ -3491,6 +3526,39 @@ static int gui_dialog_automation(void) {
     return 0;
 }
 
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+/* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost,
+ * or presenting could not be recovered) never shows another frame, so the game would go on
+ * running behind a frozen picture (#3741). The first present that finds it so makes it a named
+ * stop: one RENDERER_LOST line, the stop event the player names the run's end by
+ * (player_read_semantic_stop; written with no t_ns, the shape that reader accepts), and then the
+ * orderly quit that closing the window makes (gui_quit_request), so the guest's exit callback is
+ * still notified and the driver returns. The window closes, and the launcher shows the stop as
+ * its "Graphics device lost" card (player_app_set_game_stop_error). The runtime opens no box of
+ * its own: every message box opens through the player's host seam (player_host.c, #3533), and
+ * the lost device leaves the window nothing to draw one with. */
+#define GUI_RENDERER_LOST_BOUNDARY "graphics-device-lost"
+static int s_renderer_lost_stopped;
+
+static void gui_stop_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+static void gui_renderer_lost_check(void) {
+    if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
+    s_renderer_lost_stopped = 1;
+    fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more frames; "
+                    "the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_RENDERER_LOST_BOUNDARY);
+    gui_quit_request();
+}
+#endif
+
 #ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
  * in-game UI the dialogs are drawn by (made on the first dialog unless the run made it at
@@ -3521,8 +3589,8 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
  * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
- * anything is made, so their dialogs keep the answer given at once. A window that cannot make
- * the in-game UI says so once, and its dialogs keep that answer too. */
+ * anything is made, so their dialogs keep the answer given at once. Failure to make a wanted
+ * window UI reports a presenter failure for the dialog's fallback. */
 int gui_dialog_host(void) {
     if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
     if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
@@ -3531,9 +3599,9 @@ int gui_dialog_host(void) {
     char error[256] = "";
     if (!gui_dialog_ui_make(error, sizeof(error))) {
         s_dialog_ui_unavailable = 1;
-        fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
-                        "window: the in-game UI is unavailable (%s); each dialog is answered at "
-                        "once, as in a headless run\n", error[0] ? error : "unknown");
+        char reason[320];
+        snprintf(reason, sizeof(reason), "the in-game UI is unavailable (%s)", error[0] ? error : "unknown");
+        sr_dialog_ui_abandon(reason);
         return 0;
     }
     return 1;
@@ -4904,6 +4972,38 @@ void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
 static char s_fallback_events_path[1024];
 
+/* After selftest_render_fallback_rule has set the event file, exercise startup's actual
+ * record assembly and writer. Keeping the CPU fallback must not drop the feature list. */
+static void selftest_render_path_features(void) {
+    const uint32_t missing = (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY) |
+                             (1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS);
+    for (int cpu = 0; cpu < 2; ++cpu) {
+        FILE *f = fopen(s_fallback_events_path, "wb");
+        assert(f && fclose(f) == 0);
+        NkRenderPath sent = gui_emit_render_path(true, true, true, true, cpu != 0, missing);
+        NkRenderPath read = {0};
+        char line[512];
+        f = fopen(s_fallback_events_path, "rb");
+        assert(f && fgets(line, sizeof(line), f));
+        assert(fgetc(f) == EOF && fclose(f) == 0);
+        assert(sent.missing_features == missing);
+        assert(strstr(line, "missing_features=samplerAnisotropy,fragmentStoresAndAtomics"));
+        assert(nk_render_path_event_parse(line, &read) && read.missing_features == missing);
+        assert(read.fallback == (cpu ? NK_RENDER_FALLBACK_VULKAN_CPU : NK_RENDER_FALLBACK_NONE));
+    }
+    /* A failed Vulkan start must not publish the failed device's feature list on GDI. */
+    FILE *f = fopen(s_fallback_events_path, "wb");
+    assert(f && fclose(f) == 0);
+    NkRenderPath sent = gui_emit_render_path(true, false, true, false, true, missing);
+    char line[512];
+    f = fopen(s_fallback_events_path, "rb");
+    assert(f && fgets(line, sizeof(line), f));
+    assert(fgetc(f) == EOF && fclose(f) == 0);
+    assert(sent.fallback == NK_RENDER_FALLBACK_GDI_PRESENTER && sent.missing_features == 0u);
+    assert(strstr(line, "missing_features=") == NULL);
+    assert(remove(s_fallback_events_path) == 0);
+}
+
 static void fallback_reset(void) {
     FILE *f = fopen(s_fallback_events_path, "wb");
     assert(f);
@@ -5441,6 +5541,9 @@ static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
+int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
+int sdl3vk_poll(void) { return 1; }
+uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
 const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
 const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
@@ -5526,13 +5629,17 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_PADSCRIPT", NULL);
     selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
 
-    /* A window that cannot make the in-game UI answers at once from then on, and asks once. */
+    /* A window that cannot make the in-game UI reports a presenter failure once. Hidden and
+     * automated runs that deliberately skipped construction do not report this failure. */
     {
         const unsigned makes = s_stub_dialog_ui_makes;
+        assert(s_stub_dialog_draw_fails == 0u);
         s_stub_dialog_ui_ok = 0;
-        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u &&
+               s_stub_dialog_draw_fails == 1u);
         s_stub_dialog_ui_ok = 1;
-        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u &&
+               s_stub_dialog_draw_fails == 1u);
     }
     s_dialog_ui_unavailable = 0;
 
@@ -5607,6 +5714,83 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }
 
+#ifdef SR_SDL3VK
+/* Lines of path that are exactly line. */
+static int selftest_count_lines(const char *path, const char *line) {
+    char text[512];
+    int n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    while (fgets(text, sizeof(text), f)) {
+        if (strcmp(text, line) == 0) n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* #3741: a renderer that turns terminal (the graphics device was lost) is a named, visible
+ * stop, not a frozen picture over a game that keeps running. The first present that finds it
+ * writes the stop event the player names the run's end by, in the exact shape its reader takes
+ * (no t_ns), and makes the quit request a closed window makes, once. Both presents check: a
+ * flip's (gui_present_end, the end of every gui_present) and Ace's held frame (gui_ace_vblank).
+ * A failed present from a renderer that can still present is not a stop. */
+static void selftest_renderer_lost_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=graphics-device-lost\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.lost.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    /* A flip, the present every run makes: a failed one from a renderer that can go on (an
+     * out-of-date swapchain) is no stop; the same failed flip with the device lost is. */
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 0;
+    gui_present_end(0, 0);
+    assert(!gui_quit_requested());
+    assert(selftest_count_lines(path, stop) == 0);
+    s_stub_terminal = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    /* Once: a later present says nothing more. */
+    gui_present_end(0, 0);
+    gui_renderer_lost_check();
+    assert(selftest_count_lines(path, stop) == 1);
+
+    /* Ace's held frame at the VBLANK: the same rule. */
+    (void)remove(path);
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 0;
+    selftest_hold_frame(-1);
+    gui_ace_vblank(1u);
+    assert(!gui_quit_requested());
+    assert(selftest_count_lines(path, stop) == 0);
+    s_stub_terminal = 1;
+    selftest_hold_frame(-1);
+    gui_ace_vblank(1u);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    /* After the quit no held frame is presented, and nothing more is said. */
+    selftest_hold_frame(-2);
+    gui_ace_vblank(1u);
+    assert(selftest_count_lines(path, stop) == 1);
+
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_stub_terminal = 0;
+    s_quit_requested = 0;
+    s_stub_held_result = -2;
+    g_ace_on = 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -5652,10 +5836,12 @@ int main(int argc, char **argv) {
     selftest_display_busy_frames();
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
+    selftest_renderer_lost_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
+    selftest_render_path_features();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
 #endif

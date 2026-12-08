@@ -138,7 +138,7 @@ def validate_elf32_envelope(data: bytes, path: str = "<memory>") -> dict:
                         "it is read as empty"
                     )
                     sec_off, size = min(sec_off, total), 0
-            elif sec_off > total:
+            elif typ != 8 and sec_off > total:
                 if not unread:
                     raise ValueError(f"section {i} offset is outside the file")
                 findings.append(

@@ -192,9 +192,10 @@ PLAYER_NOT_CODES = {
     "READY", "ERROR", "GET", "POST",
     # environment variables without a project prefix
     "APPDATA", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
-    # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE as
-    # two adjacent literals, the marker it looks for in a package's executable
-    "FILE",
+    # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
+    # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
+    # executable
+    "FILE", "CHOICES",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",
@@ -463,6 +464,11 @@ class StopBoundaryTests(unittest.TestCase):
         names |= set(recorded)
         hle = hle_sources.text()
         names |= set(re.findall(r'#define HLE_LIBFONT_STARTUP_BOUNDARY\s+"([a-z0-9-]+)"', hle))
+        # The presenter names a lost graphics device (#3741).
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        lost = re.findall(r'#define GUI_RENDERER_LOST_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(lost), 1)
+        names |= set(lost)
         prefixes = set(re.findall(r'"(unsupported-import-)"', hle))
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))

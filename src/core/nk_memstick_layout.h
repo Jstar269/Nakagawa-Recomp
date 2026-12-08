@@ -14,6 +14,7 @@
  *     .nakagawa-migration/        the move's plan, progress log and one record per old folder
  *     Kept copies/                the losing copy of each collision
  *     .nakagawa-stick.lock        held while a game runs or the move runs (one at a time)
+ *     .nakagawa-stick.owner       the title of the game that holds the lock, for STICK_IN_USE
  *     .nakagawa-claims/           which stick paths each game used
  *     <DISC_ID>/, <title ID>/, X???#####/, unidentified/
  *                                 the per-game sticks of v0.0.1 to v0.0.3, left in place
@@ -65,7 +66,44 @@
  *   into place and syncs <saves>. The caller holds the stick lock, so there is one writer.
  *
  * The layout API names paths and reads and writes the record. The collision-copy API below
- * prepares one save folder for first migration. Neither API starts a game. */
+ * prepares one save folder for first migration. Neither API starts a game.
+ *
+ * The claims record, <saves>/.nakagawa-claims/<DISC_ID>.json, says which names one game used on
+ * the stick. The runtime writes it while the game runs (SR_SAVES_CLAIMS names the file); the
+ * ownership reader below reads it. Names only, never save contents:
+ *
+ *   {
+ *     "schema_version": 1,
+ *     "disc_id": "ULUS99999",
+ *     "game_names": ["ULUS99999", "NKSAVE"],
+ *     "paths": ["PSP/COMMON/NKSETTINGS.BIN"]
+ *   }
+ *
+ * - "disc_id" is the file's own name without ".json"; a record that names another is damaged.
+ * - "game_names" are the gameName strings of saves the game wrote: a savedata mode that writes,
+ *   and a write that succeeded. A name the game only read, listed or sized is never recorded,
+ *   so a game never owns another game's save by reading it (#3375 review finding 11).
+ * - "paths" are the files the game created on ms0: outside PSP/SAVEDATA, relative to the stick,
+ *   with '/'. Opening a file that already exists adds nothing.
+ * - Every name is 1 to NK_MEMSTICK_CLAIMS_*_MAX_BYTES of printable ASCII with no '/', '\' or ':',
+ *   a path's components are never empty, "." or "..", and each list is unique without ASCII case.
+ *   The record holds at most NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES game names and
+ *   NK_MEMSTICK_CLAIMS_MAX_PATHS paths, in at most NK_MEMSTICK_CLAIMS_MAX_BYTES bytes.
+ * - It follows the layout record's rules: a newer schema_version is SAVES_CLAIMS_NEWER, anything
+ *   else that is not a valid version-1 record is SAVES_CLAIMS_DAMAGED, and neither is ever
+ *   replaced. A write goes through a temporary sibling and a rename.
+ *
+ * The ownership reader says which units of a READY stick belong to which library game, by the
+ * approved rules (#2744) and no others: (a) the first move's plan copied the unit from the game's
+ * old folder, or a Bring In receipt of one of the game's old folders says Bring In put that
+ * PSP/SAVEDATA folder on the stick, (b) a PSP/SAVEDATA name begins with the game's disc ID,
+ * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record, or the
+ * unit holds a path that record lists, (d) a homebrew game's seed record lists the PSP/GAME
+ * folder.
+ *
+ * The Saves page works on a READY stick through this reader (player_state.h): Back up and
+ * Restore take a game's own and shared units, Remove deletes only its own, and every write holds
+ * the stick lock. */
 
 #ifndef NK_MEMSTICK_LAYOUT_H
 #define NK_MEMSTICK_LAYOUT_H
@@ -90,6 +128,7 @@ extern "C" {
 #define NK_MEMSTICK_MIGRATION_NAME ".nakagawa-migration"
 #define NK_MEMSTICK_KEPT_COPIES_NAME "Kept copies"
 #define NK_MEMSTICK_LOCK_NAME ".nakagawa-stick.lock"
+#define NK_MEMSTICK_OWNER_NAME ".nakagawa-stick.owner"
 #define NK_MEMSTICK_CLAIMS_NAME ".nakagawa-claims"
 
 /* The bounds a record is held to, far above any library's: a larger file, or one with more
@@ -129,7 +168,11 @@ typedef enum {
     NK_MEMSTICK_COLLISION_JOURNAL_MISSING,
     NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED,
     NK_MEMSTICK_COLLISION_IO,
-    NK_MEMSTICK_COLLISION_STICK_IN_USE
+    NK_MEMSTICK_COLLISION_STICK_IN_USE,
+    /* A path the operation would create or publish is longer than this system's file
+     * APIs accept (MAX_PATH on Windows without long paths) or than NK_MAX_PATH. It is
+     * found before anything is written. */
+    NK_MEMSTICK_COLLISION_PATH_TOO_LONG
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -267,7 +310,10 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 
 /* Acquire the stick lock, verify the selected offer, and apply it without
  * replacing any files. An immutable completion receipt identifies that legacy
- * version. A retry verifies any output before completing a confirmed intent. */
+ * version. A retry verifies any output before completing a confirmed intent.
+ * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
+ * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
+ * pass the platform limit; nothing is written. */
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
@@ -278,17 +324,103 @@ const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
  * Passing NULL asks to open or resume existing state without making a plan.
  * written_by is the player's version, as in nk_memstick_layout_init. It is used
  * only when this call writes the first layout record and may be NULL otherwise.
- * On success only the READY shared stick may be handed to a game. Nothing in the
- * player calls this yet: a launch still uses <saves>/<DISC_ID> (#2744). */
+ * On success only the READY shared stick may be handed to a game. A package
+ * launch with no SR_MEMSTICK calls this through nk_launch_start (#2744). */
 typedef enum {
     NK_MEMSTICK_SHARED_READY,
     NK_MEMSTICK_SHARED_NEEDS_PLAN,
-    NK_MEMSTICK_SHARED_REFUSED
+    NK_MEMSTICK_SHARED_REFUSED,
+    /* nk_memstick_open_shared only: the plan is frozen and groups remain to copy. */
+    NK_MEMSTICK_SHARED_MOVING
 } NkMemstickSharedResult;
 NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
                                                    const NkMemstickSavePlan *initial,
                                                    const char *written_by,
                                                    char *err, size_t err_size);
+/* The step-wise first move: nk_memstick_prepare_shared up to the frozen plan, without copying.
+ * MOVING then means the caller copies with nk_memstick_savedata_move_resume in bounded steps
+ * and calls nk_memstick_prepare_shared once the copy is complete, which verifies and promotes
+ * the stick. A stick already renamed into place is promoted here, so READY needs no copy. */
+NkMemstickSharedResult nk_memstick_open_shared(const char *saves_root,
+                                                const NkMemstickSavePlan *initial,
+                                                const char *written_by,
+                                                char *err, size_t err_size);
+/* How far the frozen first-move plan is: the groups (one unit name each, with its kept
+ * versions) committed by the progress log, and all of them. Reads only. COPIED on success. */
+NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_root,
+                                                             size_t *groups_done,
+                                                             size_t *groups_total);
+
+/* "Start without these saves" (#2744): record each named old folder of <saves> as
+ * left-by-choice, before the first move's plan is frozen, with the caller holding the stick
+ * lock. `reason` is the named code the move refused it with. Each slot's record,
+ * .nakagawa-migration/left-by-choice/<slot>.json, keeps the folder's fingerprint: its tree
+ * digest, or "unreadable" or "absent" when it has none. With no layout record a MOVING one is
+ * written, by `written_by`. The folders themselves are never changed.
+ *
+ * The stock planner (nk_memstick_plan_stock_legacy) leaves out a left-by-choice folder whose
+ * fingerprint still matches, so the next launch does not ask again, and plans one that
+ * changed, so it asks again if the folder still cannot move. A frozen plan's own rescans leave
+ * out every left-by-choice folder it does not list. Bring In offers such a folder's saves on a
+ * READY stick (nk_memstick_savedata_bring_in_offer), so the choice can be undone.
+ * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen, the stick is READY or a slot is
+ * not a folder name the record can hold. */
+NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
+                                                     const char *const *slots, size_t count,
+                                                     const char *reason, const char *written_by,
+                                                     char *err, size_t err_size);
+
+/* Set an unfinished first move aside, with the caller holding the stick lock. Before
+ * promotion (a MOVING record and no Memory Stick folder) everything the move wrote is a copy:
+ * the staged stick, its frozen plan and progress log (.nakagawa-migration/psp-savedata), and
+ * its Kept copies (Restore, Add a save and Bring In write there only on a READY stick). Each
+ * that exists is renamed, never deleted, into .nakagawa-migration/set-aside-<UTC stamp>[-n]/,
+ * whose name goes to `name` (when given). The layout record and the left-by-choice records
+ * stay, and the old folders are never touched, so the next plan starts from them as they are.
+ * OK with an empty name when there was nothing to set aside; NK_MEMSTICK_LAYOUT_INVALID once
+ * the stick is in place.
+ *
+ * The set-aside is one step that a stop cannot split: it first writes the folder's name to
+ * .nakagawa-migration/set-aside.pending, then renames, then removes that marker. While the
+ * marker is there, a call finishes that set-aside into the folder the marker names instead of
+ * starting another, and nk_memstick_open_shared and nk_memstick_prepare_shared finish it before
+ * anything else (#2744: a stop between the renames left a journal whose copies were gone, which
+ * every later start refused). A marker that names no set-aside folder is
+ * NK_MEMSTICK_LAYOUT_DAMAGED, named MIGRATION_JOURNAL_DAMAGED. */
+NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_root, char *name,
+                                                           size_t name_size, char *err,
+                                                           size_t err_size);
+
+/* True while a set-aside that was stopped part way has its marker (above). Reads only. */
+bool nk_memstick_savedata_move_set_aside_pending(const char *saves_root);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Test builds only: the next set-aside stops, as a process ended there would, once `renames`
+ * of its renames are done (3: after the last, before the marker is removed). -1 turns it off. */
+void nk_memstick_test_stop_set_aside_after(int renames);
+#endif
+
+/* The frozen first-move plan, and the same old folders scanned again now, as the copy's own
+ * check scans them: for naming the folders that changed or cannot be read since the plan was
+ * frozen. Reads only. COPIED with both plans filled (free each); otherwise neither is. */
+NkMemstickCollisionResult nk_memstick_savedata_move_rescan(const char *saves_root,
+                                                           NkMemstickSavePlan *frozen,
+                                                           NkMemstickSavePlan *now);
+
+/* A save the first move found in two old folders with different bytes: the copy of
+ * `stick_slot` is on the stick at `path`, and the copy of `kept_slot` is in
+ * Kept copies/<kept_slot>/<path>. */
+typedef struct {
+    char path[NK_MAX_PATH];        /* relative to the stick, with '/': "PSP/SAVEDATA/COMMON01" */
+    char stick_slot[NK_MAX_PATH];
+    char kept_slot[NK_MAX_PATH];
+} NkMemstickKeptCopy;
+
+/* Every such save of the first move, in plan order, from its frozen plan, which stays after
+ * promotion. Reads only. COPIED with *out (free it) and *count set, possibly to none;
+ * JOURNAL_MISSING when there was no first move. */
+NkMemstickCollisionResult nk_memstick_first_move_kept(const char *saves_root,
+                                                      NkMemstickKeptCopy **out, size_t *count);
 
 typedef enum {
     NK_MEMSTICK_STATE_MOVING = 0,
@@ -331,6 +463,7 @@ typedef struct {
     char migration[NK_MAX_PATH];
     char kept_copies[NK_MAX_PATH];
     char lock[NK_MAX_PATH];
+    char owner[NK_MAX_PATH];
     char claims[NK_MAX_PATH];
 } NkMemstickPaths;
 
@@ -396,6 +529,170 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
 NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
                                                 const NkMemstickLayout *layout,
                                                 char *err, size_t err_size);
+
+/* ---- The claims record (see the top of this file) ---- */
+
+#define NK_MEMSTICK_CLAIMS_SCHEMA_VERSION 1
+#define NK_MEMSTICK_CLAIMS_MAX_BYTES (2u * 1024u * 1024u)
+#define NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES 256u
+#define NK_MEMSTICK_CLAIMS_MAX_PATHS 1024u
+/* Bytes, the terminating NUL not counted: a game name and the disc ID, then a whole path. */
+#define NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES 63u
+#define NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES 512u
+
+typedef enum {
+    NK_MEMSTICK_CLAIMS_OK = 0,
+    /* SAVES_CLAIMS_ABSENT: there is no record; the game has not run on the shared stick. */
+    NK_MEMSTICK_CLAIMS_ABSENT,
+    /* SAVES_CLAIMS_NEWER: a later Nakagawa wrote the record. */
+    NK_MEMSTICK_CLAIMS_NEWER,
+    /* SAVES_CLAIMS_DAMAGED: read whole, but not a valid record for this file. */
+    NK_MEMSTICK_CLAIMS_DAMAGED,
+    /* SAVES_CLAIMS_IO: the record could not be read or written, or memory ran out. */
+    NK_MEMSTICK_CLAIMS_IO,
+    /* SAVES_CLAIMS_NAME_REFUSED: a name the record cannot hold. */
+    NK_MEMSTICK_CLAIMS_INVALID,
+    /* SAVES_CLAIMS_FULL: the list already holds as many entries as a record may. */
+    NK_MEMSTICK_CLAIMS_FULL
+} NkMemstickClaimsResult;
+
+/* One game's claims. The strings are owned by the record. */
+typedef struct {
+    char disc_id[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u];
+    char **game_names;
+    size_t game_name_count;
+    char **paths;
+    size_t path_count;
+} NkMemstickClaims;
+
+/* The named code of a result ("SAVES_CLAIMS_DAMAGED", ...), never NULL. */
+const char *nk_memstick_claims_result_code(NkMemstickClaimsResult result);
+/* Whether the record can hold `name` as a game name, a disc ID (also a file name every platform
+   can make) or a stick path. */
+bool nk_memstick_claims_game_name_valid(const char *name);
+bool nk_memstick_claims_disc_id_valid(const char *disc_id);
+bool nk_memstick_claims_path_valid(const char *path);
+/* The disc ID a record file is named for: `path`'s last component without ".json". False, with
+   out empty, when that is not a valid disc ID. */
+bool nk_memstick_claims_disc_id_of(const char *path,
+                                   char out[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u]);
+/* <saves_root>/.nakagawa-claims/<disc_id>.json. False, with out empty, when it does not fit or
+   disc_id is not valid. */
+bool nk_memstick_claims_file(const char *saves_root, const char *disc_id, char out[NK_MAX_PATH]);
+
+/* An empty record for disc_id. False, leaving *claims empty, for an invalid disc ID. */
+bool nk_memstick_claims_init(NkMemstickClaims *claims, const char *disc_id);
+/* Release the lists and clear *claims. NULL and a cleared record are left alone. */
+void nk_memstick_claims_free(NkMemstickClaims *claims);
+/* Add a game name or a path. OK sets *added: false when the list already has it (ASCII case
+   aside). INVALID for a name the record cannot hold (and a path under PSP/SAVEDATA), FULL at the
+   list's bound, IO when memory runs out. Only OK with *added true changes the record. */
+NkMemstickClaimsResult nk_memstick_claims_add_game_name(NkMemstickClaims *claims,
+                                                        const char *name, bool *added);
+NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, const char *path,
+                                                   bool *added);
+/* Parse a record's text into *out (left empty unless OK): NEWER for an integer schema_version
+   above this build's, DAMAGED for anything else that is not a valid version-1 record. */
+NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
+                                                NkMemstickClaims *out, char *err,
+                                                size_t err_size);
+/* The record's text, in a buffer the caller frees. INVALID for a record parse would refuse. */
+NkMemstickClaimsResult nk_memstick_claims_format(const NkMemstickClaims *claims, char **out_text,
+                                                 size_t *out_length);
+/* Read the record file `path`: ABSENT when there is none, DAMAGED when it is a folder, larger
+   than the bound, not a valid record, or names another disc ID than its file name; IO when it
+   cannot be read. *out is left empty unless OK. */
+NkMemstickClaimsResult nk_memstick_claims_read_file(const char *path, NkMemstickClaims *out,
+                                                    char *err, size_t err_size);
+/* Replace the record file `path` with *claims, whose disc ID must be the file's. The file on the
+   disk decides first: only a valid version-1 record or none is replaced, so NEWER and DAMAGED
+   leave it exactly as it was. The folder that holds it is made when its own parent exists. The
+   text goes to "<path>.tmp", is flushed and renamed over the record. IO puts the failing step's
+   error number in *os_error (EIO when the system gave none). */
+NkMemstickClaimsResult nk_memstick_claims_write_file(const char *path,
+                                                     const NkMemstickClaims *claims,
+                                                     int *os_error);
+
+/* ---- Ownership of a READY stick's units ---- */
+
+/* One library game. Every list may be empty. */
+typedef struct {
+    /* Its claims record, .nakagawa-claims/<claims_id>.json (rule c): the disc ID the launcher
+       names SR_SAVES_CLAIMS after. NULL or "" when it has none. */
+    const char *claims_id;
+    /* Its PSP disc ID (rule b), or NULL or "". */
+    const char *disc_id;
+    /* Its old per-game folders in <saves> (rule a): disc ID, title ID or homebrew key. */
+    const char *const *slots;
+    size_t slot_count;
+    /* The PSP/GAME folders its homebrew seed record lists (rule d), as
+       nk_pbp_homebrew_stick_owner verified them. */
+    const char *const *homebrew_folders;
+    size_t homebrew_folder_count;
+} NkMemstickOwnerGame;
+
+typedef enum {
+    NK_MEMSTICK_OWNER_OWN = 0,   /* only this game claims it */
+    NK_MEMSTICK_OWNER_SHARED,    /* this game and another library game claim it */
+    NK_MEMSTICK_OWNER_UNCLAIMED  /* no library game claims it */
+} NkMemstickOwnerClass;
+
+/* Which rules give a unit to the queried game. */
+#define NK_MEMSTICK_RULE_PLAN 1u        /* (a) */
+#define NK_MEMSTICK_RULE_DISC_PREFIX 2u /* (b) */
+#define NK_MEMSTICK_RULE_CLAIMS 4u      /* (c) */
+#define NK_MEMSTICK_RULE_HOMEBREW 8u    /* (d) */
+
+/* One unit, as the first move compares them: a PSP/SAVEDATA/<name> folder, a PSP/GAME/<folder>,
+   or any other single file. */
+typedef struct {
+    char path[NK_MAX_PATH]; /* relative to the stick, with '/', in the stick's own spelling */
+    NkMemstickUnitKind kind;
+    NkMemstickOwnerClass owner;
+    unsigned rules;         /* NK_MEMSTICK_RULE_* for the queried game; 0 when unclaimed */
+} NkMemstickOwnedUnit;
+
+typedef struct {
+    /* The queried game's units, own and shared, in stick order. */
+    NkMemstickOwnedUnit *units;
+    size_t unit_count;
+    /* The units no library game claims. */
+    NkMemstickOwnedUnit *unclaimed;
+    size_t unclaimed_count;
+    /* The game's names: its disc ID, then each game name its claims record lists, unique
+       without ASCII case. A save whose name begins with none of them is not this game's by
+       rule (b) or (c). */
+    char **names;
+    size_t name_count;
+} NkMemstickGameUnits;
+
+typedef enum {
+    NK_MEMSTICK_OWNERSHIP_OK = 0,
+    NK_MEMSTICK_OWNERSHIP_INVALID,            /* SAVES_OWNERSHIP_INVALID: the caller's input */
+    NK_MEMSTICK_OWNERSHIP_NOT_READY,          /* SAVES_STICK_NOT_READY: no READY layout and stick */
+    NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE,    /* MIGRATION_PLAN_UNREADABLE */
+    NK_MEMSTICK_OWNERSHIP_CLAIMS_NEWER,       /* SAVES_CLAIMS_NEWER */
+    NK_MEMSTICK_OWNERSHIP_CLAIMS_DAMAGED,     /* SAVES_CLAIMS_DAMAGED */
+    NK_MEMSTICK_OWNERSHIP_CLAIMS_UNREADABLE,  /* SAVES_CLAIMS_IO */
+    NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE,   /* SAVES_STICK_UNREADABLE */
+    NK_MEMSTICK_OWNERSHIP_IO                  /* SAVES_OWNERSHIP_IO: memory ran out */
+} NkMemstickOwnershipResult;
+
+/* The named code of a result, never NULL. */
+const char *nk_memstick_ownership_result_code(NkMemstickOwnershipResult result);
+
+/* Classify the units of the READY stick in saves_root for games[game] among the library's
+   `games`. Only reads. Anything that could hide an owner is a refusal, never "no owner": a claims
+   record of any library game that is newer, damaged or unreadable, a .nakagawa-claims that is
+   not a plain folder, a plan that is missing or unreadable, and a stick entry the walk cannot
+   read (a link, a name the first move refuses) each return their code, with `err` naming it and
+   the game's claims ID, and leave *out empty. Free a successful result before reusing it. */
+NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
+                                                      const NkMemstickOwnerGame *games,
+                                                      size_t game_count, size_t game,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size);
+void nk_memstick_game_units_free(NkMemstickGameUnits *units);
 
 #ifdef __cplusplus
 }

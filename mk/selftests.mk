@@ -720,7 +720,9 @@ native-core-tests: ge-patch-tess-selftest
 # through-mode sprite) through ge_run_list() with a GPU backend stand-in. The record's vertices,
 # projected by ge.c's own T&L, must equal every triangle the backend received, bit for bit; the
 # same lists with no consumer must submit the same bytes; and the SR_GESCENE dump written to
-# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. No game input.
+# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. It also holds the fixed-function
+# plan of the fragment colour stage (src/rt/gpu_fixed/ff_plan.c, #3494) to ge.c's arithmetic over
+# every input of each row of its feature map. No game input.
 GE_SCENE_SELFTEST := $(BUILD_DIR)/ge_scene_selftest$(EXE_EXT)
 GE_SCENE_SELFTEST_DIR := $(BUILD_DIR)/ge-scene-selftest
 
@@ -728,7 +730,7 @@ ge-scene-selftest: $(RT_GE_O)
 	"$(PYTHON)" -c "import pathlib, sys; d = pathlib.Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True); [p.unlink() for p in d.glob('gescene_f*.bin')]" "$(GE_SCENE_SELFTEST_DIR)"
 	$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $(GE_SCENE_SELFTEST) \
 		tests/native/ge_scene_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
-		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm
+		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c src/rt/gpu_fixed/ff_plan.c -lm
 	$(GE_SCENE_SELFTEST) "$(GE_SCENE_SELFTEST_DIR)"
 
 native-core-tests: ge-scene-selftest
@@ -962,14 +964,17 @@ hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
+	done; exit $$status
 
-hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
 		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -1020,13 +1025,13 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
-hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
+hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
 	"$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
 	$(CC) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
 		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -1059,14 +1064,14 @@ $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER)
 #   -Wno-missing-field-initializers: intr_conformance.h IcProbe rows omit the trailing skip field on purpose.
 #   -Wno-infinite-recursion: a generated guest loop in smoke_recomp_0.c ends in a dead tail call after an unconditional branch.
 #   -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign: FFmpeg n4.4 ATRAC3/ATRAC3+ subset sources in src/rt/atrac3p; import deltas are documented there.
-$(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
+$(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) -DSR_PSP_ORACLE_SMOKE \
 		-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers \
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
 		-I"$(PSP_ORACLE_SMOKE_DIR)" $(LDFLAGS) \
 		$(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o "$(PSP_ORACLE_SMOKE_EXE)" \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
@@ -1361,8 +1366,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # read back while draws that bind its image are queued), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
-# final layout transition), and the 4x snapshot points leg, whose destination snapshot copies the
-# layer tracks (#3552). Those legs also turn on the layer's shader-access heuristic, without which
+# final layout transition), the 4x snapshot points leg, whose destination snapshot copies the
+# layer tracks (#3552), and submit-batch at scale 1 and with the native twin at 4x (#3559): the
+# case that batches snapshot copies and counts their barriers, where the layer also judges the
+# passes that sample a finished target and the twin's depth readback.
+# Those legs also turn on the layer's shader-access heuristic, without which
 # newer layers do not check a draw's reads through its descriptors (the sampled targets here);
 # layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
 # without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
@@ -1495,6 +1503,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --case submit-batch
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
@@ -2457,6 +2467,12 @@ ge-replay: shader-verify $(RT_GE_O)
 # words), name the list as still stalled, log nothing from the stale words and write the frame
 # the live GE drew: twice in separate processes and once as the third pass of --repeat 3. The
 # same capture must then compare as NO_DIFFERENCE with its 4 draws.
+# Four edited copies of the stall and synthetic captures pin each part of the run records
+# (#3563), also with no Vulkan device: a run the scheduler stopped short of a later stall address
+# stops where it stopped and is named run-stopped-at-capture-end; a run that reached its END
+# stays off the stalled list; a run with nothing recorded that does not reach END fails as did
+# not terminate; and a run resumed inside a CALLed list returns through the call stack the
+# earlier run left, so a replay that started it afresh would stop at an empty-stack RET.
 # Exit 77 (no Vulkan device) is a SKIP, as for gpu-coherence-selftest (GE_FBD_SKIP_STATUS).
 GE_FBD_DIR = $(BUILD_DIR)/ge_first_bad_draw
 # The exit status of a skip: 77 run alone, which fails the target. gpu-coherence-selftest passes
@@ -2498,6 +2514,55 @@ ge-first-bad-draw-selftest: ge-replay
 	   ! grep -Eq '^GE_REPLAY_RUN list=0 .* end=0x00000000 commands=[1-9][0-9]*$$' $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the version 2 capture must replay to END" >&2; exit 1; fi; \
 	echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"
+	@# Run records (#3563): the header gives the GE state size and the list count; the 16-byte
+	@# records (stall, end, commands, flags) follow the list addresses.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<I', data, h + 2 * state + 4 * lists + 16, 0x08800048); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-end.ngef
+	@log=$(GE_FBD_DIR)/stall-end.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-end.ngef --runs --output $(GE_FBD_DIR)/stall-end.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800048 end=0x08800040 commands=2" $$log || \
+	   test "$$(grep -c '^GE_REPLAY_STALLED ' $$log)" -ne 1 || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 stall=0x08800048 reason=run-stopped-at-capture-end" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-end.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run stopped short of its later stall address must stop where the capture stopped and be named run-stopped-at-capture-end" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run stopped short of its stall address stops there and is named run-stopped-at-capture-end"
+	@log=$(GE_FBD_DIR)/synthetic-runs.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --runs --output $(GE_FBD_DIR)/synthetic-runs.ppm > $$log 2>&1 || result=$$?; \
+	commands=$$(sed -n 's/^GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=\([1-9][0-9]*\)$$/\1/p' $$log); \
+	if test $$result -ne 0 || test -z "$$commands"; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the synthetic capture must replay to END" >&2; exit 1; fi; \
+	"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:3]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<IIII', data, h + 2 * state + 4 * lists, 0, 0, int(sys.argv[3]), 2); output.write_bytes(data)" \
+		$(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-ended.ngef $$commands || exit 1; \
+	log=$(GE_FBD_DIR)/synthetic-ended.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic-ended.ngef --runs --output $(GE_FBD_DIR)/synthetic-ended.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=$$commands" $$log || \
+	   grep -q '^GE_REPLAY_STALLED' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run recorded as reaching its END must replay to END and stay off the stalled list" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run recorded as reaching its END ($$commands commands) is not named as stalled"
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<III', data, h + 2 * state + 4 * lists + 20, 0, 0, 1); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-unrecorded.ngef
+	@log=$(GE_FBD_DIR)/stall-unrecorded.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-unrecorded.ngef --runs --output $(GE_FBD_DIR)/stall-unrecorded.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 3 || ! grep -Fq "ge_replay: list 1 did not terminate" $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END must exit 3 as did not terminate" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END exits 3"
+	@# The stall capture with sprite 1 moved into a CALLed list at 0x08800100 (sprites 1-3, then
+	@# RET): run 0 stops after sprite 1 there, and run 1 resumes inside the CALLed list and returns
+	@# through the earlier run's stack to the second stall address, the word after the CALL.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state, page = struct.unpack_from('<III', data, 12); lists, zbuf, _, vram, pages = struct.unpack_from('<IIIII', data, 28); runs = h + 2 * state + 4 * lists; struct.pack_into('<I', data, runs - 4, 0x08800104); struct.pack_into('<8I', data, runs, 0x08800104, 0x08800104, 15, 2, 0x08800038, 0x08800038, 3, 3); at = runs + 16 * lists + zbuf + vram; at = next(at + i * (4 + page) for i in range(pages) if struct.unpack_from('<I', data, at + i * (4 + page))[0] == 0x08800000) + 4; sprite, = struct.unpack_from('<I', data, at + 0x34); struct.pack_into('<I', data, at + 0x34, 0x0A800100); struct.pack_into('<4I', data, at + 0x100, sprite, sprite, sprite, 0x0B000000); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-call.ngef
+	@log=$(GE_FBD_DIR)/stall-call.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-call.ngef --runs --output $(GE_FBD_DIR)/stall-call.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800104 end=0x08800104 commands=15" $$log || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800104 resume=1 stall=0x08800038 end=0x08800038 commands=3" $$log || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800104 addr=0x08800038 stall=0x08800038 reason=stall-address-not-moved" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-call.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run resumed inside a CALLed list must return through the earlier run's call stack" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run resumed inside a CALLed list returns through the earlier run's call stack"
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --first-bad-draw --mode $$mode \

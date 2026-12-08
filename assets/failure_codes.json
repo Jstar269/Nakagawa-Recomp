@@ -546,6 +546,12 @@
         "staging"
       ]
     },
+    "PREPARATION_BUSY": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
     "PREPARATION_CANCELLED": {
       "stage": "import",
       "in": [
@@ -966,6 +972,12 @@
         "report"
       ]
     },
+    "HOMEBREW_FOLDER_TAKEN": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "LAUNCH_DETAILS_UNAVAILABLE": {
       "stage": "run",
       "in": [
@@ -1003,6 +1015,36 @@
       ]
     },
     "MANIFEST_MISMATCH": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_COPY_INCOMPLETE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_DESTINATION_CONFLICT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_JOURNAL_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_SOURCE_CHANGING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_SOURCE_UNREADABLE": {
       "stage": "run",
       "in": [
         "player"
@@ -1105,7 +1147,31 @@
         "report"
       ]
     },
+    "SAVES_LAYOUT_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_MOVE_CANCELLED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_NOT_MOVED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "STAGED_EXECUTABLE_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "STICK_IN_USE": {
       "stage": "run",
       "in": [
         "player"
@@ -1768,6 +1834,9 @@
     "names": {
       "aot-return-target-mismatch": {
         "issue": 1034
+      },
+      "graphics-device-lost": {
+        "issue": 3741
       },
       "guest-deadlock": {
         "issue": 3382

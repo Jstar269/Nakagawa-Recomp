@@ -1835,6 +1835,63 @@ static int cap_test_init_failed(void) {
     return status;
 }
 
+/* The display may sleep while the game is paused, minimised or in the background, and is kept
+ * awake in play (#3750): SDL's own screen-saver state after each change and each event pump. The
+ * offscreen video driver, so the cell needs no display; a video subsystem already started keeps
+ * its driver. Returns 1 when every check holds. */
+static int sdl3vk_display_awake_selftest(void) {
+    int ok = 1;
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved[64];
+    (void)snprintf(saved, sizeof saved, "%s", driver ? driver : "");
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    const bool started = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved[0] ? saved : NULL);
+    if (!started) {
+        fprintf(stderr, "display_awake_selftest: SDL video unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
+    s_app_background = 0;
+#define AWAKE_CHECK(cond, what)                                                       \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "display_awake_selftest: %s\n", what);                    \
+            ok = 0;                                                                   \
+        }                                                                             \
+    } while (0)
+    /* In play the display is kept awake, even when the system's setting allowed sleep. */
+    (void)SDL_EnableScreenSaver();
+    int quit = 0;
+    poll_input(&quit);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "in play, the display may still sleep");
+    sdl3vk_set_play_paused(1);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "paused, the display is still kept awake");
+    poll_input(&quit);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "an event pump while paused kept the display awake");
+    sdl3vk_set_play_paused(0);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "back in play, the display may still sleep");
+    /* Minimised (sdl3vk_window_minimized, which a background event also sets): the next pump
+     * lets the display sleep, and the one after the restore keeps it awake again. The window
+     * is reported minimised through the selftest-build seam, since the host's own events (a
+     * foreground event on Windows among them) may clear the background flag at any pump. */
+#ifdef SR_VIDEOREC_SELFTEST
+    s_window_minimized_fault = 1;
+    poll_input(&quit);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "minimised, the display is still kept awake");
+    s_window_minimized_fault = 0;
+    poll_input(&quit);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "restored, the display may still sleep");
+#endif
+#undef AWAKE_CHECK
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
+    s_app_background = 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return ok;
+}
+
 /* Init unwind, repeated shutdown and re-init (#1377). A failure injected at each fallible step
  * of sdl3vk_init in turn must leave no Vulkan object, window or SDL subsystem alive and raise no
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
@@ -3483,6 +3540,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- the display may sleep unless the game is played (#3750); no Vulkan needed ---- */
+    if (!sdl3vk_display_awake_selftest()) {
+        fprintf(stderr, "gpu capture selftest: display awake selftest failed\n");
+        return 1;
+    }
+
     /* ---- validation-layer requirement ---------------------------------------------- */
     {
         /* Every installed layer is read, however many there are; a layer installed between the
@@ -4716,6 +4779,92 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "present fault SUBOPTIMAL capture: PPM bytes wrong\n"); ok = 0;
         }
         remove("selftest_subopt.ppm");
+
+        /* Test 1b: a swapchain the compositor rotates (Android's turned display). A suboptimal
+         * result at the extent the surface asks for keeps it; one at a changed extent replaces
+         * it; and a window size change SDL reported replaces it at the next present or overlay
+         * query. Desktop surfaces are not turned, so the flag is set here as create_swapchain
+         * sets it for a turned surface. */
+        {
+            const VkExtent2D made = s_swap_ext;
+            int clean = 1;
+            sc0 = sdl3vk_swapchain_generation();
+            s_swap_rotated_by_compositor = 1;
+            sdl3vk_present_fault_inject(VK_SUBOPTIMAL_KHR);
+            const int kept = sdl3vk_present_rgba(px);
+            sdl3vk_present_fault_clear();
+            if (kept != 1 || sdl3vk_swapchain_generation() != sc0 ||
+                s_swap_ext.width != made.width || s_swap_ext.height != made.height) {
+                fprintf(stderr, "rotated swapchain, suboptimal at its own extent: present=%d "
+                                "(want 1), rebuilt=%d (want 0)\n", kept,
+                        sdl3vk_swapchain_generation() != sc0);
+                ok = clean = 0;
+            }
+            s_swap_want_wider_fault = 1;   /* the surface now asks for another window size */
+            sdl3vk_present_fault_inject(VK_SUBOPTIMAL_KHR);
+            const int replaced = sdl3vk_present_rgba(px);
+            sdl3vk_present_fault_clear();
+            if (replaced != 1 || sdl3vk_swapchain_generation() <= sc0 ||
+                s_swap_ext.width != made.width || s_swap_ext.height != made.height) {
+                fprintf(stderr, "rotated swapchain, suboptimal at a changed extent: present=%d "
+                                "(want 1), rebuilt=%d (want 1)\n", replaced,
+                        sdl3vk_swapchain_generation() > sc0);
+                ok = clean = 0;
+            }
+            /* The same through the pause overlay's present. */
+            int ow = 0, oh = 0, orgba = 0;
+            uint32_t *opx = NULL;
+            if (clean && sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+                (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+                sc0 = sdl3vk_swapchain_generation();
+                s_swap_rotated_by_compositor = 1;
+                s_pstep_fault = PSTEP_PRESENT;
+                s_pstep_fault_result = VK_SUBOPTIMAL_KHR;
+                const int o_kept = sdl3vk_present_overlay(opx, ow * 4);
+                s_pstep_fault = PSTEP_NONE;
+                const int o_same = sdl3vk_swapchain_generation() == sc0;
+                s_swap_rotated_by_compositor = 1;
+                s_swap_want_wider_fault = 1;
+                s_pstep_fault = PSTEP_PRESENT;
+                s_pstep_fault_result = VK_SUBOPTIMAL_KHR;
+                const int o_new = sdl3vk_present_overlay(opx, ow * 4);
+                s_pstep_fault = PSTEP_NONE;
+                const int o_rebuilt = sdl3vk_swapchain_generation() > sc0;
+                if (o_kept != 1 || !o_same || o_new != 2 || !o_rebuilt) {
+                    fprintf(stderr, "rotated swapchain, suboptimal pause overlay: present=%d (want "
+                                    "1) rebuilt=%d (want 0); at a changed extent present=%d (want "
+                                    "2, the swapchain replaced) rebuilt=%d (want 1)\n",
+                            o_kept, !o_same, o_new, o_rebuilt);
+                    ok = 0;
+                }
+            }
+            free(opx);
+            sdl3vk_overlay_release();
+            /* A window size change SDL reported: rebuilt by the next present, and by an overlay
+             * query, and not while the app is in the background. */
+            sc0 = sdl3vk_swapchain_generation();
+            s_swapchain_resize_pending = 1;
+            const int resized = sdl3vk_present_rgba(px);
+            if (resized != 1 || sdl3vk_swapchain_generation() <= sc0 || s_swapchain_resize_pending) {
+                fprintf(stderr, "window size change: present=%d (want 1), rebuilt=%d (want 1), "
+                                "still pending=%d (want 0)\n", resized,
+                        sdl3vk_swapchain_generation() > sc0, s_swapchain_resize_pending);
+                ok = 0;
+            }
+            sc0 = sdl3vk_swapchain_generation();
+            s_swapchain_resize_pending = 1;
+            int qw = 0, qh = 0, qrgba = 0;
+            const int asked = sdl3vk_overlay_extent(&qw, &qh, &qrgba);
+            if (asked != 1 || sdl3vk_swapchain_generation() <= sc0 || s_swapchain_resize_pending) {
+                fprintf(stderr, "window size change: overlay query=%d (want 1), rebuilt=%d (want "
+                                "1), still pending=%d (want 0)\n", asked,
+                        sdl3vk_swapchain_generation() > sc0, s_swapchain_resize_pending);
+                ok = 0;
+            }
+            sdl3vk_overlay_release();
+            s_swapchain_resize_pending = 0;
+            s_swap_rotated_by_compositor = 0;
+        }
 
         /* Test 2: VK_ERROR_OUT_OF_DATE_KHR (enqueued present / stale swapchain) */
         sc0 = sdl3vk_swapchain_generation();

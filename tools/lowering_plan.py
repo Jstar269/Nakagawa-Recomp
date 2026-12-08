@@ -160,6 +160,17 @@ _STORES = {0x28: 1, 0x29: 2, 0x2B: 4}
 _BSHFL = {0x02: "wsbh", 0x03: "wsbw", 0x10: "seb", 0x14: "bitrev", 0x18: "seh"}
 
 
+#: The `cache` functions (the rt field) that tell the renderer the guest may have changed RAM it
+#: reads, and how much (#3754). The kernel's data-cache calls, which give the renderer the same
+#: notice (src/rt/hle_cache_dma.c), are loops of these, one per 64-byte line (uOFW
+#: src/kd/sysmem/start.S at f7b06231): 0x1A write-back (sceKernelDcacheWritebackRange), 0x19
+#: invalidate (sceKernelDcacheInvalidateRange) and 0x1B both (sceKernelDcacheWritebackInvalidateRange)
+#: name the line by address; 0x14 (sceKernelDcacheWritebackInvalidateAll) picks it by cache index,
+#: so all of RAM. 0x10, the tag read those calls also issue, writes nothing back. Every other
+#: function is in none of those calls and stays a no-op, as before, so its translation is unchanged.
+DCACHE_GPU_NOTICES = {0x19: "line", 0x1A: "line", 0x1B: "line", 0x14: "all"}
+
+
 def _sext16(w: int) -> int:
     return ((w & 0xFFFF) - 0x10000 if w & 0x8000 else w & 0xFFFF) & 0xFFFFFFFF
 
@@ -237,6 +248,9 @@ def decode_op(addr: int, w: int, *, stale_detect: bool = False) -> Op:
     if op == 0x38:
         return Op(addr, w, "sc", rt, (rs, rt), _sext16(w), width=4)
     if op == 0x2F:
+        notice = DCACHE_GPU_NOTICES.get(rt)                        # the op sits in the rt field
+        if notice:                                                 # aux: the detector's hook too
+            return Op(addr, w, f"dcache_{notice}", None, (rs,), _sext16(w), int(stale_detect))
         if stale_detect:                                           # the detector's cache hook
             return Op(addr, w, "cache_note", None, (rs,), _sext16(w))
         return Op(addr, w, "nop")
@@ -297,7 +311,8 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
     if not resumable and cg.guest_owns_entry_sp(elf, start, insns, labels, ranges):
         # Its exits leave $sp to the guest and the stack census leaves it unwrapped
         # (codegen.GUEST_SP_ENTRIES); the C backend owns that contract.
-        raise Unsupported("loads $sp, so its exits leave $sp to the guest (kept in C)")
+        raise Unsupported("loads $sp or writes it from registers, so its exits leave $sp to the "
+                          "guest (kept in C)")
     if cg.ENHANCEMENT_SITES and not insns.isdisjoint(cg.ENHANCEMENT_SITES):
         raise Unsupported("enhancement-package rewrite site")
     if cg.ENHANCEMENT_ACE_SITES and not insns.isdisjoint(cg.ENHANCEMENT_ACE_SITES):
@@ -421,8 +436,8 @@ def _transfer(cg, elf, ranges, addr, w, ds, dsw, known, resume_owners, labels, c
                 return Transfer(addr, w, "return", target_reg=31, slot_syscall=(dsw >> 6) & 0xFFFFF)
             return Transfer(addr, w, "return", target_reg=31, slot=_slot(cg, ds, dsw, options))
         if ds_syscall:
-            # Not reachable for import stubs (handled apart); a raw syscall, then a host return.
-            return Transfer(addr, w, "return", slot_syscall=(dsw >> 6) & 0xFFFFF)
+            return Transfer(addr, w, "tail-computed", target_reg=rs,
+                            slot_syscall=(dsw >> 6) & 0xFFFFF)
         return Transfer(addr, w, "tail-computed", target_reg=rs, slot=_slot(cg, ds, dsw, options))
     if op == 2:                                                    # j
         cg.ADDRESS_SPACE.check_jump(addr, w)

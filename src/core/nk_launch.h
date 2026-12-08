@@ -30,12 +30,12 @@ extern "C" {
  * NK_APP_USER_MODEL_ID is the Windows AppUserModelID; tools/stage_install.py writes it on
  * the shortcuts too, so a pinned shortcut groups with the running windows.
  * NK_APP_DESKTOP_ID is SDL's app identifier (the Wayland app ID and X11 class), the name
- * of the .desktop entry stage_install.py writes. The game window sets the same two from
- * src/rt/gpu_sdl3vk/sdl3vk.c, which does not include this header; the copies must stay
- * equal, and tools/test_stage_install.py checks that they do. */
-#define NK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define NK_APP_DESKTOP_ID "nakagawa-recomp"
-#define NK_APP_NAME "Nakagawa Recomp"
+ * of the .desktop entry stage_install.py writes. NK_APP_NAME is the display name.
+ * The three are defined in nk_platform.h ("The application's identity", #3395), the one
+ * place the launcher, the game window (src/rt/gpu_sdl3vk/sdl3vk.c, src/rt/recomp.h) and
+ * the Python tools read them from. A renamed build (APP_NAME and APP_ID in the Makefile
+ * or CMake) changes them there and nowhere else, so the launcher and the games it starts
+ * cannot disagree. */
 
 /* How the child scales game frames into its window (SR_PRESENT_SCALING, issue #1129). */
 enum {
@@ -182,12 +182,53 @@ typedef struct {
        was named. Empty only when the platform cannot resolve a per-user directory. */
     char user_data_root[NK_MAX_PATH];
     /* Memory Stick root handed to the runtime as SR_MEMSTICK. Resolved by
-       nk_launch_prepare_session to a directory that is known to be writable;
-       a caller with a user-configured save location may overwrite it with an
-       absolute path before nk_launch_start. Never empty after a successful
-       prepare: the runtime must not be told to write saves somewhere it
-       cannot. */
+       nk_launch_prepare_session to a directory that is known to be writable and that
+       nk_launch_memstick_root_verdict allows: an explicit SR_MEMSTICK, else for a package
+       launch the shared stick, <saves>/Memory Stick (#2744), which nk_launch_start makes ready
+       under the stick lock before it spawns (the game's own folder where the game cannot hold
+       that lock: shared_stick_deferred), else a developer root. nk_launch_start uses it as it
+       is, so a caller does not replace it. Never empty after a successful prepare: the runtime
+       must not be told to write saves somewhere it cannot. */
     char memstick_root[NK_MAX_PATH];
+    /* The shared stick's saves folder (NK_PATH_SAVES, resolved) when memstick_root is the
+       shared stick, "" otherwise: only then does nk_launch_start take the stick lock, run the
+       first move and set SR_SAVES_CLAIMS. */
+    char shared_stick_saves[NK_MAX_PATH];
+    /* A package launch on a platform where the game cannot keep the stick's lock once its
+       launcher ends (nk_platform_title_holds_launch_lock false: Android): the game keeps its
+       own save folder, as before the shared stick, with the named note SHARED_STICK_DEFERRED,
+       so no game ever runs on the shared stick unheld. */
+    bool shared_stick_deferred;
+    /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
+       nk_launch_wait_status or nk_launch_stop sees the child end, and dropped on every start
+       failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
+    NkFileLock shared_stick_lock;
+    /* The player's version, recorded as written_by when the first move writes the layout
+       record; "" records "unknown". */
+    char stick_written_by[64];
+    /* Called between the first move's groups with the groups done and their total, on the
+       thread that runs nk_launch_start; false cancels the move there (SAVES_MOVE_CANCELLED).
+       NULL runs the move to its end. The progress log commits each group whole, so a cancel
+       or a crash leaves no half-copied unit counted as moved, and the next start resumes. */
+    bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
+    void *stick_move_context;
+    /* "Start without these saves": old folders of <saves> the user chose to leave out, one
+       name per line, recorded as left-by-choice before the move is planned again. Only these
+       are left out; another folder that cannot move is still named and refused. */
+    char stick_leave_out[1024];
+    /* After a SAVES_NOT_MOVED refusal of folders that are unreadable or changing: their names,
+       one per line, for the card that offers to start without them; "" otherwise. Names only,
+       never a path. */
+    char stick_move_folders[1024];
+    /* This start set an unfinished first move aside and planned it again
+       (MIGRATION_RESTARTED): the old folders no longer matched its frozen plan, or the user
+       chose to start without folders that changed during its copy. At most once a start. */
+    bool stick_move_restarted;
+    /* When this start finished the first move: each save two old folders held with different
+       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder kept
+       in Kept copies>", as many as fit; stick_kept_count counts all of them. Names only. */
+    char stick_kept[2048];
+    size_t stick_kept_count;
     char title_id[64];
     char disc_id[NK_MAX_DISC_ID_LEN];
     /* PARAM.SFO TITLE of the selected disc; handed to the runtime as SR_GAME_TITLE for the caption
@@ -255,6 +296,10 @@ bool nk_launch_runtime_package_available(const char *root, const char *title_id)
  * an enhanced build. False when that id is not a valid variant name
  * (nk_title_manifest_enhancement_variant_valid), so no path is ever formed from it. */
 bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_size);
+
+/* Install a stock arm64 PC package for an existing library entry. */
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size);
 
 /* Validate the v1 package discovered for a concrete player library entry: the
  * authentic package, or the enhanced build game->enhancement_package_id names.
@@ -336,6 +381,42 @@ NkResult nk_launch_prepare_session(
     const char *repo_or_install_root
 );
 
+/* Where a Memory Stick root candidate came from. */
+typedef enum {
+    /* SR_MEMSTICK in the launcher's environment: a folder someone named. */
+    NK_MEMSTICK_ROOT_EXPLICIT = 0,
+    /* A folder inside Nakagawa's own folders: <data folder>/saves/<disc ID> (the per-user,
+       portable or --user-data-root data folder), a staged copy's memstick folder, or the
+       catalog's memory_stick_root under the install. */
+    NK_MEMSTICK_ROOT_DERIVED
+} NkMemstickRootOrigin;
+
+typedef enum {
+    NK_MEMSTICK_ROOT_ALLOWED = 0,
+    /* The top folder of a drive, share or mounted volume. */
+    NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT,
+    NK_MEMSTICK_ROOT_REFUSED_REMOVABLE,
+    NK_MEMSTICK_ROOT_REFUSED_REMOTE,
+    /* A CD or DVD drive, or a drive whose type the host could not tell. */
+    NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME,
+    /* No existing folder on the path could be resolved, so it could not be checked. */
+    NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED
+} NkMemstickRootVerdict;
+
+/* Whether nk_launch_prepare_session lets a Memory Stick root candidate be used, so the runtime
+ * never writes saves, its probe file, homebrew files or a game's own ms0: writes and deletes to
+ * a real card, a network share or the top of a drive (#3739). `kind` and `is_volume_root` are
+ * what nk_platform_volume_info says of the candidate (of its nearest existing folder when it
+ * does not exist yet: a folder still to be made is never a volume's top folder); `resolved` is
+ * false when nothing on its path could be resolved. A volume's top folder is refused whatever
+ * the origin. An explicit SR_MEMSTICK is also refused on a removable, network or other volume
+ * and when it cannot be resolved. A derived folder is allowed on any volume: it is a subfolder
+ * of the folder the user put Nakagawa or its data in (a portable copy on a USB stick keeps
+ * working), and the runtime's ms0: paths cannot leave it. On POSIX the kind is
+ * NK_VOLUME_NOT_CHECKED and only a volume's top folder is refused. */
+NkMemstickRootVerdict nk_launch_memstick_root_verdict(NkMemstickRootOrigin origin, bool resolved,
+                                                      NkVolumeKind kind, bool is_volume_root);
+
 /* Enhanced launches supply the same roots that were used to select the
  * declaration. Preparation copies these for the independent pre-spawn check. */
 NkResult nk_launch_prepare_session_with_declarations(
@@ -349,6 +430,23 @@ NkResult nk_launch_prepare_session_with_declarations(
  * package built before cheats existed, which nk_launch_start refuses to start with cheats on
  * instead of letting it ignore them silently. True when the file cannot be read. */
 bool nk_launch_runtime_reads_cheats(const char *executable_path);
+/* The same for the Cheats panel's saved choices: false for a package built before them, which
+ * nk_launch_start refuses to start with cheats on and choices saved for the title. */
+bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
+/* The cheat file a launch with cheats on reads for a title when the session names none:
+ * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
+ * and a database is there. The path of the title's own file is given when neither exists.
+ * False, with `out_path` empty, without a data directory or a PSP disc ID, or when the path
+ * does not fit. The Cheats panel lists this file. */
+bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
+                                 size_t out_size);
+/* Where the Cheats panel keeps a title's saved choices (src/core/nk_cheats.h):
+ * <user_data_root>/cheats/<DISC>.choices, with the disc ID as the package folders spell it
+ * (ULUS12345). A launch with cheats on names it in SR_CHEATS_CHOICES when it exists and the
+ * session names no cheat file of its own. False, with `out_path` empty, without a data
+ * directory or a PSP disc ID, or when the path does not fit. */
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
+                                  size_t out_size);
 
 /* Start the prepared session, launching the native runtime as a child process.
  * Immediately before spawn the session identity and the resolved executable
@@ -425,6 +523,12 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    boot event file with ".online-off" added, exported as SR_ADHOC_OFF_FILE. False, with out
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
+   (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
+void nk_launch_test_set_title_holds_lock(int holds);
+#endif
 
 #ifdef __cplusplus
 }

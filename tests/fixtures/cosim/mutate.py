@@ -281,8 +281,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "alter-link-value",
         "alter handback PC (link-register form)",
         [(
-            "                write_gpr(s, (uint32_t)transfer.link_register, pc + 8u);",
-            "                write_gpr(s, (uint32_t)transfer.link_register, pc + 4u);",
+            "                write_gpr(s, link_reg, pc + 8u);",
+            "                write_gpr(s, link_reg, pc + 4u);",
             1,
         )],
     ),
@@ -781,12 +781,20 @@ LLVM_MUTANTS: tuple[Mutant, ...] = (
             "            if t.link_reg is not None:\n"
             "                self.W(t.link_reg, link_value)\n"
             "            self.end()\n"
-            "            self.instruction(_require_delay_slot(t))\n",
+            "            if t.slot_syscall is not None:\n"
+            "                self.call(\"sr_raw_syscall\", self.s, self.c32(t.slot_syscall),\n"
+            "                          self.c32(t.addr + 4))\n"
+            "            else:\n"
+            "                self.instruction(_require_delay_slot(t))\n",
             "            self.begin(t.addr, t.word)\n"
             "            if t.link_reg is not None:\n"
             "                self.W(t.link_reg, link_value)\n"
             "            self.end()\n"
-            "            self.instruction(_require_delay_slot(t))\n"
+            "            if t.slot_syscall is not None:\n"
+            "                self.call(\"sr_raw_syscall\", self.s, self.c32(t.slot_syscall),\n"
+            "                          self.c32(t.addr + 4))\n"
+            "            else:\n"
+            "                self.instruction(_require_delay_slot(t))\n"
             "            latched = self.latched_target(t.target_reg)\n"
             "            self.code_pointer_check(latched, t.addr)\n",
             1,

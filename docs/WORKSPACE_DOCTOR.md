@@ -55,7 +55,8 @@ The doctor requires Windows 11 x64, PowerShell 7.6+ (`pwsh`), and CPython 3.15.x
 `mingw32-make`, `gcc`, and `g++`, records their first version line, and fails when they do not
 resolve from an MSYS2 UCRT64 path. It checks the SDL3 import library and discovers a usable Vulkan
 SDK using `-vulkan-sdk`, `VULKAN_SDK`, then the newest numerically named `C:\VulkanSDK\<version>`
-installation. SDK validity requires the headers and loader import library needed by the build,
+installation, then the MSYS2 UCRT64 Vulkan packages
+([the order](SETUP.md#supported-development-baseline)). SDK validity requires the headers and loader import library needed by the build,
 not just a directory name. `glslc` is not required when the checked-in shader source, embedding,
 and manifest hashes pass `shader_embed.py verify`; it is checked when that authoritative
 provenance gate reports that regeneration is required.
@@ -314,7 +315,7 @@ Tools write these fixed paths outside `BUILD_ROOT` and `LOG_DIR`:
 | `visual_regression_report.json` | `tools/ppmdiff.py` | Written to the working directory, where the hosted visual regression step reads it. Gitignored at the checkout root. |
 | `third_party/ghidra/projects` | `tools/ghidra_headless.py` | The local Ghidra project of a private title, inside the ignored `third_party/` tree; it never leaves the machine. |
 | `third_party/ghidra/exports` | `tools/ghidra_headless.py` | That project's exports, beside it. |
-| `%LOCALAPPDATA%\Nakagawa` | `tools/verify_installer.py` | The installer check plants marker files in the per-user data folders to prove an uninstall keeps them, and removes them and any folder it made. |
+| `%LOCALAPPDATA%` | `tools/verify_installer.py` | The installer check plants marker files in the build's per-user data folders under it (`Nakagawa` in a default build, the `APP_ID` in a renamed one, #3395) to prove an uninstall keeps them, and removes them and any folder it made. |
 
 The generators that `python tools/regen_all.py --list` names write tracked files across the
 tree by design: those files are their output, and the generated-file check proves them

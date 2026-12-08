@@ -687,9 +687,36 @@ download or resolution error from a repository (`Could not find` or `Could not r
 plugin not found), it runs the build again, three attempts in all, 30 and then 60 seconds apart,
 each retry with an empty Gradle user home. Any other failure ends the step at once, and every
 retry leaves a warning in the run summary (`GradleRetryHelperTests` in
-`tools/test_public_ci_wiring.py`). The plugins and libraries are trusted as the repositories
-serve them over HTTPS: the repository commits no Gradle dependency verification metadata, so the
-job caches no Gradle dependencies. No title is
+`tools/test_public_ci_wiring.py`).
+
+The plugins and libraries are trusted only as far as the SHA-256 sums committed in
+`android/gradle/verification-metadata.xml` (#3545). Gradle wrote that file with
+`--write-verification-metadata sha256` from the pinned build; it lists every artifact the build
+resolves, its POM and module files included (`verify-metadata` is on), with no
+`trusted-artifacts` rule. The job builds with `--dependency-verification strict`, and the step
+first checks that the file is there, since without it Gradle checks nothing. An artifact whose
+sum is missing or differs fails the build, whether it was downloaded or restored, and the helper
+does not retry that failure, which names no repository error. CI never writes the file. Because of that check, the job keeps Gradle's dependency store between runs (the
+downloaded plugins and libraries, `caches/modules-2`, never a build output):
+
+- Every run restores the store into the first attempt's Gradle user home. The key names the
+  runner's OS and architecture and the hashes of the verification metadata, the wrapper
+  properties, `android/gradle.properties` and every Gradle build script. A run that cannot
+  save may fall back to the newest entry of the same OS and architecture, and then downloads
+  only what that entry lacks.
+- Only a run of `main` on `main` saves it (`save_compiler_cache`, the decision the
+  [Windows compiler cache](#cost-and-caching-rules) uses), when its exact key was not the one
+  restored and the build succeeded on its first attempt: a retry runs in an empty Gradle user
+  home, and the restored one then holds the failed attempt's state. A saving run restores only
+  its exact key, so the store it saves holds what its own build used and nothing older. Gradle's
+  lock files and `gc.properties` are left out, as Gradle asks of a copied dependency cache.
+- Pull requests and merge groups restore it and never write it.
+
+A change to the Android dependencies (the Android Gradle plugin, a library, the Gradle version)
+regenerates the file in the same pull request
+([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#dependency-verification)), and the new key
+starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci_wiring.py` pins the
+strict mode, the key, the save rule and the file's form. No title is
 bundled and nothing runs: running needs a device or an emulator
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
 artifact `nakagawa-android-arm64-debug`, for installing on a phone
@@ -697,6 +724,23 @@ artifact `nakagawa-android-arm64-debug`, for installing on a phone
 jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
+
+The same job then compiles a real generated-C title for `aarch64-linux-android` (#3444, stage 1).
+It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
+showcase PRXs (`showcase.py build-prx`), and builds their packages with
+`showcase.py build --target android --prebuilt-prx-dir`, using the pinned NDK's
+`aarch64-linux-android29-clang` (the app's `minSdk`), the `libSDL3.so` from the APK it just built,
+and the SDL3 headers Gradle fetched. `python -m unittest tools.test_android_build.AndroidShowcaseBuildTests`
+then checks each package: its `lib<game>.so` is an AArch64 shared object with a `PT_LOAD`
+segment and one `PT_DYNAMIC` segment at its `.dynamic` section, exports
+`nk_android_title_main`, needs nothing outside `libSDL3`, `libvulkan`, `libm`, `liblog`,
+`libandroid`, `libc` and `libdl`, and finds every strong undefined dynamic symbol in `libSDL3.so` or
+in the NDK's API 29 stub of a library it needs; its `completion-manifest.json` lists the library and
+its image with their digests. Of the weak undefined symbols, only `memfd_create` may stay
+unresolved: the loader binds it to zero, and the NDK's own `libclang_rt.builtins` only tests its
+address, to tell an API 29 device from API 30. Any other unresolved weak symbol fails the check. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
+skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
+two synthetic fixtures, not a device result.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan; the hook runs Betterleaks in directory mode over the files it
@@ -795,7 +839,7 @@ fixture title configurations.
 Most Linux jobs run on Ubuntu 26.04. The `native_tools` job stays on Ubuntu 24.04 because its
 translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
 archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
-SDL3 from its pinned 3.4.20 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
+SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
@@ -814,11 +858,12 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
-Eight of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
-snapshot points leg, the dst-read and logic-op cells on the snapshot path with the native twin, and
-target-image-fail for #3783) run under the
+Ten of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
+snapshot points leg, submit-batch at scale 1 and with the native twin at 4x (#3559), the dst-read and logic-op
+cells on the snapshot path with the native twin, and target-image-fail for #3783) run under the
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
-this one fails without it.
+this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
+device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -970,7 +1015,7 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     `libubsan` runtimes, and the build and test tools.
   - Their dependencies come from the same frozen repository, and the image digest fixes what
     is preinstalled.
-  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.20
+  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.22
     that `native_tools` builds from source. This job tests the compiler, and `native_tools`
     keeps the SDL pin.
   - The container runs with `--init`. Without it, PID 1 in a container job is
@@ -1671,10 +1716,11 @@ workflow therefore starts the Windows runner only after the cheaper Linux classi
 and guest fixture jobs (the second builds the fixtures it downloads), cancels superseded PR runs (runs on
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
-ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, and the
-release prerequisites route's pinned archives, keyed by `assets/prereq_manifest.json` and each
-checked against its pinned size and SHA-256 before use), the only cache is the Windows compiler
-cache below. Build trees and generated
+ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, the
+[Android job's Gradle dependency store](#android-launcher-build), which is saved under the same
+main-only rule, and the release prerequisites route's pinned archives, keyed by
+`assets/prereq_manifest.json` and each checked against its pinned size and SHA-256 before use),
+the only cache is the Windows compiler cache below. Build trees and generated
 shader/code output are not cached across jobs or runs, so the repository's
 content-addressed invalidation and freshness checks remain the source of truth.
 No volatile dollar figure is part of the repository contract.

@@ -2665,6 +2665,39 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
     return 1;
 }
 
+/* A computed TAIL transfer onto the resume PC of a live linked call, with $sp back at that
+ * call's entry $sp, is that call's return, as a `jr $ra` there is: a swapcontext-style switch
+ * loads the other context's stack and ends in `jr $a1` to the word after the call that switched
+ * away from it. Dispatching the target as a TAIL step instead would run the enclosing caller's
+ * continuation a second time, nested inside the frames the guest left, and every later switch
+ * would nest again until a return met a dispatch-owned frame and stopped
+ * (AOT_RETURN_TARGET_MISMATCH). The return is captured on the innermost call, whose end check
+ * unwinds to the call it names (sr_aot_return_boundary_unwind_to), so the call checked here is
+ * the one that unwind resumes: the innermost live call with that resume PC, reached before any
+ * dispatch-owned call and inside the callback or interrupt floor. Its $sp must be exactly the
+ * call's entry $sp, which the unwind restores: a jump there with a callee's frame still below
+ * (a jump table that reaches the word after a recursive call) or from another stack is ordinary
+ * control flow and stays a TAIL step. Returns 1 when the transfer is captured. */
+int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target) {
+    SrAotReturnBoundary *top = sr_aot_return_boundary_top;
+    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||
+        top->state != s || !top->has_resume_pc || top->unwinding != 0u) {
+        return 0;
+    }
+    for (size_t index = sr_aot_return_boundary_depth; index > sr_aot_return_boundary_floor;
+         index--) {
+        const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
+        if (enclosing->state != s) return 0;
+        if (enclosing->resume_pc == target && enclosing->has_resume_pc) {
+            if (enclosing->call_sp != s->r[29]) return 0;
+            top->observed_target = UINT64_C(0x100000000) | target;
+            return 1;
+        }
+        if (enclosing->dispatch_owned) return 0;
+    }
+    return 0;
+}
+
 /* A guest `jr $ra` that returns past its own caller (#1034). Hand-written routines do
  * this: a branch-and-link into a block that restores the enclosing frame's $ra and $sp
  * and returns straight to that frame's caller, so the linked call never resumes. When
@@ -3210,6 +3243,9 @@ static int dispatch_try(CpuState *s, uint32_t target) {
 }
 
 void dispatch_tail_step(CpuState *s, uint32_t target) {
+    /* A computed transfer onto a live call's resume PC is that call's return: the drain ends
+     * and the call site's end check unwinds to it. */
+    if (sr_aot_return_boundary_capture_tail_return(s, target)) return;
     if (dispatch_try_with_boundary(s, target, NULL, SR_DRAIN_SEGMENT) < 0) {
         /* The COSIM guest lane refused an import under the step: the step returns to its
          * drain with the fatal flow pending. The refused body recorded no transfer, so the
@@ -3280,7 +3316,32 @@ int sr_guest_lane_refuse_import(CpuState *s, uint32_t nid) {
  * that a COSIM guest-lane refusal under the call returns 1, and the interpreter then returns
  * with the fatal flow pending instead of running on at resume_pc (#2196). 0 when the call
  * returned; any other failure ends the run, as dispatch_call does. */
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+    if (checked) {
+        /* The interpreter's invoker honours an unwind, so the call is checked as a generated
+         * site's is (dispatch_call_checked): a callee that returns past the interpreter's run,
+         * as a coroutine switch back to the context that resumed it does, unwinds to that
+         * return instead of stopping at this call, and the interpreter returns at once. */
+#ifdef SR_VERIFY
+        sr_verify_suppress_direct = 1;   /* sampled with its target where the callee is native */
+#endif
+        const int refused = sr_aot_return_boundary_begin(s, resume_pc, resume_pc - 8u, 1u);
+#ifdef SR_VERIFY
+        sr_verify_suppress_direct = 0;
+#endif
+        if (refused) return 1;
+        if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
+            if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
+                (void)sr_aot_return_boundary_end(s);
+                return 1;
+            }
+            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
+            fflush(stderr);
+            exit(1);
+        }
+        if (!sr_aot_return_boundary_end(s)) return 0;
+        return s->flow_kind == SR_FLOW_FATAL ? 1 : 2;
+    }
     if (dispatch_call_try(s, target, resume_pc) < 0) {
         if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) return 1;
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
@@ -3759,8 +3820,8 @@ void sr_begin_impl(CpuState *s, uint32_t pc, uint32_t op) {
 
 void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size) {
     if (!s_fp) return;
-    /* Not cleared here: an import stub's sr_end follows no sr_begin of its own and
-     * records the handler's register writes against the instruction begun last. */
+    /* Every emitted step -- import stubs included -- pairs sr_begin with sr_end,
+     * and sr_begin_impl resets s_trace_admitted on entry. */
     if (sr_trace_window_armed() && !s_trace_admitted) return;
     char line[4096];
     size_t n = 0;

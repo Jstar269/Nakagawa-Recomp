@@ -252,6 +252,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_OUTDATED_SCAN=<timeout ms>: until the scan for games an older Nakagawa built has
+       been applied, with none still running or asked for. The scan hashes the source tree
+       on a worker, so it takes as long as the machine does; a fixed wait raced it. */
+    if (strncmp(token, "WAIT_OUTDATED_SCAN=", 19) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 19, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN;
+        event->user.timestamp = timeout;
+        return 1;
+    }
     /* WAIT_MUSIC=<state>,<timeout ms>: until the launcher music is in that state
        (player_ui_music_state_name). */
     if (strncmp(token, "WAIT_MUSIC=", 11) == 0) {
@@ -674,7 +686,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                         SDL_Renderer *renderer, bool running,
                                         uint64_t render_elapsed_ns,
                                         uint64_t validation_calls,
-                                        const char *invalid_disc_message) {
+                                        const char *invalid_disc_message,
+                                        unsigned script_step) {
     const GameRecord *selected = NULL;
     NkRuntimePackageStatus package_status = NK_RUNTIME_PACKAGE_MISSING;
     if (app->selected_game_index >= 0 && app->selected_game_index < app->game_count) {
@@ -816,7 +829,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "rebuild_queue_paused=%d prompt_version=%s "
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
-           "music=%s game_music=%s inspect_layout=%d\n",
+           "music=%s game_music=%s inspect_layout=%d script_step=%u\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -904,7 +917,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                : strstr(app->drop_notice, "being set up") ? "busy" : "summary",
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_snd0_state_name(g_ui_test_next_ui),
-           app->dev_log.inspect_layout ? 1 : 0);
+           app->dev_log.inspect_layout ? 1 : 0, script_step);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions, and this is where
@@ -1427,6 +1440,10 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
     if (next_ui != NULL && t->mode) {
         puts("[PLAYER_UI_TEST] UI_NEXT_ACTIVE");
     }
+    if (t->mode) {
+        /* Whether the launcher lets the display sleep (#3750), as SDL holds it. */
+        printf("[PLAYER_UI_TEST] display_may_sleep=%d\n", SDL_ScreenSaverEnabled() ? 1 : 0);
+    }
     if (t->mode && getenv("NK_UI_TEST_REPORT_COMPATIBILITY") != NULL) {
         player_ui_nk_test_report_compatibility();
     }
@@ -1479,7 +1496,7 @@ void player_ui_test_end_first_frame(PlayerUiTest *t, const PlayerApp *app,
         player_ui_test_report_frame(
             0, app, renderer, true,
             SDL_GetTicksNS() - t->first_frame_started_ns, validations,
-            invalid_disc_message);
+            invalid_disc_message, t->script_step);
     }
 }
 
@@ -1621,6 +1638,31 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
             ui_test_block_script = true;
         }
     }
+    if (t->waiting_for_outdated_scan) {
+        const bool applied = app->outdated.scanned && !app->outdated.scan_running &&
+                             !app->outdated.scan_requested;
+        const unsigned long long elapsed_ms =
+            (unsigned long long)(ui_test_now - t->wait_started_ms);
+        if (applied) {
+            printf("[PLAYER_UI_TEST] wait_outdated_scan result=PASS outdated=%d prompt=%d "
+                   "frames=%d elapsed_ms=%llu\n",
+                   player_app_outdated_count(app),
+                   player_app_rebuild_prompt_visible(app) ? 1 : 0,
+                   t->frame - t->wait_started_frame, elapsed_ms);
+            t->waiting_for_outdated_scan = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_outdated_scan result=FAIL scanned=%d "
+                    "running=%d requested=%d frames=%d elapsed_ms=%llu\n",
+                    app->outdated.scanned ? 1 : 0, app->outdated.scan_running ? 1 : 0,
+                    app->outdated.scan_requested ? 1 : 0,
+                    t->frame - t->wait_started_frame, elapsed_ms);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
     if (t->waiting_for_report) {
         if ((t->wait_report_mask >> (unsigned)app->report.phase) & 1u) {
             printf("[PLAYER_UI_TEST] wait_report phase=%d result=PASS\n", (int)app->report.phase);
@@ -1674,6 +1716,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
     int next_event = player_ui_test_next_event(
         t->events, &t->event_cursor, &scripted_event);
     if (next_event > 0) {
+        t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
@@ -1732,6 +1775,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {
+            t->wait_started_ms = ui_test_now;
+            t->wait_started_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_outdated_scan = true;
+            printf("[PLAYER_UI_TEST] wait_outdated_scan started\n");
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MUSIC) {
             t->wait_music_state = (int)scripted_event.user.windowID;
@@ -1913,7 +1963,7 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
         player_ui_test_report_frame(t->frame, app, renderer,
                                    running && !app->should_quit,
                                    SDL_GetTicksNS() - t->frame_started_ns,
-                                   validations, invalid_disc_message);
+                                   validations, invalid_disc_message, t->script_step);
         if (!running || app->should_quit) {
             bool captured = t->screenshot_path &&
                 player_host_save_screenshot(renderer, t->screenshot_path);

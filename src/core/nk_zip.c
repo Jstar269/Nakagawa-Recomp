@@ -1689,4 +1689,136 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
     return NK_ZIP_OK;
 }
 
+/* One listed name and its kind, for nk_zip_write_paths' check that a chosen path is an ordinary
+   entry of its folder: a link or another entry the listing leaves out is never archived. */
+typedef struct {
+    const char *name;
+    bool found;
+    bool is_dir;
+} ZipPathLookup;
+
+static bool zip_path_lookup(const char *name, bool is_dir, void *ctx) {
+    ZipPathLookup *lookup = (ZipPathLookup *)ctx;
+    if (strcmp(name, lookup->name) != 0) return true;
+    lookup->found = true;
+    lookup->is_dir = is_dir;
+    return false;
+}
+
+/* The folder entries above `name` ("PSP/", "PSP/SAVEDATA/"), each once per archive. */
+static NkZipStatus zip_add_parents(NkZipWriter *w, const char *name, ZipListing *added,
+                                   size_t *entries, NkZipError *err) {
+    for (const char *slash = strchr(name, '/'); slash; slash = strchr(slash + 1, '/')) {
+        char parent[NK_ZIP_MAX_NAME_BYTES + 2];
+        size_t length = (size_t)(slash - name);
+        bool seen = false;
+        if (length + 1u >= sizeof(parent)) {
+            return zip_writer_fail(w, err, NK_ZIP_ERR_NAME_TOO_LONG, name, strlen(name));
+        }
+        memcpy(parent, name, length);
+        parent[length] = '\0';
+        for (size_t i = 0; i < added->count && !seen; ++i) seen = strcmp(added->items[i].name, parent) == 0;
+        if (seen) continue;
+        NkZipStatus status = nk_zip_writer_add_folder(w, parent, err);
+        if (status != NK_ZIP_OK) return status;
+        if (!zip_list_add(parent, true, added)) {
+            return zip_writer_fail(w, err, NK_ZIP_ERR_NO_MEMORY, parent, length);
+        }
+        ++*entries;
+    }
+    return NK_ZIP_OK;
+}
+
+static NkZipStatus zip_write_one_path(NkZipWriter *w, const char *folder, const char *name,
+                                      ZipListing *added, size_t *entries, uint64_t *bytes,
+                                      NkZipError *err) {
+    char host[NK_ZIP_MAX_NAME_BYTES + 4096];
+    char sep = nk_platform_path_separator();
+    bool is_folder = false;
+    size_t length = strlen(name);
+    unsigned depth = 1u;
+    NkZipStatus status = nk_zip_check_name(name, length, &is_folder);
+    if (status != NK_ZIP_OK) return zip_writer_fail(w, err, status, name, length);
+    if (is_folder) return zip_writer_fail(w, err, NK_ZIP_ERR_ARGUMENT, name, length);
+    int n = snprintf(host, sizeof(host), "%s%c%s", folder, sep, name);
+    if (n <= 0 || (size_t)n >= sizeof(host)) {
+        return zip_writer_fail(w, err, NK_ZIP_ERR_NAME_TOO_LONG, name, length);
+    }
+    for (size_t i = (size_t)n - length; host[i]; ++i) {
+        if (host[i] == '/') {
+            host[i] = sep;
+            ++depth;
+        }
+    }
+    /* The entry itself, as its folder lists it: a link, a junction or a cloud file kept off this
+       computer is left out by the listing, and so fails the archive like one inside a folder. */
+    {
+        char parent[NK_ZIP_MAX_NAME_BYTES + 4096];
+        const char *leaf = strrchr(name, '/');
+        size_t parent_length = (size_t)n - length + (leaf ? (size_t)(leaf - name) : 0u);
+        size_t skipped = 0u;
+        ZipPathLookup lookup = {leaf ? leaf + 1 : name, false, false};
+        memcpy(parent, host, parent_length);
+        parent[parent_length > 0u && !leaf ? parent_length - 1u : parent_length] = '\0';
+        if (!zip_list_folder(parent, zip_path_lookup, &lookup, &skipped)) {
+            return zip_writer_fail(w, err, NK_ZIP_ERR_IO, name, length);
+        }
+        if (!lookup.found) {
+            return zip_writer_fail(w, err, skipped > 0u ? NK_ZIP_ERR_LEFT_OUT : NK_ZIP_ERR_ARGUMENT,
+                                   name, length);
+        }
+        status = zip_add_parents(w, name, added, entries, err);
+        if (status != NK_ZIP_OK) return status;
+        if (!lookup.is_dir) {
+            uint64_t before = w->total;
+            status = nk_zip_writer_add_file(w, name, host, err);
+            if (status == NK_ZIP_OK) {
+                ++*entries;
+                *bytes += w->total - before;
+            }
+            return status;
+        }
+    }
+    status = nk_zip_writer_add_folder(w, name, err);
+    if (status != NK_ZIP_OK) return status;
+    ++*entries;
+    return zip_write_tree(w, host, name, depth + 1u, entries, bytes, err);
+}
+
+NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
+                               const char *zip_path, uint16_t dos_date, uint16_t dos_time,
+                               size_t *out_entries, uint64_t *out_bytes, NkZipError *err) {
+    NkZipWriter *w = NULL;
+    NkZipStatus status;
+    ZipListing added;
+    size_t entries = 0;
+    uint64_t bytes = 0;
+    if (out_entries) *out_entries = 0;
+    if (out_bytes) *out_bytes = 0;
+    if (!folder || !folder[0] || !zip_path || !zip_path[0] || (count && !paths) ||
+        count > NK_ZIP_MAX_ENTRIES) {
+        return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!paths[i] || !paths[i][0]) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    }
+    if (!nk_platform_dir_exists(folder)) return zip_fail(err, NK_ZIP_ERR_IO, NULL, 0);
+    status = nk_zip_writer_open(&w, zip_path, dos_date, dos_time, err);
+    if (status != NK_ZIP_OK) return status;
+    memset(&added, 0, sizeof(added));
+    for (size_t i = 0; i < count && status == NK_ZIP_OK; ++i) {
+        status = zip_write_one_path(w, folder, paths[i], &added, &entries, &bytes, err);
+    }
+    zip_listing_free(&added);
+    if (status != NK_ZIP_OK) {
+        nk_zip_writer_discard(w);
+        return status;
+    }
+    status = nk_zip_writer_finish(w, err);
+    if (status != NK_ZIP_OK) return status;
+    if (out_entries) *out_entries = entries;
+    if (out_bytes) *out_bytes = bytes;
+    return NK_ZIP_OK;
+}
+
 #endif /* NK_ZIP_NO_HOST_IO */

@@ -6238,6 +6238,224 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     return NK_RUNTIME_PACKAGE_OK;
 }
 
+/* Copy into a new, private staging tree. The package validator hashes the
+ * copied bytes, so a concurrent edit to the inbox cannot change what Play uses. */
+static bool package_import_copy(const char *from, const char *to, const char *relative) {
+    char source[NK_MAX_PATH * 2], destination[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    if (!package_direct_file(from, relative, source, sizeof(source)) ||
+        !package_join_path(destination, sizeof(destination), to, relative)) return false;
+    const char *slash = strrchr(relative, '/');
+    if (slash) {
+        char subdir[NK_MAX_PATH];
+        size_t length = (size_t)(slash - relative);
+        if (length >= sizeof(subdir)) return false;
+        memcpy(subdir, relative, length);
+        subdir[length] = '\0';
+        if (!package_join_path(parent, sizeof(parent), to, subdir) ||
+            !nk_platform_mkdir_p_private(parent)) return false;
+    } else {
+        snprintf(parent, sizeof(parent), "%s", to);
+    }
+    int64_t size = nk_platform_get_file_size(source);
+    if (size < 0) return false;
+    FILE *input = nk_platform_open_regular_file(source);
+    if (!input) return false;
+    FILE *output = nk_platform_fopen_private(destination, "wbx");
+    bool ok = output != NULL;
+    uint8_t buffer[32768];
+    while (ok && size > 0) {
+        size_t count = size < (int64_t)sizeof(buffer) ? (size_t)size : sizeof(buffer);
+        ok = !manifest_cancelled() && fread(buffer, 1, count, input) == count &&
+             fwrite(buffer, 1, count, output) == count;
+        size -= (int64_t)count;
+    }
+    if (ok) ok = fgetc(input) == EOF && !ferror(input) && nk_platform_sync_file(output);
+    if (output && fclose(output) != 0) ok = false;
+    fclose(input);
+    return ok && nk_platform_sync_dir(parent);
+}
+
+static bool package_import_artifacts(const char *source, const char *destination) {
+    char path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    if (!nk_platform_mkdir_p_private(destination) ||
+        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST) ||
+        !package_direct_file(destination, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
+        return false;
+    }
+    JsonNode *manifest = json_parse(text, length, error, sizeof(error));
+    free(text);
+    if (!manifest) return false;
+    const JsonNode *artifacts = obj_get(manifest, "artifacts");
+    bool ok = artifacts && artifacts->type == JSON_ARRAY && artifacts->u.arr.count != 0;
+    for (size_t i = 0; ok && i < artifacts->u.arr.count; i++) {
+        const char *relative = NULL;
+        ok = package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative) &&
+             package_import_copy(source, destination, relative);
+    }
+    json_free(manifest);
+    return ok && nk_platform_sync_dir(destination);
+}
+
+static bool package_import_is_arm64_library(const char *path) {
+    static const unsigned char magic[] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    const char *extension = strrchr(path, '.');
+    if (!extension || strcmp(extension, ".so") != 0) return false;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return false;
+    unsigned char header[64];
+    bool ok = fread(header, 1, sizeof(header), file) == sizeof(header) &&
+              memcmp(header, magic, sizeof(magic)) == 0 &&
+              header[16] == 3 && header[17] == 0 && /* ET_DYN */
+              header[18] == 183 && header[19] == 0; /* EM_AARCH64 */
+    fclose(file);
+    return ok;
+}
+
+/* Completion covers what was copied. The input identity also names the guest
+ * modules the runtime needs, so an omitted module must fail the import even
+ * when every listed completion artifact is intact. */
+static bool package_import_modules_match(const char *package, const char *identity_path,
+                                         char *reason, size_t reason_size) {
+    char error[128] = "";
+    char *text = NULL;
+    size_t length = 0;
+    if (!package_read_json(identity_path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error, sizeof(error))) return false;
+    JsonNode *identity = json_parse(text, length, error, sizeof(error));
+    free(text);
+    if (!identity) return false;
+    const JsonNode *modules = obj_get(identity, "modules");
+    bool ok = modules && modules->type == JSON_ARRAY;
+    for (size_t i = 0; ok && i < modules->u.arr.count; i++) {
+        const JsonNode *module = modules->u.arr.items[i];
+        const char *name = NULL, *expected = NULL;
+        char relative[NK_MAX_PATH], path[NK_MAX_PATH * 2], actual[65];
+        ok = package_string(obj_get(module, "name"), &name) &&
+             is_valid_relative_path(name, false) && !strchr(name, '/') &&
+             package_sha256(obj_get(module, "sha256"), &expected);
+        if (ok) {
+            int written = snprintf(relative, sizeof(relative), "modules/%s", name);
+            ok = written > 0 && (size_t)written < sizeof(relative) &&
+                 package_direct_file(package, relative, path, sizeof(path)) &&
+                 package_hash_file(path, actual) && strcmp(actual, expected) == 0;
+        }
+        if (!ok && reason && reason_size) snprintf(reason, reason_size,
+            "The packaged guest module is missing or differs from its input: modules/%.200s.",
+            name ? name : "(unknown)");
+    }
+    json_free(identity);
+    return ok;
+}
+
+static bool package_import_install_identity(const char *root, const char *disc,
+                                            const char *source, const char *target,
+                                            const char *parent) {
+    char identities[NK_MAX_PATH * 2];
+    if (!package_join_path(identities, sizeof(identities), root, "title-input-identities") ||
+        !nk_platform_mkdir_p_private(parent) || !package_path_is_within(root, parent))
+        return false;
+    int moved = nk_rename_noreplace_utf8(source, target);
+    if (moved < 0) return false;
+    if (moved > 0) {
+        /* Also handles retry after an interrupted import published the identity
+         * before its package. A differing record is never replaced. */
+        char existing[NK_MAX_PATH * 2], expected[65], actual[65];
+        if (!package_local_identity_file(root, disc, existing) ||
+            !package_hash_file(source, expected) || !package_hash_file(existing, actual) ||
+            strcmp(expected, actual) != 0) return false;
+    }
+    return nk_platform_sync_dir(parent) && nk_platform_sync_dir(identities) &&
+           nk_platform_sync_dir(root);
+}
+
+bool nk_title_manifest_import_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size
+) {
+    const char *failure = "The Android package inbox or library disc is unavailable.";
+    char disc[10], package_relative[32], identity_parent_relative[40], identity_relative[80];
+    char target[NK_MAX_PATH * 2], target_identity[NK_MAX_PATH * 2];
+    char packages[NK_MAX_PATH * 2], identity_parent[NK_MAX_PATH * 2];
+    char source[NK_MAX_PATH * 2], staging[NK_MAX_PATH] = "";
+    char staged_package[NK_MAX_PATH * 2], staged_identity[NK_MAX_PATH * 2];
+    uint8_t nonce[8];
+    char leaf[40];
+    bool created = false;
+    if (!inbox || !*inbox || !iso_path || !*iso_path ||
+        !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
+    snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
+    snprintf(identity_parent_relative, sizeof(identity_parent_relative), "title-input-identities/%s", disc);
+    snprintf(identity_relative, sizeof(identity_relative), "%s/title-input-identity.json",
+             identity_parent_relative);
+    if (!package_join_path(source, sizeof(source), inbox, package_relative) ||
+        !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
+        !package_path_is_within(inbox, source)) goto done;
+    failure = "The Android package cannot be imported over an existing library package.";
+    if (!package_join_path(target, sizeof(target), user_data_root, package_relative) ||
+        !nk_platform_path_missing(target)) goto done;
+    failure = "Could not create private staging for the Android package.";
+    if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
+    snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
+             (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
+             (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
+        !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
+    created = true;
+    failure = "Could not stage the inbox package and its title input identity.";
+    if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
+        !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
+        !package_import_artifacts(source, staged_package) ||
+        !package_import_copy(inbox, staging, identity_relative)) goto done;
+    if (is_experimental) {
+        char profile[48];
+        snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
+        failure = "Could not stage the existing library disc's experimental profile.";
+        if (!package_import_copy(user_data_root, staging, profile)) goto done;
+    }
+    NkRuntimePackageInfo info;
+    if (nk_title_manifest_validate_aot_package(
+            staging, disc, NULL, title_id, is_experimental, selected_executable,
+            disc_version, iso_path, player_abi_version, &info, reason, reason_size)
+        != NK_RUNTIME_PACKAGE_OK) {
+        failure = NULL; /* The normal validator supplied the exact reason. */
+        goto done;
+    }
+    failure = "The inbox package does not contain an arm64 Android shared library.";
+    if (!package_import_is_arm64_library(info.executable_path)) goto done;
+    if (reason && reason_size) reason[0] = '\0';
+    if (!package_import_modules_match(staged_package, staged_identity, reason, reason_size)) {
+        failure = reason && reason_size && reason[0] ? NULL
+            : "The imported title input identity could not be read to verify its guest modules.";
+        goto done;
+    }
+    failure = "The inbox identity could not be installed or conflicts with the library identity.";
+    if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
+        !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
+        !package_import_install_identity(user_data_root, disc, staged_identity,
+                                         target_identity, identity_parent)) goto done;
+    failure = "The verified Android package could not be installed without replacing a library package.";
+    if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
+        !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
+        !nk_platform_sync_dir(user_data_root) ||
+        nk_rename_noreplace_utf8(staged_package, target) != 0 ||
+        !nk_platform_sync_dir(packages)) goto done;
+    if (reason && reason_size) reason[0] = '\0';
+    if (!nk_platform_remove_tree(staging, NULL))
+        fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    return true;
+
+done:
+    if (created && !nk_platform_remove_tree(staging, NULL))
+        fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
+    return false;
+}
+
 /* -----------------------------------------------------------------------------
  * Package build identity: which Nakagawa built a package
  * -------------------------------------------------------------------------- */

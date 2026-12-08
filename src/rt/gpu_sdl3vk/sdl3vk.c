@@ -25,6 +25,7 @@
 #include "sdl3vk.h"
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
+#include "../../core/nk_shared_helpers.h"
 #include "../perf.h"
 #include "../fbcap_policy.h"
 #include "../fbcap.h"
@@ -91,6 +92,9 @@ static VkInstance       s_inst;
 static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
 static bool             s_cpu_device;
+static Sdl3VkFeatureSupport s_feature_support;
+static int              s_requested_af;
+static bool             s_interlock_asked;
 static VkDevice         s_dev;
 static uint32_t         s_qfam;
 static VkQueue          s_queue;
@@ -563,6 +567,57 @@ static int init_step_fails(void);
  * steps, as it was when the semaphores were per frame, so the init unwind reaches every one. */
 static int s_swapchain_in_init = 0;
 
+/* Set when the swapchain was made with a transform other than the surface's current one (the
+ * identity transform on a rotated surface): the compositor rotates its images. */
+static int s_swap_rotated_by_compositor = 0;
+
+/* Surface seam for the lifecycle selftest: the next look at the surface in
+ * swap_suboptimal_needs_rebuild finds it asking for a wider swapchain than the one made, as a
+ * window resized under a rotated swapchain does. One-shot; 0 in production. */
+static int s_swap_want_wider_fault = 0;
+
+/* Whether a suboptimal result asks for a rebuild. Android reports a swapchain whose transform
+ * differs from the display's as suboptimal on every frame; when the compositor rotates it by
+ * design, only a change of the window's own size needs a new swapchain, so a rebuild per frame
+ * is not made. Everywhere else a suboptimal result rebuilds. */
+static int swap_suboptimal_needs_rebuild(void) {
+    if (!s_swap_rotated_by_compositor) return 1;
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 1;
+    unsigned w = 0, h = 0;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    /* The extent create_swapchain would pick now, clamped as it clamps, against the clamped
+     * extent the swapchain has: a surface whose largest image is smaller than its current extent
+     * must not look changed on every frame. */
+    (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
+                             caps.currentExtent.width, caps.currentExtent.height,
+                             (unsigned)win_w, (unsigned)win_h,
+                             caps.minImageExtent.width, caps.minImageExtent.height,
+                             caps.maxImageExtent.width, caps.maxImageExtent.height, &w, &h);
+    if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; w += 1u; }
+    return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
+}
+
+/* Set (Android only) when SDL reports a new pixel size or display orientation for the window: the
+ * Android driver does not report a rotated or resized window as suboptimal or out of date on every
+ * device (the emulator never does), so the swapchain it made for the old size would go on showing
+ * the picture stretched into the new window. The next present or overlay query rebuilds it. */
+static int s_swapchain_resize_pending = 0;
+
+/* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
+ * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
+ * present replaces it); -1 when the rebuild made the renderer terminal. */
+static int create_swapchain(void);
+static int apply_pending_resize(void) {
+    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
+                                   s_app_background, s_surface_lost)) return 0;
+    s_swapchain_resize_pending = 0;
+    fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
+    if (!create_swapchain() && s_renderer_terminal) return -1;
+    return 0;
+}
+
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
  * one and destroyed once its images are no longer in use, and its present semaphores with it. */
 static int create_swapchain(void) {
@@ -584,16 +639,25 @@ static int create_swapchain(void) {
         return 0;
     }
 
+    /* The picture is drawn upright and letterboxed in the swapchain image, never pre-rotated, so
+     * the swapchain asks for the identity transform and the window's own orientation and the
+     * compositor rotates it to the display. Creating it with the surface's current transform (as
+     * a rotated Android window reports) left the image unrotated on a rotated display: the
+     * picture lay on its side and filled the whole screen. */
     VkExtent2D ext = caps.currentExtent;
-    if (ext.width == UINT32_MAX) {   /* surface lets us choose: use the window pixel size */
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(s_win, &w, &h);
-        ext.width  = (uint32_t)w;  ext.height = (uint32_t)h;
-    }
-    if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
-    if (ext.width  > caps.maxImageExtent.width)  ext.width  = caps.maxImageExtent.width;
-    if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
-    if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    const int cur_xform = (int)caps.currentTransform;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    unsigned xw = 0, xh = 0;
+    const int pre_xform = sdl3vk_swap_extent((int)caps.supportedTransforms, cur_xform,
+                                             ext.width, ext.height, (unsigned)win_w,
+                                             (unsigned)win_h, caps.minImageExtent.width,
+                                             caps.minImageExtent.height,
+                                             caps.maxImageExtent.width,
+                                             caps.maxImageExtent.height, &xw, &xh);
+    ext.width = xw;
+    ext.height = xh;
+    s_swap_rotated_by_compositor = pre_xform != cur_xform;
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
@@ -635,7 +699,7 @@ static int create_swapchain(void) {
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform     = caps.currentTransform;
+    sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     /* Game speed is paced by the scheduler's vblank clock (sched.c vblank_pace), not by
      * presentation. MAILBOX (no tearing, never blocks) avoids beating against the monitor
@@ -685,6 +749,20 @@ static int create_swapchain(void) {
         return 0;
     }
     s_swap = made;
+#if defined(__ANDROID__)
+    /* What the surface reported and what the swapchain was made with: the facts a rotated
+     * display turns on. Desktop output stays as it was unless the surface is turned. */
+    fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+            (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+            (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+            old ? ", replacing the previous one" : "");
+#else
+    if (cur_xform != 1 || pre_xform != cur_xform)
+        fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+                (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+                (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+                old ? ", replacing the previous one" : "");
+#endif
     if (sdl3vk_present_mode_log_due(&s_present_logged_mode, &s_present_logged_vsync,
                                     (int)sci.presentMode, vsync_on))
         fprintf(stderr, "%s\n", present_line);
@@ -928,6 +1006,64 @@ int sdl3vk_pick_present_mode(int vsync, const int *available, int count) {
     return fifo;
 }
 
+/* Guard the Vulkan surface transform bits sdl3vk_pick_swap_transform compares against. */
+typedef char sdl3vk_xform_identity_is_1[(int)VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR == 1 ? 1 : -1];
+typedef char sdl3vk_xform_rot90_is_2[(int)VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR == 2 ? 1 : -1];
+typedef char sdl3vk_xform_rot270_is_8[(int)VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR == 8 ? 1 : -1];
+typedef char sdl3vk_xform_mrot90_is_32[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR == 32 ? 1 : -1];
+typedef char sdl3vk_xform_mrot270_is_128[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR == 128 ? 1 : -1];
+
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h) {
+    const int identity = 1;
+    const int turned = 2 | 8 | 32 | 128;   /* the 90 and 270 degree transforms, mirrored or not */
+    unsigned w = cur_w, h = cur_h;
+    int pre = current;
+    if (supported & identity) {
+        pre = identity;
+        /* A turned surface may report its extent in the display's native orientation: the window's
+         * own orientation is the one the picture is drawn in. */
+        if ((current & turned) && cur_w != cur_h &&
+            (win_w == 0u || win_h == 0u || (cur_w > cur_h) != (win_w > win_h))) {
+            w = cur_h;
+            h = cur_w;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_swap_extent(int supported, int current, unsigned cur_w, unsigned cur_h,
+                       unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                       unsigned max_w, unsigned max_h, unsigned *out_w, unsigned *out_h) {
+    unsigned w = cur_w, h = cur_h;
+    const int pre = sdl3vk_pick_swap_transform(supported, current, cur_w, cur_h, win_w, win_h,
+                                               &w, &h);
+    if (cur_w == UINT32_MAX) {   /* the surface lets the swapchain choose: the window's pixel size */
+        w = win_w;
+        h = win_h;
+    }
+    if (w < min_w) w = min_w;
+    if (w > max_w) w = max_w;
+    if (h < min_h) h = min_h;
+    if (h > max_h) h = max_h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, unsigned want_h,
+                                    unsigned have_w, unsigned have_h) {
+    if (!rotated_by_compositor) return 1;
+    return want_w != have_w || want_h != have_h;
+}
+
+int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
+                              int surface_lost) {
+    return pending && have_swapchain && !in_background && !surface_lost;
+}
+
 /* Guard the Vulkan values sdl3vk_pick_surface_format compares against (passed as plain
  * ints, see sdl3vk.h): VK_SUCCESS, VK_INCOMPLETE, VK_FORMAT_B8G8R8A8_UNORM and
  * VK_FORMAT_R8G8B8A8_UNORM. */
@@ -1071,7 +1207,7 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props) return NULL;
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
-                          title ? title : "Nakagawa Recomp");
+                          title ? title : NK_APP_NAME);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
                           SDL_WINDOWPOS_CENTERED_DISPLAY(display));
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
@@ -1088,11 +1224,11 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
 
 /* The launcher's identity (#2006), so the game's window joins the launcher's taskbar group on
  * Windows and its application on Linux instead of showing as an unrelated program. These are
- * NK_APP_USER_MODEL_ID, NK_APP_DESKTOP_ID and NK_APP_NAME in src/core/nk_launch.h, which the
- * runtime does not include; tools/test_stage_install.py keeps the copies equal. */
-#define SDL3VK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define SDL3VK_APP_DESKTOP_ID "nakagawa-recomp"
-#define SDL3VK_APP_NAME "Nakagawa Recomp"
+ * the launcher's own values, from the one place both read (src/core/nk_platform.h, "The
+ * application's identity"), so a renamed build (#3395) cannot give the two different IDs. */
+#define SDL3VK_APP_USER_MODEL_ID NK_APP_USER_MODEL_ID
+#define SDL3VK_APP_DESKTOP_ID NK_APP_DESKTOP_ID
+#define SDL3VK_APP_NAME NK_APP_NAME
 
 /* Before SDL_Init and before the window exists: Windows reads the process's ID when the
  * window's taskbar button is made, and SDL reads its metadata at initialisation. A refusal
@@ -1111,6 +1247,9 @@ static void sdl3vk_set_app_identity(void) {
 int sdl3vk_init(const char *title) {
     s_init_steps = 0;
     s_init_found_device = 0;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     sdl3vk_set_app_identity();
     /* Android (#3220): Back is the game's pause, not the end of the run. Untrapped, a Back that
      * reaches SDL's onBackPressed lets the system finish TitleActivity, and the game ends
@@ -1184,7 +1323,7 @@ int sdl3vk_init(const char *title) {
     VkDebugUtilsMessengerCreateInfoEXT inst_mci = mci;
     inst_mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "psp_recomp";
+    ai.pApplicationName = NK_APP_VULKAN_NAME;
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pNext = s_validation_on ? &inst_mci : NULL;
@@ -1267,16 +1406,27 @@ int sdl3vk_init(const char *title) {
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
-        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS && nx)
-            xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+        int extensions_known = 0;
+        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS) {
+            if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+            else extensions_known = 1;
+        }
         int have = 0, have_interlock = 0;
-        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS)
+        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
+            extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
             }
+        }
         free(xs);
+        s_feature_support.extensions_known = extensions_known != 0;
+        s_feature_support.float_controls = have != 0;
+        s_feature_support.interlock = have_interlock != 0;
+        if (!extensions_known)
+            fprintf(stderr, "sdl3vk: optional device extensions could not be queried; "
+                            "missing extensions are unknown\n");
         /* The destination-read path (#2109, sdl3vk.h). A forced path the device lacks is refused
          * with its reason, and the snapshot runs. */
         s_dst_read = SDL3VK_DST_READ_SNAPSHOT;
@@ -1287,10 +1437,12 @@ int sdl3vk_init(const char *title) {
                             "default: the interlock where the device has it\n", dst_env);
             dst_want = -2;
         }
-        if (dst_want != SDL3VK_DST_READ_SNAPSHOT) {
+        s_interlock_asked = dst_want != SDL3VK_DST_READ_SNAPSHOT;
+        if (s_interlock_asked) {
             const char *why = NULL;
             if (!have_interlock) {
-                why = "no VK_EXT_fragment_shader_interlock";
+                why = extensions_known ? "no VK_EXT_fragment_shader_interlock"
+                                       : "device extensions could not be queried";
             } else {
                 VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT il = {
                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
@@ -1299,6 +1451,11 @@ int sdl3vk_init(const char *title) {
                 VkFormatProperties fp;
                 vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
                 vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+                /* Keep every queried prerequisite, not just the first log reason. */
+                s_feature_support.pixel_interlock = il.fragmentShaderPixelInterlock != VK_FALSE;
+                s_feature_support.fragment_stores_atomics = f2.features.fragmentStoresAndAtomics != VK_FALSE;
+                s_feature_support.rgba8_storage =
+                    (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
                 if (!il.fragmentShaderPixelInterlock) why = "no fragmentShaderPixelInterlock";
                 else if (!f2.features.fragmentStoresAndAtomics) why = "no fragmentStoresAndAtomics";
                 else if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
@@ -1318,6 +1475,7 @@ int sdl3vk_init(const char *title) {
                                                .pNext = &fc };
             vkGetPhysicalDeviceProperties2(s_pdev, &p2);
             s_denorm_preserve_f32 = fc.shaderDenormPreserveFloat32 == VK_TRUE;
+            s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
     const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
@@ -1339,8 +1497,11 @@ int sdl3vk_init(const char *title) {
     if (g_ace_on && ace_effective()->af > 0) {
         VkPhysicalDeviceFeatures have;
         VkPhysicalDeviceProperties pp;
+        s_requested_af = ace_effective()->af;
         vkGetPhysicalDeviceFeatures(s_pdev, &have);
         vkGetPhysicalDeviceProperties(s_pdev, &pp);
+        s_feature_support.sampler_anisotropy = have.samplerAnisotropy != VK_FALSE;
+        s_feature_support.max_sampler_anisotropy = pp.limits.maxSamplerAnisotropy;
         if (have.samplerAnisotropy && pp.limits.maxSamplerAnisotropy >= 2.0f) {
             int device_max = pp.limits.maxSamplerAnisotropy >= 16.0f ? 16
                            : pp.limits.maxSamplerAnisotropy >= 8.0f ? 8
@@ -1765,9 +1926,17 @@ static uint32_t gamepad_button(Uint8 button) {
 static uint64_t aim_clock_ns_default(void) { return SDL_GetTicksNS(); }
 /* Test seams: the clock, and the call that grabs or frees the pointer. */
 static uint64_t (*s_aim_clock_ns)(void) = aim_clock_ns_default;
+typedef struct AimRelativeCall { bool want, done; } AimRelativeCall;
+static void aim_relative_mode_on_this_stack(void *arg) {
+    AimRelativeCall *call = (AimRelativeCall *)arg;
+    call->done = SDL_SetWindowRelativeMouseMode(s_win, call->want);
+}
+/* Android grabs the pointer through Java: the thread stack, as in poll_input. */
 static bool aim_relative_mode_default(bool want) {
     if (!s_win || s_window_hidden) return false;   /* headless runs never grab the pointer */
-    return SDL_SetWindowRelativeMouseMode(s_win, want);
+    AimRelativeCall call = {want, false};
+    sr_coro_call_on_thread_stack(aim_relative_mode_on_this_stack, &call);
+    return call.done;
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
 static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
@@ -1934,6 +2103,15 @@ static void poll_input_on_this_stack(void *arg) {
             s_surface_proven = 1;
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+#if defined(__ANDROID__)
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (s_win && ev.window.windowID == SDL_GetWindowID(s_win)) s_swapchain_resize_pending = 1;
+            break;
+        case SDL_EVENT_DISPLAY_ORIENTATION:
+            if (s_win && ev.display.displayID == SDL_GetDisplayForWindow(s_win))
+                s_swapchain_resize_pending = 1;
+            break;
+#endif
         case SDL_EVENT_GAMEPAD_ADDED:
             if (!s_pad) s_pad = SDL_OpenGamepad(ev.gdevice.which);
             break;
@@ -2144,11 +2322,81 @@ static void poll_input_on_this_stack(void *arg) {
    accepts a JNI call only from the stack it registered for the thread, so a present or a
    controller read made from a guest coroutine pumps on the thread's own stack (sr_coro.h). On
    the desktop backends this is a plain call. */
+/* The display may sleep unless the game is being played (#3750). SDL keeps it awake from video
+ * start; a paused game (sdl3vk_set_play_paused) or a minimised or backgrounded window gives the
+ * system its screen saver and display sleep back, and play takes them again. Checked after every
+ * event pump, so a minimise or restore is seen at the next frame; SDL is told only of a change. */
+static int s_play_paused;
+static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
+
+/* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the setting goes
+ * through Java. */
+static void display_awake_on_this_stack(void *arg) {
+    int *awake = (int *)arg;
+    if (!(*awake ? SDL_DisableScreenSaver() : SDL_EnableScreenSaver())) *awake = -1;
+}
+
+static void display_awake_sync(void) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    const int awake = !s_play_paused && !sdl3vk_window_minimized();
+    if (awake == s_display_kept_awake) return;
+    int result = awake;
+    sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
+    /* SDL records the request even when the video driver cannot pass it on (it then says the
+     * operation is unsupported), so the request is what is remembered; the log says it once. */
+    s_display_kept_awake = awake;
+    static int reported;
+    if (result < 0 && !reported) {
+        reported = 1;
+        fprintf(stderr, "sdl3vk: the display's sleep setting could not be passed on: %s\n",
+                SDL_GetError());
+    }
+}
+
+void sdl3vk_set_play_paused(int paused) {
+    s_play_paused = paused != 0;
+    display_awake_sync();
+}
+
 static void poll_input(int *quit) {
     sr_coro_call_on_thread_stack(poll_input_on_this_stack, quit);
+    display_awake_sync();
 }
 
 bool sdl3vk_uses_cpu(void) { return s_dev && s_cpu_device; }
+
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked) {
+    uint32_t missing = 0u;
+    if (!support || !gpu_ge_asked) return 0u;
+    if (requested_af > 0) {
+        if (!support->sampler_anisotropy)
+            missing |= 1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY;
+        else if (support->max_sampler_anisotropy < (float)requested_af)
+            missing |= 1u << NK_RENDER_FEATURE_ANISOTROPY_LEVEL;
+    }
+    /* A failed query is unknown, and an absent extension leaves its feature bits unqueried. */
+    if (support->extensions_known) {
+        if (gpu_tnl_asked) {
+            if (!support->float_controls) missing |= 1u << NK_RENDER_FEATURE_FLOAT_CONTROLS;
+            else if (!support->denorm_preserve_f32) missing |= 1u << NK_RENDER_FEATURE_DENORM_PRESERVE_F32;
+        }
+        if (interlock_asked) {
+            if (!support->interlock) missing |= 1u << NK_RENDER_FEATURE_INTERLOCK;
+            else {
+                if (!support->pixel_interlock) missing |= 1u << NK_RENDER_FEATURE_PIXEL_INTERLOCK;
+                if (!support->fragment_stores_atomics) missing |= 1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS;
+                if (!support->rgba8_storage) missing |= 1u << NK_RENDER_FEATURE_RGBA8_STORAGE;
+            }
+        }
+    }
+    return missing;
+}
+
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked) {
+    return s_dev ? sdl3vk_missing_features_for(&s_feature_support, gpu_ge_asked, gpu_tnl_asked,
+                                               s_requested_af, s_interlock_asked) : 0u;
+}
 
 int sdl3vk_get_vk(Sdl3VkInfo *out) {
     if (!s_dev || !out) return 0;
@@ -2221,6 +2469,14 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
 
 int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
 
+/* Android shows and hides its system keyboard through Java, so the switch goes through the
+ * thread stack as event pumping does (poll_input). The keyboard and the system dialogs claim the
+ * text input from the guest's VBLANK, on a guest coroutine. */
+static void set_text_input_on_this_stack(void *arg) {
+    if (*(const int *)arg) SDL_StartTextInput(s_win);
+    else SDL_StopTextInput(s_win);
+}
+
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
 void sdl3vk_set_text_claim(int on) {
@@ -2233,10 +2489,8 @@ void sdl3vk_set_text_claim(int on) {
         /* A finger holding a button lets go: the game keeps none of it while the keyboard is
          * open, nor after, as with a key held then. */
         nk_touch_controls_init(&s_touch);
-        if (s_win) SDL_StartTextInput(s_win);
-    } else if (s_win) {
-        SDL_StopTextInput(s_win);
     }
+    if (s_win) sr_coro_call_on_thread_stack(set_text_input_on_this_stack, &on);
 }
 
 int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
@@ -3047,6 +3301,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing
      * failed (#360). */
+    if (apply_pending_resize() < 0) { why = "swapchain rebuild after a window size change failed"; goto fail; }
     if (s_app_background || s_surface_lost || !s_swap) {
         const int ready = surface_ready();
         if (ready < 0) { why = "the window's surface could not be replaced"; goto fail; }
@@ -3404,6 +3659,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
 
         case PRESENT_ENQUEUED_REBUILD:
             presented = 1;
+            if (!swap_suboptimal_needs_rebuild()) break;
             /* create_swapchain makes the renderer terminal itself whenever a failure loses the
              * swapchain. A window minimized to a 0x0 extent, or a surface query that failed,
              * keeps the old one, which the next acquire reports again and rebuilds then: this
@@ -3668,8 +3924,14 @@ int sdl3vk_set_fullscreen(int on) {
     return 1;
 }
 
-void sdl3vk_wait_events(uint32_t timeout_ms) {
+static void wait_events_on_this_stack(void *arg) {
+    uint32_t timeout_ms = *(const uint32_t *)arg;
     (void)SDL_WaitEventTimeout(NULL, timeout_ms > (uint32_t)INT32_MAX ? INT32_MAX : (Sint32)timeout_ms);
+}
+
+/* Waiting pumps the events, which reaches Java on Android (poll_input). */
+void sdl3vk_wait_events(uint32_t timeout_ms) {
+    sr_coro_call_on_thread_stack(wait_events_on_this_stack, &timeout_ms);
 }
 
 int sdl3vk_present_scaling(void) { return s_scaling; }
@@ -3705,6 +3967,7 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     /* A lost window surface is replaced first, as a game present does (#360). A replacement
      * that turns the renderer terminal is told to the pause caller, as a failed overlay present
      * is, so the pause ends instead of waiting on a window it can no longer draw. */
+    if (s_dev && !s_renderer_terminal) (void)apply_pending_resize();
     if (s_dev && !s_renderer_terminal && (s_app_background || s_surface_lost || !s_swap))
         (void)surface_ready();
     if (s_renderer_terminal) return -1;
@@ -3929,6 +4192,7 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     case PRESENT_ENQUEUED_REBUILD:
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
         if (!create_swapchain()) {
             /* The rebuild found the surface lost: it is replaced here (#360). */
             if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
@@ -3965,12 +4229,22 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
  * use this file's state directly, so they are included here rather than compiled separately. */
 #include "sdl3vk_selftest.inc"
 
+static void shutdown_on_this_stack(void *unused);
+
 /* Releases everything sdl3vk_init and the presenter created, in reverse creation order (each
  * child before its parent), and clears every handle and the renderer state. It is also
  * sdl3vk_init's unwind, so it acts only on what exists; a second call does nothing (#1377). Its
  * SDL_Init is undone with SDL_QuitSubSystem, not SDL_Quit, so the audio backend's subsystem
- * (audio_sdl3.c) stays up until that backend's own cleanup. */
+ * (audio_sdl3.c) stays up until that backend's own cleanup. Closing the window, the gamepad and
+ * the video subsystem reaches Java on Android, and a guest coroutine can end the run (a route
+ * stop, the pause menu's quit), so the teardown runs on the thread stack, as event pumping does
+ * (poll_input). */
 void sdl3vk_shutdown(void) {
+    sr_coro_call_on_thread_stack(shutdown_on_this_stack, NULL);
+}
+
+static void shutdown_on_this_stack(void *unused) {
+    (void)unused;
     if (s_present_busy_image || s_present_busy_slot) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown rather than waited for: %llu with "
                         "every swapchain image still held by the presentation engine, %llu with "
@@ -4051,6 +4325,9 @@ void sdl3vk_shutdown(void) {
     s_dev = VK_NULL_HANDLE;
     s_pdev = VK_NULL_HANDLE;
     s_cpu_device = false;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
     if (s_validation_msgr && s_validation_destroy) {
@@ -4075,8 +4352,12 @@ void sdl3vk_shutdown(void) {
     s_terminal_reported = 0;
     s_terminal_lines = 0;
     s_swap_extent_zero_fault = 0;
+    s_swap_want_wider_fault = 0;
     s_surface_lost = 0;
+    s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST
     s_window_minimized_fault = 0;

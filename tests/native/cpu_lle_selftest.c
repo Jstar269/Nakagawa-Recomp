@@ -2461,6 +2461,54 @@ static void test_generated_lle_syscall_break_fatal_flow(const char *self_path) {
     }
 }
 
+void f_08810d00(CpuState *s);
+void f_08810d20(CpuState *s);
+void f_08810d40(CpuState *s);
+
+static void test_generated_lle_access_and_delay(void) {
+    const uint32_t address = TEST_BASE + 0xF00u;
+    CpuState s;
+    for (unsigned skew = 0; skew < 2; skew++) {
+        fresh_state(&s);
+        sr_cpu_lle_set_enabled(1);
+        s.r[5] = address + 12u + skew;
+        s.r[6] = 7u;
+        s.r[8] = 0xcafeu;
+        s.r[31] = TEST_SPAN_END;
+        MEM_W32(address, 0x12345678u);
+        f_08810d00(&s);
+        if (skew == 0u) {
+            CHECK(s.r[8] == 0x12345678u,
+                  "generated negative-displacement lw got 0x%08x", s.r[8]);
+            CHECK(s.r[7] == address + 19u && s.flow_kind == SR_FLOW_NONE,
+                  "generated ordinary JR slot: a3=0x%08x flow=%u", s.r[7], s.flow_kind);
+        } else {
+            CHECK(s.r[8] == 0xcafeu && s.r[7] == 0u &&
+                  s.cop0[SR_CP0_EPC] == 0x08810D00u &&
+                  CAUSE_EXCCODE(s.cop0[SR_CP0_CAUSE]) == SR_EXC_ADEL &&
+                  s.cop0[SR_CP0_BADVADDR] == address + 1u,
+                  "generated negative-displacement lw traps before committing or running the slot");
+        }
+    }
+
+    static void (*const branches[])(CpuState *) = {f_08810d20, f_08810d40};
+    static const unsigned causes[] = {SR_EXC_SYS, SR_EXC_BP};
+    for (unsigned i = 0; i < sizeof causes / sizeof causes[0]; i++) {
+        fresh_state(&s);
+        sr_cpu_lle_set_enabled(1);
+        s.r[31] = TEST_SPAN_END;
+        branches[i](&s);
+        const uint32_t cause = s.cop0[SR_CP0_CAUSE];
+        CHECK(CAUSE_EXCCODE(cause) == causes[i] && (cause & SR_CAUSE_BD) != 0u &&
+              s.cop0[SR_CP0_EPC] == 0x08810D20u + i * 0x20u &&
+              s.flow_kind == SR_FLOW_EXCEPTION && s.flow_target == TEST_VECTOR,
+              "generated delay trap %u: cause=0x%08x EPC=0x%08x flow=%u/0x%08x",
+              causes[i], cause, s.cop0[SR_CP0_EPC], s.flow_kind, s.flow_target);
+    }
+
+    sr_cpu_lle_set_enabled(0);
+}
+
 static int run_selftest_child(const char *mode) {
     static const char generated_prefix[] =
         "--generated-fatal-dispatch-child:";
@@ -3376,6 +3424,7 @@ int main(int argc, char **argv) {
     test_dispatch_aot_exception_eret_resumes();
     test_dispatch_aot_fatal_flow_propagates();
     test_generated_lle_syscall_break_fatal_flow(argv[0]);
+    test_generated_lle_access_and_delay();
     test_public_dispatch_call_terminates_fatal_flow(argv[0]);
     test_interp_flow_trace();
     test_exception_entry_plain();

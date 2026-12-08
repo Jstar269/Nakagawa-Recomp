@@ -1201,6 +1201,8 @@ int sreg_find_path(const char *path);
 void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
 int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
+/* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
+void sr_saves_claims_game_name(const char *game_name);
 char *sreg_overlay_path(void);
 /* sreg_read_file's result. INVALID is a file that can never load (larger than the 1 MiB bound);
  * UNREADABLE is one that cannot be read now (it cannot be opened or read, or there is no memory to
@@ -1550,6 +1552,12 @@ void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
 void ge_finish_release_owner(uint32_t owner);
+/* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
+ * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
+ * Returns 1 when it ran and the run goes on, 0 after a stop. ge_signal_handler_running() is 1
+ * while one runs (on any thread: a handler that blocks lets others run). */
+int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
+int ge_signal_handler_running(void);
 int ge_finish_masked_pending(void);
 void ge_finish_deliver_masked(CpuState *s);
 void ge_finish_from_ge_interrupt(void);

@@ -513,7 +513,7 @@ FONTS FROM MY PSP opens **Settings > PSP fonts** and looks for a connected PSP t
 page), and Hide hides the card for that game for good (`settings.json` `"font_note_hidden"`). It never blocks PLAY,
 and Enhanced and Ace pages have no such card; then one action row on the column's left edge with every button 52 px (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, then SAVES (the
-[Saves](#saves-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
 when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
@@ -606,6 +606,26 @@ An interrupted copy can be confirmed again. Bring In leaves the older player's f
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
+On a ready shared stick the other actions work on the title's saves there, the units the
+ownership reader gives it (its own and the ones it shares with another game). Under the
+buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
+size and "shared with another game" when it is, then "and *n* more", and a `muted` line
+counts the saves that belong to no game in the library. BACK UP SAVES archives only the
+title's units, named as on the stick. RESTORE writes the backup's saves that are the
+title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+`Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
+another game uses them or they are shared. ADD A SAVE puts the save in the stick's
+`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+start with this game's ID, so it may be another game's save. Add it to the shared Memory
+Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
+or a shared one of that name is refused by name, and a save of the game's that it
+replaces goes to Kept copies. OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
+with saves deletes only the title's own units and says how many shared and unclaimed
+saves stayed. Each of these writes holds the stick lock and stops at once with
+`STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
+(`MOVING`), BACK UP SAVES and OPEN SAVE FOLDER use the old folder and the rest stop with
+`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
+
 ### Add to Steam (built)
 
 ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). It finds Steam and its accounts on
@@ -628,6 +648,26 @@ and collections stay), already there (nothing changed), Steam running (nothing c
 Add to Steam again; no restart follows), the list unreadable (left as it was), or no verified backup (nothing
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
+
+### Cheats (built)
+
+CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
+there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
+and a start would apply cheats. The eyebrow is CHEATS with an `accent_dark` diamond, then the game's name in `TITLE`
+and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
+database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
+instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
+what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
+cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
+Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
+refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PREVIOUS and NEXT, small buttons that change
+the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
+the cheat's name in `paper`, its state in `DATA` (On, Off, Cannot run, or On, cannot run; `warning` for the last
+two, so colour is not the only sign) and a small TURN ON or TURN OFF. A cheat that cannot run has its reason
+under its name in `BODY_S` `warning`, with the file's line, and its TURN ON is disabled; one that is on and cannot
+run keeps TURN OFF. At the 960 x 540 minimum window a page whose four rows all carry reasons is taller than the card,
+which then scrolls; the buttons and every row's switch stay on screen before any scroll. Back closes the card. Prompt
+bar: MOVE, SELECT, BACK.
 
 ### About (built)
 
