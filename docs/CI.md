@@ -815,8 +815,8 @@ run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
 Eight of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
-snapshot points leg, the dst-read and logic-op cells on the snapshot path with the native twin, and target-image-fail,
-#3783) run under the
+snapshot points leg, the dst-read and logic-op cells on the snapshot path with the native twin, and
+target-image-fail for #3783) run under the
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
 this one fails without it.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
