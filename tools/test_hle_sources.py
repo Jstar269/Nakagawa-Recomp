@@ -388,6 +388,7 @@ class NoOtherReaderTests(unittest.TestCase):
     #: Files that name a runtime HLE source as data, each with the reason.
     PATH_DATA = {
         "tools/hle_sources.py": "the list itself",
+        "tools/contrib_check.py": "a TREE_READER_TESTS key: the changed paths that select tools.test_hle_sources",
         "tools/hle_move_proof.py": "the base revision's HLE file names, for git show",
         "tools/provenance_record_gap.py": "KNOWN_DISPOSITION_GAPS records hle_power.c by path (#359)",
         "tools/purity_gate.py": "allowlist entries keyed by the file that holds each literal",

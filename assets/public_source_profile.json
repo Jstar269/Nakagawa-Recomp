@@ -2179,6 +2179,7 @@
     "tools/test_tracediff_local_coverage.py",
     "tools/test_tree_lint.py",
     "tools/test_ttf2pgf.py",
+    "tools/test_two_step_sp_load.py",
     "tools/test_ui_font_assets.py",
     "tools/test_validate_assets.py",
     "tools/test_vblank_ledger.py",

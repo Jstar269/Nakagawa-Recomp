@@ -725,6 +725,23 @@ jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
 
+The same job then compiles a real generated-C title for `aarch64-linux-android` (#3444, stage 1).
+It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
+showcase PRXs (`showcase.py build-prx`), and builds their packages with
+`showcase.py build --target android --prebuilt-prx-dir`, using the pinned NDK's
+`aarch64-linux-android29-clang` (the app's `minSdk`), the `libSDL3.so` from the APK it just built,
+and the SDL3 headers Gradle fetched. `python -m unittest tools.test_android_build.AndroidShowcaseBuildTests`
+then checks each package: its `lib<game>.so` is an AArch64 shared object with a `PT_LOAD`
+segment and one `PT_DYNAMIC` segment at its `.dynamic` section, exports
+`nk_android_title_main`, needs nothing outside `libSDL3`, `libvulkan`, `libm`, `liblog`,
+`libandroid`, `libc` and `libdl`, and finds every strong undefined dynamic symbol in `libSDL3.so` or
+in the NDK's API 29 stub of a library it needs; its `completion-manifest.json` lists the library and
+its image with their digests. Of the weak undefined symbols, only `memfd_create` may stay
+unresolved: the loader binds it to zero, and the NDK's own `libclang_rt.builtins` only tests its
+address, to tell an API 29 device from API 30. Any other unresolved weak symbol fails the check. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
+skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
+two synthetic fixtures, not a device result.
+
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan; the hook runs Betterleaks in directory mode over the files it
 is given (every tracked file under `--all-files`, the staged files at the commit
@@ -822,7 +839,7 @@ fixture title configurations.
 Most Linux jobs run on Ubuntu 26.04. The `native_tools` job stays on Ubuntu 24.04 because its
 translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
 archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
-SDL3 from its pinned 3.4.20 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
+SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
@@ -993,7 +1010,7 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     `libubsan` runtimes, and the build and test tools.
   - Their dependencies come from the same frozen repository, and the image digest fixes what
     is preinstalled.
-  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.20
+  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.22
     that `native_tools` builds from source. This job tests the compiler, and `native_tools`
     keeps the SDL pin.
   - The container runs with `--init`. Without it, PID 1 in a container job is

@@ -302,7 +302,7 @@ def _parse_elf_maps(data: bytes) -> tuple[_GuestMap, int | None, int | None, dic
                         f"section header {i}: file range {sh_offset:#x}+{sh_size:#x} "
                         f"exceeds file size {len(data):#x}"
                     )
-            elif sh_offset > len(data):
+            elif sh_type != 8 and sh_offset > len(data):
                 raise ImportTableError(f"section header {i}: offset {sh_offset:#x} is outside the file")
             if sh_name >= len(strtab) and sh_size:
                 raise ImportTableError(f"section header {i}: name offset {sh_name:#x} outside shstrtab")
