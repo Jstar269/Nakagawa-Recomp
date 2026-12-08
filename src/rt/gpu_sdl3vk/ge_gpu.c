@@ -2730,9 +2730,9 @@ static int snap_rect_overlap(const SnapRect *a, const SnapRect *b) {
  * triangle, so inside [lo x s, hi x s] at render scale s. Device pixel d lies in guest pixel
  * floor(d / s). The bound takes both edges as covered and widens them by 1/16 of a device pixel
  * for the rasteriser's vertex snapping (4 sub-pixel bits at the least) and float rounding,
- * which never reaches a further pixel centre. No wider: a write-back writes this box, and a
- * pixel of margin past the draw would carry this image's copy of another target's pixels
- * (#3969). */
+ * which never reaches a further pixel centre. No wider: a target's drawn box is built from it
+ * (batch_drawn_rect), a write-back writes that box, and a pixel of margin past the draw would
+ * carry this image's copy of another target's pixels (#3969). */
 static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1) {
     const double s = (double)s_scale, eps = 1.0 / 16.0;
     /* Clamp in double before converting: a guard-band vertex may lie far outside int range. */
@@ -2753,9 +2753,12 @@ static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1)
     *g1 = x1;
 }
 
-/* Guest-pixel box holding every fragment of a batch (verts_span), clipped to the batch scissor
- * and the framebuffer. */
-static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
+/* Guest-pixel box holding every fragment of a batch, clipped to the batch scissor and the
+ * framebuffer. `exact`: the pixels the vertices' extent can cover (verts_span), the drawn box a
+ * write-back writes. Otherwise the extent widened by a pixel on each side, which the overlap tests
+ * between batches use: a batch that samples its own target meets the batch before it through
+ * that margin when their boxes only abut (dst-read-feedback). */
+static SnapRect verts_rect_box(const Batch *b, uint32_t first, uint32_t count, int exact) {
     SnapRect r = k_snap_rect_empty;
     if (!count) return r;
     const GpuVert *v = &s_vcpu[first];
@@ -2771,11 +2774,25 @@ static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
     if (sy0 < 0) sy0 = 0;
     if (sx1 > FB_W) sx1 = FB_W;
     if (sy1 > FB_H) sy1 = FB_H;
-    if (sx1 < sx0) sx1 = sx0;
-    if (sy1 < sy0) sy1 = sy0;
-    verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
-    verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
+    if (exact) {
+        if (sx1 < sx0) sx1 = sx0;
+        if (sy1 < sy0) sy1 = sy0;
+        verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
+        verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
+        return r;
+    }
+    /* Clamp in float before converting: a guard-band vertex may lie far outside int range. */
+    float fx0 = floorf(x0) - 1.0f, fy0 = floorf(y0) - 1.0f;
+    float fx1 = ceilf(x1) + 2.0f, fy1 = ceilf(y1) + 2.0f;
+    r.x0 = fx0 <= (float)sx0 ? sx0 : (fx0 >= (float)sx1 ? sx1 : (int)fx0);
+    r.y0 = fy0 <= (float)sy0 ? sy0 : (fy0 >= (float)sy1 ? sy1 : (int)fy0);
+    r.x1 = fx1 >= (float)sx1 ? sx1 : (fx1 <= (float)sx0 ? sx0 : (int)fx1);
+    r.y1 = fy1 >= (float)sy1 ? sy1 : (fy1 <= (float)sy0 ? sy0 : (int)fy1);
     return r;
+}
+
+static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
+    return verts_rect_box(b, first, count, 0);
 }
 
 /* A T&L batch's box: the union of its PRIMs' screen boxes (ge.c's clip-space bound, which
@@ -2815,6 +2832,19 @@ static SnapRect tnl_rect(const Batch *b, uint32_t first, uint32_t count) {
 
 static SnapRect batch_rect(const Batch *b) {
     return b->key.tnl ? tnl_rect(b, b->first, b->count) : verts_rect(b, b->first, b->count);
+}
+
+/* The drawn box the batches arr[i, j) add to their target (target_note_drawn): a through-mode
+ * batch's exact box (verts_rect_box); a T&L batch's tnl_rect, from ge.c's corner bound, which is
+ * wider than the draw (#3969). */
+static SnapRect batches_drawn_rect(const Batch *arr, uint32_t i, uint32_t j) {
+    SnapRect r = k_snap_rect_empty;
+    for (uint32_t k = i; k < j; k++) {
+        const Batch *b = &arr[k];
+        SnapRect box = b->key.tnl ? tnl_rect(b, b->first, b->count) : verts_rect_box(b, b->first, b->count, 1);
+        snap_rect_union(&r, &box);
+    }
+    return r;
 }
 
 /* The box the queued batches draw. A title reading its VRAM between draws asks once per vertex,
@@ -3614,7 +3644,8 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         const int tracked = s_snap_src == t && s_snap_tracked && s_snap_dirty_gen == t->render_gen;
         int ok = submit_range(t, arr, 0, n, 1);
-        target_note_drawn(t, drawn.x0, drawn.y0, drawn.x1, drawn.y1);
+        const SnapRect noted = batches_drawn_rect(arr, 0, n);
+        target_note_drawn(t, noted.x0, noted.y0, noted.x1, noted.y1);
         if (ok && tracked) {
             snap_rect_union(&s_snap_dirty, &drawn);
             s_snap_dirty_gen = t->render_gen;
@@ -3649,7 +3680,8 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         const int tracked = s_snap_src == t && s_snap_tracked && s_snap_dirty_gen == t->render_gen;
         ok = submit_range(t, arr, i, j, 0);
-        target_note_drawn(t, drawn.x0, drawn.y0, drawn.x1, drawn.y1);
+        const SnapRect noted = batches_drawn_rect(arr, i, j);
+        target_note_drawn(t, noted.x0, noted.y0, noted.x1, noted.y1);
         if (ok && tracked) {
             /* Outside what this op drew, the snapshot still holds the target. */
             snap_rect_union(&s_snap_dirty, &drawn);
