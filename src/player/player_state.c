@@ -22,6 +22,7 @@
 #include "nk_font.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_data_migrate.h"
 #include "nk_shared_helpers.h"
 #include "nk_psp_container.h"
 #include "nk_psp_keystore.h"
@@ -6077,6 +6078,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
+    {"FACTORY_RESET_UNVERIFIED_ROOT", "Reset refused"},
     /* A defect in the player (docs/FAILURE_CODES.md), such as a full per-game play
        table: whichever operation raised it, the badge does not guess its subject. */
     {"INTERNAL_ERROR", "Player problem"},
@@ -9119,20 +9121,85 @@ static bool player_path_within(const char *path, const char *root) {
     return path[n] == '\0' || path[n] == '/' || path[n] == '\\';
 }
 
-size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
-                                        size_t cap) {
+/* The folders a reset may move that exist now, resolved and never created (looking does
+   not make a folder to move). */
+static size_t player_factory_reset_candidates(char found[][NK_MAX_PATH]) {
     static const NkPathType types[] = {
         NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
     };
-    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     size_t count = 0;
-    /* Resolved, never created: looking does not make a folder to move. */
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        if (nk_platform_resolve_path(types[i], found[count], sizeof(found[count])) &&
+        if (nk_platform_resolve_path(types[i], found[count], NK_MAX_PATH) &&
             nk_platform_dir_exists(found[count])) {
             ++count;
         }
     }
+    return count;
+}
+
+/* The move plan is built from the folders' names: one named inside another goes with it,
+   and the rest move one by one. That holds only when each pair of folders nests on disk
+   exactly as their names do. A link or junction in a folder or one of its parents can put a
+   folder inside another under an unrelated name, or make two names one folder; a reset
+   would then move a folder again inside an earlier move. False then, or when a folder's
+   place on disk cannot be read. */
+static bool player_factory_reset_nesting_matches_disk(void) {
+    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    size_t count = player_factory_reset_candidates(found);
+    for (size_t i = 0; i < count; ++i) {
+        if (!nk_platform_real_path(found[i], real[i], sizeof(real[i]))) return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = 0; j < count; ++j) {
+            if (i != j && player_path_within(found[i], found[j]) !=
+                              player_path_within(real[i], real[j]))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool player_factory_reset_known_layout(void) {
+    char data[NK_MAX_PATH];
+    char config[NK_MAX_PATH];
+    if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) ||
+        !nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) ||
+        strcmp(data, "/") == 0 || strcmp(config, "/") == 0) return false;
+    if (!player_factory_reset_nesting_matches_disk()) return false;
+    if (!player_path_within(config, data) && !player_path_within(data, config)) return true;
+    if (strcmp(data, config) != 0) return false;
+
+    /* Collocated legacy Linux XDG defaults still name a platform-derived Nakagawa
+       directory. An override, a portable root or Android cannot report that layout. */
+    NkUserDataLayout layout;
+    char real_data[NK_MAX_PATH];
+    return nk_platform_user_data_layout(&layout) && layout.old_in_use &&
+           strcmp(data, layout.old_layout.path[NK_PATH_DATA]) == 0 &&
+           strcmp(config, layout.old_layout.path[NK_PATH_CONFIG]) == 0 &&
+           nk_platform_dir_exists(data) && nk_platform_real_path(data, real_data, sizeof(real_data)) &&
+           strcmp(data, real_data) == 0;
+}
+
+static bool player_factory_reset_check_root(PlayerApp *app) {
+    if (player_factory_reset_known_layout()) return true;
+    player_app_set_error(app, "FACTORY_RESET_UNVERIFIED_ROOT", "Factory reset can't verify this data folder",
+                         "Nakagawa cannot verify that it can safely move the folders in use here. Nothing was moved.",
+                         "Back to settings", VIEW_SETTINGS);
+    return false;
+}
+
+void player_app_open_factory_reset(PlayerApp *app) {
+    if (app && player_factory_reset_check_root(app)) {
+        player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+    }
+}
+
+size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
+                                        size_t cap) {
+    if (!player_factory_reset_known_layout()) return 0;
+    char found[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    size_t count = player_factory_reset_candidates(found);
     /* A runtime root (--runtime-root) is not one of them: it can be a checkout or an
        install folder, whose own files a reset must never move. One inside these
        folders goes with them (audit 2026-11-17). */
@@ -9172,6 +9239,7 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
                              "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    if (!player_factory_reset_check_root(app)) return false;
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
     size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
@@ -9212,10 +9280,8 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
         }
         printf("[PLAYER] Factory reset: moved %s to %s\n", folders[i], moved[i]);
     }
-    /* Logs stay where they are (the confirm dialog says so). Where the data folder is the
-       root of a rooted layout (a data-root override, or Android's NK_ANDROID_DATA_DIR), the
-       logs folder is inside it and moved with it, so it is moved back. The reset is already
-       done if that fails: the logs are then in the backup, and stderr and the developer log say so. */
+    /* Logs stay where they are. If they were inside a folder that moved, put them back.
+       If that fails, the logs are in the backup and both stderr and the developer log say so. */
     char logs[NK_MAX_PATH];
     if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
         for (size_t i = 0; i < count; ++i) {
