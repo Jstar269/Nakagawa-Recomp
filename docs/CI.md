@@ -687,9 +687,36 @@ download or resolution error from a repository (`Could not find` or `Could not r
 plugin not found), it runs the build again, three attempts in all, 30 and then 60 seconds apart,
 each retry with an empty Gradle user home. Any other failure ends the step at once, and every
 retry leaves a warning in the run summary (`GradleRetryHelperTests` in
-`tools/test_public_ci_wiring.py`). The plugins and libraries are trusted as the repositories
-serve them over HTTPS: the repository commits no Gradle dependency verification metadata, so the
-job caches no Gradle dependencies. No title is
+`tools/test_public_ci_wiring.py`).
+
+The plugins and libraries are trusted only as far as the SHA-256 sums committed in
+`android/gradle/verification-metadata.xml` (#3545). Gradle wrote that file with
+`--write-verification-metadata sha256` from the pinned build; it lists every artifact the build
+resolves, its POM and module files included (`verify-metadata` is on), with no
+`trusted-artifacts` rule. The job builds with `--dependency-verification strict`, and the step
+first checks that the file is there, since without it Gradle checks nothing. An artifact whose
+sum is missing or differs fails the build, whether it was downloaded or restored, and the helper
+does not retry that failure, which names no repository error. CI never writes the file. Because of that check, the job keeps Gradle's dependency store between runs (the
+downloaded plugins and libraries, `caches/modules-2`, never a build output):
+
+- Every run restores the store into the first attempt's Gradle user home. The key names the
+  runner's OS and architecture and the hashes of the verification metadata, the wrapper
+  properties, `android/gradle.properties` and every Gradle build script. A run that cannot
+  save may fall back to the newest entry of the same OS and architecture, and then downloads
+  only what that entry lacks.
+- Only a run of `main` on `main` saves it (`save_compiler_cache`, the decision the
+  [Windows compiler cache](#cost-and-caching-rules) uses), when its exact key was not the one
+  restored and the build succeeded on its first attempt: a retry runs in an empty Gradle user
+  home, and the restored one then holds the failed attempt's state. A saving run restores only
+  its exact key, so the store it saves holds what its own build used and nothing older. Gradle's
+  lock files and `gc.properties` are left out, as Gradle asks of a copied dependency cache.
+- Pull requests and merge groups restore it and never write it.
+
+A change to the Android dependencies (the Android Gradle plugin, a library, the Gradle version)
+regenerates the file in the same pull request
+([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#dependency-verification)), and the new key
+starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci_wiring.py` pins the
+strict mode, the key, the save rule and the file's form. No title is
 bundled and nothing runs: running needs a device or an emulator
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
 artifact `nakagawa-android-arm64-debug`, for installing on a phone
@@ -795,7 +822,7 @@ fixture title configurations.
 Most Linux jobs run on Ubuntu 26.04. The `native_tools` job stays on Ubuntu 24.04 because its
 translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
 archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
-SDL3 from its pinned 3.4.20 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
+SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
@@ -966,7 +993,7 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     `libubsan` runtimes, and the build and test tools.
   - Their dependencies come from the same frozen repository, and the image digest fixes what
     is preinstalled.
-  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.20
+  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.22
     that `native_tools` builds from source. This job tests the compiler, and `native_tools`
     keeps the SDL pin.
   - The container runs with `--init`. Without it, PID 1 in a container job is
@@ -1667,10 +1694,11 @@ workflow therefore starts the Windows runner only after the cheaper Linux classi
 and guest fixture jobs (the second builds the fixtures it downloads), cancels superseded PR runs (runs on
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
-ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, and the
-release prerequisites route's pinned archives, keyed by `assets/prereq_manifest.json` and each
-checked against its pinned size and SHA-256 before use), the only cache is the Windows compiler
-cache below. Build trees and generated
+ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, the
+[Android job's Gradle dependency store](#android-launcher-build), which is saved under the same
+main-only rule, and the release prerequisites route's pinned archives, keyed by
+`assets/prereq_manifest.json` and each checked against its pinned size and SHA-256 before use),
+the only cache is the Windows compiler cache below. Build trees and generated
 shader/code output are not cached across jobs or runs, so the repository's
 content-addressed invalidation and freshness checks remain the source of truth.
 No volatile dollar figure is part of the repository contract.

@@ -261,10 +261,17 @@ static void test_session(void) {
           "session: a yes/no message dialog opens");
     CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 0,
           "session: a list is refused while the message dialog is open");
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active(), "session: a held Cross before the first draw writes no answer");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active(), "session: Cross held through the first draw still writes no answer");
+    sr_dialog_ui_pad(0u, 0u);
     sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: Circle answers No where the dialog allows it");
 
     CHECK(sr_dialog_ui_msg_open(units("Choose."), 0, 0u, 0x10u, 1) == 1, "session: a no-cancel dialog opens");
+    sr_dialog_ui_drawn(1);
     sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
     sr_dialog_ui_pad(MSGDIALOG_BTN_CIRCLE, 0u);
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
@@ -275,6 +282,7 @@ static void test_session(void) {
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: the person still chooses No with the cursor");
 
     CHECK(sr_dialog_ui_msg_open(units("Again?"), 0, 0u, 0x10u, 0) == 1, "session: the next dialog opens");
+    sr_dialog_ui_drawn(1);
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: the cancel rule is the open dialog's, not the last one's");
 

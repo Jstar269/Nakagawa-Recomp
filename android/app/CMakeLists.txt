@@ -3,7 +3,7 @@
 
 # Native half of the Android app, driven by Gradle (android/app/build.gradle.kts) through the
 # NDK's CMake toolchain, once per ABI. It builds, from source:
-#   - SDL3 3.4.20 and SDL3_ttf 3.2.2 at the commits hosted CI pins for Linux (libSDL3.so,
+#   - SDL3 3.4.22 and SDL3_ttf 3.2.2 at the commits hosted CI pins for Linux (libSDL3.so,
 #     libSDL3_ttf.so; SDL3_ttf with its vendored FreeType and HarfBuzz);
 #   - the player (launcher) as libmain.so, from the repository's own CMakeLists.txt;
 #   - one runtime library per bundled title, libnk_title_<id>.so, from a package's generated C
@@ -26,6 +26,15 @@ set(NK_ANDROID_TITLES "" CACHE STRING
     "Bundled title packages: <title-id>=<code-name>=<package-dir>;...")
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/deps.cmake")   # NK_SDL3_DIR, NK_SDL3_TTF_DIR
+
+# Android's symbol stripping leaves source locations in assertion messages and
+# C++ type names. Keep those locations useful without embedding the build host.
+add_compile_options(
+    "-ffile-prefix-map=${NK_REPO_ROOT}=."
+    "-ffile-prefix-map=${NK_ANDROID_DEPS_DIR}=android-deps"
+    "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=android-build"
+    "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=android-ndk"
+)
 
 # SDL3: the shared library SDLActivity loads, with Vulkan.
 set(SDL_SHARED ON CACHE BOOL "" FORCE)
@@ -61,6 +70,8 @@ foreach(pair IN LISTS NK_ANDROID_TITLES)
     set(code_name "${CMAKE_MATCH_2}")
     file(TO_CMAKE_PATH "${CMAKE_MATCH_3}" package_dir)   # Gradle on Windows passes backslashes
     set(target "nk_title_${title_id}")
+    # Apply before the runtime's object libraries are created, including generated C.
+    add_compile_options("-ffile-prefix-map=${package_dir}=generated/${title_id}")
     nk_add_title_runtime(${target} "${package_dir}" "${code_name}")
     # The Android process start and end (pid and exit status for the launcher).
     target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/nk_android_title.c")

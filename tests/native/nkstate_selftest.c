@@ -1082,7 +1082,13 @@ static int fake_live(const wchar_t *desc, const wchar_t *initial, wchar_t *out, 
     g_live_polls++;
     g_live_request_polls++;
     if (g_live_request == 0u && g_live_request_polls == 4u) {
-        if (g_child.osk_unavailable) return SR_OSK_TEXT_UNAVAILABLE;
+        if (g_child.osk_unavailable) {
+            /* A host that can show no keyboard answers at once, and the HLE declines the field
+             * as a cancel (hle_utility.c, osk_decline_field). */
+            g_live_request++;
+            g_live_request_polls = 0;
+            return SR_OSK_TEXT_UNAVAILABLE;
+        }
         const char *text = g_child.text;
         int n = 0;
         for (; text[n] && n < cap - 1; n++) out[n] = (wchar_t)(unsigned char)text[n];
@@ -1143,10 +1149,10 @@ static int rr_child(void) {
         if ((int)f == g_child.crowd) g_visit_crowd = 300u;
         wchar_t out[64] = L"init";
         if ((request == 0u && f >= 2u) || (request == 1u && f >= 9u)) {
-            const int r = sr_replay_osk_poll(L"name", L"init", out, 64, 0u, fake_live);
+            int r = sr_replay_osk_poll(L"name", L"init", out, 64, 0u, fake_live);
             if (r == SR_OSK_TEXT_UNAVAILABLE) {
                 fputs("CHILD_OSK_UNAVAILABLE\n", stderr);
-                return 7;
+                r = 0; /* declined: the guest is told the field was cancelled */
             }
             if (r != SR_OSK_TEXT_PENDING) {
                 fold_answer(r, out);
@@ -1741,22 +1747,39 @@ static void test_write_file_keeps_a_good_state(void) {
     (void)remove(path);
 }
 
+/* #306: a host that can show no keyboard declines the field, and the guest is told it was
+ * cancelled. The recording keeps that cancel, so a replay in a fresh process, where a person
+ * would answer, serves the same cancel and ends in the same state without asking anyone. */
 static void test_record_unavailable_keyboard(void) {
     int status;
+    char want[160], got[160], line[200];
     remove(RR_REC);
     rr_env(RR_REC, "");
     rr_opt("osk-unavailable");
     char *log = rr_run(&status);
-    CHECK(status == 7 && strstr(log, "CHILD_OSK_UNAVAILABLE") != NULL,
+    CHECK(status == 0 && strstr(log, "CHILD_OSK_UNAVAILABLE") != NULL,
           "host-unavailable child exit %d: %.300s", status, log);
+    final_state(log, want, sizeof want);
     free(log);
 
     char *recording = slurp_text(RR_REC);
-    CHECK(strstr(recording, "call=osk request=0 pending=3 result=open") != NULL &&
-              strstr(recording, "result=cancel") == NULL && strstr(recording, "result=ok") == NULL,
-          "an unavailable keyboard must leave an open request instead of recording an answer: %.600s",
+    CHECK(strstr(recording, "\nNKANSW v=1 call=osk request=0 pending=3 result=cancel units=-\n") != NULL &&
+              strstr(recording, "result=ok") == NULL,
+          "an unavailable keyboard must be recorded as the cancel the guest was told: %.600s",
           recording);
     free(recording);
+
+    rr_env("", RR_REC);
+    log = rr_run(&status);
+    final_state(log, got, sizeof got);
+    CHECK(status == 0 && strstr(log, "REPLAY_COMPLETE") != NULL && strstr(log, "REPLAY_MISMATCH") == NULL &&
+              strstr(log, "CHILD_OSK_UNAVAILABLE") == NULL,
+          "the declined keyboard's recording replays: exit %d: %.300s", status, log);
+    CHECK(want[0] != '\0' && strcmp(got, want) == 0,
+          "the replay of a declined keyboard ended in a different state:\n  record %s\n  replay %s", want, got);
+    CHECK(strstr(final_line(log, line, sizeof line), " live_polls=0 ") != NULL,
+          "the replay of a declined keyboard asked the live keyboard: %s", line);
+    free(log);
     rr_env("", "");
 }
 

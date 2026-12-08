@@ -23,6 +23,9 @@
 #define OVERLAY_TTF_LIBRARY "SDL3_ttf.dll"
 #elif defined(__APPLE__)
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.0.dylib"
+#elif defined(__ANDROID__)
+/* The APK's library carries no version. */
+#define OVERLAY_TTF_LIBRARY "libSDL3_ttf.so"
 #else
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.so.0"
 #endif
@@ -135,6 +138,17 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
     return true;
 }
 
+/* Whether a folder may hold SDL3_ttf. On Android SDL reports "./" as its base path, the current
+   folder, which never holds the program's libraries (they load by soname from the APK), and
+   nk_ui_ttf.c's own default search skips it the same way: only an absolute folder counts. */
+static bool library_root_usable(const char *root) {
+#if defined(__ANDROID__)
+    return root != NULL && root[0] == '/';
+#else
+    return root != NULL;
+#endif
+}
+
 /* SDL3_ttf and the UI fonts, from the player's folder, the runtime's own, then (the fonts, in
    a test build only) the working directory. NULL, with the reason, when either is missing. */
 static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) {
@@ -154,7 +168,8 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     /* SDL3_ttf beside the player (a user may drop it there), beside the runtime, then
        the platform's default search. */
     for (size_t r = 0; r < root_count; ++r) {
-        if (join(roots[r], OVERLAY_TTF_LIBRARY, libraries[library_count], OVERLAY_PATH_MAX)) {
+        if (library_root_usable(roots[r]) &&
+            join(roots[r], OVERLAY_TTF_LIBRARY, libraries[library_count], OVERLAY_PATH_MAX)) {
             library_paths[library_count] = libraries[library_count];
             ++library_count;
         }

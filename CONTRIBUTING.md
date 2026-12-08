@@ -45,8 +45,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
-7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by: <tool> (<model>)` line
-   per tool ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
+7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
+   ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
    with an AI agent, point it at [AGENTS.md](AGENTS.md): its "Where to start" section is written for your agent.
 8. **Confirm your right to submit** by ticking the box in the pull request template
    ([Contribution rights](#contribution-rights)).
@@ -100,19 +100,13 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` against `origin/main` (override with
-`CONTRIB_BASE`, as with `contrib-check`). It keeps the claim already recorded for each changed path,
-prints `claim kept <path>` for each, writes both files and stages them; for an ordinary change neither
-file's bytes change. Add `CONTRIB_REFRESH_CHECK=--check` to see what would change without writing
-anything.
+`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
+`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
+`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
+regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
-This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
-historical frozen debt or a changed executable path with no public entry, and it never invents a
-claim. The maintainer's **Trusted provenance attestation** re-derives both files from the private
-authority at landing, and that re-derivation — not this target — is what admits your change. If
-**Trusted provenance attestation** or the publication-safety step in **Hygiene and security**
-reports a provenance mismatch the refresh did not resolve, a maintainer refreshes those files on
-your branch.
+The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
+authority records to verify the public provenance controls for the exact candidate.
 
 ### New test files
 
@@ -240,7 +234,7 @@ Signed-off-by: Real Name <email@example.com>
 - Use `git commit -s` to automatically append this line. Only the person who wrote a commit may sign it off, and no tool or agent adds one for anyone.
 - A pull request without sign-offs is not blocked for that reason; the maintainer may merge it. The same goes for a box you forgot to tick or a disclosure you left out: the maintainer asks in review instead of closing the pull request. Of these paperwork items, only borrowed code has a firm rule, because the license requires it: name where it came from, and it must be under a GPL-compatible license.
 - Neither the confirmation nor a sign-off is a copyright assignment—you retain ownership of your original contributions.
-- Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by: <tool> (<model>)` line per tool; see [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits).
+- Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by:` line per tool, in the form [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits) describes.
 - For complete policy details and how to add sign-offs to your own open pull request, see [docs/DCO_POLICY.md](docs/DCO_POLICY.md).
 
 ## Development setup
@@ -321,10 +315,12 @@ make contrib-check          # Linux
 mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-check` looks at the files your branch changed against `origin/main` and runs only the
-gates that apply to them — Ruff, the Python test modules matching the changed `tools/` modules, a
-strict `-Werror` C compile of the changed C, markdownlint and the documentation-freshness lint for
-changed Markdown, and the publication-safety audit. A changed C file that a vendored folder's
+`contrib-check` uses changes since the merge base with `origin/main` and local edits to select
+gates. It skips staged and unstaged deletions when reading local status. A deletion in the
+committed diff can select gates that check the remaining files. The available gates include Ruff,
+Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
+markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
+A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
 subsets under `src/rt/` or in libchdr) is compiled with the flags the build uses for that folder
 instead, so upstream's own warnings do not fail it; project files in those folders keep the strict
@@ -395,8 +391,8 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 
-Path routing is `tools/ci_paths.py`, the same classifier the hosted workflow uses, so the local
-selection cannot drift from the hosted one. Set `CONTRIB_BASE` to measure against a different base
+The helper uses the hosted classifier in `tools/ci_paths.py` and selects its own local gates and Python
+test modules. Set `CONTRIB_BASE` to measure against a different base
 (`CONTRIB_BASE=upstream/main make contrib-check`).
 
 ### The full gates

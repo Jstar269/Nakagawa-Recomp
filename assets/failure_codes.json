@@ -546,6 +546,12 @@
         "staging"
       ]
     },
+    "PREPARATION_BUSY": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
     "PREPARATION_CANCELLED": {
       "stage": "import",
       "in": [

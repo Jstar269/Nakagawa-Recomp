@@ -234,6 +234,10 @@ add_executable(test_disc_expand
     src/core/nk_disc_chd.c
 )
 target_link_libraries(test_disc_expand PRIVATE nakagawa_core nk_libchdr)
+if(NOT WIN32 AND NOT ANDROID)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_disc_expand PRIVATE Threads::Threads)
+endif()
 # The failing-allocator case wraps malloc; MSVC's and Apple's linkers have no --wrap, so
 # there the test prints a SKIP for that case and runs the rest. test_shared_helpers' bounded-reader
 # out-of-memory case (defined above) wraps malloc the same way, under the same guard.
@@ -887,12 +891,12 @@ if(BUILD_PLAYER)
     endif()
 
     if(NOT SDL3_FOUND AND NK_BOOTSTRAP_SDL3)
-        message(STATUS "System SDL3 not found; bootstrapping pinned official release SDL3 3.4.20")
+        message(STATUS "System SDL3 not found; bootstrapping pinned official release SDL3 3.4.22")
         include(FetchContent)
         FetchContent_Declare(
             SDL3
-            URL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz"
-            URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
+            URL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz"
+            URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
         )
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)

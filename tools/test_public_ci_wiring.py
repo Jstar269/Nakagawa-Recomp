@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fnmatch
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -23,6 +24,7 @@ from types import ModuleType
 from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
 from collections.abc import Mapping, Sequence
 from unittest import mock
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -336,7 +338,9 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_no_job_level_env_reads_the_runner_context(self) -> None:
         # GitHub allows the runner context only in step-level keys; a job-level env that reads it
         # makes the whole workflow file invalid, so no job in ci.yml runs at all.
-        for name, block in _ci_job_blocks().items():
+        jobs = _ci_job_blocks()
+        self.assertIn("ci_required", jobs, "the required CI job was not parsed from ci.yml")
+        for name, block in jobs.items():
             in_job_env = False
             for line in block[1:]:
                 if re.match(r"^ {4}steps:\s*$", line):
@@ -419,8 +423,11 @@ class PublicCiWiringTests(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         lock = json.loads((ROOT / "assets" / "upstream" / "pspdev.lock.json").read_text(encoding="utf-8"))
         evidence = json.loads((ROOT / "assets" / "upstream" / "pspdev.evidence.json").read_text(encoding="utf-8"))
-        self.assertIn("Build pinned SDL3 for headless Linux runtime", ci)
-        self.assertIn("f00dc919ca35b9756316e86c4777392de442f9b2", ci)
+        # The showcase build runs in native_tools, so the SDL3 pin it links must be that job's.
+        native_tools = "\n".join(_ci_job_blocks()["native_tools"])
+        self.assertIn("Build pinned SDL3 for headless Linux runtime", native_tools)
+        self.assertIn("SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf", native_tools)
+        self.assertIn("make CC=gcc showcase-linux", native_tools)
         self.assertIn("libvulkan-dev", ci)
         self.assertIn("SDL_UNIX_CONSOLE_BUILD=ON", ci)
         self.assertIn("pspdev.lock.json", ci)
@@ -920,8 +927,8 @@ class PublicCiWiringTests(unittest.TestCase):
             'XDG_STATE_HOME="$RUNNER_TEMP/player-smoke-state"',
         ):
             self.assertIn(assignment, invocation)
-        self.assertIn("SDL3_VERSION=3.4.20", native_tools)
-        self.assertIn("SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2", native_tools)
+        self.assertIn("SDL3_VERSION=3.4.22", native_tools)
+        self.assertIn("SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf", native_tools)
 
         required_start = ci.index("  ci_required:\n")
         required_job = ci[required_start:]
@@ -1004,11 +1011,17 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn('test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"', ci)
 
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        url = re.search(
-            r"releases/download/release-(\d+\.\d+\.\d+)/SDL3-(\d+\.\d+\.\d+)\.tar\.gz", cmake)
-        self.assertIsNotNone(url, "CMakeLists.txt must bootstrap an official SDL3 release")
-        self.assertEqual({_matched(url).group(1), _matched(url).group(2)}, {pinned})
-        self.assertRegex(cmake, r"URL_HASH SHA256=[0-9a-f]{64}\b")
+        archive = _matched(re.search(
+            r'URL "https://github\.com/libsdl-org/SDL/releases/download/release-'
+            r'(\d+\.\d+\.\d+)/SDL3-(\d+\.\d+\.\d+)\.tar\.gz"\s+URL_HASH SHA256=([0-9a-f]{64})\b',
+            cmake,
+        ))
+        self.assertEqual({archive.group(1), archive.group(2)}, {pinned})
+        # Digest published by libsdl-org for the release-3.4.22 SDL3 source tarball.
+        self.assertEqual(
+            archive.group(3), "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427",
+            "CMake SDL3 bootstrap must use the official release archive digest",
+        )
         self.assertIn(f"pinned official release SDL3 {pinned}", cmake)
 
         for doc in ("CI.md", "SETUP.md", "LINUX_DEVELOPMENT.md"):
@@ -1018,6 +1031,130 @@ class PublicCiWiringTests(unittest.TestCase):
                 versions = {v for pair in named for v in pair if v}
                 self.assertTrue(versions, f"docs/{doc} names no SDL3 version")
                 self.assertEqual(versions, {pinned})
+
+    def test_linux_sdl3_cache_key_exports_the_pin_and_fails_if_it_cannot_publish(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+
+        jobs = _ci_job_blocks()
+        workflow = ROOT / ".github" / "workflows" / "ci.yml"
+        workflow_hash = hashlib.sha256(workflow.read_bytes()).hexdigest()[:16]
+        version = "3.4.22"
+        commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
+        tools = textwrap.dedent("""\
+            gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 3.31.6'; }
+        """)
+        for job in ("native_tools", "c_coverage"):
+            with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
+                step = _named_step("\n".join(jobs[job]), "Key the pinned SDL3 install")
+                fields = _step_fields(step)
+                self.assertNotIn("if", fields)
+                self.assertNotIn("continue-on-error", fields)
+                # GitHub Actions applies errexit and pipefail only for explicit bash.
+                self.assertEqual(fields.get("shell"), "bash")
+                shell = [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c"]
+                script = tools + _step_script(step)
+                github_env = Path(tmp) / "env"
+                github_output = Path(tmp) / "output"
+                env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
+                           GITHUB_OUTPUT=_bash_path(github_output))
+                result = subprocess.run(
+                    [*shell, script], cwd=ROOT, env=env,
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(github_env.read_text(encoding="utf-8").splitlines(),
+                                 [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
+                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(),
+                                 [f"key=sdl3-{version}-{commit}-gcc13.3.0-cmake3.31.6-{workflow_hash}"])
+
+                directory = Path(tmp) / "directory"
+                directory.mkdir()
+                for destination in ("GITHUB_ENV", "GITHUB_OUTPUT"):
+                    with self.subTest(unwritable=destination):
+                        broken_env = {**env, destination: _bash_path(directory)}
+                        result = subprocess.run(
+                            [*shell, script], cwd=ROOT, env=broken_env,
+                            capture_output=True, text=True, timeout=30, check=False,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("Is a directory", result.stderr)
+
+                failed_output = Path(tmp) / "failed-output"
+                result = subprocess.run(
+                    [*shell, "sha256sum() { return 65; }\n" + script], cwd=ROOT,
+                    env={**env, "GITHUB_OUTPUT": _bash_path(failed_output)},
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, 65, result.stderr)
+                self.assertFalse(failed_output.exists(), "a failed workflow hash must not publish a cache key")
+
+    def test_workflow_run_scalar_preserves_comments_and_heredoc_payload(self) -> None:
+        job = textwrap.dedent("""\
+            steps:
+                - name: Verify
+                  shell: bash
+                  run: |
+                      # shell comment
+                      cat <<'TEXT'
+                      # data, not a YAML comment
+                      TEXT
+                  env:
+                    NAME: value
+                - name: Next
+                  run: echo separate
+        """)
+        step = _named_step(job, "Verify")
+        self.assertEqual(_step_fields(step)["shell"], "bash")
+        self.assertEqual(_step_script(step), "# shell comment\ncat <<'TEXT'\n# data, not a YAML comment\nTEXT\n")
+
+    def test_devcontainer_sdl3_pin_matches_native_ci(self) -> None:
+        native_tools = "\n".join(_ci_job_blocks()["native_tools"])
+        commit = _matched(re.search(r"^\s*SDL3_COMMIT=([0-9a-f]{40})$", native_tools, re.MULTILINE)).group(1)
+        version = _matched(re.search(r"^\s*SDL3_VERSION=(\d+\.\d+\.\d+)$", native_tools, re.MULTILINE)).group(1)
+        dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        pins = (
+            ("commit", r"^\s*&& git -C /opt/SDL fetch --depth 1 origin ([0-9a-f]{40})\s*\\$", commit),
+            ("version", r'^\s*&& test "\$\(pkg-config --modversion sdl3\)" = (\d+\.\d+\.\d+)\s*\\$', version),
+        )
+        for name, pattern, expected in pins:
+            with self.subTest(pin=name):
+                self.assertEqual(_matched(re.search(pattern, dockerfile, re.MULTILINE)).group(1), expected)
+
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        lines = dockerfile.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("RUN git init /opt/SDL "))
+        end = next(i for i in range(start, len(lines)) if not lines[i].rstrip().endswith("\\"))
+        script = "\n".join([lines[start].removeprefix("RUN "), *lines[start + 1:end + 1]])
+        # The RUN block sees only these offline executables; none does system work.
+        commands = {
+            "git": 'if [ "$1 $2 $3" = "-C /opt/SDL fetch" ]; then exit "$TEST_FETCH_STATUS"; fi\n',
+            "cmake": "",
+            "ldconfig": "",
+            "pkg-config": 'printf "%s\\n" "$TEST_SDL_VERSION"\n',
+            "rm": "",
+        }
+        with tempfile.TemporaryDirectory(prefix="SDL3 Docker ") as tmp:
+            root = Path(tmp)
+            for name, body in commands.items():
+                executable = root / name
+                executable.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+                executable.chmod(0o700)
+            for installed, fetch_status, expected_status in ((version, 0, 0), ("3.4.20", 0, 1),
+                                                             (version, 66, 66)):
+                with self.subTest(installed=installed, fetch_status=fetch_status):
+                    result = subprocess.run(
+                        [bash, "--noprofile", "--norc", "--posix", "-c",
+                         'export PATH="$SDL_FIXTURE_BIN"\n' + script], cwd=root,
+                        env=dict(os.environ, SDL_FIXTURE_BIN=_bash_path(root), BASH_ENV="", ENV="",
+                                 TEST_SDL_VERSION=installed, TEST_FETCH_STATUS=str(fetch_status)),
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
 
     def test_windows_vfpu_ci_uses_pregenerated_public_mode(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -2184,6 +2321,7 @@ class GradleRetryHelperTests(unittest.TestCase):
 
     step: ClassVar[list[str]]
     helper: ClassVar[str]
+    github_output: Path
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -2207,8 +2345,12 @@ class GradleRetryHelperTests(unittest.TestCase):
             (stubs / name).chmod(0o755)
         log = scratch / "log"
         log.write_text("", encoding="utf-8")
+        # The step's output file, which the helper writes `attempts` to on success.
+        self.github_output = scratch / "github_output"
+        self.github_output.write_text("", encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if key != "GRADLE_USER_HOME"}
         env.update({
+            "GITHUB_OUTPUT": _bash_path(self.github_output),
             "NK_GRADLE_RETRY": self.helper,
             "NK_TEST_STUBS": _bash_path(stubs),
             "NK_TEST_LOG": _bash_path(log),
@@ -2248,6 +2390,14 @@ class GradleRetryHelperTests(unittest.TestCase):
         self.assertEqual([line for line in log if line.startswith("sleep ")], ["sleep 30", "sleep 60"])
         self.assertEqual(done.stderr.count("::warning::nk-gradle-retry: attempt "), 2, done.stderr)
         self.assertIn("BUILD SUCCESSFUL", done.stdout)
+        # #3545: a build that needed a retry never feeds the dependency store's save.
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "attempts=3\n")
+
+    def test_a_first_attempt_success_records_one_attempt(self) -> None:
+        done, log = self.run_helper(0)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(log, [f"gradle default {' '.join(self.COMMAND[1:])}"])
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "attempts=1\n")
 
     def test_an_outage_past_the_bound_fails_the_step(self) -> None:
         done, log = self.run_helper(99, _GRADLE_TRANSIENT[0])
@@ -2256,6 +2406,7 @@ class GradleRetryHelperTests(unittest.TestCase):
         self.assertEqual([line for line in log if line.startswith("sleep ")], ["sleep 30", "sleep 60"])
         self.assertIn("::error::nk-gradle-retry: fetching the build's dependencies failed on every attempt",
                       done.stderr)
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
 
     def test_a_build_failure_is_not_retried(self) -> None:
         done, log = self.run_helper(1, _GRADLE_PERMANENT[0])
@@ -2263,6 +2414,7 @@ class GradleRetryHelperTests(unittest.TestCase):
         self.assertEqual(log, [f"gradle default {' '.join(self.COMMAND[1:])}"])
         self.assertNotIn("nk-gradle-retry", done.stderr)
         self.assertIn("Compilation failed", done.stdout)
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
 
     def test_each_repository_error_is_retried(self) -> None:
         for message in _GRADLE_TRANSIENT:
@@ -2282,6 +2434,158 @@ class GradleRetryHelperTests(unittest.TestCase):
         done, log = self.run_helper(0, command=())
         self.assertEqual(done.returncode, 2)
         self.assertEqual(log, [])
+
+
+_GRADLE_VERIFICATION = "{https://schema.gradle.org/dependency-verification}"
+_GRADLE_STORE_PATH = "path: ${{ runner.temp }}/gradle-home/caches/modules-2"
+_GRADLE_STORE_SAVE_CONDITION = (
+    "if: >- ${{ needs.classify.outputs.save_compiler_cache == 'true' && "
+    "steps.gradle-deps.outputs.cache-hit != 'true' && "
+    "steps.android-build.outputs.attempts == '1' }}"
+)
+
+
+class AndroidGradleDependencyStoreTests(unittest.TestCase):
+    """#3545: the Android build verifies every dependency against committed SHA-256 sums, and
+    only then keeps Gradle's dependency store between runs.
+
+    Maven Central refused whole Android builds with HTTP 429, because every attempt downloaded
+    every plugin and library. The store is cached, as the Windows compiler cache is: restored in
+    every run, saved only by a trusted run on main. A restored file is trusted no more than a
+    downloaded one, because Gradle checks each against android/gradle/verification-metadata.xml
+    in strict mode.
+    """
+
+    METADATA = ROOT / "android" / "gradle" / "verification-metadata.xml"
+    RESTORE = "Restore the Gradle dependency store"
+    BUILD = "Build the Android launcher APK for arm64-v8a"
+    TRIM = "Keep only the Gradle dependency store for the main save"
+    SAVE = "Save the Gradle dependency store from a main run"
+
+    block: ClassVar[list[str]]
+    restore: ClassVar[str]
+    build: ClassVar[str]
+    trim: ClassVar[str]
+    save: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.block = _ci_job_blocks()["android_build"]
+        cls.restore = "\n".join(_ci_step(cls.block, cls.RESTORE) or [])
+        cls.build = "\n".join(_ci_step(cls.block, cls.BUILD) or [])
+        cls.trim = "\n".join(_ci_step(cls.block, cls.TRIM) or [])
+        cls.save = "\n".join(_ci_step(cls.block, cls.SAVE) or [])
+
+    @staticmethod
+    def _joined(step: str) -> str:
+        return " ".join(line.strip() for line in step.splitlines())
+
+    def _components(self) -> dict[tuple[str, str, str], list[ElementTree.Element]]:
+        root = ElementTree.parse(self.METADATA).getroot()
+        components: dict[tuple[str, str, str], list[ElementTree.Element]] = {}
+        for component in root.iter(f"{_GRADLE_VERIFICATION}component"):
+            key = (component.get("group", ""), component.get("name", ""), component.get("version", ""))
+            components[key] = component.findall(f"{_GRADLE_VERIFICATION}artifact")
+        return components
+
+    def test_metadata_checks_every_artifact_and_its_metadata_by_sha256(self) -> None:
+        self.assertTrue(self.METADATA.is_file(), "android/gradle/verification-metadata.xml is missing")
+        root = ElementTree.parse(self.METADATA).getroot()
+        self.assertEqual(root.tag, f"{_GRADLE_VERIFICATION}verification-metadata")
+        self.assertEqual(root.findtext(f"{_GRADLE_VERIFICATION}configuration/{_GRADLE_VERIFICATION}verify-metadata"),
+                         "true", "POM and module files must be verified as well")
+        # Nothing is trusted without a checksum: no trusted-artifacts rule, no other algorithm.
+        self.assertIsNone(root.find(f".//{_GRADLE_VERIFICATION}trusted-artifacts"))
+        components = self._components()
+        self.assertGreater(len(components), 50, "the build resolves far more than this")
+        for (group, name, version), artifacts in components.items():
+            self.assertTrue(artifacts, f"{group}:{name}:{version} lists no artifact")
+            for artifact in artifacts:
+                with self.subTest(artifact=artifact.get("name")):
+                    children = [child.tag for child in artifact]
+                    self.assertEqual(children, [f"{_GRADLE_VERIFICATION}sha256"])
+                    digest = artifact.find(f"{_GRADLE_VERIFICATION}sha256")
+                    assert digest is not None
+                    self.assertRegex(digest.get("value", ""), r"^[0-9a-f]{64}$")
+        # Nothing may switch the check off or make it lenient for the CI build.
+        properties = (ROOT / "android" / "gradle.properties").read_text(encoding="utf-8")
+        self.assertNotIn("org.gradle.dependency.verification", properties)
+
+    def test_metadata_covers_the_pinned_plugin_and_both_build_hosts(self) -> None:
+        build = (ROOT / "android" / "build.gradle.kts").read_text(encoding="utf-8")
+        agp = _matched(re.search(r'id\("com\.android\.application"\) version "([^"]+)"', build)).group(1)
+        components = self._components()
+        self.assertIn(("com.android.tools.build", "gradle", agp), components,
+                      "regenerate the verification metadata after changing the Android Gradle plugin")
+        self.assertIn(("com.android.application", "com.android.application.gradle.plugin", agp), components)
+        # AGP resolves aapt2 for the host it runs on: Linux for CI, Windows for the documented
+        # development route (docs/ANDROID_DEVELOPMENT.md).
+        aapt2 = [(version, artifact.get("name", "")) for (group, name, version), artifacts in components.items()
+                 if (group, name) == ("com.android.tools.build", "aapt2") for artifact in artifacts]
+        self.assertTrue(aapt2, "the metadata names no aapt2")
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                self.assertTrue(any(name == f"aapt2-{version}-{host}.jar" for version, name in aapt2), aapt2)
+
+    def test_the_build_verifies_strictly_from_the_restored_home(self) -> None:
+        self.assertIn("grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml",
+                      self.build)
+        self.assertIn('export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home"\n'
+                      '          bash -c "$NK_GRADLE_RETRY" nk-gradle-retry \\\n'
+                      '            gradle --no-daemon -p android assembleDebug -Pnk.abis=arm64-v8a \\\n'
+                      '            --dependency-verification strict "-Pnk.depsDir=$RUNNER_TEMP/android-deps"\n',
+                      self.build)
+        self.assertIn("id: android-build", self.build)
+        job = "\n".join(self.block)
+        # CI only checks the committed sums: it never writes them, and never relaxes the check.
+        for banned in ("--write-verification-metadata", "lenient", "dependency-verification off",
+                       "dependency-verification=off", "org.gradle.dependency.verification"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, job)
+
+    def test_the_key_names_the_metadata_and_every_file_that_decides_resolution(self) -> None:
+        self.assertIn("id: gradle-deps", self.restore)
+        self.assertRegex(self.restore, r"uses: actions/cache/restore@[0-9a-f]{40} # v\d")
+        self.assertIn(_GRADLE_STORE_PATH, self.restore)
+        restore = self._joined(self.restore)
+        self.assertIn(
+            "key: >- android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ "
+            "hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', "
+            "'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts', "
+            "'android/app/build.gradle.kts') }}",
+            restore,
+        )
+        # Every Gradle file of the build is in the key: the settings' modules' build files too.
+        hashed = set(re.findall(r"'(android/[^']+)'", restore))
+        settings = (ROOT / "android" / "settings.gradle.kts").read_text(encoding="utf-8")
+        expected = {"android/gradle/verification-metadata.xml", "android/gradle/wrapper/gradle-wrapper.properties",
+                    "android/gradle.properties", "android/settings.gradle.kts", "android/build.gradle.kts"}
+        expected |= {f"android/{module}/build.gradle.kts" for module in re.findall(r'include\(":([^"]+)"\)', settings)}
+        self.assertEqual(hashed, expected)
+        # Only a run that never saves falls back to an older entry; a saving run starts from its
+        # exact key or from nothing, so it saves exactly what its own build used.
+        self.assertIn(
+            "restore-keys: >- ${{ needs.classify.outputs.save_compiler_cache != 'true' && "
+            "format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}",
+            restore,
+        )
+
+    def test_only_a_main_run_whose_first_attempt_built_saves(self) -> None:
+        self.assertRegex(self.save, r"uses: actions/cache/save@[0-9a-f]{40} # v\d")
+        self.assertIn(_GRADLE_STORE_PATH, self.save)
+        self.assertIn("key: ${{ steps.gradle-deps.outputs.cache-primary-key }}", self.save)
+        for step in (self.trim, self.save):
+            condition = " ".join(line.strip() for line in step.splitlines()
+                                 if line.strip().startswith(("if:", "${{", "steps.")))
+            self.assertEqual(condition, _GRADLE_STORE_SAVE_CONDITION)
+        # Gradle's lock files and cleanup marker never travel with a copied store.
+        self.assertIn("find \"$store\" -type f \\( -name '*.lock' -o -name gc.properties \\) -delete", self.trim)
+        self.assertIn('store="$RUNNER_TEMP/gradle-home/caches/modules-2"', self.trim)
+        order = [_ci_step_index(self.block, name) for name in (self.RESTORE, self.BUILD, self.TRIM, self.SAVE)]
+        self.assertEqual(order, sorted(order))
+        # The helper reports the attempts only on success (GradleRetryHelperTests runs it).
+        helper = _step_env_value(_required(_ci_step(self.block, self.BUILD), "build step"), "NK_GRADLE_RETRY")
+        self.assertIn('echo "attempts=$attempt" >> "$GITHUB_OUTPUT"', helper)
 
 
 class WindowsCompilerCacheTests(unittest.TestCase):
@@ -2377,7 +2681,9 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         for step in (self.trim, self.save):
             self.assertIn(_WINDOWS_MAIN_SAVE_CONDITION, " ".join(line.strip() for line in step.splitlines()))
         self.assertIn('ccache --evict-older-than "${age}s"', self.trim)
-        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 1, "the compiler cache is the only save")
+        # The other save is the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests).
+        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 2,
+                         "the compiler cache and the Gradle dependency store are the only saves")
         self.assertIn(
             "save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}",
             "\n".join(_ci_job_blocks()["classify"]),
@@ -2390,10 +2696,13 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         # save_compiler_cache alone (tools/test_ci_paths.py proves it is false for every
         # pull-request event), and no step uses the full actions/cache action, whose
         # post step would save on any event.
+        # The Android job's Gradle dependency store follows the same rule (#3545).
         ci = _workflow_text("ci.yml")
         self.assertNotIn("pull_request_target", ci)
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*ccache")
-        writes = [self.TRIM, self.SAVE]
+        self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*gradle")
+        writes = {"windows_runtime": [self.TRIM, self.SAVE],
+                  "android_build": [AndroidGradleDependencyStoreTests.SAVE]}
         for job, lines in _ci_job_blocks().items():
             step = None
             for line in lines:
@@ -2402,10 +2711,13 @@ class WindowsCompilerCacheTests(unittest.TestCase):
                     step = stripped[len("- name: "):]
                 if "actions/cache/save@" in stripped or "--evict-older-than" in stripped:
                     with self.subTest(job=job, step=step):
-                        self.assertEqual(job, "windows_runtime")
-                        self.assertIn(step, writes)
-        for step in (self.trim, self.save):
-            condition = " ".join(line.strip() for line in step.splitlines() if line.strip().startswith(("if:", "${{")))
+                        self.assertIn(job, writes)
+                        self.assertIn(step, writes[job])
+        android = _ci_job_blocks()["android_build"]
+        android_writes = [AndroidGradleDependencyStoreTests.TRIM, AndroidGradleDependencyStoreTests.SAVE]
+        for step in (self.trim, self.save, *("\n".join(_ci_step(android, name) or []) for name in android_writes)):
+            condition = " ".join(line.strip() for line in step.splitlines()
+                                 if line.strip().startswith(("if:", "${{", "steps.")))
             self.assertIn("needs.classify.outputs.save_compiler_cache == 'true'", condition)
             self.assertNotIn("github.event_name", condition)
             self.assertNotIn("||", condition, "nothing may widen the save condition")
@@ -3730,18 +4042,43 @@ def _uncommented(text: str) -> str:
 
 
 def _named_step(job: str, name: str) -> str:
-    """One step of a job's text: from its ``- name:`` line to the next step, comments dropped."""
+    """Return the raw lines of the named step, retaining literal scalar payload."""
     lines = job.splitlines()
-    first = lines.index(f"      - name: {name}")
-    last = next((i for i in range(first + 1, len(lines)) if lines[i].startswith("      - ")), len(lines))
-    return "".join(line + "\n" for line in lines[first:last] if not line.lstrip().startswith("#"))
+    header = re.compile(r"^( +)- name:\s*" + re.escape(name) + r"\s*(?:#.*)?$")
+    matches = [(i, match) for i, line in enumerate(lines) if (match := header.fullmatch(line))]
+    if len(matches) != 1:
+        raise AssertionError(f"expected one workflow step named {name!r}")
+    (first, match), = matches
+    indent = len(match[1])
+    last = next((i for i in range(first + 1, len(lines))
+                 if lines[i].startswith(" " * indent + "- ")), len(lines))
+    return "\n".join(lines[first:last]) + "\n"
+
+
+def _step_fields(step: str) -> dict[str, str]:
+    """Read the step's own keys, excluding nested mappings and script text."""
+    lines = step.splitlines()
+    indent = len(lines[0]) - len(lines[0].lstrip()) + 2
+    key = re.compile(rf"^ {{{indent}}}([^ :]+)\s*:\s*(.*)$")
+    return {match[1]: match[2].split(" #", 1)[0].strip()
+            for line in lines[1:] if (match := key.fullmatch(line))}
 
 
 def _step_script(step: str) -> str:
-    """The body of a step's ``run: |`` block, without its indentation."""
+    """Read the literal, clip-terminated YAML run block used by these workflows."""
+    if _step_fields(step).get("run") != "|":
+        raise AssertionError("expected a literal workflow run block")
     lines = step.splitlines()
-    start = lines.index("        run: |")
-    return "".join(line[10:] + "\n" for line in lines[start + 1:] if line.startswith("          ") or not line.strip())
+    indent = len(lines[0]) - len(lines[0].lstrip()) + 2
+    run = re.compile(rf"^ {{{indent}}}run\s*:\s*\|\s*(?:#.*)?$")
+    first = next(i for i, line in enumerate(lines) if run.fullmatch(line)) + 1
+    body_start = next(i for i in range(first, len(lines)) if lines[i].strip())
+    body_indent = len(lines[body_start]) - len(lines[body_start].lstrip())
+    if body_indent <= indent:
+        raise AssertionError("workflow run block has no indented body")
+    last = next((i for i in range(body_start, len(lines))
+                 if lines[i].strip() and not lines[i].startswith(" " * body_indent)), len(lines))
+    return "\n".join(line[body_indent:] for line in lines[first:last]).rstrip("\n") + "\n"
 
 
 def _workflow_job_blocks(name: str) -> dict[str, list[str]]:
@@ -4380,6 +4717,236 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                 self.assertFalse(_actions_eval(guard, attest))
                 self.assertFalse(_actions_eval(guard, self._dispatch("refs/heads/topic", candidate_sha="c" * 40)))
                 self.assertFalse(_actions_eval(guard, self._ci()))
+
+    def test_windows_candidate_setup_leaves_sdl3_to_the_required_locked_install(self) -> None:
+        job = self.blocks["candidate_binary_l2"]
+        setup_name = "Set up MSYS2 UCRT64"
+        install_name = "Install SDL3 from the Windows prerequisite lock"
+        install_index = _ci_step_index(job, install_name)
+        self.assertLess(_ci_step_index(job, setup_name), install_index)
+        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
+        self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
+        setup = _named_step("\n".join(job), setup_name)
+        fields = _step_fields(setup)
+        self.assertNotIn("if", fields)
+        self.assertNotIn("continue-on-error", fields)
+        self.assertTrue(fields.get("uses", "").startswith("msys2/setup-msys2@"))
+        release = re.search(r"(?m)^\s+release:\s*([^#\n]+)", setup)
+        if release is not None:
+            self.assertEqual(release[1].strip(), "true")
+        packages = [line.strip() for line in setup.splitlines()]
+        self.assertIn("mingw-w64-ucrt-x86_64-sdl3-ttf", packages)
+        self.assertNotIn("mingw-w64-ucrt-x86_64-sdl3", packages)
+
+    def _run_candidate_msys2_step(
+        self, name: str, fixture: str, root: Path, **env: str,
+    ) -> subprocess.CompletedProcess[str]:
+        job = "\n".join(self.blocks["candidate_binary_l2"])
+        step = _named_step(job, name)
+        fields = _step_fields(step)
+        self.assertEqual(fields.get("shell"), "msys2 {0}")
+        self.assertNotIn("if", fields)
+        self.assertNotIn("continue-on-error", fields)
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        if os.name != "nt":
+            fixture = 'cygpath() { printf "%s\\n" "$2"; }\n' + fixture
+        return subprocess.run(
+            [bash, "-c", fixture + _step_script(step)], cwd=root,
+            capture_output=True, text=True, timeout=30, check=False,
+            env=dict(os.environ, RUNNER_TEMP=_bash_path(root), **env),
+        )
+
+    def test_windows_candidate_installs_the_verified_sdl3_prerequisite(self) -> None:
+        package = "mingw-w64-ucrt-x86_64-sdl3"
+        contents = b"synthetic SDL3 archive"
+        item = {
+            "id": package, "version": "9.8.7-1", "status": "ready",
+            "url": "https://example.invalid/sdl3.pkg.tar.zst", "allowed_hosts": ["example.invalid"],
+            "size_bytes": len(contents), "sha256": hashlib.sha256(contents).hexdigest(),
+        }
+        # Execute the step's inline Python with only its HTTPS transport replaced.
+        # The real downloader still verifies, rejects, or promotes the fixture archive.
+        transport = textwrap.dedent("""\
+            import io
+            import os
+            from pathlib import Path
+            import sys
+            from unittest import mock
+            from urllib.error import URLError
+
+            from tools.nk_core import prereq_fetcher
+
+            assert sys.argv[1:3] == ["-B", "-"]
+            source = sys.stdin.read()
+            sys.argv = sys.argv[2:]
+
+            class FixtureOpener:
+                def open(self, request, *, timeout):
+                    assert request.full_url == "https://example.invalid/sdl3.pkg.tar.zst"
+                    path = Path("response")
+                    if not path.exists():
+                        raise URLError("fixture transport failure")
+                    body = path.read_bytes()
+                    response = io.BytesIO(body)
+                    length = os.environ["TEST_CONTENT_LENGTH"]
+                    response.headers = {"Content-Length": length} if length else {}
+                    return response
+
+            with mock.patch.object(prereq_fetcher, "_allow_listed_opener", return_value=FixtureOpener()):
+                exec(compile(source, "<install SDL3 step>", "exec"), {"__name__": "__main__"})
+        """)
+        fixture = textwrap.dedent("""\
+            fixture_python() { "$TEST_PYTHON" -B fixture_download.py "$@"; }
+            pacman() {
+              printf '%s\\n' "$1" >> pacman-calls
+              case "$*" in
+                "-U --noconfirm "*)
+                  if [[ $# -ne 3 || "$3" != "$RUNNER_TEMP/nk-sdl3.pkg.tar.zst" ]] ||
+                      [[ "$(cat "$3")" != "synthetic SDL3 archive" ]]; then
+                    echo "PACMAN_FIXTURE_ARCHIVE_INVALID" >&2
+                    return 99
+                  fi
+                  if [[ "$TEST_INSTALL_STATUS" != 0 ]]; then
+                    echo "PACMAN_FIXTURE_INSTALL_FAILED" >&2
+                    return "$TEST_INSTALL_STATUS"
+                  fi
+                  ;;
+                "-Q mingw-w64-ucrt-x86_64-sdl3")
+                  printf 'mingw-w64-ucrt-x86_64-sdl3 %s\\n' "$TEST_INSTALLED_VERSION"
+                  return "$TEST_QUERY_STATUS"
+                  ;;
+                *) return 99 ;;
+              esac
+            }
+        """)
+        class InstallCase(NamedTuple):
+            name: str
+            body: bytes | None
+            status: int = 0
+            diagnostic: str = ""
+            calls: tuple[str, ...] = ("-U", "-Q")
+            installed: str = "9.8.7-1"
+            install_status: int = 0
+            query_status: int = 0
+            content_length: str | None = None
+            lock_digest: str | None = None
+            duplicate: bool = False
+
+        digest = str(item["sha256"])
+        short = contents[:-1]
+        cases = (
+            InstallCase("verified", contents),
+            InstallCase("installed version", contents, 1, "SDL3_PACKAGE_VERSION_MISMATCH", installed="9.8.7-2"),
+            InstallCase("installed query failed", contents, 1, "SDL3_PACKAGE_VERSION_MISMATCH", query_status=27),
+            InstallCase("install transaction", contents, 42, "PACMAN_FIXTURE_INSTALL_FAILED", ("-U",),
+                        install_status=42),
+            # The lock and valid bytes agree through all but the last digest character.
+            InstallCase("full hash", contents, 1, "HASH_MISMATCH", (),
+                        lock_digest=digest[:-1] + ("0" if digest[-1] != "0" else "1")),
+            InstallCase("declared size", contents, 1, f"declared {len(contents) + 1} bytes", (),
+                        content_length=str(len(contents) + 1)),
+            InstallCase("streamed overrun", contents + b"!", 1, f"exceeded {len(contents)} bytes", (),
+                        content_length=""),
+            # The response promises the expected size and its bytes match the lock digest.
+            # Only the final length check can reject this incomplete stream.
+            InstallCase("final length", short, 1, f"interrupted after {len(short)} of {len(contents)} bytes", (),
+                        content_length=str(len(contents)), lock_digest=hashlib.sha256(short).hexdigest()),
+            InstallCase("transport", None, 1, "OFFLINE_OR_NETWORK_ERROR", ()),
+            InstallCase("ambiguous lock", contents, 1, "SDL3_PACKAGE_LOCK_INVALID", (), duplicate=True),
+        )
+        for case in cases:
+            with self.subTest(case=case.name), tempfile.TemporaryDirectory(prefix="candidate SDL3 ") as tmp:
+                root = Path(tmp)
+                (root / "assets").mkdir()
+                locked = {**item, "sha256": case.lock_digest or digest}
+                items = [locked, locked] if case.duplicate else [locked]
+                (root / "assets" / "prereq_manifest.json").write_text(json.dumps({"artifacts": items}), encoding="utf-8")
+                (root / "fixture_download.py").write_text(transport, encoding="utf-8")
+                if case.body is not None:
+                    (root / "response").write_bytes(case.body)
+                length = case.content_length
+                if length is None:
+                    length = "" if case.body is None else str(len(case.body))
+                result = self._run_candidate_msys2_step(
+                    "Install SDL3 from the Windows prerequisite lock", fixture, root,
+                    PYTHON="fixture_python", TEST_PYTHON=_bash_path(sys.executable), PYTHONPATH=str(ROOT),
+                    TEST_INSTALLED_VERSION=case.installed, TEST_INSTALL_STATUS=str(case.install_status),
+                    TEST_QUERY_STATUS=str(case.query_status), TEST_CONTENT_LENGTH=length,
+                )
+                log = root / "pacman-calls"
+                calls = tuple(log.read_text(encoding="utf-8").splitlines()) if log.exists() else ()
+                self.assertEqual(calls, case.calls, result.stderr)
+                self.assertEqual(result.returncode, case.status, result.stderr)
+                archive = root / "nk-sdl3.pkg.tar.zst"
+                if case.calls:
+                    self.assertEqual(archive.read_bytes(), contents)
+                else:
+                    self.assertFalse(archive.exists())
+                if case.diagnostic:
+                    self.assertIn(case.diagnostic, result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
+                if case.name == "installed version":
+                    self.assertIn(f"expected {package} 9.8.7-1, got {package} 9.8.7-2", result.stderr)
+
+    def test_windows_candidate_checks_the_staged_sdl3_dll(self) -> None:
+        job = self.blocks["candidate_binary_l2"]
+        name = "Stage the binary and runtime closure"
+        self.assertLess(_ci_step_index(job, name), _ci_step_index(job, "Attest the complete staged binary bundle (SLSA Build L2)"))
+        fixture = textwrap.dedent("""\
+            printf '%s\\n' "$PATH" > nk-toolchain-path
+            pwsh() {
+              while [[ $# -gt 1 && "$1" != -Sdl3DllPath ]]; do shift; done
+              [[ "$1" == -Sdl3DllPath && "$2" == "$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")" ]] ||
+                { echo "STAGE_FIXTURE_WRONG_SDL_SOURCE" >&2; return 99; }
+              cp "$2" dist/bin/SDL3.dll
+              mkdir -p dist/bin/assets/fonts/ui
+              printf '{}\\n' > dist/bin/assets/fonts/ui/manifest.json
+            }
+            fixture_python() {
+              [[ "$1 $2 $3" == "tools/stage_runtime_dlls.py --target dist/bin" ]] || return 99
+              case "$4 ${5-}" in
+                "--include-ui-fonts --runtime-manifest")
+                  if [[ "$TEST_DIFFERENT_DLL" == 1 ]]; then
+                    printf 'lOcked DLL' > dist/bin/SDL3.dll
+                  fi
+                  sha256sum dist/bin/SDL3.dll > runtime-fixture.sha256
+                  ;;
+                "--verify-runtime-manifest ")
+                  sha256sum --check --status runtime-fixture.sha256 || return
+                  echo "fixture runtime manifest verified" >&2
+                  ;;
+                *) return 99 ;;
+              esac
+            }
+        """)
+        for different in (False, True):
+            with self.subTest(different=different), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
+                root = Path(tmp)
+                prefix = root / "ucrt64"
+                (prefix / "bin").mkdir(parents=True)
+                contents = b"locked DLL"
+                (prefix / "bin" / "SDL3.dll").write_bytes(contents)
+                (root / "build" / "production-smoke").mkdir(parents=True)
+                (root / "build" / "nakagawa_player.exe").write_bytes(b"fixture player")
+                (root / "build" / "production-smoke" / "production_smoke.exe").write_bytes(b"fixture smoke")
+                (root / "toolchain.json").write_text("{}", encoding="utf-8")
+                result = self._run_candidate_msys2_step(
+                    name, fixture, root, PYTHON="fixture_python", MINGW_PREFIX=_bash_path(prefix),
+                    NAKAGAWA_TOOLCHAIN_JSON=_bash_path(root / "toolchain.json"),
+                    TEST_DIFFERENT_DLL=str(int(different)),
+                )
+                self.assertEqual(result.returncode, int(different), result.stderr)
+                diagnostics = result.stderr.splitlines()
+                self.assertEqual(len(diagnostics), 1 + different, result.stderr)
+                self.assertEqual(diagnostics[0], "fixture runtime manifest verified")
+                staged = root / "dist" / "bin" / "SDL3.dll"
+                self.assertEqual(staged.read_bytes(), b"lOcked DLL" if different else contents)
+                self.assertEqual((root / "dist" / "toolchain.json").exists(), not different)
+                if different:
+                    self.assertTrue(diagnostics[1].startswith("SDL3_STAGED_DLL_MISMATCH:"), result.stderr)
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
         for name, context in (("pull_request_target", self._target()), ("workflow_run", self._ci()),
@@ -5807,10 +6374,48 @@ class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
     def test_required_job_name_action_pin_and_permissions_are_unchanged(self) -> None:
         self.assertIn("  dependency-review:\n    runs-on: ubuntu-26.04", self.text)
         self.assertIn(
-            "uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0",
+            "uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1",
             self.text,
         )
         self.assertIn("permissions:\n  contents: read\n", self.text)
+
+    def test_the_merge_group_note_names_the_pinned_release(self) -> None:
+        # The note describes the pinned release's src/git-refs.ts, so a bump re-checks it.
+        pinned = re.search(r"uses: actions/dependency-review-action@[0-9a-f]{40} # (v\S+)\n", self.text)
+        noted = re.search(r"# The pinned (v\S+) reads both refs from the merge_group payload", self.text)
+        assert pinned is not None and noted is not None
+        self.assertEqual(noted.group(1), pinned.group(1))
+
+
+class ThirdPartyActionPinTests(unittest.TestCase):
+    """Every action a workflow runs from another repository is pinned to a full commit SHA.
+
+    A tag or branch can be moved to other code after review; a 40-hex commit cannot. The
+    comment names the release the SHA was taken from, which Dependabot reads and updates.
+    """
+
+    USES = re.compile(r"(?m)^[ \t]*(?:- )?uses:[ \t]*(\S+)(.*)$")
+    ACTION_PIN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@\s]+)?@[0-9a-f]{40}")
+    DOCKER_PIN = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
+    RELEASE = re.compile(r"[ \t]+# v[0-9]+(?:\.[0-9]+)*[ \t]*")
+
+    def test_every_remote_action_is_pinned_to_a_commit_sha_and_names_its_release(self) -> None:
+        files = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        files += sorted((ROOT / ".github" / "actions").glob("**/*.y*ml"))
+        checked = 0
+        for path in files:
+            for match in self.USES.finditer(path.read_text(encoding="utf-8")):
+                reference, rest = match.group(1), match.group(2)
+                if reference.startswith("./"):
+                    continue
+                with self.subTest(path=path.relative_to(ROOT).as_posix(), uses=reference):
+                    if reference.startswith("docker://"):
+                        self.assertRegex(reference, rf"\A{self.DOCKER_PIN.pattern}\Z")
+                    else:
+                        self.assertRegex(reference, rf"\A{self.ACTION_PIN.pattern}\Z")
+                        self.assertRegex(rest, rf"\A{self.RELEASE.pattern}\Z")
+                checked += 1
+        self.assertGreater(checked, 0, "no workflow uses an action: the scan reads nothing")
 
 
 class MergeQueueCodeqlWiringTests(unittest.TestCase):
@@ -6291,10 +6896,15 @@ class WorkflowJobLimitsTests(unittest.TestCase):
         # Failing-before (audit 2026-11-17 F-63908bf6): the OSV-Scanner and Scorecard jobs had none, so a hung
         # scan held a runner for GitHub's six-hour default. A job that calls a reusable workflow takes the
         # limits of that workflow's own jobs.
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
-            for job, block in _workflow_job_blocks(path.name).items():
-                with self.subTest(workflow=path.name, job=job):
-                    self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        self.assertTrue(workflows, "no workflow files were discovered")
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                jobs = _workflow_job_blocks(path.name)
+                self.assertTrue(jobs, "no jobs were parsed from the workflow")
+                for job, block in jobs.items():
+                    with self.subTest(job=job):
+                        self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
 
     def test_a_newer_pull_request_push_cancels_its_older_osv_scan(self) -> None:
         # Failing-before: no concurrency group, so every push started another scan while the older ones ran on.

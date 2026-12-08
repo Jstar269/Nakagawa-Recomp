@@ -8,6 +8,64 @@
 # Split out of the root Makefile (#1531), text unchanged: the native runtime self-tests and the native-core-tests aggregate.
 # The root Makefile includes it where the text used to be, so evaluation order is unchanged.
 
+# NK_HEADLESS_SDL3=1 -- run the selftests below on a POSIX host that has no SDL3 installed (a
+# container or a cloud agent, where their results were otherwise NOT_RUN). They open no window
+# and touch no GPU or audio device; they use only SDL3's mutexes, conditions, semaphores,
+# threads, atomics and clock. tests/native/sdl3_headless.{h,c} declare and implement that part
+# on pthreads; the switch puts the header behind the <SDL3/...> names those sources include and
+# links the shim in place of -lSDL3 (its functions are weak, so a selftest's own SDL_GetTicksNS
+# still wins, as it does over the shared library), and drops -lvulkan, which none of them uses.
+# tests/native/sdl3_headless_selftest.c checks the shim's SDL3 contracts before any of them runs.
+# It is opt-in and changes nothing unless set: no other target, and no build with a real SDL3,
+# ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
+# off POSIX, and beside a clean goal, which skips build discovery (Makefile), so the check below
+# could not see an installed SDL3. Without the switch only the two stand-in targets exist, and
+# each stops with an error naming the switch, so neither reports success having built nothing
+# (the public target catalog lists both); no other target, variable or flag changes. A Python
+# test covers the refusals and runs the stand-in's own selftest.
+# A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
+# which links the presenter) is not in the list and still needs SDL3.
+ifeq ($(NK_HEADLESS_SDL3),1)
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
+                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
+                            dispatch-isolation-selftest-one
+ifneq ($(NK_TARGET_OS),posix)
+$(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
+endif
+ifeq ($(NK_REQUIRE_SDL3),1)
+$(error NK_HEADLESS_SDL3=1 and NK_REQUIRE_SDL3=1 contradict each other: the first stands in for SDL3, the second requires it)
+endif
+ifneq ($(and $(filter clean distclean clean-preview,$(MAKECMDGOALS)),$(filter-out clean distclean clean-preview,$(MAKECMDGOALS))),)
+$(error NK_HEADLESS_SDL3=1 is refused beside a clean goal, which skips the build discovery that checks for SDL3; run the clean goal on its own first)
+endif
+ifneq ($(and $(filter-out none,$(SDL3_PROVIDER)),$(if $(strip $(SDL3_ERROR)),,yes)),)
+$(error NK_HEADLESS_SDL3=1 is refused: build discovery found SDL3 ($(SDL3_PROVIDER) $(SDL3_VERSION)), and a build with SDL3 uses it; drop NK_HEADLESS_SDL3)
+endif
+NK_HEADLESS_SDL3_DIR := $(BUILD_ROOT)/sdl3-headless
+NK_HEADLESS_SDL3_HEADERS := SDL.h SDL_atomic.h SDL_error.h SDL_mutex.h SDL_stdinc.h SDL_thread.h SDL_timer.h SDL_video.h
+$(NK_HEADLESS_SDL3_TARGETS): override CFLAGS += -I$(NK_HEADLESS_SDL3_DIR)/include
+$(NK_HEADLESS_SDL3_TARGETS): LIBS = $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread $(POSIX_RUNTIME_LIBS)
+$(NK_HEADLESS_SDL3_TARGETS): sdl3-headless-selftest
+.PHONY: sdl3-headless-shim sdl3-headless-selftest
+# Each forwarding header names the shim by its absolute path, so it resolves from any BUILD_ROOT.
+sdl3-headless-shim: tests/native/sdl3_headless.h tests/native/sdl3_headless.c
+	$(NK_REQUIRE_POSIX_SHELL)
+	@$(call nk_mkdir,$(NK_HEADLESS_SDL3_DIR)/include/SDL3)
+	@for h in $(NK_HEADLESS_SDL3_HEADERS); do \
+		printf '#include "%s"\n' "$(abspath tests/native/sdl3_headless.h)" > "$(NK_HEADLESS_SDL3_DIR)/include/SDL3/$$h" || exit 1; \
+	done
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c tests/native/sdl3_headless.c -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+	$(AR) rcs $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+# The stand-in's own contract check; each headless selftest above runs it first.
+sdl3-headless-selftest: sdl3-headless-shim tests/native/sdl3_headless_selftest.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(NK_HEADLESS_SDL3_DIR)/include -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe \
+		tests/native/sdl3_headless_selftest.c $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread
+	$(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe
+else
+sdl3-headless-shim sdl3-headless-selftest:
+	$(error $@ needs NK_HEADLESS_SDL3=1, on a POSIX host without SDL3; a build with SDL3 needs no stand-in)
+endif
+
 # One configuration of the matrix. SCHED_SELFTEST_CONFIG names the flavour; the title
 # configuration is generated fresh into build/<game>/title-config/<flavour>/.
 SCHED_SELFTEST_CONFIG ?= generic
@@ -662,7 +720,9 @@ native-core-tests: ge-patch-tess-selftest
 # through-mode sprite) through ge_run_list() with a GPU backend stand-in. The record's vertices,
 # projected by ge.c's own T&L, must equal every triangle the backend received, bit for bit; the
 # same lists with no consumer must submit the same bytes; and the SR_GESCENE dump written to
-# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. No game input.
+# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. It also holds the fixed-function
+# plan of the fragment colour stage (src/rt/gpu_fixed/ff_plan.c, #3494) to ge.c's arithmetic over
+# every input of each row of its feature map. No game input.
 GE_SCENE_SELFTEST := $(BUILD_DIR)/ge_scene_selftest$(EXE_EXT)
 GE_SCENE_SELFTEST_DIR := $(BUILD_DIR)/ge-scene-selftest
 
@@ -670,7 +730,7 @@ ge-scene-selftest: $(RT_GE_O)
 	"$(PYTHON)" -c "import pathlib, sys; d = pathlib.Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True); [p.unlink() for p in d.glob('gescene_f*.bin')]" "$(GE_SCENE_SELFTEST_DIR)"
 	$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $(GE_SCENE_SELFTEST) \
 		tests/native/ge_scene_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
-		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm
+		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c src/rt/gpu_fixed/ff_plan.c -lm
 	$(GE_SCENE_SELFTEST) "$(GE_SCENE_SELFTEST_DIR)"
 
 native-core-tests: ge-scene-selftest
@@ -904,6 +964,9 @@ hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
+	done; exit $$status
 
 hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
@@ -2395,6 +2458,12 @@ ge-replay: shader-verify $(RT_GE_O)
 # words), name the list as still stalled, log nothing from the stale words and write the frame
 # the live GE drew: twice in separate processes and once as the third pass of --repeat 3. The
 # same capture must then compare as NO_DIFFERENCE with its 4 draws.
+# Four edited copies of the stall and synthetic captures pin each part of the run records
+# (#3563), also with no Vulkan device: a run the scheduler stopped short of a later stall address
+# stops where it stopped and is named run-stopped-at-capture-end; a run that reached its END
+# stays off the stalled list; a run with nothing recorded that does not reach END fails as did
+# not terminate; and a run resumed inside a CALLed list returns through the call stack the
+# earlier run left, so a replay that started it afresh would stop at an empty-stack RET.
 # Exit 77 (no Vulkan device) is a SKIP, as for gpu-coherence-selftest (GE_FBD_SKIP_STATUS).
 GE_FBD_DIR = $(BUILD_DIR)/ge_first_bad_draw
 # The exit status of a skip: 77 run alone, which fails the target. gpu-coherence-selftest passes
@@ -2436,6 +2505,55 @@ ge-first-bad-draw-selftest: ge-replay
 	   ! grep -Eq '^GE_REPLAY_RUN list=0 .* end=0x00000000 commands=[1-9][0-9]*$$' $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the version 2 capture must replay to END" >&2; exit 1; fi; \
 	echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"
+	@# Run records (#3563): the header gives the GE state size and the list count; the 16-byte
+	@# records (stall, end, commands, flags) follow the list addresses.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<I', data, h + 2 * state + 4 * lists + 16, 0x08800048); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-end.ngef
+	@log=$(GE_FBD_DIR)/stall-end.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-end.ngef --runs --output $(GE_FBD_DIR)/stall-end.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800048 end=0x08800040 commands=2" $$log || \
+	   test "$$(grep -c '^GE_REPLAY_STALLED ' $$log)" -ne 1 || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 stall=0x08800048 reason=run-stopped-at-capture-end" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-end.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run stopped short of its later stall address must stop where the capture stopped and be named run-stopped-at-capture-end" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run stopped short of its stall address stops there and is named run-stopped-at-capture-end"
+	@log=$(GE_FBD_DIR)/synthetic-runs.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --runs --output $(GE_FBD_DIR)/synthetic-runs.ppm > $$log 2>&1 || result=$$?; \
+	commands=$$(sed -n 's/^GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=\([1-9][0-9]*\)$$/\1/p' $$log); \
+	if test $$result -ne 0 || test -z "$$commands"; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the synthetic capture must replay to END" >&2; exit 1; fi; \
+	"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:3]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<IIII', data, h + 2 * state + 4 * lists, 0, 0, int(sys.argv[3]), 2); output.write_bytes(data)" \
+		$(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-ended.ngef $$commands || exit 1; \
+	log=$(GE_FBD_DIR)/synthetic-ended.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic-ended.ngef --runs --output $(GE_FBD_DIR)/synthetic-ended.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=$$commands" $$log || \
+	   grep -q '^GE_REPLAY_STALLED' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run recorded as reaching its END must replay to END and stay off the stalled list" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run recorded as reaching its END ($$commands commands) is not named as stalled"
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<III', data, h + 2 * state + 4 * lists + 20, 0, 0, 1); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-unrecorded.ngef
+	@log=$(GE_FBD_DIR)/stall-unrecorded.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-unrecorded.ngef --runs --output $(GE_FBD_DIR)/stall-unrecorded.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 3 || ! grep -Fq "ge_replay: list 1 did not terminate" $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END must exit 3 as did not terminate" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END exits 3"
+	@# The stall capture with sprite 1 moved into a CALLed list at 0x08800100 (sprites 1-3, then
+	@# RET): run 0 stops after sprite 1 there, and run 1 resumes inside the CALLed list and returns
+	@# through the earlier run's stack to the second stall address, the word after the CALL.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state, page = struct.unpack_from('<III', data, 12); lists, zbuf, _, vram, pages = struct.unpack_from('<IIIII', data, 28); runs = h + 2 * state + 4 * lists; struct.pack_into('<I', data, runs - 4, 0x08800104); struct.pack_into('<8I', data, runs, 0x08800104, 0x08800104, 15, 2, 0x08800038, 0x08800038, 3, 3); at = runs + 16 * lists + zbuf + vram; at = next(at + i * (4 + page) for i in range(pages) if struct.unpack_from('<I', data, at + i * (4 + page))[0] == 0x08800000) + 4; sprite, = struct.unpack_from('<I', data, at + 0x34); struct.pack_into('<I', data, at + 0x34, 0x0A800100); struct.pack_into('<4I', data, at + 0x100, sprite, sprite, sprite, 0x0B000000); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-call.ngef
+	@log=$(GE_FBD_DIR)/stall-call.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-call.ngef --runs --output $(GE_FBD_DIR)/stall-call.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800104 end=0x08800104 commands=15" $$log || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800104 resume=1 stall=0x08800038 end=0x08800038 commands=3" $$log || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800104 addr=0x08800038 stall=0x08800038 reason=stall-address-not-moved" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-call.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run resumed inside a CALLed list must return through the earlier run's call stack" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run resumed inside a CALLed list returns through the earlier run's call stack"
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --first-bad-draw --mode $$mode \

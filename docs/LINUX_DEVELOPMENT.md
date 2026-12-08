@@ -36,21 +36,21 @@ Install with `sudo apt update && sudo apt install`:
   project environment (for example `~/.venvs/nakagawa`), and keep `ruff`,
   `pre-commit` and the hash-locked tools in it.
 - `libvulkan-dev`, `vulkan-tools`, `glslc`, `spirv-tools` (Vulkan headers and shader tools)
-- SDL3 3.4.20. When the distribution does not package SDL3, build the pinned
-  3.4.20 source revision into `/usr/local`:
+- SDL3 3.4.22. When the distribution does not package SDL3, build the pinned
+  3.4.22 source revision into `/usr/local`:
 
 SDL3 from source (when `libsdl3-dev` is unavailable):
 
 ```bash
 git init SDL
 git -C SDL remote add origin https://github.com/libsdl-org/SDL.git
-git -C SDL fetch --depth 1 origin f00dc919ca35b9756316e86c4777392de442f9b2
+git -C SDL fetch --depth 1 origin 4efb4a0d95e8187a77f2574d197e6843e483c5bf
 git -C SDL checkout --detach FETCH_HEAD
 cmake -S SDL -B SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_VULKAN=ON -DCMAKE_INSTALL_PREFIX=/usr/local
 cmake --build SDL/build
 sudo cmake --install SDL/build
 sudo ldconfig
-pkg-config --modversion sdl3   # should print 3.4.20
+pkg-config --modversion sdl3   # should print 3.4.22
 ```
 
 Install PSPDEV v20261101 at `/usr/local/pspdev` (the official
@@ -66,7 +66,7 @@ does not check SDL3, Vulkan or PSPDEV. The `run` and `all` scopes still need Win
 
 ## What works today
 
-Last verified on Ubuntu 24.04 with gcc 13.3.0, SDL3 3.4.20, Vulkan 1.3.275, CMake
+Last verified on Ubuntu 24.04 with gcc 13.3.0, SDL tag `release-3.4.20`, Vulkan 1.3.275, CMake
 3.28, Ninja, glslc, and Python 3.14.6, before Python 3.15 became the requirement.
 
 Linux `ms0:` file opens, reads, writes, renames, directory creation, and removal
@@ -121,6 +121,21 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   fp-convert-selftest stale-code-selftest strbuf-selftest coro-selftest \
   cpu-lle-selftest domain-mode-selftest psmf-producer-selftest \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
+```
+
+On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
+window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
+atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest`, `hle-thread-selftest`,
+`heap-selftest`, `profiler-selftest`, `vfpu-tables-selftest`, `vfpu-interp-selftest`,
+`watchpoints-file-selftest` and `dispatch-isolation-selftest`; `native-core-tests` and
+`psmf-media-selftest` still need SDL3. Make refuses the switch when it finds SDL3, when
+`NK_REQUIRE_SDL3=1` is set, and beside a clean goal (which skips the search for SDL3; run it on its
+own first), so a build with SDL3 is unchanged. `python -m unittest tools.test_sdl3_headless` checks
+those refusals and builds and runs the stand-in's own selftest, on a host with or without SDL3.
+
+```bash
+make CC=gcc GAME_NAME=ci BUILD_DIR=build/headless NK_HEADLESS_SDL3=1 \
+  sched-selftest hle-thread-selftest heap-selftest profiler-selftest
 ```
 
 `psmf-media-selftest` builds the vendored FFmpeg H.264 subset by default on Linux
