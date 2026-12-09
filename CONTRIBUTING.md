@@ -316,8 +316,9 @@ mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
 `contrib-check` uses changes since the merge base with `origin/main` and local edits to select
-gates. It skips staged and unstaged deletions when reading local status. A deletion in the
-committed diff can select gates that check the remaining files. The available gates include Ruff,
+gates. A deleted path, committed, staged or unstaged, selects gates like any other change; the
+gates themselves check only the files that remain. If Git cannot list the changes, the check stops
+with that error instead of running on an empty list. The available gates include Ruff,
 Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
 markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
 A changed C file that a vendored folder's

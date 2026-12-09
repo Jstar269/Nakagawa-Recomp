@@ -2155,26 +2155,44 @@ _UNITTEST_STARTED = re.compile(r"^(\w+) \((\w+(?:\.\w+)+)\)", re.MULTILINE)
 # unittest's summary, and the verdict line after it when every test passed.
 _UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 _UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
-# A ``-v`` result line that reports a skip, with its reason (unittest prints the reason's repr).  An
-# unindented one is a test, or a setUpModule/setUpClass fixture; an indented one is a subtest.
-_UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (['\"])(.*)\3$", re.MULTILINE)
-_UNITTEST_FIXTURE = re.compile(r"^(?:setUpModule|setUpClass) \(")
+# A ``-v`` result line that reports a skip, with its reason (unittest prints the reason's repr, which
+# need not be a string).  An unindented one is a test or a class or module fixture; an indented one is
+# a subtest.  Output that a test writes to stderr can split such a line, so not every skip is found.
+_UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (.*)$", re.MULTILINE)
+_UNITTEST_FIXTURE = re.compile(r"^(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \(")
+_UNITTEST_SKIP_COUNT = re.compile(r"skipped=(\d+)")
 
 
-def _wholly_skipped(plain: str, ran: re.Match[str], verdict: re.Match[str]) -> list[str] | None:
-    """The skip reasons when every test of a passing run skipped, else ``None`` (#3658).
+def _skip_reason(shown: str) -> str:
+    quoted = len(shown) >= 2 and shown[0] == shown[-1] and shown[0] in "'\""
+    return shown[1:-1] if quoted else shown
+
+
+def _wholly_skipped(plain: str, ran: re.Match[str], verdict: re.Match[str]) -> str | None:
+    """Why a passing run is SKIP rather than PASS, or ``None`` when a test certainly ran (#3658).
 
     ``OK (skipped=N)`` alone does not say whether any test ran: a test whose subtests skip counts
-    one skip per subtest.  The run skipped whole when the unindented test lines that report a skip
-    are as many as the tests unittest ran (a skipped setUpModule or setUpClass runs none)."""
-    if "skipped=" not in verdict.group(0):
+    one skip per subtest, and a skipped fixture counts one without being a test.  The run skipped
+    whole when the unindented test lines that report a skip are as many as the tests unittest ran.
+    When the skip lines read here do not add up to unittest's own count (a test's stderr split one,
+    say), the skips that could not be read might each be a whole test: unless the tests that ran
+    still outnumber every skip that could be a test, the gate cannot tell, and that is not a pass."""
+    count = _UNITTEST_SKIP_COUNT.search(verdict.group(0))
+    if count is None:
         return None
+    reported = int(count.group(1))
+    tests_run = int(ran.group(1))
     skips = _UNITTEST_SKIPPED.findall(plain, 0, ran.start())
-    tests = sum(1 for indent, line, _quote, _reason in skips
+    whole = sum(1 for indent, line, _reason in skips
                 if not indent and not _UNITTEST_FIXTURE.match(line))
-    if tests < int(ran.group(1)):
+    unread = max(reported - len(skips), 0)
+    if min(reported, whole + unread) < tests_run:
         return None
-    return list(dict.fromkeys(reason for _indent, _line, _quote, reason in skips)) or ["no reason given"]
+    if len(skips) == reported:
+        reasons = list(dict.fromkeys(_skip_reason(reason) for _indent, _line, reason in skips))
+        return "every test skipped: " + ("; ".join(reasons) or "no reason given")
+    return (f"cannot tell whether any test ran: unittest reported {reported} skip(s) in {tests_run} "
+            f"test(s), and {len(skips)} skip line(s) could be read")
 
 
 def _plain(text: str) -> str:
@@ -2225,7 +2243,7 @@ def _run_test_module(module: str, planned: float, limit: int,
         skipped = _wholly_skipped(plain, summary[-1], verdict) if summary and verdict else None
         if result.returncode == 0 and passed and skipped is not None:
             # SKIP is not a pass: no test of the module ran (AGENTS.md, CONTRIBUTING.md).
-            gate = Gate("python-unittest", SKIP, f"{module}: every test skipped: {'; '.join(skipped)}")
+            gate = Gate("python-unittest", SKIP, f"{module}: {skipped}")
         elif result.returncode == 0 and passed:
             gate = Gate("python-unittest", PASS)
         else:

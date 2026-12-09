@@ -1254,8 +1254,11 @@ class ProvenanceRefreshTests(unittest.TestCase):
         fixture = _RefreshFixture(self)
 
         def git_input(text: str, *argv: str) -> str:
-            return cast(str, run_git(argv, cwd=fixture.repo, input=text, check=True,
-                                     capture_output=True, text=True).stdout.strip())
+            # Bytes on stdin: text mode would turn each \n into \r\n on Windows, and
+            # mktree would keep the \r in every path name.
+            out = run_git(argv, cwd=fixture.repo, input=text.encode("utf-8"), check=True,
+                          capture_output=True).stdout
+            return cast(bytes, out).decode("utf-8").strip()
 
         target = git_input("guide-target.md", "hash-object", "-w", "--stdin")
         docs = fixture._git("ls-tree", f"{fixture.baseline}:docs").splitlines()
@@ -3582,6 +3585,39 @@ class GeneratedControlWriteTests(unittest.TestCase):
         # Since #3658 the tree reader refuses the symlink blob itself, before any output is planned;
         # the output guard behind it (REFRESH_OUTPUT_INVALID) keeps its direct test above.
         self.assertEqual(ctx.exception.code, "TRUSTED_TREE_INVALID")
+        self.assertEqual(victim.read_bytes(), victim_bytes,
+                         "the aliased-to file must not receive the generated export")
+
+    def test_an_aliased_export_in_the_worktree_cannot_redirect_a_refresh(self) -> None:
+        """End to end, with a tree the reader accepts: the export is a regular blob in Git, but
+        the candidate's working file is a symlink that status does not report.  The output guard
+        in refresh_reviewed must still refuse to write through it (#3658 review)."""
+        fixture = _RefreshFixture(self)
+        self._require_symlinks(fixture.repo)
+        victim = fixture.repo / "docs" / "guide.md"
+        victim_bytes = victim.read_bytes()
+        run_git(["update-index", "--assume-unchanged", "PUBLIC_EXPORT.json"],
+                cwd=fixture.repo, check=True, capture_output=True)
+        export = fixture.repo / "PUBLIC_EXPORT.json"
+        export.unlink()
+        try:
+            export.symlink_to(Path("docs") / "guide.md")
+        except (OSError, NotImplementedError) as error:  # pragma: no cover - host dependent
+            self.skipTest(f"host cannot create symlinks: {error}")
+        status = run_git(["status", "--porcelain"], cwd=fixture.repo,
+                         check=True, capture_output=True, text=True).stdout
+        self.assertEqual(status, "", "the alias must be invisible to status for this test")
+
+        with self.assertRaises(provenance_ledger.RefreshError) as ctx:
+            provenance_ledger.refresh_reviewed(
+                trusted_ledger=fixture.trusted_ledger,
+                candidate_tree=str(fixture.repo),
+                trusted_tree=fixture.baseline,
+                paths=["docs/guide.md"],
+                trusted_policy=fixture.trusted_policy,
+                trusted_manifest=fixture.trusted_manifest,
+            )
+        self.assertEqual(ctx.exception.code, "REFRESH_OUTPUT_INVALID")
         self.assertEqual(victim.read_bytes(), victim_bytes,
                          "the aliased-to file must not receive the generated export")
 

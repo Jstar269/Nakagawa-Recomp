@@ -1673,6 +1673,105 @@ class TestUnittestFailureReporting(unittest.TestCase):
         self.assertIn("  PASS           python-unittest", output)
         self.assertIn("contrib-check: OK", output)
 
+    def test_a_skip_count_the_gate_cannot_read_is_not_a_pass(self) -> None:
+        """#3658 review: output on stderr splits a test's `-v` skip line, and a reason that is not a
+        string has no quotes.  When the skips read here do not account for unittest's own count and
+        could cover every test, the gate cannot tell whether one ran, so it must not say PASS."""
+        noisy = """
+                import subprocess
+                import sys
+                import unittest
+
+
+                class Noisy(unittest.TestCase):
+                    {extra}
+                    def test_noisy(self):
+                        {noise}
+                        self.skipTest("synthetic noisy skip")
+            """
+        for name, source, detail in (
+            ("test_reporting_noisy_skip",
+             noisy.format(extra="", noise='sys.stderr.write("noise\\n")'),
+             "cannot tell whether any test ran: unittest reported 1 skip(s) in 1 test(s), "
+             "and 0 skip line(s) could be read"),
+            ("test_reporting_child_noise_skip",
+             noisy.format(extra="", noise='subprocess.run([sys.executable, "-c", '
+                                          '"import sys; sys.stderr.write(\'child\\\\n\')"])'),
+             "cannot tell whether any test ran"),
+            ("test_reporting_mixed_noise_skip",
+             noisy.format(extra='@unittest.skip("synthetic decorator skip")\n'
+                                '                    def test_quiet(self):\n'
+                                '                        pass\n',
+                          noise='sys.stderr.write("noise\\n")'),
+             "unittest reported 2 skip(s) in 2 test(s), and 1 skip line(s) could be read"),
+            ("test_reporting_int_reason_skip", """
+                import unittest
+
+
+                class Odd(unittest.TestCase):
+                    @unittest.skipIf(True, 42)
+                    def test_odd(self):
+                        pass
+            """, "every test skipped: 42"),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                lines = [line for line in output.splitlines() if line.split()[1:2] == ["python-unittest"]]
+                self.assertEqual(len(lines), 1, output)
+                self.assertTrue(lines[0].startswith("  SKIP           python-unittest -- "), output)
+                self.assertIn(f"tools.{name}: ", lines[0])
+                self.assertIn(detail, lines[0])
+                self.assertIn("  SKIPPED (a skipped gate is not a pass): python-unittest", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_skip_that_leaves_a_test_running_is_a_pass(self) -> None:
+        """#3658 review: one test that runs is enough for PASS, however close the skips come.  Each
+        module has exactly one test that runs, beside a skipped test, a skipped tearDownClass or a
+        skipped subtest, so counting any of those as a whole test, or allowing one test too few,
+        turns it into SKIP."""
+        for name, source in (
+            ("test_reporting_one_of_two_skipped", """
+                import unittest
+
+
+                class Half(unittest.TestCase):
+                    def test_runs(self):
+                        pass
+
+                    @unittest.skip("synthetic decorator skip")
+                    def test_skipped(self):
+                        pass
+            """),
+            ("test_reporting_teardown_skipped", """
+                import unittest
+
+
+                class Torn(unittest.TestCase):
+                    @classmethod
+                    def tearDownClass(cls):
+                        raise unittest.SkipTest("synthetic teardown skip")
+
+                    def test_runs(self):
+                        pass
+            """),
+            ("test_reporting_one_subtest_skipped", """
+                import unittest
+
+
+                class Partly(unittest.TestCase):
+                    def test_subtests(self):
+                        for value in (1, 2):
+                            with self.subTest(value=value):
+                                if value == 2:
+                                    self.skipTest("synthetic subtest skip")
+            """),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                self.assertIn("  PASS           python-unittest", output)
+                self.assertIn("contrib-check: OK", output)
+                self.assertEqual(status, 0, output)
+
     @staticmethod
     @contextmanager
     def _timed_unit_gate() -> Iterator[list[float]]:
