@@ -13560,7 +13560,7 @@ class GeSampleProbeTests(unittest.TestCase):
             "    if (s_gx_pending) return 1;\n"
             "#endif\n",
         )
-        solid_only = tuple(a + b for a, b in zip(solid_only, mirror_only, strict=True))
+        solid_only = (solid_only[0] + mirror_only[0], solid_only[1] + mirror_only[1])
         after = (
             "    (void)argp;\n",
             "    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0) {\n"
