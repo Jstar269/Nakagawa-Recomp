@@ -5558,6 +5558,47 @@ static bool package_entry_matches(const JsonNode *node, uint32_t address) {
     return package_string(node, &actual) && strcmp(actual, expected) == 0;
 }
 
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], relative[NK_MAX_PATH], root[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2], *text = NULL;
+    size_t length = 0;
+    if (!user_data_root || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package_variant_relative(normalized, enhancement_package_id, relative, sizeof(relative)) ||
+        !package_join_path(root, sizeof(root), user_data_root, relative) ||
+        !package_path_is_within(user_data_root, root) ||
+        !package_direct_file(root, "package.json", path, sizeof(path)) ||
+        !package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error_buf, error_buf_len)) return false;
+    JsonNode *package = json_parse(text, length, error_buf, error_buf_len);
+    free(text);
+    if (!package) return false;
+    const char *exe_relative = NULL, *exe_hash = NULL, *input_exe_hash = NULL;
+    NkRuntimePackageInfo info = {0};
+    bool valid = package_validate_contract(package, title_id, player_abi_version,
+                    &exe_relative, &exe_hash, &input_exe_hash, error_buf, error_buf_len) &&
+        package_direct_file(root, "title-manifest.json", info.launch_manifest_path,
+                            sizeof(info.launch_manifest_path));
+    if (valid) {
+        snprintf(info.launch_manifest_sha256, sizeof(info.launch_manifest_sha256), "%s",
+                 obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+        valid = nk_title_manifest_read_package_title(
+            &info, normalized, title_id, out_title, error_buf, error_buf_len) &&
+            package_entry_matches(obj_get(obj_get(package, "executable"), "guest_entry"),
+                                   out_title->entry.executable_entry) &&
+            package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                   out_title->entry.run_entry);
+    }
+    json_free(package);
+    if (!valid) nk_title_catalog_snapshot_release(out_title);
+    return valid;
+}
+
 bool nk_title_manifest_read_experimental_profile(
     const char *user_data_root, const char *disc_id, const char *title_id,
     const char *selected_executable, NkTitleEntrySnapshot *out_title,

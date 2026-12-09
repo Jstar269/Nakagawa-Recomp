@@ -878,13 +878,13 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     bool selected = false;
     if (game->is_experimental) {
         char profile_hash[65];
-        NkRuntimePackageInfo package = {0};
-        if (nk_launch_validate_runtime_package(root, game, &package, NULL, 0) ==
-                NK_RUNTIME_PACKAGE_OK && package.launch_manifest_path[0]) {
-            selected = nk_title_manifest_read_package_title(
-                &package, game->disc_id, game->title_id, &snapshot,
-                identity_error, sizeof(identity_error));
-        } else {
+        /* This answers only whether a declared data root is present. Full
+         * source/artifact validation stays in prepare and the pre-spawn gate;
+         * a library display must not hash every game to ask about its folder. */
+        selected = nk_title_manifest_read_package_title_for_display(
+            root, game->disc_id, game->enhancement_package_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, &snapshot, identity_error, sizeof(identity_error));
+        if (!selected) {
             selected = nk_title_manifest_read_experimental_profile(
                 root, game->disc_id, game->title_id, game->selected_executable,
                 &snapshot, profile_hash, identity_error, sizeof(identity_error));

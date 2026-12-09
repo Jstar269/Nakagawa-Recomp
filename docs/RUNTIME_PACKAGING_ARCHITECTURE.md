@@ -237,7 +237,9 @@ Packages built for an experimental title also retain `title-manifest.json`, the 
 bytes the planner used. Its SHA-256 must equal `inputs.manifest.sha256`, and it is included in
 the completion manifest. The native package validator checks its title and disc identity,
 schema, executable load binding, and agreement with the package's guest entry and run entry.
-Shared readiness and launch read this validated manifest, so an imported package can launch
+The data-root display probe reads only bounded package and manifest metadata; launch preparation
+and the pre-spawn gate still perform full source-media and artifact validation.
+Shared readiness and launch read this manifest, so an imported package can launch
 even when the importing app still holds its initial zero-layout experimental profile. That
 local profile is left unchanged. Catalogued titles still launch from the catalogue; packages
 without this artifact retain the existing local-profile route. An old Android export for an

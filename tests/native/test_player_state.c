@@ -5014,8 +5014,14 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
         if (i == 0) {
             if (!imported) fprintf(stderr, "generic import: %s\n", reason);
             assert(imported);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+            uint64_t hashes_before_display = nk_title_manifest_source_media_hash_count();
+#endif
             assert(nk_launch_game_data_root_status(destination, &game, NULL, 0, reason, sizeof(reason)) ==
                    NK_LAUNCH_DATA_ROOT_NOT_REQUIRED);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+            assert(nk_title_manifest_source_media_hash_count() == hashes_before_display);
+#endif
             NkLaunchSession *session = (NkLaunchSession *)calloc(1, sizeof(*session));
             assert(session);
             NkResult result = nk_launch_prepare_session(session, &game, destination);
