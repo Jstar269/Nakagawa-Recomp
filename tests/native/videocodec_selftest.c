@@ -1569,6 +1569,9 @@ static void test_h264_subset_licence(void) {
           "h264 licence: a version3 configuration string is refused as --enable-version3");
     why = vc_h264_licence_problem("LGPL version 2.1 or later", "nakagawa-h264-subset", 1);
     CHECK(why && strcmp(why, "CONFIG_GPL is set") == 0, "h264 licence: CONFIG_GPL 1 is refused by name");
+    why = vc_h264_licence_problem("LGPL version 2.1 or later", NULL, 0);
+    CHECK(why && strcmp(why, "no configuration string") == 0,
+          "h264 licence: a missing configuration string is refused by name");
 #ifdef SR_H264_FFMPEG
     /* The subset this build links, read through its own API layer. */
     why = vc_h264_licence_problem(nk_h264_license(), nk_h264_configuration(), nk_h264_gpl_enabled());
