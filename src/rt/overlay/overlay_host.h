@@ -64,6 +64,9 @@ void nk_overlay_host_unbind(NkOverlayHost *host);
    after an unbind; for nk_ui_sdlr_get_stats (tests/native/test_overlay_host.c). */
 struct NkUiSdlr;
 const struct NkUiSdlr *nk_overlay_host_backend(const NkOverlayHost *host);
+/* The UI font bytes the host has read so far (nk_ui_ttf_loaded_bytes): the Japanese face
+   counts only once a page needed it (#4027). 0 for NULL. */
+size_t nk_overlay_host_font_bytes(const NkOverlayHost *host);
 
 /* The overlay's text engine and UI fonts on their own, for the runtime's other nk_ui surface,
    Ace Mode's in-game UI (src/rt/gpu_sdl3vk/ace_ui.h): the same search as

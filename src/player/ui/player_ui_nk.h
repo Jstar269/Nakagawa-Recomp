@@ -2052,6 +2052,8 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 /* Test only: the game whose picture is behind the library (the art rest), -1 for
    none; *shown tells it fading in or whole from fading out. */
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
+/* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
+size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif
