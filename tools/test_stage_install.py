@@ -1171,6 +1171,179 @@ class LinuxInstallTests(unittest.TestCase):
             stage_install.write_desktop_entry(self.root / "in\nstall")
         self.assertFalse((self.data / "applications").exists())
 
+    def _unpacked_archive(self, name: str = "nakagawa-recomp-0.1.0-linux-x64", player: str = "nakagawa_player") -> Path:
+        """A folder as the release archive unpacks: bin/ with the player, no marker, no Git checkout."""
+        dest = self.root / name
+        (dest / "bin").mkdir(parents=True)
+        (dest / "bin" / player).write_bytes(self.player.read_bytes())
+        (dest / "source").mkdir()
+        return dest
+
+    def _run_main(self, *arguments: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = stage_install.main(list(arguments))
+        return status, out.getvalue(), err.getvalue()
+
+    def _entry(self) -> Path:
+        return self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME
+
+    def _icon(self) -> Path:
+        return self.data / "icons" / "hicolor" / "256x256" / "apps" / stage_install.DESKTOP_ICON_NAME
+
+    def test_an_unpacked_archive_gets_its_desktop_entry_without_git_or_staging(self):
+        """#4054: the archive's source/ is no checkout, so the step must not stage or ask Git."""
+        dest = self._unpacked_archive()
+        before = sorted(path.relative_to(dest).as_posix() for path in dest.rglob("*"))
+        refuse = AssertionError("the entry step must not stage or run Git")
+        with mock.patch.object(stage_install, "_git", side_effect=refuse), \
+                mock.patch.object(stage_install, "stage_install", side_effect=refuse), \
+                mock.patch.object(stage_install, "export_source", side_effect=refuse):
+            status, out, err = self._run_main("--dest", str(dest), "--add-desktop-entry", "--arguments=--fullscreen")
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn(f"stage_install: desktop entry {self._entry()}", out)
+        player = (dest / "bin" / "nakagawa_player").resolve()
+        self.assertEqual(stage_install.desktop_entry_player(self._entry()), player)
+        text = self._entry().read_text(encoding="utf-8")
+        self.assertIn(" --fullscreen\n", text)
+        self.assertTrue(self._icon().is_file())
+        # Nothing was added to the unpacked folder: no marker, no staging leftovers.
+        self.assertEqual(sorted(path.relative_to(dest).as_posix() for path in dest.rglob("*")), before)
+
+    def test_the_entry_step_takes_the_players_file_name_and_refuses_a_folder_without_one(self):
+        dest = self._unpacked_archive(player="custom-player")
+        status, _out, err = self._run_main("--dest", str(dest), "--add-desktop-entry")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_PLAYER_MISSING", err)
+        self.assertIn(str((dest / "bin" / "nakagawa_player").resolve()), err)
+        self.assertFalse(self._entry().exists())
+        self.assertFalse(self._icon().exists())
+        status, _out, err = self._run_main("--dest", str(dest), "--add-desktop-entry",
+                                           "--player", "anywhere/custom-player")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(stage_install.desktop_entry_player(self._entry()),
+                         (dest / "bin" / "custom-player").resolve())
+
+    def test_another_live_copys_entry_is_not_taken_over_and_a_moved_folders_is_replaced(self):
+        first = self._unpacked_archive("first")
+        second = self._unpacked_archive("second")
+        self.assertEqual(self._run_main("--dest", str(first), "--add-desktop-entry")[0], 0)
+        original = self._entry().read_bytes()
+        status, _out, err = self._run_main("--dest", str(second), "--add-desktop-entry")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_OTHER_COPY", err)
+        self.assertIn(str((first / "bin" / "nakagawa_player").resolve()), err)
+        self.assertEqual(self._entry().read_bytes(), original)
+        # The same folder again is not another copy.
+        self.assertEqual(self._run_main("--dest", str(first), "--add-desktop-entry")[0], 0)
+        # Moved: the entry's player is gone, so the folder's new place takes the entry.
+        moved = self.root / "moved"
+        first.rename(moved)
+        self.assertEqual(self._run_main("--dest", str(moved), "--add-desktop-entry")[0], 0)
+        self.assertEqual(stage_install.desktop_entry_player(self._entry()),
+                         (moved / "bin" / "nakagawa_player").resolve())
+
+    def test_remove_desktop_entry_removes_only_this_folders_entry(self):
+        first = self._unpacked_archive("first")
+        second = self._unpacked_archive("second")
+        status, out, err = self._run_main("--dest", str(first), "--remove-desktop-entry")
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("no desktop entry to remove", out)
+        self.assertEqual(self._run_main("--dest", str(first), "--add-desktop-entry")[0], 0)
+        status, _out, err = self._run_main("--dest", str(second), "--remove-desktop-entry")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_NOT_THIS_COPY", err)
+        self.assertTrue(self._entry().is_file())
+        self.assertTrue(self._icon().is_file())
+        status, out, err = self._run_main("--dest", str(first), "--remove-desktop-entry")
+        self.assertEqual((status, err), (0, ""))
+        self.assertFalse(self._entry().exists())
+        self.assertFalse(self._icon().exists())
+        self.assertIn(f"stage_install: removed {self._entry()}", out)
+        # An entry this tool cannot read a player from is nobody's to remove.
+        self._entry().write_text("[Desktop Entry]\nType=Application\n", encoding="utf-8")
+        status, _out, err = self._run_main("--dest", str(first), "--remove-desktop-entry")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_NOT_THIS_COPY", err)
+        self.assertTrue(self._entry().is_file())
+
+    def test_a_staged_install_records_and_forgets_an_entry_added_later(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo)
+        self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry")[0], 0)
+        marker = json.loads((dest / stage_install.MARKER).read_text(encoding="utf-8"))
+        self.assertEqual(marker["integration"], [str(self._entry()), str(self._icon())])
+        self.assertEqual(self._run_main("--dest", str(dest), "--remove-desktop-entry")[0], 0)
+        marker = json.loads((dest / stage_install.MARKER).read_text(encoding="utf-8"))
+        self.assertEqual(marker["integration"], [])
+        self.assertFalse(self._entry().exists())
+
+    def test_the_entry_steps_go_with_no_other_mode_and_are_refused_on_windows(self):
+        dest = self._unpacked_archive()
+        for extra in (["--desktop-shortcut"], ["--uninstall"], ["--remove-desktop-entry"],
+                      ["--portable-tar", str(self.root / "x.tar.gz")]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                stage_install.main(["--dest", str(dest), "--add-desktop-entry", *extra])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            stage_install.main(["--add-desktop-entry"])
+        with mock.patch.object(stage_install, "IS_WINDOWS", True):
+            for flag in ("--add-desktop-entry", "--remove-desktop-entry"):
+                status, _out, err = self._run_main("--dest", str(dest), flag)
+                self.assertEqual(status, 1)
+                self.assertIn("INSTALL_DESKTOP_ENTRY_UNSUPPORTED", err)
+        self.assertFalse(self._entry().exists())
+
+    def test_a_restage_with_another_player_name_does_not_leave_a_dead_entry(self):
+        """#3921: the recorded entry would keep starting the player file the restage removes."""
+        dest = self.root / "install"
+        players = {}
+        for name in ("custom-a", "custom-b"):
+            players[name] = self.root / name
+            players[name].write_bytes(self.player.read_bytes())
+        real_stage = stage_install.stage_install
+
+        def stage_with_fixture(target, source, **kwargs):
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture):
+            status, _out, err = self._run_main("--dest", str(dest), "--player", str(players["custom-a"]),
+                                               "--desktop-shortcut")
+            self.assertEqual((status, err.count("FAIL")), (0, 0))
+            first = (dest / "bin" / "custom-a").resolve()
+            self.assertEqual(stage_install.desktop_entry_player(self._entry()), first)
+            # The same name again, without the flag, is today's behaviour: staged, entry kept.
+            status, _out, _err = self._run_main("--dest", str(dest), "--player", str(players["custom-a"]))
+            self.assertEqual(status, 0)
+            # Another name without the flag: refused before bin/ is replaced.
+            status, _out, err = self._run_main("--dest", str(dest), "--player", str(players["custom-b"]))
+            self.assertEqual(status, 1)
+            self.assertIn("INSTALL_DESKTOP_ENTRY_STALE", err)
+            self.assertIn("--desktop-shortcut", err)
+            self.assertTrue(first.is_file())
+            self.assertFalse((dest / "bin" / "custom-b").exists())
+            self.assertEqual(stage_install.desktop_entry_player(self._entry()), first)
+            # With the flag the entry follows the new player.
+            status, _out, _err = self._run_main("--dest", str(dest), "--player", str(players["custom-b"]),
+                                                "--desktop-shortcut")
+            self.assertEqual(status, 0)
+            second = (dest / "bin" / "custom-b").resolve()
+            self.assertEqual(stage_install.desktop_entry_player(self._entry()), second)
+            self.assertTrue(second.is_file())
+            self.assertFalse(first.exists())
+            # An entry the user deleted holds nothing back.
+            self._entry().unlink()
+            status, _out, _err = self._run_main("--dest", str(dest), "--player", str(players["custom-a"]))
+            self.assertEqual(status, 0)
+
+    def test_an_entry_value_reads_back_through_its_escapes(self):
+        self.assertEqual(stage_install._entry_string_value("  \\sa\\\\b\\tc\\s "), " a\\b\tc ")
+        self.assertEqual(stage_install._entry_string_value("/plain/path"), "/plain/path")
+        entry = self.root / "odd.desktop"
+        entry.write_bytes(b"\xff\xfe")
+        self.assertIsNone(stage_install.desktop_entry_player(entry))
+        self.assertIsNone(stage_install.desktop_entry_player(self.root / "absent.desktop"))
+
     def test_desktop_icon_is_a_256_pixel_png(self):
         _, icon = stage_install.write_desktop_entry(self.root / "install")
         data = icon.read_bytes()
