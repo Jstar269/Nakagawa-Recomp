@@ -4646,9 +4646,9 @@ static void memstick_bring_in_nested_at_length(const char *base, const char *nam
     memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-OTHER", "ANEW", "AM02");
     char unit[NK_MAX_PATH];
     memstick_fixture_path(unit, root, "TEST00003/PSP/SAVEDATA/B-STAGE");
-    memstick_fixture_path(path, unit, "n");
-    assert(nk_platform_mkdir_p(path));
-    memstick_fixture_path(path, path, "N.BIN");
+    memstick_fixture_path(folder, unit, "n");
+    assert(nk_platform_mkdir_p(folder));
+    memstick_fixture_path(path, folder, "N.BIN");
     write_file_utf8(path, "NNNN");
     memstick_fixture_path(folder, unit, chain);
     assert(nk_platform_mkdir_p(folder));
@@ -4676,8 +4676,8 @@ static void memstick_bring_in_nested_at_length(const char *base, const char *nam
         assert(nk_platform_path_missing(published));
     } else {
         assert(got == NK_MEMSTICK_COLLISION_COPIED);
-        memstick_fixture_path(path, published, "n");
-        memstick_fixture_path(path, path, "N.BIN");
+        memstick_fixture_path(folder, published, "n");
+        memstick_fixture_path(path, folder, "N.BIN");
         assert_file_text(path, "NNNN");
         memstick_fixture_path(path, published, chain);
         assert(nk_platform_dir_exists(path));
