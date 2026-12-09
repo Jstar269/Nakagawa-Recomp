@@ -1904,6 +1904,14 @@
       }
     },
     {
+      "path": "docs/RELEASE_NOTES_v0.1.0.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/RELEASE_SIGNING.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -12615,6 +12623,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "psp-oracle-hle-measure-probe",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/fixtures/psp_oracle/probe_hle_nostart_helper.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "psp-oracle-hle-nostart-helper-20261208",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null

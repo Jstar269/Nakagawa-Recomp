@@ -20,7 +20,7 @@
 
 uint8_t *g_mem;
 CpuState *s_cpu;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 int g_hle_depth;
 volatile int g_sr_vram_read_pending;
 

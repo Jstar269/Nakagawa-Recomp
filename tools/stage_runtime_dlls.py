@@ -116,6 +116,27 @@ LINUX_LIBRARY_CONTENT_RELEASE: Mapping[str, tuple[re.Pattern[bytes], str]] = {
     ),
 }
 
+#: What a release's ``libSDL3.so.0`` must be able to open on a user's desktop (#4055), as
+#: ``(what it is for, the library SDL3 opens for it)``. SDL3 picks its video, audio and input
+#: backends when it is built, from the development packages present then, and opens each
+#: one's library at run time by name, so none is a ``DT_NEEDED`` entry and the runtime
+#: manifest cannot show which exist: an SDL3 built on a machine without them stages and
+#: audits like any other and then opens no window or plays no sound. The name SDL3 would
+#: open is compiled into its data, and a backend linked directly is a ``DT_NEEDED`` string
+#: instead; either way the NUL-terminated name is in the file. The bytes are only read.
+LINUX_DESKTOP_BACKENDS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "libSDL3.so.0": (
+        ("X11 video", "libX11.so.6"),
+        ("Wayland video", "libwayland-client.so.0"),
+        ("Wayland window decorations", "libdecor-0.so.0"),
+        ("PipeWire audio", "libpipewire-0.3.so.0"),
+        ("PulseAudio audio", "libpulse.so.0"),
+        ("ALSA audio", "libasound.so.2"),
+        ("udev device discovery (controllers)", "libudev.so.1"),
+        ("D-Bus desktop services", "libdbus-1.so.3"),
+    ),
+}
+
 #: Default toolchain bin directory used when no override resolves.
 DEFAULT_TOOLCHAIN_BIN = Path("C:/msys64/ucrt64/bin")
 
@@ -1040,6 +1061,36 @@ def verify_runtime_manifest(
     return manifest
 
 
+def missing_desktop_backends(library: Path, backends: Sequence[tuple[str, str]]) -> list[str]:
+    """The entries of ``backends`` whose library name ``library``'s bytes do not carry."""
+    data = library.read_bytes()
+    return [f"{purpose} ({name})" for purpose, name in backends
+            if b"\0" + name.encode("ascii") + b"\0" not in data]
+
+
+def verify_desktop_backends(target_dir: Path) -> list[str]:
+    """Refuse a staged library that lacks a backend a desktop needs; return the names checked.
+
+    For each library of :data:`LINUX_DESKTOP_BACKENDS` in ``target_dir``: a missing file is
+    ``RUNTIME_FILE_MISSING``, a backend its bytes do not name ``RUNTIME_LIBRARY_BACKEND_MISSING``.
+    A release stage runs this; a development install may carry a console build of SDL3.
+    """
+    checked = []
+    for soname, backends in LINUX_DESKTOP_BACKENDS.items():
+        library = target_dir / soname
+        if not library.is_file():
+            raise StageError(f"RUNTIME_FILE_MISSING: {soname} is not in {target_dir}")
+        missing = missing_desktop_backends(library, backends)
+        if missing:
+            raise StageError(
+                f"RUNTIME_LIBRARY_BACKEND_MISSING: {library} was built without {', '.join(missing)}; "
+                "a release needs every one of them, so build it where their development packages "
+                "are installed (docs/PREVIEW_RELEASE.md, \"Linux archive\")"
+            )
+        checked.append(soname)
+    return checked
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1086,7 +1137,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help=f"stage nothing; check the target against its {RUNTIME_MANIFEST_NAME}",
     )
+    manifest_mode.add_argument(
+        "--verify-desktop-backends",
+        action="store_true",
+        help="stage nothing; check that the target's libSDL3.so.0 was built with the video, audio and "
+             "controller backends a Linux desktop needs (a release stage)",
+    )
     args = parser.parse_args(argv)
+
+    if args.verify_desktop_backends:
+        try:
+            checked = verify_desktop_backends(args.target)
+        except (StageError, OSError) as exc:
+            print(f"stage_runtime_dlls: FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"stage_runtime_dlls: desktop backends present in {', '.join(checked)} in {args.target}")
+        return 0
 
     if args.verify_runtime_manifest or args.write_runtime_manifest_only:
         try:
