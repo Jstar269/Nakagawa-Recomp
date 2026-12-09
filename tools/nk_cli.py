@@ -4726,7 +4726,7 @@ def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
     if captures:
         st.reporter.log(
             f"CODE_CAPTURES: translating {len(captures)} recorded code capture(s) of "
-            f"{st.disc_id} (#1933; Experimental: not yet measured on a retail title)"
+            f"{st.disc_id} (Experimental: not yet measured on a retail title)"
         )
     return captures
 
