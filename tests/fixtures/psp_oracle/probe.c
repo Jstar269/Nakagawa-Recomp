@@ -11704,14 +11704,16 @@ struct at3y_cell {
     uint32_t delay;
 };
 
-/* Delays from 0 to 3072 over 8 frames; the fit boundary (samples + delay + 69 = frames x 1024) and
-   one sample past it, as the 2026-12-04 run measured with silent frames. */
+/* Delays from 0 to 3072 over 8 frames; then, for each delay #3703 names (1855, 1914, 1978, 1979),
+   the fit boundary (samples + delay + 69 = frames x 1024) and one sample past it, the shapes the
+   2026-12-04 run measured with silent frames; and 3000 at its boundary. */
 static const struct at3y_cell k_at3y_cells[] = {
     {8u, 4096u, 0u}, {8u, 4096u, 955u}, {8u, 4096u, 1024u}, {8u, 4096u, 1387u},
     {8u, 4096u, 1855u}, {8u, 4096u, 1914u}, {8u, 4096u, 1978u}, {8u, 4096u, 1979u},
     {8u, 4096u, 2000u}, {8u, 4096u, 2047u}, {8u, 4096u, 2048u}, {8u, 4096u, 3000u},
-    {8u, 4096u, 3072u}, {4u, 2172u, 1855u}, {4u, 2173u, 1855u}, {4u, 2049u, 1978u},
-    {4u, 2048u, 1979u}, {5u, 2051u, 3000u},
+    {8u, 4096u, 3072u}, {4u, 2172u, 1855u}, {4u, 2173u, 1855u}, {3u, 1089u, 1914u},
+    {3u, 1090u, 1914u}, {4u, 2049u, 1978u}, {4u, 2050u, 1978u}, {4u, 2048u, 1979u},
+    {4u, 2049u, 1979u}, {5u, 2051u, 3000u},
 };
 
 /* at3-synth (#3703), the same text in tests/native/atrac3p_bridge_selftest.c and
