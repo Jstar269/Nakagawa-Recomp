@@ -225,6 +225,16 @@ The **Where** column of each table names the places a code can appear:
 
 | Code | Where | Meaning |
 | --- | --- | --- |
+| `BRING_IN_COPY_MISMATCH` | player | The Bring In copy did not match the expected fingerprint; the source may have changed during the copy. |
+| `BRING_IN_DESTINATION_CONFLICT` | player | The destination path for a Bring In unit already exists and differs from the expected content. |
+| `BRING_IN_INVALID` | player | The Bring In offer was invalid: missing fields, unknown slot, or an unsupported decision. |
+| `BRING_IN_IO` | player | An I/O error occurred during the Bring In operation; the record is left as it was. |
+| `BRING_IN_JOURNAL_DAMAGED` | player | The Bring In journal (intent or receipt) is damaged or malformed and cannot be read. |
+| `BRING_IN_JOURNAL_MISSING` | player | The Bring In journal folder or intent file is missing; the operation has not been started. |
+| `BRING_IN_LAYOUT_BLOCKED` | player | The shared Memory Stick layout is not ready (the first move is incomplete or the stick is absent). |
+| `BRING_IN_PATH_TOO_LONG` | player | A path created by the Bring In operation exceeds the platform limit. |
+| `BRING_IN_SOURCE_CHANGING` | player | The source folder for a Bring In unit changed while it was being copied. |
+| `BRING_IN_SOURCE_UNREADABLE` | player | The source folder for a Bring In unit could not be read. |
 | `DISPLAY_PROGRESS_UNVERIFIED` | report | The runtime's telemetry did not show whether the game set up its display. |
 | `ENTRY_NOT_COMPILED` | report | The executable's entry has no generated function. |
 | `EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP` | report | The runtime exited cleanly before the game set up its display. |
@@ -244,10 +254,18 @@ The **Where** column of each table names the places a code can appear:
 | `LOOSE_CONTENT_ROOTS_UNAVAILABLE` | report | The manifest's loose-content folders could not be resolved against the title's data folder for the launch. |
 | `MANIFEST_MISMATCH` | player | Launch preparation failed with an error about the title's manifest, profile or catalogue entry. |
 | `MIGRATION_COPY_INCOMPLETE` | player | Named with `SAVES_NOT_MOVED`: a save could not be copied to the shared Memory Stick during the first move, for a reason no more specific code names. The old save folders are unchanged, and the next start carries on from the last save copied whole. |
+| `MIGRATION_COPY_MISMATCH` | player | A copied save unit did not match its expected fingerprint after the copy was written. |
 | `MIGRATION_DESTINATION_CONFLICT` | player | Named with `SAVES_NOT_MOVED`: the place a save was to be copied to (on the Memory Stick being built, or in `Kept copies`) already holds something different, and the move never replaces it. The old save folders are unchanged. |
 | `MIGRATION_JOURNAL_DAMAGED` | player | Named with `SAVES_NOT_MOVED`: the first move's own plan or progress record in the saves folder is damaged, so the move does not go on. The old save folders are unchanged. |
+| `MIGRATION_JOURNAL_MISSING` | player | The migration journal (plan or progress) is missing; the first move has not been started. |
+| `MIGRATION_NO_SPACE` | player | Not enough free space on the saves volume to complete the migration. |
+| `MIGRATION_PLAN_IO` | player | An I/O error occurred reading or writing the migration plan file. |
+| `MIGRATION_PLAN_UNREADABLE` | player | The migration plan file exists but is damaged, malformed, or has an unsupported schema version. |
+| `MIGRATION_PROMOTION_IO` | player | An I/O error occurred promoting the staged save data to the active Memory Stick. |
 | `MIGRATION_SOURCE_CHANGING` | player | Named with `SAVES_NOT_MOVED`: old save folders changed while their saves were being moved. When the card can name them, it offers **Start without these saves**. |
+| `MIGRATION_SOURCE_RECORD_IO` | player | An I/O error occurred writing the per-source record for the migration journal. |
 | `MIGRATION_SOURCE_UNREADABLE` | player | Named with `SAVES_NOT_MOVED`: old save folders cannot be read. When the card can name them, it offers **Start without these saves**. |
+| `MIGRATION_SPACE_UNREADABLE` | player | The available disk space on the saves volume could not be determined. |
 | `MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP` | report | The game module unloaded itself before it set up its display. |
 | `NATIVE_RUNTIME_CRASH` | report | The native runtime reported a crash. |
 | `NO_FRAME_SUBMISSIONS` | report | No checked frame reached the presenter. |
@@ -264,9 +282,23 @@ The **Where** column of each table names the places a code can appear:
 | `RUNTIME_START_TIMEOUT` | player | The game's process wrote no boot event within the start time limit, so the player stopped it. |
 | `RUNTIME_TRACE_UNAVAILABLE` | report | The runtime could not read a usable reference trace. |
 | `RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP` | report | The run's time budget ended while the game was still running, before it set up its display. |
+| `SAVES_CLAIMS_ABSENT` | player | The claims record for a game does not exist on the shared Memory Stick. |
+| `SAVES_CLAIMS_DAMAGED` | player | The claims record is damaged, malformed, or has an unsupported schema version. |
+| `SAVES_CLAIMS_FULL` | player | The claims record has reached its maximum number of game names or paths. |
+| `SAVES_CLAIMS_IO` | player | An I/O error occurred reading or writing the claims record; it is left as it is. |
+| `SAVES_CLAIMS_NAME_REFUSED` | player | A game name or path was refused because the claims record cannot hold it. |
+| `SAVES_CLAIMS_NEWER` | player | The claims record was written by a newer version of Nakagawa and cannot be read. |
+| `SAVES_LAYOUT_ABSENT` | player | The saves folder layout record (nakagawa-saves.json) does not exist. |
+| `SAVES_LAYOUT_DAMAGED` | player | The layout record is damaged, malformed, or has an unsupported schema version. |
+| `SAVES_LAYOUT_INVALID` | player | The layout record is invalid: missing fields, unknown state, or inconsistent sources. |
 | `SAVES_LAYOUT_IO` | player | The saves folder's layout record (`nakagawa-saves.json`) is there but cannot be opened or read, for example because another program holds it, or the saves folder's paths cannot be named. No game starts on the shared Memory Stick and every Saves page action refuses; the record is left as it is. |
+| `SAVES_LAYOUT_NEWER` | player | The layout record was written by a newer version of Nakagawa and cannot be read. |
 | `SAVES_MOVE_CANCELLED` | player | **Cancel** was chosen while the saves were being moved to the shared Memory Stick. The game is not started and no error card is shown; the next start carries on from the last save copied whole. |
 | `SAVES_NOT_MOVED` | player | The game was not started because the saves could not be moved to the shared Memory Stick; the details name the reason (a `MIGRATION_*` or `SAVES_LAYOUT_*` code). Nothing was lost or changed. While the move is under way, Restore, Add a save and Remove with saves on the Saves page refuse with this code. |
+| `SAVES_OWNERSHIP_INVALID` | player | The ownership query was invalid: no saves folder, no game list, or an unknown game index. |
+| `SAVES_OWNERSHIP_IO` | player | An I/O error occurred reading the stick, plan, or claims during ownership classification. |
+| `SAVES_STICK_NOT_READY` | player | The shared Memory Stick is not ready (the first move has not completed or the stick is absent). |
+| `SAVES_STICK_UNREADABLE` | player | The shared Memory Stick exists but cannot be read (a link, ambiguous names, or an unreadable entry). |
 | `STAGED_EXECUTABLE_INVALID` | player | The staged executable is missing, unreadable, or not a PSP executable the title manifest accepts. |
 | `STICK_IN_USE` | player | Another game, or another copy of Nakagawa, has the shared Memory Stick, so this game was not started or the Saves page change was refused. The card names the running game when it can; close it and try again. |
 | `TITLE_DATA_MISSING` | player | The data folder the title manifest names was not found when the game was launched. |
