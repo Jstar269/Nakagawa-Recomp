@@ -561,21 +561,22 @@ static uint8_t *g_mem_base;
 
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count;
-int g_sr_heap_watch;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
+int g_sr_heap_watch_storage;
 int g_sr_metadata_watch;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
@@ -47773,20 +47774,31 @@ static void test_inline_stores_match_full_bodies(void) {
     }
     expect(stores_ok, "inline stores land where the full loads read through every view");
     int gating_ok = sr_store_plain();
-    g_sr_store_context_pc = 0x08801000u;
+    sr_set_store_context_pc(0x08801000u);
     gating_ok &= !sr_store_plain();
-    g_sr_store_context_pc = 0u;
-    g_sr_last_writer_enabled = 1;
+    sr_set_store_context_pc(0u);
+    sr_set_last_writer_enabled(1);
     gating_ok &= !sr_store_plain();
-    g_sr_last_writer_enabled = 0;
-    g_sr_mem_watch_count = 1;
+    sr_set_last_writer_enabled(0);
+    sr_set_mem_watch_count(1);
     gating_ok &= !sr_store_plain();
-    g_sr_mem_watch_count = 0;
-    g_sr_heap_watch = 1;
+    sr_set_mem_watch_count(0);
+    sr_set_heap_watch(1);
     gating_ok &= !sr_store_plain();
-    g_sr_heap_watch = 0;
+    sr_set_heap_watch(0);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    gating_ok &= !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
     gating_ok &= sr_store_plain();
     expect(gating_ok, "each armed store instrument sends stores to the full body");
+    /* One instrument disarming leaves the others armed (#3978): each owns only its bit. */
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
+    int shared_ok = !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
+    shared_ok &= sr_store_plain();
+    expect(shared_ok, "a store instrument that disarms leaves another one armed");
 }
 
 static void test_bulk_guest_span_atomicity(void) {
