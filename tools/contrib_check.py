@@ -2162,8 +2162,11 @@ _UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
 _UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (.*)$", re.MULTILINE)
 # A fixture's own header, ``setUpClass (module.Class)`` or ``setUpModule (module)``, and the line
 # unittest prints for a test that has a docstring: the name alone, the docstring and result below.
-_UNITTEST_FIXTURE = re.compile(r"(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \(\w+(?:\.\w+)*\)")
-_UNITTEST_NAME_ALONE = re.compile(r"\w+ \(\w+(?:\.\w+)+\)")
+# A class defined in a function has ``<locals>`` in its dotted name.
+_UNITTEST_DOTTED = r"[\w<>]+(?:\.[\w<>]+)*"
+_UNITTEST_FIXTURE = re.compile(
+    rf"(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \({_UNITTEST_DOTTED}\)")
+_UNITTEST_NAME_ALONE = re.compile(rf"\w+ \({_UNITTEST_DOTTED}\.\w+\)")
 _UNITTEST_SKIP_COUNT = re.compile(r"skipped=(\d+)")
 
 

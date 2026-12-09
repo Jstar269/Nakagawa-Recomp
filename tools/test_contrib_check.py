@@ -1726,7 +1726,8 @@ class TestUnittestFailureReporting(unittest.TestCase):
 
     def test_a_skip_that_leaves_a_test_running_is_a_pass(self) -> None:
         """#3658 review: one test that runs is enough for PASS, however close the skips come.  Each
-        module has exactly one test that runs, beside a skipped test, a skipped tearDownClass or a
+        module has exactly one test that runs, beside a skipped test, a skipped tearDownClass (also
+        of a class defined in a function, whose name holds `<locals>`, fourth review round) or a
         skipped subtest, so counting any of those as a whole test, or allowing one test too few,
         turns it into SKIP."""
         for name, source in (
@@ -1753,6 +1754,24 @@ class TestUnittestFailureReporting(unittest.TestCase):
 
                     def test_runs(self):
                         pass
+            """),
+            ("test_reporting_local_class_teardown_skipped", """
+                import unittest
+
+
+                def make():
+                    class Local(unittest.TestCase):
+                        @classmethod
+                        def tearDownClass(cls):
+                            raise unittest.SkipTest("synthetic teardown skip")
+
+                        def test_runs(self):
+                            pass
+
+                    return Local
+
+
+                Exported = make()
             """),
             ("test_reporting_one_subtest_skipped", """
                 import unittest
@@ -1864,6 +1883,21 @@ class TestUnittestFailureReporting(unittest.TestCase):
                     @unittest.skip("optional fixture unavailable")
                     def test_skipped(self):
                         \"\"\"setUpClass (synthetic.Fixture)\"\"\"
+            """, "every test skipped: optional fixture unavailable"),
+            ("test_reporting_local_fixture_header_docstring_skipped", """
+                import unittest
+
+
+                def make():
+                    class Local(unittest.TestCase):
+                        @unittest.skip("optional fixture unavailable")
+                        def test_skipped(self):
+                            \"\"\"setUpClass (synthetic.Fixture)\"\"\"
+
+                    return Local
+
+
+                Exported = make()
             """, "every test skipped: optional fixture unavailable"),
             ("test_reporting_skipped_test_and_teardown", """
                 import unittest
