@@ -140,6 +140,23 @@ def _record_optional_glslc(vulkan_root: Path) -> dict[str, Any]:
     }
 
 
+def system_vulkan_prefix(explicit: Path | str | None, *, windows: bool | None = None,
+                         prefixes: tuple[Path, ...] = (Path("/usr"), Path("/usr/local"))) -> Path | None:
+    """The prefix holding a POSIX host's own Vulkan headers, or None (always None on Windows).
+
+    A Linux build has no Vulkan SDK folder (``Include/vulkan/vulkan.h`` and ``Lib/vulkan-1.lib``):
+    the headers are the distribution's, under ``<prefix>/include/vulkan``, and the loader is the
+    host's ``libvulkan.so.1``. ``explicit`` names the one prefix to accept; without it the first
+    of ``prefixes`` that holds ``include/vulkan/vulkan_core.h`` is taken.
+    """
+    if os.name == "nt" if windows is None else windows:
+        return None
+    for prefix in ((Path(explicit),) if explicit is not None and str(explicit).strip() else prefixes):
+        if (prefix / "include" / "vulkan" / "vulkan_core.h").is_file():
+            return prefix
+    return None
+
+
 def _detect_vulkan_version(vk_path: Path) -> str:
     """Determine Vulkan SDK version from directory name or header."""
     if re.match(r"^\d+(?:\.\d+)+$", vk_path.name):
@@ -234,7 +251,13 @@ def record_observed_toolchain(
         raise RuntimeError("Failed to extract SDL3 version from provider headers")
 
     # Vulkan SDK detection
-    vk_root = vulkan_sdk.discover_vulkan_sdk(explicit=vulkan_sdk_path)
+    try:
+        vk_root = vulkan_sdk.discover_vulkan_sdk(explicit=vulkan_sdk_path)
+    except vulkan_sdk.VulkanSdkError:
+        system_prefix = system_vulkan_prefix(vulkan_sdk_path)
+        if system_prefix is None:
+            raise
+        vk_root = system_prefix
     vk_version = _detect_vulkan_version(vk_root)
     if vk_version == "unknown":
         raise RuntimeError(f"Failed to determine Vulkan SDK version at {vk_root}")

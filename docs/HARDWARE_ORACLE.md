@@ -2178,6 +2178,41 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
 
+- **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
+  (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
+  launch on its own boot (boot 302) at `ef9efd3df`, 18 records and the done record, all PASS, teardown PASS, no
+  exception report. Case 196 is in `tests/fixtures/psp_oracle/probe_hle_measure.c` and loads three helper PRXs
+  built from `tests/fixtures/psp_oracle/probe_hle_nostart_helper.c` without crt0 and with no ELF entry: case 197
+  (no `module_start`, no `module_stop`; exports only `module_info`), case 198 (only a `module_stop`, which writes a
+  marker and returns 0) and case 199 (as case 197 plus one library export). The raw envelope and host0 log stay in
+  the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-08) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-NOSTART-001` | `nostart-load-query`, `nostart-start`, `nostart-unload-started`, `nostart-unload-started-stop`, `nostart-stop-unload`, `nostart-stop-loaded`, `nostart-start-twice`, `nostart-reload-loaded`, `nostart-reload-started`, `nostart-reload-after-unload`, `nostart-lib-load-start`, `nostart-lib-reload-started`, `nostart-lib-unload-started`, `stoponly-load-query`, `stoponly-unload-started`, `stoponly-unload-started-stop`, `stoponly-stop-unload`, `nostart-cleanup` (boot 302) | the game context, a helper with a `module_start`, a `module_stop` that returns nonzero | MEASURED (`hle-module-nostart`) |
+
+  `hle-module-nostart` (#3939): every status word is preset to a sentinel, so a status the call did not write
+  shows.
+
+  | Cell | PSP result |
+  | --- | --- |
+  | load the start-less helper | a UID; `sceKernelQueryModuleInfo` gave `entry_addr` `0xffffffff`, text address `0x0a0ef800`, `nsegment` 1; `sceKernelGetModuleIdByAddress` answered right after the load |
+  | `sceKernelStartModule` (no `module_start`) | returned the UID; status written 0 |
+  | `sceKernelUnloadModule` right after the start | `0x80020138` (NOT_REMOVABLE); the module stayed, its query returned 0 |
+  | `sceKernelStopModule` of the started start-less module | 0; status not written (no `module_stop`) |
+  | `sceKernelUnloadModule` after the stop | returned the UID; `sceKernelGetModuleIdByAddress` afterwards `0x8002012e` |
+  | `sceKernelStopModule` before any start | `0x80020134`; status not written |
+  | `sceKernelUnloadModule` of a never-started module | returned the UID |
+  | a second `sceKernelStartModule` | `0x80020001`; status not written |
+  | a second `sceKernelLoadModule` of the same path while the first is loaded or started | succeeded: a new UID, its image at the first one's text address + `0x200` |
+  | `sceKernelLoadModule` after an unload | a new UID; text address `0x0a0ef800` reused; a UID value can recur later (`0x05512761` was seen twice) |
+  | the library helper | as the start-less helper; its second load succeeded with the library export declared twice |
+  | stop-only helper: unload while started | `0x80020138`; `module_stop` not run |
+  | stop-only helper: `sceKernelStopModule` | 0, status 0, `module_stop` ran once with argument size 4; the unload after it returned the UID |
+
+  So a module with no `module_start` starts, cannot be unloaded until it is stopped, and stops with 0 whether or
+  not it has a `module_stop`; a second start of it is refused.
+
 - **PSP-3000 single-case run of `hle-self-stop-unload` (2026-11-08)**: system software 6.6.0 as reported by
   `pspver`, operator-declared model PSP-3000, XMB context, one launch on its own boot (boot 165) at `935f225d`,
   harness verdict ok, 6 records, all PASS, no exception, no hang. Case 167 is in
@@ -4360,6 +4395,7 @@ not expected PSP values.
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
+| `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
 | `hle-utility-dialogs` | `PSP-HLE-UTILITY-DIALOG-001` | `NOT_RUN` (captured twice, PSP-3000, game context, 2026-11-12 boots 204 and 206; not acceptance-eligible) | Built #1386 dialog timing and wrong-state cells; no hardware result is claimed. A netconf dialog (boot 204) and a gamedata install dialog (boot 206) stayed RUNNING to the poll cap and the console then needed a power cycle: [captures](#psp-hle-utility-dialog-001-captures-2026-11-12). |
 | `hle-utility-netconf-sharing` | `PSP-HLE-UTILITY-DIALOG-002` | `CAPTURED` (2026-11-13 UTC, PSP-3000, boot 211, game context, `e8b9b0cd5`; game sharing stayed RUNNING to the poll cap, the netconf cells did not run, and the console needed a power cycle; not acceptance-eligible) | See [PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). Built #1386 game sharing and netconf dialog cells (case 166), game sharing first and netconf last, with no savedata and no gamedata install dialog; no hardware result is claimed. POWER RISK, owner present, one launch per boot: case 161's netconf dialog stuck RUNNING on boot 204 ([captures](#psp-hle-utility-dialog-001-captures-2026-11-12)), so netconf-timing is expected to stick here too and the console to need a power cycle either way (on boot 204 it followed a net teardown that completed; case 166 tears down as case 161 does). Game context, WLAN switch on; the game sharing dialog is expected to use the PSP's ad hoc radio, and nothing is sent to an access point or any server. |
 | `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |

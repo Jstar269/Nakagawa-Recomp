@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 174)
+        self.assertEqual(len(routes), 178)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4045,7 +4045,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201}
-                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
+                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
+                         | {196, 197, 198, 199},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5116,6 +5117,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-11-17 (UTC) acceptance-eligible safe-scalar (#2640, boot 221, XMB context)
                 # run of 86279e852.
                 "PSP-SAFE-SCALAR-001",
+                # The 2026-12-08 hle-module-nostart (#3939, boot 302, XMB context) run of
+                # ef9efd3df.
+                "PSP-HLE-MODULE-NOSTART-001",
                 # The 2026-12-08 partition-place (#3908, boot 303, XMB context) run of d40719a76.
                 "PSP-KERNEL-PARTITION-001",
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
@@ -7337,6 +7341,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #341 part 2: loads the helper PRX of case 172 (probe_hle_self_stop_helper.c).
         ("hle-self-stop-unload", 167, "hle_self_stop_unload", None,
          "HLE_CASE_SELF_STOP", "PSP-HLE-SELFSTOP-001"),
+        # #3939: loads the three no-start helper PRXs of cases 197-199
+        # (probe_hle_nostart_helper.c).
+        ("hle-module-nostart", 196, "hle_module_nostart", None,
+         "HLE_CASE_MODULE_NOSTART", "PSP-HLE-MODULE-NOSTART-001"),
         # #1892: PSP_O_TRUNC on one probe-owned ms0: file; links the CRT's sceUtility pair only.
         ("hle-io-trunc", 105, "hle_io_trunc", "hle_utility_imports.S",
          "HLE_CASE_IO_TRUNC", "PSP-HLE-IO-TRUNC-001"),
@@ -7491,6 +7499,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # hle-self-stop-unload: the module manager calls the probe makes on its helper PRX.
         "sceKernelLoadModule", "sceKernelStartModule", "sceKernelStopModule",
         "sceKernelUnloadModule", "sceKernelGetModuleIdByAddress",
+        # hle-module-nostart: the module query it makes on each helper instance.
+        "sceKernelQueryModuleInfo",
         # hle-utility-dialogs: the vblank counter, the UMD presence check, the directory calls
         # of its gamedata precheck and cleanup, and the net libraries' Init/Term pairs.
         "sceDisplayGetVcount", "sceUmdCheckMedium",
@@ -7652,12 +7662,19 @@ class HleMeasureProbeTests(unittest.TestCase):
         pairs = re.findall(r"else ifeq \(\$\(CASE\),(hle-[a-z0-9-]+)\)\nCASE_ID = (\d+)",
                            self.makefile)
         # The HLE issue cells (106-107) are routed too, from their own source.
-        # The self stop-unload helper PRX (case 172) is built from its own source, not a family.
-        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172))
+        # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
+        # are built from their own sources, not families.
+        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
+                      ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
+                      ("hle-nostart-lib-helper", 199))
         self.assertEqual(sorted(pairs),
                          sorted((case, str(case_id)) for case, case_id, *_ in registered))
         all_ids = re.findall(r"^CASE_ID = (\d+)$", self.makefile, re.MULTILINE)
         self.assertEqual(len(all_ids), len(set(all_ids)), "duplicate CASE_ID in Makefile")
+
+    def test_module_nostart_is_an_observation_case(self) -> None:
+        # Every PSP-HLE-MODULE-NOSTART-001 record is an unconditional PASS observation (#3939).
+        self.assertIn("hle-module-nostart", parse_golden.HLE_OBSERVATION_CASES)
 
     def test_each_family_links_the_probe_threadman_block_and_only_its_own_block(self) -> None:
         for case, _cid, stem, block, _macro, _test in self.ALL_FAMILIES:

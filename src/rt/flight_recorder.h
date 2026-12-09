@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "debug.h" /* the store instruments' armed word, which arming SR_WATCH notes */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -307,7 +309,14 @@ void sr_trace_window_record(uint32_t pc, const char *text);
  * check the exported flag once and hand an armed store to recomp.h's cold
  * sr_watch_armed_store, so the disabled path adds only a predicted-false branch
  * and no diagnostic call. */
-extern int g_sr_watch_enabled;
+extern int g_sr_watch_enabled_storage;  /* read as g_sr_watch_enabled */
+/* A store instrument's state (debug.h, #3978): read by a name that is not an lvalue and
+ * written only by its setter, which notes SR_WATCH's armed bit. */
+#define g_sr_watch_enabled ((int)g_sr_watch_enabled_storage)
+static inline void sr_set_watch_enabled(int value) {
+    g_sr_watch_enabled_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, value != 0);
+}
 #define SR_WATCH_ACTIVE() (g_sr_watch_enabled)
 void sr_watch_configure(void);
 void sr_watch_note_vblank(uint32_t vblank);

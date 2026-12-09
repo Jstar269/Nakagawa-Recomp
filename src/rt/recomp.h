@@ -307,6 +307,9 @@ extern uint8_t *g_mem;
 #define SR_LITE_VRAM_SIZE    0x00200000u
 #define SR_LITE_SCRATCH_BASE 0x00010000u
 #define SR_LITE_SCRATCH_SIZE 0x00004000u
+#ifndef SR_LITE_FLAT_IMAGE_BYTES
+#define SR_LITE_FLAT_IMAGE_BYTES 0u
+#endif
 
 /* A guest span may cross CPU VRAM views, but never a gap between windows. */
 static inline uint32_t sr_lite_window_remaining(uint32_t address) {
@@ -315,6 +318,10 @@ static inline uint32_t sr_lite_window_remaining(uint32_t address) {
         return SR_RAM_BASE + SR_GUEST_RAM_SIZE - phys;
     if (phys >= SR_VRAM_CPU_BASE && phys < SR_VRAM_CPU_END)
         return SR_VRAM_CPU_END - phys;
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    if (phys < SR_LITE_FLAT_IMAGE_BYTES)
+        return SR_LITE_FLAT_IMAGE_BYTES - phys;
+#endif
     if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
         return SR_LITE_SCRATCH_BASE + SR_LITE_SCRATCH_SIZE - phys;
     return 0u;
@@ -399,6 +406,12 @@ static inline uint8_t *sr_host_address(uint32_t address) {
         return g_mem + (phys - SR_RAM_BASE);
     if (sr_vram_cpu_aperture(phys))
         return g_mem + SR_GUEST_RAM_SIZE + (sr_vram_cpu_address(phys) - SR_VRAM_CPU_BASE);
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    /* The low flat image uses the same address for its scratch intersection as
+     * the full arena does. The layout generator never splits the scratchpad. */
+    if (phys < SR_LITE_FLAT_IMAGE_BYTES)
+        return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + phys;
+#endif
     if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
         return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + (phys - SR_LITE_SCRATCH_BASE);
     fprintf(stderr, "LITE_GUEST_ADDRESS_OUT_OF_RANGE addr=0x%08" PRIx32 "\n", address);
@@ -618,7 +631,14 @@ extern void sr_oor(uint32_t a, uint32_t v, int store);   /* records out-of-range
 /* SR_HEAP_WATCH tracks allocator-owned free headers dynamically, so diagnostics survive
  * allocation-layout changes. The branch stays cold in normal runs; bulk native copy/clear
  * fast paths call sr_heap_note_bulk_write explicitly because they bypass MEM_W*. */
-extern int g_sr_heap_watch;
+extern int g_sr_heap_watch_storage;  /* read as g_sr_heap_watch */
+/* A store instrument's state (debug.h, #3978): read by a name that is not an lvalue and
+ * written only by its setter, which notes the heap watch's armed bit. */
+#define g_sr_heap_watch ((int)g_sr_heap_watch_storage)
+static inline void sr_set_heap_watch(int value) {
+    g_sr_heap_watch_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, value != 0);
+}
 extern int g_sr_metadata_watch;
 extern int g_hle_depth;
 extern CpuState *s_cpu;
@@ -1079,10 +1099,9 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
  * instrumentation armed is a plain host access, small enough to inline; everything else
  * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
 static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
+/* No store instrument armed: one load of their armed word (debug.h, #3978). */
 static inline int sr_store_plain(void) {
-    return !(g_sr_store_context_pc | (uint32_t)g_sr_last_writer_enabled |
-             (uint32_t)g_sr_mem_watch_count | (uint32_t)g_sr_heap_watch |
-             (uint32_t)SR_WATCH_ACTIVE());
+    return sr_store_armed() == 0u;
 }
 static inline uint8_t sr_r8(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);
@@ -1219,8 +1238,8 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
  * that stay valid for the life of the process. False, and private memory as always, when memory
  * is already set up or the arena does not fit. recomp.c neither knows nor asks where it is from. */
 #ifdef SR_LITE_COMPACT_MEMORY
-/* Packed host backing, in RAM / eDRAM / scratchpad order. */
-#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE)
+/* Packed host backing in RAM / eDRAM / scratchpad / optional flat-image order. */
+#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + SR_LITE_FLAT_IMAGE_BYTES)
 #else
 #define SR_GUEST_ARENA_SIZE 0x0c000000u
 #endif
@@ -1530,6 +1549,15 @@ uint32_t sr_register_count(void);  /* number of sr_register() calls performed so
  * in src/rt/stale_code.h (SR_STALE_DETECT, checked at cache-invalidate time,
  * never on this path), so enabling detection cannot slow dispatch itself. */
 RecompFn sr_lookup(uint32_t addr);
+/* The generation of the tables sr_lookup reads (#3986). Every change that can take away or
+ * replace a body it found calls sr_code_tables_changed, which advances it, so a body cached
+ * under an older generation is never returned again: a registration (sr_register, which may
+ * replace a body), a span reset (sr_exec_span_reset), and a runtime-placed module bound,
+ * unbound or reset (its binding takes its range from every static body). Registering a span
+ * only adds ownership, and sr_lookup caches only bodies it found, so it advances nothing.
+ * Defined in guest_interp.c. */
+extern atomic_int_least32_t sr_code_generation;
+void sr_code_tables_changed(void);
 
 /* Guest function names from tools/codegen.py --symbol-map (names and addresses only). The
  * generated sr_register_all() hands over one table sorted by address; size 0 means only the
