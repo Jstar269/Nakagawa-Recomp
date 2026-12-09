@@ -4003,7 +4003,8 @@ static uint64_t ge_timing_next_deadline_us(void) {
 /* Scheduler hook, after each owed VBLANK episode: every waiting finish callback (the ones that
  * episode's handlers raised, and any a thread raised under the mask before the batch). */
 static void ge_finish_deliver_waiting(void) {
-#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+#ifdef __3DS__
+    /* A finish callback that runs now can change the frame: the batch's scanout is not reused. */
     if (ge_finish_masked_pending()) sched_scanout_invalidate();
 #endif
     ge_finish_deliver_masked(s_cpu);

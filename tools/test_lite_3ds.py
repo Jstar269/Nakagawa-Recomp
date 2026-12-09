@@ -385,6 +385,114 @@ int main(void) {
         # The title log device records the last named line for codes the screen does not know.
         self.assertIn("nk_lite_track_named(&named_line, bytes, size);", body("static ssize_t lite_log_write("))
 
+    def test_stop_screen_shows_the_code_and_waits_for_start(self) -> None:
+        # lite_show_stop and lite_stop_if_failed as written, over libctru stand-ins that record
+        # what reaches the bottom screen and press START on the third frame.
+        assert CC is not None
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+
+        def body(signature: str) -> str:
+            start = code.index(signature)
+            return code[start:code.index("\n}\n", start) + 3]
+
+        support = r"""
+#define SR_LITE_TITLE_DISC_ID "TEST01234"
+#include "lite_log.h"
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#define LITE_SD_LOG "sdmc:/3ds/nakagawa-lite/TEST01234/log.txt"
+#define GFX_BOTTOM 1
+#define KEY_START 8u
+typedef int LightLock;
+static LightLock card_log_lock;
+static void LightLock_Lock(LightLock *lock) { assert((*lock)++ == 0); }
+static void LightLock_Unlock(LightLock *lock) { assert(--(*lock) == 0); }
+static NkLiteNamedLine named_line;
+static NkLiteExit outcome;
+static int stop_shown, gfx_active, gfx_inits, gfx_exits, frames, bottom_console;
+static char screen[1024];
+int nk_lite_gfx_active(void) { return gfx_active; }
+static void gfxInitDefault(void) { gfx_inits++; }
+static void gfxExit(void) { gfx_exits++; }
+static void consoleInit(int screen_id, void *console) { assert(!console); bottom_console = screen_id == GFX_BOTTOM; }
+static int aptMainLoop(void) { return 1; }
+static void hidScanInput(void) { frames++; }
+static unsigned hidKeysDown(void) { return frames == 3 ? KEY_START : 0u; }
+static void gfxFlushBuffers(void) {}
+static void gfxScreenSwapBuffers(int screen_id, bool stereo) { assert(screen_id == GFX_BOTTOM && !stereo); }
+static void gspWaitForVBlank(void) {}
+#define printf screen_printf
+static int screen_printf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    size_t used = strlen(screen);
+    int n = vsnprintf(screen + used, sizeof screen - used, format, args);
+    va_end(args);
+    return n;
+}
+"""
+        exercise = r"""
+#undef printf
+static void reset(void) {
+    stop_shown = gfx_inits = gfx_exits = frames = bottom_console = 0;
+    screen[0] = 0;
+    memset(&outcome, 0, sizeof outcome);
+}
+
+int main(void) {
+    /* A known code: its sentence and the log path, on the bottom screen, until START. */
+    reset();
+    lite_show_stop("LITE_NEW_3DS_REQUIRED");
+    assert(bottom_console && frames == 3 && gfx_inits == 1 && gfx_exits == 1);
+    assert(strstr(screen, "LITE_NEW_3DS_REQUIRED") && strstr(screen, "New Nintendo 3DS"));
+    assert(strstr(screen, LITE_SD_LOG) && strstr(screen, "Press START to exit."));
+    /* Shown once: a second stop in the same run adds nothing. */
+    lite_show_stop("LITE_SD_LOG_UNAVAILABLE");
+    assert(!strstr(screen, "LITE_SD_LOG_UNAVAILABLE") && frames == 3);
+    /* A code the screen does not know shows the runtime's last named line. */
+    reset();
+    const char *log = "LITE_MEMORY ok=1\nUNREGISTERED_NID: sceFoo 0x1234\n";
+    nk_lite_track_named(&named_line, log, strlen(log));
+    lite_show_stop("LITE_RUNTIME_STOPPED");
+    assert(strstr(screen, "UNREGISTERED_NID: sceFoo 0x1234") && !strstr(screen, "LITE_RUNTIME_STOPPED"));
+    /* While the presenter owns gfx, the screen borrows it and leaves it running. */
+    reset();
+    gfx_active = 1;
+    lite_show_stop("LITE_ROMFS_UNAVAILABLE");
+    assert(gfx_inits == 0 && gfx_exits == 0 && strstr(screen, "LITE_ROMFS_UNAVAILABLE"));
+    gfx_active = 0;
+    /* Either a failing status or a remembered failure stops on the screen; a clean exit does not. */
+    reset();
+    lite_stop_if_failed(0);
+    assert(!stop_shown && !screen[0]);
+    reset();
+    lite_stop_if_failed(1);
+    assert(stop_shown);
+    reset();
+    nk_lite_remember_exit(&outcome, "LITE_METADATA_UNREADABLE", 1);
+    lite_stop_if_failed(0);
+    assert(stop_shown && strstr(screen, "LITE_METADATA_UNREADABLE"));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "stop_screen.c"
+            exe = Path(scratch) / ("stop_screen.exe" if os.name == "nt" else "stop_screen")
+            source.write_text(support + body("static void lite_show_stop(") +
+                              body("static void lite_stop_if_failed(") + exercise, encoding="utf-8")
+            build = subprocess.run(
+                [CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I",
+                 str(ROOT / "src/platform/n3ds"), str(source), "-o", str(exe)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr[-4000:])
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("LITE_STOP_SHOWN code=UNREGISTERED_NID: sceFoo 0x1234", run.stderr)
+
     def test_only_completed_frame_intervals_are_averaged(self) -> None:
         assert CC is not None
         harness = """\
