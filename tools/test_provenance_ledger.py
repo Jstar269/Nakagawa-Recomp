@@ -1245,6 +1245,65 @@ class ProvenanceRefreshTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("TRUSTED_INPUT_CANDIDATE_CONTROLLED", result.stderr)
 
+    def test_a_symlink_blob_stops_the_refresh_as_the_hosted_reader_does(self) -> None:
+        """Failing-before (#3658): the refresh tree reader checked only the object kind, so a
+        mode-120000 blob (a symlink, whose content is its target) was read as a file, while
+        provenance_attest_verify refuses the same tree.  Both now require 100644 or 100755."""
+        import provenance_attest_verify as verifier
+
+        fixture = _RefreshFixture(self)
+
+        def git_input(text: str, *argv: str) -> str:
+            return cast(str, run_git(argv, cwd=fixture.repo, input=text, check=True,
+                                     capture_output=True, text=True).stdout.strip())
+
+        target = git_input("guide-target.md", "hash-object", "-w", "--stdin")
+        docs = fixture._git("ls-tree", f"{fixture.baseline}:docs").splitlines()
+        self.assertEqual(len(docs), 1, docs)
+        self.assertTrue(docs[0].startswith("100644 blob ") and docs[0].endswith("\tguide.md"), docs)
+        docs_tree = git_input(f"120000 blob {target}\tguide.md\n", "mktree")
+        root = [
+            f"040000 tree {docs_tree}\tdocs" if line.endswith("\tdocs") else line
+            for line in fixture._git("ls-tree", fixture.baseline).splitlines()
+        ]
+        tree = git_input("\n".join(root) + "\n", "mktree")
+        self.assertIn(f"120000 blob {target}\tdocs/guide.md",
+                      fixture._git("ls-tree", "-r", tree).splitlines())
+
+        # The hosted reader already refuses this tree.
+        with self.assertRaises(verifier.VerifyError) as hosted:
+            verifier.read_tree(fixture.repo, tree)
+        self.assertEqual(hosted.exception.code, "TREE_INVALID")
+
+        ledger_out = fixture.tmp / "out" / "ledger.json"
+        export_out = fixture.tmp / "out" / "export.json"
+        result = subprocess.run(
+            [
+                sys.executable, str(REFRESH_TOOL), "refresh-reviewed",
+                "--trusted-ledger", str(fixture.trusted_ledger),
+                "--candidate-tree", str(fixture.repo), "--trusted-tree", tree,
+                "--trusted-policy", str(fixture.trusted_policy),
+                "--trusted-manifest", str(fixture.trusted_manifest),
+                "--output", str(ledger_out), "--export-output", str(export_out),
+                "--paths", "src/rt/existing.c",
+            ],
+            cwd=fixture.repo, env=isolated_git_env(root=fixture.repo),
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("TRUSTED_TREE_INVALID", result.stderr)
+        self.assertIn("regular file", result.stderr)
+        self.assertFalse(ledger_out.exists())
+        self.assertFalse(export_out.exists())
+
+        # Control: the fixture's own regular-file trees still pass this reader.
+        self.assertIn("docs/guide.md", provenance_ledger._tree_blobs(
+            fixture.repo, fixture._git("rev-parse", f"{fixture.baseline}^{{tree}}")))
+        executable = git_input("#!/bin/sh\n", "hash-object", "-w", "--stdin")
+        regular = fixture._git("ls-tree", fixture.baseline).splitlines()
+        mixed = git_input("\n".join([*regular, f"100755 blob {executable}\trun.sh"]) + "\n", "mktree")
+        self.assertIn("run.sh", provenance_ledger._tree_blobs(fixture.repo, mixed))
+
     def test_candidate_tree_cannot_be_used_as_trusted_tree(self) -> None:
         fixture = _RefreshFixture(self)
         result = fixture.refresh("src/rt/existing.c", trusted_tree=str(fixture.repo))
@@ -3520,7 +3579,9 @@ class GeneratedControlWriteTests(unittest.TestCase):
                 trusted_policy=fixture.trusted_policy,
                 trusted_manifest=fixture.trusted_manifest,
             )
-        self.assertEqual(ctx.exception.code, "REFRESH_OUTPUT_INVALID")
+        # Since #3658 the tree reader refuses the symlink blob itself, before any output is planned;
+        # the output guard behind it (REFRESH_OUTPUT_INVALID) keeps its direct test above.
+        self.assertEqual(ctx.exception.code, "TRUSTED_TREE_INVALID")
         self.assertEqual(victim.read_bytes(), victim_bytes,
                          "the aliased-to file must not receive the generated export")
 

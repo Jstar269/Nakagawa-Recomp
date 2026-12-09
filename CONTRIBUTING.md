@@ -413,7 +413,7 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | --- | --- |
 | `PASS` | The gate ran and the change satisfies it. |
 | `FAIL` | The gate ran and the change does not satisfy it. This fails the target. |
-| `SKIP` | The tool is not installed in this environment. **Not a pass** — install it and re-run. |
+| `SKIP` | The tool is not installed in this environment, or every test of a selected test module skipped (the line gives the reasons). **Not a pass** — install what is missing and re-run. |
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 

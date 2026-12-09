@@ -16,7 +16,8 @@ workflow uses, and are printed.  Each local gate then checks only the files it
 can check here (ruff the changed Python, the strict compile the changed C
 sources), so a surface hosted CI builds that no local gate covers, such as a
 header-only native change, is reported ``NOT_RUN`` with that reason.  Each
-gate reports one of ``PASS``, ``FAIL``, ``SKIP`` (the tool is not installed) or
+gate reports one of ``PASS``, ``FAIL``, ``SKIP`` (the tool is not installed, or
+every test of a selected module skipped) or
 ``NOT_RUN`` (the change does not touch that surface).  A gate that cannot run is
 never reported as a pass.
 
@@ -622,6 +623,19 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     )
 
 
+def _changed_paths_query(*args: str) -> str:
+    """The stdout of one Git query the change list is built from; a failed query is the named stop.
+
+    An empty stdout from a failed ``git status`` would otherwise read as nothing uncommitted, and
+    contrib-check would route, and report, a change list it never read (#3658)."""
+    result = _git(*args, check=False)
+    if result.returncode != 0:
+        why = (result.stderr or "").strip() or "no diagnostic"
+        raise SystemExit(f"contrib-check: cannot list the changed paths: git {args[0]} exited "
+                         f"{result.returncode}: {why}")
+    return result.stdout
+
+
 def source_set_changes(base: str) -> list[str]:
     """The ``src/`` and ``tests/native/`` files a change adds or removes against the merge base
     with *base*, committed or not; a rename counts as both."""
@@ -653,8 +667,8 @@ def changed_paths(base: str) -> list[str]:
     # NUL-separated output: paths are never quoted or split on spaces. In
     # `status --porcelain=v1 -z` each entry is one field "XY path"; a rename or
     # copy is followed by one more field holding its source path.
-    committed = _git("diff", "--name-only", "-z", "--find-renames", merge_base, "HEAD").stdout.split("\0")
-    status = _git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False).stdout
+    committed = _changed_paths_query("diff", "--name-only", "-z", "--find-renames", merge_base, "HEAD").split("\0")
+    status = _changed_paths_query("status", "--porcelain=v1", "-z", "--untracked-files=all")
     working: list[str] = []
     entries = status.split("\0")
     index = 0
@@ -666,8 +680,9 @@ def changed_paths(base: str) -> list[str]:
         code, name = entry[:2], entry[3:]
         if code[0] in "RC":  # a rename or copy: the next entry is the source path
             index += 1
-        if "D" in code:  # deleted in the index or the worktree: nothing to check
-            continue
+        # A deletion, staged or not, still routes (documentation freshness, the deleted file's
+        # readers), as a committed one does; run() hands the gates that open each file only the
+        # files that exist (#3658).
         working.append(name)
     return sorted({path for path in committed + working if path})
 
@@ -2137,8 +2152,28 @@ def _bounded_process(command: list[str], *, timeout: int) -> subprocess.Complete
 # The ``-v`` line of a test unittest has started: ``test_name (module.Class.test_name)``.
 _UNITTEST_STARTED = re.compile(r"^(\w+) \((\w+(?:\.\w+)+)\)", re.MULTILINE)
 # unittest's summary, and the verdict line after it when every test passed.
-_UNITTEST_RAN = re.compile(r"^Ran \d+ tests? in ", re.MULTILINE)
+_UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 _UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
+# A ``-v`` result line that reports a skip, with its reason (unittest prints the reason's repr).  An
+# unindented one is a test, or a setUpModule/setUpClass fixture; an indented one is a subtest.
+_UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (['\"])(.*)\3$", re.MULTILINE)
+_UNITTEST_FIXTURE = re.compile(r"^(?:setUpModule|setUpClass) \(")
+
+
+def _wholly_skipped(plain: str, ran: re.Match[str], verdict: re.Match[str]) -> list[str] | None:
+    """The skip reasons when every test of a passing run skipped, else ``None`` (#3658).
+
+    ``OK (skipped=N)`` alone does not say whether any test ran: a test whose subtests skip counts
+    one skip per subtest.  The run skipped whole when the unindented test lines that report a skip
+    are as many as the tests unittest ran (a skipped setUpModule or setUpClass runs none)."""
+    if "skipped=" not in verdict.group(0):
+        return None
+    skips = _UNITTEST_SKIPPED.findall(plain, 0, ran.start())
+    tests = sum(1 for indent, line, _quote, _reason in skips
+                if not indent and not _UNITTEST_FIXTURE.match(line))
+    if tests < int(ran.group(1)):
+        return None
+    return list(dict.fromkeys(reason for _indent, _line, _quote, reason in skips)) or ["no reason given"]
 
 
 def _plain(text: str) -> str:
@@ -2184,8 +2219,13 @@ def _run_test_module(module: str, planned: float, limit: int,
     else:
         plain = _plain(result.stderr)
         summary = list(_UNITTEST_RAN.finditer(plain))
-        passed = bool(summary) and _UNITTEST_OK.search(plain, summary[-1].end()) is not None
-        if result.returncode == 0 and passed:
+        verdict = _UNITTEST_OK.search(plain, summary[-1].end()) if summary else None
+        passed = verdict is not None
+        skipped = _wholly_skipped(plain, summary[-1], verdict) if summary and verdict else None
+        if result.returncode == 0 and passed and skipped is not None:
+            # SKIP is not a pass: no test of the module ran (AGENTS.md, CONTRIBUTING.md).
+            gate = Gate("python-unittest", SKIP, f"{module}: every test skipped: {'; '.join(skipped)}")
+        elif result.returncode == 0 and passed:
             gate = Gate("python-unittest", PASS)
         else:
             text = (result.stdout + result.stderr).strip()
@@ -2632,8 +2672,8 @@ def main(argv: list[str] | None = None) -> int:
               "private trusted ledger (make provenance-refresh); a contributor cannot do that, and these findings are "
               "reported rather than counted as a local failure.")
     if skipped:
-        print(f"  SKIPPED because the tool is not installed: {', '.join(skipped)} -- "
-              "a skipped gate is not a pass.")
+        print(f"  SKIPPED (a skipped gate is not a pass): {', '.join(skipped)} -- "
+              "each gate's line above gives its reason.")
     if unchecked:
         print(f"  NOT CHECKED here, although the change touches it: {', '.join(unchecked)} -- "
               "hosted CI checks it; OK does not cover it.")

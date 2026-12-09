@@ -147,6 +147,78 @@ class TestRouting(unittest.TestCase):
                 contrib_check.changed_paths("unrelated")
         self.assertIn("no common ancestor", str(raised.exception))
 
+    @staticmethod
+    def _git_answers(**answers: _Completed):
+        """A ``_git`` stand-in that answers each Git subcommand from *answers*."""
+        def fake(*args: str, check: bool = True) -> _Completed:
+            return answers[args[0].replace("-", "_")]
+        return fake
+
+    def test_a_failed_git_query_is_the_named_stop_not_an_empty_change(self) -> None:
+        """Failing-before (#3658): `git status` failing with empty stdout read as nothing uncommitted,
+        so contrib-check reported zero changed paths and ended clean; a failed `git diff` was read the
+        same way (and with the real check=True surfaced as a traceback)."""
+        merge_base = _Completed(0, "a" * 40 + "\n")
+        for query, answers, diagnostic in (
+            ("git status", {"merge_base": merge_base, "diff": _Completed(0),
+                            "status": _Completed(128, "", "fatal: cannot read index\n")},
+             "fatal: cannot read index"),
+            ("git diff", {"merge_base": merge_base,
+                          "diff": _Completed(128, "", "fatal: cannot read tree\n"),
+                          "status": _Completed(0)},
+             "fatal: cannot read tree"),
+        ):
+            with self.subTest(query=query):
+                output = io.StringIO()
+                with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(**answers)), \
+                        mock.patch.object(contrib_check.ci_paths, "classify") as classify, \
+                        redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+                    contrib_check.main(["--base", "origin/main"])
+                message = str(raised.exception.code)
+                self.assertIn(f"contrib-check: cannot list the changed paths: {query}", message)
+                self.assertIn(diagnostic, message)
+                self.assertIn("exited 128", message)
+                classify.assert_not_called()   # stopped before routing
+                self.assertNotIn("changed path(s)", output.getvalue())
+        # A successful empty diff and status still report zero paths.
+        with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                merge_base=merge_base, diff=_Completed(0), status=_Completed(0))):
+            self.assertEqual(contrib_check.changed_paths("origin/main"), [])
+
+    def test_an_uncommitted_deletion_still_routes(self) -> None:
+        """Failing-before (#3658): an unstaged (` D`) or staged (`D `) deletion was dropped from the
+        changed paths, so the documentation check and the deleted page's reader tests did not run; a
+        committed deletion was already kept."""
+        merge_base = _Completed(0, "a" * 40 + "\n")
+        for code in (" D", "D ", "AD"):
+            with self.subTest(code=code):
+                with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                        merge_base=merge_base, diff=_Completed(0),
+                        status=_Completed(0, f"{code} docs/guide.md\0 M tools/a.py\0"))):
+                    self.assertEqual(contrib_check.changed_paths("origin/main"),
+                                     ["docs/guide.md", "tools/a.py"])
+        # A rename still names its new path once; its source field is not read as a status entry.
+        with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                merge_base=merge_base, diff=_Completed(0),
+                status=_Completed(0, "R  docs/new.md\0docs/old.md\0"))):
+            self.assertEqual(contrib_check.changed_paths("origin/main"), ["docs/new.md"])
+        # Routing gets the deleted page; markdownlint, which opens each file, gets only what exists.
+        page = "docs/" + "no_such_deleted_page.md"   # split: no test module names it (#3361)
+        gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                merge_base=merge_base, diff=_Completed(0), status=_Completed(0, f" D {page}\0"))), \
+                mock.patch.object(contrib_check, "unit_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "markdown_gate", return_value=gate) as markdown, \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "docs_gate", return_value=gate) as docs, \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", return_value=(gate, gate)), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
+                mock.patch("sys.stdout"):
+            contrib_check.run("origin/main")
+        markdown.assert_called_once_with([])
+        docs.assert_called_once_with([page])
+
     def test_a_tools_data_file_selects_the_test_modules_that_name_it(self) -> None:
         """Failing-before: hosted CI routes a changed tools/*.json, *.toml or tools/README.md to
         the Python job (ci_paths._is_python_tool), but python_test_modules mapped it to nothing,
@@ -1532,6 +1604,73 @@ class TestUnittestFailureReporting(unittest.TestCase):
             ["  PASS           python-unittest"],
             output,
         )
+        self.assertIn("contrib-check: OK", output)
+
+    def test_a_module_whose_every_test_skips_is_skip_not_pass(self) -> None:
+        """Failing-before (#3658): unittest ends a wholly skipped module with `OK (skipped=N)`, and
+        the gate read that as PASS and dropped the reason."""
+        for name, source, reason in (
+            ("test_reporting_skipped_class", """
+                import unittest
+
+
+                @unittest.skip("synthetic class unavailable")
+                class Skipped(unittest.TestCase):
+                    def test_one(self):
+                        pass
+
+                    def test_two(self):
+                        \"\"\"A docstring moves the result to its own line.\"\"\"
+            """, "synthetic class unavailable"),
+            ("test_reporting_skipped_module", """
+                import unittest
+
+
+                def setUpModule():
+                    raise unittest.SkipTest("synthetic module unavailable")
+
+
+                class Never(unittest.TestCase):
+                    def test_one(self):
+                        pass
+            """, "synthetic module unavailable"),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                lines = [line for line in output.splitlines() if line.split()[1:2] == ["python-unittest"]]
+                self.assertEqual(len(lines), 1, output)
+                self.assertTrue(lines[0].startswith("  SKIP           python-unittest -- "), output)
+                self.assertIn(f"tools.{name}: every test skipped: {reason}", lines[0])
+                self.assertIn(f"unittest: tools.{name} SKIP", output)
+                # The summary names it as it names a gate whose tool is missing: not a pass.
+                self.assertIn("  SKIPPED (a skipped gate is not a pass): python-unittest", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_module_that_runs_tests_passes_with_some_skipped(self) -> None:
+        status, output = self.invoke({
+            "test_reporting_partly_skipped": """
+                import unittest
+
+
+                @unittest.skip("synthetic class unavailable")
+                class Skipped(unittest.TestCase):
+                    def test_one(self):
+                        pass
+
+
+                class Running(unittest.TestCase):
+                    def test_runs(self):
+                        pass
+
+                    def test_subtests(self):
+                        for value in (1, 2):
+                            with self.subTest(value=value):
+                                if value == 2:
+                                    self.skipTest("synthetic subtest unavailable")
+            """,
+        })
+        self.assertEqual(status, 0, output)
+        self.assertIn("  PASS           python-unittest", output)
         self.assertIn("contrib-check: OK", output)
 
     @staticmethod
