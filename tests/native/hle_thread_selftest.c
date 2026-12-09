@@ -20798,21 +20798,44 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
         }
 
 #ifndef _WIN32
-        /* An encrypted save whose directory cannot be read. Root reads it anyway: skipped. */
+        /* An encrypted save whose directory cannot be read. Root reads it anyway: skipped.
+         * A filesystem that ignores mode bits (for example a Windows drive mounted in
+         * WSL 2 without metadata) also leaves the directory readable after chmod(dir, 0):
+         * probe with opendir and SKIP those cases with the reason (#3619), never pass silently
+         * and never fail. Mode is restored before any SKIP return so cleanup can remove the tree. */
         if (geteuid() != 0) {
             snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKLOCKEDSLOT", root);
             snprintf(path, sizeof(path), "%s/DATA.BIN", dir);
-            expect(sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
-                       sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER") && chmod(dir, 0) == 0,
-                   "an unreadable encrypted save is planted");
-            const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
-            const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
-            const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
-            chmod(dir, 0755);
-            expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
-                       sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
-                   "an unreadable save directory is an access error for DELETE, ERASE and FILES, "
-                   "and its data is kept");
+            const int planted = sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
+                                sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER") &&
+                                chmod(dir, 0) == 0;
+            expect(planted, "an unreadable encrypted save is planted");
+            if (planted) {
+                DIR *probe = opendir(dir);
+                const int readable = probe != NULL;
+                const int denied = !readable && errno == EACCES;
+                if (probe) closedir(probe);
+                if (readable) {
+                    chmod(dir, 0755);
+                    fprintf(stderr,
+                            "SKIP: unreadable-directory save fixture: this filesystem ignores "
+                            "mode bits (chmod(dir, 0) left the directory readable); the DELETE, "
+                            "ERASE and FILES checks did not run. Run from a filesystem that "
+                            "enforces mode bits to run them (#3619)\n");
+                } else if (denied) {
+                    const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
+                    const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
+                    const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
+                    chmod(dir, 0755);
+                    expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
+                               sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+                           "an unreadable save directory is an access error for DELETE, ERASE and "
+                           "FILES, and its data is kept");
+                } else {
+                    chmod(dir, 0755);
+                    expect(0, "opening the unreadable save directory fails with EACCES");
+                }
+            }
         } else {
             fprintf(stderr, "SKIP: unreadable-directory save fixture does not apply to root\n");
         }
@@ -26630,7 +26653,20 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
         locked = held != INVALID_HANDLE_VALUE;
 #else
         if (geteuid() != 0) {
-            locked = chmod(SYSREG_SCRATCH_FILE, 0) == 0;
+            if (chmod(SYSREG_SCRATCH_FILE, 0) == 0) {
+                FILE *probe = fopen(SYSREG_SCRATCH_FILE, "rb");
+                if (probe) {
+                    fclose(probe);
+                    chmod(SYSREG_SCRATCH_FILE, 0644);
+                    skipped = 1;
+                    fprintf(stderr,
+                            "SKIP: the unreadable-overlay case: this filesystem ignores mode "
+                            "bits (chmod 0 left the overlay readable); the case did not run "
+                            "(#3619)\n");
+                } else {
+                    locked = 1;
+                }
+            }
         } else {
             skipped = 1;
             fprintf(stderr, "SKIP: the unreadable-overlay case does not apply to root\n");
