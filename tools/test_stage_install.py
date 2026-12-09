@@ -640,7 +640,7 @@ def desktop_entry_section(entry: Path) -> dict[str, str]:
 
 
 def desktop_string(raw: str) -> str:
-    """Read one value of type string as the Desktop Entry spec says: the spaces around it are
+    r"""Read one value of type string as the Desktop Entry spec says: the spaces around it are
     dropped, then ``\\``, ``\s``, ``\t``, ``\n`` and ``\r`` are the only escapes. Any other
     backslash is an error here, so a value that was not escaped fails the test."""
     raw = raw.strip(" ")
@@ -658,7 +658,7 @@ def desktop_string(raw: str) -> str:
 
 
 def desktop_exec_words(raw: str) -> list[str]:
-    """The command line of an ``Exec`` value: the string rule first, then the spec's quoting (inside
+    r"""The command line of an ``Exec`` value: the string rule first, then the spec's quoting (inside
     double quotes a backslash goes before ``"``, a backtick, ``$`` and ``\``; ``%%`` is a percent
     sign). An unquoted reserved character or any other backslash in quotes is an error."""
     text = desktop_string(raw)
@@ -1337,7 +1337,9 @@ class LinuxInstallTests(unittest.TestCase):
             self.assertEqual(status, 0)
 
     def test_an_entry_value_reads_back_through_its_escapes(self):
-        self.assertEqual(stage_install._entry_string_value("  \\sa\\\\b\\tc\\s "), " a\\b\tc ")
+        backslash = chr(92)
+        written = "  " + "".join((backslash, "s", "a", backslash * 2, "b", backslash, "t", "c", backslash, "s")) + " "
+        self.assertEqual(stage_install._entry_string_value(written), " a" + backslash + "b" + chr(9) + "c ")
         self.assertEqual(stage_install._entry_string_value("/plain/path"), "/plain/path")
         entry = self.root / "odd.desktop"
         entry.write_bytes(b"\xff\xfe")
