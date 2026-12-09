@@ -49,8 +49,11 @@ typedef enum {
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
-   "v" NK_PLAYER_VERSION " (MM-DD-YYYY)"; nothing else (tags, releases, the
-   tools' package version) reads it. */
+   "v" NK_PLAYER_VERSION " (MM-DD-YYYY)". tools/make_app_icon.py reads it for
+   the Windows executables, and android/app/build.gradle.kts for the APK's
+   versionName and versionCode: keep it one string literal on this line, of
+   the form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N, or both refuse it. Tags, releases
+   and the tools' package version do not read it. */
 #define NK_PLAYER_VERSION "0.0.4"
 
 typedef enum {
@@ -735,6 +738,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, /* launcher background music (#2207) */
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP,
     PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, /* the open game page's SND0.AT3 clip */
     PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY,         /* opens Settings > Online play (#1139) */
     PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY,       /* Off: opens the card; On: turns it off */
@@ -862,6 +867,7 @@ typedef struct {
     bool launcher_music;
     const char *launcher_music_value;
     int music_volume;
+    int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
@@ -959,8 +965,8 @@ typedef struct {
     const char *update_page_url;
     bool update_has_zip;
     bool update_can_download;       /* a Windows ZIP and a Windows build */
-    bool update_unverifiable;       /* this build has no update-signing key */
-    bool update_unsigned;           /* the release lists no signature */
+    bool update_unverifiable;       /* this build lacks the update-signing keys */
+    bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */
     const char *update_zip_name;
     unsigned long long update_zip_bytes;
@@ -1487,6 +1493,8 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1637,6 +1645,7 @@ typedef struct {
     /* Another image in the library has this disc ID and uses its folders and
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
+    const char *imported_discs[2];
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;

@@ -4647,6 +4647,19 @@ static bool package_cache_text(const JsonNode *node) {
     return node && node->type == JSON_STRING;
 }
 
+/* An Android target triple, as the NDK Clang reports it (-dumpmachine:
+ * "aarch64-unknown-linux-android29"): its last field is "android" and an optional API
+ * level. "<CC>:unavailable", the key's name for a compiler that was not found, is not. */
+static bool package_target_is_android(const char *target) {
+    const char *field = strrchr(target, '-');
+    field = field ? field + 1 : target;
+    if (strncmp(field, "android", 7) != 0) return false;
+    for (field += 7; *field; field++) {
+        if (*field < '0' || *field > '9') return false;
+    }
+    return true;
+}
+
 static bool package_validate_cache(const JsonNode *package,
                                    const char *input_executable_hash,
                                    char *error, size_t error_size) {
@@ -4666,6 +4679,13 @@ static bool package_validate_cache(const JsonNode *package,
     static const char * const native_component_keys[] = {
         "generated_code_digest", "compiler_identity", "compiler_target",
         "runtime_source_digest", "compile_flags", "link_flags", "runtime_abi_epoch", NULL
+    };
+    /* sdl3_library_sha256, the libSDL3.so an Android package links (#3967), is checked
+       against the target below. */
+    static const char * const native_component_allowed[] = {
+        "generated_code_digest", "compiler_identity", "compiler_target",
+        "runtime_source_digest", "compile_flags", "link_flags", "runtime_abi_epoch",
+        "sdl3_library_sha256", NULL
     };
     static const char * const compatibility_keys[] = {
         "current_epoch", "generated_code_reusable", NULL
@@ -4692,7 +4712,8 @@ static bool package_validate_cache(const JsonNode *package,
         !package_check_object(components, "$.cache.key.aot.components", aot_component_keys,
                               aot_component_keys, error, error_size) ||
         !package_check_object(native_components, "$.cache.key.native.components",
-                              native_component_keys, native_component_keys, error, error_size)) return false;
+                              native_component_allowed, native_component_keys, error,
+                              error_size)) return false;
     if (!package_string(obj_get(cache, "format"), &value) ||
         strcmp(value, "nakagawa-aot-cache") != 0 ||
         !package_number(obj_get(cache, "schema_version"), NK_AOT_CACHE_SCHEMA_VERSION) ||
@@ -4762,6 +4783,26 @@ static bool package_validate_cache(const JsonNode *package,
         !package_cache_text(obj_get(native_components, "link_flags")) ||
         !package_number(obj_get(native_components, "runtime_abi_epoch"), NK_AOT_RUNTIME_ABI_EPOCH)) {
         snprintf(error, error_size, "package cache native key is invalid or incompatible");
+        return false;
+    }
+    /* An Android package links the libSDL3.so of the APK it was built for, and its key names
+       that library. One without it predates the component and may link another SDL3. */
+    const JsonNode *sdl3_library = obj_get(native_components, "sdl3_library_sha256");
+    const char *compiler_target = obj_get(native_components, "compiler_target")->u.str_val;
+    const bool android = compiler_target && package_target_is_android(compiler_target);
+    if (sdl3_library && !package_sha256(sdl3_library, NULL)) {
+        snprintf(error, error_size,
+                 "package cache native key sdl3_library_sha256 is not a SHA-256; rebuild the package from the current inputs.");
+        return false;
+    }
+    if (android && !sdl3_library) {
+        snprintf(error, error_size,
+                 "package cache native key for an Android target names no sdl3_library_sha256 (the libSDL3.so it links); rebuild the package from the current inputs.");
+        return false;
+    }
+    if (!android && sdl3_library) {
+        snprintf(error, error_size,
+                 "package cache native key names sdl3_library_sha256 for a target that is not Android; rebuild the package from the current inputs.");
         return false;
     }
     return true;

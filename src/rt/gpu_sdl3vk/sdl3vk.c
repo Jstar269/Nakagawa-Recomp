@@ -1200,6 +1200,31 @@ static SDL_DisplayID sdl3vk_launcher_display(void) {
     return display;
 }
 
+/* Android's game window is always fullscreen (sdl3vk_wants_fullscreen, #4001). The host and the
+ * call are variables only so the selftest can run sdl3vk_apply_window_mode, the step init takes,
+ * as an Android host and see what it asks of SDL; nothing else changes them. */
+#ifdef SDL_PLATFORM_ANDROID
+#define SDL3VK_HOST_ANDROID 1
+#else
+#define SDL3VK_HOST_ANDROID 0
+#endif
+static int s_host_android = SDL3VK_HOST_ANDROID;
+static bool (SDLCALL *s_set_window_fullscreen)(SDL_Window *, bool) = SDL_SetWindowFullscreen;
+
+/* Settings > Fullscreen (SR_FULLSCREEN), or always on Android (#4001), applied before the Vulkan
+ * surface is created so the swapchain picks up the right extent. Desktop fullscreen takes the
+ * display the window is on, which is the launcher's. On Android SDL makes it immersive mode:
+ * both system bars hidden, the window over the whole display (TitleActivity also lets it into a
+ * display cutout), and the present scaling fits the picture to all of it. A refusal is reported
+ * and the game goes on in the window it has. */
+static void sdl3vk_apply_window_mode(void) {
+    if (sdl3vk_wants_fullscreen(getenv("SR_FULLSCREEN"), s_host_android) &&
+        !s_set_window_fullscreen(s_win, true)) {
+        fprintf(stderr, "sdl3vk: the fullscreen window could not be applied: %s\n",
+                SDL_GetError());
+    }
+}
+
 /* The game window, created centred on the launcher's display so it never appears on
  * another one first. */
 static SDL_Window *sdl3vk_create_window(const char *title) {
@@ -1263,16 +1288,7 @@ int sdl3vk_init(const char *title) {
     s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
     INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
             "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
-    {
-        /* Settings > Fullscreen (SR_FULLSCREEN), applied before the Vulkan
-         * surface is created so the swapchain picks up the right extent. Desktop
-         * fullscreen takes the display the window is on, which is the launcher's. */
-        const char *fs = getenv("SR_FULLSCREEN");
-        if (fs && fs[0] && atoi(fs) != 0 && !SDL_SetWindowFullscreen(s_win, true)) {
-            fprintf(stderr, "sdl3vk: SR_FULLSCREEN=1 could not be applied: %s\n",
-                    SDL_GetError());
-        }
-    }
+    sdl3vk_apply_window_mode();
 
     Uint32 next = 0;
     {
@@ -2846,6 +2862,11 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh) {
     if (!plan || dw <= 0 || dh <= 0) return 1;
     return plan->x != 0 || plan->y != 0 || plan->w != dw || plan->h != dh;
+}
+
+int sdl3vk_wants_fullscreen(const char *value, int android) {
+    if (android) return 1;
+    return value && value[0] && atoi(value) != 0;
 }
 
 /* A transfer image (TRANSFER_DST | TRANSFER_SRC, device-local), made again only when its size

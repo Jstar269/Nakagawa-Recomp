@@ -32,6 +32,7 @@
         },
         "host_resolved_dlls": { "type": "array", "items": { "type": "string" } },
         "system_dll_patterns": { "type": "array", "items": { "type": "string" } },
+        "host_library_patterns": { "type": "array", "items": { "type": "string" } },
         "dlls": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/component" }

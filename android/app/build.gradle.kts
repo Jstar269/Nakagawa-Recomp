@@ -152,6 +152,101 @@ val nativeTargets: List<String> =
 val nativeTitleEntries: String = titles.joinToString(";") {
     "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}"
 }
+// The app's version is the player's: NK_PLAYER_VERSION in src/player/ui/player_ui_nk.h, the
+// number the About page shows and the Windows executables carry (tools/make_app_icon.py reads it
+// there too). Android shows versionName in Settings > Apps; it compares versionCode, and refuses
+// an update whose code is lower than the installed one's, so the code follows the version's
+// order: (MAJOR*100 + MINOR)*100 + PATCH, times 1000, plus 0 for X.Y.Z-dev, N for X.Y.Z-rc.N
+// and 999 for the release X.Y.Z. So 0.0.4 is 4999, 0.1.0-dev is 100000, 0.1.0-rc.1 is 100001,
+// and 0.1.0 is 100999. Any other form of version stops the build here, with the version it read.
+// The header must define it once, as one string literal with at most a comment after it: C joins
+// adjacent literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev, and a reader that took the
+// first literal would give that dev build the release's versionCode. Any other form stops too.
+val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")
+
+/** The version NK_PLAYER_VERSION's one definition in [header] spells, or a refusal saying why. */
+fun playerVersionFrom(header: String, source: String): String {
+    val definitions = Regex("""(?m)^[ \t]*#[ \t]*define[ \t]+NK_PLAYER_VERSION\b.*$""")
+        .findAll(header.replace("\r\n", "\n")).map { it.value }.toList()
+    require(definitions.size == 1) {
+        "$source defines NK_PLAYER_VERSION ${definitions.size} times; the Android build reads exactly one definition"
+    }
+    return Regex("""#define[ \t]+NK_PLAYER_VERSION[ \t]+"([^"\\]+)"[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?""")
+        .matchEntire(definitions[0])?.groupValues?.get(1)
+        ?: throw IllegalArgumentException(
+            "$source: '${definitions[0]}' is not #define NK_PLAYER_VERSION \"<version>\" with at most a comment " +
+                "after it; the Android build reads no other form")
+}
+
+val playerVersion: String = playerVersionFrom(playerVersionHeader.readText(), playerVersionHeader.path)
+
+/** The versionCode of a player version (above), or a refusal naming the version. */
+fun androidVersionCode(version: String): Int {
+    val parts = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(dev|rc\.([1-9][0-9]*)))?""")
+        .matchEntire(version)?.groupValues
+        ?: throw IllegalArgumentException(
+            "NK_PLAYER_VERSION '$version' is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N; android/app/build.gradle.kts " +
+                "has no versionCode for it")
+    val (major, minor, patch) = parts.subList(1, 4).map { it.toLong() }
+    require(major <= 209 && minor <= 99 && patch <= 99) {
+        "NK_PLAYER_VERSION '$version' is past the versionCode scheme's range (MAJOR 209, MINOR and PATCH 99)"
+    }
+    val stage = when {
+        parts[4].isEmpty() -> 999L
+        parts[4] == "dev" -> 0L
+        else -> parts[5].toLong().also {
+            require(it <= 998) { "NK_PLAYER_VERSION '$version': a release candidate number above 998" }
+        }
+    }
+    return (((major * 100 + minor) * 100 + patch) * 1000 + stage).toInt()
+}
+
+// Checked on every build, so a change to either reader or to the scheme fails here, not on a
+// device. The reader takes these headers, and the version each spells:
+mapOf(
+    "#define NK_PLAYER_VERSION \"0.1.0\"\n" to "0.1.0",
+    "/* the player */\r\n#define NK_PLAYER_VERSION \"0.1.0-dev\" /* the next release */\r\n" to "0.1.0-dev",
+    "#define NK_PLAYER_VERSION\t\"0.1.0-rc.2\"  // a candidate\n" to "0.1.0-rc.2",
+).forEach { (header, version) ->
+    check(playerVersionFrom(header, "a check") == version) { "the version reader does not read $version" }
+}
+// and refuses these: a second literal or a macro after the first, a continued line or comment, an
+// escape, a second definition, and none.
+listOf(
+    "#define NK_PLAYER_VERSION \"0.1.0\" \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" NK_SUFFIX\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" /* a */ \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" \\\n    \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" /* to be\n   continued */\n",
+    "#define NK_PLAYER_VERSION \"0.1\\x2e0\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\"\n#define NK_PLAYER_VERSION \"0.2.0\"\n",
+    "#define NK_PLAYER_VERSION_MAJOR 0\n",
+).forEach { header ->
+    check(runCatching { playerVersionFrom(header, "a check") }.isFailure) {
+        "the version reader takes a header it must refuse: $header"
+    }
+}
+// The scheme orders the project's versions as the update check does (tests/native/test_update_check.c),
+// edges included: a two-digit and the last release candidate come before their release, and the
+// last version the range allows comes last.
+listOf("0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998", "0.1.0",
+    "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99")
+    .map { androidVersionCode(it) }.zipWithNext().forEach { (older, newer) ->
+        check(older < newer) { "the versionCode scheme does not increase from $older to $newer" }
+    }
+// The codes the comment above names, and the largest, under Google Play's 2,100,000,000.
+mapOf("0.0.4" to 4999, "0.1.0-dev" to 100000, "0.1.0-rc.1" to 100001, "0.1.0-rc.998" to 100998,
+    "0.1.0" to 100999, "209.99.99" to 2099999999).forEach { (version, code) ->
+    check(androidVersionCode(version) == code) { "the versionCode of $version is not $code" }
+}
+// The versions the scheme refuses.
+listOf("0.1", "v0.1.0", "0.1.0-beta.1", "0.1.0+build.7", "0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0")
+    .forEach { version ->
+        check(runCatching { androidVersionCode(version) }.isFailure) {
+            "the versionCode scheme takes $version, which it must refuse"
+        }
+    }
+
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
     require(File(dir, "toolchain-manifest.json").isFile) {
@@ -174,15 +269,56 @@ require(File(vfpuTables, "PROVENANCE.json").isFile) {
     "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
 }
 
-// The files the app unpacks on first start (LauncherActivity): the UI fonts, the launcher music's
-// track (#2207), the bundled Redump PSP list the disc check reads, the runtime's VFPU lookup
-// tables (assets/vfpu, with their PROVENANCE.json), and for each bundled title its flat image and
-// package description.
+// The project's replacement PSP fonts (#4012), which a game draws its text with when the user has
+// not imported their PSP's own: the 18 PGFs `make project-fonts` generates from the pinned sources
+// (mk/housekeeping.mk), each with its licence text (<name>-OFL.txt) and manifest (<name>.json), as
+// the desktop player ships them. Make runs with the Python the build names (nk.python, else python
+// on Windows and python3 elsewhere) and writes under the checkout's build/ tree (the Makefile
+// refuses a BUILD_ROOT elsewhere in the checkout); nk.make names another make program. The app unpacks them to <files>/font, the folder a title launch names as
+// SR_FONTDIR (src/core/nk_launch.c, nk_launch_project_font_root).
+val projectFonts: List<String> = listOf(
+    "nkjpn", "nkkr", "nkltn", "nkltns",
+    "nkltn1", "nkltn2", "nkltn3", "nkltn4", "nkltn5", "nkltn6", "nkltn7",
+    "nkltn9", "nkltn10", "nkltn11", "nkltn12", "nkltn13", "nkltn14", "nkltn15",
+)
+val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")
+val projectFontDir = File(projectFontBuildRoot, "project-font")
+val onWindows: Boolean = System.getProperty("os.name").startsWith("Windows")
+val makeProgram: String = (findProperty("nk.make") as String?) ?: if (onWindows) "mingw32-make" else "make"
+val pythonProgram: String = (findProperty("nk.python") as String?) ?: if (onWindows) "python" else "python3"
+val generateProjectFonts = tasks.register<Exec>("generateProjectFonts") {
+    description = "Generates the project's replacement PSP fonts (make project-fonts)"
+    workingDir = repoRoot
+    commandLine(
+        makeProgram, "--no-print-directory", "project-fonts",
+        "BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",
+    )
+    // A Sync skips a missing source without an error, so an APK would ship without a font.
+    doLast {
+        for (name in projectFonts) {
+            for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt")) {
+                if (!File(projectFontDir, file).isFile) {
+                    throw GradleException("make project-fonts wrote no $file in $projectFontDir")
+                }
+            }
+        }
+    }
+}
+
+// The files the app unpacks on first start (LauncherActivity): the UI fonts, the project's
+// replacement PSP fonts, the launcher music's track (#2207), the bundled Redump PSP list the disc
+// check reads, the runtime's VFPU lookup tables (assets/vfpu, with their PROVENANCE.json), and for
+// each bundled title its flat image and package description.
 val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     // The licence texts below are read from the pinned checkout the native build compiles.
     dependsOn(fetchNativeDeps)
+    dependsOn(generateProjectFonts)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    from(projectFontDir) {
+        include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })
+        into("app/font")
+    }
     // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK ships their
     // licence texts, the same texts the pinned checkout holds. The fonts' own OFL texts sit beside them.
     from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
@@ -234,8 +370,8 @@ android {
         // scoped storage. 32-bit ABIs are out of scope (#360).
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.0.4"
+        versionCode = androidVersionCode(playerVersion)
+        versionName = playerVersion
         ndk {
             abiFilters += abis
         }

@@ -790,6 +790,40 @@
       "comment": "Project-authored link preview: the N1 mark, a short MIPS listing written for the card, and text in Chakra Petch, Geist and Geist Mono (OFL-1.1). No game imagery or game code."
     },
     {
+      "id": "android-store-icon",
+      "name": "Android store icon (F-Droid and fastlane listing)",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "fastlane/metadata/android/en-US/images/icon.png",
+      "license": "GPL-3.0-or-later",
+      "notice_path": "NOTICE.md",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "6a28d1625a7d93a60394396331b3402c27bd618e9edca6fc6c56aa7ff8b6a5b5"
+      },
+      "comment": "Project-authored 512 px app icon: tools/make_app_icon.py's rendering of the N1 mark of docs/images/brand/nakagawa-mark-dark.svg, the same picture as assets/brand/nakagawa.ico. Owner admission 2026-12-08."
+    },
+    {
+      "id": "android-store-feature-graphic",
+      "name": "Android store feature graphic (F-Droid and fastlane listing)",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "fastlane/metadata/android/en-US/images/featureGraphic.png",
+      "license": "GPL-3.0-or-later",
+      "notice_path": "NOTICE.md",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "4c4ea8961bc4064d527282c027b596313ed64da12cf8537cf528c242c0514feb"
+      },
+      "comment": "Project-authored 1024 x 500 banner: the N1 mark drawn from docs/images/brand/nakagawa-mark-dark.svg and the NAKAGAWA RECOMP wordmark of docs/images/brand/og-card-2.png (lettered in that card's OFL-1.1 fonts) on that card's background colour. No game imagery or game code. Owner admission 2026-12-08."
+    },
+    {
       "id": "readme-showcase-ge-scene-animation",
       "name": "README animation: 3D scene showcase",
       "type": "asset",

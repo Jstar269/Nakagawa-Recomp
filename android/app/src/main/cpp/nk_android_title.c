@@ -108,6 +108,21 @@ static void set_env_default(const char *name, const char *value) {
 #endif
 }
 
+/* The project fonts the APK unpacks to <app files>/font (#4012), as SR_FONTDIR for a title started
+   straight through TitleActivity (a kit's start-title.py, adb am start): without it the runtime
+   looks beside its library, where there are none. In-app Play names the same folder
+   (nk_launch_project_font_root); a value the launch or the process set is kept. */
+static void set_project_font_default(void) {
+    char app_dir[1024];
+    char font_dir[1100];
+    if (!nk_platform_get_bundled_files_dir(app_dir, sizeof(app_dir))) return;
+    int written = snprintf(font_dir, sizeof(font_dir), "%s/font", app_dir);
+    if (written <= 0 || (size_t)written >= sizeof(font_dir) || !nk_platform_dir_exists(font_dir)) {
+        return;
+    }
+    set_env_default("SR_FONTDIR", font_dir);
+}
+
 /* The last step before the process ends: the log is drained first, so the launcher, which takes
    the exit file as the end of the run, has every line by then. Called with s_exit_lock held. */
 static void finish_process(int status) {
@@ -174,6 +189,7 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
        back to the runtime's software default. It fills in only a value neither the process nor the
        import set: any explicit value, 0 or empty (both the software GE) included, is kept. */
     set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);
+    set_project_font_default();
     (void)nk_platform_host_startup("nakagawa-title");
     __wrap_exit(main(argc, argv));
 }

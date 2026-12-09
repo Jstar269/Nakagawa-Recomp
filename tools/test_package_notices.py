@@ -1250,5 +1250,256 @@ class IsolatedInterpreterTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("usage", result.stdout.lower())
 
+
+def synthetic_elf(*, soname: str | None = None, needed: tuple[str, ...] = (), elf_class: int = 64,
+                  little: bool = True, dynamic: bool = True) -> bytes:
+    """A minimal ELF file: one PT_LOAD over the whole file and, with ``dynamic``, a PT_DYNAMIC
+    whose DT_STRTAB is an address inside that PT_LOAD (as a linker lays it out). No compiler
+    is involved, so every host builds it; it is never meant to be run."""
+    order = "<" if little else ">"
+    is64 = elf_class == 64
+    ehsize, phentsize = (64, 56) if is64 else (52, 32)
+    phnum = 2 if dynamic else 1
+    base = 0x400000
+    strtab = b"\0"
+    offsets: dict[str, int] = {}
+    for name in ([soname] if soname else []) + list(needed):
+        offsets.setdefault(name, len(strtab))
+        strtab += name.encode("ascii") + b"\0"
+    strtab_off = ehsize + phnum * phentsize
+    dyn_off = (strtab_off + len(strtab) + 7) & ~7
+    entries = [(1, offsets[name]) for name in needed]
+    if soname:
+        entries.append((14, offsets[soname]))
+    entries += [(5, base + strtab_off), (10, len(strtab)), (0, 0)]
+    dyn = b"".join(struct.pack(order + ("qQ" if is64 else "iI"), tag, value) for tag, value in entries)
+    total = dyn_off + len(dyn) if dynamic else strtab_off
+
+    def program_header(p_type: int, offset: int, size: int) -> bytes:
+        if is64:
+            return struct.pack(order + "IIQQQQQQ", p_type, 4, offset, base + offset, base + offset, size, size, 8)
+        return struct.pack(order + "IIIIIIII", p_type, offset, base + offset, base + offset, size, size, 4, 4)
+
+    ident = b"\x7fELF" + bytes([2 if is64 else 1, 1 if little else 2, 1]) + bytes(9)
+    header_format = order + ("HHIQQQIHHHHHH" if is64 else "HHIIIIIHHHHHH")
+    header = ident + struct.pack(header_format, 3, 62 if is64 else 3, 1, 0, ehsize, 0, 0,
+                                 ehsize, phentsize, phnum, 0, 0, 0)
+    image = header + program_header(1, 0, total)
+    if dynamic:
+        image += program_header(2, dyn_off, len(dyn))
+        image += strtab + bytes(dyn_off - strtab_off - len(strtab)) + dyn
+    return image
+
+
+class ElfReaderTests(unittest.TestCase):
+    """parse_elf_dynamic: DT_SONAME and DT_NEEDED of ELF32/ELF64 in both byte orders (#306)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def write(self, name: str, data: bytes) -> Path:
+        path = self.root / name
+        path.write_bytes(data)
+        return path
+
+    def test_soname_and_needed_in_every_class_and_byte_order(self) -> None:
+        for elf_class in (32, 64):
+            for little in (True, False):
+                with self.subTest(elf_class=elf_class, little=little):
+                    path = self.write(f"lib{elf_class}{int(little)}.so.0", synthetic_elf(
+                        soname="libSDL3_ttf.so.0", needed=("libSDL3.so.0", "libm.so.6", "libc.so.6"),
+                        elf_class=elf_class, little=little))
+                    dynamic = package_notices.parse_elf_dynamic(path)
+                    self.assertEqual(dynamic.soname, "libSDL3_ttf.so.0")
+                    self.assertEqual(dynamic.needed, ("libSDL3.so.0", "libm.so.6", "libc.so.6"))
+
+    def test_get_binary_imports_reads_an_elf_file_without_objdump(self) -> None:
+        path = self.write("nakagawa_player", synthetic_elf(needed=("libSDL3.so.0", "libc.so.6", "libSDL3.so.0")))
+        with mock.patch.object(package_notices.shutil, "which", side_effect=AssertionError("objdump consulted")):
+            self.assertEqual(package_notices.get_binary_imports(path), ["libSDL3.so.0", "libc.so.6"])
+
+    def test_an_executable_has_no_soname_and_a_static_file_needs_nothing(self) -> None:
+        executable = self.write("player", synthetic_elf(needed=("libc.so.6",)))
+        self.assertEqual(package_notices.parse_elf_dynamic(executable), (None, ("libc.so.6",)))
+        static = self.write("static", synthetic_elf(dynamic=False))
+        self.assertEqual(package_notices.parse_elf_dynamic(static), (None, ()))
+
+    # The 64-bit little-endian image of synthetic_elf(soname="libx.so.1", needed=("libc.so.6",)):
+    # e_phentsize at 54, e_phnum at 56, the PT_LOAD header at 64 and the PT_DYNAMIC header at 120
+    # (its p_filesz at 152), the string table "\0libx.so.1\0libc.so.6\0" at 176, and the dynamic
+    # section in the last 80 bytes: DT_NEEDED, DT_SONAME, DT_STRTAB, DT_STRSZ, DT_NULL.
+    _STRTAB = 64 + 2 * 56
+
+    def image(self) -> bytearray:
+        return bytearray(synthetic_elf(soname="libx.so.1", needed=("libc.so.6",)))
+
+    def dynamic_entry(self, image: bytearray, index: int, tag: int, value: int) -> bytearray:
+        struct.pack_into("<qQ", image, len(image) - 80 + 16 * index, tag, value)
+        return image
+
+    def assert_elf_failure(self, data: bytes | bytearray, code: str, detail: str) -> None:
+        """Each guard is checked by its own detail: a guard that is gone must not pass unseen
+        because a later check happens to catch the same file with another message."""
+        path = self.write("bad.so.1", bytes(data))
+        with self.assertRaisesRegex(PackageRouteError, rf"{code}: .*bad\.so\.1: {re.escape(detail)}") as ctx:
+            package_notices.parse_elf_dynamic(path)
+        self.assertEqual(ctx.exception.code, "PACKAGE_BUILD_FAILED")
+
+    def test_a_truncated_file_is_a_named_error(self) -> None:
+        image = self.image()
+        huge_dynamic = self.image()
+        struct.pack_into("<Q", huge_dynamic, 120 + 32, 0x10000)
+        cases = {
+            "identification": (image[:10], "the identification bytes are cut short"),
+            "header fields": (image[:40], "the ELF header is cut short"),
+            "header": (image[:60], "the ELF header is cut short"),
+            "program headers": (image[:80], "the program-header table extends past the end of the file"),
+            "load segment": (image[:-4], "a PT_LOAD segment extends past the end of the file"),
+            "dynamic segment": (huge_dynamic, "the PT_DYNAMIC segment extends past the end of the file"),
+        }
+        for label, (data, detail) in cases.items():
+            with self.subTest(cut=label):
+                self.assert_elf_failure(data, "ELF_TRUNCATED", detail)
+
+    def test_a_malformed_file_is_a_named_error(self) -> None:
+        def patched(offset: int, value: bytes) -> bytearray:
+            image = self.image()
+            image[offset:offset + len(value)] = value
+            return image
+
+        cases = {
+            "magic": (patched(0, b"MZ\x90\x00"), "the file does not start with the ELF magic"),
+            "class": (patched(4, b"\x07"), "unknown ELF class 7"),
+            "data encoding": (patched(5, b"\x03"), "unknown ELF data encoding 3"),
+            "extended numbering": (patched(56, struct.pack("<H", 0xFFFF)),
+                                   "extended program-header numbering is not supported"),
+            "entry size": (patched(54, struct.pack("<H", 8)), "program-header entry size 8 is too small"),
+            # The PT_LOAD header retyped as a second PT_DYNAMIC.
+            "two PT_DYNAMIC": (patched(64, struct.pack("<I", 2)), "the file has more than one PT_DYNAMIC segment"),
+            # DT_NULL overwritten with DT_DEBUG: the section never ends.
+            "no DT_NULL": (self.dynamic_entry(self.image(), 4, 21, 0),
+                           "the dynamic section has no DT_NULL terminator"),
+            "no DT_STRTAB": (self.dynamic_entry(self.image(), 2, 21, 0),
+                             "DT_NEEDED or DT_SONAME is present without DT_STRTAB"),
+            "strtab outside PT_LOAD": (self.dynamic_entry(self.image(), 2, 5, 0x10),
+                                       "DT_STRTAB is not file-backed by a PT_LOAD segment"),
+            "strsz past PT_LOAD": (self.dynamic_entry(self.image(), 3, 10, 0x10000),
+                                   "DT_STRSZ runs past the PT_LOAD segment that holds the string table"),
+            "name outside the string table": (self.dynamic_entry(self.image(), 0, 1, 0x7FFF),
+                                              "a dynamic name lies outside the string table"),
+            # DT_STRSZ one short: libc.so.6 loses its terminating NUL.
+            "name without NUL": (self.dynamic_entry(self.image(), 3, 10, 20), "a dynamic name is not NUL-terminated"),
+            "name not ASCII": (patched(self._STRTAB + 2, b"\xff"), "a dynamic name is not ASCII"),
+            "empty name": (self.dynamic_entry(self.image(), 0, 1, 0), "a dynamic name is empty"),
+        }
+        for label, (data, detail) in cases.items():
+            with self.subTest(case=label):
+                self.assert_elf_failure(data, "ELF_MALFORMED", detail)
+
+    def test_host_library_patterns_must_be_a_list_of_non_empty_strings(self) -> None:
+        for index, native in enumerate(({}, {"host_library_patterns": "libc"},
+                                        {"host_library_patterns": ["", r"libc\.so\.\d+"]},
+                                        {"host_library_patterns": [1]})):
+            with self.subTest(native=native), \
+                    mock.patch.object(package_notices, "load_component_inventory", return_value={"native": native}):
+                with self.assertRaisesRegex(PackageRouteError, "LICENSE_RECORD_SOURCE_INCOMPLETE: .*host_library_patterns"):
+                    # A path no other call uses, so the cache never answers for it.
+                    package_notices._host_library_patterns_for(f"nk-test-306-host-patterns-{index}")
+
+    def test_host_library_patterns_name_the_host_and_not_the_staged_libraries(self) -> None:
+        for name in ("libc.so.6", "libm.so.6", "libpthread.so.0", "ld-linux-x86-64.so.2",
+                     "ld-linux-aarch64.so.1", "libgcc_s.so.1", "libstdc++.so.6", "libvulkan.so.1"):
+            with self.subTest(host=name):
+                self.assertTrue(package_notices.is_host_library(name))
+        for name in ("libSDL3.so.0", "libSDL3_ttf.so.0", "libfreetype.so.6", "libharfbuzz.so.0",
+                     "libc.so", "SDL3.dll", "vulkan-1.dll"):
+            with self.subTest(staged=name):
+                self.assertFalse(package_notices.is_host_library(name))
+
+
+class LinuxPackageNoticeTests(unittest.TestCase):
+    """generate_package_notices covers ELF binaries: shared objects by name, executables by content."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.pkg_dir = Path(self._tmp.name)
+        self.no_toolchain = self.pkg_dir / "missing-toolchain"
+        (self.pkg_dir / "nakagawa_player").write_bytes(synthetic_elf(needed=("libSDL3.so.0", "libc.so.6")))
+        (self.pkg_dir / "libSDL3.so.0").write_bytes(synthetic_elf(soname="libSDL3.so.0", needed=("libc.so.6",)))
+        (self.pkg_dir / "libSDL3_ttf.so.0").write_bytes(
+            synthetic_elf(soname="libSDL3_ttf.so.0", needed=("libSDL3.so.0", "libgcc_s.so.1")))
+
+    def test_the_linux_player_and_its_libraries_get_their_notices(self) -> None:
+        result = package_notices.generate_package_notices(
+            self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain)
+        by_binary = {c["binary"]: c for c in result["components"] if c.get("binary")}
+        self.assertEqual(set(by_binary), {"nakagawa_player", "libSDL3.so.0", "libSDL3_ttf.so.0"})
+        self.assertEqual(by_binary["nakagawa_player"]["disposition"], "project_output")
+        notices = self.pkg_dir / "THIRD_PARTY_NOTICES"
+        ttf = by_binary["libSDL3_ttf.so.0"]
+        for token in ("Zlib", "FTL", "MIT"):
+            self.assertIn(token, ttf["spdx_id"])
+        extra = set(ttf["additional_license_files"])
+        self.assertIn("libSDL3_ttf-plutosvg-LICENSE.txt", extra)
+        self.assertIn("libSDL3_ttf-plutovg-LICENSE.txt", extra)
+        self.assertIn("libSDL3_ttf-FTL-VER-2-13-2.txt", extra)
+        for name in (ttf["license_file"], *extra):
+            self.assertTrue((notices / name).is_file(), name)
+        self.assertIn("based in part on the work of the FreeType Team",
+                      (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8"))
+        sdl = by_binary["libSDL3.so.0"]
+        self.assertEqual(sdl["spdx_id"], "Zlib AND BSD-3-Clause")
+        self.assertEqual(set(sdl["additional_license_files"]),
+                         {"libSDL3-yuv2rgb-LICENSE.txt", "libSDL3-hidapi-LICENSE.txt"})
+
+    def test_an_unrecorded_shared_object_refuses_the_package(self) -> None:
+        (self.pkg_dir / "libnkfixture.so.1").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        with self.assertRaises(PackageRouteError) as ctx:
+            package_notices.generate_package_notices(
+                self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain)
+        self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_RECORD_MISSING")
+        self.assertIn("libnkfixture.so.1", str(ctx.exception))
+
+    def test_an_extensionless_file_with_a_soname_is_a_library_not_the_project_executable(self) -> None:
+        """Only an ELF file without DT_SONAME counts as the project's own executable; a shared object
+        without a .so name still needs its licence record."""
+        (self.pkg_dir / "nkfixture").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        with self.assertRaises(PackageRouteError) as ctx:
+            package_notices.generate_package_notices(
+                self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain)
+        self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_RECORD_MISSING")
+        self.assertIn("nkfixture", str(ctx.exception))
+
+    def test_the_title_library_the_build_links_is_the_project_output(self) -> None:
+        """#3957 hosted Android run: an Android package's lib<title>.so is linked by the build from the
+        project's runtime and the title's generated code, so it is the project's output, not a third-party
+        library; the build names it, and an unnamed shared object still needs its record."""
+        package = self.pkg_dir / "android"
+        package.mkdir()
+        title = package / "libshowcase-scene.so"
+        title.write_bytes(synthetic_elf(soname="libshowcase-scene.so", needed=("libSDL3.so", "libc.so")))
+        with self.assertRaisesRegex(PackageRouteError, r"bundled binary 'libshowcase-scene\.so' lacks a license"):
+            package_notices.generate_package_notices(package, repo_root=ROOT, toolchain_root=self.no_toolchain)
+        result = package_notices.generate_package_notices(
+            package, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libshowcase-scene.so",))
+        by_binary = {c["binary"]: c for c in result["components"] if c.get("binary")}
+        self.assertEqual(set(by_binary), {"libshowcase-scene.so"})
+        self.assertEqual(by_binary["libshowcase-scene.so"]["disposition"], "project_output")
+        self.assertTrue((package / "THIRD_PARTY_NOTICES" / by_binary["libshowcase-scene.so"]["license_file"]).is_file())
+        # Naming the build's output covers that file only; another unrecorded library still refuses.
+        (package / "libnkfixture.so.1").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        with self.assertRaisesRegex(PackageRouteError, r"bundled binary 'libnkfixture\.so\.1' lacks a license"):
+            package_notices.generate_package_notices(
+                package, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libshowcase-scene.so",))
+
+    def test_a_recorded_third_party_library_cannot_be_named_the_project_output(self) -> None:
+        with self.assertRaisesRegex(PackageRouteError, r"PROJECT_OUTPUT_IS_THIRD_PARTY: libSDL3\.so\.0 named"):
+            package_notices.generate_package_notices(
+                self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libSDL3.so.0",))
+
+
 if __name__ == "__main__":
     unittest.main()

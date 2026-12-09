@@ -3966,11 +3966,18 @@ void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size) {
  * and vmmul.q (identity prefixes, finite and special operands, 521 cells), and so did the
  * carry-out cells of probe case vfpu-round-sep (also unrecorded, 2026-11-09: vdot.q
  * (1 + 3 ulp) + 1 gives 2 + 2 ulp, rounded to nearest even, where truncation gives 2 + 1 ulp).
- * The other widths of those forms and every non-identity prefix are not measured. */
+ * The other widths of those forms and every non-identity prefix are not measured.
+ *
+ * The model runs in 32-bit integers (issue #3997): a product with its guard bits,
+ * ((am << GUARD) * (bm << GUARD)) >> (23 + GUARD), is (am * bm) >> (23 - GUARD), below 2^27,
+ * so four of them sum to less than 2^29 in magnitude. The 64-bit version this replaced gives the
+ * same word for every operand; tests/native/vfpu_interp_selftest.c keeps it verbatim and compares
+ * the two. On a 32-bit host it was the slower one: each 64-bit shift, add and negate there takes
+ * two or more instructions. */
 uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
     enum { GUARD = 2 };
     int32_t ex[4];
-    uint64_t mt[4];
+    uint32_t mt[4];
     int sg[4], inf_sign = -1, emax = 0;
     for (int i = 0; i < n; i++) {
         const uint32_t ae = (a[i] >> 23) & 0xffu, be = (b[i] >> 23) & 0xffu;
@@ -3986,18 +3993,18 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
             continue;
         }
         if (ae == 0u || be == 0u) continue;
-        const uint64_t am = (uint64_t)((a[i] & 0x7fffffu) | 0x800000u) << GUARD;
-        const uint64_t bm = (uint64_t)((b[i] & 0x7fffffu) | 0x800000u) << GUARD;
-        mt[i] = (am * bm) >> (23 + GUARD);
+        const uint32_t am = (a[i] & 0x7fffffu) | 0x800000u;
+        const uint32_t bm = (b[i] & 0x7fffffu) | 0x800000u;
+        mt[i] = (uint32_t)(((uint64_t)am * bm) >> (23 - GUARD));
         ex[i] = (int32_t)ae + (int32_t)be - 127;
     }
     if (inf_sign >= 0) return 0x7f800000u | ((uint32_t)inf_sign << 31);
     for (int i = 0; i < n; i++)
         if (mt[i] && ex[i] > emax) emax = ex[i];
-    int64_t total = 0;
+    int32_t total = 0;
     for (int i = 0; i < n; i++) {
         const int d = emax - ex[i];
-        const int64_t m = d >= 32 ? 0 : (int64_t)(mt[i] >> d);
+        const int32_t m = d >= 32 ? 0 : (int32_t)(mt[i] >> d);
         total += sg[i] ? -m : m;
     }
     uint32_t sign = 0u;
@@ -4005,14 +4012,14 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
         sign = 0x80000000u;
         total = -total;
     }
-    uint64_t mag = (uint64_t)total >> GUARD;
+    uint32_t mag = (uint32_t)total >> GUARD;
     if (mag == 0u || emax <= 0) return 0u;
-    int width = 64 - __builtin_clzll(mag);
+    int width = 32 - __builtin_clz(mag);
     if (width > 24) {
         const int sh = width - 24;
-        const uint64_t half = 1ull << (sh - 1), low = mag & ((1ull << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1), low = mag & ((1u << sh) - 1u);
         if (low > half || (low == half && ((mag >> sh) & 1u))) mag += half;
-        width = 64 - __builtin_clzll(mag);
+        width = 32 - __builtin_clz(mag);
         mag >>= width - 24;
         emax += width - 24;
     } else {
@@ -4021,5 +4028,5 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
     }
     if (emax >= 255) return sign | 0x7f800000u;
     if (emax <= 0) return 0u;
-    return sign | ((uint32_t)emax << 23) | ((uint32_t)mag & 0x7fffffu);
+    return sign | ((uint32_t)emax << 23) | (mag & 0x7fffffu);
 }

@@ -37,6 +37,8 @@ from typing import Any
 import unittest
 from unittest import mock
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
@@ -186,6 +188,59 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         self.assertIn("-w", options("h264"))
         self.assertNotIn("-w", options("h264_api"))
         self.assertIn("-Wall", options("h264_api"))
+
+    def _options(self, name: str) -> list[str]:
+        match = re.search(r"target_compile_options\(\$\{target\}_" + name + r" PRIVATE(.*?)\)",
+                          self.cmake, re.S)
+        self.assertIsNotNone(match, f"no compile options for ${{target}}_{name}")
+        assert match is not None
+        return match.group(1).split()
+
+    def test_generated_c_compiles_as_a_package_build_compiles_it(self) -> None:
+        """#3968: the bundled title compiled its generated C at -O0 -w, without
+        -fno-strict-aliasing, while a package compiles it at PACKAGE_RECOMP_OPT with RECOMP_FLAGS.
+        The level comes from package_cache.py (nk_package_optimization) and the flags are the
+        Makefile's RECOMP_FLAGS after $(RECOMP_OPT)."""
+        self.assertEqual(self._options("gen"), ["${recomp_opt}", "${recomp_flags}", "${elf_visibility}"])
+        self.assertIn('nk_package_optimization("${root}" runtime_opt recomp_opt)', self.cmake)
+        recomp = re.search(r"^\s*set\(recomp_flags ([^)]*)\)", self.cmake, re.M)
+        gcc_only = re.search(r"list\(APPEND recomp_flags ([^)]*)\)", self.cmake)
+        self.assertIsNotNone(recomp)
+        self.assertIsNotNone(gcc_only)
+        assert recomp is not None and gcc_only is not None
+        smoke = (ROOT / "mk" / "smoke_gates.mk").read_text(encoding="utf-8")
+        make_flags = re.search(r"^RECOMP_FLAGS \?= \$\(RECOMP_OPT\) (.*)$", smoke, re.M)
+        make_gcc_only = re.search(r"^RECOMP_GCC_ONLY_FLAGS := \$\(if \$\(RECOMP_CC_IS_CLANG\),,(.*)\)$",
+                                  smoke, re.M)
+        self.assertIsNotNone(make_flags)
+        self.assertIsNotNone(make_gcc_only)
+        assert make_flags is not None and make_gcc_only is not None
+        self.assertEqual(recomp.group(1).split(),
+                         [word for word in make_flags.group(1).split() if not word.startswith("$(")])
+        self.assertIn("-fno-strict-aliasing", recomp.group(1).split())
+        self.assertEqual(gcc_only.group(1).split(), make_gcc_only.group(1).split())
+        # A unit codegen gave a lower level takes it after the target's options, so it wins.
+        self.assertIn("nk_title_unit_fallbacks(\"${package_dir}\" \"${title_id}\" unit_fallbacks ${generated})",
+                      self.cmake)
+        self.assertRegex(self.cmake, r"set_property\(SOURCE \"\$\{CMAKE_MATCH_1\}\" APPEND PROPERTY "
+                                     r"COMPILE_OPTIONS \"\$\{CMAKE_MATCH_2\}\"\)")
+
+    def test_the_runtime_compiles_at_the_package_runtime_level(self) -> None:
+        # The Makefile compiles these with CFLAGS, which start with RUNTIME_OPT; ge.c keeps
+        # GE_CFLAGS' own -O2.
+        for name in ("rt", "atrac", "h264", "h264_api"):
+            with self.subTest(name=name):
+                self.assertEqual(self._options(name)[0], "${runtime_opt}")
+                self.assertIn("-fno-strict-aliasing", self._options(name))
+        self.assertEqual(self._options("ge")[0], "-O2")
+
+    def test_every_title_object_hides_its_symbols_and_the_link_binds_them(self) -> None:
+        for name in ("rt", "ge", "atrac", "h264", "h264_api", "gen"):
+            with self.subTest(name=name):
+                self.assertIn("${elf_visibility}", self._options(name))
+        self.assertIn("set(elf_visibility -fvisibility=hidden)", self.cmake)
+        self.assertIn("target_compile_options(${target} PRIVATE ${elf_visibility})", self.cmake)
+        self.assertIn("target_link_options(${target} PRIVATE -Wl,-Bsymbolic)", self.cmake)
 
     def test_ge_compile_definitions_match_the_makefile(self) -> None:
         """The `${target}_ge` object is the Makefile's RT_GE_O (GE_CFLAGS). A macro the
@@ -530,6 +585,33 @@ class AndroidAppContractTests(unittest.TestCase):
         poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
         self.assertLess(poll.index("back_key_as_escape(&ev);"), poll.index("if (s_claim_sink) {"))
 
+    def test_content_uri_copy_runs_on_the_launcher_worker(self) -> None:
+        source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
+        font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("content_import_start(app, selected_path, false);", disc_route)
+        self.assertIn("content_import_start(app, path, true);", font_route)
+        starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
+        worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
+        self.assertIn("player_host_import_content_uri(", worker)
+        self.assertEqual(source.count("player_host_import_content_uri("), 1)
+
+    def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
+        java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
+                "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn("OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE", java)
+        self.assertIn("getContentResolver().query(Uri.parse(uri), columns", java)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn("player_stage_prepare_document(uri, name, size, font, &options,", host)
+        self.assertIn("if (options.expected_bytes < 0) options.expected_bytes = SDL_GetIOSize(io);", host)
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
+        self.assertIn("Closing without waiting for the document", shutdown)
+        self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
+        self.assertIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'
         firmware filters down to warnings: the launcher (no run log named) now also writes
@@ -765,6 +847,117 @@ class AndroidAppContractTests(unittest.TestCase):
                     import_trace = "import " if imported is not None else ""
                     self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_bundled_project_fonts(self) -> None:
+        """#4012: a title started straight through TitleActivity had no SR_FONTDIR, and its
+        runtime looked for the project fonts beside its library, where there are none, so text
+        drawn in a PSP system font was blank. The title's process start now names the folder the
+        APK unpacks them to, <app files>/font, as in-app Play does; a value the launch or the
+        process named is kept, and a folder that is not there is never named."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            with_fonts, without_fonts = work / "files", work / "empty-files"
+            (with_fonts / "font").mkdir(parents=True)
+            without_fonts.mkdir()
+            cases = {
+                "unpacked": ({}, f"NK_ANDROID_APP_DIR={with_fonts}\n", f"fontdir={with_fonts}/font "),
+                "not-unpacked": ({}, f"NK_ANDROID_APP_DIR={without_fonts}\n", "fontdir=(unset) "),
+                "no-app-dir": ({}, None, "fontdir=(unset) "),
+                "launch-named": ({}, f"NK_ANDROID_APP_DIR={with_fonts}\nSR_FONTDIR=/launch/font\n",
+                                 "fontdir=/launch/font "),
+                "process-named": ({"SR_FONTDIR": "/process/font"}, f"NK_ANDROID_APP_DIR={with_fonts}\n",
+                                  "fontdir=/process/font "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_FONTDIR", "NK_ANDROID_APP_DIR", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "font-dir"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 10)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+
+    def test_the_apk_ships_the_project_fonts_where_the_launch_reads_them(self) -> None:
+        """#4012: on Android no project font reached a game, so text drawn in a PSP system font
+        was blank while the title page claimed stand-in fonts. The APK now carries the 18 PGFs
+        `make project-fonts` generates, each with its licence text and manifest, in its "app"
+        tree under font/, which NakagawaHost unpacks to <app files>/font; the launch names that
+        folder as SR_FONTDIR when the asset root has none (nk_launch_project_font_root, with the
+        platform's bundled-files folder, NK_ANDROID_APP_DIR), and the player's font status reads
+        the same folder. A Gradle Sync skips a missing source, so the generation step checks
+        every file."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        script = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", gradle, flags=re.S))
+
+        # The Gradle list is exactly the set the Makefile generates.
+        listed = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)", script, flags=re.S)
+        self.assertIsNotNone(listed, "build.gradle.kts must name the project fonts it ships")
+        assert listed is not None
+        gradle_fonts = set(re.findall(r'"(nk[a-z0-9]+)"', listed.group(1)))
+        makefile = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8")
+        make_fonts = set(re.findall(r"\$\(PROJECT_FONT_GENERATED_DIR\)/(nk[a-z0-9]+)\.pgf:", makefile))
+        make_fonts |= set(re.findall(r"\$\(eval \$\(call PROJECT_(?:LATIN_FACE|FONT)_RULE,[^,]*,[^,]*,(nk[a-z0-9]+)\.pgf",
+                                     makefile))
+        make_fonts |= set(re.findall(r"\$\(eval \$\(call PROJECT_FONT_RULE,[^,]*,(nk[a-z0-9]+)\.pgf", makefile))
+        self.assertEqual(len(make_fonts), 18, sorted(make_fonts))
+        self.assertEqual(gradle_fonts, make_fonts)
+
+        # Generated by the Makefile's own target, checked, then staged under app/font.
+        self.assertRegex(script, r'tasks\.register<Exec>\("generateProjectFonts"\)')
+        self.assertIn('makeProgram, "--no-print-directory", "project-fonts",', script)
+        self.assertIn('"BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",',
+                      script)
+        # The Makefile refuses a BUILD_ROOT inside the checkout but outside its build/ tree.
+        self.assertIn('val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")', script)
+        self.assertIn("inside the checkout but outside its build tree",(ROOT / "Makefile").read_text(encoding="utf-8"))
+        self.assertIn('val projectFontDir = File(projectFontBuildRoot, "project-font")', script)
+        self.assertIn("PROJECT_FONT_GENERATED_DIR := $(BUILD_ROOT)/project-font", makefile)
+        self.assertIn('for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt"))', script)
+        self.assertIn("throw GradleException(", script)
+        stage = script[script.index('tasks.register<Sync>("stageBundledAssets")'):]
+        stage = stage[:stage.index("\n}\n")]
+        self.assertIn("dependsOn(generateProjectFonts)", stage)
+        self.assertRegex(stage, r'from\(projectFontDir\) \{\s*include\(projectFonts\.flatMap \{ '
+                                r'listOf\("\$it\.pgf", "\$it\.json", "\$it-OFL\.txt"\) \}\)\s*into\("app/font"\)\s*\}')
+
+        # The "app" tree is unpacked to the files folder, child by child.
+        host = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        self.assertIn('copyAssetTree(context.getAssets(), "app/" + child, new File(app, child));', host)
+        self.assertIn('setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());', host)
+        self.assertIn('#define NK_FONT_PROJECT_SUBDIR "font"',
+                      (ROOT / "src" / "core" / "nk_font_slots.h").read_text(encoding="utf-8"))
+
+        # The platform names that folder on Android only.
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        bundled = posix[posix.index("bool nk_platform_get_bundled_files_dir("):]
+        bundled = bundled[:bundled.index("\n}\n")]
+        self.assertIn("#if defined(__ANDROID__)", bundled)
+        self.assertIn('getenv("NK_ANDROID_APP_DIR")', bundled)
+
+        # The launch and both font-status readers resolve the folder through the same call.
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        step5 = launch[launch.index("/* 5. Resolve the project font directory"):launch.index("/* 5b.")]
+        self.assertIn("nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))", step5)
+        self.assertIn("nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))",
+                      step5)
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        helper = player[player.index("static void player_project_font_root("):]
+        helper = helper[:helper.index("\n}\n")]
+        self.assertIn("nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))", helper)
+        self.assertIn("nk_launch_project_font_root(data_root, bundled_root, out, out_size)", helper)
+        self.assertEqual(player.count("player_project_font_root(data_root, project_root, sizeof(project_root));"), 1)
+        self.assertEqual(player.count("player_project_font_root(runtime_root, project_root, sizeof(project_root));"), 1)
+        self.assertNotRegex(player, r"nk_font_slot_states\([^,]+, (runtime_root|data_root),")
+
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
         body = shim[shim.index("int nk_android_title_main(int argc, char **argv) {"):]
@@ -781,7 +974,9 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
         self.assertIn('#define NK_PLAY_GPU_GE "1"',
                       (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
-        self.assertEqual(statements[3], '(void)nk_platform_host_startup("nakagawa-title");')
+        # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
+        self.assertEqual(statements[3], "set_project_font_default();")
+        self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -802,6 +997,203 @@ class AndroidAppContractTests(unittest.TestCase):
         for entry in ("/android/local.properties", "/android/.gradle/", "/android/app/.cxx/",
                       "/android/.idea/", "/android/app/build/"):
             self.assertIn(entry, ignore.splitlines())
+
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+class AndroidDeviceMetadataTests(unittest.TestCase):
+    """What a device, its launcher, Settings and the package installer read from the APK (the
+    device-metadata audit): the version, the game category and the application's description.
+
+    A device run showed versionName change from 0.1.0-dev to 0.0.4 with versionCode 1 both times:
+    both were typed into the Gradle file at each release freeze, apart from the player's version."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    MANIFEST = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+    STRINGS = ANDROID / "app" / "src" / "main" / "res" / "values" / "strings.xml"
+
+    def _application(self) -> Any:
+        application = ET.parse(self.MANIFEST).getroot().find("application")
+        self.assertIsNotNone(application)
+        return application
+
+    def _strings(self) -> dict[str, str]:
+        return {node.attrib["name"]: node.text or "" for node in ET.parse(self.STRINGS).getroot().iter("string")}
+
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _kotlin_function(self, name: str) -> str:
+        match = re.search(rf"(?ms)^fun {name}\(.*?^\}}$", self._gradle())
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        return match.group(0)
+
+    @staticmethod
+    def _kotlin_strings(text: str) -> list[str]:
+        """The Kotlin string literals in text, their escapes read."""
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+        return [re.sub(r"\\(.)", lambda m: escapes[m.group(1)], literal)
+                for literal in re.findall(r'"((?:[^"\\]|\\.)*)"', text)]
+
+    def _gradle_version_reader(self, header: str) -> str:
+        """Gradle's playerVersionFrom, run with the two patterns the Gradle file itself holds (Kotlin
+        raw strings, the same syntax in Python's re), so a change to either pattern is what is tested
+        here, not a copy of it."""
+        function = self._kotlin_function("playerVersionFrom")
+        self.assertIn("require(definitions.size == 1)", function)
+        self.assertIn(".matchEntire(definitions[0])", function)
+        definitions_pattern, definition_pattern = re.findall(r'Regex\("""(.*?)"""\)', function)
+        definitions = [m.group(0) for m in re.finditer(definitions_pattern, header.replace("\r\n", "\n"))]
+        if len(definitions) != 1:
+            raise ValueError(f"{len(definitions)} definitions")
+        match = re.fullmatch(definition_pattern, definitions[0])
+        if match is None:
+            raise ValueError(f"{definitions[0]!r} is not one literal")
+        return match.group(1)
+
+    def test_the_app_version_is_the_players(self) -> None:
+        gradle = self._gradle()
+        self.assertIn('val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
+        self.assertRegex(gradle, r"(?m)^val playerVersion: String = playerVersionFrom\(playerVersionHeader\.readText\(\), ")
+        self.assertRegex(gradle, r"(?m)^\s*versionName = playerVersion$")
+        self.assertRegex(gradle, r"(?m)^\s*versionCode = androidVersionCode\(playerVersion\)$")
+        # No other assignment anywhere, a build type's or a flavour's, puts a typed number back.
+        self.assertEqual(len(re.findall(r"\bversionName\s*=", gradle)), 1)
+        self.assertEqual(len(re.findall(r"\bversionCode\s*=", gradle)), 1)
+        # The header as it stands reads, and its version is of a form the scheme has a code for.
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        version = self._gradle_version_reader(header)
+        self.assertIn(f'\n#define NK_PLAYER_VERSION "{version}"\n', header)
+        scheme = re.findall(r'Regex\("""(.*?)"""\)', self._kotlin_function("androidVersionCode"))
+        self.assertEqual(len(scheme), 1)
+        self.assertIsNotNone(re.fullmatch(scheme[0], version), version)
+
+    def test_the_version_reader_refuses_what_it_does_not_understand(self) -> None:
+        """C joins adjacent string literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev. A reader
+        that took the first literal gave that dev build the release's versionCode (review of #4019).
+        The expectations are written here by hand; the patterns are the Gradle file's."""
+        taken = {
+            '#define NK_PLAYER_VERSION "0.1.0"\n': "0.1.0",
+            '#define NK_PLAYER_VERSION "0.1.0-dev" /* the next release */\r\n': "0.1.0-dev",
+            '/* a */\n#define NK_PLAYER_VERSION\t"0.1.0-rc.2"  // a candidate\n': "0.1.0-rc.2",
+        }
+        for header, version in taken.items():
+            with self.subTest(header=header):
+                self.assertEqual(self._gradle_version_reader(header), version)
+        refused = [
+            '#define NK_PLAYER_VERSION "0.1.0" "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0""-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" NK_SUFFIX\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev" /* b */\n',
+            '#define NK_PLAYER_VERSION "0.1.0" \\\n    "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* to be\n   continued */\n',
+            '#define NK_PLAYER_VERSION "0.1\\x2e0"\n',
+            '#define NK_PLAYER_VERSION ("0.1.0")\n',
+            '#define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#  define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#define NK_PLAYER_VERSION_MAJOR 0\n',
+            "",
+        ]
+        for header in refused:
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+        # Gradle checks the same on every build: the two-literal form is among its refusals.
+        gradle = self._gradle()
+        check = re.search(r"(?s)\nlistOf\((.*?)\)\.forEach \{ header ->", gradle)
+        self.assertIsNotNone(check)
+        assert check is not None
+        gradle_refused = self._kotlin_strings(check.group(1))
+        self.assertIn('#define NK_PLAYER_VERSION "0.1.0" "-dev"\n', gradle_refused)
+        for header in gradle_refused:
+            with self.subTest(gradle_refuses=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+
+    def test_version_codes_increase_in_release_order(self) -> None:
+        """Android refuses an update with a lower versionCode, so the code must follow the order
+        the update check gives the project's versions (tests/native/test_update_check.c). Gradle
+        checks its own formula on every build against the lists read here; the codes and the
+        order below are written by hand, not computed by a copy of the formula."""
+        gradle = self._gradle()
+        order = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.map \{ androidVersionCode\(it\) \}\.zipWithNext\(\)", gradle)
+        self.assertIsNotNone(order)
+        assert order is not None
+        # The edges a broken stage survives elsewhere: the release stage 999 made 998, or rc.N made
+        # N + 1, gives rc.998 the release's code; rc.10 sorts after rc.2 only by number.
+        self.assertEqual(self._kotlin_strings(order.group(1)),
+                         ["0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998",
+                          "0.1.0", "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99"])
+        codes = re.search(r"(?s)\nmapOf\(([^)]*)\)\.forEach \{ \(version, code\) ->", gradle)
+        self.assertIsNotNone(codes)
+        assert codes is not None
+        expected = {"0.0.4": 4999, "0.1.0-dev": 100000, "0.1.0-rc.1": 100001, "0.1.0-rc.998": 100998,
+                    "0.1.0": 100999, "209.99.99": 2_099_999_999}
+        self.assertEqual({v: int(c) for v, c in re.findall(r'"([^"]+)" to (\d+)', codes.group(1))}, expected)
+        self.assertLess(max(expected.values()), 2_100_000_000)  # the highest versionCode Google Play takes
+        refused = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.forEach \{ version ->", gradle)
+        self.assertIsNotNone(refused)
+        assert refused is not None
+        self.assertLessEqual({"0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0", "0.1.0-beta.1"},
+                             set(self._kotlin_strings(refused.group(1))))
+        # The examples the Gradle comment and the Android page give are those codes.
+        documentation = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        for text in (gradle, documentation):
+            examples = re.findall(r"`?(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?)`?\s+(?:is\s+)?(\d{4,})\b", text)
+            self.assertGreaterEqual(len(examples), 3, examples)
+            for version, code in examples:
+                self.assertEqual(expected[version], int(code), version)
+
+    def test_the_app_is_declared_a_game(self) -> None:
+        """appCategory="game" is the flag the system reads (isGame is the older one): it groups the
+        app with games, and it keeps TitleActivity's landscape on a large screen, where Android 16
+        and later ignore the orientation of an app that targets API 36 or later."""
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}appCategory"), "game")
+        self.assertEqual(application.get(f"{ANDROID_NS}isGame"), "true")
+        gradle = self.GRADLE.read_text(encoding="utf-8")
+        target = re.search(r"(?m)^\s*targetSdk = (\d+)$", gradle)
+        assert target is not None
+        self.assertGreaterEqual(int(target.group(1)), 36)  # the reason the flag is needed
+
+    def test_the_application_says_what_it_is(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}label"), "@string/app_name")
+        self.assertEqual(application.get(f"{ANDROID_NS}description"), "@string/app_description")
+        strings = self._strings()
+        description = strings.get("app_description", "")
+        for fact in ("PSP games you own", "no game data", "Experimental on Android"):
+            self.assertIn(fact, description)
+        for name, text in strings.items():
+            self.assertNotRegex(text, r"(?i)\b(sony|playstation)\b", name)
+
+    def test_settings_name_the_app_in_full_and_the_launcher_shortly(self) -> None:
+        """Owner decision 2026-12-08: Settings > Apps and the package installer, which read the
+        application's label, say "Nakagawa Recomp"; the launcher, which reads the launcher
+        activity's label, keeps "Nakagawa" under the icon."""
+        strings = self._strings()
+
+        def label(element: Any) -> str:
+            reference = element.get(f"{ANDROID_NS}label")
+            self.assertIsNotNone(reference)
+            match = re.fullmatch(r"@string/([a-z0-9_]+)", reference)
+            self.assertIsNotNone(match, reference)
+            assert match is not None
+            return strings[match.group(1)]
+
+        application = self._application()
+        self.assertEqual(label(application), "Nakagawa Recomp")
+        launchers = [activity for activity in application.findall("activity")
+                     if any(category.get(f"{ANDROID_NS}name") == "android.intent.category.LAUNCHER"
+                            for category in activity.iter("category"))]
+        self.assertEqual(len(launchers), 1)
+        self.assertEqual(label(launchers[0]), "Nakagawa")
+
+    def test_uninstall_offers_to_keep_the_users_data_and_nothing_is_backed_up(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}hasFragileUserData"), "true")
+        self.assertEqual(application.get(f"{ANDROID_NS}allowBackup"), "false")
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
@@ -989,6 +1381,8 @@ class AndroidMakeTargetTests(unittest.TestCase):
         # would register with the C library, and the shim's _exit() would drop every one.
         for flag in ("-shared", "-Wl,--wrap=exit", "-Wl,--wrap=_exit", "-Wl,--wrap=_Exit", "-Wl,--wrap=atexit"):
             self.assertIn(flag, link_words)
+        # The library binds its own references (#3968), as nk_add_title_runtime links it.
+        self.assertIn("-Wl,-Bsymbolic", link_words)
         rsp = (out.split(f"-o {library}", 1)[1]).split("\n", 3)[:3]
         self.assertIn("-lSDL3 -lvulkan", " ".join(rsp))
         self.assertIn("-lm -llog -landroid", " ".join(rsp))
@@ -1062,6 +1456,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
         compiles = [c for c in commands if re.search(r" -c \S+\.c -o \S+\.o\b", c)]
         self.assertGreater(len(compiles), 150)
         self.assertEqual([c for c in compiles if "-fPIC" not in c.split()], [])
+        # #3968: and hidden, so the title library exports only its declared entry points.
+        self.assertEqual([c for c in compiles if "-fvisibility=hidden" not in c.split()], [])
+        generated = [c for c in compiles if re.search(r" -c \S+/demo_recomp_0\.c ", c)]
+        self.assertEqual(len(generated), 1)
+        self.assertIn("-fno-strict-aliasing", generated[0].split())
         sources = {m.group(1) for c in compiles for m in [re.search(r" -c (\S+\.c) ", c)] if m}
         self.assertIn("src/core/nk_platform_posix.c", sources)
         self.assertNotIn("src/core/nk_platform_win32.c", sources)
@@ -1485,6 +1884,51 @@ class AndroidPackageExportTests(unittest.TestCase):
                 mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()):
             self.nk_cli._android_export_environment(args, self.user, {"ANDROID_HOME": str(sdk), "PATH": ""})
 
+    def test_both_package_routes_key_the_apk_sdl3_alike(self) -> None:
+        """#3967: nk_cli and the planner derive one cache key for an Android build, and it
+        names the libSDL3.so ANDROID_SDL3_LIBDIR holds; a host build's key names none."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        package_cache = self.nk_cli.package_cache
+        manifest = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(plan.canonical_json(manifest), encoding="utf-8")
+        elf_path = self.root / "synthetic.elf"
+        elf_path.write_bytes(b"synthetic elf")
+        executable_hash = package_cache.sha256_file(elf_path)
+        built_plan = plan.build_plan(manifest, game_name="synthetic", game_elf=elf_path,
+                                     build_dir=self.root / "build", codegen_profile="none")
+        input_hashes = plan._hash_package_inputs(manifest_path, elf_path, [], {}, None)
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="synthetic.elf",
+            executable_sha256=executable_hash, modules=[])
+        sdl3 = self.root / "sdl3"
+        sdl3.mkdir()
+        (sdl3 / "libSDL3.so").write_bytes(b"\x7fELF synthetic APK SDL3")
+        keys: dict[str, Any] = {}
+        with mock.patch.dict(os.environ, {"ANDROID_SDL3_LIBDIR": str(sdl3)}), \
+                mock.patch.object(package_cache, "compiler_identity", return_value="clang:fixture"), \
+                mock.patch.object(package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
+            environment = dict(os.environ)
+            for target in ("android", "host"):
+                with mock.patch.object(self.nk_cli, "_runtime_build_environment",
+                                       return_value=dict(environment)):
+                    cli_key = self.nk_cli._current_package_cache_key(
+                        manifest, manifest_path, executable_hash, None, None, identity,
+                        target=target)
+                planner_key, _options, _digests = plan._cache_key_for_build(
+                    input_hashes=input_hashes, title_input_identity=identity, plan=built_plan,
+                    selected_optional=set(), funcs_per_chunk=2000, compiler_name="clang",
+                    target=target)
+                with self.subTest(target=target):
+                    self.assertEqual(cli_key, planner_key)
+                keys[target] = cli_key
+        self.assertEqual(keys["android"]["native"]["components"]["sdl3_library_sha256"],
+                         package_cache.sha256_file(sdl3 / "libSDL3.so"))
+        self.assertNotIn("sdl3_library_sha256", keys["host"]["native"]["components"])
+        self.assertEqual(keys["android"]["aot"], keys["host"]["aot"])
+
     def test_the_overrides_last_only_for_the_build(self) -> None:
         name = "NK_ANDROID_EXPORT_TEST_VALUE"
         with mock.patch.dict(os.environ, {name: "before"}):
@@ -1527,11 +1971,15 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         (host_package / "pc-package").write_text("kept", encoding="ascii")
         environment = dict(os.environ, NK_BUILD_ROOT=str(work / "make"), BUILD_ROOT=str(work / "make"))
         environment.pop("CC", None)
-        built = subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", route.DISC_ID,
-             "--user-data-root", str(fixture.user_root), "--target", "android",
-             "--android-apk", apk, "--log-file", str(work / "build.log")],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=3600)
+
+        def export_with(apk_path: str | Path, log_name: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", route.DISC_ID,
+                 "--user-data-root", str(fixture.user_root), "--target", "android",
+                 "--android-apk", str(apk_path), "--log-file", str(work / log_name)],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=3600)
+
+        built = export_with(apk, "build.log")
         self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-4000:])
         self.assertEqual((host_package / "pc-package").read_text(encoding="ascii"), "kept")
         export = nk_cli.android_export_root(fixture.user_root, route.DISC_ID)
@@ -1542,10 +1990,41 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         self.assertEqual([path.name for path in package.rglob("*.dll")], [])
         document = json.loads((package / "package.json").read_text(encoding="utf-8"))
         library = package / document["executable"]["path"]
-        sdl3 = next((fixture.user_root / "cache" / "android-sdl3").glob("*/libSDL3.so")).parent
+        with zipfile.ZipFile(apk) as archive:
+            first_sdl3 = archive.read(nk_cli.ANDROID_APK_SDL3_MEMBER)
+        sdl3_cache = fixture.user_root / "cache" / "android-sdl3"
+        sdl3 = sdl3_cache / hashlib.sha256(first_sdl3).hexdigest()[:32]
+        self.assertEqual((sdl3 / "libSDL3.so").read_bytes(), first_sdl3)
         stubs = (clang.parents[1] / "sysroot" / "usr" / "lib" / "aarch64-linux-android" /
                  str(nk_cli.ANDROID_TITLE_API))
         self.assertEqual(android_title_library_problems(library, sdl3, stubs), [])
+        native = document["cache"]["key"]["native"]["components"]
+        self.assertEqual(native["sdl3_library_sha256"], hashlib.sha256(first_sdl3).hexdigest())
+
+        # #3967: the same disc exported for another APK, whose libSDL3.so differs, is relinked
+        # against that library, never reused. The second library is the first with bytes after
+        # its last section: the same ELF to the linker, another file to the cache key.
+        second_apk = work / "second.apk"
+        second_sdl3 = first_sdl3 + b"\0" * 64
+        with zipfile.ZipFile(apk) as source, zipfile.ZipFile(second_apk, "w") as target:
+            for info in source.infolist():
+                data = source.read(info)
+                target.writestr(info, second_sdl3 if info.filename ==
+                                nk_cli.ANDROID_APK_SDL3_MEMBER else data)
+        rebuilt = export_with(second_apk, "rebuild.log")
+        output = rebuilt.stdout + rebuilt.stderr
+        self.assertEqual(rebuilt.returncode, 0, output[-4000:])
+        self.assertNotIn("PACKAGE_REUSED", output)
+        self.assertNotIn("PACKAGE_REUSED", (work / "rebuild.log").read_text(encoding="utf-8"))
+        self.assertIn("native:sdl3_library_sha256", output)
+        document = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["cache"]["key"]["native"]["components"]["sdl3_library_sha256"],
+                         hashlib.sha256(second_sdl3).hexdigest())
+        self.assertEqual(android_package_manifest_problems(package), [])
+        second_folder = sdl3_cache / hashlib.sha256(second_sdl3).hexdigest()[:32]
+        self.assertEqual((second_folder / "libSDL3.so").read_bytes(), second_sdl3)
+        self.assertEqual(android_title_library_problems(
+            package / document["executable"]["path"], second_folder, stubs), [])
 
 
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
@@ -1961,6 +2440,124 @@ elif command == "rev-parse":
 """
 
 
+def _cmake_function(text: str, name: str) -> str:
+    """The text of `function(<name> ...)` through its `endfunction()` in CMakeLists.txt."""
+    match = re.search(r"^function\(" + re.escape(name) + r" .*?^endfunction\(\)$", text, re.S | re.M)
+    if match is None:
+        raise AssertionError(f"CMakeLists.txt has no function({name} ...)")
+    return match.group(0)
+
+
+class AndroidTitleOptimizationTests(unittest.TestCase):
+    """nk_package_optimization and nk_title_unit_fallbacks (CMakeLists.txt, #3968), run by CMake in
+    script mode from their own text: the bundled title takes the package build's levels from
+    tools/nk_core/package_cache.py and each unit's lower level from <title-id>_recomp_opt.mk."""
+
+    def setUp(self) -> None:
+        self.cmake = shutil.which("cmake")
+        if not self.cmake:
+            self.skipTest("CMake is required")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-opt-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.functions = "\n".join(_cmake_function(text, name) for name in
+                                   ("nk_package_optimization", "nk_title_unit_fallbacks"))
+        self.package = self.work / "package"
+        self.package.mkdir()
+        self.sources = [self.package / name for name in ("demo_recomp.c", "demo_recomp_0.c",
+                                                         "demo_recomp_1.c", "nk_lib_ab12.c")]
+        for source in self.sources:
+            source.write_text("/* generated */\n", encoding="utf-8")
+
+    def _run(self, root: Path) -> subprocess.CompletedProcess[str]:
+        script = self.work / "probe.cmake"
+        # The project's own policy version, as the functions run under it in CMakeLists.txt.
+        minimum = re.search(r"^cmake_minimum_required\(VERSION [0-9.]+\)$",
+                            (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"), re.M)
+        if minimum is None:
+            raise AssertionError("CMakeLists.txt has no cmake_minimum_required(VERSION ...)")
+        script.write_text(minimum.group(0) + "\n" + self.functions + "\n" + "\n".join((
+            'nk_package_optimization("${ROOT}" runtime recomp)',
+            'message(STATUS "LEVELS ${runtime} ${recomp}")',
+            'nk_title_unit_fallbacks("${PACKAGE}" demo pairs ${SOURCES})',
+            'message(STATUS "PAIRS ${pairs}")')) + "\n", encoding="utf-8")
+        sources = ";".join(source.as_posix() for source in self.sources)
+        return subprocess.run([cast_str(self.cmake), f"-DROOT={root.as_posix()}",
+                               f"-DPACKAGE={self.package.as_posix()}", f"-DSOURCES={sources}",
+                               "-P", str(script)],
+                              capture_output=True, text=True, timeout=120, check=False)
+
+    def _opt_mk(self, *rows: str) -> None:
+        (self.package / "demo_recomp_opt.mk").write_text(
+            "# Generated by tools/codegen.py. Do not edit by hand.\n" + "".join(f"{row}\n" for row in rows),
+            encoding="ascii")
+
+    @staticmethod
+    def _error(ran: subprocess.CompletedProcess[str]) -> str:
+        """CMake's message text with its line wrapping undone."""
+        return " ".join(ran.stderr.split())
+
+    @staticmethod
+    def _line(output: str, tag: str) -> str:
+        return next((line.split(tag, 1)[1].strip() for line in output.splitlines() if tag in line), "")
+
+    def test_the_levels_are_the_package_builds(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            from nk_core import package_cache  # noqa: PLC0415
+        finally:
+            sys.path.remove(str(ROOT / "tools"))
+        self._opt_mk()
+        ran = self._run(ROOT)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self._line(ran.stdout, "LEVELS"),
+                         f"{package_cache.PACKAGE_RUNTIME_OPT} {package_cache.PACKAGE_RECOMP_OPT}")
+        self.assertEqual(self._line(ran.stdout, "PAIRS"), "")
+
+    def test_the_levels_follow_package_cache(self) -> None:
+        # Read, not copied: another value in package_cache.py is the value CMake uses.
+        root = self.work / "root"
+        (root / "tools" / "nk_core").mkdir(parents=True)
+        (root / "tools" / "nk_core" / "package_cache.py").write_text(
+            'PACKAGE_RUNTIME_OPT = "-O3"\nPACKAGE_RECOMP_OPT = "-O2"\n', encoding="utf-8")
+        self._opt_mk()
+        ran = self._run(root)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self._line(ran.stdout, "LEVELS"), "-O3 -O2")
+        (root / "tools" / "nk_core" / "package_cache.py").write_text(
+            'PACKAGE_RUNTIME_OPT = "-O3"\nPACKAGE_RECOMP_OPT = os.environ["X"]\n', encoding="utf-8")
+        ran = self._run(root)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("cannot read 'PACKAGE_RECOMP_OPT = os.environ", self._error(ran))
+
+    def test_a_unit_codegen_gave_a_lower_level_keeps_it(self) -> None:
+        self._opt_mk("# unit demo_recomp_1 body f_08804000 bytes 4000001",
+                     "RECOMP_UNIT_OPT_demo_recomp_1 := -O0",
+                     "# unit nk_lib_ab12 body f_08900000 bytes 4100000",
+                     "RECOMP_UNIT_OPT_nk_lib_ab12 := -O0")
+        ran = self._run(ROOT)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        package = self.package.as_posix()
+        self.assertEqual(self._line(ran.stdout, "PAIRS"),
+                         f"{package}/demo_recomp_1.c=-O0;{package}/nk_lib_ab12.c=-O0")
+
+    def test_a_package_without_its_unit_levels_stops_the_configure(self) -> None:
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("has no demo_recomp_opt.mk", self._error(ran))
+
+    def test_a_row_naming_no_generated_source_stops_the_configure(self) -> None:
+        self._opt_mk("RECOMP_UNIT_OPT_demo_recomp_7 := -O0")
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("names demo_recomp_7, which is not a generated source", self._error(ran))
+        self._opt_mk("RECOMP_UNIT_OPT_demo_recomp_1 = -O0")
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("cannot read 'RECOMP_UNIT_OPT_demo_recomp_1 = -O0'", self._error(ran))
+
+
 class AndroidPinnedDependencyTests(unittest.TestCase):
     """android/app/deps.cmake reuses a pinned checkout only when its fetch completed: one left
     at the pinned commit by a failed or killed submodule fetch is fetched again."""
@@ -2018,8 +2615,10 @@ _TITLE_SHIM_HARNESS = r"""
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int nk_android_title_main(int argc, char **argv);
@@ -2052,6 +2651,21 @@ bool nk_platform_android_import_environment(void *jni_env) {
     }
     say("import ");
     return true;
+}
+
+/* The platform's bundled-files folder and folder probe, as on Android (nk_platform_posix.c):
+   NK_ANDROID_APP_DIR, the folder the APK's "app" tree is unpacked to. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    const char *app_dir = getenv("NK_ANDROID_APP_DIR");
+    if (!out_path || max_len == 0) return false;
+    out_path[0] = '\0';
+    if (!app_dir || !app_dir[0]) return false;
+    int written = snprintf(out_path, max_len, "%s", app_dir);
+    return written > 0 && (size_t)written < max_len;
+}
+bool nk_platform_dir_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static const char *s_startup_app_dir;
@@ -2112,6 +2726,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
         say(" ");
         return 8;
     }
+    if (strcmp(mode, "font-dir") == 0) {
+        const char *font = getenv("SR_FONTDIR");
+        say("fontdir=");
+        say(font ? font : "(unset)");
+        say(" ");
+        return 10;
+    }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
         if (s_startup_app_dir) say(s_startup_app_dir);
@@ -2131,6 +2752,11 @@ int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
                                   "libc.so", "libdl.so"})
 ANDROID_TITLE_ENTRY = "nk_android_title_main"
+# What a title library may export (#3968): the entry TitleActivity calls, and the JNI entry
+# points nk_platform_posix.c declares JNIEXPORT. Everything else is compiled hidden and the link
+# takes -Bsymbolic, so no call or global read of the library's own goes through the PLT or GOT.
+ANDROID_TITLE_EXPORTS = frozenset({ANDROID_TITLE_ENTRY, "JNI_OnLoad"})
+ANDROID_TITLE_EXPORT_PREFIXES = ("Java_",)
 # The weak undefined symbols a title library may leave unresolved at its minSdk, the rule the
 # maintainer accepted on #3444: only memfd_create. It is a probe
 # that only tests its own address: compiler-rt's AArch64 FMV resolver
@@ -2149,7 +2775,8 @@ ANDROID_NDK_STUB_DIR = "NK_ANDROID_NDK_STUB_DIR"
 
 _EM_AARCH64 = 183
 _ET_DYN = 3
-_SHT_DYNSYM, _SHT_DYNAMIC = 11, 6
+_SHT_DYNSYM, _SHT_DYNAMIC, _SHT_RELA = 11, 6, 4
+_R_AARCH64_JUMP_SLOT = 1026
 _PT_LOAD, _PT_DYNAMIC = 1, 2
 _DT_NEEDED = 1
 _STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE = 1, 2, 10
@@ -2183,10 +2810,15 @@ class ElfDynamicInfo:
         self.exports: set[str] = set()
         self.undefined_strong: set[str] = set()
         self.undefined_weak: set[str] = set()
+        # Defined symbols a dynamic relocation names: the loader may bind each to another
+        # library's definition, so the code reaches it through a PLT or GOT entry.
+        self.self_bound: set[str] = set()
         self.dynamic_sections = [s[4] for s in sections if s[1] == _SHT_DYNAMIC]
         dynsym = [s for s in sections if s[1] == _SHT_DYNSYM]
         if len(dynsym) != 1:
             raise ValueError(f"{path.name}: expected one .dynsym section, found {len(dynsym)}")
+        dynsym_index = next(index for index, s in enumerate(sections) if s[1] == _SHT_DYNSYM)
+        defined_by_index: dict[int, str] = {}
         for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
             if kind == _SHT_DYNAMIC:
                 for position in range(offset, offset + size, entsize or 16):
@@ -2201,10 +2833,18 @@ class ElfDynamicInfo:
                     binding, name = info >> 4, string(link, name_offset)
                     if binding not in (_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE) or not name:
                         continue
+                    if shndx != 0:
+                        defined_by_index[(position - offset) // (entsize or 24)] = name
                     if shndx == 0:
                         (self.undefined_weak if binding == _STB_WEAK else self.undefined_strong).add(name)
                     elif other & 3 not in (_STV_HIDDEN, _STV_INTERNAL):
                         self.exports.add(name)
+        for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
+            if kind == _SHT_RELA and link == dynsym_index:
+                for position in range(offset, offset + size, entsize or 24):
+                    _offset, info, _addend = struct.unpack_from("<QQq", data, position)
+                    if (info >> 32) in defined_by_index:
+                        self.self_bound.add(defined_by_index[info >> 32])
 
 
 def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path) -> list[str]:
@@ -2234,6 +2874,18 @@ def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path
                         f"(segments at {info.dynamic_segments}, sections at {info.dynamic_sections})")
     if ANDROID_TITLE_ENTRY not in info.exports:
         problems.append(f"{library.name}: does not export {ANDROID_TITLE_ENTRY}")
+    extra_exports = sorted(name for name in info.exports - ANDROID_TITLE_EXPORTS
+                           if not name.startswith(ANDROID_TITLE_EXPORT_PREFIXES))
+    if extra_exports:
+        shown = ", ".join(extra_exports[:10]) + (f" and {len(extra_exports) - 10} more"
+                                                 if len(extra_exports) > 10 else "")
+        problems.append(f"{library.name}: exports {shown}; only {sorted(ANDROID_TITLE_EXPORTS)} and "
+                        f"{'/'.join(ANDROID_TITLE_EXPORT_PREFIXES)}* are visible (-fvisibility=hidden)")
+    if info.self_bound:
+        bound = sorted(info.self_bound)
+        shown = ", ".join(bound[:10]) + (f" and {len(bound) - 10} more" if len(bound) > 10 else "")
+        problems.append(f"{library.name}: reaches its own {shown} through a dynamic relocation "
+                        "(PLT or GOT); link with -Wl,-Bsymbolic")
     extra = sorted(set(info.needed) - ANDROID_TITLE_NEEDED)
     if extra:
         problems.append(f"{library.name}: needs {', '.join(extra)}, outside {sorted(ANDROID_TITLE_NEEDED)}")
@@ -2284,10 +2936,11 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
                    needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
                    undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = (),
                    load_segment: bool = True, dynamic_segments: int = 1,
-                   dynamic_segment_at_strtab: bool = False) -> Path:
+                   dynamic_segment_at_strtab: bool = False, self_bound: tuple[str, ...] = ()) -> Path:
     """An ELF64 shared object with the given dynamic records, for the checker's cases: one PT_LOAD
     over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves out the PT_LOAD, gives
-    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead."""
+    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead. Each name
+    in `self_bound` is one of `exports` that a JUMP_SLOT relocation in .rela.plt names."""
     strtab = bytearray(b"\0")
 
     def intern(text: str) -> int:
@@ -2295,21 +2948,27 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
         return len(strtab) - len(text) - 1
 
     symbols = bytearray(24)
+    order: list[str] = []
     for names, binding, shndx in ((exports, _STB_GLOBAL, 1), (undefined, _STB_GLOBAL, 0),
                                   (weak_undefined, _STB_WEAK, 0)):
         for name in names:
             symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
+            order.append(name)
+    relocations = b"".join(struct.pack("<QQq", 0, ((order.index(name) + 1) << 32) | _R_AARCH64_JUMP_SLOT, 0)
+                           for name in self_bound)
     dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
     phnum = int(load_segment) + dynamic_segments
     strtab_off = 64 + 56 * phnum
     dynsym_off = strtab_off + len(strtab)
     dynamic_off = dynsym_off + len(symbols)
-    shoff = dynamic_off + len(dynamic)
+    rela_off = dynamic_off + len(dynamic)
+    shoff = rela_off + len(relocations)
+    shnum = 5 if relocations else 4
     header = bytearray(64)
     header[:8] = b"\x7fELF\x02\x01\x01\x00"
     struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 64 if phnum else 0, shoff, 0, 64,
-                     56, phnum, 64, 4, 0)
-    file_size = shoff + 4 * 64
+                     56, phnum, 64, shnum, 0)
+    file_size = shoff + shnum * 64
     program = b""
     if load_segment:
         program += struct.pack("<IIQQQQQQ", _PT_LOAD, 4, 0, 0, 0, file_size, file_size, 0x1000)
@@ -2321,7 +2980,10 @@ def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _E
     sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
     sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNSYM, 0, 0, dynsym_off, len(symbols), 1, 1, 8, 24)
     sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNAMIC, 0, 0, dynamic_off, len(dynamic), 1, 0, 8, 16)
-    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + sections)
+    if relocations:
+        sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_RELA, 0, 0, rela_off, len(relocations), 2, 0, 8, 24)
+    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + relocations
+                     + sections)
     return path
 
 
@@ -2376,8 +3038,23 @@ class AndroidTitleLibraryCheckTests(unittest.TestCase):
         self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
 
     def test_a_library_without_the_title_entry_is_refused(self) -> None:
-        self.assertEqual(self._problems(exports=("main",)),
+        self.assertEqual(self._problems(exports=("JNI_OnLoad",)),
                          [f"libgame.so: does not export {ANDROID_TITLE_ENTRY}"])
+
+    def test_only_the_launchers_entry_points_may_be_exported(self) -> None:
+        # #3968: the JNI entry points stay visible; a runtime or generated symbol is hidden.
+        self.assertEqual(self._problems(exports=(ANDROID_TITLE_ENTRY, "JNI_OnLoad",
+                                                 "Java_io_github_jstar269_nakagawa_X_y")), [])
+        problems = self._problems(exports=(ANDROID_TITLE_ENTRY, "main", "f_08804000", "g_mem"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libgame.so: exports f_08804000, g_mem, main; only", problems[0])
+
+    def test_a_library_that_binds_its_own_symbol_dynamically_is_refused(self) -> None:
+        # Without -Bsymbolic a default-visibility definition is preemptible: its callers in the
+        # library go through a PLT slot (a JUMP_SLOT relocation naming the defined symbol).
+        problems = self._problems(self_bound=(ANDROID_TITLE_ENTRY,))
+        self.assertEqual(problems, [f"libgame.so: reaches its own {ANDROID_TITLE_ENTRY} through a "
+                                    "dynamic relocation (PLT or GOT); link with -Wl,-Bsymbolic"])
 
     def test_a_library_outside_the_set_is_refused(self) -> None:
         problems = self._problems(needed=("libSDL3.so", "libc.so", "libm.so", "libc++_shared.so"))
@@ -2480,6 +3157,127 @@ class AndroidShowcaseBuildTests(unittest.TestCase):
         for package in self._packages():
             with self.subTest(package=package.name):
                 self.assertEqual(android_package_manifest_problems(package), [])
+
+
+class AndroidDeviceFacingResourceTests(unittest.TestCase):
+    """What a device reads from the app besides its code (#4017): the launcher icon, the
+    backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""
+
+    NS = "{http://schemas.android.com/apk/res/android}"
+    RES = ANDROID / "app" / "src" / "main" / "res"
+    STORE = ROOT / "fastlane" / "metadata" / "android" / "en-US"
+
+    def _manifest(self) -> Any:
+        import xml.etree.ElementTree as ET
+        return ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
+
+    def _resource(self, reference: str | None, folder: str) -> Any:
+        """The root element of the XML resource a manifest reference such as @xml/name names."""
+        import xml.etree.ElementTree as ET
+        self.assertIsNotNone(reference, f"the manifest names no {folder} resource")
+        assert reference is not None
+        match = re.fullmatch(r"@([a-z]+)/([a-z0-9_]+)", reference)
+        self.assertIsNotNone(match, reference)
+        assert match is not None
+        self.assertEqual(match.group(1), folder.split("-")[0], reference)
+        path = self.RES / folder / f"{match.group(2)}.xml"
+        self.assertTrue(path.is_file(), f"{reference} names no file at {path}")
+        return ET.parse(path).getroot()
+
+    def test_the_launcher_icon_is_the_project_mark_on_every_mask(self) -> None:
+        application = self._manifest().find("application")
+        icon = self._resource(application.get(f"{self.NS}icon"), "mipmap-anydpi")
+        self.assertEqual(icon.tag, "adaptive-icon")
+        layers = {child.tag: child for child in icon}
+        self.assertEqual(set(layers), {"background", "foreground", "monochrome"})
+        # The monochrome layer is what Android 13's themed icons draw: the same mark.
+        self.assertEqual(layers["monochrome"].get(f"{self.NS}drawable"),
+                         layers["foreground"].get(f"{self.NS}drawable"))
+        foreground = self._resource(layers["foreground"].get(f"{self.NS}drawable"), "drawable")
+        self.assertEqual(foreground.tag, "vector")
+        self.assertEqual((foreground.get(f"{self.NS}viewportWidth"),
+                          foreground.get(f"{self.NS}viewportHeight")), ("108", "108"))
+        paths = foreground.findall("path")
+        self.assertTrue(paths)
+        # Every point of the mark inside the 66 dp safe zone in the middle of the 108 dp layer,
+        # the part every launcher mask keeps.
+        for path in paths:
+            numbers = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", path.get(f"{self.NS}pathData"))]
+            self.assertTrue(numbers)
+            for value in numbers:
+                self.assertGreaterEqual(value, 21.0)
+                self.assertLessEqual(value, 87.0)
+
+    def test_backup_and_device_transfer_copy_none_of_the_users_data(self) -> None:
+        application = self._manifest().find("application")
+        self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
+        rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
+        self.assertEqual(rules.tag, "data-extraction-rules")
+        for section in ("cloud-backup", "device-transfer"):
+            element = rules.find(section)
+            self.assertIsNotNone(element, section)
+            assert element is not None
+            self.assertEqual(element.findall("include"), [], section)
+            excluded = {(rule.get("domain"), rule.get("path")) for rule in element.findall("exclude")}
+            self.assertEqual(excluded, {("root", "."), ("device_root", "."), ("external", ".")}, section)
+        # The store text promises exactly this.
+        self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
+                      (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_game_mode_allows_no_system_intervention(self) -> None:
+        application = self._manifest().find("application")
+        config = [meta for meta in application.findall("meta-data")
+                  if meta.get(f"{self.NS}name") == "android.game_mode_config"]
+        self.assertEqual(len(config), 1)
+        game_mode = self._resource(config[0].get(f"{self.NS}resource"), "xml")
+        self.assertEqual(game_mode.tag, "game-mode-config")
+        self.assertEqual({key.removeprefix(self.NS): value for key, value in game_mode.attrib.items()},
+                         {"supportsBatteryGameMode": "false", "supportsPerformanceGameMode": "false",
+                          "allowGameDownscaling": "false", "allowGameFpsOverride": "false"})
+
+    def test_games_need_vulkan_1_1_and_the_manifest_says_so(self) -> None:
+        # What the game presenter asks for: a Vulkan 1.1 instance and SPIR-V 1.3 shaders, and
+        # outside Windows gui_init has no other presenter to fall back to.
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("ai.apiVersion = VK_API_VERSION_1_1;", sdl3vk)
+        shader_embed = (ROOT / "tools" / "shader_embed.py").read_text(encoding="utf-8")
+        self.assertIn('TARGET_ENV = "vulkan1.1"', shader_embed)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        self.assertIn("no Win32/GDI presenter exists on", gui)
+        features = {feature.get(f"{self.NS}name"): feature
+                    for feature in self._manifest().findall("uses-feature")}
+        vulkan = features["android.hardware.vulkan.version"]
+        # VkPhysicalDeviceProperties::apiVersion's encoding: major << 22 | minor << 12 | patch.
+        self.assertEqual(int(vulkan.get(f"{self.NS}version"), 16), (1 << 22) | (1 << 12))
+        self.assertEqual(vulkan.get(f"{self.NS}required"), "true")
+        self.assertNotIn("android.hardware.vulkan.level", features)
+        self.assertIn("Vulkan 1.1", (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_the_store_texts_fit_the_store_and_name_no_trademark(self) -> None:
+        limits = {"title.txt": 50, "short_description.txt": 80, "full_description.txt": 4000}
+        for name, limit in limits.items():
+            with self.subTest(name=name):
+                text = (self.STORE / name).read_text(encoding="utf-8")
+                self.assertTrue(text.strip())
+                self.assertLessEqual(len(text.strip()), limit)
+        self.assertEqual((self.STORE / "title.txt").read_text(encoding="utf-8").strip(), "Nakagawa Recomp")
+        changelogs = sorted((self.STORE / "changelogs").iterdir())
+        self.assertTrue(changelogs)
+        for changelog in changelogs:
+            with self.subTest(changelog=changelog.name):
+                self.assertRegex(changelog.name, r"^[1-9][0-9]*\.txt$")
+                self.assertLessEqual(len(changelog.read_text(encoding="utf-8").strip()), 500)
+        for text_file in [*(self.STORE / name for name in limits), *changelogs]:
+            with self.subTest(text=text_file.name):
+                self.assertNotRegex(text_file.read_text(encoding="utf-8").lower(), r"sony|playstation")
+
+    def test_the_store_images_have_the_stores_sizes(self) -> None:
+        for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
+            with self.subTest(name=name):
+                data = (self.STORE / "images" / name).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(data[12:16], b"IHDR")
+                self.assertEqual(struct.unpack(">II", data[16:24]), size)
 
 
 if __name__ == "__main__":

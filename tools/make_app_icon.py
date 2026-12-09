@@ -446,7 +446,14 @@ LEGAL_COPYRIGHT = "Copyright (C) 2026 the Nakagawa Recomp authors"
 
 # Language 0x0409 (US English), code page 1200 (Unicode): the "040904B0" block name.
 _LANG_BLOCK = "040904B0"
-_VERSION_RE = re.compile(r'^#define\s+NK_PLAYER_VERSION\s+"([^"]+)"', re.M)
+# NK_PLAYER_VERSION is read as android/app/build.gradle.kts reads it: one definition, one string
+# literal with at most a comment after it, of a form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N. C joins
+# adjacent literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev; taking the first literal would
+# label that build 0.1.0, so such a header is refused.
+_DEFINITIONS_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+NK_PLAYER_VERSION\b.*$", re.M)
+_DEFINITION_RE = re.compile(
+    r'#define[ \t]+NK_PLAYER_VERSION[ \t]+"([^"\\]+)"[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?')
+_VERSION_FORM_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:dev|rc\.[1-9][0-9]*))?")
 _NUMERIC_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 _VS_FF_PRERELEASE = 0x2
 
@@ -456,9 +463,14 @@ class ResourceError(ValueError):
 
 
 def read_version(header: Path = VERSION_HEADER) -> str:
-    match = _VERSION_RE.search(header.read_text(encoding="utf-8"))
+    definitions = _DEFINITIONS_RE.findall(header.read_text(encoding="utf-8").replace("\r\n", "\n"))
+    if len(definitions) != 1:
+        raise ResourceError(f"{header} defines NK_PLAYER_VERSION {len(definitions)} times, not once")
+    match = _DEFINITION_RE.fullmatch(definitions[0])
     if match is None:
-        raise ResourceError(f"{header} defines no NK_PLAYER_VERSION")
+        raise ResourceError(f"{header}: {definitions[0]!r} is not one string literal with at most a comment")
+    if _VERSION_FORM_RE.fullmatch(match.group(1)) is None:
+        raise ResourceError(f"{header}: NK_PLAYER_VERSION {match.group(1)!r} is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N")
     return match.group(1)
 
 

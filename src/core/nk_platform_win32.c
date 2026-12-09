@@ -1958,6 +1958,12 @@ bool nk_platform_get_tool_dir(char *out_path, size_t max_len) {
     return false;
 }
 
+/* The desktop installs its bundled files beside the program, not in an unpacked folder. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    if (out_path && max_len) out_path[0] = '\0';
+    return false;
+}
+
 /* No bundled tool folder, so no program is in one. */
 bool nk_platform_path_is_tool_in_dir(const char *dir, const char *path) {
     (void)dir;
