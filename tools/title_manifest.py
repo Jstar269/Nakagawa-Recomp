@@ -1359,6 +1359,14 @@ def render_lite_3ds_layout(manifest: dict[str, Any], image_size: int) -> str:
     """
     if "disc" not in manifest:
         raise TitleManifestError("LITE_TITLE_DISC_REQUIRED: a 3DS title build needs the manifest's disc block")
+    if manifest["disc"].get("compatible_revisions"):
+        # The SD folder and the start check name one disc ID; a listed revision would
+        # build and then stop on the console with LITE_METADATA_UNREADABLE.
+        raise TitleManifestError(
+            "LITE_TITLE_REVISIONS_UNSUPPORTED: a 3DS title build accepts one disc ID; "
+            f"{manifest['disc']['id']} lists compatible revisions "
+            f"{', '.join(manifest['disc']['compatible_revisions'])}"
+        )
     base = manifest["executable"]["base"]
     entry = manifest.get("runtime_bindings", {}).get("fallback_entry", manifest["executable"]["entry"])
     if base != 0 and not LITE_USER_BASE <= base < LITE_USER_END:

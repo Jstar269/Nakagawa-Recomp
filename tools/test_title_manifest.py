@@ -1077,6 +1077,27 @@ class Lite3dsLayoutTests(unittest.TestCase):
             with self.subTest(base=base, entry=entry, size=size):
                 with self.assertRaisesRegex(title_manifest.TitleManifestError, code):
                     title_manifest.render_lite_3ds_layout(self.disc_manifest(base, entry), size)
+        # The renderer keeps its own checks for a manifest it did not validate itself.
+        outside = self.disc_manifest(0x08804000, 0x08804100)
+        outside["executable"]["base"] = 0x04000000
+        outside["runtime_bindings"]["fallback_entry"] = 0x04000100
+        with self.assertRaisesRegex(title_manifest.TitleManifestError,
+                                    "LITE_TITLE_IMAGE_BASE_UNSUPPORTED: base 0x04000000"):
+            title_manifest.render_lite_3ds_layout(outside, 0x2000)
+        misaligned = self.disc_manifest(0, 0x100)
+        misaligned["runtime_bindings"]["fallback_entry"] = 0x102
+        with self.assertRaisesRegex(title_manifest.TitleManifestError,
+                                    "LITE_TITLE_IMAGE_LAYOUT_INVALID: base 0x00000000 entry 0x00000102"):
+            title_manifest.render_lite_3ds_layout(misaligned, 0x2000)
+
+    def test_compatible_revisions_are_refused_by_name(self) -> None:
+        manifest = self.disc_manifest(0, 0x100)
+        manifest["disc"].update(revision_policy="explicit-compatible-revisions",
+                                compatible_revisions=["TEST01235"])
+        with self.assertRaisesRegex(title_manifest.TitleManifestError,
+                                    "LITE_TITLE_REVISIONS_UNSUPPORTED: .* TEST01234 lists "
+                                    "compatible revisions TEST01235"):
+            title_manifest.render_lite_3ds_layout(manifest, 0x2000)
 
     def test_cli_writes_the_header_only_when_it_changes(self) -> None:
         manifest = self.disc_manifest(0, 0x100)
