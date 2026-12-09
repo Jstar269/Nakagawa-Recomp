@@ -292,7 +292,7 @@ is painted over.
 Tokens are in seconds (`NK_UI_MOTION_*`): fast 0.12 (focus, press), base 0.20 (toast, tab rule), slow 0.50 (art
 crossfade); art appears after a 0.6 s rest. The preview-music tokens (after 1.1 s, fading in over 1.0 s and out
 over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. Reduce motion (the setting, or
-with it on Automatic, Windows' Animation effects turned off) makes every duration a cut and holds the waves on one
+with it on Automatic, Windows' Animation effects turned off or Android's Remove animations on) makes every duration a cut and holds the waves on one
 frame. Nothing ever needs motion to be understood.
 
 The art rest: once focus has rested on a game's card for 0.6 s (`NK_UI_MOTION_ART_REST`), the player reads that
@@ -731,6 +731,7 @@ sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Auto
 100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
 (Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
+and Android's Remove animations,
 read every frame, so a change there applies at once). The four buttons share one column; at a larger text size it is
 as wide as the widest label, and the sentences go under the buttons when beside it a sentence would be cut.
 PLAY MODE opens Settings > Enhanced (the play modes, docs/ENHANCEMENT_CONTRACT.md section 10). The library's global
@@ -1102,7 +1103,8 @@ wording, do not exist yet.
   and the on-screen keyboard's keys, small so that a row of cards still fits under the find box at 1280 x 720. The
   interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
   scales type alone, with the layout reflowing around it.
-- Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects.
+- Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
+  Remove animations.
 - Launcher sounds are off by default and never replace a visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.

@@ -547,7 +547,9 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
 /* The operating system's own display preferences, read on every call so a change takes effect
  * without a restart. On Windows, reduced motion is "Animation effects" turned off
  * (SPI_GETCLIENTAREAANIMATION) and high contrast is a contrast theme in use (SPI_GETHIGHCONTRAST).
- * Elsewhere the player reads no such setting and both are false. */
+ * On Android, reduced motion is "Remove animations" turned on (ValueAnimator.areAnimatorsEnabled
+ * false, read through JNI on the calling thread) and high contrast is false. Elsewhere the player
+ * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
 /* Resolve the canonical per-user data directory without creating it. */
