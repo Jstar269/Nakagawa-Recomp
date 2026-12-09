@@ -2748,7 +2748,7 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
     device_join(device_isos[10], sizeof(device_isos[10]), absolute_dir,
                 "\\PRN .log\\device_reader.iso:stream");
     device_join(device_isos[11], sizeof(device_isos[11]), drive_relative,
-                "CONOUT$\\COM\xC2\xB2\\device_reader.iso");
+                "CONOUT$\\COM" "\xC2\xB2" "\\device_reader.iso");
     const char *const roots[] = { "DATA" };
     char probe[800], host_root[800];
     for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
