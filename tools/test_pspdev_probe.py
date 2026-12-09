@@ -3,19 +3,30 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import pspdev_probe
+
+
+class _Reader(io.BytesIO):
+    """A stream that stays readable after its ``with`` block, so the test can read its position."""
+
+    def __exit__(self, *exc_info):
+        return False
 
 
 class ProbeTests(unittest.TestCase):
@@ -235,6 +246,154 @@ class ProbeTests(unittest.TestCase):
             exe.write_bytes(b"0123456789")
             with self.assertRaises(pspdev_probe.ProbeError):
                 pspdev_probe._sha256_file(exe, max_bytes=5)
+
+    def test_static_size_over_the_cap_is_refused_before_any_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "tool"
+            exe.write_bytes(b"0123456789")
+            with mock.patch.object(pspdev_probe.Path, "open") as opened:
+                with self.assertRaises(pspdev_probe.ProbeError):
+                    pspdev_probe._sha256_file(exe, max_bytes=5)
+            opened.assert_not_called()
+
+    def test_size_cap_stops_the_read_when_the_file_grows_past_it(self) -> None:
+        # The stat reports a size under the cap; the stream holds three cap-sized blocks.
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "tool"
+            exe.write_bytes(b"x")
+            reader = _Reader(bytes(3 * mib))
+            stat = SimpleNamespace(st_size=1024)
+            with mock.patch.object(pspdev_probe.Path, "stat", return_value=stat), \
+                    mock.patch.object(pspdev_probe.Path, "open", return_value=reader):
+                with self.assertRaises(pspdev_probe.ProbeError):
+                    pspdev_probe._sha256_file(exe, max_bytes=mib)
+            self.assertLess(reader.tell(), 3 * mib)
+
+    def test_hash_refuses_a_file_that_shrank_while_it_was_read(self) -> None:
+        # The digest must describe the size that was stat'ed, not a mix of two states of the file.
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "tool"
+            exe.write_bytes(b"01234")
+            stat = SimpleNamespace(st_size=10)
+            with mock.patch.object(pspdev_probe.Path, "stat", return_value=stat):
+                with self.assertRaises(pspdev_probe.ProbeError):
+                    pspdev_probe._sha256_file(exe)
+
+    def test_include_paths_keeps_local_paths_in_the_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "psp-config"
+            exe.write_bytes(b"x")
+
+            def runner(command, **kwargs):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=(str(exe.parent) + "\n").encode(), stderr=b""
+                )
+
+            result = pspdev_probe.probe_executable(
+                "psp-config", exe, ("--pspsdk-path",), include_paths=True, runner=runner
+            )
+            self.assertIn(str(exe.parent), result["stdout"])
+            self.assertNotIn("<redacted-path>", result["stdout"])
+
+    def test_each_result_records_its_command_and_identity_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "psp-gcc"
+            exe.write_bytes(b"x")
+
+            def runner(command, **kwargs):
+                return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+            result = pspdev_probe.probe_executable(
+                "psp-gcc", exe, ("--version",), runner=runner
+            )
+            self.assertEqual(
+                sorted(result),
+                sorted([
+                    "name", "status", "resolved_name", "binary_sha256", "size",
+                    "command_args", "returncode", "stdout", "stderr",
+                    "stdout_truncated", "stderr_truncated",
+                ]),
+            )
+            self.assertEqual(result["command_args"], ["--version"])
+            self.assertEqual(result["size"], 1)
+
+    def test_a_tool_that_vanishes_after_lookup_is_a_probe_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gone = str(Path(td) / "psp-gcc")
+            report = pspdev_probe.probe_tools(resolver=lambda name, path=None: gone)
+            statuses = {item["name"]: item for item in report["tools"]}
+            self.assertEqual(statuses["psp-gcc"]["status"], "probe_error")
+            self.assertEqual(statuses["psp-gcc"]["error"], "FileNotFoundError")
+
+    def test_a_runner_os_error_is_reported_as_exec_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "tool"
+            exe.write_bytes(b"x")
+
+            def runner(command, **kwargs):
+                raise PermissionError("denied")
+
+            result = pspdev_probe.probe_executable(
+                "tool", exe, ("--version",), runner=runner
+            )
+            self.assertEqual(result["status"], "exec_error")
+            self.assertEqual(result["error"], "PermissionError")
+
+    def test_the_privacy_block_states_whether_absolute_paths_are_included(self) -> None:
+        def nothing(name, path=None):
+            return None
+
+        default = pspdev_probe.probe_tools(resolver=nothing)
+        explicit = pspdev_probe.probe_tools(resolver=nothing, include_paths=True)
+        self.assertFalse(default["privacy"]["absolute_paths_included"])
+        self.assertTrue(explicit["privacy"]["absolute_paths_included"])
+
+    def _main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pspdev_probe.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_an_invalid_lock_exits_1_before_any_tool_is_probed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock = root / "lock.json"
+            lock.write_text('{"schema": 999}', encoding="utf-8")
+            out = root / "probe.json"
+            with mock.patch.object(pspdev_probe, "probe_tools") as probe:
+                code, _, err = self._main(["--lock", str(lock), "--out", str(out)])
+            self.assertEqual(code, 1)
+            self.assertIn("invalid lock", err)
+            probe.assert_not_called()
+            self.assertFalse(out.exists())
+
+    def test_require_all_fails_on_missing_tools_and_on_probe_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = str(Path(td) / "probe.json")
+            for status, expected in (("missing", 1), ("output_limit", 1), ("ok", 0)):
+                with self.subTest(status=status):
+                    stub = {"tools": [{"name": "psp-gcc", "status": status}]}
+                    with mock.patch.object(pspdev_probe, "probe_tools", return_value=stub):
+                        code, _, _ = self._main(["--out", out, "--require-all"])
+                    self.assertEqual(code, expected)
+            stub = {"tools": [{"name": "psp-gcc", "status": "missing"}]}
+            with mock.patch.object(pspdev_probe, "probe_tools", return_value=stub):
+                code, _, _ = self._main(["--out", out])
+            self.assertEqual(code, 0)
+
+    def test_path_option_is_the_search_path_and_flags_reach_the_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = str(Path(td) / "probe.json")
+            stub: dict[str, list] = {"tools": []}
+            with mock.patch.dict(os.environ, {"PATH": "from-environment"}):
+                with mock.patch.object(pspdev_probe, "probe_tools", return_value=stub) as probe:
+                    self._main(["--out", out])
+                    self.assertEqual(probe.call_args.kwargs["search_path"], "from-environment")
+                    self.assertFalse(probe.call_args.kwargs["include_paths"])
+                    self._main(["--out", out, "--path", "explicit-dir", "--include-paths"])
+                    self.assertEqual(probe.call_args.kwargs["search_path"], "explicit-dir")
+                    self.assertTrue(probe.call_args.kwargs["include_paths"])
 
 
 if __name__ == "__main__":
