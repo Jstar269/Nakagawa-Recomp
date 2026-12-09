@@ -498,16 +498,27 @@ static bool player_ui_assets_from_working_folder(void) {
 #endif
 }
 
+/* The Japanese face (5.8 MB of the 6.4 MB set) is read only when a text first needs one of
+   its characters (#4027); every other face is read now. */
+static bool player_ui_register_font(NkUiTtf *ttf, int font, const char *path) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* Reads every face at start-up, as the player did before #4027, for comparison. */
+    if (getenv("NK_UI_TEST_EAGER_FONTS") != NULL) return nk_ui_ttf_add_font(ttf, font, path);
+#endif
+    return font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, path)
+                                  : nk_ui_ttf_add_font(ttf, font, path);
+}
+
 static bool player_ui_add_font(NkUiTtf *ttf, int font, const char *base_path,
                                const char *relative_path) {
     char path[2u * NK_MAX_PATH];
     if (base_path != NULL &&
         player_ui_join_path(base_path, relative_path, path, sizeof(path)) &&
-        player_ui_file_exists(path) && nk_ui_ttf_add_font(ttf, font, path)) {
+        player_ui_file_exists(path) && player_ui_register_font(ttf, font, path)) {
         return true;
     }
     if (player_ui_assets_from_working_folder() && player_ui_file_exists(relative_path) &&
-        nk_ui_ttf_add_font(ttf, font, relative_path)) {
+        player_ui_register_font(ttf, font, relative_path)) {
         return true;
     }
     return false;
@@ -525,7 +536,8 @@ static void player_ui_set_fonts_missing(char *error, size_t error_size) {
 }
 
 /* The design system's eight font slots (nk_ui_theme.h). Every face falls back
-   to Geist for Latin it lacks and to Noto Sans JP for Japanese titles. */
+   to Geist for Latin it lacks and to Noto Sans JP for Japanese titles, which is
+   read on first need (player_ui_register_font). */
 static bool player_ui_register_fonts(NkUiTtf *ttf, const char *base_path,
                                      char *error, size_t error_size) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -2645,6 +2657,10 @@ int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown) {
     if (shown != NULL) *shown = player->backdrop_hidden_s >= player->rest_since_s &&
                                 player->rest_index == player->backdrop_index;
     return (int)player->backdrop_index;
+}
+
+size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player) {
+    return player != NULL ? nk_ui_ttf_loaded_bytes(player->ttf) : 0u;
 }
 #endif
 
