@@ -744,7 +744,8 @@ int partition_high_modelled(void) {
 /* A High request (a thread stack, a High block) that no range above the bump pointer holds: the
  * highest free block below it that does, carved from that block's top. This applies the
  * PSP_SMEM_High rule (sched.c stack_range_alloc, PSP-THREAD-K0-001, measured on a block freed at the
- * partition's top) to the blocks freed below the bump pointer, which is inferred, not measured. The
+ * partition's top) to the blocks freed below the bump pointer: the highest free range that holds the
+ * block, at its top (PSP-KERNEL-PARTITION-002 and -003, measured with several free ranges). The
  * carved range leaves the free list, so no Low request reuses it, and partition_hole_release gives
  * it back. Where the highest placement cannot be taken the request fails rather than going lower. */
 static int partition_high_block_overlaps(uint32_t base, uint32_t end) {
@@ -757,8 +758,8 @@ static int partition_high_block_overlaps(uint32_t base, uint32_t end) {
 
 /* `align` is a power of two of at least 0x100: the block's low address is rounded down to it
  * (HighAligned, PSP-KERNEL-PARTITION-001); 0x100 places it as every other High block. A free block
- * that holds the size only unaligned is passed over for the next lower one: inferred, not measured
- * (the measurement had one free range). */
+ * that holds the size only unaligned is passed over for the next lower one (PSP-KERNEL-PARTITION-003
+ * pf3-high-aligned-skip, measured). */
 static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t *base_out) {
     if (!base_out || size == 0u || (size & 0xFFu) != 0u || align < 0x100u ||
         (align & (align - 1u)) != 0u)
@@ -854,10 +855,11 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
 /* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two) that holds
  * the size rounded up to 256 bytes. Measured by PSP-KERNEL-PARTITION-001: alignment 0x10000 with
  * the lowest free address 0x0a0ef000 gives 0x0a0f0000, and a later Low block takes the gap left
- * below it. Inferred, not measured: an alignment under 0x100 still places the block on 256 bytes,
- * as every Low block (the PSP's lowest free address was 4 KiB aligned, so its 0x10 to 0x1000 rows
- * do not tell); and with fragmented free memory the first free block in address order that holds
- * the aligned block is taken. The block is reserved at that address (sr_alloc_block_at), which
+ * below it. With fragmented free memory the first free block in address order that holds the
+ * aligned block is taken, passing over one that holds it only unaligned (PSP-KERNEL-PARTITION-002
+ * pf-low-fit and pf-low-aligned-skip, measured). Inferred, not measured: an alignment under 0x100
+ * still places the block on 256 bytes, as every Low block (the PSP's lowest free address was 4 KiB
+ * aligned, so its 0x10 to 0x1000 rows do not tell). The block is reserved at that address (sr_alloc_block_at), which
  * returns a gap skipped above the bump pointer to the free list. */
 uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align) {
     user_partition_init();

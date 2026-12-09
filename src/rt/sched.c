@@ -852,9 +852,9 @@ int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_o
 
 /* The same with the block's low address rounded down to `align` (a power of two; 1 for none), the
  * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001: (top - size) rounded down. A range
- * that holds the block only unaligned is passed over for the next lower one: inferred, not measured
- * (the measurement had one free range). The block never starts below its range, which would put it
- * over memory in use. */
+ * that holds the block only unaligned is passed over for the next lower one, and of several ranges
+ * that hold it the highest is taken, not the best fit (PSP-KERNEL-PARTITION-003, measured). The
+ * block never starts below its range, which would put it over memory in use. */
 int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
                                        uint32_t *base_out) {
     if (!s_stack_allocator_ready) stack_ranges_reset();

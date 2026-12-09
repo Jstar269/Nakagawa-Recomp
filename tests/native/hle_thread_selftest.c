@@ -60994,9 +60994,11 @@ static void test_psp_measured_partition_place_20261208(void) {
     sr_hle_test_partition_reset();
 }
 
-/* The partition-placement rules PSP-KERNEL-PARTITION-001 did not measure, which the runtime infers
- * (src/rt/hle.c alloc_block_low_aligned, src/rt/sched.c sched_partition_alloc_high_aligned):
- * replayed through the production NID so a change to them is seen. Each message says "inferred". */
+/* The partition-placement rules PSP-KERNEL-PARTITION-001 did not measure (src/rt/hle.c
+ * alloc_block_low_aligned, src/rt/sched.c sched_partition_alloc_high_aligned), replayed through the
+ * production NID so a change to them is seen. Which free range a block takes when free memory is
+ * fragmented was measured later by PSP-KERNEL-PARTITION-002 and -003, and those messages say so;
+ * the rest say "inferred". */
 static void test_partition_place_inferred_rules(void) {
     extern void sr_hle_test_partition_reset(void);
     const uint32_t loaded_end = s_fixture_loaded_end;
@@ -61028,24 +61030,24 @@ static void test_partition_place_inferred_rules(void) {
              "block under it (head 0x%08x, that block [0x%08x, 0x%08x))", hh, c_lo, x);
     expect(h < 0x80000000u && hh != 0u && !(hh < x && hh + 0x1000u > c_lo), msg);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: a HighAligned block the highest free range holds "
-             "only unaligned goes to the next lower range (head 0x%08x, want 0x%08x)",
+             "partition-high-frag pf3-high-aligned-skip (measured): a HighAligned block the highest free "
+             "range holds only unaligned goes to the next lower range (head 0x%08x, want 0x%08x)",
              hh, (c_lo - 0x1000u) & ~0xffffu);
     expect(hh == ((c_lo - 0x1000u) & ~0xffffu), msg);
     const uint32_t hole = pp_alloc(1u, 0x2000u, 0u);
     expect(pp_head(hole) == x,
-           "partition-place inferred: the passed-over range stays free for a High block that fits it");
+           "partition-place: the passed-over range stays free for a High block that fits it");
     pp_release(hole); pp_release(h); pp_release(c); pp_release(a);
 
     /* LowAligned exact fit: a freed Low block of exactly the size is taken (first fit in address
-     * order, inferred). */
+     * order, measured by PSP-KERNEL-PARTITION-002 pf-low-fit). */
     const uint32_t f = pp_alloc(0u, 0x1000u, 0u), g = pp_alloc(0u, 0x100u, 0u);
     const uint32_t hf = pp_head(f);
     pp_release(f);
     const uint32_t la = pp_alloc(3u, 0x1000u, 0x100u);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: LowAligned 0x1000 takes a freed block of exactly "
-             "0x1000 bytes (head 0x%08x, want 0x%08x)", pp_head(la), hf);
+             "partition-frag pf-low-fit (measured, first fit): LowAligned 0x1000 takes a freed block of "
+             "exactly 0x1000 bytes (head 0x%08x, want 0x%08x)", pp_head(la), hf);
     expect(f < 0x80000000u && g < 0x80000000u && hf != 0u && pp_head(la) == hf, msg);
     pp_release(la);
 
@@ -61109,8 +61111,8 @@ static void test_partition_place_inferred_rules(void) {
      * 0x800 under its top, so the arena holds no range, and two freed blocks [ya, ya + 0x2000) and
      * [yb, yb + 0x2000), ya and yb on 64 KiB, each hold a 0x1000 block at alignment 0x10000. The
      * head is (the free block's top - 0x1000) rounded down to 0x10000, the measured HighAligned rule
-     * (PSP-KERNEL-PARTITION-001 pp-high-aligned-10000), which is ya or yb. That the higher block is
-     * the one taken is inferred, not measured (the PSP run had one free range). */
+     * (PSP-KERNEL-PARTITION-001 pp-high-aligned-10000), which is ya or yb. The higher block is the one
+     * taken: the highest free range that holds the aligned block (PSP-KERNEL-PARTITION-003). */
     reset_fixture();
     s_fixture_loaded_end = 0x08a00000u;
     sr_hle_test_partition_reset();
@@ -61139,15 +61141,15 @@ static void test_partition_place_inferred_rules(void) {
              "0x%08x or 0x%08x)", h3_head, ya, yb);
     expect(h3 < 0x80000000u && (h3_head == ya || h3_head == yb), msg);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: of two freed blocks that hold a HighAligned block, "
-             "the higher one is taken (head 0x%08x, want 0x%08x)", h3_head, yb);
+             "partition-high-frag pf3-high-fit (measured): of two freed blocks that hold a HighAligned "
+             "block, the higher one is taken (head 0x%08x, want 0x%08x)", h3_head, yb);
     expect(h3_head == yb, msg);
     pp_release(h3); pp_release(n3); pp_release(jb); pp_release(q);
 
     /* LowAligned with fragmented free memory: two freed Low blocks of 0x1000 bytes, each above a live
      * Low block, both hold a LowAligned 0x1000 block. The lower one is taken: first fit in address
      * order, as "the lowest free address rounded up" (pp-low-aligned-10000) reads with more than one
-     * free range. Inferred, not measured (the PSP run had one free range). */
+     * free range (measured by PSP-KERNEL-PARTITION-002 pf-low-fit). */
     reset_fixture();
     s_fixture_loaded_end = 0x08a00000u;
     sr_hle_test_partition_reset();
@@ -61160,10 +61162,122 @@ static void test_partition_place_inferred_rules(void) {
     pp_release(f1); pp_release(f2);
     const uint32_t la2 = pp_alloc(3u, 0x1000u, 0x100u);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: of two freed blocks that hold LowAligned 0x1000, "
+             "partition-frag pf-low-fit (measured): of two freed blocks that hold LowAligned 0x1000, "
              "the lower one is taken (first fit; head 0x%08x, want 0x%08x)", pp_head(la2), hf1);
     expect(la2 < 0x80000000u && pp_head(la2) == hf1, msg);
     pp_release(la2); pp_release(g2); pp_release(g1);
+
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* PSP-KERNEL-PARTITION-002 and -003 (docs/HARDWARE_ORACLE.md, 2026-12-09 UTC, PSP-3000 6.61, XMB
+ * context): which free range a block takes when two or more hold it, replayed in the runtime's own
+ * partition through the production NID, with the free ranges built the way the probes built them.
+ *   Low side (pf-low-fit, pf-low-aligned-skip): a larger free range below a smaller one. Low and
+ *   LowAligned take the lower (first fit, not best fit); LowAligned at 0x10000 passes over a lower
+ *   range that holds the block only unaligned, and a plain Low block then takes that range's start.
+ *   High side (pf3-high-fit, pf3-high-aligned-skip): a larger free range above a smaller one. High
+ *   and HighAligned take the higher (the highest range that holds the block, not best fit), at its
+ *   top rounded down to the alignment; HighAligned passes over a range that holds the block only
+ *   unaligned. */
+static void test_psp_measured_partition_frag_20261209(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char msg[256];
+
+    /* Low side. h1 = [lo, ya - 0x100) is larger and lower, h2 = [ya, ya + 0x1000) smaller and
+     * higher; ya lies on 64 KiB and h1 holds no 64 KiB-aligned 0x1000 block. */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t lprobe = pp_alloc(0u, 0x100u, 0u);
+    uint32_t lo = pp_head(lprobe);
+    pp_release(lprobe);
+    uint32_t pad = 0xFFFFFFFFu;
+    uint32_t ya = (lo + 0xffffu) & ~0xffffu;
+    if (ya - lo < 0x2100u) {           /* lo on 64 KiB, or too close below the next boundary */
+        pad = pp_alloc(0u, ya - lo + 0x100u, 0u);
+        lo = ya + 0x100u;
+        ya += 0x10000u;
+    }
+    const uint32_t l1 = pp_alloc(0u, ya - 0x100u - lo, 0u);   /* [lo, ya - 0x100) */
+    const uint32_t s1 = pp_alloc(0u, 0x100u, 0u);             /* [ya - 0x100, ya) */
+    const uint32_t l2 = pp_alloc(0u, 0x1000u, 0u);            /* [ya, ya + 0x1000) */
+    const uint32_t s2 = pp_alloc(0u, 0x100u, 0u);
+    expect(pp_head(l1) == lo && pp_head(s1) == ya - 0x100u && pp_head(l2) == ya &&
+               pp_head(s2) == ya + 0x1000u,
+           "partition-frag: four Low blocks lie packed from the lowest free address");
+    pp_release(l1); pp_release(l2);
+    const uint32_t low = pp_alloc(0u, 0x800u, 0u);
+    const uint32_t low_head = pp_head(low);
+    pp_release(low);
+    const uint32_t la1 = pp_alloc(3u, 0x800u, 0x100u);
+    const uint32_t la1_head = pp_head(la1);
+    pp_release(la1);
+    snprintf(msg, sizeof msg,
+             "partition-frag pf-low-fit (measured): Low and LowAligned 0x800 at 0x100 take the larger "
+             "lower free range, not the smaller one above it (heads 0x%08x, 0x%08x, want 0x%08x)",
+             low_head, la1_head, lo);
+    expect(low_head == lo && la1_head == lo, msg);
+    const uint32_t la2 = pp_alloc(3u, 0x1000u, 0x10000u);
+    const uint32_t la2_head = pp_head(la2);
+    const uint32_t low2 = pp_alloc(0u, 0x1000u, 0u);
+    const uint32_t low2_head = pp_head(low2);
+    snprintf(msg, sizeof msg,
+             "partition-frag pf-low-aligned-skip (measured): LowAligned 0x1000 at 0x10000 passes over "
+             "the lower range that holds it only unaligned (head 0x%08x, want 0x%08x), and Low 0x1000 "
+             "then takes that range's start (head 0x%08x, want 0x%08x)", la2_head, ya, low2_head, lo);
+    expect(la2_head == ya && low2_head == lo, msg);
+    pp_release(low2); pp_release(la2); pp_release(s2); pp_release(s1);
+    if (pad < 0x80000000u) pp_release(pad);
+
+    /* High side, under the partition's top: t = [top - 0x4000, top) larger and higher, a =
+     * [top - 0x8000, top - 0x5000) smaller and lower, main below top - 0x9000. */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t hprobe = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t top = pp_head(hprobe) + 0x100u;
+    pp_release(hprobe);
+    const uint32_t x1 = pp_alloc(1u, 0x4000u, 0u), x2 = pp_alloc(1u, 0x1000u, 0u);
+    const uint32_t x3 = pp_alloc(1u, 0x3000u, 0u), x4 = pp_alloc(1u, 0x1000u, 0u);
+    expect(pp_head(x1) == top - 0x4000u && pp_head(x2) == top - 0x5000u &&
+               pp_head(x3) == top - 0x8000u && pp_head(x4) == top - 0x9000u,
+           "partition-high-frag: four High blocks lie packed below the top");
+    pp_release(x1); pp_release(x3);
+    const uint32_t h = pp_alloc(1u, 0x2000u, 0u);
+    const uint32_t h_head = pp_head(h);
+    pp_release(h);
+    const uint32_t ha = pp_alloc(4u, 0x2000u, 0x100u);
+    const uint32_t ha_head = pp_head(ha);
+    pp_release(ha);
+    snprintf(msg, sizeof msg,
+             "partition-high-frag pf3-high-fit (measured): High and HighAligned 0x2000 at 0x100 take the "
+             "top of the larger higher range, not the best-fit lower one (heads 0x%08x, 0x%08x, want "
+             "0x%08x)", h_head, ha_head, top - 0x2000u);
+    expect(h_head == top - 0x2000u && ha_head == top - 0x2000u, msg);
+    /* The smallest alignment at which t cannot hold 0x1000 aligned; the block goes to the highest
+     * lower range that holds it aligned, at its top rounded down. */
+    uint32_t al = 0x200u;
+    while (((top - 0x1000u) & ~(al - 1u)) >= top - 0x4000u) al <<= 1;
+    const uint32_t a_fit = ((top - 0x5000u - 0x1000u) & ~(al - 1u));
+    const uint32_t want = a_fit >= top - 0x8000u ? a_fit : ((top - 0x9000u - 0x1000u) & ~(al - 1u));
+    const uint32_t hs = pp_alloc(4u, 0x1000u, al);
+    const uint32_t hs_head = pp_head(hs);
+    pp_release(hs);
+    const uint32_t hs2 = pp_alloc(4u, 0x1000u, al >> 1);
+    const uint32_t hs2_head = pp_head(hs2);
+    pp_release(hs2);
+    snprintf(msg, sizeof msg,
+             "partition-high-frag pf3-high-aligned-skip (measured): HighAligned 0x1000 at 0x%x passes over "
+             "the higher range that holds it only unaligned (head 0x%08x, want 0x%08x); at 0x%x it lies "
+             "in that range (head 0x%08x, want 0x%08x)", al, hs_head, want, al >> 1, hs2_head,
+             (top - 0x1000u) & ~((al >> 1) - 1u));
+    expect(hs_head == want && hs2_head == ((top - 0x1000u) & ~((al >> 1) - 1u)), msg);
+    pp_release(x4); pp_release(x2);
 
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
@@ -80782,6 +80896,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_partition_alloc_size_zero_refused();
     test_psp_measured_partition_place_20261208();
     test_partition_place_inferred_rules();
+    test_psp_measured_partition_frag_20261209();
     test_partition_low_refused_when_block_records_full();
     test_partition_low_from_unaligned_free_block_is_aligned();
     test_partition_alloc_guard_off_still_refuses();

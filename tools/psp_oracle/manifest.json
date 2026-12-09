@@ -4689,6 +4689,94 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-KERNEL-PARTITION-002",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "pf-free-start",
+          "pf-low-fit",
+          "pf-low-aligned-skip",
+          "pf-free-end",
+          "partition-frag-done"
+        ],
+        "uncited_cases": [
+          "pf-high-fit",
+          "pf-high-aligned-skip"
+        ],
+        "measurement_note": "Measured by the 2026-12-09 (UTC) PSP-3000 single-case run (system software 6.61, PSPLink, pspver 0x06060010 (\"6.6.0\") in the XMB context, boot 311) of commit 107f1fcdc, case partition-frag: 7 records (6 rows and the done record), all PASS, and the console's exception print was clean. Partition 2, every request 0x90000 bytes. pf-low-fit: with free ranges h1 [0x0a0ef300, 0x0a1af300) (0xc0000 bytes) below h2 [0x0a1b0300, 0x0a250300) (0xa0000 bytes), Low and LowAligned at 0x100 lie at 0x0a0ef300 and LowAligned at 0x10000 at 0x0a0f0000: the first range in address order that holds the block, not the best fit, at its lowest address rounded up to the alignment. pf-low-aligned-skip: with h1 [0x0a0f8000, 0x0a18f000) (0x97000 bytes, holding 0x90000 only unaligned at 0x10000) below h2 [0x0a190000, 0x0a250000), LowAligned at 0x10000 lies at 0x0a190000 (h2) and Low then at 0x0a0f8000 (h1). pf-high-fit and pf-high-aligned-skip made no request (layout word 0): the partition already held a second free range above the largest one, so their layout did not form; PSP-KERNEL-PARTITION-003 measures the High side. The free sizes (max 0x1631d00, total 0x16bd300) were the same before and after. The raw stream stays in the private campaign directory.",
+        "group": "kernel",
+        "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+        "prx": "partition_frag.prx",
+        "apis": [
+          "sceKernelAllocPartitionMemory",
+          "sceKernelGetBlockHeadAddr",
+          "sceKernelFreePartitionMemory",
+          "sceKernelMaxFreeMemSize",
+          "sceKernelTotalFreeMemSize"
+        ],
+        "diagnostic_case_ids": [
+          "partition-frag"
+        ],
+        "case_ids": [
+          "pf-free-start",
+          "pf-low-fit",
+          "pf-low-aligned-skip",
+          "pf-high-fit",
+          "pf-high-aligned-skip",
+          "pf-free-end",
+          "partition-frag-done"
+        ],
+        "invariant": "Raw results of #4050's fragmented-placement rows in the user partition (2), with no expected value compared: each row allocates a layout of blocks one after another, frees two of them as holes h1 and h2 beside held 0x1000 spacers, records the layout's addresses and whether every block lay where the row puts it, and only then asks for 0x90000-byte blocks of the types named (uid and address of each), freeing each before the next: Low, LowAligned at 0x100 and at 0x10000 over a larger lower hole and a smaller higher one; LowAligned at 0x10000 then Low over a lower hole that holds the block only unaligned; the High mirrors of both under the top of the highest free range; and the free sizes before and after.",
+        "issues": [
+          4050
+        ],
+        "risk": "low; memory calls only, every block named nkpf in the user partition and freed; no device, file (except the host0 log), dialog, GE or radio call, no handler installed",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
+        "id": "PSP-KERNEL-PARTITION-003",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "pf3-free-start",
+          "pf3-layout",
+          "pf3-high-fit",
+          "pf3-high-aligned-skip",
+          "pf3-free-end",
+          "partition-high-frag-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-09 (UTC) PSP-3000 single-case run (system software 6.61, PSPLink, pspver 0x06060010 (\"6.6.0\") in the XMB context, boot 313) of commit 3eb42d6dc, case partition-high-frag: 6 records (5 rows and the done record), all PASS, and the console's exception print was clean. pf3-layout: the largest free range [0x0a0eeb00, 0x0b721000); above it a free range T of 0x4b600 bytes at [0x0b723800, 0x0b76ee00) and a highest one of 0x40000 bytes ending at 0x0b7eee00, which together are the whole of total minus max (0x8b600). pf3-high-fit: T filled for a moment to cut a 0x4b500-byte hole at the largest range's top above a 0x40100-byte spacer, then freed; High 0x45b00 and HighAligned 0x45b00 at 0x100 lie at 0x0b729300 (T's top: the highest range that holds the block, not the best-fit hole), and HighAligned 0x45b00 at 0x10000, which neither T nor the hole holds aligned, at 0x0b640000 (the highest 64 KiB-aligned address in the largest range below the spacer). pf3-high-aligned-skip: HighAligned 0x40100 at 0x10000 lies at 0x0b6e0000 (passing over T, which holds it only unaligned, to the largest range's highest aligned fit), at 0x8000 at 0x0b728000 (in T), and High 0x40100 at 0x0b72ed00 (T's top). The free sizes (max 0x1632500, total 0x16bdb00) were the same before and after. An earlier launch of 3055f4a85 (boot 312) took the free bytes outside the largest range for one range, found otherwise and made no request; it is not cited. This tree's case differs from 3eb42d6dc's only in the form of its two bounded loops (a break inside a counted for, as the probe's loop rule asks), with the same bounds and results. The raw stream stays in the private campaign directory.",
+        "group": "kernel",
+        "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+        "prx": "partition_high_frag.prx",
+        "apis": [
+          "sceKernelAllocPartitionMemory",
+          "sceKernelGetBlockHeadAddr",
+          "sceKernelFreePartitionMemory",
+          "sceKernelMaxFreeMemSize",
+          "sceKernelTotalFreeMemSize"
+        ],
+        "diagnostic_case_ids": [
+          "partition-high-frag"
+        ],
+        "case_ids": [
+          "pf3-free-start",
+          "pf3-layout",
+          "pf3-high-fit",
+          "pf3-high-aligned-skip",
+          "pf3-free-end",
+          "partition-high-frag-done"
+        ],
+        "invariant": "Raw results of #4050's High and HighAligned placement with two or more free ranges in the user partition (2), sized from the layout the probe finds first: the largest free range's end (a High block of MaxFreeMemSize), then by binary search of High blocks (at most 24 allocations each, each freed at once) the largest and next largest free ranges above it; High and HighAligned at 0x100 and 0x10000 of a size those ranges and a smaller hole cut at the largest range's top hold; HighAligned at the smallest alignment the top range cannot hold, and at half of it, and High; and the free sizes before and after, the end row failing unless they match.",
+        "issues": [
+          4050
+        ],
+        "risk": "low; memory calls only, every block named nkpf3 in the user partition and freed; bounded searches; no device, file (except the host0 log), dialog, GE or radio call, no handler installed",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-HLE-UTILITY-NONE-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

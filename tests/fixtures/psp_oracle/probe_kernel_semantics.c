@@ -2124,7 +2124,10 @@ static uint32_t pf3_search(uint32_t e, uint32_t limit)
     }
     uint32_t lo = 1u;              /* in units of 0x100: lands above */
     uint32_t hi = limit >> 8;      /* does not (main is the only range holding `limit`) */
-    for (unsigned step = 0; step < PF3_SEARCH_STEPS && hi - lo > 1u; step++) {
+    for (unsigned step = 0; step < PF3_SEARCH_STEPS; step++) {
+        if (hi - lo <= 1u) {
+            break;
+        }
         const uint32_t mid = lo + (hi - lo) / 2u;
         if (pf3_above(mid << 8, e)) {
             lo = mid;
@@ -2211,7 +2214,10 @@ static void pf3_high_aligned_skip(const struct pf3_layout *l)
     const uint32_t r2 = l->s2 + 0x100u;
     const uint32_t thi = l->tlo + l->st;
     uint32_t al = 0x100u;
-    while (al < 0x800000u && ((thi - r2) & ~(al - 1u)) >= l->tlo) {
+    for (unsigned step = 0; step < 15u; step++) {   /* at most 0x800000 */
+        if (((thi - r2) & ~(al - 1u)) < l->tlo) {
+            break;
+        }
         al <<= 1;
     }
     out[0] = al;
