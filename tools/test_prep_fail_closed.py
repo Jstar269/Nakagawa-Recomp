@@ -221,11 +221,14 @@ def _paused_preparation(root: str, destination: str, image: str, checkpoint: str
 
     def rename(source, destination):
         destination = Path(destination)
+        rollback = checkpoint in ("before-rollback", "after-rollback")
         if source == target:
             kind = "retire"
         elif source.name.startswith(f"{RAW_ISO}.retired-"):
-            kind = "restore"
+            kind = "rollback" if rollback else "restore"
         elif source.name.startswith(f".staging_{RAW_ISO}_"):
+            if rollback:
+                raise OSError("synthetic promotion refusal before rollback")
             kind = "promote"
         else:
             return real_rename(source, destination)
@@ -322,6 +325,7 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
             "staging-created", "disc-created", "iso-linked", "iso-pointer-written", "extracted-created",
             "manifest-written", "build-record-written", "validated",
             "before-retire", "after-retire", "before-promote", "after-promote",
+            "before-rollback", "after-rollback",
             "before-remove-retired", "during-remove-retired", "after-remove-retired",
         )
         for checkpoint in checkpoints:
