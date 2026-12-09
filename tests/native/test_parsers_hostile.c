@@ -3017,6 +3017,114 @@ static void stage_data_files(const char *test_dir, const char *tag, const StageD
     remove(iso_path);
 }
 
+/* A staging ISO whose USRDIR holds, beside an empty DATA, a folder `top` with one member:
+ * the file `leaf` (holding "disc") when `middle` is NULL, else a folder `middle` holding that
+ * file. Under the "." root they stage as <top>/<leaf> or <top>/<middle>/<leaf>. */
+static void build_stage_top_folder_iso_test(const char *path, const char *top,
+                                            const char *middle, const char *leaf) {
+    const size_t sector_size = 2048;
+    const uint32_t dir = (uint32_t)sector_size;
+    const size_t image_size = 26u * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    const uint8_t dot[] = { 0 }, dotdot[] = { 1 };
+    size_t usrdir_used = 0;
+    (void)begin_stage_data_iso_test(image, &usrdir_used);
+    append_iso_record_test(image + 21u * sector_size, usrdir_used, (const uint8_t *)top,
+                           (uint8_t)strlen(top), 23, dir, true);
+    uint8_t *top_dir = image + 23u * sector_size;
+    size_t used = append_iso_record_test(top_dir, 0, dot, 1, 23, dir, true);
+    used = append_iso_record_test(top_dir, used, dotdot, 1, 21, dir, true);
+    uint8_t *leaf_dir = top_dir;
+    if (middle) {
+        append_iso_record_test(top_dir, used, (const uint8_t *)middle, (uint8_t)strlen(middle),
+                               24, dir, true);
+        leaf_dir = image + 24u * sector_size;
+        used = append_iso_record_test(leaf_dir, 0, dot, 1, 24, dir, true);
+        used = append_iso_record_test(leaf_dir, used, dotdot, 1, 23, dir, true);
+    }
+    append_iso_record_test(leaf_dir, used, (const uint8_t *)leaf, (uint8_t)strlen(leaf), 25, 4,
+                           false);
+    memcpy(image + 25u * sector_size, "disc", 4);
+    write_test_file(path, image, image_size);
+    free(image);
+}
+
+/* #3621: setup writes its own files below the staged title's EXTRACTED folder: the staging
+ * record, EXTRACTED/staging-record.txt, and the decrypted PRXs the runtime loads as modules,
+ * EXTRACTED/decrypted/<name>.prx. Under the "." root a disc member that lands there would
+ * replace them or be replaced by them, so the stager refuses a top-level member stored as
+ * EXTRACTED (any case, trailing dots or spaces), and a content root named so, before anything
+ * is written. Below the top level the name is an ordinary member. */
+static void test_iso_stage_refuses_the_extracted_folder(const char *test_dir) {
+    printf("[HOSTILE_TEST] ISO staging keeps EXTRACTED for setup's own files (#3621)...\n");
+    fflush(stdout);
+    const char sep = nk_platform_path_separator();
+    const char *dot_root[] = { "." };
+    char iso_path[700], host_root[700], probe[800];
+    static const struct {
+        const char *top, *middle, *leaf;
+    } refused[] = {
+        { "EXTRACTED", NULL, "STAGING-RECORD.TXT;1" },
+        { "EXTRACTED", "DECRYPTED", "LIBFONT.PRX;1" },
+        { "extracted", "decrypted", "scePsmf_library.prx;1" },
+        { "EXTRACTED.", NULL, "staging-record.txt;1" },
+        { "Extracted ", "Decrypted", "scePsmfP_library.prx;1" },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(iso_path, sizeof(iso_path), "%s%cstage_extracted_%u.iso", test_dir, sep,
+                 (unsigned)i);
+        snprintf(host_root, sizeof(host_root), "%s%cstage_extracted_%u", test_dir, sep,
+                 (unsigned)i);
+        build_stage_top_folder_iso_test(iso_path, refused[i].top, refused[i].middle,
+                                        refused[i].leaf);
+        NkResult result = nk_iso_extract_game(iso_path, host_root, dot_root, 1, NULL, NULL);
+        if (result != NK_ERROR_INVALID_ISO)
+            fprintf(stderr, "[HOSTILE_TEST] a member staged under \"%s\" gave %d, expected "
+                    "NK_ERROR_INVALID_ISO\n", refused[i].top, (int)result);
+        assert(result == NK_ERROR_INVALID_ISO);
+        /* Refused while counting: the staging root, EBOOT.BIN included, was never written. */
+        assert(!nk_platform_dir_exists(host_root));
+        remove(iso_path);
+    }
+
+    /* Controls: a top-level folder that only resembles the name, and EXTRACTED below the top
+     * level, stage normally. */
+    snprintf(iso_path, sizeof(iso_path), "%s%cstage_extracted_like.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_extracted_like", test_dir, sep);
+    build_stage_top_folder_iso_test(iso_path, "EXTRACTED2", "DECRYPTED", "LIBFONT.PRX;1");
+    assert(nk_iso_extract_game(iso_path, host_root, dot_root, 1, NULL, NULL) == NK_OK);
+    snprintf(probe, sizeof(probe), "%s%cEXTRACTED2%cDECRYPTED%cLIBFONT.PRX", host_root, sep, sep,
+             sep);
+    assert(host_file_holds(probe, "disc"));
+    remove(iso_path);
+    snprintf(iso_path, sizeof(iso_path), "%s%cstage_extracted_nested.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_extracted_nested", test_dir, sep);
+    build_stage_top_folder_iso_test(iso_path, "MOVIES", "EXTRACTED", "STAGING-RECORD.TXT;1");
+    assert(nk_iso_extract_game(iso_path, host_root, dot_root, 1, NULL, NULL) == NK_OK);
+    snprintf(probe, sizeof(probe), "%s%cMOVIES%cEXTRACTED%cSTAGING-RECORD.TXT", host_root, sep,
+             sep, sep);
+    assert(host_file_holds(probe, "disc"));
+    remove(iso_path);
+
+    /* A configured content root whose first component is stored as EXTRACTED is refused before
+     * the disc is read. */
+    static const char *const extracted_roots[] = { "EXTRACTED", "Extracted/decrypted" };
+    for (size_t i = 0; i < sizeof(extracted_roots) / sizeof(extracted_roots[0]); i++) {
+        const char *root[] = { extracted_roots[i] };
+        snprintf(iso_path, sizeof(iso_path), "%s%cstage_extracted_root_%u.iso", test_dir, sep,
+                 (unsigned)i);
+        snprintf(host_root, sizeof(host_root), "%s%cstage_extracted_root_%u", test_dir, sep,
+                 (unsigned)i);
+        build_stage_top_folder_iso_test(iso_path, "EXTRACTED", "DECRYPTED", "LIBFONT.PRX;1");
+        assert(nk_iso_extract_game(iso_path, host_root, root, 1, NULL, NULL) ==
+               NK_ERROR_INVALID_ISO);
+        assert(!nk_platform_dir_exists(host_root));
+        remove(iso_path);
+    }
+    printf("[HOSTILE_TEST] ISO staging refuses a member or root staged as EXTRACTED.\n");
+}
+
 /* A version is a ';' and digits at the very end of an identifier. A ';' inside a name is part of
  * the name, so "A;1.BIN" and "A;2.BIN" are two files, not two versions of "A". */
 static void test_iso_stage_keeps_semicolon_names(const char *test_dir) {
@@ -4274,6 +4382,7 @@ int main(void) {
 #endif
     test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
+    test_iso_stage_refuses_the_extracted_folder(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
     test_iso_stage_refuses_non_ascii_names(hostile_dir);
     test_iso_stage_refuses_xb_folder_names(hostile_dir);
