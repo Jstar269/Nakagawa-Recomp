@@ -5790,10 +5790,14 @@ static uint32_t gx_transfer_list(uint32_t src, uint32_t src_w, uint32_t dst, uin
                                  uint32_t w, uint32_t h)
 {
     uint32_t n = 0;
-    s_gx_list[n++] = (0xa0u << 24) | (src & 0x00fffff0u);
-    s_gx_list[n++] = (0xa8u << 24) | ((src >> 8) & 0x00ff0000u) | (src_w & 0x07f8u);
-    s_gx_list[n++] = (0xa1u << 24) | (dst & 0x00fffff0u);
-    s_gx_list[n++] = (0xa9u << 24) | ((dst >> 8) & 0x00ff0000u) | (dst_w & 0x07f8u);
+    /* TRANSFERSRC 0xb2, TRANSFERSRCW 0xb3, TRANSFERDST 0xb4, TRANSFERDSTW 0xb5 (src/rt/ge.c's
+       GE_TRANSFER* names). The 2026-12-08 and 2026-12-09 builds wrote 0xa0, 0xa8, 0xa1 and 0xa9
+       here, the texture-0 and texture-1 address and width registers, so TRXKICK ran on whatever
+       the transfer registers held, and both launches took an exception in the enqueue. */
+    s_gx_list[n++] = (0xb2u << 24) | (src & 0x00fffff0u);
+    s_gx_list[n++] = (0xb3u << 24) | ((src >> 8) & 0x00ff0000u) | (src_w & 0x07f8u);
+    s_gx_list[n++] = (0xb4u << 24) | (dst & 0x00fffff0u);
+    s_gx_list[n++] = (0xb5u << 24) | ((dst >> 8) & 0x00ff0000u) | (dst_w & 0x07f8u);
     s_gx_list[n++] = 0xebu << 24;                               /* TRXSPOS 0,0 */
     s_gx_list[n++] = 0xecu << 24;                               /* TRXDPOS 0,0 */
     s_gx_list[n++] = (0xeeu << 24) | (w - 1u) | ((h - 1u) << 10); /* TRXSIZE */
