@@ -4492,7 +4492,27 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
     assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
     nk_memstick_layout_free(&layout);
-    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    /* The NK_MAX_PATH - 109 leg (#3862): the receipt cannot be named at all, so the offer
+       itself reports PATH_TOO_LONG and writes nothing; no Bring In runs. This leg runs only
+       where the host limit is NK_MAX_PATH (the probe above chose it). */
+    NkMemstickCollisionResult offer_got =
+        nk_memstick_savedata_bring_in_offer(root, slot, &offer);
+    if (!fits && !keep && length == NK_MAX_PATH - 109u) {
+        if (offer_got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
+            fprintf(stderr,
+                    "offer with a %lu-character saves folder: %s, expected "
+                    "BRING_IN_PATH_TOO_LONG\n",
+                    (unsigned long)length, nk_memstick_bring_in_result_code(offer_got));
+        assert(offer_got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(offer_got), "BRING_IN_PATH_TOO_LONG"));
+        char source[NK_MAX_PATH];
+        written = snprintf(source, sizeof(source), "TEST00003/PSP/SAVEDATA/%s/DATA.BIN", unit);
+        assert(written > 0 && (size_t)written < sizeof(source));
+        memstick_fixture_path(path, root, source);
+        assert_file_text(path, "AOLD");
+        return;
+    }
+    assert(offer_got == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, unit) &&
            offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
     char published[NK_MAX_PATH];
@@ -4587,9 +4607,11 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
         memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, true, false,
                                     false);
         /* A STAGE unit's receipt, saves + 109, is the longest path that still fits. One
-           character longer, the receipt cannot be named at all, so the offer, which reads
-           receipts, is refused before any Bring In; there is no over leg to run here. */
+           character longer, the receipt cannot be named at all (#3862): the offer itself
+           must report BRING_IN_PATH_TOO_LONG and write nothing. */
         memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
+        memstick_bring_in_at_length(base, "ms-stage-over", NK_MAX_PATH - 109u, false, false,
+                                    false);
     }
 }
 

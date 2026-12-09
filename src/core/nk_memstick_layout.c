@@ -3547,7 +3547,7 @@ static NkMemstickCollisionResult bring_receipt(const char *directory,
                                                const NkMemstickPlanUnit *unit, bool pending) {
     char path[NK_MAX_PATH];
     NkMemstickPlanUnit receipt;
-    if (!bring_receipt_path(directory, unit, path)) return NK_MEMSTICK_COLLISION_IO;
+    if (!bring_receipt_path(directory, unit, path)) return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     NkMemstickCollisionResult result = bring_read_record(path, &receipt);
     if (result == NK_MEMSTICK_COLLISION_COPIED &&
         (!bring_unit_same(unit, &receipt) || (pending && unit->decision != receipt.decision)))
