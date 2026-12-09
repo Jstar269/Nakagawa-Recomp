@@ -3519,13 +3519,22 @@ static NkMemstickCollisionResult bring_read_record(const char *path, NkMemstickP
     return result;
 }
 
-static bool bring_directory(const NkMemstickPaths *paths, const char *slot, bool create,
-                            char out[NK_MAX_PATH]) {
-    char root[NK_MAX_PATH], folded[NK_MAX_PATH];
+/* Names <migration>/bring-in/<folded slot> without looking at it. Bring In names its
+ * journal folder, intent and receipt, and checks that each fits (bring_check_lengths),
+ * before it writes any of them, so a journal path that cannot be named holds nothing a
+ * Bring In wrote: reading it finds no record, not damage or an I/O failure. */
+static bool bring_directory_name(const NkMemstickPaths *paths, const char *slot,
+                                 char root[NK_MAX_PATH], char out[NK_MAX_PATH]) {
+    char folded[NK_MAX_PATH];
     size_t length = strlen(slot);
     for (size_t i = 0; i <= length; ++i) folded[i] = (char)ascii_fold((unsigned char)slot[i]);
-    if (!layout_join(paths->migration, BRING_IN_JOURNAL, root) || !layout_join(root, folded, out))
-        return false;
+    return layout_join(paths->migration, BRING_IN_JOURNAL, root) && layout_join(root, folded, out);
+}
+
+static bool bring_directory(const NkMemstickPaths *paths, const char *slot, bool create,
+                            char out[NK_MAX_PATH]) {
+    char root[NK_MAX_PATH];
+    if (!bring_directory_name(paths, slot, root, out)) return false;
     if (create)
         return unit_ensure_layout_directory(paths->saves, paths->migration) &&
                unit_ensure_layout_directory(paths->migration, root) &&
@@ -3543,11 +3552,14 @@ static bool bring_receipt_path(const char *directory, const NkMemstickPlanUnit *
     return layout_join(directory, name, path);
 }
 
+/* `directory` is NULL when the journal folder cannot be named. A receipt that cannot be
+ * named was never written (bring_directory_name), so it is missing. */
 static NkMemstickCollisionResult bring_receipt(const char *directory,
                                                const NkMemstickPlanUnit *unit, bool pending) {
     char path[NK_MAX_PATH];
     NkMemstickPlanUnit receipt;
-    if (!bring_receipt_path(directory, unit, path)) return NK_MEMSTICK_COLLISION_IO;
+    if (!directory || !bring_receipt_path(directory, unit, path))
+        return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
     NkMemstickCollisionResult result = bring_read_record(path, &receipt);
     if (result == NK_MEMSTICK_COLLISION_COPIED &&
         (!bring_unit_same(unit, &receipt) || (pending && unit->decision != receipt.decision)))
@@ -3696,14 +3708,17 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
     NkMemstickLayout layout;
     NkMemstickCollisionResult result = bring_open(saves_root, &paths, &layout);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-    char directory[NK_MAX_PATH], intent[NK_MAX_PATH];
-    if (!bring_directory(&paths, slot, false, directory) ||
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH], intent[NK_MAX_PATH];
+    const char *journal = directory;
+    if (!bring_directory_name(&paths, slot, root, directory) ||
         !layout_join(directory, BRING_IN_INTENT, intent)) {
+        journal = NULL;  /* no intent or receipt can be there; Confirm names the limit */
+    } else if (!bring_directory(&paths, slot, false, directory)) {
         nk_memstick_layout_free(&layout);
         return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     }
     NkMemstickPlanUnit pending;
-    result = bring_read_record(intent, &pending);
+    result = journal ? bring_read_record(intent, &pending) : NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
         if (!ascii_equal_ignoring_case(slot, pending.slot)) {
             result = NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
@@ -3733,7 +3748,7 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
         }
     }
     if (result == NK_MEMSTICK_COLLISION_COPIED || result == NK_MEMSTICK_COLLISION_JOURNAL_MISSING)
-        result = bring_new_offer(&paths, &layout, slot, directory, unit);
+        result = bring_new_offer(&paths, &layout, slot, journal, unit);
     nk_memstick_layout_free(&layout);
     return result;
 }
@@ -3858,15 +3873,19 @@ static NkMemstickCollisionResult bring_publish(const NkMemstickPaths *paths,
 
 static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const char *slot,
                                              const NkMemstickPlanUnit *offer) {
-    char directory[NK_MAX_PATH], intent[NK_MAX_PATH], receipt[NK_MAX_PATH];
-    if (!bring_directory(paths, slot, false, directory)) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
-    NkMemstickCollisionResult result = bring_receipt(directory, offer, true);
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH], intent[NK_MAX_PATH], receipt[NK_MAX_PATH];
+    const char *journal = directory;
+    if (!bring_directory_name(paths, slot, root, directory)) journal = NULL;
+    else if (!bring_directory(paths, slot, false, directory))
+        return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    NkMemstickCollisionResult result = bring_receipt(journal, offer, true);
     if (result != NK_MEMSTICK_COLLISION_JOURNAL_MISSING) return result;
     NkMemstickPlanUnit current;
     result = nk_memstick_savedata_bring_in_offer(paths->saves, slot, &current);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     if (!bring_unit_same(&current, offer) || current.decision != offer->decision)
         return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    if (!journal) return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     result = bring_check_lengths(paths, directory, &current);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     if (!bring_directory(paths, slot, true, directory) ||

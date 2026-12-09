@@ -4492,7 +4492,12 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
     assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
     nk_memstick_layout_free(&layout);
-    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    NkMemstickCollisionResult offered = nk_memstick_savedata_bring_in_offer(root, slot, &offer);
+    if (offered != NK_MEMSTICK_COLLISION_COPIED)
+        fprintf(stderr, "Bring In offer with a %lu-character saves folder: %s, expected %s\n",
+                (unsigned long)length, nk_memstick_bring_in_result_code(offered),
+                nk_memstick_bring_in_result_code(NK_MEMSTICK_COLLISION_COPIED));
+    assert(offered == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, unit) &&
            offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
     char published[NK_MAX_PATH];
@@ -4587,9 +4592,18 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
         memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, true, false,
                                     false);
         /* A STAGE unit's receipt, saves + 109, is the longest path that still fits. One
-           character longer, the receipt cannot be named at all, so the offer, which reads
-           receipts, is refused before any Bring In; there is no over leg to run here. */
+           character longer, the receipt cannot be named at all. No Bring In could have
+           written it, so the offer still reads it as missing and offers the save, and
+           Confirm names the limit; the offer used to stop with BRING_IN_IO. */
         memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
+        memstick_bring_in_at_length(base, "ms-stage-over", NK_MAX_PATH - 109u, false, false,
+                                    false);
+        /* A KEEP unit whose receipt and retained copy both pass the limit. */
+        memstick_bring_in_at_length(base, "ms-limit-far", NK_MAX_PATH - 90u, true, false, false);
+        /* The Bring In intent, <saves>/.nakagawa-migration/bring-in/test00003/intent.json, is
+           saves + 51: past the limit, the offer used to report BRING_IN_JOURNAL_DAMAGED. */
+        memstick_bring_in_at_length(base, "ms-intent-over", NK_MAX_PATH - 51u, false, false,
+                                    false);
     }
 }
 
@@ -4899,6 +4913,12 @@ static void test_memstick_leave_out_by_choice(const char *base) {
     assert(nk_memstick_savedata_bring_in_offer(saves, "TEST09999", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "LEFT00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, "TEST09999", "LEFT00001", "DATA.BIN", false, &deepest)) {
+        memstick_bring_in_skip_leg("memstick-leave-out-bring-in", saves, "TEST09999", &paths,
+                                   &offer, deepest);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(saves, "TEST09999", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/LEFT00001/DATA.BIN");
@@ -5201,18 +5221,26 @@ static void test_memstick_ownership(const char *base) {
     assert(nk_memstick_savedata_bring_in_offer(saves, "ULUS90001", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "LATER001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
-    assert(nk_memstick_savedata_bring_in(saves, "ULUS90001", &offer) ==
-           NK_MEMSTICK_COLLISION_COPIED);
-    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
-           NK_MEMSTICK_OWNERSHIP_OK);
-    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001");
-    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_PLAN);
-    assert(!owner_fixture_find(units.unclaimed, units.unclaimed_count, "PSP/SAVEDATA/LATER001"));
-    nk_memstick_game_units_free(&units);
-    assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
-           NK_MEMSTICK_OWNERSHIP_OK);
-    assert(!owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001"));
-    nk_memstick_game_units_free(&units);
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, "ULUS90001", "LATER001", "DATA.BIN", false, &deepest)) {
+        memstick_bring_in_skip_leg("memstick-ownership-bring-in", saves, "ULUS90001", &paths,
+                                   &offer, deepest);
+    } else {
+        assert(nk_memstick_savedata_bring_in(saves, "ULUS90001", &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+               NK_MEMSTICK_OWNERSHIP_OK);
+        unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001");
+        assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN &&
+               unit->rules == NK_MEMSTICK_RULE_PLAN);
+        assert(!owner_fixture_find(units.unclaimed, units.unclaimed_count,
+                                   "PSP/SAVEDATA/LATER001"));
+        nk_memstick_game_units_free(&units);
+        assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
+               NK_MEMSTICK_OWNERSHIP_OK);
+        assert(!owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001"));
+        nk_memstick_game_units_free(&units);
+    }
 
     /* A stick that is not READY, and input the reader refuses. */
     memstick_fixture_path(path, base, "memstick-ownership-none");
