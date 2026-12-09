@@ -3167,6 +3167,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001",
                 "PSP-GE-SYNC-001", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
+                "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-SEEK-001",

@@ -47533,7 +47533,8 @@ static const GeGpuHooks s_mirror_xfer_hooks = {
  * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
  * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
  * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
- * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+ * what scalar loads there read. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's transfers doing both
+ * on a PSP-3000, 32-bit, RAM to VRAM and VRAM to RAM. */
 static void test_ge_block_transfer_vram_mirror(void) {
     const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
     reset_fixture();

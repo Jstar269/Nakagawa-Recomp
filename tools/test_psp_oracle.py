@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 173)
+        self.assertEqual(len(routes), 174)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4044,7 +4044,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(set(range(1, 79)) | set(range(90, 106)) | {180} | {106, 107, 108, 109}
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
-                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200}
+                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
@@ -5118,6 +5118,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-SAFE-SCALAR-001",
                 # The 2026-12-08 partition-place (#3908, boot 303, XMB context) run of d40719a76.
                 "PSP-KERNEL-PARTITION-001",
+                # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
+                "PSP-GE-XFER-MIRROR-001",
             },
         )
         self.assertEqual(
@@ -13547,6 +13549,18 @@ class GeSampleProbeTests(unittest.TestCase):
             "    if (s_solid_restore_pending) return 1;\n"
             "#endif\n",
         )
+        # ge-transfer-mirror (#3578) refuses the same way while one of its lists may be queued,
+        # each refusal right after the solid-triangle one.
+        mirror_only = (
+            "#if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR\n"
+            "    /* A list of this PRX may still be queued: the GE would read freed memory. */\n"
+            "    if (s_gx_pending) return 1;\n"
+            "#endif\n",
+            "#if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR\n"
+            "    if (s_gx_pending) return 1;\n"
+            "#endif\n",
+        )
+        solid_only = tuple(a + b for a, b in zip(solid_only, mirror_only, strict=True))
         after = (
             "    (void)argp;\n",
             "    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0) {\n"
@@ -21930,6 +21944,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
+            ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}

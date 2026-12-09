@@ -3252,6 +3252,77 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-XFER-MIRROR-001",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "ctl-enq-empty",
+          "ctl-enq-ram",
+          "ctl-dst-plain",
+          "dst-cross-0420",
+          "dst-in-0420",
+          "dst-in-0460",
+          "dst-cross-0440",
+          "ctl-src-plain",
+          "src-cross-0420",
+          "src-in-0420",
+          "src-in-0460",
+          "src-cross-0440",
+          "gx-restore",
+          "ge-transfer-mirror-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-09 (UTC) PSP-3000 single-case run (system software 6.61, PSPLink, pspver 0x06060110 (\"6.6.1\") in the game context, boot 314) of commit beabf427d, case ge-transfer-mirror: 14 records (13 rows and the done record), all PASS, and the console's exception print was clean. Both no-VRAM controls finished (an empty list; a 64x4 RAM-to-RAM transfer, 256 of 256 words copied). Every 32-bit block transfer, RAM to VRAM and VRAM to RAM, put each word at the physical VRAM place a CPU access to its guest address uses (PSP-VRAM-MIRROR-001's CPU view): through the 0x04200000 view (offset ^ 0x2040) and the 0x04600000 view, 256 of 256 words at that place and none at the linear one; a 128x17 rectangle from 0x041fdf00 crossing 0x04200000 put its 0x40 mirror words at offset ^ 0x2040 and its 0x840 plain words in place; one from 0x043fdf00 crossing 0x04400000 put its 0x840 words in the 0x04200000 view at that view's place and its 0x40 plain words in place. No word was missing, unexpected or duplicated, no granule outside a cell's window changed, every list went idle, and every 256-byte VRAM granule read back as before the first write. The 2026-12-08 attempts of earlier commits took an exception in the enqueue: their lists wrote the texture registers 0xa0, 0xa8, 0xa1 and 0xa9 where the transfer registers belong. The raw stream stays in the private campaign directory.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_transfer_mirror.prx",
+        "apis": [
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceGeEdramGetAddr",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceIoClose",
+          "sceIoOpen",
+          "sceIoWrite",
+          "sceKernelDeleteThread",
+          "sceKernelExitThread",
+          "sceKernelGetThreadId",
+          "sceKernelSleepThread",
+          "sceKernelWaitThreadEnd",
+          "sceKernelWakeupThread",
+          "PSP GE block transfer (TRANSFERSRC/DST, TRXKICK)"
+        ],
+        "diagnostic_case_ids": [
+          "ge-transfer-mirror"
+        ],
+        "case_ids": [
+          "ctl-enq-empty",
+          "ctl-enq-ram",
+          "ctl-dst-plain",
+          "dst-cross-0420",
+          "dst-in-0420",
+          "dst-in-0460",
+          "dst-cross-0440",
+          "ctl-src-plain",
+          "src-cross-0420",
+          "src-in-0420",
+          "src-in-0460",
+          "src-cross-0440",
+          "gx-restore",
+          "ge-transfer-mirror-done"
+        ],
+        "invariant": "#3578: where a GE block transfer (TRANSFERSRC/SRCW, TRANSFERDST/DSTW, positions 0, TRANSFERSIZE, TRXKICK 32-bit) reads and writes when its rectangle lies in or crosses the 0x04200000 and 0x04600000 VRAM views. Two controls queue lists that touch no VRAM (FINISH and END only; a 64x4 RAM-to-RAM transfer), each record written before the next list is queued. Then five destination cells (RAM to VRAM) and five source cells (VRAM to RAM): a plain-view control 64x4 at 0x04100000; 128x17 at stride 128 from 0x041fdf00 and from 0x043fdf00; 64x4 at stride 128 from 0x04201fc0 and from 0x04601fc0. Each tagged word found is counted at the CPU-view place of its guest address, the linear place, both, or neither, with missing, unexpected and duplicated words, the cell's window size and the changed 256-byte granules outside it; gx-restore counts granules that differ from before the first VRAM write.",
+        "issues": [
+          3578
+        ],
+        "risk": "low; game context only, refused unless the display scans out the 2 MiB EDRAM block at 0x04000000 per the #3343 rule; VRAM writes only inside each cell's window (the transferred words and one 256-byte granule on each side), saved to a static buffer first and written back; bounded waits with sceGeBreak; the module refuses to stop while a list may still be queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-RASTER-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
