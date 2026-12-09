@@ -497,6 +497,32 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         with self.assertRaisesRegex(EnhancementPackageError, r"^published_package:.*Experimental status"):
             validate_package(dict(package, published_package=1))
 
+    def test_publication_audit_skips_an_experimental_package_in_the_folder(self) -> None:
+        """An Experimental package is not site data, so the no-game-bytes check skips it (#3944).
+
+        Failing before: check_enhancement_packages ran published_package_findings on every file in
+        assets/enhancements/ and refused the Experimental lane's declared addresses. A file that
+        also claims the published form is still refused, and the folder's name rule still applies.
+        """
+        import publish_audit
+
+        def encode(data: Any) -> tuple[bytes, None]:
+            return json.dumps(data, indent=2).encode("utf-8") + b"\n", None
+
+        package = self._experimental_package()
+        good = "assets/enhancements/ulus99999-ace.json"
+        self.assertEqual(publish_audit.check_enhancement_packages({good: encode(package)}), [])
+        cases = {
+            "published form": ({good: encode(dict(package, published_package=1))},
+                               "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            "file name": ({"assets/enhancements/ace.json": encode(package)}, "ENHANCEMENT_PACKAGE_NAME"),
+            "status left out": ({good: encode({k: v for k, v in package.items() if k != "status"})},
+                                "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+        }
+        for label, (content, code) in cases.items():
+            with self.subTest(label):
+                self.assertIn(code, [f.code for f in publish_audit.check_enhancement_packages(content)])
+
     def test_experimental_reason_is_required(self) -> None:
         package = self._experimental_package()
         del package["experimental_reason"]
