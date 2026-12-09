@@ -17885,8 +17885,10 @@ static void test_content_uri_opaque_font(void) {
     char small[9];
     player_stage_document_label("kr0.pgf", label, sizeof(label));
     assert(strcmp(label, "kr0.pgf") == 0);
-    player_stage_document_label("../../Fonts\\kr\t0\n.pgf", label, sizeof(label));
+    player_stage_document_label("../../Fonts/kr\t0\n.pgf", label, sizeof(label));
     assert(strcmp(label, "kr0.pgf") == 0);
+    player_stage_document_label("Fonts\\jpn0.pgf", label, sizeof(label));
+    assert(strcmp(label, "jpn0.pgf") == 0);
     player_stage_document_label("\xe3\x81\x82\xe3\x81\x84\xe3\x81\x86.pgf", small, sizeof(small));
     assert(strcmp(small, "\xe3\x81\x82\xe3\x81\x84") == 0);
     player_stage_document_label("\xc3\xa9" "abcdefg.pgf", small, sizeof(small));
