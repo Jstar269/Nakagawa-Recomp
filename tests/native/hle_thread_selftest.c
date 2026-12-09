@@ -42620,10 +42620,22 @@ static void test_ge_set_callback_full_table_refuses(void) {
     MEM_W32(cb_struct + 4u, 0xA5A5A5A5u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = cb_struct;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing, "full GE callback table: capture the refusal's diagnostic");
     const uint32_t rc = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    char output[1024] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
     snprintf(msg, sizeof msg,
              "a 17th sceGeSetCallback is refused with 0x80000022 (uofw), got 0x%08x", rc);
     expect(rc == 0x80000022u, msg);
+    /* The refusal is modelled, not PSP-measured, so it is said where the user sees it (#3605). */
+    if (capturing)
+        expect(strstr(output, "HLE: modelled, not PSP-measured: sceGeSetCallback with all 16 "
+                              "callback ids set answers 0x80000022") != NULL,
+               "the full-table refusal names itself as modelled on stderr");
 
     unsigned kept = 0;
     for (uint32_t i = 0; i < 16u; i++)
