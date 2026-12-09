@@ -666,8 +666,9 @@ kept for every game until the player closes. One row of buttons: CHOOSE APK (the
 files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
 once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
 is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
-game), so when another image with the same disc ID has been built, this image's dialog shows nothing built and a
-`warning` line says that building it replaces the other's.
+game), so when another image with the same disc ID has been built since the player started, this image's dialog
+shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
+across a restart.
 
 While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
 build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the

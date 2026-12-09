@@ -5874,6 +5874,37 @@ static void test_android_export_outcome(void) {
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
 
+    /* Two images of one disc ID: the outcome records the image the session built, over the
+       other image's earlier export, so that image's dialog shows READY and the other's offers
+       to replace it (review of #3996, mutant B9). */
+    app->game_count = 2;
+    for (int i = 0; i < 2; ++i) {
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "%s", "ULUS99998");
+        snprintf(app->games[i].title_id, sizeof(app->games[i].title_id), "%s",
+                 "experimental-ulus99998");
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "synthetic-%d.iso", i);
+        snprintf(app->games[i].content_sha1, sizeof(app->games[i].content_sha1), "%040d", i + 1);
+    }
+    player_app_set_view(app, VIEW_LIBRARY);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    snprintf(app->android_export.disc_id, sizeof(app->android_export.disc_id), "%s", "ULUS99998");
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "%s",
+             "synthetic-0.iso");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    snprintf(app->build_session.iso_path, sizeof(app->build_session.iso_path), "%s",
+             "synthetic-1.iso");
+    app->build_session.is_complete = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+    assert(strcmp(app->android_export.iso_path, "synthetic-1.iso") == 0);
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_READY);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_android_export_replaces_other_image(app, 0));
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+
     free(app);
     printf("[PLAYER_STATE_TEST] a build for Android ends in its own dialog, once PASS\n");
 }
@@ -6497,6 +6528,8 @@ static void test_package_build_lifecycle(const char *self_executable) {
                  sizeof(rebuild_app->android_export.apk_path), "%s", apk);
         rebuild_app->last_error.error_code[0] = '\0';
         assert(player_app_prereq_begin(rebuild_app, 0, false, true));
+        /* What the start sets when a build for Android meets missing tools; that it does is
+           checked on Windows, where the consent card exists (search "mutant A9b"). */
         rebuild_app->android_export.resume_after_tools = true;
         rebuild_app->active_view = VIEW_PREREQ_PROGRESS;
         assert(player_app_prereq_resume_build(rebuild_app));
@@ -6526,6 +6559,56 @@ static void test_package_build_lifecycle(const char *self_executable) {
         assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
         assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_READY);
         assert(rebuild_app->active_view == VIEW_LIBRARY);
+
+        /* A second image of the same disc ID (a translation, say), built for Android: the
+           start and the outcome keep that image, so only its own dialog shows the build and
+           then the export, and the first image's offers to replace it (review of #3996,
+           mutants B8 and B10). The child refuses any other image's --iso-path. */
+        char second_iso[NK_MAX_PATH];
+        const int second_length = snprintf(second_iso, sizeof(second_iso),
+                                           "%s%csynthetic-second-image.iso", rebuild_root, sep);
+        assert(second_length > 0 && (size_t)second_length < sizeof(second_iso));
+        assert((size_t)second_length < sizeof(rebuild_app->games[1].iso_path));
+        write_player_package_preflight_iso(second_iso, "ULUS99998", "Rebuild fixture", true);
+        rebuild_app->games[1] = rebuild_app->games[0];
+        memcpy(rebuild_app->games[1].iso_path, second_iso, (size_t)second_length + 1u);
+        rebuild_app->games[1].iso_size_bytes = (uint64_t)nk_platform_get_file_size(second_iso);
+        snprintf(rebuild_app->games[0].content_sha1, sizeof(rebuild_app->games[0].content_sha1),
+                 "%s", "1111111111111111111111111111111111111111");
+        snprintf(rebuild_app->games[1].content_sha1, sizeof(rebuild_app->games[1].content_sha1),
+                 "%s", "2222222222222222222222222222222222222222");
+        rebuild_app->game_count = 2;
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", second_iso);
+        memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
+        snprintf(rebuild_app->android_export.apk_path,
+                 sizeof(rebuild_app->android_export.apk_path), "%s", apk);
+        const bool second_started = player_app_start_android_export(rebuild_app, 1);
+        if (!second_started) {
+            fprintf(stderr, "second image's build for Android refused: %s: %s\n",
+                    rebuild_app->last_error.error_code, rebuild_app->last_error.message);
+        }
+        assert(second_started);
+        assert(strcmp(rebuild_app->android_export.iso_path, second_iso) == 0);
+        assert(strcmp(rebuild_app->build_session.iso_path, second_iso) == 0);
+        assert(player_app_android_export_state_for(rebuild_app, 1) ==
+               PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+        assert(!player_app_android_export_blocked(rebuild_app, 1));
+        assert(player_app_android_export_blocked(rebuild_app, 0));
+        poll_player_package_build_to_terminal(rebuild_app);
+        assert(rebuild_app->build_session.is_complete && !rebuild_app->build_session.is_failed);
+        assert(player_app_apply_android_export_outcome(rebuild_app));
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+        assert(strcmp(rebuild_app->android_export.iso_path, second_iso) == 0);
+        assert(player_app_android_export_state_for(rebuild_app, 1) == PLAYER_ANDROID_EXPORT_READY);
+        assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+        assert(!player_app_android_export_replaces_other_image(rebuild_app, 1));
+        assert(player_app_android_export_replaces_other_image(rebuild_app, 0));
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", NULL);
+        rebuild_app->game_count = 1;
+        memset(&rebuild_app->games[1], 0, sizeof(rebuild_app->games[1]));
+        rebuild_app->games[0].content_sha1[0] = '\0';
+        printf("[PLAYER_STATE_TEST] a build for Android keeps its own image of a shared disc ID PASS\n");
 
         memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
         memset(&rebuild_app->prerequisites, 0, sizeof(rebuild_app->prerequisites));
@@ -17051,6 +17134,16 @@ static void test_android_export_follows_its_host_and_image(void) {
     assert(!player_app_android_export_replaces_other_image(app, 2));
     assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_FAILED);
 
+    /* The same from the other side: the translation's export is not the retail image's,
+       which the first card with the disc ID would claim (review of #3996, mutant B10). */
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "synthetic-2.iso");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    assert(player_app_android_export_state_for(app, 2) == PLAYER_ANDROID_EXPORT_READY);
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 2));
+    assert(player_app_android_export_replaces_other_image(app, 1));
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "synthetic-1.iso");
+
     /* Building: only while the build session is that export and runs. */
     app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
     app->build_session.session_generation = 5u;
@@ -17067,6 +17160,14 @@ static void test_android_export_follows_its_host_and_image(void) {
     assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
     assert(player_app_android_export_blocked(app, 1));
     app->build_session.is_building = false;
+    /* A build for Android that has stopped, its outcome not yet applied: no longer building
+       (review of #3996, mutant B1). */
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    assert(player_app_build_session_is_android_export(app));
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_blocked(app, 1) && !player_app_android_export_blocked(app, 2));
+    app->build_session.android_apk_path[0] = '\0';
 
     /* Back from the NDK screen: it shows again only when a build needs it. */
     app->android_export.state = PLAYER_ANDROID_EXPORT_NDK_MISSING;
@@ -26319,6 +26420,26 @@ int main(int argc, char **argv) {
         player_app_prereq_cancel(capp);
         assert(capp->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
         assert(capp->active_view == VIEW_LIBRARY);
+        /* Build for Android with the tools missing asks for the same download, and the start
+           records that the build to resume after it is the one for Android; a PC build's
+           download resumes the PC build (review of #3996, mutant A9b). */
+        memset(&capp->android_export, 0, sizeof(capp->android_export));
+        snprintf(capp->android_export.apk_path, sizeof(capp->android_export.apk_path), "%s",
+                 "synthetic-nakagawa.apk");
+        assert(!player_app_start_android_export(capp, 0));
+        assert(capp->active_view == VIEW_PREREQ_CONSENT);
+        assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+        assert(capp->android_export.resume_after_tools);
+        assert(!capp->build_session.is_building);
+        assert(capp->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+        player_app_prereq_cancel(capp);
+        assert(capp->active_view == VIEW_LIBRARY);
+        assert(player_app_start_package_build(capp, 0));
+        assert(capp->active_view == VIEW_PREREQ_CONSENT);
+        assert(!capp->android_export.resume_after_tools);
+        player_app_prereq_cancel(capp);
+        assert(capp->active_view == VIEW_LIBRARY);
+        memset(&capp->android_export, 0, sizeof(capp->android_export));
 #elif defined(__ANDROID__)
         /* No download on Android either (#306), and its Python is only the app's
            libnk_python.so (#360): the card names that folder, not a PATH search. */

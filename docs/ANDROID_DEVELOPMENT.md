@@ -248,8 +248,9 @@ and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). 
 tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
 until you choose **Download**, and the build for Android starts when the tools are installed.
 Two images with one disc ID (a retail disc and its translation) share the export folder, as the
-app keeps one package per disc ID: the one built last is there, and the other image's dialog
-says that building it replaces it.
+app keeps one package per disc ID: the one built last is there. Until the player closes, the
+other image's dialog says that building it replaces that export; the player does not remember
+the export after a restart, so then Build replaces the folder without that note.
 
 - **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
