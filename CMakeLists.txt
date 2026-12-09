@@ -980,7 +980,13 @@ if(BUILD_PLAYER)
         )
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        # SDL builds with its own warning settings (#3614). A subdirectory starts with this
+        # directory's compile options, so the -Werror (or /WX) set above for the project's own
+        # targets would reach SDL's sources; they come back for the targets declared below.
+        get_directory_property(NK_PROJECT_COMPILE_OPTIONS COMPILE_OPTIONS)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
         FetchContent_MakeAvailable(SDL3)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${NK_PROJECT_COMPILE_OPTIONS}")
     endif()
 
     # rcheevos' rc_client runs in the launcher/player process. The runtime child receives only
