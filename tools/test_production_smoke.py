@@ -2670,6 +2670,9 @@ class TestPresenterContract(unittest.TestCase):
                 self.assertIn("status=PASS", judge(active, refused, output + granted))
                 self.assertIn("exited 42", judge(active, 42, output))
                 self.assertIn("exited 0", judge(active, 0, output))
+                # SR_HEADLESS_ACCEPTANCE_EXIT_NOT_REACHED (src/rt/recomp.h): a launch that never
+                # reached the checkpoint exits above the refusal, and is never accepted either.
+                self.assertIn("exited 44", judge(active, 44, output))
 
     @staticmethod
     def _timing_bundle_text(enhancements: dict | None) -> str:
