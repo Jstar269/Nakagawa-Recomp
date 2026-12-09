@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -204,7 +205,91 @@ class PreparationOutputError(RuntimeError):
 
 
 class PreparationBusyError(RuntimeError):
-    """Another preparation is already promoting outputs for this title."""
+    """Another preparation already holds this title's filesystem transaction."""
+
+
+class PreparationRecoveryError(RuntimeError):
+    """An interrupted preparation needs attention before another can proceed."""
+
+
+def _plain_directory_present(path: Path) -> bool:
+    """Check without following a link, including a dangling link or Windows junction."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(mode) or getattr(path, "is_junction", lambda: False)():
+        raise PreparationRecoveryError(
+            f"The preparation folder {path.name} is not a plain directory. "
+            "Keep it and move it aside before running preparation again."
+        )
+    return True
+
+
+def _remove_interrupted_folder(path: Path, emit: Callable[..., None]) -> None:
+    """Remove one checked title-owned folder, naming a partial cleanup failure."""
+    _plain_directory_present(path)
+    emit(PrepStage.EXTRACTING_CONTAINERS, "Removing interrupted preparation folder",
+         current_item=path.name, cancellable=False)
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        raise PreparationRecoveryError(
+            f"Could not remove {path.name}: {exc}. Keep the remaining folders, "
+            "resolve the error and run preparation again."
+        ) from exc
+    emit(PrepStage.EXTRACTING_CONTAINERS, "Removed interrupted preparation folder",
+         current_item=path.name, cancellable=False)
+
+
+def _recover_interrupted_preparation(
+    games_root: Path, disc_id: str, emit: Callable[..., None]
+) -> None:
+    """Recover under the title lock, before a new staging tree is created.
+
+    The lock now spans staging as well as promotion: an unlocked title cannot
+    have a live staging tree from another current preparer. Only the immediate
+    children named by this Python route are candidates, never the native
+    stager's ``.staging_<disc>`` or another title's folders. Timestamp-only
+    retirees from before the unique retirement suffix are also recoverable.
+    """
+    target = games_root / disc_id
+    installed = _plain_directory_present(target)
+    retired_pattern = re.compile(rf"{re.escape(disc_id)}\.retired-[0-9]+(?:-[0-9a-f]{{8}})?")
+    staging_pattern = re.compile(rf"\.staging_{re.escape(disc_id)}_[a-z0-9_]+")
+    entries = sorted(games_root.iterdir())
+    retired = [path for path in entries if retired_pattern.fullmatch(path.name)]
+    staging = [path for path in entries if staging_pattern.fullmatch(path.name)]
+    # Inspect the whole candidate set before changing any of it. A linked or
+    # unexpected entry must not turn recovery into deletion outside this root.
+    for path in retired + staging:
+        _plain_directory_present(path)
+    if not installed and len(retired) > 1:
+        names = ", ".join(path.name for path in retired)
+        raise PreparationRecoveryError(
+            f"There is no installed {disc_id}, and more than one retired folder remains: "
+            f"{names}. Nothing was removed. Keep these folders and choose which one "
+            "to restore before preparing again."
+        )
+    if not installed and retired:
+        previous = retired.pop()
+        emit(PrepStage.EXTRACTING_CONTAINERS, "Restoring interrupted preparation",
+             current_item=previous.name, message=f"Restoring it to {disc_id}.",
+             cancellable=False)
+        try:
+            previous.rename(target)
+        except OSError as exc:
+            raise PreparationRecoveryError(
+                f"Could not restore {previous.name} to {disc_id}: {exc}. "
+                "Keep the remaining folders, resolve the error and run preparation again."
+            ) from exc
+        emit(PrepStage.EXTRACTING_CONTAINERS, "Restored interrupted preparation",
+             current_item=previous.name, message=f"The previous install is back at {disc_id}.",
+             cancellable=False)
+    # Restore first. If cleanup, staging, validation or cancellation then fails,
+    # the previous install is already back at the normal title path.
+    for path in retired + staging:
+        _remove_interrupted_folder(path, emit)
 
 
 @contextmanager
@@ -234,7 +319,7 @@ def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
             except OSError as exc:
                 if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise PreparationBusyError(
-                        f"Another preparation is already promoting files for {disc_id}. Try again when it finishes."
+                        f"Another preparation is already setting up files for {disc_id}. Try again when it finishes."
                     ) from exc
                 raise
             try:
@@ -253,7 +338,7 @@ def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
             except OSError as exc:
                 if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                     raise PreparationBusyError(
-                        f"Another preparation is already promoting files for {disc_id}. Try again when it finishes."
+                        f"Another preparation is already setting up files for {disc_id}. Try again when it finishes."
                     ) from exc
                 raise
             try:
@@ -546,6 +631,7 @@ class PreparationEngine:
                 on_progress(event)
 
         staging_dir: Optional[Path] = None
+        transaction = ExitStack()
         disc_id = "UNKNOWN"
         try:
             # Stage 1: Inspect ISO
@@ -664,7 +750,13 @@ class PreparationEngine:
             # staging tree before both interleaved writes into it. mkdtemp
             # creates the directory atomically and fails rather than colliding,
             # so concurrent preparations cannot share one.
+            _plain_directory_present(games_root)
             games_root.mkdir(parents=True, exist_ok=True)
+            # Recovery must not mistake another run's live staging for leftovers.
+            # Keep this lock through staging, promotion and exception cleanup; the
+            # OS releases it even when the preparer is killed (#3778).
+            transaction.enter_context(_promotion_lock(games_root, disc_id))
+            _recover_interrupted_preparation(games_root, disc_id, emit)
             staging_dir = Path(
                 tempfile.mkdtemp(prefix=f".staging_{disc_id}_", dir=games_root)
             )
@@ -725,30 +817,25 @@ class PreparationEngine:
 
             cancel_token.check()
 
-            # Stage 5: Atomic Promotion
-            with _promotion_lock(games_root, disc_id):
-                emit(PrepStage.READY, "Promoting staged game data", completed=5, total=5)
-                # Keep any previous preparation until the new one is in place.
-                # Deleting it first meant a failed or partial rename left the user
-                # with neither the working install nor the new one -- and the outer
-                # handler then removed the staging tree too. Moving it aside keeps
-                # a rollback available for the one operation that can still fail.
-                retired_dir: Optional[Path] = None
-                if target_dir.exists():
-                    retired_dir = target_dir.with_name(
-                        f"{target_dir.name}.retired-{int(time.time())}-{uuid.uuid4().hex[:8]}"
-                    )
-                    target_dir.rename(retired_dir)
-                try:
-                    staging_dir.rename(target_dir)
-                except OSError:
-                    # Promotion failed: restore what the user already had rather
-                    # than leaving the title with nothing.
-                    if retired_dir is not None and not target_dir.exists():
-                        retired_dir.rename(target_dir)
-                    raise
-                if retired_dir is not None:
-                    shutil.rmtree(retired_dir, ignore_errors=True)
+            # Stage 5: Atomic Promotion (still holding the title lock).
+            emit(PrepStage.READY, "Promoting staged game data", completed=5, total=5)
+            # Keep any previous preparation until the new one is in place. A
+            # failed rename rolls back now; a killed process is recovered by the
+            # next run before it stages anything.
+            retired_dir: Optional[Path] = None
+            if target_dir.exists():
+                retired_dir = target_dir.with_name(
+                    f"{target_dir.name}.retired-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+                )
+                target_dir.rename(retired_dir)
+            try:
+                staging_dir.rename(target_dir)
+            except OSError:
+                if retired_dir is not None and not target_dir.exists():
+                    retired_dir.rename(target_dir)
+                raise
+            if retired_dir is not None:
+                _remove_interrupted_folder(retired_dir, emit)
 
             final_manifest = target_dir / "manifest.json"
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
@@ -784,6 +871,16 @@ class PreparationEngine:
                 error_code="PREPARATION_BUSY",
                 error_message=str(exc),
             )
+        except PreparationRecoveryError as exc:
+            if staging_dir and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            emit(PrepStage.FAILED, str(exc), severity=EventSeverity.ERROR)
+            return PreparationResult(
+                success=False,
+                disc_id=disc_id,
+                error_code="PREPARATION_RECOVERY_REQUIRED",
+                error_message=str(exc),
+            )
         except PreparationOutputError as exc:
             if staging_dir and staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -804,3 +901,5 @@ class PreparationEngine:
                 error_code="PREPARATION_FAILED",
                 error_message=str(exc),
             )
+        finally:
+            transaction.close()

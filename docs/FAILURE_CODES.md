@@ -138,13 +138,27 @@ The **Where** column of each table names the places a code can appear:
 | `ISO_UNSUPPORTED_TITLE` | staging | No catalogued title profile matches the disc's ID. |
 | `PLAYER_NOT_FOUND` | staging | The native player, which stages the files, was not found. |
 | `PLAYER_START_FAILED` | staging | The native player could not be started to stage the files. |
-| `PREPARATION_BUSY` | staging | Another preparation is already promoting files for this title. Try again when it finishes. |
+| `PREPARATION_BUSY` | staging | Another preparation holds this title's lock while recovering, staging or promoting files. Try again when it finishes. |
 | `PREPARATION_CANCELLED` | staging | Staging was cancelled. |
 | `PREPARATION_FAILED` | staging | Staging failed; the message says why. |
 | `PREPARATION_OUTPUT_INVALID` | staging | Staging finished but its output failed the check. |
+| `PREPARATION_RECOVERY_REQUIRED` | staging | An interrupted preparation cannot be recovered safely: the message names an ambiguous retired folder, a linked or unexpected entry, or a filesystem operation that failed. Keep the named folders and resolve the problem before preparing again. |
 | `RELOCATABLE_ELF_LOAD_BINDING_REQUIRED` | report | The executable is relocatable and needs a load address binding. |
 | `RUNTIME_HLE_REGISTRY_UNAVAILABLE` | report, route | The runtime's list of built-in system functions could not be read; the installation may be incomplete. |
 | `TITLE_PROFILE_MISSING` | player | No catalogued title manifest matches the library entry's title ID. |
+
+If the Python preparation of a raw disc stops unexpectedly, run the same `prepare`
+command again. Before creating new files, it takes the title's lock and restores
+the previous install when exactly one retired folder remains and the installed
+folder is missing. It then removes this title's abandoned staging folders and,
+when an install is present, its retired folders. Progress names each folder it
+restores or removes. The lock stays held through recovery, staging and promotion,
+so another preparation returns `PREPARATION_BUSY` while those files are in use.
+If there are several retired folders and no install, or an entry is a link or
+not a directory, `PREPARATION_RECOVERY_REQUIRED` names the entries and leaves
+them in place. Keep those folders until you have chosen which install to restore
+or resolved the reported filesystem error. Archive discs use the native player's
+separate staging transaction.
 
 ## analyze
 

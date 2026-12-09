@@ -570,6 +570,12 @@
         "staging"
       ]
     },
+    "PREPARATION_RECOVERY_REQUIRED": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
     "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED": {
       "stage": "import",
       "in": [
