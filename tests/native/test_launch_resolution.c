@@ -108,6 +108,11 @@ static int s_link_legs_not_run;
    any such leg makes the run end in SKIP (exit 77), never a pass. */
 static int s_path_limit_legs_not_run;
 
+/* Non-Bring In fixture legs this host could not run because a scratch path under `base`
+   passes the file-path limit (#3859). The gate in main() names them before any fixture is
+   made and the run ends in SKIP (exit 77), never an assert on a scratch folder. */
+static int s_fixture_path_legs_not_run;
+
 /* A folder link at link_path leading to target: a symlink on POSIX, a junction (which needs
    no rights) on Windows. False where the host cannot make one. */
 static bool make_folder_link(const char *link_path, const char *target) {
@@ -6957,6 +6962,42 @@ int main(int argc, char **argv) {
     char sep = nk_platform_path_separator();
     char base[600];
     snprintf(base, sizeof(base), "%s%claunch_resolution_tests", cache_dir, sep);
+    /* Fixture path gate (#3859): the legs below build scratch trees under `base` and drive the
+       production move and Bring In code under saves folders there; the deepest documented path
+       they make is a retained copy under the longest saves fixture,
+       "memstick-bring-in-full" (22 characters): saves + "/Kept copies/TEST00003/Bring In/" +
+       64 hex characters + "/PSP/SAVEDATA/A-BOTH/PARAM.SFO" (saves + 126, the #3854 retained
+       file). The whole-save collision journal (70 characters under base) and the planner's
+       fixture file (54 under its root) are shorter. A folder the code makes in place on
+       Windows sits 12 characters above its deepest file, so the gate also predicts the
+       directory form of the deepest path. If either form passes this host's limit, do not
+       assert on a scratch folder: name the SKIP and stop before any fixture. */
+    {
+        static const char k_deepest_suffix[] =
+            "/memstick-bring-in-full/Kept copies/TEST00003/Bring In/"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "/PSP/SAVEDATA/A-BOTH/PARAM.SFO";
+        char deepest[NK_MAX_PATH * 2];
+        int written = snprintf(deepest, sizeof(deepest), "%s%s", base, k_deepest_suffix);
+        bool predicted_file = written > 0 && (size_t)written < sizeof(deepest) &&
+                              strlen(deepest) < NK_MAX_PATH &&
+                              !nk_platform_path_exceeds_limit(deepest, false);
+        bool predicted_dir = predicted_file &&
+                               !nk_platform_path_exceeds_limit(deepest, true);
+        if (!predicted_dir) {
+            ++s_fixture_path_legs_not_run;
+            printf("[LAUNCH_TEST] SKIP launch-resolution fixture legs: the deepest scratch "
+                   "path they need is %lu characters (%s), past this host's file-path limit "
+                   "(#3859). Rerun with a shorter TEMP or TMPDIR to run them\n",
+                   (unsigned long)strlen(deepest), deepest);
+            native_test_assert_real_config_untouched();
+            printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
+                   "NOT_RUN because their paths pass this host's file-path limit; each is "
+                   "named above (#3859)\n",
+                   s_fixture_path_legs_not_run);
+            return 77;
+        }
+    }
     assert(nk_platform_mkdir_p(base));
     test_homebrew_folder_named_as_picked(base);
     test_project_font_root(base, sep);
@@ -7962,7 +8003,8 @@ int main(int argc, char **argv) {
            "which Android does through TitleActivity; every other subtest passed\n");
     return 77;
 #else
-    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0) {
+    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0 ||
+        s_fixture_path_legs_not_run > 0) {
         native_test_assert_real_config_untouched();
         if (s_link_legs_not_run > 0)
             printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review "
@@ -7972,6 +8014,11 @@ int main(int argc, char **argv) {
             printf("SKIP launch_resolution_test (exit 77): %d Memory Stick Bring In leg(s) were "
                    "NOT_RUN because their paths pass this host's file-path limit; each is named "
                    "above (#3854)\n", s_path_limit_legs_not_run);
+        if (s_fixture_path_legs_not_run > 0)
+            printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
+                   "NOT_RUN because their paths pass this host's file-path limit; each is "
+                   "named above (#3859)\n",
+                   s_fixture_path_legs_not_run);
         printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }
