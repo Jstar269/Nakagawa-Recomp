@@ -36,8 +36,8 @@
 //     list shape. Its own section; see there.
 //   CASE=ge-transfer-mirror (PSP-GE-XFER-MIRROR-001, #3578): where the GE's block transfers write
 //     and read when a rectangle runs through the 0x04200000 or 0x04600000 VRAM view or crosses
-//     0x04200000 or 0x04400000. Game context only; all 2 MiB of VRAM is saved and restored. Its
-//     own section; see there.
+//     0x04200000 or 0x04400000. Game context only; each cell writes only the VRAM it measures
+//     and puts it back. Its own section; see there.
 //   CASE=ge-depth-bounds (PSP-GE-RASTER-004, #2193): ge-raster-bounds' depth questions again,
 //     read as colour through depth tests at columns inside the depth buffer: where a depth write
 //     at a column at or past zbw lands, what the depth test reads there, and whether a
@@ -5611,16 +5611,27 @@ static int hle_run(void)
  * TRXDBP/TRXDBW, TRXSPOS, TRXDPOS, TRXSIZE, TRXKICK with 32-bit pixels, FINISH, END), queued
  * with sceGeListEnQueue and waited for with a bounded sceGeDrawSync(1) poll.
  *
- *   destination cells (RAM source -> VRAM): all 2 MiB of VRAM is filled with 0xc3c3c3c3
- *     through the uncached plain view, the source word j is 0x5a000000 | cell << 16 | j, and
- *     after the transfer every VRAM word is scanned. A tagged word at physical offset p is
- *     counted "both" when p is both the CPU-view and the linear place of its guest address,
- *     "cpu" when only the CPU-view place, "linear" when only the linear place, "other" when
- *     neither; words never found are "missing", untagged changed words "unexpected".
- *   source cells (VRAM -> RAM): VRAM word at physical offset p holds 0xb0000000 | p >> 2, the
- *     RAM destination is prefilled with 0xe1e1e1e1, and each destination word read back names
- *     the physical word the GE read for it, classified the same way ("missing": the word was
- *     not written).
+ *   The first two rows touch no VRAM: they check the queue path itself before any VRAM word is
+ *   written (the 2026-12-08 attempt took a syscall exception at the first sceGeListEnQueue,
+ *   after the probe had filled all of VRAM).
+ *   ctl-enq-empty     a list of FINISH and END only, before VRAM is read
+ *   ctl-enq-ram       a 64x4 transfer from one RAM buffer to another, after VRAM is saved
+ *
+ *   Each transfer cell writes only the 256-byte VRAM granules that hold the CPU-view place or
+ *   the linear place of one of its words, and the granule on each side of those ("the window").
+ *   destination cells (RAM source -> VRAM): the window is filled with 0xc3c3c3c3 through the
+ *     uncached plain view, the source word j is 0x5a000000 | cell << 16 | j, and after the
+ *     transfer every VRAM word is read. A tagged word at physical offset p is counted "both"
+ *     when p is both the CPU-view and the linear place of its guest address, "cpu" when only
+ *     the CPU-view place, "linear" when only the linear place, "other" when neither; words
+ *     never found are "missing"; an untagged word in the window that is not the fill is
+ *     "unexpected", one outside the window that differs from the saved VRAM "changed outside".
+ *   source cells (VRAM -> RAM): the window word at physical offset p holds 0xb0000000 | p >> 2,
+ *     the RAM destination is prefilled with 0xe1e1e1e1, and each destination word read back
+ *     names the physical word the GE read for it, classified the same way ("missing": the word
+ *     was not written; "unexpected": a word that is neither, such as one read outside the
+ *     window).
+ *   After each cell the window is written back from the saved copy.
  *
  *   ctl-dst-plain     0x04100000, stride 64, 64x4      control in the plain view
  *   dst-cross-0420    0x041fdf00, stride 128, 128x17   #3474's shape: the last 256 bytes past
@@ -5632,31 +5643,38 @@ static int hle_run(void)
  *   ctl-src-plain, src-cross-0420, src-in-0420, src-in-0460, src-cross-0440: the same five
  *                     rectangles as sources into RAM
  *
- * Per cell one record `<cell>` (17 words): sceGeListEnQueue's result, the list and draw states
- * at the end of the wait, the wait in microseconds, whether the GE went idle, sceGeBreak's
- * result (0 when not needed), the word count, then both, cpu, linear, other, missing,
- * unexpected, duplicate counts, the first "other" word's index and physical offset, and the
- * first missing index (GX_SENTINEL when none). A cell that does not finish ends the run:
- * every later cell is SKIP.
+ * Per control row one record (7 words: sceGeListEnQueue's result, the list and draw states at
+ * the end of the wait, the wait in microseconds, whether the GE went idle, sceGeBreak's result,
+ * the word count; ctl-enq-ram adds the matching and the differing destination words). Per cell
+ * one record `<cell>` (19 words): those seven, then both, cpu, linear, other, missing,
+ * unexpected, duplicate counts, the first "other" word's index and physical offset, the first
+ * missing index (GX_SENTINEL when none), the window's size in bytes and the changed-outside
+ * count. A row that does not finish ends the run: every later row is SKIP.
  *
  * Safety. VRAM is touched only in this project's game context: when sceDisplayGetFrameBuf
  * reports no framebuffer scanned out (result >= 0, null address), as the ge-raster family's
  * #3343 rule; otherwise every record is SKIP with the refusal as its result and nothing touches
- * VRAM or the GE. Before the first cell all 2 MiB of VRAM is copied to a probe-owned block of
- * user memory, and after the last it is written back and compared (`gx-restore`: mismatched
- * words, and whether the GE was idle). The module refuses to stop while a list of this PRX may
+ * VRAM or the GE. Before the first VRAM write all 2 MiB of VRAM is copied (read only) to a
+ * probe-owned block of user memory; each cell writes its window back from it, and after the
+ * last cell all of VRAM is compared with it, read only (`gx-restore`: differing words, whether
+ * the GE was idle, the free result). The module refuses to stop while a list of this PRX may
  * still be queued. */
 
 #define GX_SENTINEL 0xA5A5A5A5u
 #define GX_VRAM_BYTES 0x00200000u
 #define GX_VRAM_WORDS (GX_VRAM_BYTES / 4u)
+#define GX_GRANULE_SHIFT 8u
+#define GX_GRANULES (GX_VRAM_BYTES >> GX_GRANULE_SHIFT)
+#define GX_GRANULE_WORDS ((1u << GX_GRANULE_SHIFT) / 4u)
 #define GX_FILL 0xc3c3c3c3u
 #define GX_RAM_FILL 0xe1e1e1e1u
 #define GX_MAX_WORDS (128u * 17u)
 #define GX_WAIT_POLLS 5000u
 #define GX_WAIT_POLL_US 100u
-#define GX_OUT_WORDS 17u
+#define GX_OUT_WORDS 19u
 #define GX_CELLS 10u
+#define GX_CTL_W 64u
+#define GX_CTL_H 4u
 
 struct gx_cell {
     const char *name;
@@ -5681,8 +5699,10 @@ static const struct gx_cell s_gx_cells[GX_CELLS] = {
 };
 
 static uint32_t s_gx_ram[GX_MAX_WORDS] __attribute__((aligned(64)));
+static uint32_t s_gx_ram2[GX_CTL_W * GX_CTL_H] __attribute__((aligned(64)));
 static uint32_t s_gx_list[16] __attribute__((aligned(64)));
 static uint8_t s_gx_found[GX_MAX_WORDS];
+static uint8_t s_gx_window[GX_GRANULES];
 
 static volatile uint32_t *gx_vram(void)
 {
@@ -5711,6 +5731,36 @@ static uint32_t gx_guest(const struct gx_cell *c, uint32_t j)
     return c->vram + (j / c->w) * c->stride * 4u + (j % c->w) * 4u;
 }
 
+static void gx_mark(uint32_t offset)
+{
+    const uint32_t g = (offset & 0x001fffffu) >> GX_GRANULE_SHIFT;
+    s_gx_window[g] = 1;
+    s_gx_window[(g + 1u) % GX_GRANULES] = 1;
+    s_gx_window[(g + GX_GRANULES - 1u) % GX_GRANULES] = 1;
+}
+
+/* The cell's window: every granule holding the CPU-view or the linear place of one of its
+   words, and its neighbours. Returns the window's size in bytes. */
+static uint32_t gx_window(const struct gx_cell *c)
+{
+    memset(s_gx_window, 0, sizeof(s_gx_window));
+    for (uint32_t j = 0; j < c->w * c->h; j++) {
+        const uint32_t a = gx_guest(c, j);
+        gx_mark(gx_cpu_offset(a));
+        gx_mark(a);
+    }
+    uint32_t n = 0;
+    for (uint32_t g = 0; g < GX_GRANULES; g++) {
+        n += s_gx_window[g];
+    }
+    return n << GX_GRANULE_SHIFT;
+}
+
+static int gx_in_window(uint32_t word)
+{
+    return s_gx_window[(word * 4u) >> GX_GRANULE_SHIFT] != 0;
+}
+
 /* Count one found word j at physical offset p into out[7..], tracking duplicates. */
 static void gx_classify(const struct gx_cell *c, uint32_t j, uint32_t p, uint32_t *out)
 {
@@ -5736,31 +5786,34 @@ static void gx_classify(const struct gx_cell *c, uint32_t j, uint32_t p, uint32_
     }
 }
 
-static uint32_t gx_list(const struct gx_cell *c, uint32_t ram)
+static uint32_t gx_transfer_list(uint32_t src, uint32_t src_w, uint32_t dst, uint32_t dst_w,
+                                 uint32_t w, uint32_t h)
 {
-    const uint32_t src = c->to_vram ? ram : c->vram;
-    const uint32_t src_w = c->to_vram ? c->w : c->stride;
-    const uint32_t dst = c->to_vram ? c->vram : ram;
-    const uint32_t dst_w = c->to_vram ? c->stride : c->w;
     uint32_t n = 0;
     s_gx_list[n++] = (0xa0u << 24) | (src & 0x00fffff0u);
     s_gx_list[n++] = (0xa8u << 24) | ((src >> 8) & 0x00ff0000u) | (src_w & 0x07f8u);
     s_gx_list[n++] = (0xa1u << 24) | (dst & 0x00fffff0u);
     s_gx_list[n++] = (0xa9u << 24) | ((dst >> 8) & 0x00ff0000u) | (dst_w & 0x07f8u);
-    s_gx_list[n++] = 0xebu << 24;                                       /* TRXSPOS 0,0 */
-    s_gx_list[n++] = 0xecu << 24;                                       /* TRXDPOS 0,0 */
-    s_gx_list[n++] = (0xeeu << 24) | (c->w - 1u) | ((c->h - 1u) << 10); /* TRXSIZE */
-    s_gx_list[n++] = (0xeau << 24) | 1u;                                /* TRXKICK, 32-bit */
-    s_gx_list[n++] = 0x0fu << 24;                                       /* FINISH */
-    s_gx_list[n++] = 0x0cu << 24;                                       /* END */
+    s_gx_list[n++] = 0xebu << 24;                               /* TRXSPOS 0,0 */
+    s_gx_list[n++] = 0xecu << 24;                               /* TRXDPOS 0,0 */
+    s_gx_list[n++] = (0xeeu << 24) | (w - 1u) | ((h - 1u) << 10); /* TRXSIZE */
+    s_gx_list[n++] = (0xeau << 24) | 1u;                        /* TRXKICK, 32-bit */
+    s_gx_list[n++] = 0x0fu << 24;                               /* FINISH */
+    s_gx_list[n++] = 0x0cu << 24;                               /* END */
     return n;
 }
 
-/* Queue the cell's list and wait (bounded). out[0..6]; returns 1 when the GE went idle. */
-static int gx_run_list(const struct gx_cell *c, uint32_t *out)
+static uint32_t gx_ram_address(const void *p)
 {
-    const uint32_t words = gx_list(c, (uint32_t)(uintptr_t)s_gx_ram & 0x0fffffffu);
-    sceKernelDcacheWritebackInvalidateAll();
+    return (uint32_t)(uintptr_t)p & 0x0fffffffu;
+}
+
+/* Queue s_gx_list (`words` words) and wait (bounded), as ge-sample's gs_draw does: the data
+   cache written back with sceKernelDcacheWritebackAll, then sceGeListEnQueue(list, NULL, -1,
+   NULL). out[0..6]; returns 1 when the GE went idle. */
+static int gx_enqueue(uint32_t words, uint32_t *out)
+{
+    sceKernelDcacheWritebackAll();
     s_gx_pending = 1;
     const uint32_t t0 = sceKernelGetSystemTimeLow();
     const int qid = sceGeListEnQueue(s_gx_list, NULL, -1, NULL);
@@ -5802,7 +5855,52 @@ static int gx_run_list(const struct gx_cell *c, uint32_t *out)
     return qid >= 0 && idle;
 }
 
-static int gx_cell(uint32_t index, const struct gx_cell *c)
+static const char *gx_status(const uint32_t *out, int idle)
+{
+    return (int)out[0] < 0 ? "FAIL" : idle ? "PASS" : "TIMEOUT";
+}
+
+/* ctl-enq-empty: FINISH and END only; no VRAM, no transfer. */
+static int gx_ctl_empty(void)
+{
+    uint32_t out[7];
+    hle_step("ctl-enq-empty");
+    s_gx_list[0] = 0x0fu << 24;   /* FINISH */
+    s_gx_list[1] = 0x0cu << 24;   /* END */
+    const int idle = gx_enqueue(2u, out);
+    hle_record("ctl-enq-empty", gx_status(out, idle), out[0], out, 7);
+    return idle;
+}
+
+/* ctl-enq-ram: a 64x4 transfer from s_gx_ram to s_gx_ram2; no VRAM. */
+static int gx_ctl_ram(void)
+{
+    uint32_t out[9];
+    hle_step("ctl-enq-ram");
+    const uint32_t n = GX_CTL_W * GX_CTL_H;
+    for (uint32_t j = 0; j < n; j++) {
+        s_gx_ram[j] = 0x3c000000u | j;
+        s_gx_ram2[j] = GX_RAM_FILL;
+    }
+    const uint32_t words = gx_transfer_list(gx_ram_address(s_gx_ram), GX_CTL_W,
+                                            gx_ram_address(s_gx_ram2), GX_CTL_W, GX_CTL_W, GX_CTL_H);
+    const int idle = gx_enqueue(words, out);
+    volatile uint32_t *ram2 =
+        (volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)s_gx_ram2 | 0x40000000u);
+    out[7] = 0u;
+    out[8] = 0u;
+    for (uint32_t j = 0; j < n; j++) {
+        if (ram2[j] == (0x3c000000u | j)) {
+            out[7]++;
+        } else {
+            out[8]++;
+        }
+    }
+    hle_record("ctl-enq-ram", gx_status(out, idle), out[0], out, 9);
+    return idle;
+}
+
+static int gx_cell(uint32_t index, const struct gx_cell *c, const uint32_t *backup)
 {
     volatile uint32_t *vram = gx_vram();
     volatile uint32_t *ram = (volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)s_gx_ram | 0x40000000u);
@@ -5816,43 +5914,45 @@ static int gx_cell(uint32_t index, const struct gx_cell *c)
     out[16] = GX_SENTINEL;
     memset(s_gx_found, 0, sizeof(s_gx_found));
     hle_step(c->name);
+    out[17] = gx_window(c);
 
-    if (c->to_vram) {
-        for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
-            vram[i] = GX_FILL;
-        }
-        for (uint32_t j = 0; j < n; j++) {
-            s_gx_ram[j] = 0x5a000000u | (index << 16) | j;
-        }
-    } else {
-        for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
-            vram[i] = 0xb0000000u | i;
-        }
-        for (uint32_t j = 0; j < n; j++) {
-            s_gx_ram[j] = GX_RAM_FILL;
+    for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
+        if (gx_in_window(i)) {
+            vram[i] = c->to_vram ? GX_FILL : 0xb0000000u | i;
         }
     }
+    for (uint32_t j = 0; j < n; j++) {
+        s_gx_ram[j] = c->to_vram ? 0x5a000000u | (index << 16) | j : GX_RAM_FILL;
+    }
     __asm__ volatile("sync" ::: "memory");
-    const int idle = gx_run_list(c, out);
+    const uint32_t src = c->to_vram ? gx_ram_address(s_gx_ram) : c->vram;
+    const uint32_t src_w = c->to_vram ? c->w : c->stride;
+    const uint32_t dst = c->to_vram ? c->vram : gx_ram_address(s_gx_ram);
+    const uint32_t dst_w = c->to_vram ? c->stride : c->w;
+    const int idle = gx_enqueue(gx_transfer_list(src, src_w, dst, dst_w, c->w, c->h), out);
 
     if (c->to_vram) {
         for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
             const uint32_t v = vram[i];
-            if (v == GX_FILL) {
+            const int inside = gx_in_window(i);
+            if (inside ? v == GX_FILL : v == backup[i]) {
                 continue;
             }
             const uint32_t j = v & 0xffffu;
             if ((v >> 24) == 0x5au && ((v >> 16) & 0xffu) == index && j < n) {
                 gx_classify(c, j, i * 4u, out);
-            } else {
+            } else if (inside) {
                 out[12]++;
+            } else {
+                out[18]++;
             }
         }
     } else {
         for (uint32_t j = 0; j < n; j++) {
             const uint32_t v = ram[j];
-            if ((v >> 24) == 0xb0u && (v & 0x00ffffffu) < GX_VRAM_WORDS) {
-                gx_classify(c, j, (v & 0x00ffffffu) * 4u, out);
+            const uint32_t i = v & 0x00ffffffu;
+            if ((v >> 24) == 0xb0u && i < GX_VRAM_WORDS && gx_in_window(i)) {
+                gx_classify(c, j, i * 4u, out);
             } else if (v != GX_RAM_FILL) {
                 out[12]++;
             }
@@ -5866,8 +5966,13 @@ static int gx_cell(uint32_t index, const struct gx_cell *c)
             out[11]++;
         }
     }
-    hle_record(c->name, (int)out[0] < 0 ? "FAIL" : idle ? "PASS" : "TIMEOUT", out[0], out,
-               GX_OUT_WORDS);
+    for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
+        if (gx_in_window(i)) {
+            vram[i] = backup[i];
+        }
+    }
+    __asm__ volatile("sync" ::: "memory");
+    hle_record(c->name, gx_status(out, idle), out[0], out, GX_OUT_WORDS);
     return idle;
 }
 
@@ -5884,48 +5989,56 @@ static uint32_t gx_scanout_refusal(void)
     return (uint32_t)(uintptr_t)top;
 }
 
+static void gx_skip_from(unsigned first_cell, int ram_row, uint32_t why)
+{
+    static const uint32_t zero[GX_OUT_WORDS];
+    if (ram_row) {
+        hle_record("ctl-enq-ram", "SKIP", why, zero, 9);
+    }
+    for (uint32_t i = first_cell; i < GX_CELLS; i++) {
+        hle_record(s_gx_cells[i].name, "SKIP", why, zero, GX_OUT_WORDS);
+    }
+}
+
 static int hle_run(void)
 {
     static const uint32_t zero[GX_OUT_WORDS];
     const uint32_t refusal = gx_scanout_refusal();
-    SceUID block = -1;
-    uint32_t *backup = NULL;
-    if (refusal == 0u) {
-        hle_step("vram-backup");
-        block = sceKernelAllocPartitionMemory(2, "nkgx", PSP_SMEM_Low, GX_VRAM_BYTES, NULL);
-        if (block >= 0) {
-            backup = (uint32_t *)sceKernelGetBlockHeadAddr(block);
-        }
+    if (refusal != 0u) {
+        hle_record("ctl-enq-empty", "SKIP", refusal, zero, 7);
+        gx_skip_from(0u, 1, refusal);
+        hle_record("gx-restore", "SKIP", refusal, zero, 3);
+        return 1;
     }
-    if (refusal != 0u || backup == NULL) {
-        const uint32_t why = refusal != 0u ? refusal : (uint32_t)block;
-        for (uint32_t i = 0; i < GX_CELLS; i++) {
-            hle_record(s_gx_cells[i].name, "SKIP", why, zero, GX_OUT_WORDS);
-        }
-        hle_record("gx-restore", "SKIP", why, zero, 3);
-        return refusal == 0u ? 0 : 1;
+    if (!gx_ctl_empty()) {
+        gx_skip_from(0u, 1, GX_SENTINEL);
+        hle_record("gx-restore", "SKIP", GX_SENTINEL, zero, 3);
+        return 0;
     }
 
+    hle_step("vram-backup");
+    const SceUID block = sceKernelAllocPartitionMemory(2, "nkgx", PSP_SMEM_Low, GX_VRAM_BYTES, NULL);
+    uint32_t *backup = block >= 0 ? (uint32_t *)sceKernelGetBlockHeadAddr(block) : NULL;
+    if (backup == NULL) {
+        gx_skip_from(0u, 1, (uint32_t)block);
+        hle_record("gx-restore", "SKIP", (uint32_t)block, zero, 3);
+        return 0;
+    }
     volatile uint32_t *vram = gx_vram();
     for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
         backup[i] = vram[i];
     }
-    sceKernelDcacheWritebackAll();
 
-    int going = 1;
+    int going = gx_ctl_ram();
     for (uint32_t i = 0; i < GX_CELLS; i++) {
         if (going) {
-            going = gx_cell(i, &s_gx_cells[i]);
+            going = gx_cell(i, &s_gx_cells[i], backup);
         } else {
             hle_record(s_gx_cells[i].name, "SKIP", GX_SENTINEL, zero, GX_OUT_WORDS);
         }
     }
 
-    hle_step("vram-restore");
-    for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
-        vram[i] = backup[i];
-    }
-    __asm__ volatile("sync" ::: "memory");
+    hle_step("vram-compare");
     uint32_t restore[3] = {0u, (uint32_t)(sceGeDrawSync(1) == PSP_GE_LIST_DONE), 0u};
     for (uint32_t i = 0; i < GX_VRAM_WORDS; i++) {
         restore[0] += vram[i] != backup[i];
