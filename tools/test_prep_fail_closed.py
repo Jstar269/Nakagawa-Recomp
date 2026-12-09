@@ -272,6 +272,8 @@ def _paused_preparation(root: str, destination: str, image: str, checkpoint: str
 
 def _make_junction(link: Path, target: Path) -> None:
     """Create a Windows directory junction; it needs no privilege, unlike a symbolic link."""
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "directory junctions exist only on Windows")
     import _winapi
 
     _winapi.CreateJunction(str(target), str(link))
@@ -856,12 +858,16 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                     (target / "disc" / "iso_path.txt").write_text(
                         str(self.iso_file.resolve()), encoding="utf-8"
                     )
+                manifest_bytes: bytes | None
                 if manifest == "another-disc":
-                    manifest = json.dumps(
+                    manifest_bytes = json.dumps(
                         {**json.loads(good_manifest), "disc_id": "TEST00009"}
                     ).encode("utf-8")
-                if manifest is not None:
-                    (target / "manifest.json").write_bytes(manifest)
+                else:
+                    assert manifest is None or isinstance(manifest, bytes)
+                    manifest_bytes = manifest
+                if manifest_bytes is not None:
+                    (target / "manifest.json").write_bytes(manifest_bytes)
                 before = sorted(child.relative_to(target).as_posix() for child in target.rglob("*"))
                 events: list[ProgressEvent] = []
                 with mock.patch.object(json, "dump", side_effect=OSError("synthetic staging failure")):

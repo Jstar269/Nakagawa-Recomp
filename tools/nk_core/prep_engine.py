@@ -235,6 +235,8 @@ def _windows_delete_keeping_attributes(path: str) -> None:
     attribute alone. The handle is opened on the entry itself, never through a
     link.
     """
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "this delete request exists only on Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -283,7 +285,7 @@ def _remove_read_only_entry(function: Callable[..., object], path: str, exc: Bas
     hard-linked ``disc/game.iso`` carries the attribute of the user's image.
     Every other refusal is raised again, so the caller reports it by name.
     """
-    if os.name != "nt" or not isinstance(exc, PermissionError):
+    if sys.platform != "win32" or not isinstance(exc, PermissionError):
         raise exc
     try:
         info = os.lstat(path)
