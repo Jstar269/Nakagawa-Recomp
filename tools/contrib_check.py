@@ -2160,7 +2160,10 @@ _UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
 # docstring, a subtest whose indented name is the line above; an indented one is a subtest.  Output
 # that a test writes to stderr can split such a line, so not every skip is found.
 _UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (.*)$", re.MULTILINE)
-_UNITTEST_FIXTURE = re.compile(r"^(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \(")
+# A fixture's own header, ``setUpClass (module.Class)`` or ``setUpModule (module)``, and the line
+# unittest prints for a test that has a docstring: the name alone, the docstring and result below.
+_UNITTEST_FIXTURE = re.compile(r"(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \(\w+(?:\.\w+)*\)")
+_UNITTEST_NAME_ALONE = re.compile(r"\w+ \(\w+(?:\.\w+)+\)")
 _UNITTEST_SKIP_COUNT = re.compile(r"skipped=(\d+)")
 
 
@@ -2172,13 +2175,19 @@ def _skip_reason(shown: str) -> str:
 def _skips_a_whole_test(plain: str, skip: re.Match[str]) -> bool:
     """Whether a skip line is a test's own, not a subtest's and not a class or module fixture's."""
     indent, line, _reason = skip.groups()
-    if indent or _UNITTEST_FIXTURE.match(line):
+    if indent:
+        return False
+    end = max(skip.start() - 1, 0)
+    above = plain[plain.rfind("\n", 0, end) + 1:end]
+    # The first line of a test's docstring, under the test's name alone, whatever its words: a
+    # docstring may begin ``setUpClass (...)`` too (#3658 review).
+    if _UNITTEST_NAME_ALONE.fullmatch(above) and not _UNITTEST_FIXTURE.fullmatch(above):
+        return True
+    if _UNITTEST_FIXTURE.fullmatch(line):
         return False
     if _UNITTEST_STARTED.match(line):
         return True
-    # The first line of a docstring: the name is the line above, a subtest's indented.
-    end = max(skip.start() - 1, 0)
-    above = plain[plain.rfind("\n", 0, end) + 1:end]
+    # A docstring's first line whose name above was split away, or a subtest's under its indented name.
     return above[:1] not in (" ", "\t")
 
 

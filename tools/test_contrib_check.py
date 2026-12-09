@@ -1820,8 +1820,9 @@ class TestUnittestFailureReporting(unittest.TestCase):
 
     def test_a_skipped_test_is_counted_wherever_its_result_line_stands(self) -> None:
         """The other side of the test above: a test skipped whole is still counted when its result
-        is on the docstring's line, when the line above its own is indented (a warning's second
-        line, say), and when its class's tearDownClass then raises SkipTest too."""
+        is on the docstring's line, also when that docstring begins like a fixture's header (#3658
+        review, third round), when the line above its own is indented (a warning's second line,
+        say), and when its class's tearDownClass then raises SkipTest too."""
         for name, source, detail in (
             ("test_reporting_skipped_below_indented_stderr", """
                 import sys
@@ -1846,6 +1847,24 @@ class TestUnittestFailureReporting(unittest.TestCase):
                         \"\"\"A docstring moves the test's result to a line of its own.\"\"\"
                         self.skipTest("synthetic body skip")
             """, "every test skipped: synthetic body skip"),
+            ("test_reporting_fixture_like_docstring_skipped", """
+                import unittest
+
+
+                class Described(unittest.TestCase):
+                    @unittest.skip("optional fixture unavailable")
+                    def test_skipped(self):
+                        \"\"\"setUpClass (when an optional fixture is unavailable).\"\"\"
+            """, "every test skipped: optional fixture unavailable"),
+            ("test_reporting_fixture_header_docstring_skipped", """
+                import unittest
+
+
+                class Described(unittest.TestCase):
+                    @unittest.skip("optional fixture unavailable")
+                    def test_skipped(self):
+                        \"\"\"setUpClass (synthetic.Fixture)\"\"\"
+            """, "every test skipped: optional fixture unavailable"),
             ("test_reporting_skipped_test_and_teardown", """
                 import unittest
 
