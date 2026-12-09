@@ -38,6 +38,7 @@ from admit_paths import AdmitError  # noqa: E402
 import provenance_attest_verify as verifier  # noqa: E402
 import provenance_ledger  # noqa: E402
 import test_provenance_ledger  # noqa: E402
+from test_git_history import offline_git, require_local_history  # noqa: E402
 
 if TYPE_CHECKING:
     from tools.admit_paths import AdmissionResult
@@ -2401,14 +2402,21 @@ class RecompJsonRegressionTest(unittest.TestCase):
     ADMISSION = "docs/provenance/admissions/admission-recomp-fyi-listing-2026-10-22.json"
 
     def setUp(self) -> None:
+        self.enterContext(offline_git())
         authority = os.environ.get("NK_PRIVATE_AUTHORITY")
         if not authority or not (Path(authority) / admit_paths.TRUSTED_LEDGER).is_file():
             self.skipTest("NOT_RUN: set NK_PRIVATE_AUTHORITY to the private authority checkout")
-        for commit in (self.BASE, self.PR_HEAD, self.ADMITTED):
-            if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT,
-                              capture_output=True).returncode:
-                self.skipTest(f"NOT_RUN: public commit {commit[:8]} of the 2026-10-22 admission is not present")
+        require_local_history(
+            ROOT, (self.BASE, self.PR_HEAD, self.ADMITTED), label="2026-10-22 public admission replay",
+            hosted_required=False, ranges=(f"{self.BASE}..{self.PR_HEAD}",),
+        )
         self.authority = Path(authority)
+        # The private replay searches path history and checks out the admission's
+        # parent, so it needs the authority's historical trees as well as HEAD.
+        require_local_history(
+            self.authority, ("HEAD",), label="private admission replay",
+            hosted_required=False, walk=True,
+        )
 
     def test_records_and_controls_are_byte_identical(self) -> None:
         # The private commit that added the admission, and its latest form. Since #1673 the

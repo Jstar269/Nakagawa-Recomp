@@ -26,8 +26,10 @@ from unittest import mock
 
 try:
     import provenance_mode as pm
+    from test_git_history import offline_git, require_local_history
 except ModuleNotFoundError:  # Running as ``python -m unittest tools.test_provenance_mode``.
     from tools import provenance_mode as pm
+    from tools.test_git_history import offline_git, require_local_history
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / pm.WORKFLOW
@@ -1489,11 +1491,13 @@ class ForkCheckRealAuditTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.enterClassContext(offline_git())
         try:
             head = _git(ROOT, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
             objects = Path(_git(ROOT, "rev-parse", "--path-format=absolute", "--git-path", "objects"))
         except subprocess.CalledProcessError as error:
             raise unittest.SkipTest("needs this checkout's Git objects") from error
+        require_local_history(ROOT, (head,), label="fork check's committed tree", hosted_required=False)
         scratch = tempfile.TemporaryDirectory(prefix="nk-fork-real-")
         cls.addClassCleanup(scratch.cleanup)
         cls.repo = Path(scratch.name) / "fork"
