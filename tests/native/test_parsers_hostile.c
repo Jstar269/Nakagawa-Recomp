@@ -2720,13 +2720,35 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
     char absolute_iso[700];
     assert(nk_platform_absolute_path(iso_path, absolute_iso, sizeof(absolute_iso)));
 
-    char device_isos[6][760];
+    /* The image's folder, absolute, and the drive-relative form of a path on its drive. */
+    char absolute_dir[700];
+    device_join(absolute_dir, sizeof(absolute_dir), "", absolute_iso);
+    char *last_sep = strrchr(absolute_dir, '\\');
+    assert(last_sep != NULL && absolute_dir[1] == ':');
+    *last_sep = '\0';
+    char drive_relative[4] = { absolute_dir[0], ':', '\0', '\0' };
+
+    char device_isos[12][800];
     device_join(device_isos[0], sizeof(device_isos[0]), "\\\\.\\", absolute_iso);
     device_join(device_isos[1], sizeof(device_isos[1]), "\\??\\", absolute_iso);
     device_join(device_isos[2], sizeof(device_isos[2]), "\\\\?\\GLOBALROOT\\??\\", absolute_iso);
     device_join(device_isos[3], sizeof(device_isos[3]), "//./", absolute_iso);
     device_join(device_isos[4], sizeof(device_isos[4]), test_dir, "\\NUL");
     device_join(device_isos[5], sizeof(device_isos[5]), test_dir, "\\CON.iso");
+    /* A reserved name before the last component is refused too (#3631): in the middle, first,
+     * after a drive letter, behind \\?\, with mixed separators, an extension, trailing dots
+     * and spaces, or a stream colon on the last component. Windows opens no device for these,
+     * so a missing refusal fails at the open with a different code than the refusal's. */
+    device_join(device_isos[6], sizeof(device_isos[6]), absolute_dir, "\\NUL\\device_reader.iso");
+    device_join(device_isos[7], sizeof(device_isos[7]), "AUX\\", "device_reader.iso");
+    device_join(device_isos[8], sizeof(device_isos[8]), absolute_dir, "/com1.bin\\device_reader.iso");
+    char extended_dir[760];
+    device_join(extended_dir, sizeof(extended_dir), "\\\\?\\", absolute_dir);
+    device_join(device_isos[9], sizeof(device_isos[9]), extended_dir, "\\LPT9. \\device_reader.iso");
+    device_join(device_isos[10], sizeof(device_isos[10]), absolute_dir,
+                "\\PRN .log\\device_reader.iso:stream");
+    device_join(device_isos[11], sizeof(device_isos[11]), drive_relative,
+                "CONOUT$\\COM\xC2\xB2\\device_reader.iso");
     const char *const roots[] = { "DATA" };
     char probe[800], host_root[800];
     for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
@@ -2775,7 +2797,14 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
     for (char *p = forward_iso; *p; p++) if (*p == '\\') *p = '/';
     char extended_iso[760];
     device_join(extended_iso, sizeof(extended_iso), "\\\\?\\", absolute_iso);
-    const char *const files[] = { absolute_iso, forward_iso, extended_iso };
+    /* Folders whose names only contain or resemble a device name are ordinary (#3631). */
+    char look_alike_dir[760], look_alike_iso[800];
+    device_join(look_alike_dir, sizeof(look_alike_dir), absolute_dir,
+                "\\CONSOLE\\COM10\\aux_data\\nulled\\LPT0\\CON foo\\.nul");
+    assert(nk_platform_mkdir_p(look_alike_dir));
+    device_join(look_alike_iso, sizeof(look_alike_iso), look_alike_dir, "\\device_reader.iso");
+    build_stage_iso_test(look_alike_iso, "OK.BIN;1", false, NULL, NULL);
+    const char *const files[] = { absolute_iso, forward_iso, extended_iso, look_alike_iso };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         NkIsoReader *reader = nk_iso_reader_open(files[i]);
         assert(reader != NULL);
@@ -2835,6 +2864,7 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
         assert(!connected && connect_error == ERROR_PIPE_LISTENING);
         assert(g_pipe_view == NK_PBP_HB_VIEW_NONE);
     }
+    remove(look_alike_iso);
     remove(iso_path);
     printf("[HOSTILE_TEST] Disc image readers refuse Windows device paths.\n");
 }
@@ -2859,6 +2889,18 @@ static void test_iso_readers_take_windows_device_names_on_posix(const char *test
     device_join(probe, sizeof(probe), test_dir, "/posix_nul_extract.bin");
     assert(nk_iso_extract_file(iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", probe) == NK_OK);
     assert(nk_platform_get_file_size(probe) == 5);
+
+    /* A folder named like a device before the last component is ordinary too (#3631). */
+    char middle_dir[760], middle_iso[800];
+    device_join(middle_dir, sizeof(middle_dir), test_dir, "/CON/com1.bin");
+    assert(nk_platform_mkdir_p(middle_dir));
+    device_join(middle_iso, sizeof(middle_iso), middle_dir, "/disc.iso");
+    build_stage_iso_test(middle_iso, "OK.BIN;1", false, NULL, NULL);
+    NkDiscDigest digest;
+    NkDiscExpandStatus hash_status;
+    assert(nk_disc_hash_file(middle_iso, NULL, &digest, &hash_status));
+    assert(digest.size_bytes == (uint64_t)nk_platform_get_file_size(middle_iso));
+    remove(middle_iso);
     remove(iso_path);
     printf("[HOSTILE_TEST] Disc image readers take Windows device names on POSIX.\n");
 }
