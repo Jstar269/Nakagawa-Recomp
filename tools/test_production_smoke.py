@@ -6058,13 +6058,16 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         self.assertIn("first presented vblank", message)
         self.assertIn("is not in the requested window 1..8", message)
 
-    def test_a_first_present_later_than_the_measured_bound_is_refused(self):
-        # Vblank 7 is inside the 1..8 window, but the fixture has only been seen to need 1 to 3.
-        late = display_generator.VRAMDUMP_FIRST_PRESENT_MAX + 3
-        message = self.failure(_vramdump_output([late, late + 1], passed=[late, late + 1]))
-        self.assertIn(f"first frame at vblank {late}", message)
-        edge = display_generator.VRAMDUMP_FIRST_PRESENT_MAX
-        self.assertIsNone(self.failure(_vramdump_output([edge], passed=[edge])))
+    def test_a_late_first_present_inside_the_window_passes_when_it_was_captured(self):
+        # #3650: on a loaded host the capture run presented its first frame at vblank 6. Which
+        # vblank that is depends on the host, so it is not a failure; the capture is still
+        # judged on what it proves. The window's last vblank is the latest a capture can hold.
+        for late in (6, self.WINDOW[-1]):
+            with self.subTest(first_present=late):
+                self.assertIsNone(self.failure(_vramdump_output([late], passed=[late])))
+        # A late first frame that was not captured is still refused, as at any vblank.
+        message = self.failure(_vramdump_output([6, 8], passed=[8]))
+        self.assertIn("first presented vblank 6 produced no VRAM capture", message)
 
     def test_a_vblank_that_passes_twice_is_refused(self):
         self.assertIn("twice", self.failure(_vramdump_output([3], passed=[3, 3])))
