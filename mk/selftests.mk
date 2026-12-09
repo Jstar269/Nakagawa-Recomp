@@ -955,11 +955,11 @@ $(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui
 	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_GUI_DIALOG_RENDER_SELFTEST \
 		-ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -c $< -o $@
 
-.PHONY: hle-dialog-render-selftest
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
-hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread-selftest-build
+.PHONY: hle-dialog-render-selftest hle-dialog-render-selftest-build
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
+hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
@@ -967,6 +967,16 @@ hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread
 	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
+
+# The dialog variant links with hle-thread-selftest-build's own rule, run as a sub-make with
+# this variant's binary, flags and extra sources once gui_dialog_render_selftest.o exists.
+# A target-specific variable cannot add a prerequisite to that shared rule, and naming the
+# object beside it left the order to make: on a clean Windows tree the link ran first (#3753).
+hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
+	$(MAKE) --no-print-directory hle-thread-selftest-build \
+		"HLE_THREAD_SELFTEST_BIN=$(HLE_THREAD_SELFTEST_BIN)" \
+		"HLE_THREAD_SELFTEST_EXTRA=$(HLE_THREAD_SELFTEST_EXTRA)" \
+		"HLE_THREAD_SELFTEST_FLAGS=$(HLE_THREAD_SELFTEST_FLAGS)"
 
 hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
