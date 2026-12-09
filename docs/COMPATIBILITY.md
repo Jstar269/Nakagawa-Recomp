@@ -248,7 +248,7 @@ listed disc whose hashes match no dump of it is labelled **Modified** on its own
 before its move to `redump.info`, such as the 2026-06-13 list the summary below was made with) names no disc
 IDs; with one, a modified image is **Modified** only when its retail disc is verified in the same library, and
 otherwise **Unknown**. Unknown means the image isn't shown to be a retail dump; it doesn't mean the image is
-modified or bad. A summary names the settings its discs were built with
+modified or bad. A summary names the settings its discs were run with
 (the commit, the time budget per disc and the first launch's time limit), and two summaries are compared only where
 those match.
 
