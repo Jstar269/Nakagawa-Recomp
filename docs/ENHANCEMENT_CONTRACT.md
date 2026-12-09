@@ -1079,7 +1079,8 @@ data is applied (#3946): a `phase=timing_active package=<id>` boot event, `"timi
 `runtime.enhancements`, and the run's timing switch (`g_timing_package_on`, `src/rt/ace.h`). `tools/boot_gate.py`
 refuses that event and a `phase=timing_package mode=timing` record alike (`timing-package-run`), and the acceptance
 checkpoint refuses the run (`reason=timing_package`). A timing build launched with the switch off records nothing of
-this and stays eligible.
+this and stays eligible. `display-smoke-timing-package` (part of `display-smoke-run`) checks the checkpoint's refusal
+and the bundle on the full runtime, with a synthetic package switched on and off and no window.
 
 ### 10.5. Per-Title Choice and Precedence
 

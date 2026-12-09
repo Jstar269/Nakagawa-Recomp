@@ -732,10 +732,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
 
     def test_an_active_timing_package_refuses_the_acceptance_checkpoint(self) -> None:
         """#3946 review: an active timing package rewrites game logic, so the acceptance checkpoint
-        must refuse it by name and never reach PASS. No native harness reaches gui_init or the
-        checkpoint's parse (both are outside gui-present-selftest, and a checkpoint run needs the
-        full runtime and a window), so the refusal is pinned in the source, as the Ace one beside it.
-        Dropping or inverting either check fails here."""
+        must refuse it by name and never reach PASS. No selftest reaches gui_init or the checkpoint's
+        parse (both are outside gui-present-selftest); the full runtime is run for it, without a
+        window, by display-smoke-timing-package. This pins the source beside that run, as the Ace
+        refusal is pinned: dropping or inverting either check in these lines fails here."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         parse = _function_body(gui, "static void gui_headless_acceptance_parse(void) {")
         refusal = ("    if (g_timing_package_on) {\n"
