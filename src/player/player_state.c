@@ -1927,11 +1927,12 @@ static void texpack_utf8_trim(char *s) {
 }
 
 /* Why a folder cannot be kept as a texture pack, or NULL when it can: settings.json holds UTF-8
-   only (a file the loader refuses would lose every setting), the folder must be a full path, and
-   it must fit PlayerTitlePack.path. */
+   only (a file the loader refuses would lose every setting), the folder must be a full filesystem
+   path rather than a Windows device, and it must fit PlayerTitlePack.path. */
 static const char *texpack_path_problem(const char *path) {
     if (!path || !path[0]) return "no folder was chosen";
     if (!texpack_utf8_valid(path)) return "the folder's path is not valid UTF-8";
+    if (nk_platform_path_is_device(path)) return "the folder's path names a Windows device";
     /* A full path on this host (Win32: a drive letter, ':' and a separator, or two separators;
        POSIX: a leading '/'): a relative one would be read against the game's working folder,
        not the player's, and so could name another folder. */
