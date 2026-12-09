@@ -17,7 +17,7 @@ can check here (ruff the changed Python, the strict compile the changed C
 sources), so a surface hosted CI builds that no local gate covers, such as a
 header-only native change, is reported ``NOT_RUN`` with that reason.  Each
 gate reports one of ``PASS``, ``FAIL``, ``SKIP`` (the tool is not installed, or
-every test of a selected module skipped) or
+no test of a selected module is known to have run) or
 ``NOT_RUN`` (the change does not touch that surface).  A gate that cannot run is
 never reported as a pass.
 
@@ -2156,8 +2156,9 @@ _UNITTEST_STARTED = re.compile(r"^(\w+) \((\w+(?:\.\w+)+)\)", re.MULTILINE)
 _UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 _UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
 # A ``-v`` result line that reports a skip, with its reason (unittest prints the reason's repr, which
-# need not be a string).  An unindented one is a test or a class or module fixture; an indented one is
-# a subtest.  Output that a test writes to stderr can split such a line, so not every skip is found.
+# need not be a string).  An unindented one is a test or a class or module fixture, or, under a
+# docstring, a subtest whose indented name is the line above; an indented one is a subtest.  Output
+# that a test writes to stderr can split such a line, so not every skip is found.
 _UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (.*)$", re.MULTILINE)
 _UNITTEST_FIXTURE = re.compile(r"^(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \(")
 _UNITTEST_SKIP_COUNT = re.compile(r"skipped=(\d+)")
@@ -2168,6 +2169,19 @@ def _skip_reason(shown: str) -> str:
     return shown[1:-1] if quoted else shown
 
 
+def _skips_a_whole_test(plain: str, skip: re.Match[str]) -> bool:
+    """Whether a skip line is a test's own, not a subtest's and not a class or module fixture's."""
+    indent, line, _reason = skip.groups()
+    if indent or _UNITTEST_FIXTURE.match(line):
+        return False
+    if _UNITTEST_STARTED.match(line):
+        return True
+    # The first line of a docstring: the name is the line above, a subtest's indented.
+    end = max(skip.start() - 1, 0)
+    above = plain[plain.rfind("\n", 0, end) + 1:end]
+    return above[:1] not in (" ", "\t")
+
+
 def _wholly_skipped(plain: str, ran: re.Match[str], verdict: re.Match[str]) -> str | None:
     """Why a passing run is SKIP rather than PASS, or ``None`` when a test certainly ran (#3658).
 
@@ -2176,15 +2190,17 @@ def _wholly_skipped(plain: str, ran: re.Match[str], verdict: re.Match[str]) -> s
     whole when the unindented test lines that report a skip are as many as the tests unittest ran.
     When the skip lines read here do not add up to unittest's own count (a test's stderr split one,
     say), the skips that could not be read might each be a whole test: unless the tests that ran
-    still outnumber every skip that could be a test, the gate cannot tell, and that is not a pass."""
+    still outnumber every skip that could be a test, the gate cannot tell, and that is not a pass.
+    An expected failure is a test that ran, so a run that reports one is never wholly skipped (and
+    after one, unittest prints a fixture's skip with no name, which is not read here)."""
     count = _UNITTEST_SKIP_COUNT.search(verdict.group(0))
-    if count is None:
+    if count is None or "expected failures=" in verdict.group(0):
         return None
     reported = int(count.group(1))
     tests_run = int(ran.group(1))
-    skips = _UNITTEST_SKIPPED.findall(plain, 0, ran.start())
-    whole = sum(1 for indent, line, _reason in skips
-                if not indent and not _UNITTEST_FIXTURE.match(line))
+    found = list(_UNITTEST_SKIPPED.finditer(plain, 0, ran.start()))
+    skips = [skip.groups() for skip in found]
+    whole = sum(1 for skip in found if _skips_a_whole_test(plain, skip))
     unread = max(reported - len(skips), 0)
     if min(reported, whole + unread) < tests_run:
         return None
@@ -2242,7 +2258,7 @@ def _run_test_module(module: str, planned: float, limit: int,
         passed = verdict is not None
         skipped = _wholly_skipped(plain, summary[-1], verdict) if summary and verdict else None
         if result.returncode == 0 and passed and skipped is not None:
-            # SKIP is not a pass: no test of the module ran (AGENTS.md, CONTRIBUTING.md).
+            # SKIP is not a pass: no test of the module is known to have run (AGENTS.md, CONTRIBUTING.md).
             gate = Gate("python-unittest", SKIP, f"{module}: {skipped}")
         elif result.returncode == 0 and passed:
             gate = Gate("python-unittest", PASS)

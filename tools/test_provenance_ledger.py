@@ -3583,30 +3583,34 @@ class GeneratedControlWriteTests(unittest.TestCase):
                 trusted_manifest=fixture.trusted_manifest,
             )
         # Since #3658 the tree reader refuses the symlink blob itself, before any output is planned;
-        # the output guard behind it (REFRESH_OUTPUT_INVALID) keeps its direct test above.
+        # the output guard behind it (REFRESH_OUTPUT_INVALID) keeps its direct test above and the two
+        # end-to-end tests below.
         self.assertEqual(ctx.exception.code, "TRUSTED_TREE_INVALID")
         self.assertEqual(victim.read_bytes(), victim_bytes,
                          "the aliased-to file must not receive the generated export")
 
-    def test_an_aliased_export_in_the_worktree_cannot_redirect_a_refresh(self) -> None:
-        """End to end, with a tree the reader accepts: the export is a regular blob in Git, but
-        the candidate's working file is a symlink that status does not report.  The output guard
-        in refresh_reviewed must still refuse to write through it (#3658 review)."""
+    def _refresh_through_a_worktree_alias(self, control: str, target: Path) -> None:
+        """End to end, with a tree the reader accepts: *control* is a regular blob in Git, but the
+        candidate's working file is a symlink to ``docs/guide.md`` that status does not report.
+        The output guard in refresh_reviewed must still refuse to write through it (#3658 review)."""
         fixture = _RefreshFixture(self)
         self._require_symlinks(fixture.repo)
         victim = fixture.repo / "docs" / "guide.md"
         victim_bytes = victim.read_bytes()
-        run_git(["update-index", "--assume-unchanged", "PUBLIC_EXPORT.json"],
+        run_git(["update-index", "--assume-unchanged", control],
                 cwd=fixture.repo, check=True, capture_output=True)
-        export = fixture.repo / "PUBLIC_EXPORT.json"
-        export.unlink()
+        alias = fixture.repo / control
+        alias.unlink()
         try:
-            export.symlink_to(Path("docs") / "guide.md")
+            alias.symlink_to(target)
         except (OSError, NotImplementedError) as error:  # pragma: no cover - host dependent
             self.skipTest(f"host cannot create symlinks: {error}")
+        self.assertEqual(alias.resolve(), victim.resolve())
         status = run_git(["status", "--porcelain"], cwd=fixture.repo,
                          check=True, capture_output=True, text=True).stdout
         self.assertEqual(status, "", "the alias must be invisible to status for this test")
+        self.assertTrue(fixture._git("ls-tree", "HEAD", control).startswith("100644 blob "),
+                        "the candidate tree must still hold a regular file for this test")
 
         with self.assertRaises(provenance_ledger.RefreshError) as ctx:
             provenance_ledger.refresh_reviewed(
@@ -3618,8 +3622,21 @@ class GeneratedControlWriteTests(unittest.TestCase):
                 trusted_manifest=fixture.trusted_manifest,
             )
         self.assertEqual(ctx.exception.code, "REFRESH_OUTPUT_INVALID")
+        self.assertIn(f"candidate control path {control} is a symlink", str(ctx.exception))
         self.assertEqual(victim.read_bytes(), victim_bytes,
-                         "the aliased-to file must not receive the generated export")
+                         "the aliased-to file must not receive a generated control")
+        self.assertTrue(alias.is_symlink())
+
+    def test_an_aliased_export_in_the_worktree_cannot_redirect_a_refresh(self) -> None:
+        """The output guard for ``PUBLIC_EXPORT.json``: without it the refresh returns normally and
+        ``docs/guide.md`` holds the generated export."""
+        self._refresh_through_a_worktree_alias("PUBLIC_EXPORT.json", Path("docs") / "guide.md")
+
+    def test_an_aliased_ledger_in_the_worktree_cannot_redirect_a_refresh(self) -> None:
+        """The same for ``assets/public_provenance_ledger.json``, the refresh's other output, whose
+        guard is a separate call."""
+        self._refresh_through_a_worktree_alias(
+            "assets/public_provenance_ledger.json", Path("..") / "docs" / "guide.md")
 
     # -- staging residue ---------------------------------------------------
     def test_failed_staging_write_leaves_no_partial_temporary(self) -> None:

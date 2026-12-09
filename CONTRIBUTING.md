@@ -335,7 +335,10 @@ counts from that module's own start, so slow modules before it, or a machine bus
 builds, do not spend it. A module's output goes to temporary files, so a process it leaves behind
 cannot hold the step, and every process it started (the player, Make, the compiler) is stopped when
 it ends. A module that passes needs `unittest`'s closing `OK`; one whose process ends without it is
-a `FAIL` with its exit status and the last test it started. A module that takes longer than its
+a `FAIL` with its exit status and the last test it started. A module that ends with `OK` although
+no test of it is known to have run is a `SKIP`, not a `PASS`: every test skipped (the line gives the
+reasons), or `unittest` counted skips that its result lines do not account for and that could cover
+every test, so the gate cannot tell. A module that takes longer than its
 limit is stopped and reported as a `FAIL` naming `UNITTEST_TIME_LIMIT`, the module and the last test
 it started; no further module starts after it, and those left are listed as not started, so a hang
 costs one limit, not one per module. Ctrl+C, or `SIGTERM` (Ctrl+Break on Windows), stops the
@@ -383,6 +386,10 @@ What the Python step does not stop or catch:
 - The `OK` rule reads `unittest`'s output. A line that begins `Ran N tests in`, printed after the `OK`
   line, fails a module that passed; a test that prints a summary and `OK` of its own and then ends its
   process with `os._exit(0)` passes.
+- The `SKIP` rule reads `unittest`'s output too. A test whose every subtest skips counts as a test
+  that ran. A skip whose result line a process wrote into cannot be read; when the skipped tests
+  that were read and the skips that were not could together cover every test, the module is a `SKIP`
+  that says the gate cannot tell, even if an unread skip was a subtest's or a fixture's and a test ran.
 - Known from the code, not seen in a run: restoring a `SIGTERM` or `SIGBREAK` handler that was
   installed outside Python raises `TypeError`; a failure to stop a module's processes when the module
   ends normally is not reported; and on Linux and macOS that stop signals the module's process group
@@ -414,7 +421,7 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | --- | --- |
 | `PASS` | The gate ran and the change satisfies it. |
 | `FAIL` | The gate ran and the change does not satisfy it. This fails the target. |
-| `SKIP` | The tool is not installed in this environment, or every test of a selected test module skipped (the line gives the reasons). **Not a pass** — install what is missing and re-run. |
+| `SKIP` | The tool is not installed in this environment, or no test of a selected test module is known to have run: every test skipped, or the gate could not tell (the line gives the reasons). **Not a pass** — install what is missing and re-run. |
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 

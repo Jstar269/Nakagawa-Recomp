@@ -1772,6 +1772,101 @@ class TestUnittestFailureReporting(unittest.TestCase):
                 self.assertIn("contrib-check: OK", output)
                 self.assertEqual(status, 0, output)
 
+    def test_a_skip_line_that_is_not_a_test_s_own_leaves_a_pass(self) -> None:
+        """Failing-before (#3658 review, second round): two modules whose one test ran were SKIP.
+        Under a docstring unittest prints a subtest's result on an unindented line, below the
+        subtest's indented name, and that line was counted as a skipped test (`every test skipped`).
+        After an expected failure unittest prints a fixture's skip with no name at all, so the line
+        was not read (`cannot tell`), although an expected failure is itself a test that ran."""
+        for name, source in (
+            ("test_reporting_docstring_subtest_skipped", """
+                import unittest
+
+
+                class Partly(unittest.TestCase):
+                    def test_subtests(self):
+                        \"\"\"A docstring moves each subtest's result to a line of its own.\"\"\"
+                        for value in (1, 2):
+                            with self.subTest(value=value):
+                                if value == 2:
+                                    self.skipTest("synthetic subtest skip")
+            """),
+            ("test_reporting_expected_failure_then_class_skip", """
+                import unittest
+
+
+                class A(unittest.TestCase):
+                    @unittest.expectedFailure
+                    def test_fails_as_expected(self):
+                        self.fail("synthetic expected failure")
+
+
+                class B(unittest.TestCase):
+                    @classmethod
+                    def setUpClass(cls):
+                        raise unittest.SkipTest("synthetic class skip")
+
+                    def test_never_starts(self):
+                        pass
+            """),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                self.assertIn(f"  unittest: tools.{name} PASS in ", output)
+                self.assertIn("  PASS           python-unittest", output)
+                self.assertNotIn("SKIPPED", output)
+                self.assertIn("contrib-check: OK", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_skipped_test_is_counted_wherever_its_result_line_stands(self) -> None:
+        """The other side of the test above: a test skipped whole is still counted when its result
+        is on the docstring's line, when the line above its own is indented (a warning's second
+        line, say), and when its class's tearDownClass then raises SkipTest too."""
+        for name, source, detail in (
+            ("test_reporting_skipped_below_indented_stderr", """
+                import sys
+                import unittest
+
+
+                class Warned(unittest.TestCase):
+                    @classmethod
+                    def setUpClass(cls):
+                        sys.stderr.write("synthetic.py:1: UserWarning: synthetic\\n  warnings.warn('synthetic')\\n")
+                        sys.stderr.flush()
+
+                    def test_skipped(self):
+                        self.skipTest("synthetic body skip")
+            """, "every test skipped: synthetic body skip"),
+            ("test_reporting_docstring_test_skipped", """
+                import unittest
+
+
+                class Whole(unittest.TestCase):
+                    def test_skipped(self):
+                        \"\"\"A docstring moves the test's result to a line of its own.\"\"\"
+                        self.skipTest("synthetic body skip")
+            """, "every test skipped: synthetic body skip"),
+            ("test_reporting_skipped_test_and_teardown", """
+                import unittest
+
+
+                class Torn(unittest.TestCase):
+                    @classmethod
+                    def tearDownClass(cls):
+                        raise unittest.SkipTest("synthetic teardown skip")
+
+                    def test_skipped(self):
+                        self.skipTest("synthetic body skip")
+            """, "every test skipped: synthetic body skip; synthetic teardown skip"),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                lines = [line for line in output.splitlines() if line.split()[1:2] == ["python-unittest"]]
+                self.assertEqual(len(lines), 1, output)
+                self.assertEqual(lines[0], f"  SKIP           python-unittest -- tools.{name}: {detail}", output)
+                self.assertIn("  SKIPPED (a skipped gate is not a pass): python-unittest", output)
+                self.assertEqual(status, 0, output)
+
     @staticmethod
     @contextmanager
     def _timed_unit_gate() -> Iterator[list[float]]:
