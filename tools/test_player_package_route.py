@@ -1631,6 +1631,72 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("add the disc from the player's library", completed.stderr)
         self.assertTrue((self.user_root / "experimental" / DISC_ID / "profile.json").is_file())
 
+    def _write_damaged_code_capture(self) -> Path:
+        """A capture a player run left in the title's folder (#1933) whose bytes do not parse:
+        a synthetic header with no words, no game bytes."""
+        folder = Path(nk_cli.bringup_capture_dir(self.user_root, DISC_ID))
+        folder.mkdir(parents=True)
+        damaged = folder / "code_capture_08a20000_0123456789abcdef.nkcap"
+        damaged.write_bytes(b"NKCODE01" + bytes(28))
+        return damaged
+
+    def assert_damaged_capture_reason(self, text: str, damaged: Path) -> None:
+        """The refusal names the capture and its folder and says what to do, in sentences the
+        player's "Build not started" card shows after its code (player_plain_reason)."""
+        self.assertRegex(
+            text,
+            "PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture " + re.escape(damaged.name) +
+            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent)) +
+            r", then build again\.",
+        )
+
+    def test_build_package_refuses_a_damaged_code_capture_in_its_preflight(self):
+        """BUILD PACKAGE's real stages on the synthetic disc (#4010): a damaged capture is a
+        preflight refusal naming the file, before any program file is prepared.
+
+        Failing before: the capture check ran after the extract stage, so the build stopped
+        as an "extract" FAIL, which the player shows as "Couldn't finish building" with a Try
+        again that stops the same way; the file and the remedy were only in the details.
+        """
+        damaged = self._write_damaged_code_capture()
+        progress = self.root / "logs" / f"build_{DISC_ID}_progress.jsonl"
+        log_file = self.root / "logs" / f"build_{DISC_ID}.log"
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", DISC_ID,
+             "--user-data-root", str(self.user_root), "--progress-json", str(progress),
+             "--log-file", str(log_file)],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(event["stage"], event["status"]) for event in events],
+                         [("preflight", "START"), ("preflight", "FAIL")])
+        self.assert_damaged_capture_reason(events[-1]["message"], damaged)
+        self.assert_damaged_capture_reason(completed.stderr, damaged)
+        # Refused, never skipped or removed: the file stays for the user, and nothing was built.
+        self.assertTrue(damaged.is_file())
+        self.assertFalse((self.user_root / "cache" / "packages" / DISC_ID).exists())
+        self.assertFalse((self.user_root / "packages" / DISC_ID).exists())
+
+    def test_the_players_build_session_stops_a_damaged_capture_at_preflight(self):
+        """The player's own BUILD PACKAGE session (package_builder.c) running the real CLI ends
+        at stage "preflight" with the refusal as its reason: player_app_set_build_error then
+        shows the "Build not started" card that leads with that reason, not the generic
+        "Couldn't finish building" card of a failed build (#4010)."""
+        self.skip_if_toolchain_unavailable()
+        damaged = self._write_damaged_code_capture()
+        environment = os.environ.copy()
+        environment["NK_BUILD_ROOT"] = str(self.root / "b")
+        refused = self.run_build_action(self.user_root, env=environment)
+        self.assertEqual(refused.returncode, 1, refused.stdout[-4000:])
+        self.assertIn("PACKAGE_BUILD_ROUTE stage=preflight complete=0 failed=1", refused.stdout)
+        boundary = re.search(r"^PACKAGE_BUILD_ROUTE boundary=(.*)$", refused.stdout, re.M)
+        self.assertIsNotNone(boundary, refused.stdout[-4000:])
+        assert boundary is not None
+        self.assert_damaged_capture_reason(boundary.group(1), damaged)
+        self.assertNotIn("[extract]", refused.stdout)
+        self.assertTrue(damaged.is_file())
+
     def run_prepare(self, *args: str) -> subprocess.CompletedProcess:
         """The player's --prepare (RecompLauncher's headless setup step) in self.user_root."""
         return subprocess.run(
