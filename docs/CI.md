@@ -680,7 +680,10 @@ names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
 `distributionSha256Sum`, then builds the launcher-only debug APK for arm64-v8a
 (`gradle -p android assembleDebug -Pnk.abis=arm64-v8a`) and checks that it carries
-`libmain.so`, `libSDL3.so` and `libSDL3_ttf.so` for that ABI and no other ABI. The build runs
+`libmain.so`, `libSDL3.so` and `libSDL3_ttf.so` for that ABI and no other ABI. The build also
+generates the project's replacement PSP fonts with `make project-fonts` and the runner's
+`python3` (`generateProjectFonts`, #4012), and fails when one of the 18 fonts, its licence text
+or its manifest is missing. The build runs
 through the step's `NK_GRADLE_RETRY` helper: when a failed attempt's output names a dependency
 download or resolution error from a repository (`Could not find` or `Could not resolve` a
 `group:artifact:version`, `Could not GET`, `Could not parse POM`, a read or connect timeout, a

@@ -1016,6 +1016,24 @@ bool nk_platform_get_app_data_dir(char *out_path, size_t max_len) {
     return nk_platform_get_path(NK_PATH_DATA, out_path, max_len);
 }
 
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    if (!out_path || max_len == 0) return false;
+    out_path[0] = '\0';
+#if defined(__ANDROID__)
+    /* NakagawaHost.prepare sets it in the launcher's and the title's process alike. */
+    const char *app_dir = getenv("NK_ANDROID_APP_DIR");
+    if (!app_dir || !app_dir[0]) return false;
+    int written = snprintf(out_path, max_len, "%s", app_dir);
+    if (written <= 0 || (size_t)written >= max_len) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 const char *nk_platform_android_package_inbox(void) {
 #if defined(__ANDROID__) && defined(__aarch64__)
     const char *path = getenv("NK_ANDROID_PACKAGE_INBOX");

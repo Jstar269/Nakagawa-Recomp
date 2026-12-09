@@ -76,6 +76,21 @@ static bool player_app_font_root(char *out, size_t out_size) {
     return nk_platform_get_app_data_dir(out, out_size);
 }
 
+/* The root whose font folder the font status reads the project fonts from: the one a launch from
+ * `data_root` names as SR_FONTDIR (nk_launch_project_font_root), so the status and the runtime
+ * name the same fonts. On Android that is the app's bundled <files>/font (#4012). `data_root`
+ * itself when neither holds a font folder; the status then names those fonts missing. */
+static void player_project_font_root(const char *data_root, char *out, size_t out_size) {
+    char bundled_root[NK_MAX_PATH];
+    if (!out || out_size == 0) return;
+    if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+        bundled_root[0] = '\0';
+    }
+    if (!nk_launch_project_font_root(data_root, bundled_root, out, out_size)) {
+        snprintf(out, out_size, "%s", data_root ? data_root : "");
+    }
+}
+
 bool player_game_is_showcase(const GameRecord *game) {
     return game && strncmp(game->title_id, "showcase-", 9) == 0;
 }
@@ -14578,17 +14593,20 @@ void player_app_refresh_font_status(PlayerApp *app) {
     NkFontSlotState states[NK_FONT_SLOT_COUNT];
     NkFontLatinIndexState latin_states[NK_FONT_LATIN_INDEX_COUNT];
     char root[NK_MAX_PATH];
+    char data_root[NK_MAX_PATH];
     char project_root[NK_MAX_PATH];
     char project_font_dir[NK_MAX_PATH * 2];
     if (!app) return;
     /* The user's imports come from the per-user font root, the same root the import, the removal
        and the preflight use; empty when none resolves, and the nk_font calls then report that the
-       cache location is unavailable. The project fonts come from the runtime root, as the
-       preflight reads them, so the two surfaces name the same font. */
+       cache location is unavailable. The project fonts come from the folder a launch names as
+       SR_FONTDIR, as the preflight reads them, so the two surfaces and the runtime name the same
+       font. */
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
-    if (!player_app_data_root(app, project_root, sizeof(project_root))) {
-        snprintf(project_root, sizeof(project_root), "%s", ".");
+    if (!player_app_data_root(app, data_root, sizeof(data_root))) {
+        snprintf(data_root, sizeof(data_root), "%s", ".");
     }
+    player_project_font_root(data_root, project_root, sizeof(project_root));
     nk_font_slot_states(root, project_root, states);
     snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", project_root,
              nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
@@ -14845,7 +14863,8 @@ static void player_build_compatibility_preflight_for_game(
         return;
     }
     /* The Fonts step reads the user's imports from the per-user font root; the project fonts
-     * stay under the runtime root, which is the second argument of the nk_font calls below. */
+     * come from the folder the launch names as SR_FONTDIR: under the runtime root, else the
+     * app's bundled files (player_project_font_root). */
     char font_root[NK_MAX_PATH];
     if (!player_app_font_root(font_root, sizeof(font_root))) font_root[0] = '\0';
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
@@ -15114,10 +15133,13 @@ static void player_build_compatibility_preflight_for_game(
         NkFontSlotState states[NK_FONT_SLOT_COUNT];
         NkFontLatinIndexState latin_states[NK_FONT_LATIN_INDEX_COUNT];
         char summary[2048] = "";
+        char project_root[NK_MAX_PATH];
         char project_font_dir[NK_MAX_PATH * 2];
         bool every_slot;
-        nk_font_slot_states(font_root, runtime_root, states);
-        snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", runtime_root,
+        /* The project fonts the launch will name as SR_FONTDIR (#4012). */
+        player_project_font_root(runtime_root, project_root, sizeof(project_root));
+        nk_font_slot_states(font_root, project_root, states);
+        snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", project_root,
                  nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
         nk_font_latin_index_states(font_root, project_font_dir, latin_states);
         every_slot = states[NK_FONT_SLOT_JAPANESE].source != NK_FONT_SOURCE_NONE &&

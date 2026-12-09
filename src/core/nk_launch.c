@@ -772,6 +772,31 @@ static const char *launch_effective_root(const char *root, char *buffer, size_t 
     return ".";
 }
 
+/* True, with `root` copied to out_root, when <root>/font is a folder. */
+static bool launch_project_font_root_at(const char *root, char *out_root, size_t out_size) {
+    char font_dir[NK_MAX_PATH * 2];
+    if (!root || !root[0]) return false;
+    int written = snprintf(font_dir, sizeof(font_dir), "%s%c%s", root,
+                           nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
+    if (written <= 0 || (size_t)written >= sizeof(font_dir) || !nk_platform_dir_exists(font_dir)) {
+        return false;
+    }
+    written = snprintf(out_root, out_size, "%s", root);
+    return written > 0 && (size_t)written < out_size;
+}
+
+bool nk_launch_project_font_root(const char *asset_root, const char *bundled_root,
+                                 char *out_root, size_t out_size) {
+    if (!out_root || out_size == 0) return false;
+    out_root[0] = '\0';
+    if (launch_project_font_root_at(asset_root, out_root, out_size) ||
+        launch_project_font_root_at(bundled_root, out_root, out_size)) {
+        return true;
+    }
+    out_root[0] = '\0';
+    return false;
+}
+
 static NkLaunchDataRootStatus launch_resolve_data_root(
     const NkGameEntry *game,
     const NkTitleEntry *entry,
@@ -1786,14 +1811,25 @@ NkResult nk_launch_prepare_session_with_declarations(
         return NK_ERROR_FILE_NOT_FOUND;
     }
 
-    /* 5. Resolve the project font directory, <asset_root>/font. The user-imported cache is not
+    /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
+       <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
+       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
     {
+        char bundled_root[NK_MAX_PATH];
+        char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
-        int fw = snprintf(cand_font, sizeof(cand_font), "%s%cfont", asset_root, sep);
-        if (fw > 0 && (size_t)fw < sizeof(cand_font) && nk_platform_dir_exists(cand_font)) {
+        int fw = -1;
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+            bundled_root[0] = '\0';
+        }
+        if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
+            fw = snprintf(cand_font, sizeof(cand_font), "%s%c%s", font_root, sep,
+                          NK_FONT_PROJECT_SUBDIR);
+        }
+        if (fw > 0 && (size_t)fw < sizeof(cand_font)) {
             char absolute_font[NK_MAX_PATH];
             if (nk_platform_absolute_path(cand_font, absolute_font, sizeof(absolute_font))) {
                 safe_copy_path(session->font_dir, sizeof(session->font_dir), absolute_font);

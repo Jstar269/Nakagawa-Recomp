@@ -269,15 +269,56 @@ require(File(vfpuTables, "PROVENANCE.json").isFile) {
     "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
 }
 
-// The files the app unpacks on first start (LauncherActivity): the UI fonts, the launcher music's
-// track (#2207), the bundled Redump PSP list the disc check reads, the runtime's VFPU lookup
-// tables (assets/vfpu, with their PROVENANCE.json), and for each bundled title its flat image and
-// package description.
+// The project's replacement PSP fonts (#4012), which a game draws its text with when the user has
+// not imported their PSP's own: the 18 PGFs `make project-fonts` generates from the pinned sources
+// (mk/housekeeping.mk), each with its licence text (<name>-OFL.txt) and manifest (<name>.json), as
+// the desktop player ships them. Make runs with the Python the build names (nk.python, else python
+// on Windows and python3 elsewhere) and writes under the checkout's build/ tree (the Makefile
+// refuses a BUILD_ROOT elsewhere in the checkout); nk.make names another make program. The app unpacks them to <files>/font, the folder a title launch names as
+// SR_FONTDIR (src/core/nk_launch.c, nk_launch_project_font_root).
+val projectFonts: List<String> = listOf(
+    "nkjpn", "nkkr", "nkltn", "nkltns",
+    "nkltn1", "nkltn2", "nkltn3", "nkltn4", "nkltn5", "nkltn6", "nkltn7",
+    "nkltn9", "nkltn10", "nkltn11", "nkltn12", "nkltn13", "nkltn14", "nkltn15",
+)
+val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")
+val projectFontDir = File(projectFontBuildRoot, "project-font")
+val onWindows: Boolean = System.getProperty("os.name").startsWith("Windows")
+val makeProgram: String = (findProperty("nk.make") as String?) ?: if (onWindows) "mingw32-make" else "make"
+val pythonProgram: String = (findProperty("nk.python") as String?) ?: if (onWindows) "python" else "python3"
+val generateProjectFonts = tasks.register<Exec>("generateProjectFonts") {
+    description = "Generates the project's replacement PSP fonts (make project-fonts)"
+    workingDir = repoRoot
+    commandLine(
+        makeProgram, "--no-print-directory", "project-fonts",
+        "BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",
+    )
+    // A Sync skips a missing source without an error, so an APK would ship without a font.
+    doLast {
+        for (name in projectFonts) {
+            for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt")) {
+                if (!File(projectFontDir, file).isFile) {
+                    throw GradleException("make project-fonts wrote no $file in $projectFontDir")
+                }
+            }
+        }
+    }
+}
+
+// The files the app unpacks on first start (LauncherActivity): the UI fonts, the project's
+// replacement PSP fonts, the launcher music's track (#2207), the bundled Redump PSP list the disc
+// check reads, the runtime's VFPU lookup tables (assets/vfpu, with their PROVENANCE.json), and for
+// each bundled title its flat image and package description.
 val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     // The licence texts below are read from the pinned checkout the native build compiles.
     dependsOn(fetchNativeDeps)
+    dependsOn(generateProjectFonts)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    from(projectFontDir) {
+        include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })
+        into("app/font")
+    }
     // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK ships their
     // licence texts, the same texts the pinned checkout holds. The fonts' own OFL texts sit beside them.
     from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
