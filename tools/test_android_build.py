@@ -709,6 +709,35 @@ class AndroidAppContractTests(unittest.TestCase):
                       "    JNIEnv *env, jclass cls) {\n    (void)cls;\n    (void)android_import_environment(env);",
                       posix)
 
+    def test_reduce_motion_follows_remove_animations(self) -> None:
+        """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
+        The setting puts the animator duration scale at 0, which ValueAnimator.areAnimatorsEnabled
+        (API 26) reports for this process as it changes. Failing-before: the Android build used
+        the POSIX answer, always false, so the waves played whatever the system asked."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        onload = posix[posix.index("JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {"):]
+        onload = onload[:onload.index("\n}\n")]
+        self.assertIn('FindClass(env, "android/animation/ValueAnimator")', onload)
+        self.assertIn('GetStaticMethodID(env, animator, "areAnimatorsEnabled", "()Z")', onload)
+        # Cached before the launcher's own lookups, which return early in a title's library.
+        self.assertLess(onload.index("areAnimatorsEnabled"),
+                        onload.index('FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity")'))
+        android = posix[posix.index("#if defined(__ANDROID__)\n/* \"Remove animations\""):]
+        android, other = android.split("\n#else\n", 1)
+        other = other[:other.index("\n#endif\n")]
+        self.assertIn("bool nk_platform_prefers_reduced_motion(void) {", android)
+        self.assertIn("CallStaticBooleanMethod(env, s_android_animator_class,\n"
+                      "                                                       "
+                      "s_android_animators_enabled);", android)
+        self.assertIn("(*env)->ExceptionClear(env);\n        return false;", android)
+        self.assertIn("return !enabled;", android)
+        self.assertIn("bool nk_platform_prefers_reduced_motion(void) {\n    return false;\n}", other)
+        min_sdk = re.search(r"minSdk = (\d+)", gradle)
+        self.assertIsNotNone(min_sdk, "minSdk")
+        assert min_sdk is not None
+        self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
+
     def test_the_player_starts_after_the_toolchain_variables_reach_native_code(self) -> None:
         """Under an ARM translation layer the player library has its own libc, which took the
         environment when it loaded; variables a toolchain unpack sets later reach it only through
