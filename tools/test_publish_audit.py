@@ -281,6 +281,37 @@ class ReleaseArtifactTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("ARTIFACT_TOOLCHAIN_COMMIT", problem)
 
+    def test_zip_audit_rejects_a_corrupted_empty_directory_header(self):
+        files = self._reference(self.members)
+        good = self._zip(files)
+        self.assertEqual(self._audit(good)[0], 0)
+
+        with zipfile.ZipFile(good) as archive:
+            directory = archive.getinfo("bin/empty/")
+            first = archive.infolist()[0]
+        data = bytearray(good.read_bytes())
+        corrupt = self.root / "corrupt-directory.zip"
+        data[directory.header_offset:directory.header_offset + 4] = b"PK\x00\x00"
+        corrupt.write_bytes(data)
+        status, problem = self._audit(corrupt)
+        self.assertEqual(status, 1)
+        self.assertIn("ARTIFACT_UNREADABLE", problem)
+
+        data = bytearray(good.read_bytes())
+        end = data.rfind(b"PK\x05\x06")
+        central = int.from_bytes(data[end + 16:end + 20], "little")
+        width = len(first.orig_filename)
+        for name_offset in (first.header_offset + 30, central + 46):
+            data[name_offset:name_offset + width] = b"\xff" * width
+        for flag_offset in (first.header_offset + 6, central + 8):
+            flags = int.from_bytes(data[flag_offset:flag_offset + 2], "little") | 0x800
+            data[flag_offset:flag_offset + 2] = flags.to_bytes(2, "little")
+        undecodable = self.root / "undecodable-name.zip"
+        undecodable.write_bytes(data)
+        status, problem = self._audit(undecodable)
+        self.assertEqual(status, 1)
+        self.assertIn("ARTIFACT_UNREADABLE", problem)
+
 
 def _communicate_all(commands: dict[str, list[str]]) -> dict[str, subprocess.CompletedProcess]:
     """Run every command side by side and reap each child, even when a later start fails.

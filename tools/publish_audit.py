@@ -1448,6 +1448,9 @@ def _artifact_zip_members(archive: zipfile.ZipFile) -> Iterable[ArtifactMember]:
             raise ArtifactAuditError(f"ARTIFACT_MEMBER_TYPE: {name}")
         if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or info.flag_bits & 1:
             raise ArtifactAuditError(f"ARTIFACT_MEMBER_ENCODING: {name}")
+        if directory:
+            with archive.open(info):
+                pass
         yield ArtifactMember(name, info.file_size, None if directory else partial(archive.open, info))
 
 
@@ -1857,7 +1860,8 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
         else:
             with zipfile.ZipFile(path) as archive:
                 _audit_artifact_members(_artifact_zip_members(archive), reference)
-    except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError) as exc:
+    except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError,
+            UnicodeDecodeError) as exc:
         raise ArtifactAuditError(f"ARTIFACT_UNREADABLE: {exc}") from exc
 
 
