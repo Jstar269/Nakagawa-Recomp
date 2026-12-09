@@ -591,11 +591,14 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertLessEqual(len(message) - len("BUILD_LIBRARIES_MISSING: "), 400)
 
     def test_the_linux_library_check_names_only_what_is_missing(self) -> None:
-        def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str | None:
-            return nk_cli.linux_build_library_gaps({}, sdl3_gap=lambda: sdl3,
-                                                   vulkan_gaps=lambda _environ: vulkan)
+        def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
+            """The refusal, or an empty string when the build may go on."""
+            refusal = nk_cli.linux_build_library_gaps({}, sdl3_gap=lambda: sdl3,
+                                                      vulkan_gaps=lambda _environ: vulkan)
+            self.assertIsInstance(refusal, (str, type(None)))
+            return str(refusal) if refusal is not None else ""
 
-        self.assertIsNone(gaps(None, (True, True)))
+        self.assertEqual(gaps(None, (True, True)), "")
         only_loader = gaps(None, (True, False))
         self.assertIn("Vulkan's loader library (libvulkan.so)", only_loader)
         self.assertNotIn("SDL3", only_loader)
@@ -678,7 +681,8 @@ class NkCliProgressTests(unittest.TestCase):
 
             def overrides(environ: dict[str, str], gap: str | None) -> dict[str, str]:
                 with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
-                    return nk_cli._linux_bundled_sdl3_environment(user_root, environ, sdl3_gap=lambda: gap)
+                    return dict(nk_cli._linux_bundled_sdl3_environment(
+                        user_root, environ, sdl3_gap=lambda: gap))
 
             self.assertEqual(overrides({"SDL3_DIR": "/opt/sdl3"}, "missing"), {})
             self.assertEqual(overrides({"SDL3_PATH": "/opt/sdl3"}, "missing"), {})
