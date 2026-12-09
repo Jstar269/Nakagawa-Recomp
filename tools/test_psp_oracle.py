@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 173)
+        self.assertEqual(len(routes), 174)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4044,7 +4044,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(set(range(1, 79)) | set(range(90, 106)) | {180} | {106, 107, 108, 109}
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
-                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200}
+                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 198, 200}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
@@ -7297,6 +7297,9 @@ class HleMeasureProbeTests(unittest.TestCase):
     TABLE_FAMILIES = (
         ("hle-utility-none", 140, "hle_utility_none", "hle_utility_imports.S",
          "HLE_CASE_UTILITY_NONE", "PSP-HLE-UTILITY-NONE-001"),
+        # #4084: rows written through k_hle_sw_rows; HleAdhocctlSwitchProbeTests checks them.
+        ("hle-adhocctl-switch", 198, "hle_adhocctl_switch", "hle_utility_imports.S",
+         "HLE_CASE_ADHOCCTL_SWITCH", "PSP-HLE-ADHOCCTL-SWITCH-001"),
         # #279: 102 records named in a literal table, k_hle_arest_names.
         ("hle-audio-rest", 159, "hle_audio_rest", None,
          "HLE_CASE_AUDIO_REST", "PSP-HLE-AUDIO-REST-001"),
@@ -7471,6 +7474,11 @@ class HleMeasureProbeTests(unittest.TestCase):
             "nkUtilGamedataInstallUpdate": 0x4AECD179,
             "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
         },
+        # hle-adhocctl-switch: the net module pair and no dialog call.
+        ("hle_utility_imports.S", 198): {
+            "sceUtilityLoadNetModule": 0x1579A159,
+            "sceUtilityUnloadNetModule": 0x64D50C56,
+        },
     }
     # Calls supplied by the SDK's default IO/audio libraries, not by the hand-written
     # ThreadMan import block. Libc and CRT helpers are not sce-prefixed.
@@ -7500,6 +7508,12 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceNetInit", "sceNetTerm", "sceNetInetInit", "sceNetInetTerm",
         "sceNetApctlInit", "sceNetApctlTerm", "sceNetAdhocInit", "sceNetAdhocTerm",
         "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
+        # hle-adhocctl-switch: the ad hoc control calls and the WLAN switch pair, linked from
+        # -lpspnet_adhocctl and -lpspwlan and pinned by the Makefile's --exact-library gates.
+        "sceNetAdhocctlAddHandler", "sceNetAdhocctlDelHandler", "sceNetAdhocctlGetState",
+        "sceNetAdhocctlCreate", "sceNetAdhocctlConnect", "sceNetAdhocctlScan",
+        "sceNetAdhocctlDisconnect", "sceNetAdhocctlGetScanInfo",
+        "sceWlanGetSwitchState", "sceWlanDevIsPowerOn",
     })
     MEASURED_CALL_RE = re.compile(
         r"\b(sceKernel(?:ReferSystemStatus|ReferFplStatus|CreateFpl|TryAllocateFpl|FreeFpl|"
@@ -7720,13 +7734,14 @@ class HleMeasureProbeTests(unittest.TestCase):
         hle-sysparam can import no savedata call."""
         block = "hle_utility_imports.S"
         self.assertEqual(re.findall(r"^#if PSP_ORACLE_CASE == (\d+)$", self._block_text(block),
-                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191"])
+                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "198"])
         self.assertIn("#define HLE_CASE_SAVEDATA_GETSIZE 104\n", self.probe)
         self.assertIn("else ifeq ($(CASE),hle-savedata-getsize)\nCASE_ID = 104\n", self.makefile)
         users = [(case, case_id) for case, case_id, _stem, linked, _macro, _test
                  in self.ALL_FAMILIES if linked == block]
         self.assertEqual(users, [("hle-sysparam", 95), ("hle-savedata-getsize", 104),
-                                 ("hle-utility-none", 140), ("hle-savedata-nodata", 180),
+                                 ("hle-utility-none", 140), ("hle-adhocctl-switch", 198),
+                                 ("hle-savedata-nodata", 180),
                                  ("hle-utility-dialogs", 161),
                                  ("hle-utility-netconf-sharing", 166),
                                  ("hle-utility-attended-netconf", 189),
@@ -17635,6 +17650,173 @@ class HleUtilityNoneProbeTests(unittest.TestCase):
         self.assertNotIn("InitStart(", section)
 
 
+class HleAdhocctlSwitchProbeTests(unittest.TestCase):
+    """CASE=hle-adhocctl-switch (198, PSP-HLE-ADHOCCTL-SWITCH-001): #4084's ad hoc control calls
+    with the WLAN switch as the run finds it. It may run with nobody at the console, so the
+    source must keep every wait bounded, run the calls on a worker the main thread can end, run
+    the teardown either way, and call no import of a module that did not load."""
+
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    imports: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.imports = (fixture / "hle_utility_imports.S").read_text(encoding="utf-8")
+        cls.section = cls.probe[cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH\n\n"):
+                                cls.probe.index("#endif /* HLE_CASE_ADHOCCTL_SWITCH */")]
+
+    def _function(self, signature: str) -> str:
+        body = self.section[self.section.index(signature):]
+        return body[:body.index("\n}\n")]
+
+    def test_route_and_registry(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-adhocctl-switch)\nCASE_ID = 198\n", self.makefile)
+        self.assertIn("#define HLE_CASE_ADHOCCTL_SWITCH 198\n", self.probe)
+        self.assertIn('#define HLE_CAMPAIGN_ID "hle-adhocctl-switch"\n'
+                      '#define HLE_TEST_ID "PSP-HLE-ADHOCCTL-SWITCH-001"\n'
+                      '#define HLE_LOG "host0:/hle_adhocctl_switch_log.txt"', self.probe)
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-adhocctl-switch"]
+        rows = parse_golden.HLE_ADHOCCTL_SWITCH_ROWS
+        self.assertEqual(spec.ordered_cases[:-1], tuple(row for row, _ in rows))
+        self.assertEqual(spec.terminal_case, "hle-adhocctl-switch-done")
+        self.assertEqual({row: counts[row] for row, _ in rows}, dict(rows))
+        # The source's row table is the registry: same rows, same order, same word counts.
+        words = {"HLE_SW_CELL_WORDS": 11}
+        self.assertIn("#define HLE_SW_CELL_WORDS 11u\n", self.section)
+        table = self.section[self.section.index("static const HleSwRow k_hle_sw_rows[] = {"):]
+        table = table[:table.index("};")]
+        source_rows = tuple(
+            (name, words[count] if count in words else int(count.rstrip("u")))
+            for name, count in re.findall(r'\{"(adhocsw-[a-z-]+)", (\w+)\}', table))
+        self.assertEqual(source_rows, rows)
+        # Every row is written through the table, so no record call can name a row or a count.
+        self.assertEqual(re.findall(r"hle_record\(([^;]*)\);", self.section),
+                         ["row->case_id, status, result, out, row->words"])
+        self.assertEqual(rows[0][0], "adhocsw-switch-begin")
+        self.assertEqual([row for row, _ in rows[-3:]],
+                         ["adhocsw-term", "adhocsw-switch-end", "adhocsw-watchdog"])
+        self.assertIn(f"#define HLE_SW_MEASURE_ROWS {len(rows) - 3}u\n", self.section)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "hle-adhocctl-switch").name,
+                         "hle_adhocctl_switch_log.txt")
+
+    def test_every_wait_is_bounded_and_the_teardown_always_runs(self) -> None:
+        run = self._function("static int hle_run(void)")
+        # Both workers go through the bounded runner; the teardown worker starts whatever the
+        # measuring worker's end was, and rows no worker wrote are filled before each next step.
+        self.assertEqual(re.findall(r"hle_sw_run_worker\(\"(\w+)\", (\w+),\s+(\w+)", run),
+                         [("nk_sw_measure", "hle_sw_measure_thread", "HLE_SW_MEASURE_WAIT_US"),
+                          ("nk_sw_teardown", "hle_sw_teardown_thread", "HLE_SW_TEARDOWN_WAIT_US")])
+        self.assertLess(run.index("hle_sw_skip_to(HLE_SW_MEASURE_ROWS"),
+                        run.index('hle_sw_run_worker("nk_sw_teardown"'))
+        self.assertNotIn("if (measured)", run)
+        self.assertIn('hle_sw_row((measured && torn_down) ? "PASS" : "FAIL"', run)
+        runner = self._function("static int hle_sw_run_worker(")
+        self.assertIn("SceUInt timeout = wait_us;", runner)
+        self.assertIn("sceKernelWaitThreadEnd(worker, &timeout)", runner)
+        self.assertIn("sceKernelTerminateDeleteThread(worker)", runner)
+        self.assertNotIn("sceKernelWaitThreadEnd(worker, NULL)", self.section)
+        # The one event wait is a for loop bounded twice: by vblanks and by a limit that only a
+        # first event can move, once. No other loop in the case waits.
+        settle = self._function("static void hle_sw_settle(")
+        self.assertIn("uint32_t limit = rc == 0 ? cap_ms : HLE_SW_ERR_WAIT_MS;", settle)
+        self.assertIn("for (uint32_t polls = 0; polls < HLE_SW_POLL_LIMIT && waited < limit; "
+                      "polls++) {", settle)
+        self.assertEqual(settle.count("limit = "), 2)
+        self.assertIn("if (!settling && s_sw_event_count != 0u) {", settle)
+        self.assertNotIn("while (", self.section)
+        self.assertNotIn("for (;;)", self.section)
+        self.assertNotIn("sceKernelDelayThread", self.section)
+        self.assertEqual(self.section.count("sceDisplayWaitVblankStart()"), 1)
+        caps = {name: int(value) for name, value in
+                re.findall(r"#define (HLE_SW_\w+) (\d+)u", self.section)}
+        cells = re.findall(r"hle_sw_settle\(sceNetAdhocctl\w+\([^;]*\), (HLE_SW_\w+_CAP_MS)\);",
+                           self.section)
+        self.assertEqual(len(cells), 7)
+        # The vblank cap outlasts the longest cell, and the watchdog outlasts twice the sum.
+        longest_ms = max(caps[name] for name in cells) + caps["HLE_SW_SETTLE_MS"]
+        self.assertGreater(caps["HLE_SW_POLL_LIMIT"] * 16, longest_ms)
+        worst_ms = sum(caps[name] + caps["HLE_SW_SETTLE_MS"] for name in cells)
+        self.assertLess(worst_ms * 1000 * 2, caps["HLE_SW_MEASURE_WAIT_US"])
+        # The runner may not stop the case before its own watchdogs have ended both workers.
+        from psp_oracle import run_psplink  # noqa: PLC0415
+        self.assertGreater(
+            run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-adhocctl-switch"] * 1_000_000,
+            caps["HLE_SW_MEASURE_WAIT_US"] + caps["HLE_SW_TEARDOWN_WAIT_US"])
+        # Each request is armed after its step marker and made as the settle call's argument.
+        measure = self._function("static int hle_sw_measure_thread(")
+        self.assertEqual(
+            re.findall(r'hle_step\("(adhocsw-[a-z-]+)"\);\n\s+hle_sw_arm\(\);\n'
+                       r"\s+hle_sw_settle\((sceNetAdhocctl\w+)\(([^)]*)\)", measure),
+            [("adhocsw-create", "sceNetAdhocctlCreate", "HLE_SW_GROUP"),
+             ("adhocsw-create-leave", "sceNetAdhocctlDisconnect", ""),
+             ("adhocsw-connect", "sceNetAdhocctlConnect", "HLE_SW_GROUP"),
+             ("adhocsw-connect-leave", "sceNetAdhocctlDisconnect", ""),
+             ("adhocsw-scan", "sceNetAdhocctlScan", ""),
+             ("adhocsw-connect-empty", "sceNetAdhocctlConnect", '""'),
+             ("adhocsw-connect-empty-leave", "sceNetAdhocctlDisconnect", "")])
+
+    def test_teardown_calls_only_what_this_run_set_up(self) -> None:
+        teardown = self._function("static int hle_sw_teardown_thread(")
+        guarded = re.findall(r"if \((s_sw_\w+)(?: >= 0)?\) \{\n\s+hle_step\(\"[a-z-]+\"\);\n"
+                             r"\s+w\[\d\] = \(uint32_t\)(\w+)\(", teardown)
+        self.assertEqual(guarded, [("s_sw_handler_id", "sceNetAdhocctlDelHandler"),
+                                   ("s_sw_ctl_inited", "sceNetAdhocctlTerm"),
+                                   ("s_sw_adhoc_inited", "sceNetAdhocTerm"),
+                                   ("s_sw_net_inited", "sceNetTerm"),
+                                   ("s_sw_adhoc_loaded", "sceUtilityUnloadNetModule"),
+                                   ("s_sw_common_loaded", "sceUtilityUnloadNetModule")])
+        self.assertEqual(len(re.findall(r"\bsce(?:Net|Utility)\w+\(", teardown)), len(guarded))
+        # No ad hoc import is called before both modules loaded in this run.
+        measure = self._function("static int hle_sw_measure_thread(")
+        gate = measure.index("if (!s_sw_adhoc_loaded) {\n        return 0;")
+        self.assertFalse(re.findall(r"\bsceNet\w+\(", measure[:gate]))
+        self.assertNotIn("hle_sw_settle(", measure[:gate])
+        self.assertLess(gate, measure.index("sceNetInit("))
+
+    def test_imports_are_pinned_and_the_mac_is_never_read(self) -> None:
+        block = self.imports[self.imports.index("#if PSP_ORACLE_CASE == 198\n"):]
+        block = block[:block.index("#endif")]
+        self.assertEqual(re.findall(r"IMPORT_FUNC\s+\"sceUtility\", 0x[0-9A-F]{8}, (\w+)", block),
+                         ["sceUtilityLoadNetModule", "sceUtilityUnloadNetModule"])
+        start = self.makefile.index("ifeq ($(CASE),hle-adhocctl-switch)\nLIBS")
+        gate = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        exact = {name: sorted(int(nid, 16) for nid in nids.split(","))
+                 for name, nids in re.findall(r"--exact-library (\w+)=(\S+)", gate)}
+        self.assertEqual(exact["sceWlanDrv"], sorted([0xD7763699, 0x93440B11]))
+        self.assertEqual(exact["sceNet"], sorted([0x39AF39A6, 0x281928A9]))
+        self.assertEqual(exact["sceNetAdhoc"], sorted([0xE1D621D7, 0xA62C6F57]))
+        self.assertEqual(exact["sceNetAdhocctl"], sorted([
+            0xE26F226E, 0x9D689E13, 0x20B317A0, 0x6402490B, 0x75ECD386,
+            0xEC0635C1, 0x0AD043ED, 0x08FFF7A0, 0x34401D65, 0x81AEE1BE]))
+        self.assertEqual(exact["sceNetInet"],
+                         sorted([0x8D7284EA, 0xCDA85C99, 0x7AA671BC, 0xFBABE411]))
+        self.assertEqual(set(re.findall(r"--forbid-library (\w+)", gate)),
+                         {"sceNetApctl", "sceNetAdhocMatching", "sceNetResolver", "sceHttp",
+                          "sceSsl", "sceReg", "sceUmdUser", "sceOpenPSID"})
+        called = set(re.findall(r"\b(sce(?:Net|Wlan|Utility)\w+)\(", self.section))
+        self.assertEqual(called, {
+            "sceWlanGetSwitchState", "sceWlanDevIsPowerOn", "sceUtilityLoadNetModule",
+            "sceUtilityUnloadNetModule", "sceNetInit", "sceNetTerm", "sceNetAdhocInit",
+            "sceNetAdhocTerm", "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
+            "sceNetAdhocctlAddHandler", "sceNetAdhocctlDelHandler", "sceNetAdhocctlGetState",
+            "sceNetAdhocctlCreate", "sceNetAdhocctlConnect", "sceNetAdhocctlScan",
+            "sceNetAdhocctlDisconnect", "sceNetAdhocctlGetScanInfo"})
+        self.assertNotIn("EtherAddr", self.section)
+        manifest = json.loads((Path(__file__).resolve().parent / "psp_oracle" / "manifest.json")
+                              .read_text(encoding="utf-8"))
+        record = next(test for test in manifest["tests"]
+                      if test["id"] == "PSP-HLE-ADHOCCTL-SWITCH-001")
+        self.assertEqual(set(record["apis"]), called)
+        self.assertEqual(record["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(record["case_ids"][:-1],
+                         [row for row, _ in parse_golden.HLE_ADHOCCTL_SWITCH_ROWS])
+
+
 class HleUtilityNetconfSharingProbeTests(unittest.TestCase):
     """CASE=hle-utility-netconf-sharing (166, PSP-HLE-UTILITY-DIALOG-002): case 161's game sharing
     and netconf cells only, sharing first. Case 161's netconf dialog stayed RUNNING to the poll
@@ -21922,6 +22104,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "NOT_RUN"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
+            ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "NOT_RUN"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),

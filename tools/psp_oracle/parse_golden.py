@@ -2019,6 +2019,22 @@ _register_campaign_probe(
     HLE_UTILITY_NETCONF_SHARING_ROWS,
 )
 
+# hle-adhocctl-switch (198, probe_hle_measure.c): #4084's ad hoc control calls with the WLAN
+# switch in the position the run finds it; the first and last rows record the switch. A row a
+# worker did not reach is SKIP with result 1 (a setup call failed) or 2 (the probe's watchdog
+# ended the worker); adhocsw-watchdog is FAIL when either worker was ended that way.
+HLE_ADHOCCTL_SWITCH_ROWS = (
+    ("adhocsw-switch-begin", 2), ("adhocsw-load", 2), ("adhocsw-init", 4),
+    ("adhocsw-handler", 3), ("adhocsw-create", 11), ("adhocsw-create-leave", 11),
+    ("adhocsw-connect", 11), ("adhocsw-connect-leave", 11), ("adhocsw-scan", 11),
+    ("adhocsw-scan-info", 2), ("adhocsw-connect-empty", 11),
+    ("adhocsw-connect-empty-leave", 11), ("adhocsw-term", 6), ("adhocsw-switch-end", 2),
+    ("adhocsw-watchdog", 4),
+)
+_register_campaign_probe(
+    "hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", HLE_ADHOCCTL_SWITCH_ROWS,
+)
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck

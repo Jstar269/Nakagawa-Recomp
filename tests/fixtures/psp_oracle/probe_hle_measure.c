@@ -98,6 +98,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_UTILITY_ATTENDED_NETCONF 189
 #define HLE_CASE_UTILITY_ATTENDED_SHARING 190
 #define HLE_CASE_UTILITY_ATTENDED_GAMEDATA 191
+#define HLE_CASE_ADHOCCTL_SWITCH 198
 #define HLE_CASE_IO_SEEK 162
 #define HLE_CASE_IO_SEEK_EDGES 186
 #define HLE_CASE_NICKNAME_LIMIT 164
@@ -206,6 +207,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-utility-attended-gamedata"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-005"
 #define HLE_LOG "host0:/hle_utility_attended_gamedata_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
+#define HLE_CAMPAIGN_ID "hle-adhocctl-switch"
+#define HLE_TEST_ID "PSP-HLE-ADHOCCTL-SWITCH-001"
+#define HLE_LOG "host0:/hle_adhocctl_switch_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_IO_SEEK
 #define HLE_CAMPAIGN_ID "hle-io-seek"
 #define HLE_TEST_ID "PSP-HLE-IO-SEEK-001"
@@ -3051,6 +3056,370 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_STD_HANDLES */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
+
+/* #4084: what the ad hoc control library answers with the WLAN switch in the position the run
+   finds it. The first and the last row record sceWlanGetSwitchState and sceWlanDevIsPowerOn, so
+   one build serves a launch with the switch off and a launch with it on, and a run whose switch
+   moved shows it. No value is interpreted: every row is raw return words.
+
+   Unattended-safe by construction. The calls run on a worker thread while the main thread
+   waits for it with a timeout (HLE_SW_MEASURE_WAIT_US); every wait for an event is a bounded
+   poll of at most HLE_SW_POLL_LIMIT vblanks; the teardown runs on a second worker with its own timeout (HLE_SW_TEARDOWN_WAIT_US)
+   whether the first ended or was terminated, and calls a library's Term or a module's unload
+   only when that library's Init or that module's load returned success in this run (an
+   unloaded module's import must never be called). Rows a worker did not reach are written by
+   the main thread as SKIP, so the record shape is fixed. A step marker is written before every
+   call and every row is written as soon as its cell ends.
+
+   The build can link no socket, matching, game mode, access point or dialog call (Makefile
+   gate) and never reads the console's MAC. With the switch on, Create, Connect and Scan use
+   the radio as on any lone console (a group with nobody else in it, left again by Disconnect).
+
+   Rows, in order (k_hle_sw_rows):
+   - adhocsw-switch-begin (2): sceWlanGetSwitchState, sceWlanDevIsPowerOn.
+   - adhocsw-load (2): sceUtilityLoadNetModule of COMMON, then of ADHOC.
+   - adhocsw-init (4): sceNetInit with a 0x20000 pool, priorities 42 and 0x1000 stacks; an
+     empty-name sceNetAdhocctlConnect before any ad hoc Init; sceNetAdhocInit; and
+     sceNetAdhocctlInit with a 0x2000 stack, priority 0x20 and id type 0, made whatever
+     sceNetAdhocInit returned.
+   - adhocsw-handler (3): sceNetAdhocctlAddHandler; sceNetAdhocctlGetState and its state word.
+   - adhocsw-create, adhocsw-connect, adhocsw-scan, adhocsw-connect-empty and the
+     Disconnect after each of Create, Connect and the empty-name Connect (-leave), 11 words
+     each: the call's return; milliseconds waited; handler events seen; the first event's
+     code, error and milliseconds after the call; the second event's three; GetState's return
+     and its state word. Create and Connect name the group NKSWITCH; connect-empty passes "".
+     A cell waits HLE_SW_SETTLE_MS after its first event, or to its cap with none
+     (HLE_SW_ERR_WAIT_MS when the call returned non-zero).
+   - adhocsw-scan-info (2): sceNetAdhocctlGetScanInfo with a NULL buffer, and its size word.
+   - adhocsw-term (6): DelHandler, sceNetAdhocctlTerm, sceNetAdhocTerm, sceNetTerm, unload
+     ADHOC, unload COMMON; HLE_SENTINEL for a call not made.
+   - adhocsw-switch-end (2): the switch and power state again.
+   - adhocsw-watchdog (4): sceKernelWaitThreadEnd's return for the measuring worker and the
+     rows written when it ended, and the same pair for the teardown worker. */
+
+#include <pspnet.h>
+#include <pspnet_adhoc.h>
+#include <pspnet_adhocctl.h>
+#include <psputility_netmodules.h>
+#include <pspwlan.h>
+
+#define HLE_SW_GROUP "NKSWITCH"
+#define HLE_SW_PRODUCT "NKOR00000"
+#define HLE_SW_CELL_WORDS 11u
+#define HLE_SW_POLL_LIMIT 1200u
+#define HLE_SW_SETTLE_MS 500u
+#define HLE_SW_ERR_WAIT_MS 1000u
+#define HLE_SW_CREATE_CAP_MS 4000u
+#define HLE_SW_CONNECT_CAP_MS 9000u
+#define HLE_SW_SCAN_CAP_MS 6000u
+#define HLE_SW_LEAVE_CAP_MS 2000u
+#define HLE_SW_MEASURE_WAIT_US 120000000u
+#define HLE_SW_TEARDOWN_WAIT_US 30000000u
+#define HLE_SW_SKIP_SETUP 1u
+#define HLE_SW_SKIP_WATCHDOG 2u
+#define HLE_SW_MEASURE_ROWS 12u
+
+typedef struct HleSwRow {
+    const char *case_id;
+    uint32_t words;
+} HleSwRow;
+
+static const HleSwRow k_hle_sw_rows[] = {
+    {"adhocsw-switch-begin", 2u},
+    {"adhocsw-load", 2u},
+    {"adhocsw-init", 4u},
+    {"adhocsw-handler", 3u},
+    {"adhocsw-create", HLE_SW_CELL_WORDS},
+    {"adhocsw-create-leave", HLE_SW_CELL_WORDS},
+    {"adhocsw-connect", HLE_SW_CELL_WORDS},
+    {"adhocsw-connect-leave", HLE_SW_CELL_WORDS},
+    {"adhocsw-scan", HLE_SW_CELL_WORDS},
+    {"adhocsw-scan-info", 2u},
+    {"adhocsw-connect-empty", HLE_SW_CELL_WORDS},
+    {"adhocsw-connect-empty-leave", HLE_SW_CELL_WORDS},
+    {"adhocsw-term", 6u},
+    {"adhocsw-switch-end", 2u},
+    {"adhocsw-watchdog", 4u},
+};
+#define HLE_SW_ROWS (sizeof(k_hle_sw_rows) / sizeof(k_hle_sw_rows[0]))
+
+static volatile uint32_t s_sw_row;        /* rows written so far, in table order */
+static volatile int s_sw_common_loaded;
+static volatile int s_sw_adhoc_loaded;
+static volatile int s_sw_net_inited;
+static volatile int s_sw_adhoc_inited;
+static volatile int s_sw_ctl_inited;
+static volatile int s_sw_handler_id = -1;
+static volatile uint32_t s_sw_t0;
+static volatile uint32_t s_sw_event_count;
+static volatile uint32_t s_sw_events[2][3];
+static struct productStruct s_sw_product;
+
+/* The next row of the table, with its word count. */
+static void hle_sw_row(const char *status, uint32_t result, const uint32_t *out)
+{
+    const HleSwRow *row = &k_hle_sw_rows[s_sw_row];
+    s_sw_row++;
+    hle_record(row->case_id, status, result, out, row->words);
+}
+
+/* Rows up to (not including) `end` that no worker wrote. */
+static void hle_sw_skip_to(uint32_t end, uint32_t reason)
+{
+    uint32_t zeros[HLE_MAX_WORDS];
+    memset(zeros, 0, sizeof(zeros));
+    for (uint32_t row = s_sw_row; row < end; row++) {
+        hle_sw_row("SKIP", reason, zeros);
+    }
+}
+
+/* Runs on the library's own thread. Stores words only. */
+static void hle_sw_handler(int event, int error, void *arg)
+{
+    (void)arg;
+    const uint32_t n = s_sw_event_count;
+    if (n < 2u) {
+        s_sw_events[n][0] = (uint32_t)event;
+        s_sw_events[n][1] = (uint32_t)error;
+        s_sw_events[n][2] = (sceKernelGetSystemTimeLow() - s_sw_t0) / 1000u;
+    }
+    s_sw_event_count = n + 1u;
+}
+
+/* Before a request: forget the last cell's events and start its clock. */
+static void hle_sw_arm(void)
+{
+    s_sw_event_count = 0u;
+    for (uint32_t i = 0; i < 2u; i++) {
+        s_sw_events[i][0] = s_sw_events[i][1] = s_sw_events[i][2] = HLE_SENTINEL;
+    }
+    s_sw_t0 = sceKernelGetSystemTimeLow();
+}
+
+/* After a request returned `rc`: wait for its events, one vblank at a time, to `cap_ms`
+   (HLE_SW_ERR_WAIT_MS for a non-zero return), or HLE_SW_SETTLE_MS past the first event, and
+   never more than HLE_SW_POLL_LIMIT vblanks; then write the cell's row. */
+static void hle_sw_settle(int rc, uint32_t cap_ms)
+{
+    uint32_t out[HLE_SW_CELL_WORDS];
+    const uint32_t t0 = s_sw_t0;
+    uint32_t limit = rc == 0 ? cap_ms : HLE_SW_ERR_WAIT_MS;
+    uint32_t waited = 0u;
+    int settling = 0;
+    for (uint32_t polls = 0; polls < HLE_SW_POLL_LIMIT && waited < limit; polls++) {
+        (void)sceDisplayWaitVblankStart();
+        waited = (sceKernelGetSystemTimeLow() - t0) / 1000u;
+        if (!settling && s_sw_event_count != 0u) {
+            settling = 1;
+            limit = waited + HLE_SW_SETTLE_MS;
+        }
+    }
+    int state = (int)HLE_SENTINEL;
+    out[0] = (uint32_t)rc;
+    out[1] = waited;
+    out[2] = s_sw_event_count;
+    for (uint32_t i = 0; i < 2u; i++) {
+        out[3u + i * 3u] = s_sw_events[i][0];
+        out[4u + i * 3u] = s_sw_events[i][1];
+        out[5u + i * 3u] = s_sw_events[i][2];
+    }
+    hle_step("adhocsw-cell-state");
+    out[9] = (uint32_t)sceNetAdhocctlGetState(&state);
+    out[10] = (uint32_t)state;
+    hle_sw_row("PASS", (uint32_t)rc, out);
+}
+
+static void hle_sw_switch_row(const char *step)
+{
+    uint32_t w[2];
+    hle_step(step);
+    w[0] = (uint32_t)sceWlanGetSwitchState();
+    w[1] = (uint32_t)sceWlanDevIsPowerOn();
+    hle_sw_row("PASS", w[0], w);
+}
+
+/* The measuring worker: rows 0 to HLE_SW_MEASURE_ROWS - 1. It returns early when a setup
+   call fails; the main thread writes the rows left as SKIP. */
+static int hle_sw_measure_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[4];
+    hle_sw_switch_row("adhocsw-switch-begin");
+
+    w[0] = w[1] = HLE_SENTINEL;
+    hle_step("adhocsw-load-common");
+    w[0] = (uint32_t)sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
+    if ((int)w[0] >= 0) {
+        s_sw_common_loaded = 1;
+        hle_step("adhocsw-load-adhoc");
+        w[1] = (uint32_t)sceUtilityLoadNetModule(PSP_NET_MODULE_ADHOC);
+        if ((int)w[1] >= 0) {
+            s_sw_adhoc_loaded = 1;
+        }
+    }
+    hle_sw_row("PASS", w[0], w);
+    if (!s_sw_adhoc_loaded) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < 4u; i++) {
+        w[i] = HLE_SENTINEL;
+    }
+    memset(&s_sw_product, 0, sizeof(s_sw_product));
+    memcpy(s_sw_product.product, HLE_SW_PRODUCT, sizeof(s_sw_product.product));
+    hle_step("adhocsw-net-init");
+    w[0] = (uint32_t)sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
+    if (w[0] == 0u) {
+        s_sw_net_inited = 1;
+        hle_step("adhocsw-connect-before-init");
+        w[1] = (uint32_t)sceNetAdhocctlConnect("");
+        hle_step("adhocsw-adhoc-init");
+        w[2] = (uint32_t)sceNetAdhocInit();
+        if (w[2] == 0u) {
+            s_sw_adhoc_inited = 1;
+        }
+        hle_step("adhocsw-adhocctl-init");
+        w[3] = (uint32_t)sceNetAdhocctlInit(0x2000, 0x20, &s_sw_product);
+        if (w[3] == 0u) {
+            s_sw_ctl_inited = 1;
+        }
+    }
+    hle_sw_row("PASS", w[3], w);
+    if (!s_sw_ctl_inited) {
+        return 0;
+    }
+
+    int state = (int)HLE_SENTINEL;
+    hle_step("adhocsw-add-handler");
+    w[0] = (uint32_t)sceNetAdhocctlAddHandler(hle_sw_handler, NULL);
+    if ((int)w[0] >= 0) {
+        s_sw_handler_id = (int)w[0];
+    }
+    hle_step("adhocsw-get-state");
+    w[1] = (uint32_t)sceNetAdhocctlGetState(&state);
+    w[2] = (uint32_t)state;
+    hle_sw_row("PASS", w[0], w);
+
+    hle_step("adhocsw-create");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlCreate(HLE_SW_GROUP), HLE_SW_CREATE_CAP_MS);
+    hle_step("adhocsw-create-leave");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlDisconnect(), HLE_SW_LEAVE_CAP_MS);
+    hle_step("adhocsw-connect");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlConnect(HLE_SW_GROUP), HLE_SW_CONNECT_CAP_MS);
+    hle_step("adhocsw-connect-leave");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlDisconnect(), HLE_SW_LEAVE_CAP_MS);
+    hle_step("adhocsw-scan");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlScan(), HLE_SW_SCAN_CAP_MS);
+
+    int size = (int)HLE_SENTINEL;
+    hle_step("adhocsw-scan-info");
+    w[0] = (uint32_t)sceNetAdhocctlGetScanInfo(&size, NULL);
+    w[1] = (uint32_t)size;
+    hle_sw_row("PASS", w[0], w);
+
+    hle_step("adhocsw-connect-empty");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlConnect(""), HLE_SW_CONNECT_CAP_MS);
+    hle_step("adhocsw-connect-empty-leave");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlDisconnect(), HLE_SW_LEAVE_CAP_MS);
+    return 0;
+}
+
+/* The teardown worker: adhocsw-term and adhocsw-switch-end. */
+static int hle_sw_teardown_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[6];
+    for (uint32_t i = 0; i < 6u; i++) {
+        w[i] = HLE_SENTINEL;
+    }
+    if (s_sw_handler_id >= 0) {
+        hle_step("adhocsw-del-handler");
+        w[0] = (uint32_t)sceNetAdhocctlDelHandler(s_sw_handler_id);
+    }
+    if (s_sw_ctl_inited) {
+        hle_step("adhocsw-adhocctl-term");
+        w[1] = (uint32_t)sceNetAdhocctlTerm();
+    }
+    if (s_sw_adhoc_inited) {
+        hle_step("adhocsw-adhoc-term");
+        w[2] = (uint32_t)sceNetAdhocTerm();
+    }
+    if (s_sw_net_inited) {
+        hle_step("adhocsw-net-term");
+        w[3] = (uint32_t)sceNetTerm();
+    }
+    if (s_sw_adhoc_loaded) {
+        hle_step("adhocsw-unload-adhoc");
+        w[4] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
+    }
+    if (s_sw_common_loaded) {
+        hle_step("adhocsw-unload-common");
+        w[5] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+    }
+    hle_sw_row("PASS", w[1], w);
+    hle_sw_switch_row("adhocsw-switch-end");
+    return 0;
+}
+
+/* Runs `entry` on a worker and waits at most `wait_us` for it. words[0] is the wait's return
+   (0 when the worker ended), words[1] the rows written when it ended. A worker still running at the
+   timeout is terminated; whatever call it was in is named by the log's last step marker. */
+static int hle_sw_run_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us,
+                             uint32_t words[2])
+{
+    words[0] = HLE_SENTINEL;
+    const SceUID worker = sceKernelCreateThread(name, entry, 0x20, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        words[0] = (uint32_t)worker;
+        words[1] = s_sw_row;
+        return 0;
+    }
+    int ended = 0;
+    const int started = sceKernelStartThread(worker, 0, NULL);
+    if (started < 0) {
+        words[0] = (uint32_t)started;
+        (void)sceKernelDeleteThread(worker);
+    } else {
+        SceUInt timeout = wait_us;
+        const int waited = sceKernelWaitThreadEnd(worker, &timeout);
+        words[0] = (uint32_t)waited;
+        ended = waited >= 0;
+        if (ended) {
+            (void)sceKernelDeleteThread(worker);
+        } else {
+            (void)sceKernelTerminateDeleteThread(worker);
+        }
+    }
+    words[1] = s_sw_row;
+    return ended;
+}
+
+static int hle_run(void)
+{
+    uint32_t dog[4];
+    const int measured = hle_sw_run_worker("nk_sw_measure", hle_sw_measure_thread,
+                                           HLE_SW_MEASURE_WAIT_US, &dog[0]);
+    hle_sw_skip_to(HLE_SW_MEASURE_ROWS, measured ? HLE_SW_SKIP_SETUP : HLE_SW_SKIP_WATCHDOG);
+    const int torn_down = hle_sw_run_worker("nk_sw_teardown", hle_sw_teardown_thread,
+                                            HLE_SW_TEARDOWN_WAIT_US, &dog[2]);
+    hle_sw_skip_to((uint32_t)HLE_SW_ROWS - 1u, HLE_SW_SKIP_WATCHDOG);
+    hle_sw_row((measured && torn_down) ? "PASS" : "FAIL", dog[0] | dog[2], dog);
+    return measured && torn_down;
+}
+
+#endif /* HLE_CASE_ADHOCCTL_SWITCH */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_SELF_STOP

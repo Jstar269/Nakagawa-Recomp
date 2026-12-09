@@ -8562,6 +8562,62 @@
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; no UMD in the drive; a person at the console for the whole launch; one hle-utility-attended-gamedata launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
     },
     {
+      "id": "PSP-HLE-ADHOCCTL-SWITCH-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 198 for #4084: the ad hoc control library's Init, handler, Create, Connect, Scan, an empty-name Connect and Disconnect, with the WLAN switch in the position the run finds it and recorded in the first and last rows. Never run on a console; no hardware run is cited.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_adhocctl_switch.prx",
+      "apis": [
+        "sceWlanGetSwitchState",
+        "sceWlanDevIsPowerOn",
+        "sceUtilityLoadNetModule",
+        "sceUtilityUnloadNetModule",
+        "sceNetInit",
+        "sceNetTerm",
+        "sceNetAdhocInit",
+        "sceNetAdhocTerm",
+        "sceNetAdhocctlInit",
+        "sceNetAdhocctlTerm",
+        "sceNetAdhocctlAddHandler",
+        "sceNetAdhocctlDelHandler",
+        "sceNetAdhocctlGetState",
+        "sceNetAdhocctlCreate",
+        "sceNetAdhocctlConnect",
+        "sceNetAdhocctlScan",
+        "sceNetAdhocctlDisconnect",
+        "sceNetAdhocctlGetScanInfo"
+      ],
+      "diagnostic_case_ids": [
+        "hle-adhocctl-switch"
+      ],
+      "case_ids": [
+        "adhocsw-switch-begin",
+        "adhocsw-load",
+        "adhocsw-init",
+        "adhocsw-handler",
+        "adhocsw-create",
+        "adhocsw-create-leave",
+        "adhocsw-connect",
+        "adhocsw-connect-leave",
+        "adhocsw-scan",
+        "adhocsw-scan-info",
+        "adhocsw-connect-empty",
+        "adhocsw-connect-empty-leave",
+        "adhocsw-term",
+        "adhocsw-switch-end",
+        "adhocsw-watchdog",
+        "hle-adhocctl-switch-done"
+      ],
+      "invariant": "Raw return words only, no value interpreted: the WLAN switch and power state before and after; the COMMON and ADHOC net module loads; sceNetInit, an empty-name sceNetAdhocctlConnect before any ad hoc Init, sceNetAdhocInit and sceNetAdhocctlInit; AddHandler and GetState; then for Create, Connect, Scan, an empty-name Connect and the Disconnect after each group request, the call's return, the handler events seen within a bounded wait (code, error and time of the first two) and GetState; GetScanInfo's size; and the teardown's returns. Every wait is bounded, the calls run on a worker the main thread ends at a timeout, the teardown runs on a second bounded worker either way, and a row not reached is SKIP (NOT_RUN until measured).",
+      "issues": [
+        4084
+      ],
+      "risk": "low with the WLAN switch off: no dialog, no socket, matching, game mode or access point call can be linked, the console's MAC is never read, and nothing is written outside the host0 log. RADIO with the switch on: Create, Connect and Scan use the ad hoc radio as on any lone console (a group named NKSWITCH, and one with an empty name, each left again by Disconnect); nothing is sent to an access point or any server. Unattended-safe: a call that does not return is ended by the probe's watchdog and named by the log's last step marker; such a boot may need a reset before the next launch",
+      "reset": "one PRX launch per boot; the operator records the launch context (XMB or game) and the WLAN switch position, which the first and last rows also record; a switch-off launch and a switch-on launch are separate boots; after a run whose adhocsw-watchdog row is FAIL, reset the console before any further launch"
+    },
+    {
       "id": "PSP-HLE-IO-SEEK-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",
