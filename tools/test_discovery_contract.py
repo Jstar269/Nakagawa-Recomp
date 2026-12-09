@@ -1025,7 +1025,25 @@ class ContractReportingPinTests(unittest.TestCase):
 
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn("start directory is not a directory", result.stderr)
+                    self.assertIn(str(start_dir), result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_relative_start_dir_is_checked_against_the_repository_root(self) -> None:
+        """A relative --start-dir is resolved under the repository root before the check, not under the cwd."""
+        name = "nk_start_dir_only_in_cwd"
+        self.assertFalse((ROOT / name).exists())
+        with tempfile.TemporaryDirectory() as tmp_str:
+            (Path(tmp_str) / name).mkdir()
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "discovery_contract.py"), "--start-dir", name],
+                cwd=tmp_str,
+                capture_output=True,
+                text=True,
+            )
+
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(str(ROOT / name), result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_an_existing_start_dir_still_runs(self) -> None:
         """The refusal above does not reject a real directory."""
