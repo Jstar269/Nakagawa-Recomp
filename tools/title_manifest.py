@@ -1370,11 +1370,11 @@ def render_lite_3ds_layout(manifest: dict[str, Any], image_size: int) -> str:
     base = manifest["executable"]["base"]
     entry = manifest.get("runtime_bindings", {}).get("fallback_entry", manifest["executable"]["entry"])
     if base != 0 and not LITE_USER_BASE <= base < LITE_USER_END:
-        raise TitleManifestError(f"LITE_TITLE_IMAGE_BASE_UNSUPPORTED: base {base:#010x}")
+        raise TitleManifestError(f"LITE_TITLE_IMAGE_BASE_UNSUPPORTED: base 0x{base:08x}")
     limit = LITE_ZERO_BASE_LIMIT if base == 0 else LITE_USER_END - base
     if not 4 <= image_size <= limit or not base <= entry <= base + image_size - 4 or entry & 3:
         raise TitleManifestError(
-            f"LITE_TITLE_IMAGE_LAYOUT_INVALID: base {base:#010x} entry {entry:#010x} size {image_size}"
+            f"LITE_TITLE_IMAGE_LAYOUT_INVALID: base 0x{base:08x} entry 0x{entry:08x} size {image_size}"
         )
     low_bytes = 0
     if base == 0:
@@ -1386,8 +1386,8 @@ def render_lite_3ds_layout(manifest: dict[str, Any], image_size: int) -> str:
     return "\n".join((
         "/* Generated for one Lite title by tools/title_manifest.py --lite-3ds-layout. */",
         f'#define SR_LITE_TITLE_DISC_ID "{manifest["disc"]["id"]}"',
-        f'#define SR_LITE_TITLE_BASE "{base:#010x}"',
-        f'#define SR_LITE_TITLE_ENTRY "{entry:#010x}"',
+        f'#define SR_LITE_TITLE_BASE "0x{base:08x}"',
+        f'#define SR_LITE_TITLE_ENTRY "0x{entry:08x}"',
         f"#define SR_LITE_TITLE_IMAGE_BYTES {image_size}",
         f"#define SR_LITE_FLAT_IMAGE_BYTES {low_bytes}",
         "",
