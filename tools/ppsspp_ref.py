@@ -52,8 +52,9 @@ also waits for the guest to read each press (docs/DEBUGGING.md); PPSSPP does not
 whose presses only land because of that wait can disagree, and that disagreement is a FAIL,
 not a tolerance.
 
-The driver needs a PPSSPP build whose WebSocket debugger has ``cpu.runUntilTime`` and reports
-its process id in ``version`` (both landed after v1.20.4). With an older build it reports
+The driver needs a PPSSPP build whose WebSocket debugger has ``cpu.runUntilTime``, reports its
+process id in ``version`` and reports the emulated time (``us``) in ``cpu.status``. PPSSPP 2.0
+(tag ``v2.0``) has all three; v1.20.4 has none of them. With a build that lacks one it reports
 NOT_RUN and captures nothing.
 
 PPSSPP's debugger web server reports this machine's local IP address and port to
@@ -908,7 +909,7 @@ def drive(dbg: Debugger, plan: Sequence[Action], pid: int | None, rtc: int, time
     version = str(info.get("version", "?"))
     if "pid" not in info:
         raise NotRun("ppsspp-too-old", f"PPSSPP {version} does not report its process id; the "
-                     "driver needs a build newer than v1.20.4")
+                     "driver needs PPSSPP 2.0 or later")
     try:
         reported_pid = int(info["pid"])
     except (TypeError, ValueError):
@@ -931,7 +932,8 @@ def drive(dbg: Debugger, plan: Sequence[Action], pid: int | None, rtc: int, time
         raise CaptureFailed(f"PPSSPP refused to pin the clock ({exc})") from None
     status = dbg.request("cpu.status")
     if "us" not in status:
-        raise NotRun("ppsspp-too-old", f"PPSSPP {version} reports no emulated time in cpu.status")
+        raise NotRun("ppsspp-too-old", f"PPSSPP {version} reports no emulated time in cpu.status; "
+                     "the driver needs PPSSPP 2.0 or later")
     base_us = int(status["us"])
     result = DriveResult(version, base_us)
     current_us = base_us
@@ -949,7 +951,8 @@ def drive(dbg: Debugger, plan: Sequence[Action], pid: int | None, rtc: int, time
                 dbg.request("cpu.runUntilTime", us=target)
             except DebuggerError as exc:
                 if _unknown_event(exc):
-                    raise NotRun("ppsspp-too-old", f"PPSSPP {version} has no cpu.runUntilTime") from None
+                    raise NotRun("ppsspp-too-old", f"PPSSPP {version} has no cpu.runUntilTime; "
+                                                   "the driver needs PPSSPP 2.0 or later") from None
                 raise CaptureFailed(f"cpu.runUntilTime {target} refused ({exc})") from None
             dbg.wait_event("cpu.stepping", left())
             reached = int(dbg.request("cpu.status").get("us", -1))

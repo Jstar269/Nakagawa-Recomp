@@ -220,7 +220,8 @@ proposals. Each claim covers only the exact fixture named:
   measured, rasterization not): what the PSP GE rasterizes for a vertex whose clip position, projected
   screen position or lit colour channel is NaN or infinite is **NOT_MEASURED**.
   No public PSP documentation states a result, and PPSSPP's software GE was not
-  usable as an oracle for the cell either (its screen acceptance and its
+  usable as an oracle for the cell either (as read before PPSSPP 2.0, whose software renderer is almost bit-exact with
+  the PSP's GPU and was not read again for this cell; its screen acceptance and its
   bounding-box minimum/maximum both compare false against NaN, so no culling
   verdict is implied by its source either). Both rasterizer paths therefore
   fail closed: `src/rt/ge.c` drops the primitive and counts it (`GESTAT+ ...
@@ -5350,8 +5351,9 @@ compare to learn *that* something diverged; single-step to learn *where*.
 
 ### Loop A — VFPU differential fuzz (highest value)
 
-VFPU is under-documented, `assets/vfpu/` tables are PPSSPP-derived, and PPSSPP approximates parts
-of it. Generate random (opcode, prefix, register state) → execute on hardware → compare against
+VFPU is under-documented, `assets/vfpu/` tables are PPSSPP-derived, and before PPSSPP 2.0 PPSSPP approximated
+parts of it (as of PPSSPP 2.0, its release notes say its VFPU dot products and special functions such as sin, cos and exp are
+bit-exact with the PSP on all CPU backends). Generate random (opcode, prefix, register state) → execute on hardware → compare against
 `sr_vfpu_interp` → minimize → regression test. Fully mechanical, no game content, serves #36.
 Target prefixes, NaN propagation, rounding modes, `vrot`, divide-by-zero, denormals.
 Bulk fuzz is still unbuilt; the measured Group-A/Group-B fixture cells indexed
@@ -5386,7 +5388,8 @@ Adrenaline and ARK-4 do not reimplement the PSP kernel — they modify PspEmu to
 | --- | --- | --- |
 | PSP | real silicon | real Sony firmware |
 | Vita ePSP | emulated on ARM | **real Sony firmware** |
-| PPSSPP | reimplemented | reimplemented |
+| PPSSPP (as of 2.0, with no firmware installed) | reimplemented | reimplemented |
+| PPSSPP 2.0 with a firmware its user installs | reimplemented | reimplemented, plus the firmware's own code for some libraries (sceFont, sceMpeg, sceMp4 and others) and the XMB |
 | This project | reimplemented | reimplemented |
 
 That split makes the disagreement pattern diagnostic:

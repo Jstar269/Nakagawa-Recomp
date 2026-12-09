@@ -1744,7 +1744,14 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     entries the pixels name; libpng cuts such a palette to the entries the depth can index and drops that `tRNS`
     whole, so the same image is opaque there.
   - *The skip-last-DXT1 options* (`skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`) are applied as
-    PPSSPP applies them, so they are not a difference.
+    PPSSPP applied them at `3bc60270`, so for a value that the texture can hold they are not a difference. PPSSPP 2.0
+    also clamps each option to the texture's block count and skips only when the skip is smaller than the hashed size;
+    this reader does not (#4137).
+  - *Hash ranges at address 0.* As of PPSSPP 2.0, with `ignoreAddress`, a `[hashranges]` line whose address is 0
+    applies to every texture of its size that has no range of its own, and a range whose source is over 1024 texels
+    on a side is ignored. This reader looks a range up by the texture's own address only and reads the ranges as
+    `3bc60270` did, so a pack that relies on either rule hashes differently here (#4137). The quick hash, the XXH32 and
+    XXH64 hashes, the palette hash and the file names are the same in PPSSPP 2.0 as at `3bc60270`.
 - **How it draws.** The image is stored as the entry's scaled copy: an image `factor` times the guest texture,
   sampled on its own texel lattice (section 10.10, "Sampling"). It is finished work, so no worker is involved, and
   it is normally stored in the draw that finds it. Storing goes through the collect step scaled copies use, which

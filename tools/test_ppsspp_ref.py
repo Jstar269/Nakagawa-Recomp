@@ -349,6 +349,8 @@ class TestDrive(unittest.TestCase):
             with self.assertRaises(pr.NotRun) as cm:
                 self.drive(fake)
             self.assertEqual(cm.exception.reason, "ppsspp-too-old")
+            # The refusal names the floor: PPSSPP 2.0 has all three debugger features the driver needs.
+            self.assertIn("PPSSPP 2.0 or later", cm.exception.detail)
 
     def test_another_process_on_the_port_fails(self):
         with self.assertRaisesRegex(pr.CaptureFailed, "not the PPSSPP the driver started"):

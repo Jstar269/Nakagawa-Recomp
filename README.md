@@ -168,7 +168,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 | :--- | :--- | :--- | :--- |
 | **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
-| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs. | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. |
+| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
 
 [Why Nakagawa, when PPSSPP exists?](#why-nakagawa-when-ppsspp-exists) says when each one is the better choice.
 

@@ -313,10 +313,13 @@ References and diff images are game pixels: the tool refuses an output folder in
   summary. Any `FAIL` exits 1, and `NO_REFERENCE` or `NOT_RUN` exits 3: neither is a pass. Every scene
   that differs gets `<scene>.diff.png` in `<out>/diff`: the capture dimmed to a third, with every
   pixel over the threshold in magenta.
-- **What PPSSPP must have.** `capture` needs a PPSSPP whose debugger has `cpu.runUntilTime` and
-  reports its process id in `version`. Both arrived after v1.20.4. With an older build the result
-  is `NOT_RUN ppsspp-too-old` and nothing is stored. A missing PPSSPP or disc is
-  `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`.
+- **What PPSSPP must have.** `capture` needs a PPSSPP whose debugger has `cpu.runUntilTime`, reports
+  its process id in `version` and reports the emulated time (`us`) in `cpu.status`. PPSSPP 2.0 (tag
+  `v2.0`) has all three and v1.20.4 has none of them, so the driver needs PPSSPP 2.0 or later. With a
+  build that lacks one the result is `NOT_RUN ppsspp-too-old` and nothing is stored. A missing PPSSPP
+  or disc is `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`. No capture has been run against 2.0 yet: what
+  was checked is that a 2.0 build answers `version` with its process id, reports `us` in `cpu.status`
+  and knows `cpu.runUntilTime`, and that its source has the other requests the driver sends.
 - **Network.** The driver itself (not PPSSPP) connects only to `127.0.0.1`. PPSSPP's debugger web
   server reports this machine's local IP address and port to `report.ppsspp.org` while it runs, for
   its remote-disc discovery. While a capture runs, PPSSPP's debugger also listens on every network

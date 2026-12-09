@@ -331,8 +331,11 @@ default 10000).
 
 - **Ad hoc multiplayer through a relay.** Most PSP multiplayer is local wireless ad hoc play. Nakagawa carries it
   through an ad hoc relay server, the way PPSSPP does. Nakagawa speaks the protocol of
-  [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at commit `02abf18f`, the version PPSSPP pins, so
-  Nakagawa players can play with PPSSPP players, and with PSPs running the aemu plugin, on the same servers.
+  [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at commit `02abf18f`, the version PPSSPP pinned at
+  revision `3bc60270`, so Nakagawa players can play with PPSSPP players, and with PSPs running the aemu plugin, on the
+  same servers. PPSSPP 2.0 pins aemu_postoffice at `5605688f`, two commits later (one picks ENet's address form by
+  `ENET_IPV4_ONLY` instead of `__PSP__`), and 2.0 added a UDP (ENet) mode for the relay; Nakagawa speaks the plain-TCP
+  mode only.
 - **Servers.** The player ships five servers: `socom.cc` (PPSSPP's default, selected at first) and the four
   ArenaAnywhere relays `relay.arenaanywhere.site` (Europe), `relay-usa.arenaanywhere.site` (US),
   `relay-sa.arenaanywhere.site` (South Africa) and `relay-asia.arenaanywhere.site` (Singapore), the hosts the
