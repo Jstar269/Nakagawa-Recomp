@@ -1330,6 +1330,11 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         leave = _c_function_body(gui, "gui_pause_leave")
         self.assert_has(leave, r"s_pause_open = 0;\s*sdl3vk_set_play_paused\(0\);",
                         "closing the pause menu no longer keeps the display awake")
+        # The exit guard lets an open menu through, and nothing else returns before the setter.
+        self.assert_has(leave, r"\A\s*#ifdef SR_SDL3VK\s+if \(!s_sdl3 \|\| !s_pause_open\) return;",
+                        "closing an open pause menu no longer reaches the play-paused setter")
+        self.assertEqual(leave[:leave.index("sdl3vk_set_play_paused(0);")].count("return"), 1,
+                         "closing the pause menu can return before the play-paused setter")
         callers = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "src").rglob("*.c")
                          if path.name != "sdl3vk.c" and
                          "sdl3vk_set_play_paused(" in _c_code(path.relative_to(ROOT).as_posix()))
