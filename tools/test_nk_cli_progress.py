@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
 import nk_cli  # noqa: E402
+import nk_doctor_checks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "tools" / "nk_cli.py"
@@ -561,40 +562,102 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(events[-1]["status"], "FAIL")
             self.assertIn("stage", events[-1])
 
-    def test_a_linux_build_without_the_development_files_is_refused_by_name(self) -> None:
-        """#4053: the refusal comes before the library is read, as a preflight failure the
-        player shows as "Build not started", and names each missing piece and its package."""
+    def test_missing_linux_libraries_do_not_hide_what_is_wrong_with_the_game(self) -> None:
+        """#4053: a refusal about the game itself comes first. On a Linux PC with no SDL3,
+        an encrypted executable is still reported as the encrypted boundary, which the user
+        has to clear before any build can run; the library check never answers for it."""
+        from test_iso_parity import build_psp_container, create_test_iso_with_executables
+
         with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
-            progress = Path(tmpdir) / "progress.jsonl"
-            args = argparse.Namespace(disc_id="TEST99999", user_data_root=Path(tmpdir) / "data",
+            user_root = Path(tmpdir)
+            iso_path = user_root / "encrypted.iso"
+            create_test_iso_with_executables(iso_path, build_psp_container(), disc_id="ULUS99998")
+            (user_root / "library.json").write_text(json.dumps({
+                "schema_version": 1,
+                "games": [{
+                    "disc_id": "ULUS99998",
+                    "title_id": "experimental-ulus99998",
+                    "iso_path": str(iso_path),
+                    "selected_executable": "EBOOT.BIN",
+                    "is_experimental": True,
+                }],
+            }), encoding="utf-8")
+            progress = user_root / "progress.jsonl"
+            args = argparse.Namespace(disc_id="ULUS99998", user_data_root=user_root,
                                       progress_json=str(progress), log_file=None)
-            stderr = io.StringIO()
+            no_sdl3 = nk_doctor_checks.Sdl3ProviderError("SDL3 dependency is missing.")
             with patch.object(nk_cli, "_linux_host", return_value=True), \
-                    patch.object(nk_cli, "_linux_sdl3_gap", return_value="SDL3 dependency is missing."), \
-                    patch.object(nk_cli, "_linux_vulkan_gaps", return_value=(False, True)), \
-                    patch.object(nk_cli, "_load_library_entry",
-                                 side_effect=AssertionError("refused before the library is read")), \
-                    contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                    patch.object(nk_doctor_checks, "discover_sdl3_provider", side_effect=no_sdl3), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 status = nk_cli.cmd_build_package(args)
-            self.assertNotEqual(status, 0)
+            self.assertEqual(status, 1)
             events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([(event["stage"], event["status"]) for event in events],
                              [("preflight", "START"), ("preflight", "FAIL")])
-            message = events[-1]["message"]
-            self.assertTrue(message.startswith("BUILD_LIBRARIES_MISSING: "), message)
-            for words in ("SDL3's development files", "Vulkan's headers (vulkan/vulkan.h)",
-                          "libvulkan-dev", "libsdl3-dev", "Ubuntu 24.04 has none",
-                          "docs/LINUX_DEVELOPMENT.md"):
-                self.assertIn(words, message)
-            self.assertNotIn("loader library", message)
-            # The player's card keeps 400 characters of the reason after the code.
-            self.assertLessEqual(len(message) - len("BUILD_LIBRARIES_MISSING: "), 400)
+            self.assertIn("ENCRYPTED_EXECUTABLE", events[-1]["message"])
+            self.assertNotIn("BUILD_LIBRARIES_MISSING", progress.read_text(encoding="utf-8"))
+
+    def _planner_library_check(self, argv_extra: list[str], *, linux: bool = True):
+        """Run the package planner on a synthetic title with the library probes replaced.
+
+        Returns (exit status, stderr, whether the probes were asked, whether the planner went
+        on past the check). The planner stops at its first step after the check.
+        """
+        import title_codegen_plan
+        from test_iso_parity import build_plain_mips_elf
+
+        refusal = nk_doctor_checks.linux_build_library_gaps(
+            {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True))
+        assert refusal is not None
+        went_on = title_codegen_plan.PackageRouteError("PACKAGE_INVALID_GAME_NAME", "the planner went on")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
+            elf = Path(tmpdir) / "game.elf"
+            elf.write_bytes(build_plain_mips_elf())
+            output = Path(tmpdir) / "package"
+            stderr = io.StringIO()
+            with patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
+                    patch.object(nk_doctor_checks, "linux_build_library_gaps",
+                                 return_value=refusal) as probes, \
+                    patch.object(title_codegen_plan, "_package_game_name", side_effect=went_on) as later, \
+                    patch.object(title_codegen_plan.subprocess, "run",
+                                 side_effect=AssertionError("Make ran")), \
+                    contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                status = title_codegen_plan.main([
+                    str(ROOT / "assets" / "titles" / "synthetic-title2.json"), "--package",
+                    "--game-elf", str(elf), "--output-dir", str(output), *argv_extra,
+                ])
+            self.assertFalse(output.exists())
+        return status, stderr.getvalue(), probes.called, later.called, refusal
+
+    def test_the_planner_refuses_a_linux_build_without_the_development_files_by_name(self) -> None:
+        """#4053: asked to, the planner checks before it writes, generates or compiles, and
+        prints the refusal the build shows: each missing piece and what provides it."""
+        status, stderr, asked, went_on, refusal = self._planner_library_check(
+            ["--check-build-libraries"])
+        self.assertEqual(status, 2)
+        self.assertTrue(asked, "the planner did not check the libraries")
+        self.assertFalse(went_on, "the planner went on after the refusal")
+        self.assertEqual(stderr, refusal + "\n")
+        self.assertTrue(refusal.startswith("BUILD_LIBRARIES_MISSING: "), refusal)
+        for words in ("SDL3's development files", "Vulkan's headers (vulkan/vulkan.h)",
+                      "libvulkan-dev", "libsdl3-dev", "Ubuntu 24.04 has none",
+                      "docs/LINUX_DEVELOPMENT.md"):
+            self.assertIn(words, refusal)
+        self.assertNotIn("loader library", refusal)
+        # The player's card keeps 400 characters of the reason after the code.
+        self.assertLessEqual(len(refusal) - len("BUILD_LIBRARIES_MISSING: "), 400)
+        # The same request for the generated-code stage, the first planner run of a bring-up.
+        status, stderr, asked, went_on, _ = self._planner_library_check(
+            ["--check-build-libraries", "--aot-stage"])
+        self.assertEqual((status, asked, went_on), (2, True, False))
+        self.assertEqual(stderr, refusal + "\n")
 
     def test_the_linux_library_check_names_only_what_is_missing(self) -> None:
         def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
             """The refusal, or an empty string when the build may go on."""
-            refusal = nk_cli.linux_build_library_gaps({}, sdl3_gap=lambda: sdl3,
-                                                      vulkan_gaps=lambda _environ: vulkan)
+            refusal = nk_doctor_checks.linux_build_library_gaps(
+                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan)
             self.assertIsInstance(refusal, (str, type(None)))
             return str(refusal) if refusal is not None else ""
 
@@ -611,20 +674,24 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertLessEqual(len(everything) - len("BUILD_LIBRARIES_MISSING: "), 400)
 
     def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
+        import title_codegen_plan
+
+        # Not asked: the planner goes on without the probes.
+        status, stderr, asked, went_on, _ = self._planner_library_check([])
+        self.assertEqual((status, asked, went_on), (2, False, True), stderr)
+        self.assertNotIn("BUILD_LIBRARIES_MISSING", stderr)
+        # Asked on another host, or for an Android export, which bring their own SDL3 and Vulkan.
+        status, stderr, asked, went_on, _ = self._planner_library_check(
+            ["--check-build-libraries"], linux=False)
+        self.assertEqual((status, asked, went_on), (2, False, True), stderr)
         refuse = AssertionError("the Linux library check ran")
-        for linux, target in ((False, None), (True, "android")):
-            with self.subTest(linux=linux, target=target), \
-                    tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
-                args = argparse.Namespace(disc_id="TEST99999", user_data_root=Path(tmpdir) / "data",
-                                          progress_json=str(Path(tmpdir) / "p.jsonl"), log_file=None,
-                                          target=target)
-                with patch.object(nk_cli, "_linux_host", return_value=linux), \
-                        patch.object(nk_cli, "linux_build_library_gaps", side_effect=refuse), \
-                        contextlib.redirect_stderr(io.StringIO()), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    self.assertNotEqual(nk_cli.cmd_build_package(args), 0)
-                events = (Path(tmpdir) / "p.jsonl").read_text(encoding="utf-8")
-                self.assertNotIn("BUILD_LIBRARIES_MISSING", events)
+        with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                patch.object(nk_doctor_checks, "linux_build_library_gaps", side_effect=refuse):
+            title_codegen_plan._refuse_missing_build_libraries("android")
+        # The request belongs to a package build.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            title_codegen_plan.main([str(ROOT / "assets" / "titles" / "synthetic-title2.json"),
+                                     "--check-build-libraries"])
 
     def _linux_install(self, tmp: Path) -> Path:
         """An unpacked release: bin/ with the SDL3 library and headers, and source/ beside it."""
@@ -661,7 +728,6 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in (sdk / "include" / "SDL3").iterdir()),
                              ["SDL.h", "SDL_vulkan.h"])
             # The project's own discovery accepts the folder as an explicit SDL3.
-            import nk_doctor_checks
             provider = nk_doctor_checks.discover_sdl3_provider(explicit=sdk)
             self.assertEqual(provider.import_lib, (sdk / "lib" / "libSDL3.so").resolve())
             # A stopped copy (no completion mark) is made again.
@@ -736,19 +802,19 @@ class NkCliProgressTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, f"{library}\n", "")
 
             environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk"}
-            with patch.object(nk_cli.shutil, "which", return_value="/tools/gcc"), \
-                    patch.object(nk_cli.subprocess, "run", side_effect=run):
-                self.assertEqual(nk_cli._linux_vulkan_gaps(environ), (False, True))
+            with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/gcc"), \
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=run):
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (False, True))
             self.assertIn("-I/sdk/include", calls[0])
             self.assertEqual(calls[1], ["/tools/gcc", "-L/sdk/lib", "-print-file-name=libvulkan.so"])
             # The compiler echoes the bare name when no folder holds the library.
-            with patch.object(nk_cli.shutil, "which", return_value="/tools/gcc"), \
-                    patch.object(nk_cli.subprocess, "run", return_value=subprocess.CompletedProcess(
-                        [], 0, "libvulkan.so\n", "")):
-                self.assertEqual(nk_cli._linux_vulkan_gaps({}), (True, False))
+            with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/gcc"), \
+                    patch.object(nk_doctor_checks.subprocess, "run",
+                                 return_value=subprocess.CompletedProcess([], 0, "libvulkan.so\n", "")):
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps({}), (True, False))
             # No compiler: nothing to ask, and the player names the compiler first.
-            with patch.object(nk_cli.shutil, "which", return_value=None):
-                self.assertEqual(nk_cli._linux_vulkan_gaps({}), (True, True))
+            with patch.object(nk_doctor_checks.shutil, "which", return_value=None):
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps({}), (True, True))
 
     def test_progress_json_to_file(self) -> None:
         """Verify --progress-json <file> writes JSON lines to a file."""

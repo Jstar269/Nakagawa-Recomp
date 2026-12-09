@@ -1225,6 +1225,12 @@
         "player"
       ]
     },
+    "BUILD_LIBRARIES_MISSING": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
     "BUILD_TOOLCHAIN_MISSING": {
       "stage": "host",
       "in": [

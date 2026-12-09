@@ -280,6 +280,7 @@ The **Where** column of each table names the places a code can appear:
 
 | Code | Where | Meaning |
 | --- | --- | --- |
+| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it; nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |

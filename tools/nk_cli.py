@@ -2038,39 +2038,32 @@ def _linux_host() -> bool:
 def _linux_sdl3_gap() -> str | None:
     """Why SDL3's development files cannot be used here, or None when they can."""
     import nk_doctor_checks
-    try:
-        nk_doctor_checks.discover_sdl3_provider()
-    except nk_doctor_checks.Sdl3ProviderError as exc:
-        return str(exc)
-    return None
+    gap: str | None = nk_doctor_checks.linux_sdl3_gap()
+    return gap
 
 
-def _linux_vulkan_gaps(environ: Mapping[str, str]) -> tuple[bool, bool]:
-    """(header found, link library found), asked of the compiler the build will run.
+# A Linux package build for this PC asks the planner to check the system's SDL3 and Vulkan
+# development files before it generates or compiles anything (#4053). The check is the
+# planner's, not this module's: it runs in the environment Make will run in, after every
+# refusal about the game itself (an encrypted executable, a changed disc image), and never
+# for a build that reuses a finished package and compiles nothing.
+_PLANNER_LIBRARY_CHECK_FLAG = "--check-build-libraries"
+_BUILD_LIBRARIES_MISSING_PREFIX = "BUILD_LIBRARIES_MISSING: "
 
-    The Makefile compiles with `#include <vulkan/vulkan.h>` and links `-lvulkan`, with the
-    folders of VULKAN_SDK when that is set. With no compiler there is nothing to ask and both
-    are reported found: the player names a missing compiler first.
+
+def _report_planner_library_refusal(planner_stderr: str, reporter: Any) -> None:
+    """Report the planner's BUILD_LIBRARIES_MISSING stop as the build's refusal (#4053).
+
+    The planner stops on it before anything is generated or compiled, so the build did not
+    start: it is a preflight failure, which the player shows as "Build not started" with
+    the reason. For any other planner failure this returns, and the caller reports a failed
+    compile.
     """
-    compiler = shutil.which(environ.get("CC") or "gcc", path=environ.get("PATH"))
-    if compiler is None:
-        return True, True
-    sdk = (environ.get("VULKAN_SDK") or "").strip()
-    include = [f"-I{sdk}/include"] if sdk else []
-    library = [f"-L{sdk}/lib"] if sdk else []
-    try:
-        header = subprocess.run(
-            [compiler, "-E", "-x", "c", *include, "-"], input="#include <vulkan/vulkan.h>\n",
-            capture_output=True, text=True, check=False, timeout=30,
-        ).returncode == 0
-        found = subprocess.run(
-            [compiler, *library, "-print-file-name=libvulkan.so"],
-            capture_output=True, text=True, check=False, timeout=30,
-        ).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return True, True
-    # The compiler prints the bare name back when no search folder holds the file.
-    return header, os.path.isabs(found) and Path(found).is_file()
+    for line in planner_stderr.splitlines():
+        if line.startswith(_BUILD_LIBRARIES_MISSING_PREFIX):
+            reporter.report("preflight", "FAIL", line.strip())
+            reporter.close()
+            raise PackageBuildError(line.strip())
 
 
 # The SDL3 an unpacked Linux release carries beside its player (#4053): bin/libSDL3.so.0 and
@@ -2166,41 +2159,6 @@ def _stage_linux_bundled_sdl3(package_dir: Path, environ: Mapping[str, str]) -> 
         )
     shutil.copyfile(source, target)
     target.chmod(0o755)
-
-
-def linux_build_library_gaps(
-    environ: Mapping[str, str], *,
-    sdl3_gap=None, vulkan_gaps=None,
-) -> str | None:
-    """The refusal for a Linux package build whose development files are missing (#4053).
-
-    A game is compiled against SDL3's and Vulkan's headers and linked with both libraries.
-    Without them the build used to run for minutes and stop in the compiler with no name
-    the player could show. The message names each missing piece and what provides it.
-    """
-    sdl3_missing = (sdl3_gap or _linux_sdl3_gap)()
-    header, library = (vulkan_gaps or _linux_vulkan_gaps)(environ)
-    missing: list[str] = []
-    fixes: list[str] = []
-    if sdl3_missing:
-        missing.append("SDL3's development files (its headers and libSDL3.so)")
-        fixes.append(
-            "For SDL3, install libsdl3-dev where your distribution has it; Ubuntu 24.04 has "
-            "none: build SDL3 as docs/LINUX_DEVELOPMENT.md shows."
-        )
-    if not header or not library:
-        missing.append("Vulkan's " + (
-            "headers and loader library" if not header and not library
-            else "headers (vulkan/vulkan.h)" if not header else "loader library (libvulkan.so)"
-        ))
-        fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
-                     "on Fedora).")
-    if not missing:
-        return None
-    return (
-        "BUILD_LIBRARIES_MISSING: building a game needs " + " and ".join(missing) +
-        ", which this system does not have. " + " ".join(fixes)
-    )
 
 
 def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
@@ -3710,11 +3668,6 @@ def _package_preflight(st):
         st.reporter,
     )
     reporter.report("preflight", "START", f"Checking {disc_id} in your library")
-    if _linux_host() and _package_target(args) == "host":
-        # Before anything slow: the compiler would stop on the first missing header minutes in.
-        refusal = linux_build_library_gaps(os.environ)
-        if refusal:
-            raise PackageBuildError(refusal)
     user_root = _user_data_root(args.user_data_root)
     entry = _load_library_entry(user_root, disc_id, getattr(args, "iso_path", None))
     iso_path = Path(entry["iso_path"]).expanduser()
@@ -4242,6 +4195,8 @@ def _package_codegen(st):
         package_target = getattr(args, "target", None)
         if package_target is not None:
             planner.extend(("--target", package_target))
+        if _linux_host() and _package_target(args) == "host":
+            planner.append(_PLANNER_LIBRARY_CHECK_FLAG)
         if module_dir is not None:
             planner.extend(("--module-dir", str(module_dir)))
         if cached_header is not None:
@@ -4309,6 +4264,7 @@ def _package_codegen(st):
         if staged.returncode != 0:
             if stage_observer is not None:
                 stage_observer("codegen", "FAIL", stage_ms)
+            _report_planner_library_refusal(staged.stderr or "", reporter)
             reporter.report(
                 "compile", "FAIL",
                 _package_build_failure_message(
@@ -4400,6 +4356,7 @@ def _package_compile(st):
             reporter.log(completed.stderr)
             if not reporter.is_json_stdout:
                 sys.stderr.write(completed.stderr)
+        _report_planner_library_refusal(completed.stderr or "", reporter)
         if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
             completed.stderr + completed.stdout
         ):

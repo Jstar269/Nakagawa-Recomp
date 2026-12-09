@@ -2223,6 +2223,29 @@ def _build_report_text(report: dict[str, Any]) -> str:
 PACKAGE_TARGETS = ("host", "android")
 
 
+def _linux_host() -> bool:
+    """True when this build runs on Linux (a test seam)."""
+    return sys.platform.startswith("linux")
+
+
+def _refuse_missing_build_libraries(target: str) -> None:
+    """Stop a Linux package build for this PC that lacks SDL3 or Vulkan development files.
+
+    A game is compiled against both sets of headers and linked with both libraries, so
+    without them Make would generate code for minutes and then stop in the compiler. This
+    asks first, in the environment Make is about to run in, and names what is missing
+    (#4053). A Windows build and an Android export find their own SDL3 and Vulkan and are
+    not asked.
+    """
+    if target != "host" or not _linux_host():
+        return
+    import nk_doctor_checks
+
+    refusal = nk_doctor_checks.linux_build_library_gaps(os.environ)
+    if refusal:
+        raise PackageRouteError("BUILD_LIBRARIES_MISSING", refusal.partition(": ")[2])
+
+
 def default_package_target() -> str:
     """``android`` when this interpreter runs on Android (CPython reports
     ``sys.platform == "android"`` there), otherwise ``host``."""
@@ -2269,6 +2292,7 @@ def build_package(
     enhancement_data_root: Path | None = None,
     target: str = "host",
     code_hook_package_path: Path | None = None,
+    check_build_libraries: bool = False,
 ) -> dict[str, Any]:
     """Run the canonical two-phase Make build and emit package/report JSON.
 
@@ -2331,6 +2355,10 @@ def build_package(
             "PACKAGE_REUSE_INVALID",
             "a generated-code stage and a reusable package are alternative AOT sources",
         )
+    if check_build_libraries:
+        # After the checks of the request itself, before anything is written, staged,
+        # analysed or handed to Make.
+        _refuse_missing_build_libraries(target)
     selected_name = _package_game_name(normalized, game_name)
     # The output directory is written by the Make recipes, so it must itself be
     # Make-safe. Inputs are staged into it when their own paths are not.
@@ -2966,6 +2994,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--aot-stage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-aot-stage", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
+        "--check-build-libraries", action="store_true",
+        help="on Linux, for a host package: stop with BUILD_LIBRARIES_MISSING before anything "
+             "is generated or compiled when SDL3's or Vulkan's development files are missing",
+    )
+    parser.add_argument(
         "--enhancement-package",
         type=Path,
         default=None,
@@ -3043,6 +3076,7 @@ def main(argv: list[str] | None = None) -> int:
                 enhancement_data_root=args.enhancement_data_root,
                 code_hook_package_path=args.code_hook_package,
                 target=args.target or default_package_target(),
+                check_build_libraries=args.check_build_libraries,
             )
             return 0
         if (args.output_dir is not None or args.make_command is not None or args.public_safe
@@ -3050,6 +3084,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--output-dir, --make-command, --target and --public-safe require --package")
         if args.aot_stage or args.reuse_aot_stage is not None:
             parser.error("--aot-stage and --reuse-aot-stage require --package")
+        if args.check_build_libraries:
+            parser.error("--check-build-libraries requires --package")
         if args.print_protected_digest:
             print(compute_protected_digest(manifest))
             return 0

@@ -17,7 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Mapping
 import time
 import uuid
 
@@ -1238,6 +1238,83 @@ def discover_sdl3_provider(
 
     raise Sdl3ProviderError(
         "SDL3 dependency is missing. Install with: sudo apt install libsdl3-dev (or distribution equivalent)."
+    )
+
+
+def linux_sdl3_gap() -> str | None:
+    """Why SDL3's development files cannot be used here, or None when they can."""
+    try:
+        discover_sdl3_provider()
+    except Sdl3ProviderError as exc:
+        return str(exc)
+    return None
+
+
+def linux_vulkan_gaps(environ: Mapping[str, str]) -> tuple[bool, bool]:
+    """(header found, link library found), asked of the compiler the build will run.
+
+    The Makefile compiles with `#include <vulkan/vulkan.h>` and links `-lvulkan`, with the
+    folders of VULKAN_SDK when that is set. With no compiler there is nothing to ask and both
+    are reported found: the player names a missing compiler first.
+    """
+    compiler = shutil.which(environ.get("CC") or "gcc", path=environ.get("PATH"))
+    if compiler is None:
+        return True, True
+    sdk = (environ.get("VULKAN_SDK") or "").strip()
+    include = [f"-I{sdk}/include"] if sdk else []
+    library = [f"-L{sdk}/lib"] if sdk else []
+    try:
+        header = subprocess.run(
+            [compiler, "-E", "-x", "c", *include, "-"], input="#include <vulkan/vulkan.h>\n",
+            capture_output=True, text=True, check=False, timeout=30,
+        ).returncode == 0
+        found = subprocess.run(
+            [compiler, *library, "-print-file-name=libvulkan.so"],
+            capture_output=True, text=True, check=False, timeout=30,
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return True, True
+    # The compiler prints the bare name back when no search folder holds the file.
+    return header, os.path.isabs(found) and Path(found).is_file()
+
+
+def linux_build_library_gaps(
+    environ: Mapping[str, str], *,
+    sdl3_gap: Callable[[], str | None] | None = None,
+    vulkan_gaps: Callable[[Mapping[str, str]], tuple[bool, bool]] | None = None,
+) -> str | None:
+    """The refusal for a Linux package build whose development files are missing (#4053).
+
+    A game is compiled against SDL3's and Vulkan's headers and linked with both libraries.
+    Without them the build used to run for minutes and stop in the compiler with no name
+    the player could show. The message names each missing piece and what provides it.
+
+    The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
+    its first act, in the environment Make will run in, so a build whose inputs are refused
+    for a reason of their own, or that reuses a finished package, is never asked.
+    """
+    sdl3_missing = (sdl3_gap or linux_sdl3_gap)()
+    header, library = (vulkan_gaps or linux_vulkan_gaps)(environ)
+    missing: list[str] = []
+    fixes: list[str] = []
+    if sdl3_missing:
+        missing.append("SDL3's development files (its headers and libSDL3.so)")
+        fixes.append(
+            "For SDL3, install libsdl3-dev where your distribution has it; Ubuntu 24.04 has "
+            "none: build SDL3 as docs/LINUX_DEVELOPMENT.md shows."
+        )
+    if not header or not library:
+        missing.append("Vulkan's " + (
+            "headers and loader library" if not header and not library
+            else "headers (vulkan/vulkan.h)" if not header else "loader library (libvulkan.so)"
+        ))
+        fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
+                     "on Fedora).")
+    if not missing:
+        return None
+    return (
+        "BUILD_LIBRARIES_MISSING: building a game needs " + " and ".join(missing) +
+        ", which this system does not have. " + " ".join(fixes)
     )
 
 
