@@ -682,6 +682,67 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 "tools.test_by_import": frozenset({selftests}),
             })
 
+    def test_tree_readers_in_each_loop_alias_and_method_shape_are_found(self) -> None:
+        """Six shapes the drift guard missed (#3934): a loop over a module constant, ``enumerate``, a
+        comprehension over a written tuple, an alias of a folder, an alias of its ``glob`` method, and
+        ``glob`` passed to ``map`` without a call.  Each module lists the folders it reads, and the guard
+        reports each one that no TREE_READER_TESTS key selects."""
+        header = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            RT = ROOT / "src" / "rt"
+            CORE = ROOT / "src" / "core"
+            """
+        shapes = {
+            "test_loop_constant": """\
+                FOLDERS = (RT, CORE)
+
+                def files():
+                    for directory in FOLDERS:
+                        yield from directory.glob("*.c")
+                """,
+            "test_enumerate": """\
+                def files():
+                    for index, directory in enumerate((RT, CORE)):
+                        yield from directory.glob("*.c")
+                """,
+            "test_comprehension": """\
+                FILES = [path for directory in (RT, CORE) for path in directory.glob("*.c")]
+                """,
+            "test_alias_folder": """\
+                folder = RT
+                FILES = sorted(folder.glob("*.c"))
+                """,
+            "test_alias_method": """\
+                listing = RT.glob
+                FILES = sorted(listing("*.c"))
+                """,
+            "test_map": """\
+                FILES = list(map(RT.glob, ["*.c"]))
+                """,
+        }
+        expected = {
+            "tools.test_loop_constant": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_enumerate": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_comprehension": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_alias_folder": {("src/rt", "*.c", False)},
+            # A method named without its pattern lists any name, so the scan's pattern is ``*``.
+            "tools.test_alias_method": {("src/rt", "*", False)},
+            "tools.test_map": {("src/rt", "*", False)},
+        }
+        modules = {f"{name}.py": dedent(header) + dedent(text) for name, text in shapes.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "src/core"), modules)
+            found = contrib_check.tree_reading_modules(root, {})
+            for module, scans in expected.items():
+                with self.subTest(module=module):
+                    self.assertEqual(found.get(module), frozenset(scans))
+            # Unlisted, the guard reports every reader; a key that selects each folder clears them all.
+            problems = contrib_check.tree_reader_drift(root, {}, {}, {})
+            for module in expected:
+                self.assertTrue(any(problem.startswith(module + " reads") for problem in problems), module)
+            self.assertEqual(contrib_check.tree_reader_drift(root, {"src/": tuple(expected)}, {}, {}), [])
+
     def test_drift_names_an_unlisted_uncovered_stale_or_doubled_entry(self) -> None:
         walker = """\
             from pathlib import Path

@@ -52,7 +52,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import lru_cache
@@ -518,8 +518,9 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
     "src/": ("tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
              "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
              "tools.test_third_party_notices"),
-    "src/core/": ("tools.test_dispatch_fatal_policy",),
-    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy"),
+    "src/core/": ("tools.test_dispatch_fatal_policy", "tools.test_title_manifest"),
+    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy",
+                "tools.test_title_manifest"),
     "src/rt/*.c": ("tools.test_perf_attribution",),
     "src/rt/*.h": ("tools.test_perf_attribution",),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
@@ -905,6 +906,10 @@ def _source_path_env(tree: ast.AST, anchors: frozenset[str] | None = None) -> di
                 candidate = _normalise_repo_path(assign.value.value)
                 if candidate in {"src", "tests/native"} or candidate.startswith(SOURCE_TEST_ROOTS):
                     resolved = candidate
+            elif isinstance(assign.value, ast.Name):
+                resolved = env.get(assign.value.id)
+            elif isinstance(assign.value, ast.Attribute):
+                resolved = env.get(_attribute_key(assign.value.attr, anchors))
             if resolved:
                 env.update(dict.fromkeys(keys, resolved))
     return env
@@ -1268,38 +1273,91 @@ def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str]) -> s
     return None
 
 
-def _loop_scans(tree: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> set[_Scan]:
-    """The scans of a loop over a written list of folders, for each folder the loop name takes
-    (``for directory in (RT, CORE): directory.rglob("*.c")``; review of #3706).  A list the module
-    computes, or a parameter, is not followed."""
+def _sequence_items(node: ast.AST, constants: Mapping[str, list[ast.expr]]) -> list[ast.expr] | None:
+    """The elements of a written tuple or list, or of a module constant bound to one (``FOLDERS = (RT, CORE)``)."""
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return list(node.elts)
+    if isinstance(node, ast.Name):
+        return constants.get(node.id)
+    return None
+
+
+def _loop_bindings(
+    target: ast.AST, iterable: ast.AST, constants: Mapping[str, list[ast.expr]],
+) -> list[tuple[ast.expr, str]]:
+    """The (folder expression, name) pairs a ``for`` or a comprehension binds: ``for d in (RT, CORE)``,
+    ``for d in FOLDERS`` and ``for i, d in enumerate((RT, CORE))`` (#3934)."""
+    if (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
+            and iterable.func.id == "enumerate" and len(iterable.args) == 1):
+        if not (isinstance(target, ast.Tuple) and len(target.elts) == 2 and isinstance(target.elts[1], ast.Name)):
+            return []
+        items, name = _sequence_items(iterable.args[0], constants), target.elts[1].id
+    elif isinstance(target, ast.Name):
+        items, name = _sequence_items(iterable, constants), target.id
+    else:
+        return []
+    return [] if items is None else [(item, name) for item in items]
+
+
+def _loop_scans(
+    node: ast.AST, tree: ast.Module, env: dict[str, str], anchors: frozenset[str], root: Path,
+) -> set[_Scan]:
+    """The scans of each ``for`` loop and comprehension under *node* that runs over a written or constant list
+    of folders, for each folder its name takes (``for directory in (RT, CORE): directory.rglob("*.c")``;
+    review of #3706).  A list the module computes, or a parameter, is not followed."""
+    constants = {
+        stmt.targets[0].id: list(stmt.value.elts)
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+        and isinstance(stmt.value, (ast.Tuple, ast.List))
+    }
     found: set[_Scan] = set()
-    for loop in ast.walk(tree):
-        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
-                and isinstance(loop.iter, (ast.Tuple, ast.List))):
+    for loop in ast.walk(node):
+        regions: list[tuple[ast.expr, ast.expr, Sequence[ast.AST]]]
+        if isinstance(loop, ast.For):
+            regions = [(loop.target, loop.iter, loop.body)]
+        elif isinstance(loop, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            regions = [(generator.target, generator.iter, [loop]) for generator in loop.generators]
+        else:
             continue
-        for element in loop.iter.elts:
-            folder = _folder_of(element, env, anchors)
-            if folder is None:
-                continue
-            bound = {**env, loop.target.id: folder}
-            found.update(scan for stmt in loop.body for node in ast.walk(stmt)
-                         if (scan := _scan_of(node, bound, anchors, root)) is not None)
+        for target, iterable, body in regions:
+            for folder_expr, name in _loop_bindings(target, iterable, constants):
+                folder = _folder_of(folder_expr, env, anchors)
+                if folder is None:
+                    continue
+                bound = {**env, name: folder}
+                found.update(scan for stmt in body for candidate in _scan_candidates(stmt)
+                             if (scan := _scan_of(candidate, bound, anchors, root)) is not None)
     return found
 
 
+def _scan_candidates(node: ast.AST) -> list[ast.AST]:
+    """The nodes under *node* that can list a folder: each call, and each ``glob`` or ``rglob`` attribute that
+    is not called (``map(RT.glob, ...)``, ``g = RT.glob``).  A called attribute belongs to its call, so it is
+    not counted twice."""
+    nodes = list(ast.walk(node))
+    called = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
+    return [n for n in nodes if isinstance(n, ast.Call) or (isinstance(n, ast.Attribute) and id(n) not in called)]
+
+
 def _scan_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> _Scan | None:
-    """The checkout folder a ``glob`` or ``rglob`` call *node* lists, or None.
+    """The checkout folder a ``glob`` or ``rglob`` *node* lists, or None.
 
     The owner is a name or attribute bound to a ``src/`` or ``tests/native/`` path (``RT.glob``,
     ``self.rt.glob``), a ``/``, ``joinpath`` or ``Path(...)`` path built on the checkout's root, or the
     root itself with a constant pattern (``ROOT.glob("src/rt/*.c")``).  A pattern the module computes
-    could match anything, so it is ``*``.  A folder the checkout does not have is left out."""
-    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    could match anything, so it is ``*``, and so is a method named without a call (``map(RT.glob, ...)``),
+    whose pattern the module passes later.  A folder the checkout does not have is left out."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr in {"glob", "rglob"}):
+        method = node.func
+        first = node.args[0] if node.args else None
+        pattern = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+    elif isinstance(node, ast.Attribute) and node.attr in {"glob", "rglob"}:
+        method, pattern = node, None
+    else:
         return None
-    owner = node.func.value
-    first = node.args[0] if node.args else None
-    pattern = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+    owner = method.value
     directory = _folder_of(owner, env, anchors)
     if directory is None and pattern is not None and _is_checkout_root(owner, anchors):
         # ROOT.glob("src/rt/*.c"): the pattern's leading plain folders are the directory.
@@ -1312,7 +1370,16 @@ def _scan_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: 
             directory, pattern = joined, "/".join(pieces)
     if directory is None or not (root / directory).is_dir():
         return None
-    return (directory, "*" if pattern is None else pattern, node.func.attr == "rglob")
+    return (directory, "*" if pattern is None else pattern, method.attr == "rglob")
+
+
+def _tree_scans(
+    node: ast.AST, tree: ast.Module, env: dict[str, str], anchors: frozenset[str], root: Path,
+) -> set[_Scan]:
+    """Every folder scan under *node*: a glob, a glob method named without a call, and a loop over folders."""
+    found = {scan for candidate in _scan_candidates(node)
+             if (scan := _scan_of(candidate, env, anchors, root)) is not None}
+    return found | _loop_scans(node, tree, env, anchors, root)
 
 
 @lru_cache(maxsize=512)
@@ -1323,8 +1390,7 @@ def _module_scanned_trees(root: Path, module_path: Path, text: str) -> frozenset
     tree = ast.parse(text, filename=str(module_path))
     anchors = _root_anchors(tree)
     env = _source_path_env(tree, anchors)
-    scans = {scan for node in ast.walk(tree) if (scan := _scan_of(node, env, anchors, root)) is not None}
-    return frozenset(scans | _loop_scans(tree, env, anchors, root))
+    return frozenset(_tree_scans(tree, tree, env, anchors, root))
 
 
 @lru_cache(maxsize=4)
@@ -1350,11 +1416,8 @@ def _helper_tree_scans(root: Path) -> dict[str, tuple[frozenset[_Scan], dict[str
         on_import = frozenset(
             scan for stmt in tree.body
             if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            for node in ast.walk(stmt) if (scan := _scan_of(node, env, anchors, root)) is not None)
-        reads = {
-            name: {scan for node in ast.walk(fn) if (scan := _scan_of(node, env, anchors, root)) is not None}
-            for name, fn in functions.items()
-        }
+            for scan in _tree_scans(stmt, tree, env, anchors, root))
+        reads = {name: _tree_scans(fn, tree, env, anchors, root) for name, fn in functions.items()}
         calls = {
             name: {n.func.id for n in ast.walk(fn)
                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in functions}
@@ -1439,10 +1502,10 @@ def tree_reading_modules(
     helpers = _helper_tree_scans(active_root)
     found: dict[str, frozenset[_Scan]] = {}
     for module_name, module_path, text in _test_module_texts(active_root):
-        scans = set(_module_scanned_trees(active_root, module_path, text)) if "glob(" in text else set()
+        scans = set(_module_scanned_trees(active_root, module_path, text)) if "glob" in text else set()
         if any(helper in text for helper in helpers):
             scans |= _helper_scans_used(ast.parse(text, filename=str(module_path)), helpers)
-        if module_name in declared and "glob(" in text:
+        if module_name in declared and "glob" in text:
             scans |= set(declared[module_name][0])
         if scans:
             found[module_name] = frozenset(scans)
