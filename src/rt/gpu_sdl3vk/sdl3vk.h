@@ -177,6 +177,16 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
 /* Whether the blit destination leaves any swapchain pixels to clear before presenting. */
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh);
 
+/* Whether the game window is made fullscreen (#4001), for the SR_FULLSCREEN value (Settings >
+ * Fullscreen) and whether the host is Android. On a desktop the setting chooses: set and not 0
+ * is fullscreen, anything else a window. On Android the game always takes the whole screen,
+ * whatever the setting says: a phone has nothing else to share it with, and SDL's Android layer
+ * turns a fullscreen window into immersive mode: the status and navigation bars are hidden (a
+ * swipe from an edge shows them for a moment), and the window covers the whole display, the
+ * bars' places and any display cutout included. The picture is then fitted to that whole
+ * window by the present scaling, as on a desktop's fullscreen. */
+int sdl3vk_wants_fullscreen(const char *value, int android);
+
 /* In-game performance HUD control (F3 / SR_HUD=1) */
 int  sdl3vk_hud_is_enabled(void);
 void sdl3vk_hud_set_enabled(int enabled);
