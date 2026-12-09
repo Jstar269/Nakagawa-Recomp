@@ -1555,6 +1555,13 @@ def first_frame_vram_sidecar(capture_dir: Path, first_presented: int, passes: in
     return candidate
 
 
+def vramdump_pass_line(output: str, pipeline_cache_exit: str) -> str:
+    """The step's PASS line, naming the vblank the capture run's own trace presented first."""
+    return ("DISPLAY_SMOKE_VRAMDUMP status=PASS bounded_sidecars=1..8 "
+            f"first_present_vblank={first_presented_vblank(output)} "
+            f"present_bytes=IDENTICAL png_pixels=IDENTICAL pipeline_cache_exit={pipeline_cache_exit}")
+
+
 def run_vramdump(build_dir: Path) -> int:
     """Prove present-aligned VRAM capture and the host PNG decoder on this fixture."""
     build_dir = build_dir.resolve()
@@ -1779,9 +1786,7 @@ def run_vramdump(build_dir: Path) -> int:
             if not re.search(r"gegpu: pipeline cache: loaded \d+ bytes \(", warm_output):
                 raise RuntimeError("display-smoke second orderly exit did not load the saved cache: " + warm_output)
 
-    print("DISPLAY_SMOKE_VRAMDUMP status=PASS bounded_sidecars=1..8 "
-          f"first_present_vblank={first_presented} "
-          f"present_bytes=IDENTICAL png_pixels=IDENTICAL pipeline_cache_exit={pipeline_cache_exit}")
+    print(vramdump_pass_line(captured_output, pipeline_cache_exit))
 
 
 FLIGHT_KIND_PRESENT_SET_FRAMEBUF = 28

@@ -6068,6 +6068,18 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         # A late first frame that was not captured is still refused, as at any vblank.
         message = self.failure(_vramdump_output([6, 8], passed=[8]))
         self.assertIn("first presented vblank 6 produced no VRAM capture", message)
+        # The window's upper edge holds: a first present one vblank past it is refused by name.
+        past = self.WINDOW[-1] + 1
+        message = self.failure(_vramdump_output([past], passed=[]))
+        self.assertIn(f"first presented vblank ({past}) is not in the requested window 1..8", message)
+
+    def test_the_pass_line_names_the_first_presented_vblank(self):
+        # First presented at vblank 2 with three captures: the line reports 2, not the count or
+        # the last vblank.
+        output = _vramdump_output([2, 5, 7], passed=[2, 5, 7])
+        line = display_generator.vramdump_pass_line(output, "PASS")
+        self.assertIn(" first_present_vblank=2 ", line)
+        self.assertTrue(line.startswith("DISPLAY_SMOKE_VRAMDUMP status=PASS "))
 
     def test_a_vblank_that_passes_twice_is_refused(self):
         self.assertIn("twice", self.failure(_vramdump_output([3], passed=[3, 3])))
