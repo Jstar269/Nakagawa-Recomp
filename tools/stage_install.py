@@ -51,6 +51,13 @@ checkout to stage from, so this is its step, run from the archive's own ``source
 folder's player. A restage whose player has another file name than the one this install's
 recorded entry starts is refused unless a shortcut flag rewrites the entry (#3921).
 
+The entry and its icon are written whole, as a new file that takes the name, and never
+through a symbolic link: a link at either name or at a folder between the data folder and
+it is refused (``INSTALL_DESKTOP_ENTRY_LINK``), and so is an existing entry this tool did
+not write (``INSTALL_DESKTOP_ENTRY_NOT_OURS``). A percent sign in the install folder or
+the player's file name is refused (``INSTALL_DESKTOP_ENTRY_PERCENT``): GNOME drops such
+an entry.
+
 ``--uninstall --dest <folder>`` removes what this tool wrote and nothing else (#2003,
 #324): ``bin/``, ``source/``, the icon, the marker, any half-finished ``.old`` or
 ``.staging-*`` copy, and the shortcuts and desktop entries the marker records. It never
@@ -107,12 +114,14 @@ from datetime import datetime, timezone
 import gzip
 import io
 import json
+import contextlib
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import re
 import subprocess
 import sys
+import tempfile
 import tarfile
 import time
 from typing import Callable, NamedTuple, NoReturn
@@ -543,6 +552,63 @@ def check_desktop_entry_values(**values: str) -> None:
             )
 
 
+def check_desktop_entry_command(**values: str) -> None:
+    """Refuse a percent sign in the path of the player.
+
+    The specification writes one as ``%%`` in ``Exec``, and this tool did. GLib 2.80 (Ubuntu
+    24.04) looks the program up before it reads ``%%`` back, finds no such file and drops the
+    whole entry, so the install would report success and the desktop would show nothing. A
+    percent sign in the player's own arguments is a field code and is the caller's to write.
+    """
+    for name, value in values.items():
+        if "%" in value:
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_PERCENT: the {name} {value!r} contains a percent sign, and "
+                "GNOME does not start a desktop entry whose program path has one; move the install "
+                "to a folder without one"
+            )
+
+
+def _refuse_entry_links(base: Path, target: Path) -> None:
+    """Refuse a symbolic link at ``target`` or at any folder between ``base`` and it.
+
+    The entry and the icon are written under the user's data folder. A link at either file,
+    or at a folder on the way to it, would send the write (or the removal) to a file of
+    another program somewhere else. ``base`` itself is the user's to place where they like.
+    """
+    current = target
+    while current != base and current != current.parent:
+        if current.is_symlink():
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_LINK: {current} is a symbolic link, so writing "
+                f"{target} could change a file somewhere else; nothing was written. Remove the "
+                "link, or keep the entry you have"
+            )
+        current = current.parent
+
+
+def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
+    """Write ``target`` whole or not at all, never through a link.
+
+    The bytes go to a new file in the same folder, which then takes the target's name:
+    a reader sees the old file or the new one, and a link that appears at the name in
+    between is replaced as a name, not followed.
+    """
+    _refuse_entry_links(base, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _refuse_entry_links(base, target)
+    handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        os.chmod(name, 0o644)
+        os.replace(name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
+
+
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
                         player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
@@ -553,6 +619,10 @@ def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
     player = dest / "bin" / player_name
     check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
                                   "player arguments": arguments, "data folder": str(data)})
+    check_desktop_entry_command(**{"install folder": str(dest), "player name": player_name})
+    # Both refusals before either write, so a refused icon leaves no new entry behind.
+    _refuse_entry_links(data, entry)
+    _refuse_entry_links(data, icon)
     command = _exec_quote(str(player)) + (f" {arguments.strip()}" if arguments.strip() else "")
     lines = [
         "[Desktop Entry]",
@@ -568,10 +638,8 @@ def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
         "Categories=Game;",
         "",
     ]
-    icon.parent.mkdir(parents=True, exist_ok=True)
-    icon.write_bytes(make_app_icon.png_image(app_icon(), 256))
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    entry.write_bytes("\n".join(lines).encode("utf-8"))
+    _write_entry_file(data, icon, make_app_icon.png_image(app_icon(), 256))
+    _write_entry_file(data, entry, "\n".join(lines).encode("utf-8"))
     return [entry, icon]
 
 
@@ -628,8 +696,17 @@ def add_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
             f"INSTALL_PLAYER_MISSING: {player} was not found; --dest names the folder that "
             "holds bin/, such as the unpacked release archive"
         )
-    entry, _icon = desktop_entry_paths()
+    entry, icon = desktop_entry_paths()
+    data = xdg_data_home()
+    _refuse_entry_links(data, entry)
+    _refuse_entry_links(data, icon)
     current = desktop_entry_player(entry)
+    if current is None and entry.exists():
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} exists and names no player this tool can "
+            "read (every entry it writes has a TryExec line), so it was not written by this "
+            "tool; nothing was changed. Move that file away first"
+        )
     if current is not None and current != player and current.is_file():
         raise InstallError(
             f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
@@ -653,6 +730,11 @@ def remove_desktop_entry(dest: Path) -> list[Path]:
     entry, icon = desktop_entry_paths()
     if not entry.is_file() and not entry.is_symlink():
         return []
+    data = xdg_data_home()
+    for path in (entry, icon):
+        # A link at a folder on the way would remove a file somewhere else. A link at the
+        # name itself is only ever unlinked, which leaves its target alone.
+        _refuse_entry_links(data, path.parent)
     current = desktop_entry_player(entry)
     if current is None or current.parent != dest / "bin":
         raise InstallError(
