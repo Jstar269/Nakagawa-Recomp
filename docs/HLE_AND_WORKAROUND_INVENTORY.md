@@ -2013,7 +2013,7 @@ Disc modules with no HLE handler, such as `psmf.prx` and the small `libccc`, `li
 hash libraries, always run as translated code, so there is nothing to compare for them.
 `sceAtrac3plus`, `sceSasCore` and `sceMp3` are HLE only. No surveyed title translates a disc
 module for them, and their importers would otherwise load the firmware copy, which the project
-never carries. For the same reason HLE is the only path for `sceMpeg` in titles that do not ship
+never ships and cannot run yet (the user's own copy is planned, #4143). For the same reason HLE is the only path for `sceMpeg` in titles that do not ship
 `mpeg.prx`.
 
 **Comparing the two forms.** Where both forms exist, the HLE handler can be checked against the

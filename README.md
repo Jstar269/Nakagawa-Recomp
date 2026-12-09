@@ -38,7 +38,9 @@ Windows program. It doesn't include any game.
 
 - **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
-  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software.
+  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software
+  today. The project's rules now allow using your own firmware on your own computer, as PPSSPP 2.0 does; that
+  support is not built yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
   The development version (`main`) refuses those files by tag, by form and, in a disc image, by path, and since
   2026-11-19 carries no key for the tags on its refusal list, except two user-module tags that the library modules
   games ship on their own disc also carry, which it opens only for a file it reads from that disc
@@ -193,7 +195,7 @@ Windows 11, 64-bit. It includes the build tools, so there is nothing else to ins
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
-   on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
+   on your PC, the way PPSSPP does, and for now refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
 3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
@@ -371,7 +373,8 @@ Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are tradema
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
 locally with the public game key tables PPSSPP ships; it never downloads games, and it is built to refuse PSP system
-software ([how](docs/SETUP.md#encrypted-executables)). The v0.0.3 download still carries PPSSPP's keys for the
+software ([how](docs/SETUP.md#encrypted-executables)); using your own firmware locally, as PPSSPP 2.0 does, is planned
+([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)). The v0.0.3 download still carries PPSSPP's keys for the
 flash0 firmware module tags (kernel, VSH and user-mode modules). v0.0.4, like the development version since
 2026-11-19, carries none of them except two user-module tags that games' own disc libraries also carry, which it
 opens only for a file it reads from that disc.

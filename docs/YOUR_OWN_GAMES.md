@@ -169,11 +169,12 @@ before BUILD PACKAGE), it decrypts the disc's encrypted `EBOOT.BIN` and
 encrypted modules on your PC, the way PPSSPP does, with the public game key
 tables it carries. Each decrypted file goes into the per-title folder below
 only after it checks out as a valid PSP program. Nothing is downloaded or
-uploaded, and nothing leaves your PC. Nakagawa never reads a key file, and it
-is built to refuse PSP system software: it refuses those files by tag, by form
+uploaded, and nothing leaves your PC. Nakagawa never reads a key file, and for
+now it is built to refuse PSP system software: it refuses those files by tag, by form
 and, in a disc image, by path, and carries no key for the kernel, VSH,
 updater, Media Engine or system-menu tags on its refusal list
-([how](SETUP.md#encrypted-executables)). The library files a game ships in its own folder on the disc
+([how](SETUP.md#encrypted-executables)). Using your own firmware on your PC is planned
+([Your own firmware](SETUP.md#your-own-firmware)). The library files a game ships in its own folder on the disc
 (`libfont.prx`, `psmf.prx` and the like) are part of the game and are decrypted
 with it; the same file from anywhere but your disc image is refused. You only
 need to put files there yourself when a file can't be decrypted.
