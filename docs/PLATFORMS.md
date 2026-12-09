@@ -13,7 +13,7 @@ it; the Scope column says what that covers. Only Windows 11 x64 has a player rel
 | Tier | Target | Scope |
 | --- | --- | --- |
 | Exists | Windows x64 | Windows 11 player and runtime. |
-| Exists | Linux x64 | Runtime and development player, built and tested in hosted CI; no Linux player release yet. See the tested routes and player limits in [Linux development](LINUX_DEVELOPMENT.md). |
+| Exists | Linux x64 | Runtime and player, built and tested in hosted CI. A player archive for glibc 2.39 or newer is Experimental: one title was imported, built and run through its scripted route from the archive on Ubuntu 24.04 without a display, and a window, sound and controllers on a real desktop are unreported ([install and what to check](SETUP.md#linux-x64-archive-experimental)). For development see [Linux development](LINUX_DEVELOPMENT.md). |
 | Untested | Steam Deck (SteamOS, x86_64 Linux) | The Linux x64 build is expected to apply, but no device result exists yet. |
 | In progress | Android arm64 | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
 | In progress | New Nintendo 3DS Lite | Separate static homebrew build. The public gu-cube with the software GE has run once on a physical New 3DS, at `52ee761ed` ([#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) records the run). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |

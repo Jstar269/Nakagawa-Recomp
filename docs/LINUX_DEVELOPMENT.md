@@ -1,11 +1,13 @@
 # Linux development
 
-Status: the runtime builds and runs the showcase demos headlessly on Linux; games and an interactive
-window are not supported.
+Status: the runtime and the player build on Linux and hosted CI runs the showcase demos without a display. The
+player archive is Experimental; a window, sound and controllers on a real desktop are unreported.
 
 This guide covers developing Nakagawa Recomp on Linux, either natively or under
-WSL 2. The runtime builds and runs the project's own showcase demos without a
-window; retail games and interactive play are not supported on Linux.
+WSL 2. To use the player archive instead, see
+[Linux x64 archive](SETUP.md#linux-x64-archive-experimental). Hosted CI covers the project's own showcase
+demos without a window; one title has been built and run from the archive without a display, and interactive
+play on a real desktop is unreported.
 See [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) for the port status.
 The supported desktop baseline remains Windows 11 x64 (see [`SETUP.md`](SETUP.md)).
 

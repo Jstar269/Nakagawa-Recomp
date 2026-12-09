@@ -2,8 +2,8 @@
 
 > **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
 
-Windows 11 x64 remains the supported desktop baseline. On Linux, a test route runs
-the two showcase demos without a screen. To play a game you own, start with
+Windows 11 x64 remains the supported desktop baseline. A Linux x64 archive is Experimental
+([install it](#linux-x64-archive-experimental)). To play a game you own, start with
 [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md). For development, see
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) and
 [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md). The native player is the repository's only user interface.
@@ -484,9 +484,67 @@ PPSSPP reads unencrypted saves, but no save-exchange check has been run for each
 over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
 saves on your PC.
 
+## Linux x64 archive (Experimental)
+
+A release may carry `nakagawa-recomp-<version>-linux-x64.tar.gz`; its release notes say whether it does. It is
+**Experimental**: one title has been imported, built and run through its scripted route from the archive, on Ubuntu
+24.04 without a display ([the run](https://github.com/Jstar269/nakagawa-recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a window, sound or a
+controller on a real Linux desktop, and the Steam Deck is untested. If you try it, the checklist at the end of this
+section is what we would like to hear about ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+
+**What you need.** An x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04 is the tested system) and a Vulkan
+GPU driver. The archive carries the player, SDL3 and SDL3_ttf. Your system provides the rest, because a game is
+compiled on your own PC from your own disc:
+
+| Needed for | Ubuntu 24.04 package |
+| --- | --- |
+| Starting a game: the Vulkan loader | `libvulkan1` (installed with `libvulkan-dev`) |
+| BUILD PACKAGE: compiler and Make | `build-essential` |
+| BUILD PACKAGE: CPython 3.15 or 3.14 | `python3.15` from the deadsnakes PPA |
+| BUILD PACKAGE: Vulkan headers and loader library | `libvulkan-dev` |
+
+```sh
+sudo apt install build-essential libvulkan-dev software-properties-common
+sudo add-apt-repository ppa:deadsnakes/ppa
+sudo apt install python3.15
+```
+
+Other distributions need the same four things under their own package names; none has been tried. You
+do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When something
+is missing, BUILD PACKAGE stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler, Make or
+Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3). No build tools are downloaded on Linux.
+
+**Install.**
+
+1. Download the archive from the release page and compare `sha256sum nakagawa-recomp-<version>-linux-x64.tar.gz`
+   with the SHA-256 the release notes give for it.
+2. Unpack it where you want it to live, for example `tar -xzf nakagawa-recomp-<version>-linux-x64.tar.gz -C ~/Games`.
+   Unpack on a Linux file system: the player and the libraries must keep their executable bit. To check the
+   unpacked files, run `sha256sum -c --quiet SHA256SUMS.txt` in the unpacked folder.
+3. Start `bin/nakagawa_player` in the unpacked folder.
+4. Optional, for an entry in your desktop's application menu:
+   `python3 source/tools/stage_install.py --dest "$PWD" --add-desktop-entry`, run in the unpacked folder. It writes
+   `nakagawa-recomp.desktop` and an icon under `~/.local/share` (or `$XDG_DATA_HOME`) and nothing else. It refuses an
+   install path with a percent sign, a line break or another control character, because desktops do not start such
+   an entry, and it never replaces an entry it did not write. If you move the folder, run it again.
+
+**Where things live.** Your library, packages, saves and settings are in `~/.local/share/Nakagawa` (or
+`$XDG_DATA_HOME/Nakagawa`); the unpacked folder holds only the program. **Check for updates** shows the release page; to update, unpack the new archive and run step 4
+again. To remove it, run `python3 source/tools/stage_install.py --dest "$PWD" --remove-desktop-entry` if you added
+the entry, then delete the unpacked folder. Your data folder stays until you delete it yourself.
+
+**What is different from Windows.** There is no installer and no in-app update. A game built on Linux has no
+in-game text overlay (the readout and Ace text) unless your system has SDL3_ttf's development files. Text entry
+that a game asks the system for is not available ([#3737](https://github.com/Jstar269/nakagawa-recomp/issues/3737)).
+**Add to Steam** and the **Open folder** buttons exist and are untested on a real desktop.
+
+**If you try it, please tell us** in [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306): your distribution, desktop and GPU, and which of these worked:
+the launcher window opens; a disc image imports and BUILD PACKAGE finishes; a game shows its picture and plays its
+sound; a controller works in the launcher and in the game; fullscreen; an **Open folder** button; the desktop entry
+starts the player; the frame rate the overlay shows.
+
 ## Wine and Proton
 
-The Windows ZIP is the only player release; there is no Linux player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 Wine or Proton is not a supported platform, and nothing in the project is changed to make it work. These
 steps are the test run recorded in [#1876](https://github.com/Jstar269/nakagawa-recomp/issues/1876). It needs no game disc and
 no network.
