@@ -46,6 +46,7 @@ def _strip_c_comments(code):
 _SEAM_BANNERS = {
     "SR_CD_BACKEND_WINDOWS": "/* Windows backend: OPEN -> HANDLE",
     "SR_CD_BACKEND_POSIX_AT": "/* POSIX backend: descriptor-relative",
+    "SR_CD_BACKEND_3DS": "/* SDMC is the ARM11 FAT archive",
     "SR_CD_BACKEND_NONE": "/* Fail-closed backend for hosts",
 }
 

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 try:
@@ -338,6 +339,10 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 }
 #endif
 
+#if defined(SR_CD_TEST_FAT) && !defined(SR_HLE_THREAD_SELFTEST)
+/* The FAT cases drive savedata.c's own fault seam (sd_fault) to stop a SAVE at each step. */
+#define SR_HLE_THREAD_SELFTEST 1
+#endif
 #include "savedata.c"
 
 /* No GE in this harness: the VRAM coherence hooks the guest accessors call are inert. */
@@ -1409,11 +1414,143 @@ static void check_unsupported_host(void) {
     CHECK(sr_savedata_execute(PARAM) != 0, "unsupported host must fail closed");
 }
 
+#ifdef SR_CD_TEST_FAT
+static void check_fat_savedata(const char *root) {
+    char load[128];
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "FIRST") == 0, "FAT initial SAVE");
+    CHECK(run_save(root, "DATA.BIN", "SECOND") == 0, "FAT overwrite SAVE");
+    set_save_request(root, SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, BOUNDS_IDLIST);
+    sr_w32(BOUNDS_IDLIST + 0u, 4u);
+    sr_w32(BOUNDS_IDLIST + 8u, BOUNDS_ENTRIES);
+    CHECK(sr_savedata_execute(PARAM) == 0 && MEM_R32(BOUNDS_IDLIST + 4u) == 1u,
+          "FAT LIST finds the committed save");
+    CHECK(run_load(root, "DATA.BIN", load, sizeof(load)) == 0 && !strcmp(load, "SECOND"),
+          "FAT LOAD returns committed payload");
+    CHECK(run_mode(root, SD_DELETE, "DATA.BIN") == 0, "FAT DELETE");
+    CHECK(run_load(root, "DATA.BIN", load, sizeof(load)) != 0, "FAT LOAD after DELETE is absent");
+}
+
+#define FAT_NAMES 0x08a20000u
+#define FAT_SLOT "/PSP/SAVEDATA/ULUS99999SLOT00"
+
+/* An automatic LISTSAVE of `data` onto the listed row SLOT00. */
+static uint32_t run_fat_listsave(const char *root, const char *data) {
+    size_t n = strlen(data);
+    set_save_request(root, SD_LISTSAVE, "DATA.BIN");
+    set_guest_string(FAT_NAMES, "SLOT00");
+    sr_w32(PARAM + SDP_saveNameList, FAT_NAMES);
+    sr_w32(PARAM + SDP_dataSize, (uint32_t)n);
+    for (size_t i = 0; i < n; i++) sr_w8(DATA + (uint32_t)i, (uint8_t)data[i]);
+    return sr_savedata_execute(PARAM);
+}
+
+/* Names in `dir` starting with `prefix`. */
+static int fat_count(const char *dir, const char *prefix) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int n = 0;
+    for (struct dirent *e; (e = readdir(d)) != NULL; )
+        n += !strncmp(e->d_name, prefix, strlen(prefix));
+    closedir(d);
+    return n;
+}
+
+static int fat_read(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(out, 1, cap - 1u, f);
+    fclose(f);
+    out[n] = '\0';
+    return 1;
+}
+
+/* SDMC has no replacing rename IPC. Each automatic list overwrite still keeps exactly one
+ * copy per member, the version just before (as the PC keeps), not one more copy per save. */
+static void check_fat_list_overwrites(const char *root) {
+    char slot[1200], kept[1300], text[32];
+    snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced-DATA.BIN", slot);
+    CHECK(make_dir(root), "FAT stick root");
+    unsetenv("SR_SAVEDATA_LIST_SELECT");
+    CHECK(run_save(root, "DATA.BIN", "ONE") == 0, "FAT SAVE before the list overwrites");
+    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO" };
+    for (size_t i = 0; i < sizeof(again) / sizeof(again[0]); i++)
+        CHECK(run_fat_listsave(root, again[i]) == 0, "FAT automatic LISTSAVE %s", again[i]);
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CUATRO"),
+          "FAT LOAD after the list overwrites returns the last one (%s)", text);
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "TRES"),
+          "FAT keeps the version just before the last list overwrite (%s)", text);
+    CHECK(fat_count(slot, ".nakagawa-kept-") == fat_count(slot, ".nakagawa-kept-replaced-") &&
+              fat_count(slot, ".nakagawa-kept-replaced-DATA.BIN") == 1,
+          "FAT list overwrites keep one replaced copy per member (%d kept, %d replaced)",
+          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced-"));
+}
+
+/* The save lock: a second operation while one holds it is refused, and runs once it is free. */
+static void check_fat_lock(const char *root) {
+    char text[32];
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "LOCKED") == 0, "FAT SAVE before the lock");
+    const int held = savedata_lock(1);
+    CHECK(held == SD_LOCK_HELD, "FAT savedata lock is taken (%d)", held);
+    CHECK(run_save(root, "DATA.BIN", "BLOCKED") != 0, "FAT SAVE while the lock is held is refused");
+    savedata_unlock(held);
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "LOCKED"),
+          "FAT refused SAVE changed nothing (%s)", text);
+    CHECK(run_save(root, "DATA.BIN", "FREE") == 0, "FAT SAVE after the lock is released");
+}
+
+/* A SAVE stopped at each of its steps (the step fails, or it and every later step fail, as when
+ * the console loses power): the next LOAD recovers the previous save whole, or the new one when
+ * the commit was reached, and leaves no bookkeeping file. Recovery of an uncommitted SAVE puts
+ * the previous member back over the new one through the FAT replacing rename. */
+static void check_fat_rollback(const char *root) {
+    char slot[1200], text[32];
+    snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "OLD") == 0, "FAT SAVE before the faults");
+    sr_savedata_test_fault(SD_FAULT_ONCE, 1 << 30);
+    CHECK(run_save(root, "DATA.BIN", "NEW") == 0, "FAT counted SAVE");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SD_FAULT_OFF, 0);
+    CHECK(total >= 8, "FAT SAVE takes several host steps (%d)", total);
+    static const int modes[] = { SD_FAULT_ONCE, SD_FAULT_FROM };
+    int restored = 0;
+    for (size_t m = 0; m < 2; m++) {
+        for (int k = 1; k <= total; k++) {
+            CHECK(run_save(root, "DATA.BIN", "OLD") == 0, "FAT previous save before step %d", k);
+            sr_savedata_test_fault(modes[m], k);
+            const uint32_t r = run_save(root, "DATA.BIN", "NEW");
+            sr_savedata_test_fault(SD_FAULT_OFF, 0);
+            const int recovered = r != 0 && fat_count(slot, ".nakagawa-prev-") > 0;
+            const uint32_t l = run_load(root, "DATA.BIN", text, sizeof(text));
+            CHECK(l == 0 && !strcmp(text, r ? "OLD" : "NEW"),
+                  "FAT step %d (mode %d): SAVE 0x%08x, then LOAD 0x%08x reads %s", k, modes[m],
+                  (unsigned)r, (unsigned)l, text);
+            const int live = fat_count(slot, ".nakagawa-stage-") + fat_count(slot, ".nakagawa-prev-") +
+                             fat_count(slot, ".nakagawa-journal") + fat_count(slot, ".nakagawa-commit");
+            CHECK(live == 0, "FAT step %d (mode %d) leaves %d bookkeeping files", k, modes[m], live);
+            restored += recovered && l == 0;
+        }
+    }
+    CHECK(restored > 0, "FAT recovery restored a previous member over a new one at least once");
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 2;
     uint8_t *arena = (uint8_t *)calloc(1, ARENA);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
+#ifdef SR_CD_TEST_FAT
+    if (!strcmp(argv[1], "fat") && argc == 3) check_fat_savedata(argv[2]);
+    else if (!strcmp(argv[1], "fat-list") && argc == 3) check_fat_list_overwrites(argv[2]);
+    else if (!strcmp(argv[1], "fat-lock") && argc == 3) check_fat_lock(argv[2]);
+    else if (!strcmp(argv[1], "fat-rollback") && argc == 3) check_fat_rollback(argv[2]);
+    else
+#endif
     if (!strcmp(argv[1], "open") && argc == 3) check_open_cases(argv[2]);
     else if (!strcmp(argv[1], "order") && argc == 3) check_write_order_cases(argv[2]);
     else if (!strcmp(argv[1], "atomic") && argc == 3) check_atomic_cases(argv[2]);
@@ -1654,7 +1791,7 @@ def _build_windows(tmp, savedata_override=None):
 
 
 def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
-           unsupported=False, order=False, inject=False):
+           unsupported=False, order=False, inject=False, fat=False):
     harness = Path(tmp) / "savedata_security_selftest.c"
     harness.write_text(SECURITY_HARNESS, encoding="utf-8", newline="\n")
     if savedata_override is not None:
@@ -1664,6 +1801,8 @@ def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
     exe = Path(tmp) / ("savedata_security_selftest.exe" if os.name == "nt" else "savedata_security_selftest")
     rt = ROOT / "src" / "rt"
     flags = [CC, "-std=c11", "-O1"] + POSIX_PROFILE
+    if fat:
+        flags.append("-DSR_CD_TEST_FAT")
     if hooks:
         flags.append("-DSR_CD_TEST_HOOKS")
     if order:
@@ -1789,6 +1928,26 @@ class TestSavedataSecurityShape(unittest.TestCase):
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestSavedataSecurityProduction(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "FAT adapter uses the POSIX fixture filesystem")
+    def test_fat_save_list_load_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _build(tmp, fat=True)
+            result = _run(exe, "fat", str(Path(tmp) / "stick"))
+            self.assertIsNotNone(result)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("SAVEDATA_SD_METADATA_NOT_DURABLE", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "FAT adapter uses the POSIX fixture filesystem")
+    def test_fat_list_overwrites_lock_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _build(tmp, fat=True)
+            for case in ("fat-list", "fat-lock", "fat-rollback"):
+                with self.subTest(case=case):
+                    result = _run(exe, case, str(Path(tmp) / case), timeout=MUTANT_TIMEOUT)
+                    self.assertIsNotNone(result, case + " timed out")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-4000:])
+                    self.assertIn("security_selftest: OK", result.stdout)
+
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
         with scratch_dir.TemporaryDirectory(prefix="savedata_open_") as tmp:
