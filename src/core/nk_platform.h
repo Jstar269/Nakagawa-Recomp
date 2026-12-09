@@ -547,7 +547,9 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
 /* The operating system's own display preferences, read on every call so a change takes effect
  * without a restart. On Windows, reduced motion is "Animation effects" turned off
  * (SPI_GETCLIENTAREAANIMATION) and high contrast is a contrast theme in use (SPI_GETHIGHCONTRAST).
- * Elsewhere the player reads no such setting and both are false. */
+ * On Android, reduced motion is "Remove animations" turned on (ValueAnimator.areAnimatorsEnabled
+ * false, read through JNI on the calling thread) and high contrast is false. Elsewhere the player
+ * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
 /* Resolve the canonical per-user data directory without creating it. */
@@ -833,6 +835,12 @@ bool nk_platform_spawn_tool_at_priority(
  * was loaded from, which is the APK's native library folder. False on hosts that bundle no
  * tools there (the desktop finds its tools on PATH or in the prerequisites folder). */
 bool nk_platform_get_tool_dir(char *out_path, size_t max_len);
+
+/* The folder an app unpacks its bundled files to when that is a folder of its own: on Android
+ * NK_ANDROID_APP_DIR, the app's files folder, where the APK's "app" asset tree lands (the UI
+ * fonts, the project fonts under font/, the bundled titles). False on the desktop, whose bundled
+ * files are installed beside the program. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
 
 /* App-specific external package inbox on arm64 Android, or NULL when unavailable.
  * The launcher activity sets this environment value before starting the player. */

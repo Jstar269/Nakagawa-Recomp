@@ -513,8 +513,18 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. `nk_cli.py bringup` uses the same folder, always, and loops: every build
-translates each capture the folder holds (one `--code-capture=<file>` per capture in
+keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+translate every capture that folder holds, so a rebuild takes the call the last run stopped at
+(#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
+only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
+runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
+`PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its
+**Build not started** card: the message names the file and its folder and says to remove it, then
+build again. The file is never skipped or removed for you. The
+build log says how many captures it translates (`CODE_CAPTURES:`), and the package's cache metadata in
+`package.json` and `build-report.json` records the count as `codegen_options.code_captures`, which a
+build without captures leaves out. `nk_cli.py bringup` uses the same folder and the same check,
+always, and loops: every build translates each capture the folder holds (one `--code-capture=<file>` per capture in
 `CODEGEN_USER_ARGS`, so the package cache key changes with the set). When a launch stops at a capture
 the build did not translate, it builds and launches again, up to `--capture-rounds N` rounds
 (default 4, at most 16). The report's `code_capture` field and the summary list every round. It
@@ -2256,7 +2266,8 @@ $env:SR_WATCH = '0x08a00000:4'; $env:SR_FLIGHT = 'watch,hle;256'; $env:SR_FLIGHT
 
 Switches. `SR_FLIGHT_RECORDER_LINKED` is a compile-time define that the Makefile adds to the runtime, generated-code
 and GE compile flags. When it is defined, each `SR_FLIGHT_RECORD_CLASS` site calls `sr_flight_class_enabled()`,
-and guest store helpers test `g_sr_watch_enabled` first. `SR_FLIGHT` arms the recorder at run time, and
+and arming `SR_WATCH` sets its bit of the store instruments' armed word, which the guest store helpers
+test first. `SR_FLIGHT` arms the recorder at run time, and
 with it unset the recorder stays disarmed. The Makefile has no switch that omits the define, so the
 recorder-absent build passes `-USR_FLIGHT_RECORDER_LINKED` through an overridden `DEPFLAGS`. The compile rules place
 `DEPFLAGS` after `CFLAGS`, `RECOMP_FLAGS` and `GE_CFLAGS`, so the undefine wins on the compile lines the

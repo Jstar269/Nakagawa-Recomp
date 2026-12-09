@@ -19,6 +19,16 @@ This page covers building and running the Android app from source. The plan it b
   (`nk_platform_spawn_process`, Android section of `src/core/nk_platform_posix.c`). The activity
   loads the title's runtime library, `libnk_title_<id>.so`, runs the runtime's `main()`, and its
   process ends when the run ends, as a desktop child's does. The guest sees no difference.
+- **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
+  (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
+  immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
+  an edge shows them for a moment, over the game), and the window covers the whole display, the
+  bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
+  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that whole
+  window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
+  Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
+  slightly narrower than 16:9, and Integer draws 1440x816. The
+  launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while
@@ -47,6 +57,8 @@ below are the ones this was built and tested with.
 - A JDK 17 or later (Android Studio's bundled JBR works).
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`).
+- GNU Make and Python, which generate the project's replacement PSP fonts the APK carries
+  ([Storage](#storage)): the ones the desktop build uses ([`SETUP.md`](SETUP.md)).
 - For the showcase demos: PSPDEV, or prebuilt demo PRXs, as for the desktop showcase
   ([`SHOWCASE.md`](SHOWCASE.md)).
 
@@ -60,6 +72,16 @@ The Gradle project is `android/settings.gradle.kts` and `android/build.gradle.kt
 repository's top-level CMake project and links each bundled title with `nk_add_title_runtime()`. A debug build
 merges `android/app/src/debug/AndroidManifest.xml`, which lets `adb shell am start` open `TitleActivity` for
 device tests; a release build keeps that activity private.
+
+The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
+number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
+refuses an update with a lower one, so the code follows the version's order: `(MAJOR*100 + MINOR)*100 + PATCH`,
+times 1000, plus 0 for `X.Y.Z-dev`, N for `X.Y.Z-rc.N` and 999 for the release, so `0.0.4` is 4999, `0.1.0-dev`
+100000 and `0.1.0` 100999. The scheme takes MAJOR up to 209, MINOR and PATCH up to 99 and `rc.N` up to 998,
+which keeps every code under Google Play's limit of 2,100,000,000 and no two versions on one code. A version of
+any other form, or past those limits, stops the build with the version it read. So does a header that defines it
+other than once, as one string literal with at most a comment after it: C joins `"0.1.0" "-dev"` into
+`0.1.0-dev`, so that form is refused, not read as `0.1.0`. A release freeze changes only the header.
 
 1. Build the launcher-only APK once, for the SDL3 library the demo packages link against, and
    take that library out of it:
@@ -239,6 +261,20 @@ The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folde
 the two folders above and nothing else: copy both into `files/package-import/`. The PC's own
 package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
+
+The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
+a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the
+dialog, never in the PC build's card or the PC package's status, and logs to
+`logs/build_<disc-id>_android.log`. When it is written, a card gives the export's folder, how to
+copy it to the phone and **Open folder**. A missing or unusable NDK opens one screen that names
+the NDK version and how to install it, with **Check again**; any other refusal shows its words
+and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
+tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
+until you choose **Download**, and the build for Android starts when the tools are installed.
+Two images with one disc ID (a retail disc and its translation) share the export folder, as the
+app keeps one package per disc ID: the one built last is there. Until the player closes, the
+other image's dialog says that building it replaces that export; the player does not remember
+the export after a restart, so then Build replaces the folder without that note.
 
 - **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
@@ -564,11 +600,22 @@ leave the folder, damaged headers and archives that end early.
 
 The player's data, settings, caches, logs and saves are in `Nakagawa/` in the app's private
 files folder (`NK_ANDROID_DATA_DIR`, set by the activities), the folder name every host uses. The files the APK bundles (`assets/`
-with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
+with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `font/` with the project's
+replacement PSP fonts, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
 unpacked into the files folder itself on the first start after an install or update, and it is
 the working directory: SDL resolves a relative path against that folder, so `SDL_GetBasePath()`
 (`./` on Android) finds them, and the launcher finds `demos/` there as the desktop player finds
 it beside its program.
+
+The project fonts are the 18 PGFs `make project-fonts` generates (`mk/housekeeping.mk`), each
+with its licence text (`<name>-OFL.txt`) and manifest (`<name>.json`), as the desktop player ships
+them ([`font/README.md`](../font/README.md)). The Gradle build runs that target itself
+(`generateProjectFonts`), so it needs GNU Make and the Python the repository uses: `mingw32-make`
+and `python` on Windows, `make` and `python3` elsewhere, or the programs `-Pnk.make=` and
+`-Pnk.python=` name. A title launch names `<files>/font` as `SR_FONTDIR` when its data folder holds
+no `font/` (`nk_launch_project_font_root`, #4012), a title started straight through
+`TitleActivity` gets the same folder, and the title page's font check reads it too, so a game the
+user has not imported their PSP's fonts for draws its text with these stand-ins.
 
 The unpack deletes each bundled folder before it copies the new one, and writes its stamp last,
 so an interrupted one is done again on the next start. It is not atomic: until then a demo
@@ -599,6 +646,43 @@ already in progress, so closing the launcher detaches a worker still in such a c
 `DISC_IMPORT_FAILED` in the player log. If the provider returns, the worker rolls back its
 pending disc copy. If the process exits first, the next startup recovers it. A provider still
 holding the import lock can refuse another disc import until its call returns or the process exits.
+
+## What the device and the stores read
+
+`tools.test_android_build.AndroidDeviceFacingResourceTests` checks each of these.
+
+- **Icon.** `android:icon` is `res/mipmap-anydpi/ic_launcher.xml`, an adaptive icon: the mark of
+  `docs/images/brand/nakagawa-mark-dark.svg` (`res/drawable/ic_launcher_foreground.xml`, 48 dp
+  inside the 66 dp safe zone every launcher mask keeps) on the Windows icon's ink colour, and the
+  same mark as the monochrome layer Android 13 and later draw as a themed icon. With minSdk 29
+  every device draws the adaptive icon, so there are no density PNGs. Android 12 and later show
+  it on the splash screen too.
+- **Backup.** `allowBackup="false"` stops cloud backup, and `android:dataExtractionRules`
+  (`res/xml/data_extraction_rules.xml`) excludes all of the app's files, its device-protected
+  files and its external files from both cloud backup and device-to-device transfer, which
+  `allowBackup` alone does not stop on every device. The files hold the user's discs, packages
+  and saves.
+- **Game Mode.** `res/xml/game_mode_config.xml` declares no battery or performance mode and
+  allows neither downscaling nor a frame-rate override (owner decision, 2026-12-08). Changing
+  that is a change to that one file.
+- **Vulkan 1.1 is required.** `uses-feature android.hardware.vulkan.version` is `0x401000`
+  (Vulkan 1.1.0 in `VkPhysicalDeviceProperties::apiVersion`'s encoding) with
+  `android:required="true"`. The game presenter creates a Vulkan 1.1 instance
+  (`src/rt/gpu_sdl3vk/sdl3vk.c`) and its shaders are SPIR-V 1.3 (`tools/shader_embed.py`), and
+  outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter: without Vulkan 1.1 a game
+  runs with no picture, though the launcher, drawn by SDL's renderer, still opens. Android does
+  not check `uses-feature` when an APK is installed directly; a store that filters by features,
+  such as Google Play, does not offer the app to a device without hardware Vulkan 1.1. No
+  `vulkan.level` is declared, because the presenter checks for each optional device feature it
+  uses.
+- **Store texts and images.** `fastlane/metadata/android/en-US/` is the layout F-Droid and
+  fastlane read: `title.txt`, `short_description.txt` (80 characters at most),
+  `full_description.txt` (4000), one `changelogs/<versionCode>.txt` per release (500;
+  `changelogs/100999.txt` is 0.1.0's, the versionCode the release scheme of
+  [#4017](https://github.com/Jstar269/Nakagawa-Recomp/issues/4017) gives it), and
+  `images/icon.png` (512 px, drawn by `tools/make_app_icon.py` as the Windows icon is) and
+  `images/featureGraphic.png` (1024 x 500, the mark and the wordmark of
+  `docs/images/brand/og-card-2.png`).
 
 ## Limits
 

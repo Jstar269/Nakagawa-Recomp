@@ -4,9 +4,11 @@
 package io.github.jstar269.nakagawa;
 
 import android.content.Context;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -98,6 +100,16 @@ public class TitleActivity extends SDLActivity {
                     + ": the runtime did not start");
             endProcess(EXIT_NOT_STARTED);
             return;
+        }
+        // Edge to edge (#4001): the runtime makes the game window fullscreen, which SDL turns
+        // into immersive mode with both system bars hidden, and the window may also lie in a
+        // display cutout, so no strip of the display is kept back. SDL asks Android for the
+        // cutout from Android 11 on, as it applies the fullscreen style; Android 10 needs it here.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(attributes);
         }
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);

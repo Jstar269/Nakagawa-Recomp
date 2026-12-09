@@ -693,6 +693,38 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
     }
 }
 
+/* Build for Android > Choose APK (#3956): one file, through the same hand-off. */
+static PlayerFolderPick s_apk_pick;
+
+static void trigger_apk_picker(SDL_Window *window, PlayerApp *app) {
+    trigger_folder_picker(PLAYER_HOST_PICK_APK, &s_apk_pick, window, app);
+}
+
+static void player_take_apk_pick(PlayerApp *app) {
+    int state = SDL_GetAtomicInt(&s_apk_pick.state);
+    if (state == 0) return;
+    SDL_SetAtomicInt(&s_apk_pick.state, 0);
+    if (state == 1) {
+        (void)snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path), "%s",
+                       s_apk_pick.path);
+        app->android_export.apk_pick_ready = true;
+    } else if (state == 3) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", s_apk_pick.error);
+        player_app_set_error_with_details(
+            app, "ANDROID_APK_PICKER_FAILED", "The file picker didn't open",
+            "Nakagawa couldn't show a file picker, so no APK was chosen. Try again; if it "
+            "keeps happening, copy the details and report it.",
+            s_apk_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                    : app->active_view);
+    } else if (state == 4) {
+        player_app_set_error(
+            app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
+            "The APK you picked is too deep in other folders for Nakagawa to read. Move it "
+            "somewhere shorter, such as your Desktop, and choose it from there.",
+            "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    }
+}
+
 static void player_take_save_folder_pick(PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_save_pick.state);
     if (state == 0) return;
@@ -8535,6 +8567,16 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_save_folder_pick(app);
+    if (app->android_export.request_apk_picker) {
+        if (!player_ui_test_active(&run->ui_test)) {
+            app->android_export.request_apk_picker = false;
+            trigger_apk_picker(run->window, app);
+        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_apk_pick)) {
+            /* The UI test's PICK_FILE answers it, through the same hand-off. */
+            app->android_export.request_apk_picker = false;
+        }
+    }
+    player_take_apk_pick(app);
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_texpack_folder_picker = false;
@@ -8691,7 +8733,11 @@ static void player_frame_requests(PlayerRun *run) {
        build counts as done only once its child has exited cleanly. A finished
        tools download leaves the session complete too; that is the prerequisite
        card's, not a package build's. */
-    if (app->build_session.is_complete && !app->build_session.is_building &&
+    if (player_app_build_session_is_android_export(app)) {
+        /* A build for Android (#3956): its package is the export, never this PC's, so there
+           is no package check and no Play; the dialog shows where it is, once per session. */
+        (void)player_app_apply_android_export_outcome(app);
+    } else if (app->build_session.is_complete && !app->build_session.is_building &&
         !app->build_session.is_failed && !run->build_check_pending &&
         !build_check_session_already_handled &&
         !player_app_build_session_is_prerequisite_fetch(app)) {

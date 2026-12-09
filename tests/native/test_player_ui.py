@@ -7263,6 +7263,43 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
 
+    JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+
+    def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
+        """The frames of a one-title library, the Japanese face read on first need, or with
+        NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500"),
+            env_extra={"NK_UI_TEST_EAGER_FONTS": "1"} if eager else None,
+            library_titles=1, library_first_title_name=title_name)
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        frames = [frame for frame in parse_frames(stdout) if frame["view"] == "library"]
+        self.assertGreater(len(frames), 3, stdout)
+        return frames
+
+    def test_a_latin_library_never_reads_the_japanese_font(self) -> None:
+        """#4027: the Japanese face (most of the font set's bytes) is read only when a text
+        needs it. A library of Latin names draws the same picture without ever reading it.
+        Failing-before: the launcher read every face at start-up and reported no font_bytes."""
+        lazy = self.library_fonts("Synthetic title", eager=False)
+        eager = self.library_fonts("Synthetic title", eager=True)
+        japanese = self.JAPANESE_FONT.stat().st_size
+        self.assertEqual({frame["font_bytes"] for frame in eager}, {eager[0]["font_bytes"]})
+        self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
+                         {int(eager[0]["font_bytes"]) - japanese})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
+    def test_a_japanese_title_draws_with_its_font_from_its_first_frame(self) -> None:
+        """#4027: a Japanese title name reads the Japanese face while its first frame is laid
+        out, so no frame shows it with missing glyphs, and the library looks as it did with
+        every face read at start-up."""
+        name = "テスト ゲーム"  # katakana: "test game"
+        lazy = self.library_fonts(name, eager=False)
+        eager = self.library_fonts(name, eager=True)
+        self.assertEqual({frame["font_bytes"] for frame in lazy}, {eager[0]["font_bytes"]})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
     def test_problem_report_counts_every_file_beyond_the_list(self) -> None:
         """Audit 2026-11-17 F-8e71bba5: the page lists 16 of the report's files and says
         "and N more" for the rest, counted from every file the ZIP holds.
@@ -9283,6 +9320,42 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["next_route"], "1")
         self.assertEqual(last["next_focus"], self.LIBRARY_ADD)
         self.assertEqual(last["selected_disc"], "TEST00005")
+
+    # Build for Android (#3956, player_ui_nk.h), as the frame records print them.
+    TITLE_ANDROID = str(0x2024)
+    ANDROID_CHOOSE = str(0x4481)
+    ANDROID_BUILD = str(0x4482)
+    ROUTE_ANDROID = "13"
+
+    def test_build_for_android_opens_its_dialog_and_takes_the_apk_picked(self) -> None:
+        """#3956: Build for Android on a game's page opens its dialog with Choose APK
+        focused; the APK picked moves the focus to Build; Back returns to the button.
+        Nothing is built: the press on Build is never made."""
+        apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
+        # One game the user added (SCAL00000): the samples offer no Build for Android. Its
+        # page opens on Saves; Down passes the play mode to Build for Android, beside Add to
+        # Steam in the row under the cards.
+        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_DOWN", "WAIT_MS=80")
+        run = self.run_player(
+            "library", (*to_android, "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={apk}",
+                        "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=200"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [(frame["next_route"], frame["next_focus"]) for frame in frames]
+        self.assertIn(("2", self.TITLE_ANDROID), focus, "the title page offers Build for Android")
+        dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
+        self.assertGreater(len(dialog), 1, f"Build for Android opens its dialog: {focus}")
+        self.assertEqual(dialog[1]["next_focus"], self.ANDROID_CHOOSE,
+                         "with no APK, Choose APK has the first focus")
+        self.assertIn("pick_file answered", str(run["stdout"]), "Choose APK asked for the picker")
+        self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_BUILD,
+                         "the APK picked moves the focus to Build")
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                         ("2", self.TITLE_ANDROID), "Back returns to the button")
+        self.assertEqual(frames[-1]["view"], frames[0]["view"], "nothing was built")
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)

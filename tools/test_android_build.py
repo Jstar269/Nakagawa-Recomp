@@ -37,6 +37,7 @@ from typing import Any
 import unittest
 from unittest import mock
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -708,6 +709,35 @@ class AndroidAppContractTests(unittest.TestCase):
                       "    JNIEnv *env, jclass cls) {\n    (void)cls;\n    (void)android_import_environment(env);",
                       posix)
 
+    def test_reduce_motion_follows_remove_animations(self) -> None:
+        """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
+        The setting puts the animator duration scale at 0, which ValueAnimator.areAnimatorsEnabled
+        (API 26) reports for this process as it changes. Failing-before: the Android build used
+        the POSIX answer, always false, so the waves played whatever the system asked."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        onload = posix[posix.index("JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {"):]
+        onload = onload[:onload.index("\n}\n")]
+        self.assertIn('FindClass(env, "android/animation/ValueAnimator")', onload)
+        self.assertIn('GetStaticMethodID(env, animator, "areAnimatorsEnabled", "()Z")', onload)
+        # Cached before the launcher's own lookups, which return early in a title's library.
+        self.assertLess(onload.index("areAnimatorsEnabled"),
+                        onload.index('FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity")'))
+        android = posix[posix.index("#if defined(__ANDROID__)\n/* \"Remove animations\""):]
+        android, other = android.split("\n#else\n", 1)
+        other = other[:other.index("\n#endif\n")]
+        self.assertIn("bool nk_platform_prefers_reduced_motion(void) {", android)
+        self.assertIn("CallStaticBooleanMethod(env, s_android_animator_class,\n"
+                      "                                                       "
+                      "s_android_animators_enabled);", android)
+        self.assertIn("(*env)->ExceptionClear(env);\n        return false;", android)
+        self.assertIn("return !enabled;", android)
+        self.assertIn("bool nk_platform_prefers_reduced_motion(void) {\n    return false;\n}", other)
+        min_sdk = re.search(r"minSdk = (\d+)", gradle)
+        self.assertIsNotNone(min_sdk, "minSdk")
+        assert min_sdk is not None
+        self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
+
     def test_the_player_starts_after_the_toolchain_variables_reach_native_code(self) -> None:
         """Under an ARM translation layer the player library has its own libc, which took the
         environment when it loaded; variables a toolchain unpack sets later reach it only through
@@ -846,6 +876,117 @@ class AndroidAppContractTests(unittest.TestCase):
                     import_trace = "import " if imported is not None else ""
                     self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_bundled_project_fonts(self) -> None:
+        """#4012: a title started straight through TitleActivity had no SR_FONTDIR, and its
+        runtime looked for the project fonts beside its library, where there are none, so text
+        drawn in a PSP system font was blank. The title's process start now names the folder the
+        APK unpacks them to, <app files>/font, as in-app Play does; a value the launch or the
+        process named is kept, and a folder that is not there is never named."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            with_fonts, without_fonts = work / "files", work / "empty-files"
+            (with_fonts / "font").mkdir(parents=True)
+            without_fonts.mkdir()
+            cases = {
+                "unpacked": ({}, f"NK_ANDROID_APP_DIR={with_fonts}\n", f"fontdir={with_fonts}/font "),
+                "not-unpacked": ({}, f"NK_ANDROID_APP_DIR={without_fonts}\n", "fontdir=(unset) "),
+                "no-app-dir": ({}, None, "fontdir=(unset) "),
+                "launch-named": ({}, f"NK_ANDROID_APP_DIR={with_fonts}\nSR_FONTDIR=/launch/font\n",
+                                 "fontdir=/launch/font "),
+                "process-named": ({"SR_FONTDIR": "/process/font"}, f"NK_ANDROID_APP_DIR={with_fonts}\n",
+                                  "fontdir=/process/font "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_FONTDIR", "NK_ANDROID_APP_DIR", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "font-dir"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 10)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+
+    def test_the_apk_ships_the_project_fonts_where_the_launch_reads_them(self) -> None:
+        """#4012: on Android no project font reached a game, so text drawn in a PSP system font
+        was blank while the title page claimed stand-in fonts. The APK now carries the 18 PGFs
+        `make project-fonts` generates, each with its licence text and manifest, in its "app"
+        tree under font/, which NakagawaHost unpacks to <app files>/font; the launch names that
+        folder as SR_FONTDIR when the asset root has none (nk_launch_project_font_root, with the
+        platform's bundled-files folder, NK_ANDROID_APP_DIR), and the player's font status reads
+        the same folder. A Gradle Sync skips a missing source, so the generation step checks
+        every file."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        script = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", gradle, flags=re.S))
+
+        # The Gradle list is exactly the set the Makefile generates.
+        listed = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)", script, flags=re.S)
+        self.assertIsNotNone(listed, "build.gradle.kts must name the project fonts it ships")
+        assert listed is not None
+        gradle_fonts = set(re.findall(r'"(nk[a-z0-9]+)"', listed.group(1)))
+        makefile = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8")
+        make_fonts = set(re.findall(r"\$\(PROJECT_FONT_GENERATED_DIR\)/(nk[a-z0-9]+)\.pgf:", makefile))
+        make_fonts |= set(re.findall(r"\$\(eval \$\(call PROJECT_(?:LATIN_FACE|FONT)_RULE,[^,]*,[^,]*,(nk[a-z0-9]+)\.pgf",
+                                     makefile))
+        make_fonts |= set(re.findall(r"\$\(eval \$\(call PROJECT_FONT_RULE,[^,]*,(nk[a-z0-9]+)\.pgf", makefile))
+        self.assertEqual(len(make_fonts), 18, sorted(make_fonts))
+        self.assertEqual(gradle_fonts, make_fonts)
+
+        # Generated by the Makefile's own target, checked, then staged under app/font.
+        self.assertRegex(script, r'tasks\.register<Exec>\("generateProjectFonts"\)')
+        self.assertIn('makeProgram, "--no-print-directory", "project-fonts",', script)
+        self.assertIn('"BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",',
+                      script)
+        # The Makefile refuses a BUILD_ROOT inside the checkout but outside its build/ tree.
+        self.assertIn('val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")', script)
+        self.assertIn("inside the checkout but outside its build tree",(ROOT / "Makefile").read_text(encoding="utf-8"))
+        self.assertIn('val projectFontDir = File(projectFontBuildRoot, "project-font")', script)
+        self.assertIn("PROJECT_FONT_GENERATED_DIR := $(BUILD_ROOT)/project-font", makefile)
+        self.assertIn('for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt"))', script)
+        self.assertIn("throw GradleException(", script)
+        stage = script[script.index('tasks.register<Sync>("stageBundledAssets")'):]
+        stage = stage[:stage.index("\n}\n")]
+        self.assertIn("dependsOn(generateProjectFonts)", stage)
+        self.assertRegex(stage, r'from\(projectFontDir\) \{\s*include\(projectFonts\.flatMap \{ '
+                                r'listOf\("\$it\.pgf", "\$it\.json", "\$it-OFL\.txt"\) \}\)\s*into\("app/font"\)\s*\}')
+
+        # The "app" tree is unpacked to the files folder, child by child.
+        host = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        self.assertIn('copyAssetTree(context.getAssets(), "app/" + child, new File(app, child));', host)
+        self.assertIn('setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());', host)
+        self.assertIn('#define NK_FONT_PROJECT_SUBDIR "font"',
+                      (ROOT / "src" / "core" / "nk_font_slots.h").read_text(encoding="utf-8"))
+
+        # The platform names that folder on Android only.
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        bundled = posix[posix.index("bool nk_platform_get_bundled_files_dir("):]
+        bundled = bundled[:bundled.index("\n}\n")]
+        self.assertIn("#if defined(__ANDROID__)", bundled)
+        self.assertIn('getenv("NK_ANDROID_APP_DIR")', bundled)
+
+        # The launch and both font-status readers resolve the folder through the same call.
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        step5 = launch[launch.index("/* 5. Resolve the project font directory"):launch.index("/* 5b.")]
+        self.assertIn("nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))", step5)
+        self.assertIn("nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))",
+                      step5)
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        helper = player[player.index("static void player_project_font_root("):]
+        helper = helper[:helper.index("\n}\n")]
+        self.assertIn("nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))", helper)
+        self.assertIn("nk_launch_project_font_root(data_root, bundled_root, out, out_size)", helper)
+        self.assertEqual(player.count("player_project_font_root(data_root, project_root, sizeof(project_root));"), 1)
+        self.assertEqual(player.count("player_project_font_root(runtime_root, project_root, sizeof(project_root));"), 1)
+        self.assertNotRegex(player, r"nk_font_slot_states\([^,]+, (runtime_root|data_root),")
+
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
         body = shim[shim.index("int nk_android_title_main(int argc, char **argv) {"):]
@@ -862,7 +1003,9 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
         self.assertIn('#define NK_PLAY_GPU_GE "1"',
                       (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
-        self.assertEqual(statements[3], '(void)nk_platform_host_startup("nakagawa-title");')
+        # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
+        self.assertEqual(statements[3], "set_project_font_default();")
+        self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -883,6 +1026,203 @@ class AndroidAppContractTests(unittest.TestCase):
         for entry in ("/android/local.properties", "/android/.gradle/", "/android/app/.cxx/",
                       "/android/.idea/", "/android/app/build/"):
             self.assertIn(entry, ignore.splitlines())
+
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+class AndroidDeviceMetadataTests(unittest.TestCase):
+    """What a device, its launcher, Settings and the package installer read from the APK (the
+    device-metadata audit): the version, the game category and the application's description.
+
+    A device run showed versionName change from 0.1.0-dev to 0.0.4 with versionCode 1 both times:
+    both were typed into the Gradle file at each release freeze, apart from the player's version."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    MANIFEST = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+    STRINGS = ANDROID / "app" / "src" / "main" / "res" / "values" / "strings.xml"
+
+    def _application(self) -> Any:
+        application = ET.parse(self.MANIFEST).getroot().find("application")
+        self.assertIsNotNone(application)
+        return application
+
+    def _strings(self) -> dict[str, str]:
+        return {node.attrib["name"]: node.text or "" for node in ET.parse(self.STRINGS).getroot().iter("string")}
+
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _kotlin_function(self, name: str) -> str:
+        match = re.search(rf"(?ms)^fun {name}\(.*?^\}}$", self._gradle())
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        return match.group(0)
+
+    @staticmethod
+    def _kotlin_strings(text: str) -> list[str]:
+        """The Kotlin string literals in text, their escapes read."""
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+        return [re.sub(r"\\(.)", lambda m: escapes[m.group(1)], literal)
+                for literal in re.findall(r'"((?:[^"\\]|\\.)*)"', text)]
+
+    def _gradle_version_reader(self, header: str) -> str:
+        """Gradle's playerVersionFrom, run with the two patterns the Gradle file itself holds (Kotlin
+        raw strings, the same syntax in Python's re), so a change to either pattern is what is tested
+        here, not a copy of it."""
+        function = self._kotlin_function("playerVersionFrom")
+        self.assertIn("require(definitions.size == 1)", function)
+        self.assertIn(".matchEntire(definitions[0])", function)
+        definitions_pattern, definition_pattern = re.findall(r'Regex\("""(.*?)"""\)', function)
+        definitions = [m.group(0) for m in re.finditer(definitions_pattern, header.replace("\r\n", "\n"))]
+        if len(definitions) != 1:
+            raise ValueError(f"{len(definitions)} definitions")
+        match = re.fullmatch(definition_pattern, definitions[0])
+        if match is None:
+            raise ValueError(f"{definitions[0]!r} is not one literal")
+        return match.group(1)
+
+    def test_the_app_version_is_the_players(self) -> None:
+        gradle = self._gradle()
+        self.assertIn('val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
+        self.assertRegex(gradle, r"(?m)^val playerVersion: String = playerVersionFrom\(playerVersionHeader\.readText\(\), ")
+        self.assertRegex(gradle, r"(?m)^\s*versionName = playerVersion$")
+        self.assertRegex(gradle, r"(?m)^\s*versionCode = androidVersionCode\(playerVersion\)$")
+        # No other assignment anywhere, a build type's or a flavour's, puts a typed number back.
+        self.assertEqual(len(re.findall(r"\bversionName\s*=", gradle)), 1)
+        self.assertEqual(len(re.findall(r"\bversionCode\s*=", gradle)), 1)
+        # The header as it stands reads, and its version is of a form the scheme has a code for.
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        version = self._gradle_version_reader(header)
+        self.assertIn(f'\n#define NK_PLAYER_VERSION "{version}"\n', header)
+        scheme = re.findall(r'Regex\("""(.*?)"""\)', self._kotlin_function("androidVersionCode"))
+        self.assertEqual(len(scheme), 1)
+        self.assertIsNotNone(re.fullmatch(scheme[0], version), version)
+
+    def test_the_version_reader_refuses_what_it_does_not_understand(self) -> None:
+        """C joins adjacent string literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev. A reader
+        that took the first literal gave that dev build the release's versionCode (review of #4019).
+        The expectations are written here by hand; the patterns are the Gradle file's."""
+        taken = {
+            '#define NK_PLAYER_VERSION "0.1.0"\n': "0.1.0",
+            '#define NK_PLAYER_VERSION "0.1.0-dev" /* the next release */\r\n': "0.1.0-dev",
+            '/* a */\n#define NK_PLAYER_VERSION\t"0.1.0-rc.2"  // a candidate\n': "0.1.0-rc.2",
+        }
+        for header, version in taken.items():
+            with self.subTest(header=header):
+                self.assertEqual(self._gradle_version_reader(header), version)
+        refused = [
+            '#define NK_PLAYER_VERSION "0.1.0" "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0""-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" NK_SUFFIX\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev" /* b */\n',
+            '#define NK_PLAYER_VERSION "0.1.0" \\\n    "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* to be\n   continued */\n',
+            '#define NK_PLAYER_VERSION "0.1\\x2e0"\n',
+            '#define NK_PLAYER_VERSION ("0.1.0")\n',
+            '#define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#  define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#define NK_PLAYER_VERSION_MAJOR 0\n',
+            "",
+        ]
+        for header in refused:
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+        # Gradle checks the same on every build: the two-literal form is among its refusals.
+        gradle = self._gradle()
+        check = re.search(r"(?s)\nlistOf\((.*?)\)\.forEach \{ header ->", gradle)
+        self.assertIsNotNone(check)
+        assert check is not None
+        gradle_refused = self._kotlin_strings(check.group(1))
+        self.assertIn('#define NK_PLAYER_VERSION "0.1.0" "-dev"\n', gradle_refused)
+        for header in gradle_refused:
+            with self.subTest(gradle_refuses=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+
+    def test_version_codes_increase_in_release_order(self) -> None:
+        """Android refuses an update with a lower versionCode, so the code must follow the order
+        the update check gives the project's versions (tests/native/test_update_check.c). Gradle
+        checks its own formula on every build against the lists read here; the codes and the
+        order below are written by hand, not computed by a copy of the formula."""
+        gradle = self._gradle()
+        order = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.map \{ androidVersionCode\(it\) \}\.zipWithNext\(\)", gradle)
+        self.assertIsNotNone(order)
+        assert order is not None
+        # The edges a broken stage survives elsewhere: the release stage 999 made 998, or rc.N made
+        # N + 1, gives rc.998 the release's code; rc.10 sorts after rc.2 only by number.
+        self.assertEqual(self._kotlin_strings(order.group(1)),
+                         ["0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998",
+                          "0.1.0", "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99"])
+        codes = re.search(r"(?s)\nmapOf\(([^)]*)\)\.forEach \{ \(version, code\) ->", gradle)
+        self.assertIsNotNone(codes)
+        assert codes is not None
+        expected = {"0.0.4": 4999, "0.1.0-dev": 100000, "0.1.0-rc.1": 100001, "0.1.0-rc.998": 100998,
+                    "0.1.0": 100999, "209.99.99": 2_099_999_999}
+        self.assertEqual({v: int(c) for v, c in re.findall(r'"([^"]+)" to (\d+)', codes.group(1))}, expected)
+        self.assertLess(max(expected.values()), 2_100_000_000)  # the highest versionCode Google Play takes
+        refused = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.forEach \{ version ->", gradle)
+        self.assertIsNotNone(refused)
+        assert refused is not None
+        self.assertLessEqual({"0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0", "0.1.0-beta.1"},
+                             set(self._kotlin_strings(refused.group(1))))
+        # The examples the Gradle comment and the Android page give are those codes.
+        documentation = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        for text in (gradle, documentation):
+            examples = re.findall(r"`?(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?)`?\s+(?:is\s+)?(\d{4,})\b", text)
+            self.assertGreaterEqual(len(examples), 3, examples)
+            for version, code in examples:
+                self.assertEqual(expected[version], int(code), version)
+
+    def test_the_app_is_declared_a_game(self) -> None:
+        """appCategory="game" is the flag the system reads (isGame is the older one): it groups the
+        app with games, and it keeps TitleActivity's landscape on a large screen, where Android 16
+        and later ignore the orientation of an app that targets API 36 or later."""
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}appCategory"), "game")
+        self.assertEqual(application.get(f"{ANDROID_NS}isGame"), "true")
+        gradle = self.GRADLE.read_text(encoding="utf-8")
+        target = re.search(r"(?m)^\s*targetSdk = (\d+)$", gradle)
+        assert target is not None
+        self.assertGreaterEqual(int(target.group(1)), 36)  # the reason the flag is needed
+
+    def test_the_application_says_what_it_is(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}label"), "@string/app_name")
+        self.assertEqual(application.get(f"{ANDROID_NS}description"), "@string/app_description")
+        strings = self._strings()
+        description = strings.get("app_description", "")
+        for fact in ("PSP games you own", "no game data", "Experimental on Android"):
+            self.assertIn(fact, description)
+        for name, text in strings.items():
+            self.assertNotRegex(text, r"(?i)\b(sony|playstation)\b", name)
+
+    def test_settings_name_the_app_in_full_and_the_launcher_shortly(self) -> None:
+        """Owner decision 2026-12-08: Settings > Apps and the package installer, which read the
+        application's label, say "Nakagawa Recomp"; the launcher, which reads the launcher
+        activity's label, keeps "Nakagawa" under the icon."""
+        strings = self._strings()
+
+        def label(element: Any) -> str:
+            reference = element.get(f"{ANDROID_NS}label")
+            self.assertIsNotNone(reference)
+            match = re.fullmatch(r"@string/([a-z0-9_]+)", reference)
+            self.assertIsNotNone(match, reference)
+            assert match is not None
+            return strings[match.group(1)]
+
+        application = self._application()
+        self.assertEqual(label(application), "Nakagawa Recomp")
+        launchers = [activity for activity in application.findall("activity")
+                     if any(category.get(f"{ANDROID_NS}name") == "android.intent.category.LAUNCHER"
+                            for category in activity.iter("category"))]
+        self.assertEqual(len(launchers), 1)
+        self.assertEqual(label(launchers[0]), "Nakagawa")
+
+    def test_uninstall_offers_to_keep_the_users_data_and_nothing_is_backed_up(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}hasFragileUserData"), "true")
+        self.assertEqual(application.get(f"{ANDROID_NS}allowBackup"), "false")
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
@@ -1297,6 +1637,35 @@ class AndroidPackageExportTests(unittest.TestCase):
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
         self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
+
+    def test_the_player_knows_every_refusal_and_names_the_pinned_ndk(self) -> None:
+        # The player's Build for Android dialog reads the code a refusal starts with: its
+        # table is exactly the ANDROID_* codes nk_cli.py refuses an export with, and its NDK
+        # screen names the version discovery accepts.
+        cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
+        refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
+        refusals.discard("ANDROID_EXPORT_ENV")
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        self.assertEqual(set(re.findall(r'"(ANDROID_[A-Z0-9_]+)"', table.group(1))), refusals)
+        text = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        for name in ("NK_UI_EN_REMOVE_ANDROID_NDK_NOTE", "NK_UI_EN_REMOVE_ANDROID_NDK_STEPS"):
+            line = re.search(rf"#define {name} (.*)", text)
+            self.assertIsNotNone(line, name)
+            assert line is not None
+            self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
+        # The result card sends the export to the folder the app's launcher imports from.
+        launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                    "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn('getExternalFilesDir("package-import")', launcher)
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
+        assert steps is not None
+        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
@@ -2304,8 +2673,10 @@ _TITLE_SHIM_HARNESS = r"""
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int nk_android_title_main(int argc, char **argv);
@@ -2338,6 +2709,21 @@ bool nk_platform_android_import_environment(void *jni_env) {
     }
     say("import ");
     return true;
+}
+
+/* The platform's bundled-files folder and folder probe, as on Android (nk_platform_posix.c):
+   NK_ANDROID_APP_DIR, the folder the APK's "app" tree is unpacked to. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    const char *app_dir = getenv("NK_ANDROID_APP_DIR");
+    if (!out_path || max_len == 0) return false;
+    out_path[0] = '\0';
+    if (!app_dir || !app_dir[0]) return false;
+    int written = snprintf(out_path, max_len, "%s", app_dir);
+    return written > 0 && (size_t)written < max_len;
+}
+bool nk_platform_dir_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static const char *s_startup_app_dir;
@@ -2397,6 +2783,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
         say(ge ? ge : "(unset)");
         say(" ");
         return 8;
+    }
+    if (strcmp(mode, "font-dir") == 0) {
+        const char *font = getenv("SR_FONTDIR");
+        say("fontdir=");
+        say(font ? font : "(unset)");
+        say(" ");
+        return 10;
     }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
@@ -2822,6 +3215,127 @@ class AndroidShowcaseBuildTests(unittest.TestCase):
         for package in self._packages():
             with self.subTest(package=package.name):
                 self.assertEqual(android_package_manifest_problems(package), [])
+
+
+class AndroidDeviceFacingResourceTests(unittest.TestCase):
+    """What a device reads from the app besides its code (#4017): the launcher icon, the
+    backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""
+
+    NS = "{http://schemas.android.com/apk/res/android}"
+    RES = ANDROID / "app" / "src" / "main" / "res"
+    STORE = ROOT / "fastlane" / "metadata" / "android" / "en-US"
+
+    def _manifest(self) -> Any:
+        import xml.etree.ElementTree as ET
+        return ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
+
+    def _resource(self, reference: str | None, folder: str) -> Any:
+        """The root element of the XML resource a manifest reference such as @xml/name names."""
+        import xml.etree.ElementTree as ET
+        self.assertIsNotNone(reference, f"the manifest names no {folder} resource")
+        assert reference is not None
+        match = re.fullmatch(r"@([a-z]+)/([a-z0-9_]+)", reference)
+        self.assertIsNotNone(match, reference)
+        assert match is not None
+        self.assertEqual(match.group(1), folder.split("-")[0], reference)
+        path = self.RES / folder / f"{match.group(2)}.xml"
+        self.assertTrue(path.is_file(), f"{reference} names no file at {path}")
+        return ET.parse(path).getroot()
+
+    def test_the_launcher_icon_is_the_project_mark_on_every_mask(self) -> None:
+        application = self._manifest().find("application")
+        icon = self._resource(application.get(f"{self.NS}icon"), "mipmap-anydpi")
+        self.assertEqual(icon.tag, "adaptive-icon")
+        layers = {child.tag: child for child in icon}
+        self.assertEqual(set(layers), {"background", "foreground", "monochrome"})
+        # The monochrome layer is what Android 13's themed icons draw: the same mark.
+        self.assertEqual(layers["monochrome"].get(f"{self.NS}drawable"),
+                         layers["foreground"].get(f"{self.NS}drawable"))
+        foreground = self._resource(layers["foreground"].get(f"{self.NS}drawable"), "drawable")
+        self.assertEqual(foreground.tag, "vector")
+        self.assertEqual((foreground.get(f"{self.NS}viewportWidth"),
+                          foreground.get(f"{self.NS}viewportHeight")), ("108", "108"))
+        paths = foreground.findall("path")
+        self.assertTrue(paths)
+        # Every point of the mark inside the 66 dp safe zone in the middle of the 108 dp layer,
+        # the part every launcher mask keeps.
+        for path in paths:
+            numbers = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", path.get(f"{self.NS}pathData"))]
+            self.assertTrue(numbers)
+            for value in numbers:
+                self.assertGreaterEqual(value, 21.0)
+                self.assertLessEqual(value, 87.0)
+
+    def test_backup_and_device_transfer_copy_none_of_the_users_data(self) -> None:
+        application = self._manifest().find("application")
+        self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
+        rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
+        self.assertEqual(rules.tag, "data-extraction-rules")
+        for section in ("cloud-backup", "device-transfer"):
+            element = rules.find(section)
+            self.assertIsNotNone(element, section)
+            assert element is not None
+            self.assertEqual(element.findall("include"), [], section)
+            excluded = {(rule.get("domain"), rule.get("path")) for rule in element.findall("exclude")}
+            self.assertEqual(excluded, {("root", "."), ("device_root", "."), ("external", ".")}, section)
+        # The store text promises exactly this.
+        self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
+                      (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_game_mode_allows_no_system_intervention(self) -> None:
+        application = self._manifest().find("application")
+        config = [meta for meta in application.findall("meta-data")
+                  if meta.get(f"{self.NS}name") == "android.game_mode_config"]
+        self.assertEqual(len(config), 1)
+        game_mode = self._resource(config[0].get(f"{self.NS}resource"), "xml")
+        self.assertEqual(game_mode.tag, "game-mode-config")
+        self.assertEqual({key.removeprefix(self.NS): value for key, value in game_mode.attrib.items()},
+                         {"supportsBatteryGameMode": "false", "supportsPerformanceGameMode": "false",
+                          "allowGameDownscaling": "false", "allowGameFpsOverride": "false"})
+
+    def test_games_need_vulkan_1_1_and_the_manifest_says_so(self) -> None:
+        # What the game presenter asks for: a Vulkan 1.1 instance and SPIR-V 1.3 shaders, and
+        # outside Windows gui_init has no other presenter to fall back to.
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("ai.apiVersion = VK_API_VERSION_1_1;", sdl3vk)
+        shader_embed = (ROOT / "tools" / "shader_embed.py").read_text(encoding="utf-8")
+        self.assertIn('TARGET_ENV = "vulkan1.1"', shader_embed)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        self.assertIn("no Win32/GDI presenter exists on", gui)
+        features = {feature.get(f"{self.NS}name"): feature
+                    for feature in self._manifest().findall("uses-feature")}
+        vulkan = features["android.hardware.vulkan.version"]
+        # VkPhysicalDeviceProperties::apiVersion's encoding: major << 22 | minor << 12 | patch.
+        self.assertEqual(int(vulkan.get(f"{self.NS}version"), 16), (1 << 22) | (1 << 12))
+        self.assertEqual(vulkan.get(f"{self.NS}required"), "true")
+        self.assertNotIn("android.hardware.vulkan.level", features)
+        self.assertIn("Vulkan 1.1", (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_the_store_texts_fit_the_store_and_name_no_trademark(self) -> None:
+        limits = {"title.txt": 50, "short_description.txt": 80, "full_description.txt": 4000}
+        for name, limit in limits.items():
+            with self.subTest(name=name):
+                text = (self.STORE / name).read_text(encoding="utf-8")
+                self.assertTrue(text.strip())
+                self.assertLessEqual(len(text.strip()), limit)
+        self.assertEqual((self.STORE / "title.txt").read_text(encoding="utf-8").strip(), "Nakagawa Recomp")
+        changelogs = sorted((self.STORE / "changelogs").iterdir())
+        self.assertTrue(changelogs)
+        for changelog in changelogs:
+            with self.subTest(changelog=changelog.name):
+                self.assertRegex(changelog.name, r"^[1-9][0-9]*\.txt$")
+                self.assertLessEqual(len(changelog.read_text(encoding="utf-8").strip()), 500)
+        for text_file in [*(self.STORE / name for name in limits), *changelogs]:
+            with self.subTest(text=text_file.name):
+                self.assertNotRegex(text_file.read_text(encoding="utf-8").lower(), r"sony|playstation")
+
+    def test_the_store_images_have_the_stores_sizes(self) -> None:
+        for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
+            with self.subTest(name=name):
+                data = (self.STORE / "images" / name).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(data[12:16], b"IHDR")
+                self.assertEqual(struct.unpack(">II", data[16:24]), size)
 
 
 if __name__ == "__main__":

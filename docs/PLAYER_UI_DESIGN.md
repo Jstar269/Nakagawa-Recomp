@@ -90,8 +90,10 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 ### Type
 
 Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
-back to Geist and then Noto Sans JP. Sizes are logical px; tracking is CSS letter-spacing (it follows every
-character).
+back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
+character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
+the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
 | --- | --- | --- | --- | --- |
@@ -292,7 +294,7 @@ is painted over.
 Tokens are in seconds (`NK_UI_MOTION_*`): fast 0.12 (focus, press), base 0.20 (toast, tab rule), slow 0.50 (art
 crossfade); art appears after a 0.6 s rest. The preview-music tokens (after 1.1 s, fading in over 1.0 s and out
 over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. Reduce motion (the setting, or
-with it on Automatic, Windows' Animation effects turned off) makes every duration a cut and holds the waves on one
+with it on Automatic, Windows' Animation effects turned off or Android's Remove animations on) makes every duration a cut and holds the waves on one
 frame. Nothing ever needs motion to be understood.
 
 The art rest: once focus has rested on a game's card for 0.6 s (`NK_UI_MOTION_ART_REST`), the player reads that
@@ -535,8 +537,9 @@ package builds), then a `BODY_S` line saying it is an optional enhancement made 
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
 primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
-STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
-button). ADD TO STEAM and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
+STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
+[Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
+button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
 Prompt bar: MOVE, SELECT, BACK.
@@ -658,6 +661,43 @@ Add to Steam again; no restart follows), the list unreadable (left as it was), o
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
 
+### Build for Android (built)
+
+BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a flow card, 640 px wide, over it
+(#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
+[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
+stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
+this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
+anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
+the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD PACKAGE's, behind its consent
+card, per build.) A box follows: NAKAGAWA APK
+in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
+kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
+files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
+once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
+is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
+game), so when another image with the same disc ID has been built since the player started, this image's dialog
+shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
+across a restart.
+
+While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
+build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
+card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
+or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
+When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
+build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
+`ready`, the export's folder in `DATA`, how to put it on the phone (copy its `packages` and `title-input-identities`
+folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`, then choose Import and play on the game
+there), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
+
+Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
+screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
+installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
+CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
+BACK.
+
 ### Cheats (built)
 
 CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
@@ -738,6 +778,7 @@ sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Auto
 100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
 (Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
+and Android's Remove animations,
 read every frame, so a change there applies at once). The four buttons share one column; at a larger text size it is
 as wide as the widest label, and the sentences go under the buttons when beside it a sentence would be cut.
 PLAY MODE opens Settings > Enhanced (the play modes, docs/ENHANCEMENT_CONTRACT.md section 10). The library's global
@@ -1109,7 +1150,8 @@ wording, do not exist yet.
   and the on-screen keyboard's keys, small so that a row of cards still fits under the find box at 1280 x 720. The
   interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
   scales type alone, with the layout reflowing around it.
-- Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects.
+- Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
+  Remove animations.
 - Launcher sounds are off by default and never replace a visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.

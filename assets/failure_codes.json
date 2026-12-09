@@ -750,6 +750,12 @@
         "player"
       ]
     },
+    "PACKAGE_CODE_CAPTURE_INVALID": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
@@ -1574,6 +1580,54 @@
     },
     "TEXTURE_PACK_PICKER_FAILED": {
       "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_REQUIRED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_UNREADABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_NDK_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_NDK_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_SDL3_HEADERS_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_EXPORT_STOCK_ONLY": {
+      "stage": "package",
       "in": [
         "player"
       ]

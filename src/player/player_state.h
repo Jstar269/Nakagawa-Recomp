@@ -663,6 +663,40 @@ typedef struct {
     char bundle_root[NK_MAX_PATH];
 } PlayerPrerequisiteState;
 
+/* Build for Android (#3956, Experimental): a game's page builds its stock package for the
+   Nakagawa Android app here on the PC (nk_cli.py build-package --target android
+   --android-apk) into <user data>/exports/android/<disc>/, laid out as the app's import
+   folder. The export runs in the one build session and never touches the PC package, its
+   check or its status. */
+typedef enum {
+    PLAYER_ANDROID_EXPORT_IDLE = 0,    /* nothing built for this game yet, or it was stopped */
+    PLAYER_ANDROID_EXPORT_BUILDING,
+    PLAYER_ANDROID_EXPORT_READY,       /* folder holds the export */
+    PLAYER_ANDROID_EXPORT_NDK_MISSING, /* ANDROID_NDK_MISSING or _UNUSABLE: the NDK screen */
+    PLAYER_ANDROID_EXPORT_FAILED       /* failure_code (may be empty) and failure_message */
+} PlayerAndroidExportState;
+
+typedef struct {
+    /* The APK chosen in the dialog, kept for every game until the player closes. */
+    char apk_path[NK_MAX_PATH];
+    /* The game the rest is for. */
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char iso_path[NK_MAX_PATH];
+    PlayerAndroidExportState state;
+    uint64_t session_generation;       /* the export's build session, 0 before one */
+    char folder[NK_MAX_PATH];          /* READY: <user data>/exports/android/<disc> */
+    char failure_code[48];             /* an ANDROID_* code nk_cli.py named, or "" */
+    char failure_message[512];         /* what the build said, without the code */
+    char log_file_path[NK_MAX_PATH];
+    /* The dialog's Choose APK asks main.c for the file picker; main.c puts the file picked
+       in apk_path and sets apk_pick_ready. A cancelled picker changes nothing. */
+    bool request_apk_picker;
+    bool apk_pick_ready;
+    /* The build tools download was started by this export: it builds for Android when the
+       download ends, not for the PC. */
+    bool resume_after_tools;
+} PlayerAndroidExport;
+
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
 #define PLAYER_ERROR_DETAILS_MAX (MAX_PATH_LEN * 3 + 512)
@@ -1123,6 +1157,7 @@ struct PlayerApp {
        to the prerequisite card, not the package build card. */
     uint64_t prerequisite_session_generation;
     PlayerPrerequisiteState prerequisites;
+    PlayerAndroidExport android_export;
     PackageBootstrapSession bootstrap_session;
     bool prerequisite_job_started;
     bool prerequisite_fetcher_started;
@@ -3083,6 +3118,43 @@ bool player_app_prereq_resume_build(PlayerApp *app);
 /* True when the build session's state is the prerequisite fetcher's: it reuses the build
    session, and its outcome belongs to the prerequisite card, not to a package build. */
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app);
+/* Build for Android (#3956). Whether games[game_index]'s page offers it: a game of the
+   user's own library (what Add to Steam offers it for), on a PC. */
+bool player_app_can_build_for_android(const PlayerApp *app, int game_index);
+/* The same, for the host `host` (player_app_can_build_for_android asks this host's kind). */
+bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
+                                         NkHostKind host);
+/* What games[game_index]'s dialog shows: android_export's state when the export is that
+   game's own (its disc ID and its image), IDLE for any other game or image; BUILDING only while
+   the build session is that export and runs. */
+PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
+                                                             int game_index);
+/* True when the export that is READY is another image's with games[game_index]'s disc ID.
+   Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
+   image replaces it; the dialog says so. */
+bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
+/* True when another build runs (a PC build, or Android's for another game or image), so
+   games[game_index]'s Build waits. */
+bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
+/* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
+   shows that screen again. */
+void player_app_android_export_leave_ndk(PlayerApp *app);
+/* Builds games[game_index]'s stock package for the Android app chosen in
+   android_export.apk_path, when no build runs. False, with nothing started, when there is no
+   APK or a build runs; a refusal on the way (no build tools, no data folder) opens its card as
+   a PC build's does, and a needed build tools download builds for Android when it ends. */
+bool player_app_start_android_export(PlayerApp *app, int game_index);
+/* True when the build session is a build for Android: its outcome is the dialog's, never the
+   PC package check's or the error card's. */
+bool player_app_build_session_is_android_export(const PlayerApp *app);
+/* Records a finished build for Android in android_export once per session: READY with the
+   export's folder, NDK_MISSING, FAILED with the code and message nk_cli.py gave, or IDLE when
+   it was stopped. False when there is nothing new to record. */
+bool player_app_apply_android_export_outcome(PlayerApp *app);
+/* The ANDROID_* code a build for Android stopped with, read from the start of its message
+   ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
+   the whole message, when the message starts with no code the player knows. */
+const char *player_android_export_code(const char *message, const char **rest);
 bool player_app_open_prerequisite_about(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
