@@ -685,8 +685,9 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
 /* Whether `path` is longer than the file APIs this process uses accept, so a
  * create or open of it fails for its length alone. On Win32 that is MAX_PATH
  * (260 with the terminator; 248 for a new directory) unless the process has
- * long paths enabled; on POSIX, PATH_MAX. A caller asks only after the create
- * or open failed, to tell a too-long path apart from a damaged input. */
+ * long paths enabled; on POSIX, PATH_MAX. A caller may ask after a create or
+ * open failed, to tell a too-long path apart from a damaged input, or before it
+ * creates anything, as Bring In does for every path it would write (#3854). */
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory);
 
 /* Process handle abstraction */
