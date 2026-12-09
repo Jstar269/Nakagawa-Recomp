@@ -1410,6 +1410,29 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertFalse(self._entry().is_symlink())
         self.assertTrue(kept.is_file())
 
+    def test_removing_behind_a_linked_folder_is_refused_and_the_writer_checks_for_itself(self):
+        dest = self._unpacked_archive()
+        self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry")[0], 0)
+        # The applications folder becomes a link to a folder that holds this copy's entry.
+        elsewhere = self.root / "elsewhere"
+        self._entry().parent.rename(elsewhere)
+        self._link(self._entry().parent, elsewhere, folder=True)
+        before = self._tree(elsewhere)
+        status, _out, err = self._run_main("--dest", str(dest), "--remove-desktop-entry")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_LINK", err)
+        self.assertEqual(self._tree(elsewhere), before)
+        self.assertTrue(self._icon().is_file())
+        # The writer refuses a link on its own, whoever calls it.
+        victim = self.root / "victim.txt"
+        victim.write_bytes(b"another program's file")
+        link = Path(self.data, "icons", "linked.png")
+        self._link(link, victim)
+        with self.assertRaisesRegex(stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINK"):
+            stage_install._write_entry_file(Path(self.data), link, b"new bytes")
+        self.assertEqual(victim.read_bytes(), b"another program's file")
+        self.assertTrue(link.is_symlink())
+
     def test_the_entry_is_replaced_whole_and_leaves_no_temporary_file(self):
         dest = self._unpacked_archive()
         self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry")[0], 0)

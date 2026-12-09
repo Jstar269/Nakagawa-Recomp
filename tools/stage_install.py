@@ -596,7 +596,6 @@ def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
     """
     _refuse_entry_links(base, target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    _refuse_entry_links(base, target)
     handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(handle, "wb") as stream:
