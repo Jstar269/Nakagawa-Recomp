@@ -25,6 +25,10 @@
 //     places user-partition blocks of each type (Low, High, LowAligned, HighAligned), the
 //     256-byte slot rounding of High blocks, what the aligned types do with their alignment,
 //     and the refused alignments. Every block is the probe's and is freed.
+//   CASE=partition-frag (PSP-KERNEL-PARTITION-002): the follow-up to #3908: which free range
+//     sceKernelAllocPartitionMemory takes in the user partition when free memory is fragmented,
+//     for Low, High, LowAligned and HighAligned, and where the block lies in it. Every block is
+//     the probe's and is freed.
 //
 // These cells live apart from probe_hle_issues.c because they do what that file may not:
 // they write and remove a Memory Stick file and directory, allocate partition memory, and
@@ -68,6 +72,7 @@ PSP_HEAP_SIZE_KB(64);
 #define KS_CASE_IO_UMD_EOF 137
 #define KS_CASE_SAFE_SCALAR 141
 #define KS_CASE_PARTITION_PLACE 200
+#define KS_CASE_PARTITION_FRAG 202
 #if PSP_ORACLE_CASE == KS_CASE_KERNEL_SEM
 #define HLE_CAMPAIGN_ID "kernel-semantics"
 #define HLE_TEST_ID "PSP-KERNEL-SEM-001"
@@ -88,6 +93,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "partition-place"
 #define HLE_TEST_ID "PSP-KERNEL-PARTITION-001"
 #define HLE_LOG "host0:/partition_place_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_PARTITION_FRAG
+#define HLE_CAMPAIGN_ID "partition-frag"
+#define HLE_TEST_ID "PSP-KERNEL-PARTITION-002"
+#define HLE_LOG "host0:/partition_frag_log.txt"
 #else
 #error probe_kernel_semantics.c has no case for this PSP_ORACLE_CASE
 #endif
@@ -1776,6 +1785,236 @@ static void pp_run(void)
 }
 #endif /* KS_CASE_PARTITION_PLACE */
 
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_PARTITION_FRAG
+/* The follow-up to #3908 (PSP-KERNEL-PARTITION-002): which free range sceKernelAllocPartitionMemory
+   takes in the user partition (2) when free memory is fragmented. Each row makes its own
+   fragmentation at one end of the largest free range: blocks allocated one after another, then
+   two of them ("holes" h1 and h2) freed, each beside a held 0x1000 spacer (s1, s2). Every request
+   is 0x90000 bytes, more than the total free size outside the largest free block on the
+   PSP-KERNEL-PARTITION-001 run (0x8b600), so only a hole or the rest of the largest range can
+   hold it. Each request is freed before the next. Addresses are sceKernelGetBlockHeadAddr; a
+   word that does not apply is HLE_SENTINEL. The "layout" word is 1 when every layout block lies
+   where the row puts it (packed, as PSP-KERNEL-PARTITION-001 measured), else 0, and then no
+   request is made. Rows, in the order run:
+
+   pf-free-start         sceKernelMaxFreeMemSize, sceKernelTotalFreeMemSize
+   pf-low-fit            Low h1 0xc0000, s1, h2 0xa0000, s2, bottom-up from the lowest free
+                         address; h1 and h2 freed. Words: the four addresses, layout; then uid
+                         and address of Low, LowAligned at 0x100 and LowAligned at 0x10000.
+                         First fit takes h1 (lower, larger), best fit h2 (smaller), and a rule
+                         that takes the largest range lies above s2.
+   pf-low-aligned-skip   Low pad from the lowest free address L up to P + 0x8000 (P: L rounded up
+                         to 0x10000), h1 0x97000, s1, h2 0xc0000, s2; h1 and h2 freed. h1 holds
+                         0x90000 but not at alignment 0x10000. Words: the five addresses,
+                         layout; uid and address of LowAligned at 0x10000, then of Low.
+   pf-high-fit           the High mirror of pf-low-fit, top-down from the top of the highest
+                         free range T: h1 0xc0000 (highest), s1, h2 0xa0000, s2. Words: the four
+                         addresses, layout; High, HighAligned at 0x100, HighAligned at 0x10000.
+   pf-high-aligned-skip  T, then High pad from T down to Q - 0x8000 (Q: T rounded down to
+                         0x10000), h1 0x97000, s1, h2 0xc0000, s2; h1 and h2 freed. h1 holds
+                         0x90000 but not at alignment 0x10000. Words: T, the five addresses,
+                         layout; HighAligned at 0x10000, then High.
+   pf-free-end           the free sizes after every free */
+
+#define PF_PART 2
+#define PF_LOW 0
+#define PF_HIGH 1
+#define PF_LOW_ALIGNED 3
+#define PF_HIGH_ALIGNED 4
+#define PF_WORDS 16u
+#define PF_REQ 0x90000u
+#define PF_SPACER 0x1000u
+
+static void pf_fill(uint32_t *out)
+{
+    for (unsigned i = 0; i < PF_WORDS; i++) {
+        out[i] = HLE_SENTINEL;
+    }
+}
+
+static SceUID pf_alloc(int type, SceSize size, uint32_t arg)
+{
+    return sceKernelAllocPartitionMemory(PF_PART, "nkpf", type, size, (void *)(uintptr_t)arg);
+}
+
+static uint32_t pf_addr(SceUID uid)
+{
+    return uid < 0 ? HLE_SENTINEL : (uint32_t)(uintptr_t)sceKernelGetBlockHeadAddr(uid);
+}
+
+static void pf_free(SceUID uid)
+{
+    if (uid >= 0) {
+        (void)sceKernelFreePartitionMemory(uid);
+    }
+}
+
+static void pf_free_sizes(const char *case_id)
+{
+    uint32_t out[2];
+    out[0] = (uint32_t)sceKernelMaxFreeMemSize();
+    out[1] = (uint32_t)sceKernelTotalFreeMemSize();
+    hle_record(case_id, "PASS", out[0], out, 2);
+}
+
+/* One 0x90000 request, freed at once: its uid in out[i], its address in out[i + 1]. */
+static void pf_request(uint32_t *out, unsigned i, int type, uint32_t align)
+{
+    const SceUID uid = pf_alloc(type, PF_REQ, align);
+    out[i] = (uint32_t)uid;
+    out[i + 1u] = pf_addr(uid);
+    pf_free(uid);
+}
+
+static void pf_low_fit(void)
+{
+    uint32_t out[PF_WORDS];
+    pf_fill(out);
+    hle_step("pf-low-fit");
+    const SceUID h1 = pf_alloc(PF_LOW, 0xc0000u, 0);
+    const SceUID s1 = pf_alloc(PF_LOW, PF_SPACER, 0);
+    const SceUID h2 = pf_alloc(PF_LOW, 0xa0000u, 0);
+    const SceUID s2 = pf_alloc(PF_LOW, PF_SPACER, 0);
+    out[0] = pf_addr(h1);
+    out[1] = pf_addr(s1);
+    out[2] = pf_addr(h2);
+    out[3] = pf_addr(s2);
+    const int layout = h1 >= 0 && s1 >= 0 && h2 >= 0 && s2 >= 0 && out[1] == out[0] + 0xc0000u &&
+                       out[2] == out[1] + PF_SPACER && out[3] == out[2] + 0xa0000u;
+    out[4] = layout ? 1u : 0u;
+    pf_free(h1);
+    pf_free(h2);
+    if (layout) {
+        pf_request(out, 5u, PF_LOW, 0u);
+        pf_request(out, 7u, PF_LOW_ALIGNED, 0x100u);
+        pf_request(out, 9u, PF_LOW_ALIGNED, 0x10000u);
+    }
+    pf_free(s2);
+    pf_free(s1);
+    hle_record("pf-low-fit", "PASS", out[6], out, 11);
+}
+
+static void pf_low_aligned_skip(void)
+{
+    uint32_t out[PF_WORDS];
+    pf_fill(out);
+    hle_step("pf-low-aligned-skip");
+    const SceUID probe = pf_alloc(PF_LOW, 0x100u, 0);
+    const uint32_t l = pf_addr(probe);
+    pf_free(probe);
+    if (probe < 0) {
+        hle_record("pf-low-aligned-skip", "PASS", (uint32_t)probe, out, 10);
+        return;
+    }
+    const uint32_t p = (l + 0xffffu) & ~0xffffu;
+    const SceUID pad = pf_alloc(PF_LOW, p + 0x8000u - l, 0);
+    const SceUID h1 = pf_alloc(PF_LOW, 0x97000u, 0);
+    const SceUID s1 = pf_alloc(PF_LOW, PF_SPACER, 0);
+    const SceUID h2 = pf_alloc(PF_LOW, 0xc0000u, 0);
+    const SceUID s2 = pf_alloc(PF_LOW, PF_SPACER, 0);
+    out[0] = pf_addr(pad);
+    out[1] = pf_addr(h1);
+    out[2] = pf_addr(s1);
+    out[3] = pf_addr(h2);
+    out[4] = pf_addr(s2);
+    const int layout = pad >= 0 && h1 >= 0 && s1 >= 0 && h2 >= 0 && s2 >= 0 && out[0] == l &&
+                       out[1] == p + 0x8000u && out[2] == out[1] + 0x97000u &&
+                       out[3] == out[2] + PF_SPACER && out[4] == out[3] + 0xc0000u;
+    out[5] = layout ? 1u : 0u;
+    pf_free(h1);
+    pf_free(h2);
+    if (layout) {
+        pf_request(out, 6u, PF_LOW_ALIGNED, 0x10000u);
+        pf_request(out, 8u, PF_LOW, 0u);
+    }
+    pf_free(s2);
+    pf_free(s1);
+    pf_free(pad);
+    hle_record("pf-low-aligned-skip", "PASS", out[7], out, 10);
+}
+
+static void pf_high_fit(void)
+{
+    uint32_t out[PF_WORDS];
+    pf_fill(out);
+    hle_step("pf-high-fit");
+    const SceUID h1 = pf_alloc(PF_HIGH, 0xc0000u, 0);
+    const SceUID s1 = pf_alloc(PF_HIGH, PF_SPACER, 0);
+    const SceUID h2 = pf_alloc(PF_HIGH, 0xa0000u, 0);
+    const SceUID s2 = pf_alloc(PF_HIGH, PF_SPACER, 0);
+    out[0] = pf_addr(h1);
+    out[1] = pf_addr(s1);
+    out[2] = pf_addr(h2);
+    out[3] = pf_addr(s2);
+    const int layout = h1 >= 0 && s1 >= 0 && h2 >= 0 && s2 >= 0 && out[1] == out[0] - PF_SPACER &&
+                       out[2] == out[1] - 0xa0000u && out[3] == out[2] - PF_SPACER;
+    out[4] = layout ? 1u : 0u;
+    pf_free(h1);
+    pf_free(h2);
+    if (layout) {
+        pf_request(out, 5u, PF_HIGH, 0u);
+        pf_request(out, 7u, PF_HIGH_ALIGNED, 0x100u);
+        pf_request(out, 9u, PF_HIGH_ALIGNED, 0x10000u);
+    }
+    pf_free(s2);
+    pf_free(s1);
+    hle_record("pf-high-fit", "PASS", out[6], out, 11);
+}
+
+static void pf_high_aligned_skip(void)
+{
+    uint32_t out[PF_WORDS];
+    pf_fill(out);
+    hle_step("pf-high-aligned-skip");
+    const SceUID probe = pf_alloc(PF_HIGH, 0x100u, 0);
+    const uint32_t h = pf_addr(probe);
+    pf_free(probe);
+    if (probe < 0) {
+        hle_record("pf-high-aligned-skip", "PASS", (uint32_t)probe, out, 11);
+        return;
+    }
+    const uint32_t t = h + 0x100u;
+    const uint32_t q = t & ~0xffffu;
+    out[0] = t;
+    const SceUID pad = pf_alloc(PF_HIGH, t - (q - 0x8000u), 0);
+    const SceUID h1 = pf_alloc(PF_HIGH, 0x97000u, 0);
+    const SceUID s1 = pf_alloc(PF_HIGH, PF_SPACER, 0);
+    const SceUID h2 = pf_alloc(PF_HIGH, 0xc0000u, 0);
+    const SceUID s2 = pf_alloc(PF_HIGH, PF_SPACER, 0);
+    out[1] = pf_addr(pad);
+    out[2] = pf_addr(h1);
+    out[3] = pf_addr(s1);
+    out[4] = pf_addr(h2);
+    out[5] = pf_addr(s2);
+    const int layout = pad >= 0 && h1 >= 0 && s1 >= 0 && h2 >= 0 && s2 >= 0 &&
+                       out[1] == q - 0x8000u && out[2] == out[1] - 0x97000u &&
+                       out[3] == out[2] - PF_SPACER && out[4] == out[3] - 0xc0000u &&
+                       out[5] == out[4] - PF_SPACER;
+    out[6] = layout ? 1u : 0u;
+    pf_free(h1);
+    pf_free(h2);
+    if (layout) {
+        pf_request(out, 7u, PF_HIGH_ALIGNED, 0x10000u);
+        pf_request(out, 9u, PF_HIGH, 0u);
+    }
+    pf_free(s2);
+    pf_free(s1);
+    pf_free(pad);
+    hle_record("pf-high-aligned-skip", "PASS", out[8], out, 11);
+}
+
+static void pf_run(void)
+{
+    pf_free_sizes("pf-free-start");
+    pf_low_fit();
+    pf_low_aligned_skip();
+    pf_high_fit();
+    pf_high_aligned_skip();
+    pf_free_sizes("pf-free-end");
+}
+#endif /* KS_CASE_PARTITION_FRAG */
+
 static int hle_run(void)
 {
 #if PSP_ORACLE_CASE == KS_CASE_IO_EOF
@@ -1791,6 +2030,9 @@ static int hle_run(void)
     return 1;
 #elif PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
     pp_run();
+    return 1;
+#elif PSP_ORACLE_CASE == KS_CASE_PARTITION_FRAG
+    pf_run();
     return 1;
 #else
     ks_subintr_order();
