@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -6080,6 +6081,99 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         line = display_generator.vramdump_pass_line(output, "PASS")
         self.assertIn(" first_present_vblank=2 ", line)
         self.assertTrue(line.startswith("DISPLAY_SMOKE_VRAMDUMP status=PASS "))
+
+    def _run_vramdump(self, baseline_presents, capture_presents, captured):
+        """run_vramdump on a stand-in runtime whose baseline and capture runs present differently.
+
+        ``captured`` lists the vblanks the capture run dumps (one matching sidecar each). The
+        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``; both
+        publish frame 0 of the stripe pattern, as every measured run did. Returns what
+        run_vramdump printed. The Vulkan presenter is absent, so its cache step says SKIP.
+        """
+        gen = display_generator
+        rgb = gen._expected_present_pixels(0)
+        ppm = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii") + rgb
+        trace = "".join(f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
+                        for v in capture_presents)
+
+        def png_of(pixels):
+            rows = b"".join(
+                b"\0" + b"".join(pixels[at:at + 3] + b"\xff"
+                                 for at in range(y * gen.DISPLAY_WIDTH * 3,
+                                                 (y + 1) * gen.DISPLAY_WIDTH * 3, 3))
+                for y in range(gen.DISPLAY_HEIGHT))
+
+            def chunk(kind, data):
+                return (struct.pack(">I", len(data)) + kind + data
+                        + struct.pack(">I", zlib.crc32(kind + data)))
+            header = struct.pack(">IIBBBBB", gen.DISPLAY_WIDTH, gen.DISPLAY_HEIGHT, 8, 6, 0, 0, 0)
+            return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                    + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+        def fake_run(command, **kwargs):
+            env, cwd = kwargs.get("env") or {}, Path(kwargs["cwd"])
+            if command[0] == sys.executable:  # nk_cli vram --from-sidecar
+                out_dir = Path(command[command.index("--out-dir") + 1])
+                out_dir.mkdir(parents=True)
+                (out_dir / "display_framebuffer.png").write_bytes(png_of(rgb))
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if "SR_EXIT_AT_VBLANK" in env:  # pipeline-cache orderly exits: no Vulkan here
+                return subprocess.CompletedProcess(
+                    command, 0, "gui_init: SDL3/Vulkan init failed\n"
+                    "BOOT_EVENT phase=exit_at_vblank\n", "")
+            if "--gui" not in command:  # no presenter: nothing presented, nothing captured
+                return subprocess.CompletedProcess(command, 0, "", "")
+            (cwd / "frame_first.ppm").write_bytes(ppm)
+            if "SR_VRAMDUMP" not in env:
+                return subprocess.CompletedProcess(command, 0, "".join(
+                    f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
+                    for v in baseline_presents), "")
+            capture_dir = Path(env["SR_VRAMDUMP_DIR"])
+            for vblank in captured:
+                raw = bytearray(gen.STRIDE * 4 * gen.DISPLAY_HEIGHT)
+                for y in range(gen.DISPLAY_HEIGHT):
+                    for x in range(gen.DISPLAY_WIDTH):
+                        at, src = (y * gen.STRIDE + x) * 4, (y * gen.DISPLAY_WIDTH + x) * 3
+                        raw[at:at + 4] = rgb[src:src + 3] + b"\xff"
+                (capture_dir / f"vram_{vblank}.bin").write_bytes(raw)
+                (capture_dir / f"vram_{vblank}.json").write_text(json.dumps({
+                    "display_framebuffer": {"addr": f"0x{gen.FRAMEBUFFER:08x}",
+                                            "stride": gen.STRIDE,
+                                            "format_code": gen.PIXEL_FORMAT},
+                    "vram": {"image_file": f"vram_{vblank}.bin"},
+                }), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, trace + "".join(
+                f"VRAMDUMP vblank={v} PASS\n" for v in captured), "")
+
+        with tempfile.TemporaryDirectory(prefix="display-smoke-vramdump-caller-") as temp_dir:
+            build_dir = Path(temp_dir)
+            fixture = build_dir / "fixture"
+            fixture.mkdir()
+            (fixture / "manifest.json").write_text('{"frames": 1}\n', encoding="ascii")
+            (build_dir / gen.ARTIFACT_STEM).write_bytes(b"runtime")
+            (build_dir / f"{gen.ARTIFACT_STEM}_image.bin").write_bytes(b"image")
+            printed = io.StringIO()
+            with mock.patch.object(gen.subprocess, "run", side_effect=fake_run), \
+                    contextlib.redirect_stdout(printed):
+                gen.run_vramdump(build_dir)
+        return printed.getvalue()
+
+    def test_the_step_reports_the_capture_runs_first_present_not_the_baselines(self):
+        # #3650 review: the baseline is another process and presented vblank 2 first; the capture
+        # run presented vblank 3 first and that is the frame it proved. The step's own PASS line
+        # must name 3, the capture's vblank.
+        printed = self._run_vramdump([2, 4], [3, 5], captured=[3, 5])
+        line = [text for text in printed.splitlines()
+                if text.startswith("DISPLAY_SMOKE_VRAMDUMP ")]
+        self.assertEqual(len(line), 1, printed)
+        self.assertIn(" first_present_vblank=3 ", line[0])
+        self.assertIn(" pipeline_cache_exit=SKIP", line[0])
+
+    def test_the_step_refuses_a_capture_that_passes_outside_the_window(self):
+        # The capture's first frame (3) was captured and matches, so only the window check
+        # refuses its extra PASS at vblank 12, which nobody requested.
+        with self.assertRaisesRegex(RuntimeError, "PASS for vblank 12, which was not requested"):
+            self._run_vramdump([2, 4], [3, 12], captured=[3, 12])
 
     def test_a_vblank_that_passes_twice_is_refused(self):
         self.assertIn("twice", self.failure(_vramdump_output([3], passed=[3, 3])))
