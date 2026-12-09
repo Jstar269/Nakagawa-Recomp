@@ -4601,13 +4601,21 @@ static void test_settings_pages(void) {
                                 NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
             CHECK(tail > 0 && (size_t)tail < sizeof(refused) - (size_t)n, "both preset refusals fit");
             g_enhanced_preset_note = refused;
+            /* enhanced_panel_reads joins rendered lines with spaces. Keep the actual model's
+             * paragraph break, but compare every rendered word in that helper's form. */
+            char rendered[512];
+            memcpy(rendered, refused, (size_t)n);
+            int joined = snprintf(rendered + n, sizeof(rendered) - (size_t)n, " %s",
+                                  NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
+            CHECK(joined > 0 && (size_t)joined < sizeof(rendered) - (size_t)n,
+                  "whole rendered refusal text fits");
             const int saved_text = g_flow_text_size_pct;
             g_flow_text_size_pct = 150;
             CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 960, 540,
                                        "Graphics preset", "Ultra",
                                        "Applies to every game in Enhanced and Ace, not in "
                                        "Authentic. A game's own part choices come first.",
-                                       refused, true),
+                                       rendered, true),
                   "both device refusals can be read whole at 960x540 and 150% text");
             g_flow_text_size_pct = saved_text;
         }
