@@ -1178,6 +1178,65 @@ def _make_stage(root: Path, *, reverse: bool, mtime: float) -> Path:
     return stage
 
 
+class DesktopBackendTests(unittest.TestCase):
+    """#4055: a release's libSDL3.so.0 must name every backend library a desktop needs."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bin = Path(tmp.name) / "bin"
+        self.bin.mkdir()
+        self.backends = stage_runtime_dlls.LINUX_DESKTOP_BACKENDS["libSDL3.so.0"]
+
+    def write_sdl3(self, *, without: str | None = None, needed: tuple[str, ...] = ()) -> None:
+        data: bytes = synthetic_elf(soname="libSDL3.so.0", needed=("libc.so.6",) + needed)
+        data += b"".join(name.encode("ascii") + b"\0" for _purpose, name in self.backends
+                         if name != without and name not in needed)
+        (self.bin / "libSDL3.so.0").write_bytes(data)
+
+    def test_a_library_that_names_every_backend_passes(self) -> None:
+        self.write_sdl3()
+        self.assertEqual(stage_runtime_dlls.verify_desktop_backends(self.bin), ["libSDL3.so.0"])
+        self.assertEqual(stage_runtime_dlls.main(["--target", str(self.bin), "--verify-desktop-backends"]), 0)
+
+    def test_a_backend_linked_directly_counts(self) -> None:
+        self.write_sdl3(needed=("libX11.so.6",))
+        self.assertEqual(stage_runtime_dlls.verify_desktop_backends(self.bin), ["libSDL3.so.0"])
+
+    def test_each_missing_backend_is_refused_by_name(self) -> None:
+        for purpose, name in self.backends:
+            with self.subTest(backend=name):
+                self.write_sdl3(without=name)
+                with self.assertRaises(stage_runtime_dlls.StageError) as raised:
+                    stage_runtime_dlls.verify_desktop_backends(self.bin)
+                message = str(raised.exception)
+                self.assertTrue(message.startswith("RUNTIME_LIBRARY_BACKEND_MISSING: "), message)
+                self.assertIn(f"{purpose} ({name})", message)
+                for _other_purpose, other in self.backends:
+                    if other != name:
+                        self.assertNotIn(f"({other})", message)
+
+    def test_a_longer_name_is_not_the_backend(self) -> None:
+        """``libX11.so.6`` inside ``libX11.so.60`` or ``mylibX11.so.6`` is another library."""
+        self.write_sdl3(without="libX11.so.6")
+        library = self.bin / "libSDL3.so.0"
+        library.write_bytes(library.read_bytes() + b"libX11.so.60\0mylibX11.so.6\0")
+        with self.assertRaisesRegex(stage_runtime_dlls.StageError, "RUNTIME_LIBRARY_BACKEND_MISSING.*libX11"):
+            stage_runtime_dlls.verify_desktop_backends(self.bin)
+
+    def test_the_command_fails_by_name_and_a_missing_library_is_refused(self) -> None:
+        self.write_sdl3(without="libpulse.so.0")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = stage_runtime_dlls.main(["--target", str(self.bin), "--verify-desktop-backends"])
+        self.assertEqual(status, 1)
+        self.assertIn("RUNTIME_LIBRARY_BACKEND_MISSING", stderr.getvalue())
+        self.assertIn("PulseAudio audio (libpulse.so.0)", stderr.getvalue())
+        (self.bin / "libSDL3.so.0").unlink()
+        with self.assertRaisesRegex(stage_runtime_dlls.StageError, "RUNTIME_FILE_MISSING: libSDL3.so.0"):
+            stage_runtime_dlls.verify_desktop_backends(self.bin)
+
+
 class PortableZipTests(unittest.TestCase):
     """--portable-zip: one commit and one staged folder give one ZIP, byte for byte (#324)."""
 

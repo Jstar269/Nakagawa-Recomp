@@ -4750,13 +4750,73 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         candidate = self._dispatch(candidate_sha="c" * 40)
         self.assertTrue(_actions_eval(self.guard, attest))
         self.assertFalse(_actions_eval(self.guard, candidate))
-        for job in ("showcase_prx", "candidate_binary_l2"):
+        for job in ("showcase_prx", "candidate_binary_l2", "candidate_linux_binary_l2", "candidate_linux_start"):
             with self.subTest(job=job):
                 guard = _job_if(self.blocks[job])
                 self.assertTrue(_actions_eval(guard, candidate))
                 self.assertFalse(_actions_eval(guard, attest))
                 self.assertFalse(_actions_eval(guard, self._dispatch("refs/heads/topic", candidate_sha="c" * 40)))
                 self.assertFalse(_actions_eval(guard, self._ci()))
+
+    def test_linux_candidate_builds_on_the_glibc_baseline_and_checks_before_it_attests(self) -> None:
+        """#4052, #4055: the Linux bundle is built on Ubuntu 24.04 (glibc 2.39), with an SDL3 that has its
+        desktop backends, and every check on the staged bundle runs before the attestation."""
+        job = self.blocks["candidate_linux_binary_l2"]
+        text = "\n".join(job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    needs: [showcase_prx]", job)
+        self.assertEqual(text.count("id-token: write"), 1)
+        self.assertEqual(text.count("attestations: write"), 1)
+        self.assertNotIn("ref:", [line.strip().split(" ")[0] for line in job])
+        for binding in ('"$CANDIDATE_SHA" != "$GITHUB_SHA"', '"$checked_out" != "$GITHUB_SHA"',
+                        '"$glibc" != "$NK_LINUX_GLIBC"'):
+            self.assertEqual(text.count(binding), 1, binding)
+        attest = _ci_step_index(job, "Attest the complete staged Linux bundle (SLSA Build L2)")
+        order = ["Validate the frozen candidate identity", "Check out the dispatch commit",
+                 "Confirm checkout matches the frozen candidate", "Confirm the glibc baseline of this runner",
+                 "Install the build tools and the desktop development packages",
+                 "Build the pinned SDL3 with the desktop backends",
+                 "Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+                 "Record the toolchain used for these binaries", "Build the candidate player",
+                 "Stage the binary and runtime closure", "Build the showcase demo packages into the bundle",
+                 "Check the glibc symbol versions the bundle needs"]
+        indexes = [_ci_step_index(job, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        self.assertLess(indexes[-1], attest)
+        self.assertLess(attest, _ci_step_index(job, "Upload the attested candidate Linux bundle (workflow artifact only)"))
+        for step in job:
+            # No step is conditional or allowed to fail: a skipped check would attest an unchecked bundle.
+            self.assertFalse(step.strip().startswith(("if:", "continue-on-error:")) and step.startswith("      "), step)
+        sdl3 = _step_script(_named_step(text, "Build the pinned SDL3 with the desktop backends"))
+        self.assertNotIn("SDL_UNIX_CONSOLE_BUILD", sdl3)
+        for option in ("SDL_X11", "SDL_WAYLAND", "SDL_WAYLAND_LIBDECOR", "SDL_PIPEWIRE", "SDL_PULSEAUDIO",
+                       "SDL_ALSA", "SDL_LIBUDEV", "SDL_DBUS"):
+            self.assertIn(f"-D{option}=ON", sdl3.split())
+        self.assertIn('test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"', sdl3)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for pin in ("SDL3_VERSION", "SDL3_COMMIT", "SDL3_TTF_VERSION", "SDL3_TTF_COMMIT"):
+            value = re.search(rf"(?m)^      {pin}: \"?([0-9a-f.]+)\"?$", text)
+            self.assertIsNotNone(value, pin)
+            self.assertIn(f"{pin}={value[1]}\n", ci, f"{pin} must be the release ci.yml builds and tests")
+        stage = _step_script(_named_step(text, "Stage the binary and runtime closure"))
+        verify = "python tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest"
+        backends = "python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends"
+        self.assertLess(stage.index("python tools/stage_install.py --dest"), stage.index(verify))
+        self.assertLess(stage.index(verify), stage.index(backends))
+        self.assertIn("SDL3_STAGED_LIBRARY_MISMATCH", stage)
+        self.assertIn("SDL3_TTF_STAGED_LIBRARY_MISMATCH", stage)
+
+    def test_linux_start_check_has_no_signing_permission_and_refuses_a_system_sdl3(self) -> None:
+        job = self.blocks["candidate_linux_start"]
+        text = "\n".join(job)
+        self.assertIn("    needs: [candidate_linux_binary_l2]", job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertNotIn("id-token", text)
+        self.assertNotIn("attestations:", text)
+        self.assertNotIn("actions/checkout@", text)
+        script = _step_script(_named_step(text, "Start the player and stage a showcase disc from the bundle alone"))
+        self.assertLess(script.index("LINUX_START_CHECK_INVALID"), script.index("nakagawa_player\" --help"))
+        self.assertIn('grep -Fq "STAGING_RESULT status=PASS"', script)
 
     def test_windows_candidate_setup_leaves_sdl3_to_the_required_locked_install(self) -> None:
         job = self.blocks["candidate_binary_l2"]

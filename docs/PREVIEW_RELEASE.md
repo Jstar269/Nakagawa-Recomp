@@ -341,17 +341,30 @@ Repeating the same layout and ZIP proves reproducibility. The workflow attestati
 
 ### Linux archive
 
-The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). Build the player there and stage it with `python3 tools/stage_install.py --dest <stage>`, add the release files the stage needs (`toolchain.json` naming the candidate commit, at least), then write the archive from that stage with the same reference inputs as the ZIP:
+The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+
+Its binaries come from the same dispatch of the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml) as the Windows bundle ([#4052](https://github.com/Jstar269/Nakagawa-Recomp/issues/4052)). The `candidate_linux_binary_l2` job builds the player on Ubuntu 24.04, so the binaries need glibc 2.39 or newer; it fails when the runner's glibc is another one or a staged file needs a newer symbol version. It builds the pinned SDL3 and SDL3_ttf in the run, stages the player with `tools/stage_install.py` and keeps that install's `bin/` (the player, `libSDL3.so.0` and `libSDL3_ttf.so.0` as regular files, their notices, the UI fonts and `runtime-manifest.json`), adds the showcase demos and `toolchain.json`, attests the bundle and uploads it as `nakagawa-linux-x64-binaries-<SHA>`. The `candidate_linux_start` job then starts that bundle on a runner with no SDL3 installed.
+
+SDL3 picks its video, audio and controller backends when it is built, from the development packages installed then, and opens them at run time by library name, so a library built without them looks like any other to the runtime manifest. Before the attestation the job runs `python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends`, which reads `libSDL3.so.0` and refuses one that does not name the X11, Wayland, libdecor, PipeWire, PulseAudio, ALSA, udev and D-Bus libraries (`RUNTIME_LIBRARY_BACKEND_MISSING`, [#4055](https://github.com/Jstar269/Nakagawa-Recomp/issues/4055)). It checks that SDL3 can open each one, not that a given desktop has it. Run the same command on any stage built outside that job.
+
+Download and verify the artifact as for the Windows bundle (`gh attestation verify` for every file). A workflow artifact keeps no file modes, so set them again on a Linux file system before the stage is assembled: 0755 for each ELF file, 0644 for every other file.
+
+```sh
+find "$BUNDLE" -type f -exec chmod 0644 {} +
+find "$BUNDLE/bin" -type f -exec sh -c 'for f; do [ "$(head -c 4 "$f" | od -An -tx1 | tr -d "[:space:]")" = 7f454c46 ] && chmod 0755 "$f"; done' sh {} +
+```
+
+Assemble the stage and its independent reference layout as for the ZIP, without `prereqs/` (the Linux package build uses the system's compiler, Make and CPython): `bin/` and `toolchain.json` from the bundle, `source/` from the frozen export, and the root release files. Then write the archive, with the downloaded bundle as `--approved-bundle`:
 
 ```sh
 python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-linux-x64.tar.gz" \
   --archive-stage "$STAGE" --revision "$CANDIDATE_SHA" --record "$OUT/portable-tar-record.json" \
-  --artifact-reference "$PINS"
+  --artifact-reference "$REFERENCE" --approved-bundle "$BUNDLE"
 ```
 
 `--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
 
-What is not there yet: the Linux install's `bin/` has no `runtime-manifest.json` so far (only the Windows install writes one), so `--portable-tar` refuses a Linux stage with `PORTABLE_RUNTIME_UNVERIFIED` until the Linux install writes and verifies its own. No job in `.github/workflows/provenance-attestation.yml` builds and attests a Linux bundle, so there is no attested layout to pass as `--approved-bundle`, and the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). Adding that job is a CI change for the owner. The binaries require the glibc of the machine that built them or a newer one: build on Ubuntu 24.04 so that 24.04 and newer distributions run them.
+What is not there yet: the two Linux jobs have not run on a candidate, because they run only on a dispatch from `main` for a frozen candidate; the first such run is their first test, and a failure there is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
 
 ### Build the Windows installer
 
