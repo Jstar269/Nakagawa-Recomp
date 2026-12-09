@@ -30,12 +30,12 @@ extern "C" {
  * NK_APP_USER_MODEL_ID is the Windows AppUserModelID; tools/stage_install.py writes it on
  * the shortcuts too, so a pinned shortcut groups with the running windows.
  * NK_APP_DESKTOP_ID is SDL's app identifier (the Wayland app ID and X11 class), the name
- * of the .desktop entry stage_install.py writes. The game window sets the same two from
- * src/rt/gpu_sdl3vk/sdl3vk.c, which does not include this header; the copies must stay
- * equal, and tools/test_stage_install.py checks that they do. */
-#define NK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define NK_APP_DESKTOP_ID "nakagawa-recomp"
-#define NK_APP_NAME "Nakagawa Recomp"
+ * of the .desktop entry stage_install.py writes. NK_APP_NAME is the display name.
+ * The three are defined in nk_platform.h ("The application's identity", #3395), the one
+ * place the launcher, the game window (src/rt/gpu_sdl3vk/sdl3vk.c, src/rt/recomp.h) and
+ * the Python tools read them from. A renamed build (APP_NAME and APP_ID in the Makefile
+ * or CMake) changes them there and nowhere else, so the launcher and the games it starts
+ * cannot disagree. */
 
 /* How the child scales game frames into its window (SR_PRESENT_SCALING, issue #1129). */
 enum {
@@ -182,12 +182,53 @@ typedef struct {
        was named. Empty only when the platform cannot resolve a per-user directory. */
     char user_data_root[NK_MAX_PATH];
     /* Memory Stick root handed to the runtime as SR_MEMSTICK. Resolved by
-       nk_launch_prepare_session to a directory that is known to be writable
-       and that nk_launch_memstick_root_verdict allows; nk_launch_start uses
-       it as it is, so a caller does not replace it. Never empty after a
-       successful prepare: the runtime must not be told to write saves
-       somewhere it cannot. */
+       nk_launch_prepare_session to a directory that is known to be writable and that
+       nk_launch_memstick_root_verdict allows: an explicit SR_MEMSTICK, else for a package
+       launch the shared stick, <saves>/Memory Stick (#2744), which nk_launch_start makes ready
+       under the stick lock before it spawns (the game's own folder where the game cannot hold
+       that lock: shared_stick_deferred), else a developer root. nk_launch_start uses it as it
+       is, so a caller does not replace it. Never empty after a successful prepare: the runtime
+       must not be told to write saves somewhere it cannot. */
     char memstick_root[NK_MAX_PATH];
+    /* The shared stick's saves folder (NK_PATH_SAVES, resolved) when memstick_root is the
+       shared stick, "" otherwise: only then does nk_launch_start take the stick lock, run the
+       first move and set SR_SAVES_CLAIMS. */
+    char shared_stick_saves[NK_MAX_PATH];
+    /* A package launch on a platform where the game cannot keep the stick's lock once its
+       launcher ends (nk_platform_title_holds_launch_lock false: Android): the game keeps its
+       own save folder, as before the shared stick, with the named note SHARED_STICK_DEFERRED,
+       so no game ever runs on the shared stick unheld. */
+    bool shared_stick_deferred;
+    /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
+       nk_launch_wait_status or nk_launch_stop sees the child end, and dropped on every start
+       failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
+    NkFileLock shared_stick_lock;
+    /* The player's version, recorded as written_by when the first move writes the layout
+       record; "" records "unknown". */
+    char stick_written_by[64];
+    /* Called between the first move's groups with the groups done and their total, on the
+       thread that runs nk_launch_start; false cancels the move there (SAVES_MOVE_CANCELLED).
+       NULL runs the move to its end. The progress log commits each group whole, so a cancel
+       or a crash leaves no half-copied unit counted as moved, and the next start resumes. */
+    bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
+    void *stick_move_context;
+    /* "Start without these saves": old folders of <saves> the user chose to leave out, one
+       name per line, recorded as left-by-choice before the move is planned again. Only these
+       are left out; another folder that cannot move is still named and refused. */
+    char stick_leave_out[1024];
+    /* After a SAVES_NOT_MOVED refusal of folders that are unreadable or changing: their names,
+       one per line, for the card that offers to start without them; "" otherwise. Names only,
+       never a path. */
+    char stick_move_folders[1024];
+    /* This start set an unfinished first move aside and planned it again
+       (MIGRATION_RESTARTED): the old folders no longer matched its frozen plan, or the user
+       chose to start without folders that changed during its copy. At most once a start. */
+    bool stick_move_restarted;
+    /* When this start finished the first move: each save two old folders held with different
+       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder kept
+       in Kept copies>", as many as fit; stick_kept_count counts all of them. Names only. */
+    char stick_kept[2048];
+    size_t stick_kept_count;
     char title_id[64];
     char disc_id[NK_MAX_DISC_ID_LEN];
     /* PARAM.SFO TITLE of the selected disc; handed to the runtime as SR_GAME_TITLE for the caption
@@ -292,6 +333,15 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     char *reason,
     size_t reason_size
 );
+
+/* The root whose NK_FONT_PROJECT_SUBDIR ("font") folder holds the project's replacement fonts,
+ * the folder a launch names as SR_FONTDIR and the player's font status reads (#4012):
+ * `asset_root` when <asset_root>/font is a folder, else `bundled_root` when <bundled_root>/font
+ * is one. `bundled_root` is the app's bundled-files folder (nk_platform_get_bundled_files_dir:
+ * Android unpacks the APK's project fonts to <app files>/font), or NULL where there is none.
+ * False, with out_root empty, when neither holds the folder or the root does not fit. */
+bool nk_launch_project_font_root(const char *asset_root, const char *bundled_root,
+                                 char *out_root, size_t out_size);
 
 /* Stable metadata key for the player's per-title package status cache. False, with
    out_identity emptied, when the entry's iso_path has no terminator within its field or
@@ -482,6 +532,12 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    boot event file with ".online-off" added, exported as SR_ADHOC_OFF_FILE. False, with out
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
+   (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
+void nk_launch_test_set_title_holds_lock(int holds);
+#endif
 
 #ifdef __cplusplus
 }

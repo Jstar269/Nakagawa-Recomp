@@ -1,8 +1,8 @@
 # Android development
 
 Status: the launcher and the source-owned showcase demos build into one APK for arm64-v8a and
-x86_64 and run in the Android emulator. Retail games, importing a disc on the device and a
-supported-device list are not available ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+x86_64 and run in the Android emulator. Retail games and the on-device document picker round
+trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
 
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
@@ -19,6 +19,16 @@ This page covers building and running the Android app from source. The plan it b
   (`nk_platform_spawn_process`, Android section of `src/core/nk_platform_posix.c`). The activity
   loads the title's runtime library, `libnk_title_<id>.so`, runs the runtime's `main()`, and its
   process ends when the run ends, as a desktop child's does. The guest sees no difference.
+- **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
+  (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
+  immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
+  an edge shows them for a moment, over the game), and the window covers the whole display, the
+  bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
+  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that whole
+  window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
+  Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
+  slightly narrower than 16:9, and Integer draws 1440x816. The
+  launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while
@@ -47,6 +57,8 @@ below are the ones this was built and tested with.
 - A JDK 17 or later (Android Studio's bundled JBR works).
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`).
+- GNU Make and Python, which generate the project's replacement PSP fonts the APK carries
+  ([Storage](#storage)): the ones the desktop build uses ([`SETUP.md`](SETUP.md)).
 - For the showcase demos: PSPDEV, or prebuilt demo PRXs, as for the desktop showcase
   ([`SHOWCASE.md`](SHOWCASE.md)).
 
@@ -60,6 +72,16 @@ The Gradle project is `android/settings.gradle.kts` and `android/build.gradle.kt
 repository's top-level CMake project and links each bundled title with `nk_add_title_runtime()`. A debug build
 merges `android/app/src/debug/AndroidManifest.xml`, which lets `adb shell am start` open `TitleActivity` for
 device tests; a release build keeps that activity private.
+
+The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
+number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
+refuses an update with a lower one, so the code follows the version's order: `(MAJOR*100 + MINOR)*100 + PATCH`,
+times 1000, plus 0 for `X.Y.Z-dev`, N for `X.Y.Z-rc.N` and 999 for the release, so `0.0.4` is 4999, `0.1.0-dev`
+100000 and `0.1.0` 100999. The scheme takes MAJOR up to 209, MINOR and PATCH up to 99 and `rc.N` up to 998,
+which keeps every code under Google Play's limit of 2,100,000,000 and no two versions on one code. A version of
+any other form, or past those limits, stops the build with the version it read. So does a header that defines it
+other than once, as one string literal with at most a comment after it: C joins `"0.1.0" "-dev"` into
+`0.1.0-dev`, so that form is refused, not read as `0.1.0`. A release freeze changes only the header.
 
 1. Build the launcher-only APK once, for the SDL3 library the demo packages link against, and
    take that library out of it:
@@ -119,7 +141,9 @@ with that ABI's Clang, and a way to choose between them on the device; neither e
 APK's native library folder and bundles its image as `titles/<id>/<id>_image.bin`, for the debug
 route [below](#run-in-the-emulator); the launcher does not use it. Each `<id>` is the title id the
 package records (`package.json` `title.id`, the catalogue's), and Gradle refuses a package that
-records another.
+records another. The generated C compiles at the level a PC package uses (`PACKAGE_RECOMP_OPT` in
+`tools/nk_core/package_cache.py`), with the units the package's `<game>_recomp_opt.mk` lowers, so a
+package folder without that file stops the configure; rebuild it with the current tools.
 
 Hosted CI's Android launcher build job builds that launcher-only APK for arm64-v8a from a
 clean checkout, with the versions listed under [Prerequisites](#prerequisites), on every change
@@ -224,6 +248,57 @@ folders from the PC's Nakagawa data folder to the app's external
 
 - `packages/<disc-id>/`, including the completion manifest and the modules it lists.
 - `title-input-identities/<disc-id>/`, including `title-input-identity.json`.
+
+#### Build the package on the PC (Experimental)
+
+A disc already in the PC player's library builds for the app with:
+
+```bash
+python tools/nk_cli.py build-package <disc-id> --target android --android-apk <Nakagawa APK>
+```
+
+The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
+the two folders above and nothing else: copy both into `files/package-import/`. The PC's own
+package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
+the export's cache entry, so building again for either is not a full rebuild.
+
+- **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
+  that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
+  and section header tables and the bytes of every segment and section lie inside the file) and
+  keeps in `cache/android-sdl3/` by its SHA-256. A package built against one APK is for that
+  APK: the package's cache key carries that SHA-256, so building again with another APK builds
+  the package again, as it does for an export made before the key carried it.
+- **The compiler** is the Android NDK's Clang for `aarch64-linux-android29`. Nakagawa does not
+  download the NDK; install it with the Android SDK manager (under Google's terms). The build
+  takes the NDK `--android-ndk` names, else `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else NDK
+  `30.0.16248370`, the version the Gradle build pins, in the Android SDK (`ANDROID_HOME`,
+  `ANDROID_SDK_ROOT`, or the SDK manager's default folder). Another NDK version is used only
+  when named.
+- **SDL3's headers** come from the PC's build tools (the player's toolchain, or the
+  distribution's SDL3 development package). The build copies the `SDL3/` and `SDL3_ttf/`
+  header folders alone into `cache/android-sdl3/`, so the host's own C library headers never
+  shadow the NDK's.
+
+A missing piece stops the build by name: `ANDROID_NDK_MISSING`, `ANDROID_NDK_UNUSABLE`,
+`ANDROID_APK_REQUIRED`, `ANDROID_APK_UNUSABLE`, `ANDROID_APK_UNREADABLE` or
+`ANDROID_SDL3_HEADERS_MISSING`. An export is the stock package only: the app imports no enhanced
+or Ace package, so the build refuses `--enhancement-package`, `--experimental-60hz`,
+`--code-hook-package` and `--ace-cull` with `ANDROID_EXPORT_STOCK_ONLY`. The package carries none
+of the Windows runtime DLLs a PC package does. `CC`, `ANDROID_SDL3_INCLUDE` and
+`ANDROID_SDL3_LIBDIR` set in the environment (the developer route above) are used when the
+command names no NDK or APK.
+
+The route is Experimental and unmeasured on a device: a source-owned test title builds through
+it on Windows, and its library passes the same ELF, dependency and symbol check as the CI
+showcase libraries; no retail title has been played from an export on a phone yet. That check
+runs locally with the NDK installed as above and the APK named:
+
+```bash
+NK_ANDROID_EXPORT_APK=<Nakagawa APK> \
+python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
+```
+
+Without the APK or the NDK it reports `NOT_RUN` as a skip.
 
 For the default app ID on the primary Android user, a PC with USB debugging can run:
 
@@ -511,11 +586,22 @@ leave the folder, damaged headers and archives that end early.
 
 The player's data, settings, caches, logs and saves are in `Nakagawa/` in the app's private
 files folder (`NK_ANDROID_DATA_DIR`, set by the activities), the folder name every host uses. The files the APK bundles (`assets/`
-with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
+with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `font/` with the project's
+replacement PSP fonts, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
 unpacked into the files folder itself on the first start after an install or update, and it is
 the working directory: SDL resolves a relative path against that folder, so `SDL_GetBasePath()`
 (`./` on Android) finds them, and the launcher finds `demos/` there as the desktop player finds
 it beside its program.
+
+The project fonts are the 18 PGFs `make project-fonts` generates (`mk/housekeeping.mk`), each
+with its licence text (`<name>-OFL.txt`) and manifest (`<name>.json`), as the desktop player ships
+them ([`font/README.md`](../font/README.md)). The Gradle build runs that target itself
+(`generateProjectFonts`), so it needs GNU Make and the Python the repository uses: `mingw32-make`
+and `python` on Windows, `make` and `python3` elsewhere, or the programs `-Pnk.make=` and
+`-Pnk.python=` name. A title launch names `<files>/font` as `SR_FONTDIR` when its data folder holds
+no `font/` (`nk_launch_project_font_root`, #4012), a title started straight through
+`TitleActivity` gets the same folder, and the title page's font check reads it too, so a game the
+user has not imported their PSP's fonts for draws its text with these stand-ins.
 
 The unpack deletes each bundled folder before it copies the new one, and writes its stamp last,
 so an interrupted one is done again on the next start. It is not atomic: until then a demo
@@ -526,13 +612,71 @@ carries none, so an update to the launcher-only APK leaves no old demo listed. T
 the first start's main thread before the launcher shows: about 7.5 s in the emulator under ARM
 translation, with no "isn't responding" dialog; on a device it is not yet measured.
 
+### Picked discs and fonts
+
+The system document picker can supply a display name independently of its document ID. The
+launcher uses that name and checks the provider's declared length when one is available,
+including for a non-seekable stream. The disc wizard and the library's **Add Disc** action show
+the same copy and local write-check progress. A picked PGF is passed to the font cache as one
+file. If another font change holds the cache, the operation reports that it is busy and can be
+retried.
+
+A picked disc stays pending until the library saves the title. Refusing the disc or leaving
+the setup disc flow clears the pending copy. Startup and the next disc import recover an
+interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
+imported copy it will reclaim and verifies the copy against its write record. Files without a
+matching record stay in place.
+
+SDL can stop the copy between stream reads. It offers no way to interrupt a provider call
+already in progress, so closing the launcher detaches a worker still in such a call and records
+`DISC_IMPORT_FAILED` in the player log. If the provider returns, the worker rolls back its
+pending disc copy. If the process exits first, the next startup recovers it. A provider still
+holding the import lock can refuse another disc import until its call returns or the process exits.
+
+## What the device and the stores read
+
+`tools.test_android_build.AndroidDeviceFacingResourceTests` checks each of these.
+
+- **Icon.** `android:icon` is `res/mipmap-anydpi/ic_launcher.xml`, an adaptive icon: the mark of
+  `docs/images/brand/nakagawa-mark-dark.svg` (`res/drawable/ic_launcher_foreground.xml`, 48 dp
+  inside the 66 dp safe zone every launcher mask keeps) on the Windows icon's ink colour, and the
+  same mark as the monochrome layer Android 13 and later draw as a themed icon. With minSdk 29
+  every device draws the adaptive icon, so there are no density PNGs. Android 12 and later show
+  it on the splash screen too.
+- **Backup.** `allowBackup="false"` stops cloud backup, and `android:dataExtractionRules`
+  (`res/xml/data_extraction_rules.xml`) excludes all of the app's files, its device-protected
+  files and its external files from both cloud backup and device-to-device transfer, which
+  `allowBackup` alone does not stop on every device. The files hold the user's discs, packages
+  and saves.
+- **Game Mode.** `res/xml/game_mode_config.xml` declares no battery or performance mode and
+  allows neither downscaling nor a frame-rate override (owner decision, 2026-12-08). Changing
+  that is a change to that one file.
+- **Vulkan 1.1 is required.** `uses-feature android.hardware.vulkan.version` is `0x401000`
+  (Vulkan 1.1.0 in `VkPhysicalDeviceProperties::apiVersion`'s encoding) with
+  `android:required="true"`. The game presenter creates a Vulkan 1.1 instance
+  (`src/rt/gpu_sdl3vk/sdl3vk.c`) and its shaders are SPIR-V 1.3 (`tools/shader_embed.py`), and
+  outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter: without Vulkan 1.1 a game
+  runs with no picture, though the launcher, drawn by SDL's renderer, still opens. Android does
+  not check `uses-feature` when an APK is installed directly; a store that filters by features,
+  such as Google Play, does not offer the app to a device without hardware Vulkan 1.1. No
+  `vulkan.level` is declared, because the presenter checks for each optional device feature it
+  uses.
+- **Store texts and images.** `fastlane/metadata/android/en-US/` is the layout F-Droid and
+  fastlane read: `title.txt`, `short_description.txt` (80 characters at most),
+  `full_description.txt` (4000), one `changelogs/<versionCode>.txt` per release (500;
+  `changelogs/100999.txt` is 0.1.0's, the versionCode the release scheme of
+  [#4017](https://github.com/Jstar269/Nakagawa-Recomp/issues/4017) gives it), and
+  `images/icon.png` (512 px, drawn by `tools/make_app_icon.py` as the Windows icon is) and
+  `images/featureGraphic.png` (1024 x 500, the mark and the wordmark of
+  `docs/images/brand/og-card-2.png`).
+
 ## Limits
 
 | Area | Status |
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
-| Disc import | Picking the user's own ISO through the system document picker (SAF) is not wired. |
-| Packages from a PC | A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
+| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
+| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); not yet measured with a retail title on a device. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |

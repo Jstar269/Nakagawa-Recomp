@@ -14,6 +14,9 @@
 #include "nk_launch.h"
 #include "nk_adhoc_relay.h"
 #include "nk_pbp_homebrew.h"
+#include "nk_memstick_layout.h"
+#include "nk_library.h"
+#include "nk_iso.h"
 #include "nk_shared_helpers.h"
 #include "nk_font_slots.h"
 #include "../rt/prx_loader.h"
@@ -769,6 +772,31 @@ static const char *launch_effective_root(const char *root, char *buffer, size_t 
     return ".";
 }
 
+/* True, with `root` copied to out_root, when <root>/font is a folder. */
+static bool launch_project_font_root_at(const char *root, char *out_root, size_t out_size) {
+    char font_dir[NK_MAX_PATH * 2];
+    if (!root || !root[0]) return false;
+    int written = snprintf(font_dir, sizeof(font_dir), "%s%c%s", root,
+                           nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
+    if (written <= 0 || (size_t)written >= sizeof(font_dir) || !nk_platform_dir_exists(font_dir)) {
+        return false;
+    }
+    written = snprintf(out_root, out_size, "%s", root);
+    return written > 0 && (size_t)written < out_size;
+}
+
+bool nk_launch_project_font_root(const char *asset_root, const char *bundled_root,
+                                 char *out_root, size_t out_size) {
+    if (!out_root || out_size == 0) return false;
+    out_root[0] = '\0';
+    if (launch_project_font_root_at(asset_root, out_root, out_size) ||
+        launch_project_font_root_at(bundled_root, out_root, out_size)) {
+        return true;
+    }
+    out_root[0] = '\0';
+    return false;
+}
+
 static NkLaunchDataRootStatus launch_resolve_data_root(
     const NkGameEntry *game,
     const NkTitleEntry *entry,
@@ -1477,6 +1505,23 @@ bool nk_launch_runtime_package_cache_identity_for_launch(
     return true;
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+static int s_test_title_holds_lock = -1;
+
+void nk_launch_test_set_title_holds_lock(int holds) {
+    s_test_title_holds_lock = holds;
+}
+#endif
+
+/* nk_platform_title_holds_launch_lock (#2744); a saves test build can stand in for a platform
+   whose game runs in a process of its own (nk_launch_test_set_title_holds_lock). */
+static bool launch_title_holds_stick_lock(void) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_title_holds_lock >= 0) return s_test_title_holds_lock != 0;
+#endif
+    return nk_platform_title_holds_launch_lock();
+}
+
 NkResult nk_launch_prepare_session(
     NkLaunchSession *session,
     const NkGameEntry *game,
@@ -1766,14 +1811,25 @@ NkResult nk_launch_prepare_session_with_declarations(
         return NK_ERROR_FILE_NOT_FOUND;
     }
 
-    /* 5. Resolve the project font directory, <asset_root>/font. The user-imported cache is not
+    /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
+       <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
+       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
     {
+        char bundled_root[NK_MAX_PATH];
+        char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
-        int fw = snprintf(cand_font, sizeof(cand_font), "%s%cfont", asset_root, sep);
-        if (fw > 0 && (size_t)fw < sizeof(cand_font) && nk_platform_dir_exists(cand_font)) {
+        int fw = -1;
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+            bundled_root[0] = '\0';
+        }
+        if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
+            fw = snprintf(cand_font, sizeof(cand_font), "%s%c%s", font_root, sep,
+                          NK_FONT_PROJECT_SUBDIR);
+        }
+        if (fw > 0 && (size_t)fw < sizeof(cand_font)) {
             char absolute_font[NK_MAX_PATH];
             if (nk_platform_absolute_path(cand_font, absolute_font, sizeof(absolute_font))) {
                 safe_copy_path(session->font_dir, sizeof(session->font_dir), absolute_font);
@@ -1792,9 +1848,11 @@ NkResult nk_launch_prepare_session_with_declarations(
      * was routed into the same unintended root. Prefer the title catalog's own
      * memory_stick_root when that location is genuinely writable, which keeps
      * the documented per-title developer layout working from a repository
-     * checkout; otherwise use the platform per-user save directory with a
-     * per-disc subdirectory, which is writable by construction and keeps
-     * titles apart. */
+     * checkout. A package launch uses the per-user shared stick,
+     * <saves>/Memory Stick (#2744), which nk_launch_start makes ready under the
+     * stick lock: it is not created here. Any other launch without a root
+     * uses the platform per-user save directory with a per-disc subdirectory,
+     * which is writable by construction and keeps titles apart. */
     session->memstick_root[0] = 0;
     /* An explicit SR_MEMSTICK in the launcher's own environment wins, so a
      * wrapper such as tools/isolated_run.py can point a launched title at a
@@ -1855,7 +1913,37 @@ NkResult nk_launch_prepare_session_with_declarations(
             }
         }
     }
-    if (session->memstick_root[0] == 0) {
+    if (session->memstick_root[0] == 0 && session->package_launch &&
+        !launch_title_holds_stick_lock()) {
+        /* One named note, with no path: the game keeps its own folder (nk_launch.h). */
+        session->shared_stick_deferred = true;
+        fprintf(stderr, "[nakagawa] SHARED_STICK_DEFERRED: on this platform the game runs in a "
+                "process of its own that cannot hold the shared Memory Stick yet, so it keeps "
+                "its own save folder\n");
+    }
+    if (session->memstick_root[0] == 0 && session->package_launch &&
+        !session->shared_stick_deferred) {
+        char saves[NK_MAX_PATH];
+        NkMemstickPaths paths;
+        /* The shared stick is a derived root like the others: checked (#3739) before the
+           saves folder or anything in it is made. */
+        if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+            nk_memstick_layout_paths(saves, &paths) &&
+            !launch_memstick_root_allowed(session, paths.stick, NK_MEMSTICK_ROOT_DERIVED)) {
+            nk_title_catalog_snapshot_release(&title_snapshot);
+            return NK_ERROR_IO;
+        }
+        if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+            nk_platform_mkdir_p(saves) &&
+            nk_platform_real_path(saves, session->shared_stick_saves,
+                                  sizeof(session->shared_stick_saves)) &&
+            nk_memstick_layout_paths(session->shared_stick_saves, &paths) &&
+            strlen(paths.stick) < sizeof(session->memstick_root)) {
+            snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", paths.stick);
+        } else {
+            session->shared_stick_saves[0] = '\0';
+        }
+    } else if (session->memstick_root[0] == 0) {
         char saves_root[NK_MAX_PATH];
         if (nk_platform_get_path(NK_PATH_SAVES, saves_root, sizeof(saves_root))) {
             const char *slot = session->disc_id[0] ? session->disc_id
@@ -1931,16 +2019,530 @@ static const char *launch_ace_auto_field(const char *spec) {
     return field;
 }
 
-NkResult nk_launch_start(NkLaunchSession *session) {
-    if (!session || session->executable_path[0] == '\0') {
-        return NK_ERROR_GENERIC;
-    }
+/* ---- The shared Memory Stick (#2744): its lock and its first move ---- */
 
-    if (session->is_running) {
-        if (nk_launch_is_running(session)) {
-            return NK_ERROR_ALREADY_EXISTS;
+static unsigned char launch_stick_fold(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool launch_stick_slot_same(const char *a, const char *b) {
+    while (*a && launch_stick_fold((unsigned char)*a) == launch_stick_fold((unsigned char)*b)) {
+        ++a;
+        ++b;
+    }
+    return launch_stick_fold((unsigned char)*a) == launch_stick_fold((unsigned char)*b);
+}
+
+static bool launch_stick_slot_portable(const char *slot) {
+    if (!slot || !*slot || nk_memstick_layout_is_reserved_name(slot)) return false;
+    for (; *slot; ++slot) {
+        unsigned char c = launch_stick_fold((unsigned char)*slot);
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_')
+            return false;
+    }
+    return true;
+}
+
+/* The old per-game folders the library and the catalog name, and the homebrew programs whose
+   seed record owns a PSP/GAME folder in them. The stock planner adds every stock-form folder
+   on disk besides. */
+typedef struct {
+    NkMemstickPlanInput inputs[NK_MEMSTICK_LAYOUT_MAX_SOURCES - 1u];
+    NkMemstickHomebrewOwner owners[2u * (NK_MAX_GAMES + 1u)];
+    char owner_names[2u * (NK_MAX_GAMES + 1u)][NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    size_t input_count;
+    size_t owner_count;
+    bool overflow;
+} LaunchStickInventory;
+
+static void launch_stick_add_game(LaunchStickInventory *inventory, const NkMemstickPaths *paths,
+                                  const char *disc_id, const char *title_id, const char *iso) {
+    const char *slots[] = {disc_id, title_id};
+    const char *disc = launch_stick_slot_portable(disc_id) &&
+                       !nk_disc_id_is_non_retail_key(disc_id) ? disc_id : NULL;
+    char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    bool homebrew = iso && *iso && nk_pbp_homebrew_find_view(iso, folder, sizeof(folder)) ==
+                                   NK_PBP_HB_VIEW_FOUND;
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+        const char *slot = slots[i];
+        if (!launch_stick_slot_portable(slot)) continue;
+        size_t j = 0u;
+        while (j < inventory->input_count &&
+               !launch_stick_slot_same(inventory->inputs[j].slot, slot)) ++j;
+        if (j == sizeof(inventory->inputs) / sizeof(inventory->inputs[0])) {
+            inventory->overflow = true;
+            return;
+        }
+        if (j == inventory->input_count)
+            inventory->inputs[inventory->input_count++] = (NkMemstickPlanInput){slot, disc};
+        if (!homebrew) continue;
+        char old[NK_MAX_PATH];
+        if (inventory->owner_count == sizeof(inventory->owners) / sizeof(inventory->owners[0])) {
+            inventory->overflow = true;
+            return;
+        }
+        if (!launch_join_path(paths->saves, slot, old, sizeof(old)) ||
+            nk_pbp_homebrew_stick_owner(iso, folder, old) != NK_PBP_HB_STICK_SEEDED) continue;
+        size_t k = inventory->owner_count++;
+        snprintf(inventory->owner_names[k], sizeof(inventory->owner_names[k]), "%s", folder);
+        inventory->owners[k] = (NkMemstickHomebrewOwner){slot, inventory->owner_names[k]};
+    }
+}
+
+static bool launch_stick_plan(const NkLaunchSession *session, const NkMemstickPaths *paths,
+                              NkMemstickSavePlan *out) {
+    NkLibrary *library = malloc(sizeof(*library));
+    LaunchStickInventory *inventory = calloc(1u, sizeof(*inventory));
+    bool ok = false;
+    memset(out, 0, sizeof(*out));
+    if (library && inventory) {
+        nk_library_init(library);
+        if (nk_library_load(library, NULL) == NK_OK) {
+            launch_stick_add_game(inventory, paths, session->disc_id, session->title_id,
+                                  session->iso_path);
+            for (int i = 0; i < library->count; ++i) {
+                const NkGameEntry *game = nk_library_get(library, i);
+                if (game) launch_stick_add_game(inventory, paths, game->disc_id, game->title_id,
+                                                game->iso_path);
+            }
+            for (int i = 0; i < nk_title_catalog_count; ++i) {
+                const NkTitleEntry *title = &nk_title_catalog_entries[i];
+                launch_stick_add_game(inventory, paths, title->primary_disc_id, title->id, NULL);
+            }
+            ok = !inventory->overflow &&
+                 nk_memstick_plan_stock_legacy(paths->saves, inventory->inputs,
+                                               inventory->input_count, inventory->owners,
+                                               inventory->owner_count, out);
         }
     }
+    free(inventory);
+    free(library);
+    return ok;
+}
+
+/* The layout record names the player that wrote it: the caller's version, or "unknown" for a
+   caller that names none, never a guess. */
+static const char *launch_stick_written_by(const NkLaunchSession *session) {
+    return session->stick_written_by[0] ? session->stick_written_by : "unknown";
+}
+
+/* Append `name` as one line of `list`; false when it does not fit. */
+static bool launch_stick_list_add(char *list, size_t size, const char *name) {
+    size_t used = strlen(list);
+    int n = snprintf(list + used, size - used, "%s%s", used ? "\n" : "", name);
+    if (n < 0 || (size_t)n >= size - used) {
+        list[used] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool launch_stick_list_has(const char *list, const char *name) {
+    size_t length = strlen(name);
+    for (const char *line = list; *line;) {
+        size_t span = strcspn(line, "\n");
+        if (span == length && !strncmp(line, name, length)) return true;
+        line += span;
+        if (*line) ++line;
+    }
+    return false;
+}
+
+/* Whether the folder `slot` holds the same units in both plans. */
+static bool launch_stick_slot_units_same(const NkMemstickSavePlan *a, const NkMemstickSavePlan *b,
+                                         const char *slot) {
+    size_t i = 0u, j = 0u;
+    for (;;) {
+        while (i < a->unit_count && strcmp(a->units[i].slot, slot) != 0) ++i;
+        while (j < b->unit_count && strcmp(b->units[j].slot, slot) != 0) ++j;
+        if (i == a->unit_count || j == b->unit_count)
+            return i == a->unit_count && j == b->unit_count;
+        const NkMemstickPlanUnit *x = &a->units[i++], *y = &b->units[j++];
+        if (x->kind != y->kind || strcmp(x->parent, y->parent) || strcmp(x->name, y->name) ||
+            memcmp(x->digest, y->digest, sizeof(x->digest)) != 0) return false;
+    }
+}
+
+static const NkMemstickPlanSource *launch_stick_source(const NkMemstickSavePlan *plan,
+                                                       const char *slot) {
+    for (size_t i = 0; i < plan->source_count; ++i) {
+        if (!strcmp(plan->sources[i].slot, slot)) return &plan->sources[i];
+    }
+    return NULL;
+}
+
+/* The folders that changed between two plans of the same saves folder, one per line. */
+static void launch_stick_changed(const NkMemstickSavePlan *before, const NkMemstickSavePlan *after,
+                                 char *list, size_t size) {
+    for (int pass = 0; pass < 2; ++pass) {
+        const NkMemstickSavePlan *one = pass ? after : before, *other = pass ? before : after;
+        for (size_t i = 0; i < one->source_count; ++i) {
+            const NkMemstickPlanSource *source = &one->sources[i];
+            const NkMemstickPlanSource *peer = launch_stick_source(other, source->slot);
+            bool changed = !peer || peer->status != source->status ||
+                           !launch_stick_slot_units_same(one, other, source->slot);
+            if (changed && !launch_stick_list_has(list, source->slot))
+                (void)launch_stick_list_add(list, size, source->slot);
+        }
+    }
+}
+
+/* A refusal of named folders. The ones the user already chose to start without are recorded
+   as left-by-choice, and true asks the caller to plan again. Otherwise the refusal names the
+   others, for the card that offers to start without them. */
+static bool launch_stick_leave_out(NkLaunchSession *session, const NkMemstickPaths *paths,
+                                   const char *folders, const char *code) {
+    const char *slots[64];
+    char copy[sizeof(session->stick_move_folders)];
+    char others[sizeof(session->stick_move_folders)] = "";
+    size_t count = 0u;
+    snprintf(copy, sizeof(copy), "%s", folders);
+    for (char *line = copy; *line;) {
+        size_t span = strcspn(line, "\n");
+        char *next = line + span + (line[span] ? 1u : 0u);
+        line[span] = '\0';
+        if (count < sizeof(slots) / sizeof(slots[0]) &&
+            launch_stick_list_has(session->stick_leave_out, line)) {
+            slots[count++] = line;
+        } else {
+            (void)launch_stick_list_add(others, sizeof(others), line);
+        }
+        line = next;
+    }
+    if (count) {
+        /* Recorded once: the next plan of this start leaves them out. */
+        session->stick_leave_out[0] = '\0';
+        return nk_memstick_leave_out_sources(
+                   paths->saves, slots, count, code,
+                   launch_stick_written_by(session),
+                   session->last_error, sizeof(session->last_error)) == NK_MEMSTICK_LAYOUT_OK;
+    }
+    snprintf(session->stick_move_folders, sizeof(session->stick_move_folders), "%s", others);
+    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
+    return false;
+}
+
+/* No frozen plan yet: plan the first move and freeze it. */
+static NkMemstickSharedResult launch_stick_begin(NkLaunchSession *session,
+                                                 const NkMemstickPaths *paths) {
+    const char *written_by = launch_stick_written_by(session);
+    char *err = session->last_error;
+    const size_t err_size = sizeof(session->last_error);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        NkMemstickSavePlan plan;
+        if (!launch_stick_plan(session, paths, &plan)) {
+            snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+            return NK_MEMSTICK_SHARED_REFUSED;
+        }
+        char folders[sizeof(session->stick_move_folders)] = "";
+        for (size_t i = 0; i < plan.source_count; ++i) {
+            if (plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE)
+                (void)launch_stick_list_add(folders, sizeof(folders), plan.sources[i].slot);
+        }
+        if (folders[0]) {
+            nk_memstick_save_plan_free(&plan);
+            if (!launch_stick_leave_out(session, paths, folders, "MIGRATION_SOURCE_UNREADABLE"))
+                return NK_MEMSTICK_SHARED_REFUSED;
+            continue;
+        }
+        NkMemstickSharedResult result = nk_memstick_open_shared(paths->saves, &plan, written_by,
+                                                                 err, err_size);
+        if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
+            NkMemstickSavePlan again;
+            if (launch_stick_plan(session, paths, &again)) {
+                launch_stick_changed(&plan, &again, folders, sizeof(folders));
+                nk_memstick_save_plan_free(&again);
+            }
+            if (folders[0]) {
+                nk_memstick_save_plan_free(&plan);
+                if (!launch_stick_leave_out(session, paths, folders, "MIGRATION_SOURCE_CHANGING"))
+                    return NK_MEMSTICK_SHARED_REFUSED;
+                continue;
+            }
+        }
+        nk_memstick_save_plan_free(&plan);
+        return result;
+    }
+    snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING");
+    return NK_MEMSTICK_SHARED_REFUSED;
+}
+
+static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
+    switch (result) {
+    case NK_MEMSTICK_COLLISION_SOURCE_CHANGING: return "MIGRATION_SOURCE_CHANGING";
+    case NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE: return "MIGRATION_SOURCE_UNREADABLE";
+    case NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT: return "MIGRATION_DESTINATION_CONFLICT";
+    case NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED: return "MIGRATION_JOURNAL_DAMAGED";
+    default: return "MIGRATION_COPY_INCOMPLETE";
+    }
+}
+
+/* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
+   them, for the card that offers to start without them. */
+static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
+                                                        const NkMemstickPaths *paths,
+                                                        const char *code) {
+    NkMemstickSavePlan frozen, now;
+    session->stick_move_folders[0] = '\0';
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
+        NK_MEMSTICK_COLLISION_COPIED) {
+        launch_stick_changed(&frozen, &now, session->stick_move_folders,
+                             sizeof(session->stick_move_folders));
+        nk_memstick_save_plan_free(&now);
+        nk_memstick_save_plan_free(&frozen);
+    }
+    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
+    return NK_MEMSTICK_SHARED_REFUSED;
+}
+
+/* The frozen plan's copy, one group at a time, with the step callback before each group and once
+   after the last, then the promotion. When `restart` is given and the first check of this copy finds the old folders no
+   longer as the plan froze them, it asks for one restart instead of refusing. */
+static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
+                                                const NkMemstickPaths *paths, bool *restart) {
+    for (bool first = true;; first = false) {
+        size_t done = 0u, total = 0u;
+        (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+        if (session->stick_move_step &&
+            !session->stick_move_step(session->stick_move_context, done, total)) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_MOVE_CANCELLED");
+            return NK_MEMSTICK_SHARED_REFUSED;
+        }
+        bool complete = false;
+        NkMemstickCollisionResult result = nk_memstick_savedata_move_resume(paths->saves, 1u,
+                                                                            &complete);
+        if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
+            result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
+            if (first && restart) {
+                *restart = true;
+                return NK_MEMSTICK_SHARED_REFUSED;
+            }
+            return launch_stick_copy_refused(session, paths, launch_stick_copy_code(result));
+        }
+        if (result != NK_MEMSTICK_COLLISION_COPIED) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s",
+                     launch_stick_copy_code(result));
+            return NK_MEMSTICK_SHARED_REFUSED;
+        }
+        if (complete) {
+            /* A Cancel pressed while the last group copied is honoured here, before the
+               promotion: the copy stays logged as done and the next start promotes it. */
+            (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+            if (session->stick_move_step &&
+                !session->stick_move_step(session->stick_move_context, done, total)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "SAVES_MOVE_CANCELLED");
+                return NK_MEMSTICK_SHARED_REFUSED;
+            }
+            break;
+        }
+    }
+    NkMemstickSharedResult promoted = nk_memstick_prepare_shared(
+        paths->saves, NULL, launch_stick_written_by(session), session->last_error,
+        sizeof(session->last_error));
+    /* The promotion checks the old folders once more. */
+    if (promoted == NK_MEMSTICK_SHARED_REFUSED) {
+        if (strstr(session->last_error, "MIGRATION_SOURCE_CHANGING"))
+            return launch_stick_copy_refused(session, paths, "MIGRATION_SOURCE_CHANGING");
+        if (strstr(session->last_error, "MIGRATION_SOURCE_UNREADABLE"))
+            return launch_stick_copy_refused(session, paths, "MIGRATION_SOURCE_UNREADABLE");
+    }
+    return promoted;
+}
+
+/* Set the unfinished first move aside so the next plan starts from the old folders as they are
+   now (nk_memstick_savedata_move_set_aside). NEEDS_PLAN on success. */
+static NkMemstickSharedResult launch_stick_set_aside(NkLaunchSession *session,
+                                                     const NkMemstickPaths *paths) {
+    if (nk_memstick_savedata_move_set_aside(paths->saves, NULL, 0u, session->last_error,
+                                            sizeof(session->last_error)) != NK_MEMSTICK_LAYOUT_OK)
+        return NK_MEMSTICK_SHARED_REFUSED;
+    session->stick_move_restarted = true;
+    session->last_error[0] = '\0';
+    /* One named note, with no path. */
+    fprintf(stderr, "[nakagawa] MIGRATION_RESTARTED: the old save folders no longer match the "
+            "unfinished first move, so it was set aside and the move planned again from them\n");
+    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
+}
+
+/* "Start without these saves" after a refusal during the copy: the frozen plan still lists the
+   folders, so the attempt is set aside and they are recorded as left by choice before the move
+   is planned again. */
+static NkMemstickSharedResult launch_stick_leave_out_frozen(NkLaunchSession *session,
+                                                            const NkMemstickPaths *paths) {
+    NkMemstickSharedResult ready = launch_stick_set_aside(session, paths);
+    if (ready != NK_MEMSTICK_SHARED_NEEDS_PLAN) return ready;
+    const char *slots[64];
+    char copy[sizeof(session->stick_leave_out)];
+    size_t count = 0u;
+    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
+    session->stick_leave_out[0] = '\0';
+    for (char *line = copy; *line && count < sizeof(slots) / sizeof(slots[0]);) {
+        size_t span = strcspn(line, "\n");
+        char *next = line + span + (line[span] ? 1u : 0u);
+        line[span] = '\0';
+        if (*line) slots[count++] = line;
+        line = next;
+    }
+    if (count && nk_memstick_leave_out_sources(paths->saves, slots, count,
+                                               "MIGRATION_SOURCE_CHANGING",
+                                               launch_stick_written_by(session),
+                                               session->last_error,
+                                               sizeof(session->last_error)) !=
+                     NK_MEMSTICK_LAYOUT_OK)
+        return NK_MEMSTICK_SHARED_REFUSED;
+    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
+}
+
+/* What this start's first move kept beside the stick, for the player's notice. */
+static void launch_stick_report_kept(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    NkMemstickKeptCopy *kept = NULL;
+    size_t count = 0u;
+    if (nk_memstick_first_move_kept(paths->saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
+        return;
+    session->stick_kept_count = count;
+    size_t used = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        size_t room = sizeof(session->stick_kept) - used;
+        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s", used ? "\n" : "",
+                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot);
+        if (n < 0 || (size_t)n >= room) {
+            session->stick_kept[used] = '\0';
+            break;
+        }
+        used += (size_t)n;
+    }
+    free(kept);
+}
+
+/* A separate hint lets a contender name the holder without touching the locked file. A damaged
+   or missing hint never changes the lock. */
+static void launch_stick_write_owner(const char *file, const char *title) {
+    if (!nk_platform_path_missing(file)) (void)nk_remove_utf8(file);
+    if (!nk_platform_path_missing(file)) return;
+    FILE *out = nk_platform_fopen_private(file, "wb");
+    if (!out) return;
+    for (size_t i = 0; title[i] && i < NK_MAX_TITLE_LEN; ++i) {
+        unsigned char c = (unsigned char)title[i];
+        if (c >= 0x20u && c != 0x7fu) (void)fputc(c, out);
+    }
+    (void)fclose(out);
+}
+
+/* The holder's title, printable and with no path: a hint that names a folder is not shown. */
+static void launch_stick_read_owner(const char *file, char *title, size_t size) {
+    title[0] = '\0';
+    FILE *in = nk_platform_open_regular_file(file);
+    if (!in) return;
+    size_t n = fread(title, 1u, size - 1u, in);
+    (void)fclose(in);
+    title[n] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)title[i];
+        if (c < 0x20u || c == 0x7fu) title[i] = ' ';
+    }
+    if (strchr(title, '/') || strchr(title, '\\')) title[0] = '\0';
+}
+
+/* A refusal says its named codes ("SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING") and nothing
+   after them: the layout's own messages name files in <saves>, and a saves path is never shown
+   on a card or written to the player's output. */
+static void launch_stick_keep_codes(char *text) {
+    size_t keep = 0u;
+    for (size_t at = 0u;;) {
+        size_t end = at;
+        if (text[end] < 'A' || text[end] > 'Z') break;
+        while ((text[end] >= 'A' && text[end] <= 'Z') || (text[end] >= '0' && text[end] <= '9') ||
+               text[end] == '_') ++end;
+        if (text[end] != '\0' && text[end] != ':') break;
+        keep = end;
+        if (text[end] != ':' || text[end + 1u] != ' ') break;
+        at = end + 2u;
+    }
+    if (!keep) snprintf(text, 32u, "SAVES_NOT_MOVED");
+    else text[keep] = '\0';
+}
+
+/* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
+   move, plan it when it has not begun, copy it in bounded steps and promote it. */
+static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    session->stick_move_folders[0] = '\0';
+    session->stick_move_restarted = false;
+    session->stick_kept[0] = '\0';
+    session->stick_kept_count = 0u;
+    /* Refuse an unreadable or newer record before making any launch metadata. */
+    NkMemstickLayout existing;
+    NkMemstickLayoutResult read = nk_memstick_layout_read(paths->saves, &existing,
+                                      session->last_error, sizeof(session->last_error));
+    const bool first_move = read == NK_MEMSTICK_LAYOUT_ABSENT ||
+                            (read == NK_MEMSTICK_LAYOUT_OK &&
+                             existing.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&existing);
+    if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) {
+        launch_stick_keep_codes(session->last_error);
+        return false;
+    }
+    session->last_error[0] = '\0';
+    if (!nk_platform_file_lock_acquire(&session->shared_stick_lock, paths->lock, 0u)) {
+        /* Only another holder is "in use": a lock file that cannot be opened is the saves
+           folder's own failure. */
+        if (session->shared_stick_lock.failure != NK_FILE_LOCK_HELD) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            return false;
+        }
+        char title[NK_MAX_TITLE_LEN];
+        launch_stick_read_owner(paths->owner, title, sizeof(title));
+        snprintf(session->last_error, sizeof(session->last_error), "STICK_IN_USE%s%s",
+                 title[0] ? ": " : "", title);
+        return false;
+    }
+    /* A set-aside that a stop left part way is finished first, with the same named note as any
+       set-aside, and counts as this start's one restart. */
+    NkMemstickSharedResult ready =
+        nk_memstick_savedata_move_set_aside_pending(paths->saves)
+            ? launch_stick_set_aside(session, paths)
+            : nk_memstick_open_shared(paths->saves, NULL, NULL, session->last_error,
+                                      sizeof(session->last_error));
+    /* "Start without these saves" after a refusal during the copy. */
+    if (ready == NK_MEMSTICK_SHARED_MOVING && session->stick_leave_out[0])
+        ready = launch_stick_leave_out_frozen(session, paths);
+    if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
+    if (ready == NK_MEMSTICK_SHARED_MOVING) {
+        /* One restart a start at most: an attempt whose frozen plan no longer matches the old
+           folders is set aside and planned again from them, which loses nothing, since the old
+           folders stay the saves until the promotion. */
+        bool restart = false;
+        ready = launch_stick_copy(session, paths,
+                                  session->stick_move_restarted ? NULL : &restart);
+        if (restart) {
+            ready = launch_stick_set_aside(session, paths);
+            if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
+            if (ready == NK_MEMSTICK_SHARED_MOVING) ready = launch_stick_copy(session, paths, NULL);
+        }
+    }
+    if (ready != NK_MEMSTICK_SHARED_READY) {
+        launch_stick_keep_codes(session->last_error);
+        return false;
+    }
+    if (first_move) launch_stick_report_kept(session, paths);
+    session->last_error[0] = '\0';
+    launch_stick_write_owner(paths->owner,
+                             session->game_title[0] ? session->game_title : session->disc_id);
+    return true;
+}
+
+/* Give the stick back. Its holder clears the owner hint first, so no later contender names a
+   game that has ended. */
+static void launch_stick_give_back(NkLaunchSession *session) {
+    NkMemstickPaths paths;
+    if (session->shared_stick_lock.held && session->shared_stick_saves[0] &&
+        nk_memstick_layout_paths(session->shared_stick_saves, &paths) &&
+        !nk_platform_path_missing(paths.owner))
+        (void)nk_remove_utf8(paths.owner);
+    nk_platform_file_lock_drop(&session->shared_stick_lock);
+}
+
+static NkResult launch_start_child(NkLaunchSession *session) {
     if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
         snprintf(session->last_error, sizeof(session->last_error),
                  "iso_path is not NUL-terminated within its native field.");
@@ -2088,6 +2690,27 @@ NkResult nk_launch_start(NkLaunchSession *session) {
              session->config.master_volume);
     snprintf(env_fs, sizeof(env_fs), "SR_FSDIR=fs");
     snprintf(env_memstick, sizeof(env_memstick), "SR_MEMSTICK=%s", session->memstick_root);
+    /* The shared stick (#2744): held from here for the game's lifetime, made READY first, and
+       the game's claims record named to the runtime. An explicit SR_MEMSTICK is the caller's
+       own stick and takes none of this. */
+    char env_saves_claims[NK_MAX_PATH + 32];
+    env_saves_claims[0] = '\0';
+    if (session->shared_stick_saves[0]) {
+        NkMemstickPaths shared_paths;
+        if (!nk_memstick_layout_paths(session->shared_stick_saves, &shared_paths)) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            return NK_ERROR_IO;
+        }
+        if (strcmp(session->memstick_root, shared_paths.stick) == 0) {
+            if (!launch_stick_acquire(session, &shared_paths)) return NK_ERROR_IO;
+            char claims[NK_MAX_PATH];
+            if (nk_memstick_claims_disc_id_valid(session->disc_id) &&
+                nk_memstick_claims_file(shared_paths.saves, session->disc_id, claims)) {
+                snprintf(env_saves_claims, sizeof(env_saves_claims), "SR_SAVES_CLAIMS=%s",
+                         claims);
+            }
+        }
+    }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
     const char *envp[64];
@@ -2121,6 +2744,16 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                      "The homebrew program's Memory Stick folder beside %.300s is damaged. "
                      "Add the program's EBOOT.PBP again.", session->iso_path);
             return NK_ERROR_FILE_NOT_FOUND;
+        }
+        if (view == NK_PBP_HB_VIEW_FOUND && session->shared_stick_lock.held) {
+            /* A PSP/GAME folder of that name that another program owns is never seeded over. */
+            NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
+                session->iso_path, homebrew_folder, session->memstick_root);
+            if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "HOMEBREW_FOLDER_TAKEN: PSP/GAME/%s", homebrew_folder);
+                return NK_ERROR_ALREADY_EXISTS;
+            }
         }
         if (view == NK_PBP_HB_VIEW_FOUND &&
             !nk_pbp_homebrew_seed_memstick(session->iso_path, homebrew_folder,
@@ -2286,6 +2919,8 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     if (session->memstick_root[0]) {
         envp[env_count++] = env_memstick;
     }
+    /* Only a shared-stick launch records its claims; any other masks an inherited value. */
+    envp[env_count++] = env_saves_claims[0] ? env_saves_claims : "SR_SAVES_CLAIMS";
     envp[env_count++] = env_tables;
 
     /* SR_DATAROOT, SR_FONTDIR, SR_MODULE_DIR and NK_INPUT_PROFILE are always
@@ -2543,14 +3178,13 @@ NkResult nk_launch_start(NkLaunchSession *session) {
        here first. The live-child case returned above. */
     nk_platform_close_process(&session->process);
 
-    bool ok = nk_platform_spawn_process(
-        session->executable_path,
-        argv,
-        envp,
-        session->working_directory[0] ? session->working_directory : NULL,
-        boot_event_path && *boot_event_path ? boot_event_path : NULL,
-        &session->process
-    );
+    const char *cwd = session->working_directory[0] ? session->working_directory : NULL;
+    const char *output = boot_event_path && *boot_event_path ? boot_event_path : NULL;
+    bool ok = session->shared_stick_lock.held
+        ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
+                                           &session->shared_stick_lock, &session->process)
+        : nk_platform_spawn_process(session->executable_path, argv, envp, cwd, output,
+                                    &session->process);
 
     if (!ok) {
         snprintf(session->last_error, sizeof(session->last_error),
@@ -2573,6 +3207,21 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     }
     session->is_running = true;
     return NK_OK;
+}
+
+NkResult nk_launch_start(NkLaunchSession *session) {
+    if (!session || session->executable_path[0] == '\0') {
+        return NK_ERROR_GENERIC;
+    }
+    if (session->is_running) {
+        if (nk_launch_is_running(session)) {
+            return NK_ERROR_ALREADY_EXISTS;
+        }
+    }
+    NkResult result = launch_start_child(session);
+    /* Every start that did not leave a child running gives the stick back. */
+    if (result != NK_OK) launch_stick_give_back(session);
+    return result;
 }
 
 bool nk_launch_format_input_profile_env(
@@ -2605,6 +3254,7 @@ bool nk_launch_is_running(NkLaunchSession *session) {
            reported every runtime exit as 0. */
         session->exit_code = nk_platform_wait_process(&session->process, 0);
         session->is_running = false;
+        launch_stick_give_back(session);
     }
     return running;
 }
@@ -2640,6 +3290,7 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
 
     session->exit_code = code;
     session->is_running = false;
+    launch_stick_give_back(session);
     return code;
 }
 
@@ -2650,6 +3301,7 @@ void nk_launch_stop(NkLaunchSession *session) {
         session->is_running = false;
     }
     nk_platform_close_process(&session->process);
+    launch_stick_give_back(session);
 }
 
 static bool launch_run_log_disc_id_ok(const char *disc_id) {

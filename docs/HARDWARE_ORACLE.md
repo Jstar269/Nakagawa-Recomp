@@ -2159,7 +2159,9 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   `hle-self-stop-unload` (#341): the helper module's own thread calls `sceKernelSelfStopUnloadModule`; the probe's
   thread never does. Three forms, each loaded and started fresh: `(0, 0, NULL)`, `(1, 0, NULL)` and `(0, 4, argp)`
-  with an argp past the 64 MB of RAM (run last). All three behaved the same: the call did not return to its caller
+  with an argp past the 64 MB of RAM (run last). In each, `sceKernelStartModule` returned the UID
+  `sceKernelLoadModule` had returned for the helper (`out1` equal to `out0`), and the helper's `module_start` status
+  was 0 (`out2`). All three behaved the same: the call did not return to its caller
   and the module was unloaded. The helper's thread reached the call and never resumed after it, its `module_stop`
   ran exactly once, and `sceKernelGetModuleIdByAddress` on the helper's code afterwards answered `0x8002012e` (the
   module is gone). Because that answer was below zero, the probe did not call `sceKernelStopModule` or

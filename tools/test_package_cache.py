@@ -20,6 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import build_profile
 import publication_policy
 import publish_audit
 import nk_cli
@@ -390,6 +391,89 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(compatible.generated_c_reusable)
         self.assertIn("aot:runtime_abi_epoch", compatible.reasons)
 
+    def test_a_host_key_is_unchanged_without_an_android_sdl3_library(self) -> None:
+        """#3967: the SDL3 component is added only for an Android build, so a host key keeps
+        its components and both digests byte for byte. The digests are pinned from the key
+        before #3967, with the epochs given so that a later epoch bump does not move them."""
+        values: dict[str, Any] = {
+            "input_hashes": self.inputs,
+            "title_input_identity": None,
+            "codegen_options": {"profile": "none", "funcs_per_chunk": 2000},
+            "analyzer_sha256": "3" * 64,
+            "codegen_sha256": "4" * 64,
+            "compiler": "gcc:test",
+            "target": "x86_64-test",
+            "runtime_source_digest": "5" * 64,
+            "compile_flags": "-O0",
+            "link_flags": "-lm",
+            "analyzer_codegen_epoch": "analyzer-codegen-v1",
+            "generated_code_abi_epoch": 3,
+            "runtime_abi_epoch": 2,
+        }
+        key = package_cache.build_cache_key(**values)
+        self.assertEqual(key["aot"]["digest"],
+                         "37eeb1f45616bb77b668e532d5fd5059c9aea0aa27ffd8bd6d4ff0cce066c384")
+        self.assertEqual(key["native"]["digest"],
+                         "ff945bb764288a822a7861b8383306081125524aaca70ea533039b7f8594b5b3")
+        self.assertEqual(sorted(key["native"]["components"]), [
+            "compile_flags", "compiler_identity", "compiler_target", "generated_code_digest",
+            "link_flags", "runtime_abi_epoch", "runtime_source_digest",
+        ])
+        self.assertEqual(package_cache.build_cache_key(**values, sdl3_library_sha256=None), key)
+
+    def test_the_android_sdl3_library_is_a_native_component(self) -> None:
+        """#3967: an Android package links the APK's libSDL3.so, so another library relinks
+        it (generated C is reused), and an Android key from before the component is never
+        reused."""
+        libraries = []
+        for name, data in (("first", b"\x7fELF synthetic SDL3 one"),
+                           ("second", b"\x7fELF synthetic SDL3 two")):
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "libSDL3.so").write_bytes(data)
+            libraries.append(folder)
+        digests = [
+            package_cache.android_sdl3_library_sha256(
+                {"ANDROID_SDL3_LIBDIR": str(folder)}, target="android")
+            for folder in libraries
+        ]
+        self.assertEqual(digests, [package_cache.sha256_file(folder / "libSDL3.so")
+                                   for folder in libraries])
+        # A host build links no APK library, whatever the environment names.
+        self.assertIsNone(package_cache.android_sdl3_library_sha256(
+            {"ANDROID_SDL3_LIBDIR": str(libraries[0])}, target="host"))
+        for environment in ({}, {"ANDROID_SDL3_LIBDIR": ""},
+                            {"ANDROID_SDL3_LIBDIR": str(self.root / "no-such-folder")}):
+            with self.subTest(environment=environment), \
+                    self.assertRaisesRegex(package_cache.PackageCacheError, "ANDROID_SDL3_LIBDIR"):
+                package_cache.android_sdl3_library_sha256(environment, target="android")
+
+        android = "aarch64-unknown-linux-android29"
+        first = self.key(target=android, sdl3_library_sha256=digests[0])
+        second = self.key(target=android, sdl3_library_sha256=digests[1])
+        self.assertEqual(first["native"]["components"]["sdl3_library_sha256"], digests[0])
+        self.assertEqual(first["aot"], second["aot"])
+        self.assertNotEqual(first["native"]["digest"], second["native"]["digest"])
+        self.assertEqual(package_cache.compare_cache_keys(first, first).action, "reuse")
+        changed = package_cache.compare_cache_keys(first, second)
+        self.assertEqual(changed.action, "native-recompile")
+        self.assertTrue(changed.generated_c_reusable)
+        self.assertEqual(changed.reasons, ("native:sdl3_library_sha256",))
+        # An Android package built before the component names no library: it is relinked.
+        older = self.key(target=android)
+        self.assertNotIn("sdl3_library_sha256", older["native"]["components"])
+        for previous, current in ((older, first), (first, older)):
+            decision = package_cache.compare_cache_keys(previous, current)
+            self.assertEqual(decision.action, "native-recompile")
+            self.assertEqual(decision.reasons, ("native:sdl3_library_sha256",))
+        # Two host keys carry no component and are still reused.
+        self.assertNotIn("sdl3_library_sha256", self.key()["native"]["components"])
+        self.assertEqual(package_cache.compare_cache_keys(self.key(), self.key()).action, "reuse")
+        for malformed in ("", "A" * 64, "a" * 63, "g" * 64, 64):
+            with self.subTest(malformed=malformed), \
+                    self.assertRaisesRegex(package_cache.PackageCacheError, "sdl3_library_sha256"):
+                self.key(target=android, sdl3_library_sha256=malformed)
+
     def test_title_input_identity_binds_source_media_revisions(self) -> None:
         source_media = {
             "executable": {
@@ -464,6 +548,96 @@ class PackageCacheTests(unittest.TestCase):
                 else:
                     with self.assertRaises(package_cache.PackageCacheError):
                         package_cache._validate_source_iso_path(path, "test")
+
+    def test_cache_key_names_the_exact_app_identity(self) -> None:
+        # A renamed build (#3395) compiles its display name into every window caption and two
+        # names may share one application ID, so one package folder: the native key tells the
+        # exact pairs apart, and a default build's key stays what it was.
+        default = package_cache.native_compile_flags(environment={})
+        self.assertNotIn("APP_IDENTITY", default)
+        self.assertEqual(
+            package_cache.native_compile_flags(environment={"NK_APP_NAME": "", "NK_APP_ID": ""}),
+            default,
+        )
+        spaced = package_cache.native_compile_flags(
+            environment={"NK_APP_NAME": "Example Port", "NK_APP_ID": "Example.Port"}
+        )
+        underscored = package_cache.native_compile_flags(
+            environment={"NK_APP_NAME": "Example_Port", "NK_APP_ID": "Example.Port"}
+        )
+        self.assertEqual(len({default, spaced, underscored}), 3)
+        renamed = package_cache.compare_cache_keys(
+            self.key(compile_flags=underscored), self.key(compile_flags=spaced)
+        )
+        self.assertEqual(renamed.action, "native-recompile")
+        self.assertIn("native:compile_flags", renamed.reasons)
+        self.assertTrue(renamed.generated_c_reusable)
+        self.assertEqual(
+            package_cache.compare_cache_keys(
+                self.key(compile_flags=default), self.key(compile_flags=spaced)
+            ).action,
+            "native-recompile",
+        )
+
+        # The CLI's own key (what its reuse branch compares with the package already in the
+        # one destination the shared application ID gives both names): the second name is
+        # never "reuse".
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="2" * 64,
+            modules=[],
+        )
+
+        def cli_key(name: str):
+            with mock.patch.dict(os.environ, {"NK_APP_NAME": name, "NK_APP_ID": "Example.Port"}):
+                return nk_cli._current_package_cache_key(
+                    manifest, manifest_path, "2" * 64, None, None, identity
+                )
+
+        built, current = cli_key("Example Port"), cli_key("Example_Port")
+        self.assertEqual(package_cache.compare_cache_keys(built, built).action, "reuse")
+        self.assertEqual(package_cache.compare_cache_keys(built, current).action, "native-recompile")
+
+    def test_both_spellings_of_the_default_identity_share_one_key(self) -> None:
+        # Nakagawa Recomp's own name and ID, spelled out, are the default build
+        # (build_profile.app_identity), so the package built with neither set is reused.
+        upstream = build_profile.default_app_identity()
+        spelled = {"NK_APP_NAME": upstream.name, "NK_APP_ID": upstream.user_model_id}
+        default = package_cache.native_compile_flags(environment={})
+        self.assertEqual(package_cache.native_compile_flags(environment=spelled), default)
+        # One differing letter is a renamed pair, or a refused one: never the default's key.
+        for name, app_id in ((upstream.name, upstream.user_model_id + "2"),
+                             (upstream.name.lower(), upstream.user_model_id)):
+            with self.subTest(name=name, app_id=app_id):
+                self.assertNotEqual(
+                    package_cache.native_compile_flags(environment={"NK_APP_NAME": name, "NK_APP_ID": app_id}),
+                    default,
+                )
+
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="2" * 64,
+            modules=[],
+        )
+
+        def cli_key(environment: dict[str, str]):
+            with mock.patch.dict(os.environ, environment):
+                for unset in {"NK_APP_NAME", "NK_APP_ID"} - set(environment):
+                    os.environ.pop(unset, None)
+                return nk_cli._current_package_cache_key(
+                    manifest, manifest_path, "2" * 64, None, None, identity
+                )
+
+        decision = package_cache.compare_cache_keys(cli_key({}), cli_key(spelled))
+        self.assertEqual(decision.action, "reuse", decision.reasons)
 
     def test_cache_key_differs_by_public_safe_mode(self) -> None:
         key_public = self.key(compile_flags=package_cache.native_compile_flags(public_safe=True))
@@ -645,6 +819,25 @@ class PackageCacheTests(unittest.TestCase):
         )
         package_cache.write_completion_manifest(package_dir, key)
         return package_dir, key
+
+    def test_package_and_completion_manifest_must_name_the_same_cache_key(self) -> None:
+        # #3659: the completion manifest's key was checked only against an optional caller key,
+        # so it could name another build's key than package.json without invalidating the package.
+        package_dir, key = self._completed_package("disagreeing-keys")
+        valid, reason = package_cache.validate_package_cache(package_dir)
+        self.assertTrue(valid, reason)
+        other = self.key(compiler="gcc:other")
+        self.assertNotEqual(other, key)
+        # Both manifests agree, so only the caller-key guard can refuse a caller that wants another key.
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=other)
+        self.assertFalse(valid)
+        self.assertEqual(reason, "package cache key does not match the expected key")
+        package_cache.write_completion_manifest(package_dir, other)
+        for expected in (None, other):
+            with self.subTest(expected_key="none" if expected is None else "completion manifest's"):
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=expected)
+                self.assertFalse(valid)
+                self.assertIn("key", reason)
 
     def test_completion_validation_reads_each_artifact_once_and_keeps_the_set_check(self) -> None:
         # Fast path: the artifact-set check enumerates paths and reads no bytes.

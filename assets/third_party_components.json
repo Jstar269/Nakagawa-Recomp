@@ -3,7 +3,7 @@
   "name": "nakagawa-recomp-third-party-components",
   "schema_version": 1,
   "description": "Single machine-readable source of truth for every third-party component that can enter a release artifact. tools/package_notices.py (native package), tools/generate_sbom.py (SBOM) and tools/test_third_party_notices.py (release gate) all read this file. A component without a spdx_id, a license text in the tree, and (for Python tools) a recorded license fails the gate. native.repository_components records vendored material that stays in the repository and never enters a package (no notice bundle, no SBOM entry); only the release gate reads it.",
-  "version_source_policy": "No version literal is trusted. Native DLL versions are read from the toolchain's own pacman database (var/lib/pacman/local/<pkg>/desc); Python and npm versions are read from the declared lockfiles. Every license text under third_party/licenses/ was copied verbatim from the component's own distribution: the local toolchain package, or, for a text that package does not install, the upstream source at the exact tag; each record below names the exact file it was copied from.",
+  "version_source_policy": "No version literal is trusted. Native DLL versions are read from the toolchain's own pacman database (var/lib/pacman/local/<pkg>/desc); a Linux shared library has no such database, so its record names the exact upstream commit the hosted Linux build pins (upstream_revision), and tools/test_third_party_notices.py holds that commit to .github/workflows/ci.yml; Python and npm versions are read from the declared lockfiles. Every license text under third_party/licenses/ was copied verbatim from the component's own distribution: the local toolchain package, or, for a text that package does not install, the upstream source at the exact tag; each record below names the exact file it was copied from.",
   "native": {
     "copy_routes": [
       {
@@ -41,6 +41,15 @@
           "libwinpthread-1.dll"
         ],
         "note": "Mechanical PE-import closure of SDL3.dll and SDL3_ttf.dll (objdump -p with the pure-Python PE fallback), recursively, stopping at Windows system DLLs; staged beside build/nakagawa_player.exe and into built packages (#421). The closure is resolved at staging time and fails closed on any unresolved non-system import; this list is the license obligation that follows it."
+      },
+      {
+        "id": "linux-install-runtime",
+        "file": "tools/stage_runtime_dlls.py",
+        "copies": [
+          "libSDL3.so.0",
+          "libSDL3_ttf.so.0"
+        ],
+        "note": "The Linux install (tools/stage_install.py, #306): the DT_NEEDED closure of libSDL3.so.0 and libSDL3_ttf.so.0 (the pure-Python ELF reader in tools/package_notices.py), recursively, stopping at the host libraries of host_library_patterns, copied into bin/ as regular files under their sonames, where the player's $ORIGIN run path finds them. A non-host library that resolves to no file or has no record here fails the staging by name; this list is the licence obligation that follows it."
       }
     ],
     "host_resolved_dlls": [
@@ -50,6 +59,13 @@
       "^api-ms-win-.*\\.dll$",
       "^ext-ms-win-.*\\.dll$",
       "^(kernel32|kernelbase|user32|gdi32|shell32|ole32|oleaut32|advapi32|setupapi|imm32|version|winmm|comctl32|comdlg32|shlwapi|ws2_32|wsock32|dnsapi|iphlpapi|netapi32|userenv|uxtheme|dwmapi|d3d[0-9a-z_]*|dxgi|dinput[0-9a-z_]*|xinput[0-9a-z_]*|mfplat|mf|mfreadwrite|mfuuid|ntdll|msvcrt|ucrtbase|dwrite|rpcrt4|usp10|bcrypt|winhttp)\\.dll$"
+    ],
+    "host_library_patterns": [
+      "^(libc|libm|libdl|libpthread|librt|libresolv|libutil|libanl|libmvec)\\.so\\.[0-9]+$",
+      "^ld-linux(-[a-z0-9_-]+)?\\.so\\.[0-9]+$",
+      "^libgcc_s\\.so\\.1$",
+      "^libstdc\\+\\+\\.so\\.6$",
+      "^libvulkan\\.so\\.1$"
     ],
     "dlls": {
       "sdl3.dll": {
@@ -92,6 +108,90 @@
             "copied_from": "MSYS2 UCRT64 package mingw-w64-ucrt-x86_64-sdl3-ttf: ucrt64/share/licenses/SDL3_ttf/LICENSE.txt",
             "toolchain_license_rel": "share/licenses/SDL3_ttf/LICENSE.txt",
             "sha256": "7826eca0a0f7e591f38dd844e207a200aac81a59b20d8a30c3af8c6282af13e6"
+          }
+        ]
+      },
+      "libsdl3.so.0": {
+        "name": "SDL3 (Linux shared library)",
+        "notice_file": "libSDL3.txt",
+        "spdx_id": "Zlib AND BSD-3-Clause",
+        "version": "3.4.22",
+        "upstream_origin": "https://github.com/libsdl-org/SDL",
+        "upstream_revision": "4efb4a0d95e8187a77f2574d197e6843e483c5bf",
+        "disposition": "copied_into_package",
+        "note": "The Linux build of the same SDL source as SDL3.dll: the hosted Linux build (.github/workflows/ci.yml, SDL3_COMMIT) and docs/LINUX_DEVELOPMENT.md build tag release-3.4.22 (commit 4efb4a0d95e8187a77f2574d197e6843e483c5bf) with CMake and do not change the defaults for the two subdirectories with their own licences: CMakeLists.txt always compiles src/video/yuv2rgb (BSD-3-Clause, Adrien Descamps), and SDL_HIDAPI defaults to ON on Linux too, which compiles src/hidapi. As for SDL3.dll, this distribution uses HIDAPI's BSD-style option (src/hidapi/LICENSE-bsd.txt, BSD-3-Clause). The three texts are the ones recorded for SDL3.dll; each is byte-identical to the file at that commit (LICENSE.txt, src/video/yuv2rgb/LICENSE and src/hidapi/LICENSE-bsd.txt, compared by SHA-256). The stager copies the file the soname resolves to into bin/ under the name libSDL3.so.0, after reading its release from the SDL_GetRevision string the file carries (SDL-3.4.22-...).",
+        "license_texts": [
+          {
+            "file": "third_party/licenses/sdl3/LICENSE.txt",
+            "copied_from": "MSYS2 UCRT64 package mingw-w64-ucrt-x86_64-sdl3: ucrt64/share/licenses/SDL3/LICENSE.txt; byte-identical to LICENSE.txt in SDL upstream (https://github.com/libsdl-org/SDL) at tag release-3.4.22 (commit 4efb4a0d95e8187a77f2574d197e6843e483c5bf)",
+            "sha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd"
+          },
+          {
+            "file": "third_party/licenses/sdl3/yuv2rgb-LICENSE.txt",
+            "copied_from": "SDL upstream (https://github.com/libsdl-org/SDL) src/video/yuv2rgb/LICENSE at tag release-3.4.22 (commit 4efb4a0d95e8187a77f2574d197e6843e483c5bf), imported byte-identical (git blob a76efd7be2a36fd95ed2cdab5fe618ddd4405e31)",
+            "sha256": "f7d74004cc75778cae46c5f0139f244d67c07ef64cf51937e8272352197dcb18"
+          },
+          {
+            "file": "third_party/licenses/sdl3/hidapi-LICENSE.txt",
+            "copied_from": "SDL upstream (https://github.com/libsdl-org/SDL) src/hidapi/LICENSE-bsd.txt at tag release-3.4.22 (commit 4efb4a0d95e8187a77f2574d197e6843e483c5bf), imported byte-identical (git blob 538cdf95cf63e6f8fab8e9c4c7222a35357b4ce1)",
+            "sha256": "30eb1bef29b46f8ba7ab8b416035dbd93cb034a45481dd97815b944284582cd2"
+          }
+        ]
+      },
+      "libsdl3_ttf.so.0": {
+        "name": "SDL3_ttf (Linux shared library, with FreeType, HarfBuzz, plutosvg and plutovg built in)",
+        "notice_file": "libSDL3_ttf.txt",
+        "spdx_id": "Zlib AND FTL AND MIT AND MIT-Modern-Variant AND (MIT OR Unlicense)",
+        "version": "3.2.2",
+        "upstream_origin": "https://github.com/libsdl-org/SDL_ttf",
+        "upstream_revision": "a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b",
+        "disposition": "copied_into_package",
+        "note": "The hosted Linux build (.github/workflows/ci.yml, SDL3_TTF_COMMIT) and docs/LINUX_DEVELOPMENT.md build SDL_ttf 3.2.2 at commit a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b with SDLTTF_VENDORED=ON and SDLTTF_HARFBUZZ=ON, and leave SDLTTF_PLUTOSVG at its default ON, so libSDL3_ttf.so.0 statically contains its git submodules at these revisions: FreeType 2.13.2 (https://github.com/libsdl-org/freetype, commit 9973564cfa63763a3e4ac67c09147899539b1e07), HarfBuzz 8.5.0 (https://github.com/libsdl-org/harfbuzz, commit 564bf9818a18709776856533829c0c04950773d6), plutosvg (https://github.com/libsdl-org/plutosvg, commit 2983eb6919feea272d793bc386384e3f5b97b03c) and plutovg 0.0.12 (https://github.com/libsdl-org/plutovg, commit 3e6f922f453da1c9e7d1d7f66cac1d9724a18b47). SDL_ttf itself is zlib. FreeType is dual-licensed FTL or GPL-2.0-or-later; this distribution uses the FTL option, whose text at that revision differs from the FreeType-FTL.txt recorded for libfreetype-6.dll (older URLs), so it is its own file; its CMakeLists.txt compiles the BDF and PCF drivers and src/base/fthash.c (MIT-style, the bdf and pcf READMEs, byte-identical at that revision) and src/gzip, FreeType's zlib subset (Zlib), because FT_DISABLE_ZLIB drops only the system zlib. HarfBuzz's top-level COPYING and src/ms-use/COPYING are byte-identical to the texts recorded for libharfbuzz-0.dll; its test and benchmark data are not compiled. plutosvg and plutovg are MIT. plutovg's plutovg-ft-*.c files are FreeType code under the FTL (covered by the FreeType text and credit here), and plutovg and SDL_ttf carry stb_image, stb_image_write, stb_truetype and stb_rect_pack, each offered under MIT or the Unlicense (public domain); this distribution uses the public-domain option, which asks for no notice. copyright_notices carries the FTL's required credit. SDL_ttf's file carries no release string, so the stager reads its release from the name of the file the soname resolves to (libSDL3_ttf.so.0.2.2), not from its content.",
+        "copyright_notices": [
+          "Portions of this software are copyright (C) 1996-2023 The FreeType Project (www.freetype.org). All rights reserved.",
+          "This software is based in part on the work of the FreeType Team.",
+          "Portions of src/base/fthash.c and include/freetype/internal/fthash.h: Copyright 2000 Computing Research Labs, New Mexico State University; Copyright 2001-2015 Francesco Zappa Nardelli (permission notice: src/bdf/README, \"Portions of the driver\")."
+        ],
+        "license_texts": [
+          {
+            "file": "third_party/licenses/SDL3_ttf.txt",
+            "copied_from": "MSYS2 UCRT64 package mingw-w64-ucrt-x86_64-sdl3-ttf: ucrt64/share/licenses/SDL3_ttf/LICENSE.txt; byte-identical to LICENSE.txt in SDL_ttf upstream (https://github.com/libsdl-org/SDL_ttf) at commit a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b",
+            "sha256": "7826eca0a0f7e591f38dd844e207a200aac81a59b20d8a30c3af8c6282af13e6"
+          },
+          {
+            "file": "third_party/licenses/freetype/FTL-VER-2-13-2.txt",
+            "copied_from": "FreeType as SDL_ttf vendors it (https://github.com/libsdl-org/freetype, branch VER-2-13-2-SDL) docs/FTL.TXT at commit 9973564cfa63763a3e4ac67c09147899539b1e07, imported byte-identical (git blob c406d150fa57aaf7a5b950b6cf302daeba1d0bb9)",
+            "sha256": "08c135755dd589039470f1fdbb400daaabaaa50d0b366d19cebff4d22986baa1"
+          },
+          {
+            "file": "third_party/licenses/freetype/bdf-README.txt",
+            "copied_from": "FreeType upstream (https://gitlab.freedesktop.org/freetype/freetype) src/bdf/README at tag VER-2-15-0 (commit 37515cf56ba3349656049edbed89ffc6f6466f2d), imported byte-identical (git blob d7cb8c14ef6d969fed46151803382c6ea9da7dd9); the same blob is src/bdf/README at https://github.com/libsdl-org/freetype commit 9973564cfa63763a3e4ac67c09147899539b1e07",
+            "sha256": "7984455e7e5a9faba3797c8bf095fbe10cc846316b7320aff8c58402e22b82fe"
+          },
+          {
+            "file": "third_party/licenses/freetype/pcf-README.txt",
+            "copied_from": "FreeType upstream (https://gitlab.freedesktop.org/freetype/freetype) src/pcf/README at tag VER-2-15-0 (commit 37515cf56ba3349656049edbed89ffc6f6466f2d), imported byte-identical (git blob 09ea970edadb5247e7209e5e0a3d3d30c2a7210a); the same blob is src/pcf/README at https://github.com/libsdl-org/freetype commit 9973564cfa63763a3e4ac67c09147899539b1e07",
+            "sha256": "18d9782898d9eac04476e2f744678137b2a889689ed3e923e052fc396a86f86b"
+          },
+          {
+            "file": "third_party/licenses/HarfBuzz.txt",
+            "copied_from": "MSYS2 UCRT64 package mingw-w64-ucrt-x86_64-harfbuzz: ucrt64/share/licenses/harfbuzz/COPYING; the same bytes (git blob 1dd917e9f2e72167de69e3b5dadbc4e7db417da1) are COPYING at https://github.com/libsdl-org/harfbuzz commit 564bf9818a18709776856533829c0c04950773d6",
+            "sha256": "ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64"
+          },
+          {
+            "file": "third_party/licenses/harfbuzz/ms-use-COPYING.txt",
+            "copied_from": "HarfBuzz upstream (https://github.com/harfbuzz/harfbuzz) src/ms-use/COPYING at tag 14.6.0 (commit c7a7457b7385f33178e8cf87615ca077a810bbe7), imported byte-identical (git blob 9e841e7a26e4eb057b24511e7b92d42b257a80e5); the same blob is src/ms-use/COPYING at https://github.com/libsdl-org/harfbuzz commit 564bf9818a18709776856533829c0c04950773d6",
+            "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+          },
+          {
+            "file": "third_party/licenses/plutosvg/plutosvg-LICENSE.txt",
+            "copied_from": "plutosvg as SDL_ttf vendors it (https://github.com/libsdl-org/plutosvg, branch v0.0.6-SDL) LICENSE at commit 2983eb6919feea272d793bc386384e3f5b97b03c, imported byte-identical (git blob 62a964e73f6c2b990405223688cf652970b66762)",
+            "sha256": "e008ab9f8b36ec517cc47be20e776e68d69f5ba75f8f774d506ae4696d0e50c4"
+          },
+          {
+            "file": "third_party/licenses/plutovg/plutovg-LICENSE.txt",
+            "copied_from": "plutovg as SDL_ttf vendors it (https://github.com/libsdl-org/plutovg, branch v0.0.12-SDL) LICENSE at commit 3e6f922f453da1c9e7d1d7f66cac1d9724a18b47, imported byte-identical (git blob 0c17a4b39bbae9717c02694863b75864e3f0d513)",
+            "sha256": "308647f12c8111159e299a0aa50161c8b4309c59e58accd52a5f3a0c53702c05"
           }
         ]
       },

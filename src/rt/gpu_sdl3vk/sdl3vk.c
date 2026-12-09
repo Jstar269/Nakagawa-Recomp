@@ -1200,6 +1200,31 @@ static SDL_DisplayID sdl3vk_launcher_display(void) {
     return display;
 }
 
+/* Android's game window is always fullscreen (sdl3vk_wants_fullscreen, #4001). The host and the
+ * call are variables only so the selftest can run sdl3vk_apply_window_mode, the step init takes,
+ * as an Android host and see what it asks of SDL; nothing else changes them. */
+#ifdef SDL_PLATFORM_ANDROID
+#define SDL3VK_HOST_ANDROID 1
+#else
+#define SDL3VK_HOST_ANDROID 0
+#endif
+static int s_host_android = SDL3VK_HOST_ANDROID;
+static bool (SDLCALL *s_set_window_fullscreen)(SDL_Window *, bool) = SDL_SetWindowFullscreen;
+
+/* Settings > Fullscreen (SR_FULLSCREEN), or always on Android (#4001), applied before the Vulkan
+ * surface is created so the swapchain picks up the right extent. Desktop fullscreen takes the
+ * display the window is on, which is the launcher's. On Android SDL makes it immersive mode:
+ * both system bars hidden, the window over the whole display (TitleActivity also lets it into a
+ * display cutout), and the present scaling fits the picture to all of it. A refusal is reported
+ * and the game goes on in the window it has. */
+static void sdl3vk_apply_window_mode(void) {
+    if (sdl3vk_wants_fullscreen(getenv("SR_FULLSCREEN"), s_host_android) &&
+        !s_set_window_fullscreen(s_win, true)) {
+        fprintf(stderr, "sdl3vk: the fullscreen window could not be applied: %s\n",
+                SDL_GetError());
+    }
+}
+
 /* The game window, created centred on the launcher's display so it never appears on
  * another one first. */
 static SDL_Window *sdl3vk_create_window(const char *title) {
@@ -1207,7 +1232,7 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props) return NULL;
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
-                          title ? title : "Nakagawa Recomp");
+                          title ? title : NK_APP_NAME);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
                           SDL_WINDOWPOS_CENTERED_DISPLAY(display));
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
@@ -1224,11 +1249,11 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
 
 /* The launcher's identity (#2006), so the game's window joins the launcher's taskbar group on
  * Windows and its application on Linux instead of showing as an unrelated program. These are
- * NK_APP_USER_MODEL_ID, NK_APP_DESKTOP_ID and NK_APP_NAME in src/core/nk_launch.h, which the
- * runtime does not include; tools/test_stage_install.py keeps the copies equal. */
-#define SDL3VK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define SDL3VK_APP_DESKTOP_ID "nakagawa-recomp"
-#define SDL3VK_APP_NAME "Nakagawa Recomp"
+ * the launcher's own values, from the one place both read (src/core/nk_platform.h, "The
+ * application's identity"), so a renamed build (#3395) cannot give the two different IDs. */
+#define SDL3VK_APP_USER_MODEL_ID NK_APP_USER_MODEL_ID
+#define SDL3VK_APP_DESKTOP_ID NK_APP_DESKTOP_ID
+#define SDL3VK_APP_NAME NK_APP_NAME
 
 /* Before SDL_Init and before the window exists: Windows reads the process's ID when the
  * window's taskbar button is made, and SDL reads its metadata at initialisation. A refusal
@@ -1263,16 +1288,7 @@ int sdl3vk_init(const char *title) {
     s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
     INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
             "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
-    {
-        /* Settings > Fullscreen (SR_FULLSCREEN), applied before the Vulkan
-         * surface is created so the swapchain picks up the right extent. Desktop
-         * fullscreen takes the display the window is on, which is the launcher's. */
-        const char *fs = getenv("SR_FULLSCREEN");
-        if (fs && fs[0] && atoi(fs) != 0 && !SDL_SetWindowFullscreen(s_win, true)) {
-            fprintf(stderr, "sdl3vk: SR_FULLSCREEN=1 could not be applied: %s\n",
-                    SDL_GetError());
-        }
-    }
+    sdl3vk_apply_window_mode();
 
     Uint32 next = 0;
     {
@@ -1323,7 +1339,7 @@ int sdl3vk_init(const char *title) {
     VkDebugUtilsMessengerCreateInfoEXT inst_mci = mci;
     inst_mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "psp_recomp";
+    ai.pApplicationName = NK_APP_VULKAN_NAME;
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pNext = s_validation_on ? &inst_mci : NULL;
@@ -2846,6 +2862,11 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh) {
     if (!plan || dw <= 0 || dh <= 0) return 1;
     return plan->x != 0 || plan->y != 0 || plan->w != dw || plan->h != dh;
+}
+
+int sdl3vk_wants_fullscreen(const char *value, int android) {
+    if (android) return 1;
+    return value && value[0] && atoi(value) != 0;
 }
 
 /* A transfer image (TRANSFER_DST | TRANSFER_SRC, device-local), made again only when its size

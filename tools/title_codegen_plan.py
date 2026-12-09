@@ -2138,6 +2138,7 @@ def _cache_key_for_build(
     enhancement_package_path: Path | None = None,
     code_hook_package_path: Path | None = None,
     staged_symbol_map: Path | None = None,
+    target: str = "host",
 ) -> tuple[PackageCacheKey, dict[str, Any], dict[str, str]]:
     # Imported lazily: planning (--manager-plan) must not depend on the package cache.
     if TYPE_CHECKING:
@@ -2176,6 +2177,8 @@ def _cache_key_for_build(
             },
         ),
         link_flags=os.environ.get("LDFLAGS", ""),
+        # An Android title library links the APK's libSDL3.so; the key names it (#3967).
+        sdl3_library_sha256=package_cache.android_sdl3_library_sha256(target=target),
     )
     return key, options, tool_digests
 
@@ -2564,6 +2567,12 @@ def build_package(
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING", f"CC={cc_name!r} is not available on PATH"
             )
+        if target == "android":
+            # The title library links the APK's libSDL3.so, which the cache key names.
+            try:
+                package_cache.android_sdl3_library_sha256(target=target)
+            except package_cache.PackageCacheError as exc:
+                raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", str(exc)) from exc
         make_display_name, make_identity = _version_identity(make_executable, "Make")
         cc_display_name, cc_identity = _version_identity(cc_executable, "C compiler")
         try:
@@ -2577,6 +2586,7 @@ def build_package(
                 enhancement_package_path=enhancement_package_path,
                 code_hook_package_path=code_hook_package_path,
                 staged_symbol_map=staged_symbol_map,
+                target=target,
             )
         except package_cache.PackageCacheError as exc:
             raise PackageRouteError("PACKAGE_INVALID_ENHANCEMENT", str(exc)) from exc
@@ -2896,7 +2906,9 @@ def build_package(
         from package_notices import generate_package_notices
         # Notices live beside package.json (THIRD_PARTY_NOTICES/, RELINK.md); the local input
         # identity is package metadata and remains in the user's data root.
-        generate_package_notices(build_workspace, repo_root=ROOT)
+        # The linked title (an executable, or Android's lib<title>.so) is the build's own
+        # output, not a third-party library.
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")

@@ -49,8 +49,11 @@ typedef enum {
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
-   "v" NK_PLAYER_VERSION " (MM-DD-YYYY)"; nothing else (tags, releases, the
-   tools' package version) reads it. */
+   "v" NK_PLAYER_VERSION " (MM-DD-YYYY)". tools/make_app_icon.py reads it for
+   the Windows executables, and android/app/build.gradle.kts for the APK's
+   versionName and versionCode: keep it one string literal on this line, of
+   the form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N, or both refuse it. Tags, releases
+   and the tools' package version do not read it. */
 #define NK_PLAYER_VERSION "0.0.4"
 
 typedef enum {
@@ -165,7 +168,8 @@ typedef enum {
     PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS, /* the title page's font note: Get fonts from my PSP,
                                              which opens Settings > PSP fonts and looks for a PSP */
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
-    PLAYER_UI_ACTION_OPEN_LOVE_ALL      /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE  /* the start card's Cancel while the saves move (#2744) */
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -397,6 +401,14 @@ typedef struct {
        size; the title page holds the full text. Last so positional fixtures retain their
        existing fields. */
     const char *render_notice;
+    /* While this title's start moves the old save folders to the shared Memory Stick (#2744):
+       the start card shows the saves copied of all and offers Cancel, which stops after the
+       save being copied (saves_move_cancelling once asked). Last, so positional fixture lists
+       stay valid. */
+    bool saves_move_active;
+    bool saves_move_cancelling;
+    unsigned long saves_move_done;
+    unsigned long saves_move_total;
 } PlayerUiTitle;
 
 typedef struct {
@@ -726,6 +738,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, /* launcher background music (#2207) */
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP,
     PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, /* the open game page's SND0.AT3 clip */
     PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY,         /* opens Settings > Online play (#1139) */
     PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY,       /* Off: opens the card; On: turns it off */
@@ -853,6 +867,7 @@ typedef struct {
     bool launcher_music;
     const char *launcher_music_value;
     int music_volume;
+    int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
@@ -950,8 +965,8 @@ typedef struct {
     const char *update_page_url;
     bool update_has_zip;
     bool update_can_download;       /* a Windows ZIP and a Windows build */
-    bool update_unverifiable;       /* this build has no update-signing key */
-    bool update_unsigned;           /* the release lists no signature */
+    bool update_unverifiable;       /* this build lacks the update-signing keys */
+    bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */
     const char *update_zip_name;
     unsigned long long update_zip_bytes;
@@ -1478,6 +1493,8 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1628,6 +1645,7 @@ typedef struct {
     /* Another image in the library has this disc ID and uses its folders and
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
+    const char *imported_discs[2];
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;
@@ -1659,8 +1677,12 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_NONE = 0,
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
-    PLAYER_UI_SAVES_ASK_BRING_IN    /* Bring in the older player's save? */
+    PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
 } PlayerUiSavesAsk;
+
+/* On a READY shared stick the card lists the game's saves there, a few at a time. */
+#define PLAYER_UI_SAVES_UNIT_CAP 4u
 
 typedef struct {
     const char *title;
@@ -1679,6 +1701,16 @@ typedef struct {
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
+    const char *const *units;   /* on a READY shared stick, the game's saves there, one line
+                                   each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
+    size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t units_more;          /* the game's saves there not listed */
+    const char *units_note;     /* how many saves there belong to no game, or NULL */
+    const char *const *kept;    /* the game's kept copies from the first move, relative to the
+                                   saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
+    size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t kept_more;           /* the game's kept copies not listed */
+    const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
     const char *blocked;        /* why the saves can't change now, or NULL */

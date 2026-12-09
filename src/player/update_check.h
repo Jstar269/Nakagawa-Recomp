@@ -7,15 +7,17 @@
  * only when the user presses Check for updates or has turned on the check at
  * start. The request is anonymous: no ID, no hardware or game information.
  * Downloading the newer Windows ZIP is a second, separate click. It first fetches
- * the release's checksum file "<zip>.sha256" and its minisign signature
- * "<zip>.sha256.minisig", and checks the signature over the checksum file's exact
- * bytes with the update-signing public key built into this player
- * (docs/RELEASE_SIGNING.md). Only a valid signature from that key makes the
- * checksum trusted; the checksum must then name this release's ZIP, whose name
+ * the release's checksum file "<zip>.sha256" and its two minisign signatures, the
+ * Ed25519 "<zip>.sha256.minisig" and the post-quantum SLH-DSA "<zip>.sha256.minisig2"
+ * (minisign 2), and checks both over the checksum file's exact bytes with the two
+ * update-signing public keys built into this player (docs/RELEASE_SIGNING.md). Only
+ * when both signatures are valid is the checksum trusted, so neither a break of one
+ * algorithm nor a flaw in one verifier alone can pass an update; the checksum must
+ * then name this release's ZIP, whose name
  * carries the version, so an older signed checksum served for a newer release
  * fails. The ZIP is checked against that SHA-256 (and GitHub's own digest of the
  * asset when the API lists one) and deleted on any mismatch. A missing, unreadable
- * or invalid signature fails closed, and so does a build with no key built in: it
+ * or invalid signature fails closed, and so does a build without both keys: it
  * still checks for updates but offers only the release page. Install only
  * unpacks the verified ZIP into a new folder; it never replaces the running
  * version and never touches the user's data, which lives in the per-user data
@@ -58,10 +60,13 @@ extern "C" {
 #define NK_UPDATE_USER_AGENT "NakagawaRecomp/UpdateCheck"
 
 /* The largest answers read into memory: the release list, a checksum file and its
-   signature (four short lines; the trusted comment is one line of text). */
+   two signatures. A .minisig is four short lines; a .minisig2 holds a 10 488-character
+   base64 line of the 7 866-byte signature, so with minisign's own limits on the two
+   comment lines (1 024 and 8 192 bytes) it stays under 20 KiB. */
 #define NK_UPDATE_MAX_RELEASES_BYTES (4u * 1024u * 1024u)
 #define NK_UPDATE_MAX_CHECKSUM_BYTES 4096u
 #define NK_UPDATE_MAX_SIGNATURE_BYTES 4096u
+#define NK_UPDATE_MAX_SIGNATURE_PQ_BYTES 20480u
 
 /* A Semantic Versioning 2.0.0 version. A tag may start with "v"; build
    metadata (+...) is accepted and ignored, as the standard says. */
@@ -101,7 +106,17 @@ typedef struct {
     bool has_signature;       /* the release lists "<zip>.sha256.minisig" */
     char signature_url[512];
     uint64_t signature_size;
+    bool has_signature_pq;    /* the release lists "<zip>.sha256.minisig2" */
+    char signature_pq_url[512];
+    uint64_t signature_pq_size;
 } NkUpdateRelease;
+
+/* The two update-signing public keys a player checks a release with: the Ed25519
+   minisign key and the SLH-DSA minisign 2 key. Both signatures must verify. */
+typedef struct {
+    NkMinisignKey classic;
+    NkMinisign2Key pq;
+} NkUpdateSigningKeys;
 
 typedef struct {
     NkUpdateRelease newest;
@@ -130,23 +145,30 @@ void nk_update_short_notes(const char *markdown, char *out, size_t out_size);
 bool nk_update_parse_checksum(const char *text, size_t length, const char *file_name,
                               char out_sha256[65], NkUpdateError *error);
 
-/* The update-signing public key built into this player: the minisign public key
-   the build read from assets/update_signing_key.pub (the NK_UPDATE_SIGNING_KEY
-   define; docs/RELEASE_SIGNING.md). False when the build had none: such a build
-   never downloads an update (UPDATE_NO_SIGNING_KEY). */
-bool nk_update_builtin_signing_key(NkMinisignKey *out);
+/* The update-signing public keys built into this player: the minisign public keys
+   the build read from assets/update_signing_key.pub and assets/update_signing_key_pq.pub
+   (the NK_UPDATE_SIGNING_KEY and NK_UPDATE_SIGNING_KEY_PQ defines;
+   docs/RELEASE_SIGNING.md). False unless the build had both: such a build never
+   downloads an update (UPDATE_NO_SIGNING_KEY). */
+bool nk_update_builtin_signing_keys(NkUpdateSigningKeys *out);
 
-/* The SHA-256 the ZIP must have. In order: signing_key must be given (NULL:
+/* True when the release lists both signatures of its checksum file, the .minisig and
+   the post-quantum .minisig2: only such a release can be downloaded. */
+bool nk_update_release_signed(const NkUpdateRelease *release);
+
+/* The SHA-256 the ZIP must have. In order: keys must be given (NULL:
    UPDATE_NO_SIGNING_KEY); the release must list its checksum file
-   (UPDATE_CHECKSUM_MISSING) and that file's signature (UPDATE_SIGNATURE_MISSING);
-   signature_text must be a valid minisign signature by signing_key over exactly
-   checksum_text, trusted comment included (UPDATE_SIGNATURE_UNREADABLE,
+   (UPDATE_CHECKSUM_MISSING) and both of that file's signatures
+   (UPDATE_SIGNATURE_MISSING); signature_text must be a valid minisign signature by
+   keys->classic and signature_pq_text a valid minisign 2 signature by keys->pq, each
+   over exactly checksum_text, trusted comment included (UPDATE_SIGNATURE_UNREADABLE,
    _UNKNOWN_KEY or _INVALID); only then is the checksum read, and it must name
    release->zip_name (UPDATE_CHECKSUM_INVALID, _WRONG_FILE) and agree with GitHub's
    own digest of the ZIP when the API lists one (UPDATE_CHECKSUM_CONFLICT). */
-bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkMinisignKey *signing_key,
+bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                                const char *checksum_text, size_t checksum_length,
                                const char *signature_text, size_t signature_length,
+                               const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
 /* Asks GitHub for the release list and compares the newest with current_version. */
@@ -155,12 +177,12 @@ bool nk_update_check(PackageHttpOpen transport, void *transport_context,
                      NkUpdateError *error);
 
 /* Downloads the release's Windows ZIP into downloads_dir and verifies it: the
-   checksum file and its signature first (nk_update_expected_sha256, with
-   signing_key; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then
+   checksum file and its two signatures first (nk_update_expected_sha256, with
+   keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then
    the ZIP. On success out_zip_path names the verified file; on any failure nothing
    is left behind. progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
-                        const NkUpdateRelease *release, const NkMinisignKey *signing_key,
+                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateError *error);

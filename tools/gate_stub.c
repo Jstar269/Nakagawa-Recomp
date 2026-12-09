@@ -75,6 +75,7 @@ void sr_ge_vram_write_commit(uint32_t address, uint32_t bytes) {
 /* --- Scheduler stubs (sched.c / sr_coro.c) --- */
 int     sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice = 0;
+atomic_int_least32_t sr_preempt_due;
 void    sr_yield(CpuState *s) { (void)s; }
 uint32_t sched_current_uid(void) { return 0u; }
 // driver.c's main() hands this to the run recorder (videorec.c, linked for its run-end report),

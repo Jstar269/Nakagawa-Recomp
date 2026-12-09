@@ -235,8 +235,17 @@ const char *package_builder_get_output_line(
  * PATH. Candidates must pass a bounded version probe before their paths are returned.
  * On Android the only candidate is the APK's libnk_python.so in its native library folder. */
 bool package_builder_find_python(char *out_path, size_t out_size);
-/* Prefer the installed pinned prerequisite under data_root, then use host search. */
-bool package_builder_find_python_in_root(const char *data_root,
+/* Whether the player in install_root is a Windows release install (#3749): the release
+ * layout, bin/ with source/tools/nk_cli.py beside it, as the ZIP and the installer place
+ * it. False on hosts with no build-tools download (Linux and Android use the system's or
+ * the app's own tools by design) and for a source checkout. */
+bool package_builder_release_install(const char *install_root);
+/* The Python a package build or report runs, each candidate version-probed: the release's
+ * own prereqs/python beside install_root (not on Android), then the pinned download under
+ * data_root, then, unless install_root is a release install, package_builder_find_python's
+ * developer search. A release install never starts an interpreter from PYTHON, the system
+ * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing. */
+bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
                                         char *out_path, size_t out_size);
 
 /* Maximum ordered tools/nk_cli.py candidates from

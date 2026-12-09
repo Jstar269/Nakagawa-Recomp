@@ -680,7 +680,10 @@ names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
 `distributionSha256Sum`, then builds the launcher-only debug APK for arm64-v8a
 (`gradle -p android assembleDebug -Pnk.abis=arm64-v8a`) and checks that it carries
-`libmain.so`, `libSDL3.so` and `libSDL3_ttf.so` for that ABI and no other ABI. The build runs
+`libmain.so`, `libSDL3.so` and `libSDL3_ttf.so` for that ABI and no other ABI. The build also
+generates the project's replacement PSP fonts with `make project-fonts` and the runner's
+`python3` (`generateProjectFonts`, #4012), and fails when one of the 18 fonts, its licence text
+or its manifest is missing. The build runs
 through the step's `NK_GRADLE_RETRY` helper: when a failed attempt's output names a dependency
 download or resolution error from a repository (`Could not find` or `Could not resolve` a
 `group:artifact:version`, `Could not GET`, `Could not parse POM`, a read or connect timeout, a
@@ -858,10 +861,12 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
-Seven of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
-snapshot points leg, and the dst-read and logic-op cells on the snapshot path with the native twin) run under the
+Ten of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
+snapshot points leg, submit-batch at scale 1 and with the native twin at 4x (#3559), the dst-read and logic-op
+cells on the snapshot path with the native twin, and target-image-fail for #3783) run under the
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
-this one fails without it.
+this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
+device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -914,7 +919,10 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
-pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Six
+pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject.
+target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
+object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed
+allocation did not free. Six
 mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the

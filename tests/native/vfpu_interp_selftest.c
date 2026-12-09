@@ -131,6 +131,7 @@ void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc)
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
+atomic_int_least32_t sr_preempt_due;
 
 uint32_t sched_current_uid(void) { return 0u; }
 void sched_exit_current(int32_t status) { (void)status; }
@@ -4614,6 +4615,209 @@ static int check_vfpu_wide_dot_quoted_cells(void) {
     return bad;
 }
 
+/* The sum-of-products adder in 32-bit integers (issue #3997) against the 64-bit version it
+ * replaced, kept here verbatim (renamed) as the reference. The two must return the same word
+ * for every operand set: directed edge cases (signed zeros, denormals, Inf, NaN, the overflow
+ * and underflow edges, cancellation and every alignment distance with ties at each rounding
+ * position) at each width 1-4, then a fixed-seed random sweep. The model reads no rounding or
+ * flag state (it always rounds to nearest even, flushes denormal operands and gives the
+ * canonical NaN), so the directed set also runs under every host rounding mode, which neither
+ * version may follow. */
+static uint32_t vdot_bits_64_reference(const uint32_t *a, const uint32_t *b, int n) {
+    enum { GUARD = 2 };
+    int32_t ex[4];
+    uint64_t mt[4];
+    int sg[4], inf_sign = -1, emax = 0;
+    for (int i = 0; i < n; i++) {
+        const uint32_t ae = (a[i] >> 23) & 0xffu, be = (b[i] >> 23) & 0xffu;
+        sg[i] = (int)(((a[i] ^ b[i]) >> 31) & 1u);
+        ex[i] = 0;
+        mt[i] = 0;
+        if (ae == 255u || be == 255u) {
+            if ((ae == 255u && ((a[i] & 0x7fffffu) || be == 0u)) ||
+                (be == 255u && ((b[i] & 0x7fffffu) || ae == 0u)))
+                return 0x7f800001u;
+            if (inf_sign >= 0 && inf_sign != sg[i]) return 0x7f800001u;
+            inf_sign = sg[i];
+            continue;
+        }
+        if (ae == 0u || be == 0u) continue;
+        const uint64_t am = (uint64_t)((a[i] & 0x7fffffu) | 0x800000u) << GUARD;
+        const uint64_t bm = (uint64_t)((b[i] & 0x7fffffu) | 0x800000u) << GUARD;
+        mt[i] = (am * bm) >> (23 + GUARD);
+        ex[i] = (int32_t)ae + (int32_t)be - 127;
+    }
+    if (inf_sign >= 0) return 0x7f800000u | ((uint32_t)inf_sign << 31);
+    for (int i = 0; i < n; i++)
+        if (mt[i] && ex[i] > emax) emax = ex[i];
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        const int d = emax - ex[i];
+        const int64_t m = d >= 32 ? 0 : (int64_t)(mt[i] >> d);
+        total += sg[i] ? -m : m;
+    }
+    uint32_t sign = 0u;
+    if (total < 0) {
+        sign = 0x80000000u;
+        total = -total;
+    }
+    uint64_t mag = (uint64_t)total >> GUARD;
+    if (mag == 0u || emax <= 0) return 0u;
+    int width = 64 - __builtin_clzll(mag);
+    if (width > 24) {
+        const int sh = width - 24;
+        const uint64_t half = 1ull << (sh - 1), low = mag & ((1ull << sh) - 1u);
+        if (low > half || (low == half && ((mag >> sh) & 1u))) mag += half;
+        width = 64 - __builtin_clzll(mag);
+        mag >>= width - 24;
+        emax += width - 24;
+    } else {
+        mag <<= 24 - width;
+        emax -= 24 - width;
+    }
+    if (emax >= 255) return sign | 0x7f800000u;
+    if (emax <= 0) return 0u;
+    return sign | ((uint32_t)emax << 23) | ((uint32_t)mag & 0x7fffffu);
+}
+
+static unsigned long g_vdot32_cases, g_vdot32_bad;
+
+static void vdot32_compare(const uint32_t *a, const uint32_t *b, int n, const char *set) {
+    const uint32_t want = vdot_bits_64_reference(a, b, n), got = sr_vfpu_dot_bits(a, b, n);
+    g_vdot32_cases++;
+    if (got != want && g_vdot32_bad++ < 12) {
+        fprintf(stderr, "FAIL: 32-bit dot %s n=%d a=", set, n);
+        for (int i = 0; i < n; i++) fprintf(stderr, "%08x ", a[i]);
+        fprintf(stderr, "b=");
+        for (int i = 0; i < n; i++) fprintf(stderr, "%08x ", b[i]);
+        fprintf(stderr, "64-bit=0x%08x 32-bit=0x%08x\n", want, got);
+    }
+}
+
+static uint32_t vdot32_rng_state = 0x2545f491u;
+static uint32_t vdot32_rng(void) {
+    uint32_t x = vdot32_rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return vdot32_rng_state = x;
+}
+
+static void vdot32_directed(void) {
+    static const uint32_t sp[] = {
+        0x00000000u, 0x00000001u, 0x007fffffu, 0x00800000u, 0x00800001u, 0x00ffffffu, /* zero, denormals, min normals */
+        0x1f800000u, 0x1fffffffu, 0x20000000u, 0x20000001u,                           /* product underflow edge */
+        0x33800000u, 0x34000000u, 0x3f7fffffu, 0x3f800000u, 0x3f800001u, 0x3f800003u, /* 2^-24, 2^-23, around 1 */
+        0x3fc00000u, 0x3fffffffu, 0x40000000u, 0x4b800000u, 0x4cbebc20u,               /* 1.5, 2, 2^24, 1e8 */
+        0x5f000000u, 0x5f7fffffu, 0x5f800000u, 0x5f800001u,                           /* product overflow edge */
+        0x7e800000u, 0x7f000000u, 0x7f7fffffu,                                        /* large, FLT_MAX */
+        0x7f800000u, 0x7f800001u, 0x7fc00000u, 0x7fffffffu,                           /* Inf, NaNs */
+    };
+    enum { NSP = (int)(sizeof(sp) / sizeof(sp[0])) };
+    const uint32_t one = 0x3f800000u;
+    /* Every pair of specials, both signs, in one lane; the other lanes zero, one, the same
+     * product negated (exact cancellation) or another special. */
+    for (int n = 1; n <= 4; n++)
+        for (int i = 0; i < NSP; i++)
+            for (int j = 0; j < NSP; j++)
+                for (uint32_t s = 0; s < 4; s++)
+                    for (int fill = 0; fill < 4; fill++) {
+                        uint32_t a[4], b[4];
+                        a[0] = sp[i] | ((s & 1u) << 31);
+                        b[0] = sp[j] | ((s & 2u) << 30);
+                        for (int k = 1; k < 4; k++) {
+                            switch (fill) {
+                            case 0: a[k] = 0u; b[k] = 0u; break;
+                            case 1: a[k] = one; b[k] = one | ((uint32_t)(k & 1) << 31); break;
+                            case 2: a[k] = a[0] ^ 0x80000000u; b[k] = b[0]; break;
+                            default:
+                                a[k] = sp[(i + 7 * k) % NSP];
+                                b[k] = sp[(j + 11 * k) % NSP] ^ ((uint32_t)k << 31);
+                                break;
+                            }
+                        }
+                        vdot32_compare(a, b, n, "special-pairs");
+                    }
+    /* Alignment and rounding: a term near 1 plus terms 2^-d smaller (d = 0..34), with mantissa
+     * tails that land exactly on, below and above each rounding tie, added and subtracted. */
+    static const uint32_t tails[] = {0u, 1u, 2u, 3u, 5u, 7u, 0x3fffffu, 0x400000u, 0x400001u, 0x7ffffeu, 0x7fffffu};
+    enum { NT = (int)(sizeof(tails) / sizeof(tails[0])) };
+    for (int n = 2; n <= 4; n++)
+        for (int d = 0; d <= 34; d++)
+            for (int t0 = 0; t0 < NT; t0++)
+                for (int t1 = 0; t1 < NT; t1++)
+                    for (uint32_t s = 0; s < 8; s++) {
+                        uint32_t a[4], b[4];
+                        const uint32_t e1 = (uint32_t)(127 - d);
+                        a[0] = 0x3f800000u | tails[t0];
+                        a[1] = ((s & 1u) << 31) | (e1 << 23) | tails[t1];
+                        a[2] = ((s & 2u) << 30) | (e1 << 23) | tails[(t0 + t1) % NT];
+                        a[3] = ((s & 4u) << 29) | ((uint32_t)(127 - d / 2) << 23) | tails[(t1 + 3) % NT];
+                        for (int k = 0; k < 4; k++) b[k] = one;
+                        vdot32_compare(a, b, n, "alignment");
+                        /* The same sums with the scale moved into b, and near the exponent edges. */
+                        uint32_t a2[4], b2[4];
+                        for (int k = 0; k < 4; k++) {
+                            a2[k] = (a[k] & 0x807fffffu) | 0x3f800000u;
+                            b2[k] = (a[k] & 0x7f800000u) + ((s & 1u) ? 0x3e800000u : 0u);
+                            const uint32_t ea = a[k] & 0x7f800000u;
+                            if (s & 2u) b2[k] = ea - (ea > 0x3e800000u ? 0x3e000000u : 0u);
+                        }
+                        vdot32_compare(a2, b2, n, "alignment-scaled");
+                    }
+}
+
+static int check_vfpu_dot_32bit_equivalence(void) {
+    static const int host_modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    const int saved_mode = fegetround();
+    g_vdot32_cases = 0;
+    g_vdot32_bad = 0;
+    for (unsigned m = 0; m < sizeof(host_modes) / sizeof(host_modes[0]); m++) {
+        CHECK(fesetround(host_modes[m]) == 0, "host rounding mode is available for the 32-bit dot check");
+        vdot32_directed();
+    }
+    if (saved_mode != -1) (void)fesetround(saved_mode);
+    const unsigned long directed = g_vdot32_cases;
+    /* Random operands with a bias toward the interesting exponents: equal exponents
+     * (cancellation), the underflow and overflow edges of a product, zero and 255. */
+    vdot32_rng_state = 0x2545f491u;
+    for (unsigned long k = 0; k < 1000000ul; k++) {
+        const int n = 1 + (int)(k % 4u);
+        const uint32_t base = 100u + vdot32_rng() % 56u;
+        uint32_t a[4], b[4];
+        for (int i = 0; i < n; i++) {
+            uint32_t e[2];
+            for (int h = 0; h < 2; h++) {
+                const uint32_t r = vdot32_rng();
+                switch (r % 12u) {
+                case 0: e[h] = 0u; break;
+                case 1: e[h] = 255u; break;
+                case 2: e[h] = 1u + (r >> 8) % 4u; break;
+                case 3: e[h] = 250u + (r >> 8) % 5u; break;
+                case 4: e[h] = 60u + (r >> 8) % 10u; break;
+                case 5: e[h] = 190u + (r >> 8) % 10u; break;
+                case 6: case 7: e[h] = h ? 127u : base; break;
+                case 8: e[h] = (h ? 127u : base) + (r >> 8) % 3u - 1u; break;
+                default: e[h] = 100u + (r >> 8) % 56u; break;
+                }
+            }
+            const uint32_t r = vdot32_rng(), r2 = vdot32_rng();
+            static const uint32_t fixed_mant[] = {0u, 0x7fffffu, 1u, 0x400000u};
+            const uint32_t ma = (r & 7u) < 4u ? fixed_mant[r & 3u] : (r2 & 0x7fffffu);
+            const uint32_t mb = ((r >> 3) & 7u) < 4u ? fixed_mant[(r >> 3) & 3u] : (vdot32_rng() & 0x7fffffu);
+            a[i] = (r & 0x80000000u) | (e[0] << 23) | ma;
+            b[i] = ((r << 1) & 0x80000000u) | (e[1] << 23) | mb;
+        }
+        vdot32_compare(a, b, n, "random");
+    }
+    printf("32-bit dot equivalence: %lu directed (4 host rounding modes) + %lu random operand sets, "
+           "seed 0x2545f491: %lu differ from the 64-bit reference\n",
+           directed, g_vdot32_cases - directed, g_vdot32_bad);
+    CHECK(g_vdot32_bad == 0,
+          "sr_vfpu_dot_bits in 32-bit integers returns the 64-bit reference's word for every operand set");
+    return g_vdot32_bad != 0;
+}
+
 /* vlog2's interpolation knots (src/rt/recomp.c sr_log2_approx, issue #326). sr_vfpu_log2's
  * upper knot (i+64)&~63 reaches the end point 0x800000 for mantissas from 0x7FFFC0 up, FLT_MAX
  * among them, where the old code also read the entry after the 129-entry table and the entry
@@ -4770,6 +4974,7 @@ int main(void) {
     bad |= check_vfpu_wide_dot_measured();
     bad |= check_vmmul_pair_asymmetric();
     bad |= check_vfpu_wide_dot_quoted_cells();
+    bad |= check_vfpu_dot_32bit_equivalence();
     bad |= check_log2_top_knot();
     bad |= check_alias_edge_sweep();
     bad |= g_failures != 0;

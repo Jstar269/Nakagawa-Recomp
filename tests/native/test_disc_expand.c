@@ -3183,7 +3183,9 @@ static void test_lock_acquire_threaded_stress(void) {
 
 /* #3299: when the re-check drops a lock taken on an unlinked file after timeout_ms has
    already elapsed, nk_platform_file_lock_acquire must return false instead of reopening
-   the name and ignoring the timeout. */
+   the name and ignoring the timeout. That exit is NK_FILE_LOCK_HELD: another holder had
+   the lock for the whole wait, which the launcher shows as a stick in use, never as a
+   saves folder it cannot lock (#2744). */
 typedef struct {
     const char *path;
     unsigned timeout_ms;
@@ -3191,6 +3193,7 @@ typedef struct {
     pthread_cond_t cv;
     bool started;
     bool acquired;
+    NkFileLockFailure failure;
 } ReopenTimeoutState;
 
 static void *reopen_timeout_waiter(void *arg) {
@@ -3202,6 +3205,7 @@ static void *reopen_timeout_waiter(void *arg) {
     pthread_mutex_unlock(&st->mu);
 
     st->acquired = nk_platform_file_lock_acquire(&waiter, st->path, st->timeout_ms);
+    st->failure = waiter.failure;
     if (st->acquired) nk_platform_file_lock_release(&waiter);
     return NULL;
 }
@@ -3239,7 +3243,61 @@ static void test_lock_acquire_reopen_respects_timeout(void) {
     (void)nk_remove_utf8(path);
 
     CHECK(!st.acquired);
+    CHECK(st.failure == NK_FILE_LOCK_HELD);
     printf("PASS lock acquire reopen path honours timeout\n");
+}
+#else
+/* The Win32 re-check: a waiter whose lock lands on a file its holder deleted meanwhile drops
+   it, and past timeout_ms returns false with NK_FILE_LOCK_HELD, the lock in use for the whole
+   wait, never IO (#2744: the launcher shows IO as a saves folder it cannot lock). Both
+   handles share delete, so the deleted name stays, delete pending, until the waiter closes. */
+typedef struct {
+    const char *path;
+    HANDLE started;
+    bool acquired;
+    NkFileLockFailure failure;
+} RecheckTimeoutState;
+
+static DWORD WINAPI recheck_timeout_waiter(LPVOID arg) {
+    RecheckTimeoutState *st = (RecheckTimeoutState *)arg;
+    NkFileLock waiter;
+    SetEvent(st->started);
+    /* Shorter than nk_platform_win32.c's 50 ms backoff: the waiter's second LockFileEx lands
+       past timeout_ms, on the deleted file. */
+    st->acquired = nk_platform_file_lock_acquire(&waiter, st->path, 40u);
+    st->failure = waiter.failure;
+    if (st->acquired) nk_platform_file_lock_release(&waiter);
+    return 0;
+}
+
+static void test_lock_acquire_recheck_exit_is_held(void) {
+    char path[NATIVE_TEST_PATH_MAX];
+    NkFileLock holder;
+    RecheckTimeoutState st;
+    HANDLE thread;
+    path_in(path, sizeof(path), "recheck-timeout.lock");
+    CHECK(nk_platform_file_lock_acquire(&holder, path, 0u));
+    memset(&st, 0, sizeof(st));
+    st.path = path;
+    st.started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(st.started != NULL);
+    thread = CreateThread(NULL, 0, recheck_timeout_waiter, &st, 0, NULL);
+    CHECK(thread != NULL);
+    CHECK(WaitForSingleObject(st.started, INFINITE) == WAIT_OBJECT_0);
+
+    /* Delete and release while the waiter is inside its 50 ms backoff on the old handle. */
+    Sleep(25);
+    CHECK(nk_remove_utf8(path) == 0);
+    nk_platform_file_lock_release(&holder);
+
+    CHECK(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(st.started);
+    (void)nk_remove_utf8(path);
+
+    CHECK(!st.acquired);
+    CHECK(st.failure == NK_FILE_LOCK_HELD);
+    printf("PASS lock acquire re-check exit past the timeout is HELD\n");
 }
 #endif
 
@@ -3366,8 +3424,8 @@ int main(void) {
     test_lock_acquire_threaded_stress();
     test_lock_acquire_reopen_respects_timeout();
 #else
-    printf("SKIP threaded lock stress and reopen timeout (#3299): POSIX flock tests; "
-           "Windows has no test of its re-check\n");
+    test_lock_acquire_recheck_exit_is_held();
+    printf("SKIP threaded lock stress and name-change waiter (#3299): POSIX flock tests\n");
 #endif
     test_remove_empty_dir();
     test_remove_empty_dir_refuses_a_link();

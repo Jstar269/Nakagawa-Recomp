@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
+<!-- The launcher icon's foreground and monochrome layer: the N1 mark of
+     docs/images/brand/nakagawa-mark-dark.svg, 48 dp in the middle of the 108 dp layer, inside
+     the 66 dp safe zone every mask keeps. Drawn from the SVG's shapes by
+     the generator named in the pull request; tools/make_app_icon.py draws the Windows icon
+     from the same shapes. As the monochrome layer the system uses its alpha only. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FF6B9FF0"
+        android:pathData="M30,30 L42.837,30 L42.837,47.526 L30,47.526 Z" />
+    <path
+        android:fillColor="#FF6B9FF0"
+        android:pathData="M30,49.535 L42.837,49.535 L42.837,57.684 L30,57.684 Z" />
+    <path
+        android:fillColor="#FF6B9FF0"
+        android:pathData="M30,59.693 L42.837,59.693 L42.837,67.842 L30,67.842 Z" />
+    <path
+        android:fillColor="#FF6B9FF0"
+        android:pathData="M30,69.851 L42.837,69.851 L42.837,78 L30,78 Z" />
+    <path
+        android:fillColor="#FFF5F7FA"
+        android:pathData="M30,30 L45.07,30 L78,74.958 L78,78 L65.163,78 Z" />
+    <path
+        android:fillColor="#FFF5F7FA"
+        android:pathData="M65.163,30 L78,30 L78,78 L65.163,78 Z" />
+</vector>

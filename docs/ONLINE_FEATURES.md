@@ -62,8 +62,9 @@ already are.
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
-  against its minisign signature, `.sha256.minisig`, made offline by the owner with the update-signing key
-  whose public half is built into the player ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). The Windows ZIP is
+  against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
+  (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys whose public halves are
+  built into the player ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The Windows ZIP is
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
   replaced and nothing runs on its own.
@@ -447,8 +448,9 @@ default 10000).
 ## Maintainer tasks
 
 - DNS and hosting for `nakagawa.jaycast.net`, serving `updates.json`, `news.json` and a privacy page.
-- Generating and keeping the update-signing key offline and signing each release's checksum file; committing
-  its public key as `assets/update_signing_key.pub` ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)).
+- Generating and keeping the two update-signing keys offline and signing each release's checksum file with
+  both; committing their public keys as `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`
+  ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)).
 
 ## Implementation order
 
@@ -475,6 +477,12 @@ default 10000).
      time from `assets/update_signing_key.pub`; until the owner commits that file, the build carries no key and
      offers only the release page. Tests: `ed25519-verify-selftest` (the RFC 8032 vectors and real minisign
      output, TEST-ONLY key) and the update tests above (TEST-ONLY keys derived at run time).
+   - **Built (#3949):** a second, post-quantum signature that must also hold. The checksum file is signed a
+     second time with an SLH-DSA-SHA2-128s key (FIPS 205) by minisign 2.0.0; the player checks the
+     `.minisig2` with `nk_minisign2_verify` (`src/core/nk_sig.h`), a verify-only SLH-DSA implementation on the
+     project's SHA-256, against `assets/update_signing_key_pq.pub`. The build needs both public key files or
+     neither. Tests: `ed25519-verify-selftest` also runs NIST's ACVP SLH-DSA-SHA2-128s known answers and
+     minisign 2 format files made with a TEST-ONLY key.
 4. News strip.
 5. Reports, browser hand-off first, then the endpoint.
 6. Online play: ad-hoc relay first, then per-title infrastructure revivals.
