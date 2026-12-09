@@ -185,6 +185,11 @@ size_t ace_every_part_line(char *out, size_t cap);
 /* ---- the run's switch ----------------------------------------------------------------------- */
 
 extern int g_ace_on;   /* the run's switch: 1 only after a valid line with Ace on */
+/* 1 once the generated startup activated a timing package (SR_EXPERIMENTAL_60HZ=1 with a
+ * timing_frame_presentation package built in; sr_timing_package_activate, recomp.h), with or
+ * without an Ace line (#3946). Such a run executes rewritten game logic, so, like an Ace run, it
+ * is never Authentic evidence: the acceptance checkpoint (gui.c) refuses it. */
+extern int g_timing_package_on;
 
 /* Reads SR_ACE once (and SR_ACE_REPORT when on), prints the start stamp or the refusal, and
  * sets g_ace_on. SR_ACE_LOAD_AUTO=1 selects Automatic for a valid enabled line with no load key.

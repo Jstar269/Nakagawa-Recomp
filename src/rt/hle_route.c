@@ -2130,6 +2130,23 @@ void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     atomic_store(&s_enh_slow_rate, 0u);
 }
 
+/* The run's boot events go through the shared writer, as driver.c's do, so the player's
+ * SR_BOOT_EVENT_FILE side channel sees them too. */
+static void hle_route_boot_event(const char *format, ...) {
+    uint64_t timestamp_ns = sr_perf_now_ns();
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
+    va_end(args);
+}
+
+void sr_timing_package_activate(const char *package_id) {
+    const char *id = package_id && package_id[0] ? package_id : "unknown";
+    g_timing_package_on = 1;
+    sr_flight_set_timing_package(id);
+    hle_route_boot_event("BOOT_EVENT phase=timing_active package=%s", id);
+}
+
 int sr_enhancement_logic_slowed(unsigned *rate) {
     unsigned r = atomic_load(&s_enh_slow_rate);
     if (rate) *rate = r;

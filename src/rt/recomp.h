@@ -1712,6 +1712,13 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
  * whether that logic has stayed under 60 updates/s long enough to report (section 9.5).
  * sr_enhancement_logic_slowed() may be called from the presenter thread. */
 void sr_enhancement_register_updates(const volatile uint32_t *counter);
+/* From generated sr_register_all() once, before the package's data is applied, when a timing
+ * package (category timing_frame_presentation) is built in and SR_EXPERIMENTAL_60HZ=1 turns it on
+ * (#3946). It sets g_timing_package_on (ace.h), stamps the flight bundle's runtime.enhancements
+ * with "timing": "<package_id>" and writes BOOT_EVENT phase=timing_active package=<package_id>,
+ * so evidence policy sees the rewritten logic whether or not the launch line asks for Ace and
+ * whether or not the build records its timing identity. package_id is the package's validated id. */
+void sr_timing_package_activate(const char *package_id);
 /* From generated code at the update boundary, right after the count advances (section 9.5), only
  * while SR_EXPERIMENTAL_60HZ=1. Unless the run's SR_ACE line asks for pad=late it returns at
  * once. With pad=late it measures the update and may hold the calling thread in a delay until shortly before the
