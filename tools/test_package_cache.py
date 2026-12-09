@@ -1986,6 +1986,21 @@ class PackageCacheTests(unittest.TestCase):
                 nk_cli._try_lock_file(contender)
                 nk_cli._unlock_file(contender)
 
+    def test_a_lock_folder_is_accepted_under_a_root_spelled_through_a_link(self) -> None:
+        # A root may be given unresolved (a short 8.3 TEMP, or a link); the lock folder resolves to the
+        # real path, so the containment check must resolve the root too or it refuses a folder inside it.
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            handle = nk_cli._open_user_lock_file(link, "build-package-ABCD12345.lock", "Build lock")
+            handle.close()
+            self.assertTrue((real / "locks" / "build-package-ABCD12345.lock").is_file())
+
     def test_second_build_of_a_title_is_refused_while_one_runs(self) -> None:
         import argparse
         import contextlib

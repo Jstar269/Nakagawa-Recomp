@@ -177,7 +177,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(calls, ["bin", "source"])
         self.assertTrue((dest / "bin" / "nakagawa_player.exe").is_file())
         self.assertFalse((dest / "source").exists())
-        self.assertIn(dest / "bin", stage_install.plan_uninstall(dest)["remove"])
+        self.assertIn(dest.resolve() / "bin", stage_install.plan_uninstall(dest)["remove"])
         stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
         self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
 
@@ -1089,7 +1089,7 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertIn("assets/redump/redump-psp.zip", record["runtime_files"])
         self.assertIn(stage_runtime_dlls.LAUNCHER_MUSIC_TRACK.as_posix(), record["runtime_files"])
         # The marker it writes still passes the uninstall checks.
-        self.assertIn(dest / "bin", stage_install.plan_uninstall(dest)["remove"])
+        self.assertIn(dest.resolve() / "bin", stage_install.plan_uninstall(dest)["remove"])
 
     def test_desktop_entry_is_a_parsable_ini_with_quoted_exec(self):
         dest = self.root / "Nakagawa Recomp"
@@ -2594,8 +2594,8 @@ class UninstallTests(unittest.TestCase):
     def test_dry_run_lists_and_removes_nothing(self):
         summary = stage_install.uninstall(self.dest, dry_run=True)
         self.assertTrue(summary["dry_run"])
-        self.assertIn(str(self.dest / "bin"), summary["removed"])
-        self.assertIn(str(self.dest / "source"), summary["removed"])
+        self.assertIn(str((self.dest / "bin").resolve()), summary["removed"])
+        self.assertIn(str((self.dest / "source").resolve()), summary["removed"])
         self.assertTrue((self.dest / "bin" / "SDL3.dll").is_file())
         self.assertTrue(self.lnk.is_file())
         self.assertTrue((self.dest / stage_install.MARKER).is_file())
@@ -2674,10 +2674,10 @@ class UninstallTests(unittest.TestCase):
                 self.assertFalse((folder / "installed.dll").exists())
                 marker = folder / marker_name
                 data = folder / "Data"
-                self.assertIn(str(marker), summary["kept"])
+                self.assertIn(str(marker.resolve()), summary["kept"])
                 self.assertEqual(marker.read_bytes(), b"marker")
                 if os.name == "nt":
-                    self.assertIn(str(data), summary["kept"])
+                    self.assertIn(str(data.resolve()), summary["kept"])
                     self.assertEqual((data / "save.sav").read_bytes(), b"save")
                 else:
                     self.assertFalse(data.exists())
@@ -2797,7 +2797,7 @@ class UninstallTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = stage_install.main(["--uninstall", "--dry-run", "--dest", str(dest)])
         self.assertEqual(code, 0, err.getvalue())
-        self.assertIn(str(dest / "bin"), json.loads(out.getvalue())["removed"])
+        self.assertIn(str((dest / "bin").resolve()), json.loads(out.getvalue())["removed"])
         self.assertTrue((dest / "bin" / "assets" / "redump" / "redump-psp.zip").is_file())
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -2928,7 +2928,7 @@ class UninstallTests(unittest.TestCase):
         with mock.patch.object(stage_install, "_remove_path", spy):
             stage_install.uninstall(self.dest)
         self.assertEqual(order[-1], self.lnk)
-        self.assertEqual(order[0], self.dest / "bin")
+        self.assertEqual(order[0], self.dest.resolve() / "bin")
 
     def test_the_command_line_reports_json_and_flags_misuse(self):
         out = io.StringIO()

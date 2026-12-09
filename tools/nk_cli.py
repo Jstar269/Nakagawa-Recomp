@@ -417,9 +417,11 @@ def _user_data_root(value: Path | None, what: str = "Package outputs") -> Path:
 
 
 def _require_child(root: Path, child: Path, label: str) -> Path:
+    # The child resolves to its long spelling; resolve the root the same way, or a root given as a
+    # short (8.3) or linked path is never a parent of the child it holds.
     resolved = child.resolve(strict=False)
     try:
-        resolved.relative_to(root)
+        resolved.relative_to(root.resolve(strict=False))
     except ValueError as exc:
         raise PackageBuildError(f"{label} escaped the per-user data directory.") from exc
     return resolved
