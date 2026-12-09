@@ -8,6 +8,28 @@ DEPFLAGS = -MMD -MP -MF $(@:.o=.d) -MT $@
 # `mkdir -p` is not: `@$(call nk_mkdir,$(BUILD_ROOT))`.
 nk_mkdir = "$(PYTHON)" -c "from pathlib import Path; Path('$(1)').mkdir(parents=True, exist_ok=True)"
 
+# An executable linked from source in one compiler run is reused only when its inputs are the
+# ones it was linked from (mk/selftests.mk, the production-HLE selftest). File times cover the
+# files it reads: the link's own compile lists every header it opened (nk_link_depflags). The command
+# line is recorded beside it after each successful link, as a make assignment the next run
+# includes, and a different command line (a define, a flag, a source list, the compiler) or a
+# missing record or dependency list relinks it whatever the times say: mingw32-make compares
+# times to the second, so a time alone cannot tell a flag change in the same second apart.
+#
+# nk_command_stale(recorded command, current command, dependency list): non-empty when the
+# output must be linked again.
+nk_command_stale = $(or $(if $(wildcard $(3)),,no-dependency-list),$(if $(strip $(1)),,no-record),$(if $(subst x$(strip $(1)),,x$(strip $(2)))$(subst x$(strip $(2)),,x$(strip $(1))),command-changed))
+# nk_record_command(file, variable, command): write `variable := command` to file, escaped so
+# that make reads back exactly the command. A dry run (-n) records nothing: it linked nothing.
+nk_hash_char := \#
+nk_record_command = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),,$(file >$(1),$(2) := $(subst $$,$$$$,$(subst $(nk_hash_char),\$(nk_hash_char),$(strip $(3))))))
+# nk_link_depflags(output): the flags that make one compile-and-link run print the headers of every
+# source it compiles to stdout, as one make rule per source for output (redirect it to a file).
+# A shared -MF names one file for every source, which each source's compile would overwrite.
+nk_link_depflags = -MMD -MP -MT $(1) -MF -
+# nk_replace(from, to): rename a file over another in a recipe, the same under cmd.exe and sh.
+nk_replace = "$(PYTHON)" -c "import os; os.replace('$(1)', '$(2)')"
+
 # Resolve the already-supported SDL3_ttf dependency (the font selftest, the player and the
 # pause overlay's text). Linux CI installs sdl3-ttf in the SDL3_ttf job; Windows uses the
 # discovered UCRT64 SDK. It is resolved here, before mk/smoke_gates.mk, because the runtime

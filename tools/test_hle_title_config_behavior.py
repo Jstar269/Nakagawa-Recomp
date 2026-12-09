@@ -121,14 +121,19 @@ def hle_file_containing(needle: str) -> tuple[str, str]:
 
 
 def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
-                         hle_source: tuple[str, str] | None = None) -> subprocess.CompletedProcess:
+                         hle_source: tuple[str, str] | None = None,
+                         build_root: Path | None = None) -> subprocess.CompletedProcess:
     """Build and run the production HLE selftest against the synthetic libfont
     manifest. ``hle_source`` is (path, text): the text replaces that runtime HLE
     source through a private Makefile, so a mutation is executed in a temporary
-    directory rather than described."""
+    directory rather than described. ``build_root`` (unmutated runs only) is a
+    build root shared with other cases that link the same configuration; the
+    case's own files (manifest, module directory) stay in ``tmp_path``."""
     tag = "mutant" if hle_source is not None else "libfont"
-    out_dir = tmp_path / tag
-    out_dir.mkdir(exist_ok=True)
+    assert build_root is None or hle_source is None, "a mutant links in its own case's tree"
+    root = tmp_path if build_root is None else build_root
+    out_dir = root / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
     if hle_source is None:
         command_makefile = None
         makefile_arg = []
@@ -156,7 +161,7 @@ def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
         "hle-title-selftest-one",
         f"HLE_TITLE_CONFIG=synthetic-{tag}",
         f"HLE_TITLE_MANIFEST={manifest_path.as_posix()}",
-        f"BUILD_ROOT={tmp_path.as_posix()}",
+        f"BUILD_ROOT={root.as_posix()}",
         f"BUILD_DIR={out_dir.as_posix()}",
         f"HLE_TITLE_SELFTEST_DIR={out_dir.as_posix()}",
         f"HLE_TITLE_SELFTEST_HEADER={header.as_posix()}",
@@ -171,6 +176,28 @@ def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
 
 
 class HleTitleConfigBehaviorTests(unittest.TestCase):
+    shared_scratch: scratch_dir.TemporaryDirectory | None = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.shared_scratch is not None:
+            cls.shared_scratch.cleanup()
+            cls.shared_scratch = None
+
+    @classmethod
+    def shared_build_root(cls) -> Path:
+        """One build root for the cases that link an identical configuration.
+
+        Cases whose manifests have the same content link the same executable from the
+        same sources, defines and generated header; in one build root (and one build
+        directory per configuration) the second case's make finds it current and only
+        runs it (mk/selftests.mk), where a root per case linked the harness again. A
+        case that mutates a source or uses a manifest of its own keeps its own tree.
+        """
+        if cls.shared_scratch is None:
+            cls.shared_scratch = scratch_dir.TemporaryDirectory(prefix="nakagawa_hle_shared_")
+        return Path(cls.shared_scratch.name)
+
     def test_legacy_libfont_ready_binding_has_a_named_migration_error(self):
         manifest = synthetic_manifest()
         manifest["runtime_bindings"]["libfont_ready_flag_addr"] = 0x08905000
@@ -257,17 +284,21 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             positive_manifest = synthetic_manifest()
             positive_manifest["codegen_profile"] = "hst"
             manifest.write_text(json.dumps(positive_manifest), encoding="utf-8")
-            header = tmp_path / "sr_title_config.h"
-            exe = tmp_path / "hle_title_production_selftest_synthetic-positive.exe"
+            # test_hst_profile_requires_explicit_diagnostics_opt_in links the same manifest content.
+            build_root = self.shared_build_root()
+            build_dir = build_root / "hst-synthetic"
+            build_dir.mkdir(exist_ok=True)
+            header = build_dir / "sr_title_config.h"
+            exe = build_dir / "hle_title_production_selftest_hst-synthetic.exe"
             command = [
                 make,
                 "--no-print-directory",
                 "hle-title-selftest-one",
                 "HLE_TITLE_CONFIG=synthetic-positive",
                 f"HLE_TITLE_MANIFEST={manifest.as_posix()}",
-                f"BUILD_ROOT={tmp_path.as_posix()}",
-                f"BUILD_DIR={tmp_path.as_posix()}",
-                f"HLE_TITLE_SELFTEST_DIR={tmp_path.as_posix()}",
+                f"BUILD_ROOT={build_root.as_posix()}",
+                f"BUILD_DIR={build_dir.as_posix()}",
+                f"HLE_TITLE_SELFTEST_DIR={build_dir.as_posix()}",
                 f"HLE_TITLE_SELFTEST_HEADER={header.as_posix()}",
                 f"HLE_TITLE_SELFTEST_EXE={exe.as_posix()}",
             ]
@@ -326,7 +357,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_libfont_startup_") as tmp:
             tmp_path = Path(tmp)
             manifest_path = libfont_selftest_manifest(tmp_path)
-            result = run_libfont_selftest(make, tmp_path, manifest_path)
+            result = run_libfont_selftest(make, tmp_path, manifest_path, build_root=self.shared_build_root())
             policy = "ModuleStartPolicy policy = module_start_policy();"
             relative, source_text = hle_file_containing(policy)
             # Denying every entry is the pre-#652 shape: libfont startup never runs,
@@ -360,7 +391,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_libfont_gate_") as tmp:
             tmp_path = Path(tmp)
             manifest_path = libfont_selftest_manifest(tmp_path)
-            result = run_libfont_selftest(make, tmp_path, manifest_path)
+            result = run_libfont_selftest(make, tmp_path, manifest_path, build_root=self.shared_build_root())
             kill_switch = 'if (strcmp(e, "0") == 0) return MODULE_START_NONE;'
             relative, source_text = hle_file_containing(kill_switch)
             mutant = run_libfont_selftest(
@@ -575,17 +606,21 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             no_optin_manifest = synthetic_manifest()
             no_optin_manifest["codegen_profile"] = "hst"
             manifest.write_text(json.dumps(no_optin_manifest), encoding="utf-8")
-            header = tmp_path / "sr_title_config.h"
-            exe = tmp_path / "hle_title_production_selftest_hst-nooptin.exe"
+            # test_configured_bindings_reach_production_hle links the same manifest content.
+            build_root = self.shared_build_root()
+            build_dir = build_root / "hst-synthetic"
+            build_dir.mkdir(exist_ok=True)
+            header = build_dir / "sr_title_config.h"
+            exe = build_dir / "hle_title_production_selftest_hst-synthetic.exe"
             command = [
                 make,
                 "--no-print-directory",
                 "hle-title-selftest-one",
                 "HLE_TITLE_CONFIG=hst-nooptin",
                 f"HLE_TITLE_MANIFEST={manifest.as_posix()}",
-                f"BUILD_ROOT={tmp_path.as_posix()}",
-                f"BUILD_DIR={tmp_path.as_posix()}",
-                f"HLE_TITLE_SELFTEST_DIR={tmp_path.as_posix()}",
+                f"BUILD_ROOT={build_root.as_posix()}",
+                f"BUILD_DIR={build_dir.as_posix()}",
+                f"HLE_TITLE_SELFTEST_DIR={build_dir.as_posix()}",
                 f"HLE_TITLE_SELFTEST_HEADER={header.as_posix()}",
                 f"HLE_TITLE_SELFTEST_EXE={exe.as_posix()}",
             ]

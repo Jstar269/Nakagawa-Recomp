@@ -160,7 +160,7 @@ class StrictUnit:
 #: reports implicit declarations that the real build never sees.
 STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/hle_thread_selftest.c": StrictUnit(
-        recipes=("hle-thread-selftest-build", "$(PSP_ORACLE_SMOKE_EXE)"),
+        recipes=("$(HLE_THREAD_SELFTEST_BIN)", "$(PSP_ORACLE_SMOKE_EXE)"),
         # SR_SDL3VK comes from $(CFLAGS): the harness includes sched.c, whose SDL3 host
         # services exist only in an SDL3 build (#3734), and it is one by design.
         defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST",
