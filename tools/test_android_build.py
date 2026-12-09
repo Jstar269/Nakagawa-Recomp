@@ -1638,6 +1638,35 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
         self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
 
+    def test_the_player_knows_every_refusal_and_names_the_pinned_ndk(self) -> None:
+        # The player's Build for Android dialog reads the code a refusal starts with: its
+        # table is exactly the ANDROID_* codes nk_cli.py refuses an export with, and its NDK
+        # screen names the version discovery accepts.
+        cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
+        refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
+        refusals.discard("ANDROID_EXPORT_ENV")
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        self.assertEqual(set(re.findall(r'"(ANDROID_[A-Z0-9_]+)"', table.group(1))), refusals)
+        text = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        for name in ("NK_UI_EN_REMOVE_ANDROID_NDK_NOTE", "NK_UI_EN_REMOVE_ANDROID_NDK_STEPS"):
+            line = re.search(rf"#define {name} (.*)", text)
+            self.assertIsNotNone(line, name)
+            assert line is not None
+            self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
+        # The result card sends the export to the folder the app's launcher imports from.
+        launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                    "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn('getExternalFilesDir("package-import")', launcher)
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
+        assert steps is not None
+        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
+
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
                           code_hook_package=None, ace_cull=False)
