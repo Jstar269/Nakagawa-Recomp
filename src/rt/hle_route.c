@@ -1641,6 +1641,11 @@ void sr_ctrl_sample(void) {
      * sample at the request boundary; the first post-resume sample owns that
      * guest-time input transition. */
     if (sr_replay_pad_skip(sched_pause_pending())) return; /* SR_RECORD/SR_REPLAY: replay_checkpoint.h */
+#ifdef __3DS__
+    /* Host-time GUI pumps may bracket a virtual VBlank differently across
+     * builds. Latch one fresh pad poll at the virtual edge instead. */
+    if (sched_clock_deterministic()) nk_lite_poll_pad();
+#endif
     /* The left stick. In analog mode the live stick is the window's pad (a test build's stand-in
      * replaces it), and a route step that holds the stick replaces both for the samples it holds
      * it, then hands the stick back. A route takes the stick outright rather than mixing with it,

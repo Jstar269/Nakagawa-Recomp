@@ -182,7 +182,10 @@ typedef enum {
  * under ASCII case folding. Legacy units are read-only. The winner goes to the staged
  * stick and a differing loser to Kept copies/<loser_slot>/PSP/SAVEDATA using its own
  * spelling. An existing complete, equivalent output can be reused on retry. A different
- * output is never replaced. Callers still own election, the journal and stick promotion. */
+ * output is never replaced. Callers still own election, the journal and stick promotion.
+ * PATH_TOO_LONG: a folder or file either output would create, in its scratch copy or at
+ * Memory Stick.moving/PSP/SAVEDATA/<save>/... or Kept copies/<slot>/PSP/SAVEDATA/<save>/...,
+ * would pass the platform limit; neither output is written. */
 NkMemstickCollisionResult nk_memstick_copy_save_collision(const char *saves_root,
                                                           const char *winner_slot,
                                                           const char *winner_name,

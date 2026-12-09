@@ -400,11 +400,13 @@ static void test_fonts_from_a_utf8_folder(const char *root) {
 
 /* Audit 2026-11-17: a face that is there but cannot be read (empty, truncated, too large) is
    reported as unreadable, by its path, not as missing. The folder holds every face but an empty
-   Geist; the executable's folder, the working directory here, has none to fall back to. */
-static void test_unreadable_font_is_not_reported_missing(const char *root) {
+   one; the executable's folder, the working directory here, has none to fall back to. Run for
+   Geist and for the Japanese face, which is read only on first need (#4027) but still checked
+   when the host starts. */
+static void test_unreadable_font_is_not_reported_missing(const char *root, int emptied) {
     const char *build = SR_SELFTEST_BUILD_ROOT;
     bool absolute = build[0] == '/' || build[0] == '\\' || (build[0] != '\0' && build[1] == ':');
-    const char *body = nk_ui_font_path(NK_UI_FONT_BODY);
+    const char *body = nk_ui_font_path(emptied);
     char *cwd = SDL_GetCurrentDirectory();
     char saved[1024];
     char folder[1024];
@@ -420,7 +422,7 @@ static void test_unreadable_font_is_not_reported_missing(const char *root) {
     }
     if (snprintf(build_abs, sizeof(build_abs), "%s%s", absolute ? "" : cwd, build) >=
             (int)sizeof(build_abs) ||
-        snprintf(folder, sizeof(folder), "%s/overlay-host-empty-font", build_abs) >=
+        snprintf(folder, sizeof(folder), "%s/overlay-host-empty-font-%d", build_abs, emptied) >=
             (int)sizeof(folder) ||
         snprintf(empty, sizeof(empty), "%s/%s", folder, body) >= (int)sizeof(empty)) {
         CHECK(false, "unreadable font: the fixture paths fit");
@@ -432,7 +434,7 @@ static void test_unreadable_font_is_not_reported_missing(const char *root) {
         copied = copy_font(root, folder, nk_ui_font_path(font));
     }
     copied = copied && SDL_SaveFile(empty, "", 0u);
-    CHECK(copied, "unreadable font: the fonts are copied and Geist is emptied");
+    CHECK(copied, "unreadable font: the fonts are copied and one is emptied");
     if (!copied) return;
     if (!enter_fontless_exe_folder("unreadable font")) return;
     error[0] = '\0';
@@ -476,6 +478,36 @@ static void test_release_build_skips_the_working_folder(void) {
     nk_overlay_host_destroy(host);
 }
 
+/* #4027: the pause pages and an Ace run's UI read one font set per process. A host and an
+   NkOverlayFonts for the same folder share one set, which outlives either and goes with the
+   last; another folder's fonts are a set of their own. Failing-before: each read its own set
+   (two sets open, the whole set in memory twice). */
+static void test_one_font_set_per_process(const char *root) {
+    char error[256];
+    NkOverlayHost *host;
+    NkOverlayFonts *fonts;
+    NkOverlayFonts *other;
+    const NkUiTextBackend *text;
+    unsigned before = nk_overlay_font_sets_open();
+    host = nk_overlay_host_create(root, error, sizeof(error));
+    fonts = nk_overlay_fonts_create(root, error, sizeof(error));
+    CHECK(host != NULL && fonts != NULL, "one set: the host and the Ace UI's fonts open");
+    CHECK(nk_overlay_font_sets_open() == before + 1u, "one set: the two share one font set");
+    nk_overlay_host_destroy(host);
+    CHECK(nk_overlay_font_sets_open() == before + 1u, "one set: the set outlives the host");
+    text = nk_overlay_fonts_text(fonts);
+    CHECK(text != NULL && text->measure != NULL &&
+              text->measure(text->user, NK_UI_FONT_BODY, 16, "Resume", 6).width > 0.0f,
+          "one set: the Ace UI's fonts still measure after the host is gone");
+    /* "" is the runtime's own folder: not the folder above, so not its set. */
+    other = nk_overlay_fonts_create("", error, sizeof(error));
+    CHECK(other != NULL, "one set: fonts for the runtime's own folder open");
+    CHECK(nk_overlay_font_sets_open() == before + 2u, "one set: another folder gets its own set");
+    nk_overlay_fonts_destroy(other);
+    nk_overlay_fonts_destroy(fonts);
+    CHECK(nk_overlay_font_sets_open() == before, "one set: the last user frees the set");
+}
+
 int main(int argc, char **argv) {
     char error[256];
     const char *root = argc > 1 ? argv[1] : ".";
@@ -498,7 +530,9 @@ int main(int argc, char **argv) {
     nk_overlay_host_destroy(g_host);
     test_release_build_skips_the_working_folder();
     test_fonts_from_a_utf8_folder(root);
-    test_unreadable_font_is_not_reported_missing(root);
+    test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_BODY);
+    test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_CJK);
+    test_one_font_set_per_process(root);
     g_host = nk_overlay_host_create(root, error, sizeof(error));
     if (g_host == NULL) {
         fprintf(stderr, "FAIL: create the host from %s: %s\n", root, error);
@@ -521,6 +555,22 @@ int main(int argc, char **argv) {
     test_render_device_reset_drops_the_textures();
     test_pad_lost_and_resize();
     test_reduce_motion_follows_the_player();
+    {
+        /* #4027: the pages above, for a Latin title, never needed the Japanese face, so it was
+           never read: the host holds every other face's bytes and not its. */
+        size_t others = 0u;
+        size_t japanese = 0u;
+        for (int font = 0; font < NK_UI_FONT_COUNT; ++font) {
+            SDL_PathInfo info;
+            if (SDL_GetPathInfo(nk_ui_font_path(font), &info)) {
+                *(font == NK_UI_FONT_CJK ? &japanese : &others) += (size_t)info.size;
+            }
+        }
+        printf("overlay host: %zu font bytes read; every face %zu, the Japanese face %zu\n",
+               nk_overlay_host_font_bytes(g_host), others + japanese, japanese);
+        CHECK(japanese > 0u && nk_overlay_host_font_bytes(g_host) == others,
+              "lazy font: the pages of a Latin title never read the Japanese face");
+    }
     canvas_free(&g_canvas);
     nk_overlay_host_destroy(g_host);
     SDL_Quit();

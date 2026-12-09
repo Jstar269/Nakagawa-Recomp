@@ -329,6 +329,37 @@ class EvidenceModelTests(unittest.TestCase):
             )
         )
 
+    def test_completion_units_and_absence_observed_refuse_a_grade_below_executed(self) -> None:
+        """A requirement below EXECUTED is refused even when no record or route reaches satisfies()."""
+        expected = identity()
+        bound = evidence.EvidenceRecord("no crash", executed=True, identity=expected)
+
+        for invalid in (
+            evidence.EvidenceGrade.STALE,
+            evidence.EvidenceGrade.UNKNOWN,
+            evidence.EvidenceGrade.HEURISTIC,
+        ):
+            with self.subTest(required=invalid):
+                with self.assertRaisesRegex(evidence.EvidenceError, "EXECUTED or stronger"):
+                    evidence.completion_units([], expected, invalid)
+                with self.assertRaisesRegex(evidence.EvidenceError, "EXECUTED or stronger"):
+                    evidence.absence_observed(
+                        bound,
+                        expected,
+                        route_exercised=False,
+                        required_grade=invalid,
+                    )
+
+        self.assertEqual(evidence.completion_units([], expected, evidence.EvidenceGrade.EXECUTED), 0)
+        self.assertFalse(
+            evidence.absence_observed(
+                bound,
+                expected,
+                route_exercised=False,
+                required_grade=evidence.EvidenceGrade.EXECUTED,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

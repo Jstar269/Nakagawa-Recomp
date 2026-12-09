@@ -3,8 +3,11 @@
 
 #include "nk_ui_draw.h"
 
+#include "nk_ui_waves.h"
+
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 
 static size_t nk_ui_dump_append(char *out, size_t cap, size_t used,
                                 const char *format, ...) {
@@ -98,4 +101,113 @@ size_t nk_ui_dump_draw_list(const NkUiDrawList *list, char *out, size_t cap) {
         out[end] = '\0';
     }
     return used;
+}
+
+/* FNV-1a over 32-bit words: a list is hashed every frame the launcher wakes, so a word
+   at a time, not a byte. */
+#define NK_UI_DIGEST_PRIME UINT64_C(1099511628211)
+
+static uint64_t nk_ui_digest_u32(uint64_t hash, uint32_t value) {
+    return (hash ^ value) * NK_UI_DIGEST_PRIME;
+}
+
+static uint64_t nk_ui_digest_float(uint64_t hash, float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return nk_ui_digest_u32(hash, bits);
+}
+
+static uint64_t nk_ui_digest_u64(uint64_t hash, uint64_t value) {
+    hash = nk_ui_digest_u32(hash, (uint32_t)value);
+    return nk_ui_digest_u32(hash, (uint32_t)(value >> 32));
+}
+
+static uint64_t nk_ui_digest_double(uint64_t hash, double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return nk_ui_digest_u64(hash, bits);
+}
+
+static uint64_t nk_ui_digest_bytes(uint64_t hash, const char *bytes, size_t length) {
+    size_t i;
+    hash = nk_ui_digest_u64(hash, (uint64_t)length);
+    for (i = 0u; i < length; ++i) {
+        hash = nk_ui_digest_u32(hash, (unsigned char)bytes[i]);
+    }
+    return hash;
+}
+
+/* What a custom command draws, field by field (a struct's padding is not hashed). */
+static uint64_t nk_ui_digest_custom(uint64_t hash, const NkUiDrawCmd *command) {
+    if (command->custom == NULL) return nk_ui_digest_u32(hash, 0u);
+    if (command->kind == NK_UI_DRAW_TEXT) {
+        const NkUiTextRun *run = (const NkUiTextRun *)command->custom;
+        hash = nk_ui_digest_float(hash, run->bounds.x);
+        hash = nk_ui_digest_float(hash, run->bounds.y);
+        hash = nk_ui_digest_float(hash, run->bounds.w);
+        hash = nk_ui_digest_float(hash, run->bounds.h);
+        hash = nk_ui_digest_bytes(hash, run->text != NULL ? run->text : "",
+                                  run->text != NULL ? run->length : 0u);
+        hash = nk_ui_digest_u32(hash, (uint32_t)run->font);
+        hash = nk_ui_digest_u32(hash, (uint32_t)run->size_px);
+        hash = nk_ui_digest_float(hash, run->letter_spacing);
+        return nk_ui_digest_u32(hash, run->center ? 1u : 0u);
+    }
+    if (command->kind != NK_UI_DRAW_CUSTOM) return hash;
+    if (command->custom_kind == NK_UI_CUSTOM_IMAGE) {
+        /* A new serial is taken whenever an image's pixels change (nk_ui_image.h). */
+        const NkUiImage *image = (const NkUiImage *)command->custom;
+        hash = nk_ui_digest_u64(hash, image->serial);
+        hash = nk_ui_digest_u32(hash, image->width);
+        return nk_ui_digest_u32(hash, image->height);
+    }
+    if (command->custom_kind == NK_UI_CUSTOM_WAVES) {
+        const NkUiWavesCommand *waves = (const NkUiWavesCommand *)command->custom;
+        size_t r;
+        size_t k;
+        for (r = 0u; r < NK_UI_WAVES_RIBBON_COUNT; ++r) {
+            for (k = 0u; k < 3u; ++k) hash = nk_ui_digest_double(hash, waves->phase[r][k]);
+            hash = nk_ui_digest_double(hash, waves->width_phase[r]);
+            for (k = 0u; k < 4u; ++k) hash = nk_ui_digest_float(hash, waves->color_rgba[r][k]);
+        }
+        hash = nk_ui_digest_float(hash, waves->cap);
+        hash = nk_ui_digest_float(hash, waves->width_px);
+        return nk_ui_digest_float(hash, waves->height_px);
+    }
+    /* Another custom kind: no backend draws it (NkUiSdlrStats.custom_skipped), so only
+       its place in the list counts. */
+    return hash;
+}
+
+uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    uint32_t i;
+    if (list == NULL) return 0u;
+    hash = nk_ui_digest_u32(hash, list->ncmd);
+    hash = nk_ui_digest_u32(hash, list->nv);
+    hash = nk_ui_digest_u32(hash, list->ni);
+    for (i = 0u; i < list->ncmd; ++i) {
+        const NkUiDrawCmd *command = &list->cmd[i];
+        size_t k;
+        hash = nk_ui_digest_u32(hash, (uint32_t)command->kind);
+        hash = nk_ui_digest_u32(hash, command->texture);
+        for (k = 0u; k < 4u; ++k) hash = nk_ui_digest_u32(hash, (uint32_t)command->clip[k]);
+        hash = nk_ui_digest_u32(hash, command->first);
+        hash = nk_ui_digest_u32(hash, command->count);
+        hash = nk_ui_digest_u32(hash, command->custom_kind);
+        hash = nk_ui_digest_u32(hash, command->element_id);
+        for (k = 0u; k < 4u; ++k) hash = nk_ui_digest_u32(hash, (uint32_t)command->bounds[k]);
+        hash = nk_ui_digest_u32(hash, command->rgba_pm);
+        hash = nk_ui_digest_custom(hash, command);
+    }
+    for (i = 0u; i < list->nv; ++i) {
+        const NkUiVertex *vertex = &list->v[i];
+        hash = nk_ui_digest_float(hash, vertex->x);
+        hash = nk_ui_digest_float(hash, vertex->y);
+        hash = nk_ui_digest_float(hash, vertex->u);
+        hash = nk_ui_digest_float(hash, vertex->v);
+        hash = nk_ui_digest_u32(hash, vertex->rgba_pm);
+    }
+    for (i = 0u; i < list->ni; ++i) hash = nk_ui_digest_u32(hash, list->idx[i]);
+    return hash;
 }

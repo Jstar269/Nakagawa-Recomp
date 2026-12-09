@@ -65,6 +65,10 @@ typedef struct {
     char package_root[NK_MAX_PATH];
     char executable_path[NK_MAX_PATH];
     char image_path[NK_MAX_PATH];
+    /* Experimental packages may carry the exact manifest used by their build.
+     * Only the package validator fills these, after checking its input digest. */
+    char launch_manifest_path[NK_MAX_PATH];
+    char launch_manifest_sha256[65];
     bool validation_cache_hit;
     /* SHA-256 of the validated completion manifest bytes. */
     char completion_digest[65];
@@ -79,6 +83,19 @@ typedef struct {
     NkEnhancementDeclarationIdentity code_hook_declaration;
     bool enhancement_explicit_symbol_map;
 } NkRuntimePackageInfo;
+
+/* Read an owned title snapshot from a package that passed normal validation.
+ * Rechecks the manifest bytes against the validated digest before parsing. */
+bool nk_title_manifest_read_package_title(
+    const NkRuntimePackageInfo *package, const char *disc_id, const char *title_id,
+    NkTitleEntrySnapshot *out_title, char *error_buf, size_t error_buf_len);
+
+/* Data-root display probe: reads only bounded package/manifest metadata. This
+ * does not qualify source media or runtime artifacts and cannot authorize Play. */
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len);
 
 /* Parse and validate a manifest from a memory buffer.
  * If allow_override is false, collisions with public catalog entries are rejected.
@@ -266,8 +283,9 @@ bool nk_title_manifest_package_dir_name(const char *disc_id,
  * codegen options, and an enhanced one records this id, or for
  * <timing id>+<hook id> the timing id and the code-hook package id, and a
  * variant without a `+` records no code-hook package. An invalid id is
- * refused before any path is formed. Experimental entries are additionally
- * bound to their private profile's selected executable hash.
+ * refused before any path is formed. Experimental entries use the build's
+ * digest-bound title-manifest.json when present; older packages additionally
+ * bind to their private profile's selected executable hash.
  * `current_disc_version` comes from the selected library ISO inspection;
  * `player_abi_version` comes from recomp.h. */
 NkRuntimePackageStatus nk_title_manifest_validate_aot_package(

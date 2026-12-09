@@ -1152,3 +1152,294 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 90
+
+  candidate_linux_binary_l2:
+    name: Candidate Linux binary build and SLSA Build L2
+    # The Linux counterpart of candidate_binary_l2 (#4052): the bundle the
+    # nakagawa-recomp-<version>-linux-x64.tar.gz archive is assembled from
+    # (docs/PREVIEW_RELEASE.md, "Linux archive"). Dispatch only from main, for the
+    # frozen candidate, as the Windows job.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.candidate_sha != '' }}
+    needs: [showcase_prx]
+    # ubuntu-24.04, not this workflow's ubuntu-26.04: a binary needs the C library
+    # of the machine that built it or a newer one, and 24.04's glibc 2.39 is the
+    # release's baseline. A step below fails when the runner's glibc is another one.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      SR_SOURCE_COMMIT: ${{ github.sha }}
+      NK_LINUX_GLIBC: "2.39"
+      SDL3_VERSION: "3.4.22"
+      SDL3_COMMIT: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+      SDL3_TTF_VERSION: "3.2.2"
+      SDL3_TTF_COMMIT: a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b
+    steps:
+      - name: Validate the frozen candidate identity
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Candidate binary attestation must run from main; got $GITHUB_REF" >&2
+            exit 1
+          fi
+          if ! [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'candidate_sha must be a full lowercase 40-character commit SHA.' >&2
+            exit 1
+          fi
+          if [ "$CANDIDATE_SHA" != "$GITHUB_SHA" ]; then
+            echo "candidate_sha does not match this workflow's checked out commit ($GITHUB_SHA)." >&2
+            exit 1
+          fi
+
+      # As in candidate_binary_l2: leave ref unset, the dispatch's immutable event
+      # SHA is checked against candidate_sha above and after checkout.
+      - name: Check out the dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm checkout matches the frozen candidate
+        run: |
+          set -euo pipefail
+          checked_out="$(git rev-parse HEAD)"
+          if [ "$checked_out" != "$GITHUB_SHA" ]; then
+            echo "Checked-out commit $checked_out does not match the dispatched commit $GITHUB_SHA." >&2
+            exit 1
+          fi
+
+      - name: Confirm the glibc baseline of this runner
+        run: |
+          set -euo pipefail
+          glibc="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
+          if [ "$glibc" != "$NK_LINUX_GLIBC" ]; then
+            echo "LINUX_GLIBC_BASELINE_MISMATCH: this runner has glibc $glibc, the release baseline is $NK_LINUX_GLIBC" >&2
+            exit 1
+          fi
+
+      - name: Set up CPython 3.15.2
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      # The development packages decide which backends the SDL3 built below gets:
+      # SDL3 opens X11, Wayland, PipeWire, PulseAudio, ALSA, udev and D-Bus at run
+      # time by library name, and leaves out each one whose headers are absent when
+      # it is configured. The staged library is checked for all of them below (#4055).
+      - name: Install the build tools and the desktop development packages
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          sudo timeout 300 apt-get update
+          sudo timeout 900 apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git \
+            libvulkan-dev libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev \
+            libx11-dev libxext-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \
+            libxrandr-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libdecor-0-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libudev-dev libdbus-1-dev libibus-1.0-dev
+
+      # No cache: the candidate's libraries are built in the run that attests them.
+      # No SDL_UNIX_CONSOLE_BUILD: without it the configure step itself fails when
+      # neither X11 nor Wayland can be built.
+      - name: Build the pinned SDL3 with the desktop backends
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF \
+            -DSDL_VULKAN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_OFFSCREEN=ON \
+            -DSDL_X11=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_LIBDECOR=ON \
+            -DSDL_PIPEWIRE=ON -DSDL_PULSEAUDIO=ON -DSDL_ALSA=ON \
+            -DSDL_LIBUDEV=ON -DSDL_DBUS=ON
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
+          sudo cmake --install "$RUNNER_TEMP/SDL/build"
+          sudo ldconfig
+          test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
+
+      - name: Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/SDL_ttf" rev-parse HEAD)" = "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH=/usr/local -DBUILD_SHARED_LIBS=ON \
+            -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON \
+            -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel 2
+          sudo cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+          sudo ldconfig
+          test "$(pkg-config --modversion sdl3-ttf)" = "$SDL3_TTF_VERSION"
+
+      - name: Record the toolchain used for these binaries
+        run: |
+          set -euo pipefail
+          command -v git gcc g++ make
+          python --version
+          toolchain_json="$RUNNER_TEMP/nakagawa-toolchain.json"
+          python tools/record_toolchain.py \
+            --require-clean-tree \
+            --output "$toolchain_json" \
+            --msys-path "$(dirname "$(command -v gcc)")" \
+            --vulkan-sdk /usr
+          test -s "$toolchain_json"
+          echo "NAKAGAWA_TOOLCHAIN_JSON=$toolchain_json" >> "$GITHUB_ENV"
+
+      - name: Build the candidate player
+        run: |
+          set -euo pipefail
+          make --no-print-directory CC=gcc PYTHON=python player
+          test -x build/nakagawa_player
+
+      # tools/stage_install.py stages what a Linux install's bin/ holds: the
+      # player, the libSDL3.so.0 and libSDL3_ttf.so.0 closure as regular files, their
+      # notices, the UI fonts and the runtime manifest. Only bin/ goes into the
+      # bundle; the archive's source/ comes from the frozen export at assembly time.
+      - name: Stage the binary and runtime closure
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/nk-linux-install"
+          python tools/stage_install.py --dest "$install_dir" --player build/nakagawa_player
+          mkdir -p dist
+          cp -a "$install_dir/bin" dist/bin
+          python tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest
+          python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends
+          if ! cmp -s "$(readlink -f /usr/local/lib/libSDL3.so.0)" dist/bin/libSDL3.so.0; then
+            echo "SDL3_STAGED_LIBRARY_MISMATCH: dist/bin/libSDL3.so.0 must be the SDL3 this job built" >&2
+            exit 1
+          fi
+          if ! cmp -s "$(readlink -f /usr/local/lib/libSDL3_ttf.so.0)" dist/bin/libSDL3_ttf.so.0; then
+            echo "SDL3_TTF_STAGED_LIBRARY_MISMATCH: dist/bin/libSDL3_ttf.so.0 must be the SDL3_ttf this job built" >&2
+            exit 1
+          fi
+          # SDL3's public headers, from the SDL3 this job built. Ubuntu 24.04 packages no SDL3,
+          # so a package build there can compile only against headers the bundle carries; they
+          # are under the licence the staged SDL3 notice already states.
+          mkdir -p dist/bin/include
+          cp -r /usr/local/include/SDL3 dist/bin/include/SDL3
+          test -s dist/bin/include/SDL3/SDL.h
+          test -s dist/bin/include/SDL3/SDL_vulkan.h
+          if [ -n "$(find dist/bin/include ! -type f ! -type d -print -quit)" ]; then
+            echo "SDL3_STAGED_HEADER_NOT_A_FILE: dist/bin/include must hold regular files only" >&2
+            exit 1
+          fi
+          test -s dist/bin/assets/fonts/ui/manifest.json
+          cp "$NAKAGAWA_TOOLCHAIN_JSON" dist/toolchain.json
+          test -x dist/bin/nakagawa_player
+          test -s dist/toolchain.json
+
+      - name: Download the showcase demo PRXs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: showcase-prx-${{ github.sha }}
+          path: ${{ runner.temp }}/showcase-prx
+
+      # As in candidate_binary_l2. The audit refuses a demo whose run path is
+      # absolute or does not reach bin/ ($ORIGIN/../../..), where the staged SDL3 is.
+      - name: Build the showcase demo packages into the bundle
+        run: |
+          set -euo pipefail
+          export NK_SHOWCASE_DEMO_ROOT="$PWD/dist/bin/demos"
+          export NK_SHOWCASE_BUILD_ROOT="$RUNNER_TEMP/showcase"
+          python tests/fixtures/showcase/showcase.py build --prebuilt-prx-dir "$RUNNER_TEMP/showcase-prx"
+          python tests/fixtures/showcase/showcase.py audit
+          for disc in TEST00007 TEST00008; do
+            test -s "dist/bin/demos/images/$disc.iso"
+            test -s "dist/bin/demos/packages/$disc/package.json"
+          done
+          test -s dist/bin/demos/THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt
+
+      # Every staged program and library must run on the baseline: none may need a
+      # glibc symbol version newer than it.
+      - name: Check the glibc symbol versions the bundle needs
+        run: |
+          set -euo pipefail
+          status=0
+          while IFS= read -r -d '' file; do
+            if [ "$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
+              continue
+            fi
+            newest="$(objdump -T "$file" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+            if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$NK_LINUX_GLIBC" | sort -V | tail -n 1)" != "$NK_LINUX_GLIBC" ]; then
+              echo "LINUX_GLIBC_BASELINE_EXCEEDED: $file needs GLIBC_$newest, newer than $NK_LINUX_GLIBC" >&2
+              status=1
+            fi
+          done < <(find dist/bin -type f -print0)
+          exit "$status"
+
+      - name: Attest the complete staged Linux bundle (SLSA Build L2)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/**/*
+          push-to-registry: false
+          create-storage-record: false
+
+      # A workflow artifact keeps no file modes: the release recipe sets the execute
+      # bit on the bundle's ELF files again before it writes the archive
+      # (docs/PREVIEW_RELEASE.md, "Linux archive"). Dot-files: as in candidate_binary_l2.
+      - name: Upload the attested candidate Linux bundle (workflow artifact only)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nakagawa-linux-x64-binaries-${{ github.sha }}
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
+
+  candidate_linux_start:
+    name: Candidate Linux bundle starts without a system SDL3
+    # A fresh runner that never installed SDL3: the downloaded bundle must start
+    # from its own bin/ alone, which is what a user's machine has. It builds and
+    # attests nothing and has no OIDC permission.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.candidate_sha != '' }}
+    needs: [candidate_linux_binary_l2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Download the attested candidate Linux bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nakagawa-linux-x64-binaries-${{ github.sha }}
+          path: ${{ runner.temp }}/bundle
+
+      - name: Start the player and stage a showcase disc from the bundle alone
+        run: |
+          set -euo pipefail
+          if ldconfig -p | grep -q 'libSDL3'; then
+            echo "LINUX_START_CHECK_INVALID: this runner has a system SDL3, so the check would prove nothing" >&2
+            exit 1
+          fi
+          bundle="$RUNNER_TEMP/bundle"
+          chmod 0755 "$bundle/bin/nakagawa_player"
+          xdg_root="$RUNNER_TEMP/nk-start-xdg"
+          mkdir -p "$xdg_root/data" "$xdg_root/config" "$xdg_root/cache" "$xdg_root/state" "$RUNNER_TEMP/nk-start-cwd"
+          export XDG_DATA_HOME="$xdg_root/data" XDG_CONFIG_HOME="$xdg_root/config" \
+            XDG_CACHE_HOME="$xdg_root/cache" XDG_STATE_HOME="$xdg_root/state"
+          cd "$RUNNER_TEMP/nk-start-cwd"
+          help_output=$(SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy "$bundle/bin/nakagawa_player" --help)
+          printf '%s\n' "$help_output"
+          grep -Fq "Usage: nakagawa_player" <<<"$help_output"
+          stage_output=$(SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy timeout 60s \
+            "$bundle/bin/nakagawa_player" "--iso=$bundle/bin/demos/images/TEST00007.iso" --stage-only)
+          printf '%s\n' "$stage_output"
+          grep -Fq "STAGING_RESULT status=PASS" <<<"$stage_output"
