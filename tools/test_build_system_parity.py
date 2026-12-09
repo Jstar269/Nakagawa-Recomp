@@ -632,6 +632,31 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertRegex(self.cmake_text, rf"add_test\(NAME \S+ COMMAND {target}\b",
                              f"CMakeLists.txt runs no {target}")
 
+    def test_package_builder_test_definitions_parity(self) -> None:
+        """test_package_builder gets the same compile definitions from both builds (#3924).
+
+        NK_PLAYER_UI_REGRESSION_TEST compiles the switch that keeps find_python_pass off the
+        host's own interpreters. Without it the CMake binary found a host CPython 3.15 and its
+        store-stub probe case failed, while the Makefile binary passed. Each build names its
+        own scratch directory, so only SR_SELFTEST_BUILD_ROOT's value may differ.
+        """
+        recipe = re.search(r"^define PACKAGE_BUILDER_TEST_BIN_CMD\n(.*?)^endef",
+                           (ROOT / "mk/native_ui_tests.mk").read_text(encoding="utf-8"),
+                           re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(recipe, "mk/native_ui_tests.mk has no PACKAGE_BUILDER_TEST_BIN_CMD")
+        assert recipe is not None
+        make_defs = dict(re.findall(r"(?<!\S)-D([A-Za-z_]\w*)(?:=(\S+))?", recipe.group(1)))
+        block = re.search(r"^target_compile_definitions\(test_package_builder PRIVATE\n(.*?)^\)",
+                          self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(block, "CMakeLists.txt gives test_package_builder no compile definitions")
+        assert block is not None
+        cmake_defs = dict(re.findall(r"^\s*([A-Za-z_]\w*)(?:=(\S+))?\s*$", block.group(1), re.MULTILINE))
+        self.assertIn("NK_PLAYER_UI_REGRESSION_TEST", make_defs)
+        self.assertEqual(set(cmake_defs), set(make_defs))
+        for name in set(make_defs) - {"SR_SELFTEST_BUILD_ROOT"}:
+            with self.subTest(name=name):
+                self.assertEqual(cmake_defs[name], make_defs[name])
+
     def test_public_pgf_backend_and_test_sources(self) -> None:
         """Public Make builds and both test systems compile the same reader test."""
         self.assertIn("PGF_BACKEND_SRC := src/rt/pgf_public.c", self.makefile_text)
