@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import struct
 import subprocess
@@ -633,6 +632,75 @@ def _symlink_or_copy(target: Path, link: Path) -> bool:
         return False
 
 
+def desktop_entry_section(entry: Path) -> dict[str, str]:
+    """The raw ``[Desktop Entry]`` values of ``entry``, as a desktop reads its lines (no INI rules)."""
+    lines = entry.read_text(encoding="utf-8").split("\n")
+    assert lines[0] == "[Desktop Entry]" and lines[-1] == "", lines
+    return dict(line.split("=", 1) for line in lines[1:-1])
+
+
+def desktop_string(raw: str) -> str:
+    """Read one value of type string as the Desktop Entry spec says: the spaces around it are
+    dropped, then ``\\``, ``\s``, ``\t``, ``\n`` and ``\r`` are the only escapes. Any other
+    backslash is an error here, so a value that was not escaped fails the test."""
+    raw = raw.strip(" ")
+    out, index = [], 0
+    while index < len(raw):
+        char = raw[index]
+        if char == "\\":
+            index += 1
+            if index == len(raw) or raw[index] not in "\\stnr":
+                raise ValueError(f"bad escape in desktop entry value {raw!r}")
+            char = {"\\": "\\", "s": " ", "t": "\t", "n": "\n", "r": "\r"}[raw[index]]
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def desktop_exec_words(raw: str) -> list[str]:
+    """The command line of an ``Exec`` value: the string rule first, then the spec's quoting (inside
+    double quotes a backslash goes before ``"``, a backtick, ``$`` and ``\``; ``%%`` is a percent
+    sign). An unquoted reserved character or any other backslash in quotes is an error."""
+    text = desktop_string(raw)
+    words, word, index, quoted, started = [], [], 0, False, False
+    while index < len(text):
+        char = text[index]
+        if quoted:
+            if char == '"':
+                quoted = False
+            elif char == "\\":
+                index += 1
+                if index == len(text) or text[index] not in '"`$\\':
+                    raise ValueError(f"bad quoted escape in Exec {text!r}")
+                word.append(text[index])
+            elif char in "`$":
+                raise ValueError(f"unescaped {char!r} in Exec {text!r}")
+            elif char == "%":
+                index += 1
+                if index == len(text) or text[index] != "%":
+                    raise ValueError(f"field code inside quotes in Exec {text!r}")
+                word.append("%")
+            else:
+                word.append(char)
+        elif char == '"':
+            quoted, started = True, True
+        elif char == " ":
+            if started:
+                words.append("".join(word))
+                word, started = [], False
+        elif char in "\t\n'\\><~|&;$*?#()`":
+            raise ValueError(f"unquoted reserved character {char!r} in Exec {text!r}")
+        else:
+            word.append(char)
+            started = True
+        index += 1
+    if quoted:
+        raise ValueError(f"unterminated quote in Exec {text!r}")
+    if started:
+        words.append("".join(word))
+    return words
+
+
 class LinuxInstallTests(unittest.TestCase):
     """The Linux branch, exercised on any host by patching the platform flag.
 
@@ -1031,13 +1099,15 @@ class LinuxInstallTests(unittest.TestCase):
         parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str
         parser.read_string(entry.read_text(encoding="utf-8"))
-        section = parser["Desktop Entry"]
+        self.assertEqual(dict(parser["Desktop Entry"]), desktop_entry_section(entry))
+        section = desktop_entry_section(entry)
         player = str((dest / "bin" / "nakagawa_player").resolve())
         self.assertEqual(section["Type"], "Application")
-        self.assertEqual(shlex.split(section["Exec"]), [player])
-        self.assertEqual(section["TryExec"], player)
-        self.assertTrue(Path(section["TryExec"]).is_file())
-        self.assertEqual(Path(section["Icon"]), icon)
+        self.assertEqual(desktop_exec_words(section["Exec"]), [player])
+        self.assertEqual(desktop_string(section["TryExec"]), player)
+        self.assertTrue(Path(desktop_string(section["TryExec"])).is_file())
+        self.assertEqual(Path(desktop_string(section["Path"])), (dest / "bin").resolve())
+        self.assertEqual(Path(desktop_string(section["Icon"])), icon)
         self.assertTrue(icon.is_file())
         # #2006: the window class SDL gives the launcher and the game, so the desktop puts
         # their windows under this entry.
@@ -1062,12 +1132,9 @@ class LinuxInstallTests(unittest.TestCase):
         staged = (dest / "bin" / "custom-player").resolve()
         self.assertTrue(staged.is_file())
         entry = self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME
-        parser = configparser.ConfigParser(interpolation=None)
-        parser.optionxform = str
-        parser.read_string(entry.read_text(encoding="utf-8"))
-        section = parser["Desktop Entry"]
-        self.assertEqual(shlex.split(section["Exec"]), [str(staged)])
-        self.assertEqual(section["TryExec"], str(staged))
+        section = desktop_entry_section(entry)
+        self.assertEqual(desktop_exec_words(section["Exec"]), [str(staged)])
+        self.assertEqual(desktop_string(section["TryExec"]), str(staged))
 
     def test_a_player_name_with_a_line_break_is_refused_before_staging(self):
         """A line break would end the Exec and TryExec keys early: refuse it, stage nothing."""
@@ -1113,6 +1180,48 @@ class LinuxInstallTests(unittest.TestCase):
 
     def test_exec_escapes_quotes_and_field_codes(self):
         self.assertEqual(stage_install._exec_quote('a"b$c`d\\e%f'), '"a\\"b\\$c\\`d\\\\e%%f"')
+
+    def test_a_path_with_a_backslash_a_space_and_a_quote_reads_back_whole(self):
+        """#3925: Exec and TryExec take the spec's string escaping (and Exec its quoting first), so the
+        desktop reads back the exact player path. The names are written through a patched ``resolve``
+        because Windows, where this test also runs, cannot create them."""
+        awkward = 'back\\slash and "quote" $HOME `tick` 100%'
+        dest = self.root / awkward
+        player = dest / "bin" / "nakagawa_player"
+        with mock.patch.object(Path, "resolve", lambda self, strict=False: self):
+            entry, _icon = stage_install.write_desktop_entry(dest)
+        section = desktop_entry_section(entry)
+        self.assertEqual(desktop_exec_words(section["Exec"]), [str(player)])
+        self.assertEqual(desktop_string(section["TryExec"]), str(player))
+        self.assertEqual(desktop_string(section["Path"]), str(dest / "bin"))
+        # The layers, spelled out for one backslash: the quoting doubles it, the string rule doubles each.
+        self.assertIn('back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\` 100%%', section["Exec"])
+        self.assertIn("back\\\\slash and \"quote\" $HOME `tick` 100%", section["TryExec"])
+
+    def test_arguments_follow_the_player_and_spaces_at_the_ends_survive(self):
+        dest = self.root / "install "
+        with mock.patch.object(Path, "resolve", lambda self, strict=False: self):
+            entry, _icon = stage_install.write_desktop_entry(dest / " bin-parent ", "  --fullscreen %f  ",
+                                                             player_name="player ")
+        section = desktop_entry_section(entry)
+        player = str(dest / " bin-parent " / "bin" / "player ")
+        self.assertEqual(desktop_exec_words(section["Exec"].replace(" %f", "")), [player, "--fullscreen"])
+        self.assertTrue(section["Exec"].endswith('" --fullscreen %f'), section["Exec"])
+        self.assertEqual(desktop_string(section["TryExec"]), player)
+        self.assertTrue(section["TryExec"].endswith("\\s"), section["TryExec"])
+
+    def test_a_tab_is_escaped_and_another_control_character_is_refused(self):
+        with mock.patch.object(Path, "resolve", lambda self, strict=False: self):
+            entry, _icon = stage_install.write_desktop_entry(self.root / "a\tb")
+            section = desktop_entry_section(entry)
+            self.assertNotIn("\t", section["TryExec"])
+            self.assertEqual(desktop_string(section["TryExec"]), str(self.root / "a\tb" / "bin" / "nakagawa_player"))
+            entry.unlink()
+            for bad in ("a\x01b", "a\x1bb", "a\x7fb"):
+                with self.subTest(name=bad), self.assertRaisesRegex(
+                        stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_CONTROL_CHARACTER: the install folder"):
+                    stage_install.write_desktop_entry(self.root / bad)
+        self.assertFalse(entry.exists())
 
     def test_marker_lists_both_integration_paths(self):
         dest = self.root / "install"

@@ -498,17 +498,41 @@ def _exec_quote(value: str) -> str:
     return '"' + escaped.replace("%", "%%") + '"'
 
 
-def check_desktop_entry_values(**values: str) -> None:
-    """Refuse a value the desktop entry would have to hold with a line break in it.
+def _entry_string(value: str) -> str:
+    """Escape one value of type ``string`` as the Desktop Entry spec requires (#3925).
 
-    Each entry key is one line, and the Exec quoting does not escape a line break, so such a
-    value would end the key early and leave a broken entry behind a successful install.
+    A reader turns ``\\\\`` into a backslash and ``\\s``, ``\\t`` into a space and a tab, and
+    drops the spaces around a value. So a backslash is doubled (in ``Exec`` on top of the
+    doubling :func:`_exec_quote` did for the command line: the two rules are separate layers),
+    a tab is written ``\\t``, and a space at either end ``\\s``. Line breaks and other control
+    characters never reach here (:func:`check_desktop_entry_values`).
+    """
+    escaped = value.replace("\\", "\\\\").replace("\t", "\\t")
+    if escaped.startswith(" "):
+        escaped = "\\s" + escaped[1:]
+    if escaped.endswith(" "):
+        escaped = escaped[:-1] + "\\s"
+    return escaped
+
+
+def check_desktop_entry_values(**values: str) -> None:
+    """Refuse a value the desktop entry cannot hold: a line break or another control character.
+
+    Each entry key is one line, and no escape survives in ``Exec`` for a line break, so such a
+    value would end the key early and leave a broken entry behind a successful install. The
+    spec gives no escape for the other control characters (a tab has one), and a desktop that
+    reads one in ``Exec`` or ``TryExec`` does not start the player.
     """
     for name, value in values.items():
         if "\n" in value or "\r" in value:
             raise InstallError(
                 f"INSTALL_DESKTOP_ENTRY_LINE_BREAK: the {name} {value!r} contains a line break, "
                 "which a desktop entry cannot hold; choose a name without one"
+            )
+        if any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in value):
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_CONTROL_CHARACTER: the {name} {value!r} contains a control "
+                "character, which a desktop entry cannot hold; choose a name without one"
             )
 
 
@@ -522,16 +546,17 @@ def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
     player = dest / "bin" / player_name
     check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
                                   "player arguments": arguments, "data folder": str(data)})
+    command = _exec_quote(str(player)) + (f" {arguments.strip()}" if arguments.strip() else "")
     lines = [
         "[Desktop Entry]",
         "Type=Application",
-        f"Name={APP_NAME}",
-        f"Comment={APP_NAME} player",
-        f"Exec={_exec_quote(str(player))} {arguments}".rstrip(),
-        f"TryExec={player}",
-        f"Path={dest / 'bin'}",
-        f"Icon={icon}",
-        f"StartupWMClass={APP_DESKTOP_ID}",
+        f"Name={_entry_string(APP_NAME)}",
+        f"Comment={_entry_string(APP_NAME + ' player')}",
+        f"Exec={_entry_string(command)}",
+        f"TryExec={_entry_string(str(player))}",
+        f"Path={_entry_string(str(dest / 'bin'))}",
+        f"Icon={_entry_string(str(icon))}",
+        f"StartupWMClass={_entry_string(APP_DESKTOP_ID)}",
         "Terminal=false",
         "Categories=Game;",
         "",
