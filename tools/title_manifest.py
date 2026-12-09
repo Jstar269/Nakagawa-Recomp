@@ -1342,9 +1342,83 @@ def write_normalized(path: Path, value: Any) -> None:
         raise
 
 
+#: The Lite build places a zero-based flat image below the PSP scratchpad window.
+LITE_SCRATCH_BASE = 0x00010000
+LITE_SCRATCH_END = 0x00014000
+LITE_ZERO_BASE_LIMIT = 0x04000000
+LITE_USER_BASE = 0x08000000
+LITE_USER_END = 0x0C000000
+
+
+def render_lite_3ds_layout(manifest: dict[str, Any], image_size: int) -> str:
+    """Describe the SD launch and compact backing of one disc title's flat image.
+
+    The header names the disc, the image base and entry, the exact image size the
+    launcher must find on the SD card, and how many bytes of low guest memory the
+    compact layout backs for a zero-based image. Raises with a named code.
+    """
+    if "disc" not in manifest:
+        raise TitleManifestError("LITE_TITLE_DISC_REQUIRED: a 3DS title build needs the manifest's disc block")
+    if manifest["disc"].get("compatible_revisions"):
+        # The SD folder and the start check name one disc ID; a listed revision would
+        # build and then stop on the console with LITE_METADATA_UNREADABLE.
+        raise TitleManifestError(
+            "LITE_TITLE_REVISIONS_UNSUPPORTED: a 3DS title build accepts one disc ID; "
+            f"{manifest['disc']['id']} lists compatible revisions "
+            f"{', '.join(manifest['disc']['compatible_revisions'])}"
+        )
+    base = manifest["executable"]["base"]
+    entry = manifest.get("runtime_bindings", {}).get("fallback_entry", manifest["executable"]["entry"])
+    if base != 0 and not LITE_USER_BASE <= base < LITE_USER_END:
+        raise TitleManifestError(f"LITE_TITLE_IMAGE_BASE_UNSUPPORTED: base {base:#010x}")
+    limit = LITE_ZERO_BASE_LIMIT if base == 0 else LITE_USER_END - base
+    if not 4 <= image_size <= limit or not base <= entry <= base + image_size - 4 or entry & 3:
+        raise TitleManifestError(
+            f"LITE_TITLE_IMAGE_LAYOUT_INVALID: base {base:#010x} entry {entry:#010x} size {image_size}"
+        )
+    low_bytes = 0
+    if base == 0:
+        low_bytes = (image_size + 4095) & ~4095
+        # An image reaching the scratchpad window owns the whole window, so the
+        # scratchpad aliases stay inside the same backing.
+        if low_bytes > LITE_SCRATCH_BASE:
+            low_bytes = max(low_bytes, LITE_SCRATCH_END)
+    return "\n".join((
+        "/* Generated for one Lite title by tools/title_manifest.py --lite-3ds-layout. */",
+        f'#define SR_LITE_TITLE_DISC_ID "{manifest["disc"]["id"]}"',
+        f'#define SR_LITE_TITLE_BASE "{base:#010x}"',
+        f'#define SR_LITE_TITLE_ENTRY "{entry:#010x}"',
+        f"#define SR_LITE_TITLE_IMAGE_BYTES {image_size}",
+        f"#define SR_LITE_FLAT_IMAGE_BYTES {low_bytes}",
+        "",
+    ))
+
+
+def write_text_if_changed(path: Path, text: str) -> None:
+    """Replace ``path`` atomically, leaving an identical file's timestamp alone."""
+    try:
+        if path.read_text(encoding="ascii") == text:
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as stream:
+            stream.write(text)
+        os.replace(temp_path, path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, nargs="?")
+    parser.add_argument("--lite-3ds-layout", type=Path, metavar="IMAGE",
+                        help="write the Lite 3DS layout header for this flat image to --output")
+    parser.add_argument("--output", type=Path, help="header path for --lite-3ds-layout")
     parser.add_argument("--print-public-catalog", action="store_true",
                         help="emit a C99 identity catalog from included public manifests")
     parser.add_argument("--normalize-out", type=Path)
@@ -1359,7 +1433,8 @@ def main(argv: list[str] | None = None) -> int:
         import publication_policy
 
         if (args.manifest or args.normalize_out or args.print_normalized or
-                args.encode_loose_content_roots or args.resolved_data_root):
+                args.encode_loose_content_roots or args.resolved_data_root or
+                args.lite_3ds_layout is not None or args.output is not None):
             parser.error("--print-public-catalog cannot be combined with manifest options")
         try:
             rendered = public_native_title_catalog(Path(__file__).resolve().parent.parent)
@@ -1375,6 +1450,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--resolved-data-root requires --encode-loose-content-roots")
     try:
         normalized = validate_manifest(load_manifest(args.manifest, max_bytes=args.max_bytes))
+        if args.lite_3ds_layout is not None:
+            if (args.output is None or args.normalize_out or args.print_normalized or
+                    args.encode_loose_content_roots):
+                parser.error("--lite-3ds-layout needs --output and no other output option")
+            write_text_if_changed(
+                args.output, render_lite_3ds_layout(normalized, args.lite_3ds_layout.stat().st_size)
+            )
+            return 0
+        if args.output is not None:
+            parser.error("--output is only for --lite-3ds-layout")
         if args.encode_loose_content_roots:
             if args.normalize_out or args.print_normalized:
                 parser.error("--encode-loose-content-roots cannot be combined with normalization options")
