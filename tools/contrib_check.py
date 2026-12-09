@@ -633,7 +633,8 @@ def _changed_paths_query(*args: str) -> str:
         why = (result.stderr or "").strip() or "no diagnostic"
         raise SystemExit(f"contrib-check: cannot list the changed paths: git {args[0]} exited "
                          f"{result.returncode}: {why}")
-    return result.stdout
+    stdout: str = result.stdout
+    return stdout
 
 
 def source_set_changes(base: str) -> list[str]:
