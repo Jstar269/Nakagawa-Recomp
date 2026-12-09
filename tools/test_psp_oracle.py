@@ -22221,3 +22221,205 @@ class Record20261015Tests(unittest.TestCase):
         interp = (self.root / "src" / "rt" / "vfpu_interp.c").read_text(encoding="utf-8")
         self.assertIn("case 28: d[i] = sr_vfpu_exp2(-v[i]); break;", interp)
         self.assertNotIn("-sr_vfpu_exp2(v[i])", interp)
+
+
+#: Host stand-ins for the PSP calls of the ge-transfer-mirror section (probe_ge_sample.c).
+#: The display query, the enqueue's RAM-to-RAM copy and the VRAM block come from the scenario
+#: on the command line; every enqueue is logged.
+_GX_HOST_PROLOGUE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define PSP_GE_LIST_DONE 0
+#define PSP_DISPLAY_SETBUF_IMMEDIATE 1
+typedef struct { unsigned int stack[8]; } PspGeBreakParam;
+static volatile int s_gx_pending;
+static int g_fb_rc;
+static uint32_t g_fb_top;
+static uint32_t g_copy_words;
+static int g_enqueues;
+static uint32_t g_host_vram[0x00200000u / 4u];
+static void hle_step(const char *step) { (void)step; }
+static void hle_record(const char *id, const char *status, uint32_t result, const uint32_t *out,
+                       uint32_t count)
+{
+    printf("REC %s %s %08x", id, status, (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) {
+        printf(" %08x", (unsigned)out[i]);
+    }
+    printf("\n");
+}
+static int sceDisplayGetFrameBuf(void **top, int *width, int *format, int sync)
+{
+    (void)sync;
+    *top = g_fb_top ? (void *)&g_host_vram[0] : NULL;
+    *width = 512;
+    *format = 3;
+    return g_fb_rc;
+}
+static void sceKernelDcacheWritebackAll(void) {}
+static uint32_t sceKernelGetSystemTimeLow(void) { return 0u; }
+static int sceKernelDelayThread(uint32_t us) { (void)us; return 0; }
+static int sceGeListSync(int qid, int mode) { (void)qid; (void)mode; return 0; }
+static int sceGeDrawSync(int mode) { (void)mode; return PSP_GE_LIST_DONE; }
+static int sceGeBreak(int mode, PspGeBreakParam *param) { (void)mode; (void)param; return 0; }
+static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg);
+static volatile uint32_t *gx_uncached(uint32_t *p) { return p; }
+static volatile uint32_t *gx_vram(void) { return g_host_vram; }
+"""
+
+_GX_HOST_EPILOGUE = r"""
+static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg)
+{
+    (void)stall; (void)cbid; (void)arg;
+    const uint32_t *words = (const uint32_t *)list;
+    g_enqueues++;
+    printf("ENQ %08x\n", (unsigned)words[0]);
+    /* The RAM-to-RAM control: copy the first g_copy_words words, as a GE that copied only
+       that many would. Transfers that touch VRAM change nothing here. */
+    if ((words[0] & 0x00fffff0u) == (gx_ram_address(s_gx_ram) & 0x00fffff0u) &&
+        (words[2] & 0x00fffff0u) == (gx_ram_address(s_gx_ram2) & 0x00fffff0u)) {
+        for (uint32_t j = 0; j < g_copy_words && j < GX_CTL_W * GX_CTL_H; j++) {
+            s_gx_ram2[j] = s_gx_ram[j];
+        }
+    }
+    return g_enqueues;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        return 2;
+    }
+    g_fb_rc = (int)strtoul(argv[1], NULL, 0);
+    g_fb_top = (uint32_t)strtoul(argv[2], NULL, 0);
+    g_copy_words = (uint32_t)strtoul(argv[3], NULL, 0);
+    const int ok = hle_run();
+    printf("END ok=%d enqueues=%d\n", ok, g_enqueues);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+class GeTransferMirrorHostTests(unittest.TestCase):
+    """ge-transfer-mirror's own hle_run (#3578), compiled for the host with stand-ins.
+
+    The section of probe_ge_sample.c is compiled as written except its includes, the PSP
+    `sync`, and the two address helpers (gx_uncached, gx_vram) that map a buffer to the PSP's
+    uncached view; the stand-ins return host buffers. The display query and how many words the
+    RAM-to-RAM control copies are the scenario.
+    """
+
+    tmp: ClassVar[str]
+    exe: ClassVar[str]
+    ACTIVE_SCANOUT = 0x04000000
+    FAILED = 0x80000107
+    CELLS = ("ctl-dst-plain", "dst-cross-0420", "dst-in-0420", "dst-in-0460", "dst-cross-0440",
+             "ctl-src-plain", "src-cross-0420", "src-in-0420", "src-in-0460", "src-cross-0440")
+
+    @staticmethod
+    def _without_definition(code: str, name: str) -> str:
+        match = re.search(rf"^static[^\n;{{}}]*\b{name}\s*\([^;{{}}]*\)\s*\{{", code, re.MULTILINE)
+        if match is None:
+            raise AssertionError(f"probe_ge_sample.c has no definition of {name}")
+        brace = code.index("{", match.end() - 1)
+        return code[:match.start()] + code[_c_close(code, brace) + 1:]
+
+    @classmethod
+    def section(cls) -> str:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        text = (fixture / "probe_ge_sample.c").read_text(encoding="utf-8")
+        start = text.index("#if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR\n\n#include <pspdisplay.h>")
+        end = text.index("#endif /* GE_CASE_TRANSFER_MIRROR */", start)
+        code = _c_code(text[start:end])
+        code = "\n".join(line for line in code.splitlines() if not line.startswith("#if")
+                         and not line.startswith("#include"))
+        sync = '__asm__ volatile("sync" ::: "memory");'
+        if code.count(sync) != 2:
+            raise AssertionError("the section's PSP sync statements moved; update the host harness")
+        code = code.replace(sync, "")
+        for name in ("gx_uncached", "gx_vram"):
+            code = cls._without_definition(code, name)
+        return code
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="ge_transfer_mirror_host_")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        source = Path(cls.tmp) / "gx_host.c"
+        source.write_text(_GX_HOST_PROLOGUE + cls.section() + _GX_HOST_EPILOGUE, encoding="utf-8")
+        cls.exe = str(Path(cls.tmp) / "gx_host.exe")
+        result = subprocess.run(
+            [cast(str, _HOST_CC), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-o", cls.exe,
+             str(source)], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise AssertionError("the ge-transfer-mirror host harness did not compile:\n" + result.stderr)
+
+    def _run(self, fb_rc: int, fb_top: int, copy_words: int) -> SimpleNamespace:
+        result = subprocess.run([self.exe, hex(fb_rc), hex(fb_top), str(copy_words)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records: dict[str, tuple[str, int, list[int]]] = {}
+        for line in result.stdout.splitlines():
+            if line.startswith("REC "):
+                _, name, status, value, *words = line.split()
+                self.assertNotIn(name, records)
+                records[name] = (status, int(value, 16), [int(word, 16) for word in words])
+        end = result.stdout.splitlines()[-1].split()
+        self.assertEqual(end[0], "END")
+        self.assertEqual(list(records), ["ctl-enq-empty", "ctl-enq-ram", *self.CELLS, "gx-restore"])
+        return SimpleNamespace(records=records, ok=int(end[1][3:]), enqueues=int(end[2][9:]))
+
+    def test_game_context_with_the_known_answer_runs_every_cell(self) -> None:
+        run = self._run(0, 0, 256)
+        status, _value, words = run.records["ctl-enq-ram"]
+        self.assertEqual((status, words[7], words[8]), ("PASS", 256, 0))
+        self.assertEqual(run.enqueues, 2 + len(self.CELLS))
+        for cell in self.CELLS:
+            self.assertNotEqual(run.records[cell][0], "SKIP", cell)
+        self.assertEqual(run.records["gx-restore"][:2], ("PASS", 0))
+
+    def test_any_scanout_or_a_failed_query_refuses_before_the_ge(self) -> None:
+        # The #3343 rule the README and manifest describe: draw only when the query succeeds
+        # and reports no framebuffer. The active scanout at 0x04000000 is a refusal.
+        for rc, top, expected in ((0, self.ACTIVE_SCANOUT, None), (self.FAILED, 0, self.FAILED)):
+            with self.subTest(rc=hex(rc), top=hex(top)):
+                run = self._run(rc, top, 256)
+                self.assertEqual(run.enqueues, 0)
+                self.assertEqual(run.ok, 1)
+                values = {value for _status, value, _words in run.records.values()}
+                self.assertEqual({status for status, _value, _words in run.records.values()}, {"SKIP"})
+                self.assertEqual(len(values), 1)
+                self.assertNotEqual(values, {0})
+                if expected is not None:
+                    self.assertEqual(values, {expected})
+
+    def test_a_ram_control_short_of_256_words_stops_before_vram(self) -> None:
+        for copied in (0, 255):
+            with self.subTest(copied=copied):
+                run = self._run(0, 0, copied)
+                status, _value, words = run.records["ctl-enq-ram"]
+                self.assertEqual((status, words[7], words[8]), ("FAIL", copied, 256 - copied))
+                self.assertEqual(run.enqueues, 2)
+                self.assertEqual(run.ok, 0)
+                for cell in (*self.CELLS, "gx-restore"):
+                    self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A50100), cell)
+
+    def test_operator_instructions_state_the_guard_the_probe_runs(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "tests" / "fixtures" / "psp_oracle" / "README.md").read_text(encoding="utf-8")
+        row = next(line for line in readme.splitlines() if line.startswith("| `ge-transfer-mirror` |"))
+        manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
+        entry = next(item for item in manifest["tests"] if item["id"] == "PSP-GE-XFER-MIRROR-001")
+        makefile = (root / "tests" / "fixtures" / "psp_oracle" / "Makefile").read_text(encoding="utf-8")
+        note = makefile[:makefile.index("else ifeq ($(CASE),ge-transfer-mirror)\nCASE_ID = 201")]
+        note = note[note.rindex("# 201:"):]
+        for where, text in (("README", row), ("manifest risk", entry["risk"])):
+            with self.subTest(where=where):
+                flat = " ".join(text.split())
+                self.assertIn("no framebuffer scanned out", flat)
+                self.assertNotIn("scans out the", flat)
+        self.assertNotIn("all of VRAM", " ".join(note.split()))
+        self.assertIn("each cell's window", " ".join(note.split()))

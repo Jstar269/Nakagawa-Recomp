@@ -5616,7 +5616,9 @@ static int hle_run(void)
  *   texture registers 0xa0, 0xa8, 0xa1 and 0xa9 where the transfer registers belong, and each
  *   took a syscall exception in the enqueue of its first transfer list).
  *   ctl-enq-empty     a list of FINISH and END only
- *   ctl-enq-ram       a 64x4 transfer from one RAM buffer to another
+ *   ctl-enq-ram       a 64x4 transfer from one RAM buffer to another; its known answer is all
+ *                     256 words copied. Anything else is FAIL, and every later row is SKIP
+ *                     with GX_CTL_RAM_FAILED (0xa5a50100): no VRAM row runs.
  *
  *   Each transfer cell writes only the 256-byte VRAM granules that hold the CPU-view place or
  *   the linear place of one of its words, and the granule on each side of those ("the window").
@@ -5678,6 +5680,7 @@ static int hle_run(void)
 #define GX_CTL_W 64u
 #define GX_CTL_H 4u
 #define GX_SAVE_GRANULES 192u
+#define GX_CTL_RAM_FAILED 0xA5A50100u  /* ctl-enq-ram finished without its 256 copied words */
 
 struct gx_cell {
     const char *name;
@@ -5709,6 +5712,12 @@ static uint8_t s_gx_window[GX_GRANULES];
 static uint32_t s_gx_save[GX_SAVE_GRANULES * GX_GRANULE_WORDS];
 static uint32_t s_gx_sum[GX_GRANULES];
 static uint32_t s_gx_sum_start[GX_GRANULES];
+
+/* The uncached view of a RAM buffer of this PRX: the words the GE wrote, not the data cache's. */
+static volatile uint32_t *gx_uncached(uint32_t *p)
+{
+    return (volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)p | 0x40000000u);
+}
 
 static volatile uint32_t *gx_vram(void)
 {
@@ -5882,8 +5891,11 @@ static int gx_ctl_empty(void)
     return idle;
 }
 
-/* ctl-enq-ram: a 64x4 transfer from s_gx_ram to s_gx_ram2; no VRAM. */
-static int gx_ctl_ram(void)
+/* ctl-enq-ram: a 64x4 transfer from s_gx_ram to s_gx_ram2; no VRAM. Its known answer is all
+   GX_CTL_W * GX_CTL_H words copied: a list that goes idle with any other count is FAIL. Returns
+   0 for the known answer, GX_SENTINEL when the list did not finish, GX_CTL_RAM_FAILED when it
+   finished without the known answer; hle_run runs no VRAM row unless it is 0. */
+static uint32_t gx_ctl_ram(void)
 {
     uint32_t out[9];
     hle_step("ctl-enq-ram");
@@ -5895,8 +5907,7 @@ static int gx_ctl_ram(void)
     const uint32_t words = gx_transfer_list(gx_ram_address(s_gx_ram), GX_CTL_W,
                                             gx_ram_address(s_gx_ram2), GX_CTL_W, GX_CTL_W, GX_CTL_H);
     const int idle = gx_enqueue(words, out);
-    volatile uint32_t *ram2 =
-        (volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)s_gx_ram2 | 0x40000000u);
+    volatile uint32_t *ram2 = gx_uncached(s_gx_ram2);
     out[7] = 0u;
     out[8] = 0u;
     for (uint32_t j = 0; j < n; j++) {
@@ -5906,8 +5917,9 @@ static int gx_ctl_ram(void)
             out[8]++;
         }
     }
-    hle_record("ctl-enq-ram", gx_status(out, idle), out[0], out, 9);
-    return idle;
+    const int copied = out[7] == n;
+    hle_record("ctl-enq-ram", idle && !copied ? "FAIL" : gx_status(out, idle), out[0], out, 9);
+    return !idle ? GX_SENTINEL : copied ? 0u : GX_CTL_RAM_FAILED;
 }
 
 static uint32_t gx_granule_sum(volatile const uint32_t *vram, uint32_t g)
@@ -5923,7 +5935,7 @@ static uint32_t gx_granule_sum(volatile const uint32_t *vram, uint32_t g)
 static int gx_cell(uint32_t index, const struct gx_cell *c)
 {
     volatile uint32_t *vram = gx_vram();
-    volatile uint32_t *ram = (volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)s_gx_ram | 0x40000000u);
+    volatile uint32_t *ram = gx_uncached(s_gx_ram);
     const uint32_t n = c->w * c->h;
     uint32_t out[GX_OUT_WORDS];
     for (unsigned i = 0; i < GX_OUT_WORDS; i++) {
@@ -6064,7 +6076,14 @@ static int hle_run(void)
         hle_record("gx-restore", "SKIP", GX_SENTINEL, zero, 3);
         return 0;
     }
-    int going = gx_ctl_ram();
+    const uint32_t why = gx_ctl_ram();
+    if (why != 0u) {
+        /* The RAM control did not finish, or did not copy its 256 words: no VRAM row runs. */
+        gx_skip_from(0u, 0, why);
+        hle_record("gx-restore", "SKIP", why, zero, 3);
+        return 0;
+    }
+    int going = 1;
 
     hle_step("vram-checksum");
     volatile uint32_t *vram = gx_vram();
