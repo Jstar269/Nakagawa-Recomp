@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
+<!-- android:dataExtractionRules: nothing of the app leaves the device by Android's backup or
+     device-to-device transfer. allowBackup="false" already stops cloud backup, but on some
+     manufacturers' devices it does not stop a device-to-device transfer (developer.android.com,
+     Android 12 behavior changes, "Backup and restore"). The app's files hold the user's
+     disc copies, decrypted modules, packages and saves (AGENTS.md section 5). root covers
+     files/, databases/ and shared_prefs/; external is the package inbox. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

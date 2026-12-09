@@ -1,0 +1,22 @@
+Nakagawa Recomp is a static recompiler for PSP games. It translates a game's own code into C ahead of time and builds it into a native program for your device, instead of interpreting the game while it runs.
+
+You bring your own game. The app contains no game data, no firmware and no keys: you add a disc image you own, and everything made from it stays on your device.
+
+<b>On Android (Experimental)</b>
+<ul>
+<li>The app is the same launcher as the desktop player: your library, each game's page, settings and saves.</li>
+<li>A game's package is built on a PC with the project's tools and imported into the app; building on the phone itself is not available yet.</li>
+<li>Gamepads work through the system's ordinary input. On-screen touch controls are not built yet.</li>
+<li>Needs a 64-bit ARM device with Android 10 or later and Vulkan 1.1.</li>
+</ul>
+
+<b>Offline and private</b>
+<ul>
+<li>The app asks for no permissions and has no network access.</li>
+<li>Nothing is uploaded, and Android's backup and device transfer copy none of your games, packages or saves.</li>
+</ul>
+
+<b>Status</b>
+The Android app is Experimental: it has run in the Android emulator, and results on phones and handhelds are tracked in the project's issues. Which games work, and how well, is listed in the project's documentation.
+
+Nakagawa Recomp is free software under the GNU General Public License, version 3 or later. The project is not affiliated with the maker of the PSP.

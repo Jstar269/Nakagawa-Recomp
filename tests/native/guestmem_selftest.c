@@ -206,7 +206,7 @@ static void test_rect_bounds(void) {
  * independently of sr_vram_cpu_address(). */
 
 uint8_t *g_mem;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 volatile int g_sr_vram_read_pending;
 static int g_oor_calls;
 static uint8_t *g_committed;   /* one flag per physical VRAM byte */

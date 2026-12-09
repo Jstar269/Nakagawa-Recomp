@@ -618,7 +618,14 @@ extern void sr_oor(uint32_t a, uint32_t v, int store);   /* records out-of-range
 /* SR_HEAP_WATCH tracks allocator-owned free headers dynamically, so diagnostics survive
  * allocation-layout changes. The branch stays cold in normal runs; bulk native copy/clear
  * fast paths call sr_heap_note_bulk_write explicitly because they bypass MEM_W*. */
-extern int g_sr_heap_watch;
+extern int g_sr_heap_watch_storage;  /* read as g_sr_heap_watch */
+/* A store instrument's state (debug.h, #3978): read by a name that is not an lvalue and
+ * written only by its setter, which notes the heap watch's armed bit. */
+#define g_sr_heap_watch ((int)g_sr_heap_watch_storage)
+static inline void sr_set_heap_watch(int value) {
+    g_sr_heap_watch_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, value != 0);
+}
 extern int g_sr_metadata_watch;
 extern int g_hle_depth;
 extern CpuState *s_cpu;
@@ -1079,10 +1086,9 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
  * instrumentation armed is a plain host access, small enough to inline; everything else
  * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
 static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
+/* No store instrument armed: one load of their armed word (debug.h, #3978). */
 static inline int sr_store_plain(void) {
-    return !(g_sr_store_context_pc | (uint32_t)g_sr_last_writer_enabled |
-             (uint32_t)g_sr_mem_watch_count | (uint32_t)g_sr_heap_watch |
-             (uint32_t)SR_WATCH_ACTIVE());
+    return sr_store_armed() == 0u;
 }
 static inline uint8_t sr_r8(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);
@@ -1530,6 +1536,15 @@ uint32_t sr_register_count(void);  /* number of sr_register() calls performed so
  * in src/rt/stale_code.h (SR_STALE_DETECT, checked at cache-invalidate time,
  * never on this path), so enabling detection cannot slow dispatch itself. */
 RecompFn sr_lookup(uint32_t addr);
+/* The generation of the tables sr_lookup reads (#3986). Every change that can take away or
+ * replace a body it found calls sr_code_tables_changed, which advances it, so a body cached
+ * under an older generation is never returned again: a registration (sr_register, which may
+ * replace a body), a span reset (sr_exec_span_reset), and a runtime-placed module bound,
+ * unbound or reset (its binding takes its range from every static body). Registering a span
+ * only adds ownership, and sr_lookup caches only bodies it found, so it advances nothing.
+ * Defined in guest_interp.c. */
+extern atomic_int_least32_t sr_code_generation;
+void sr_code_tables_changed(void);
 
 /* Guest function names from tools/codegen.py --symbol-map (names and addresses only). The
  * generated sr_register_all() hands over one table sorted by address; size 0 means only the
@@ -2787,7 +2802,24 @@ static inline void sr_host_stack_window_clear(void) {
     sr_host_stack_window.span = 0;
 }
 extern atomic_int_least32_t sr_timeslice;
+extern atomic_int_least32_t sr_preempt_due;  /* the preemption timer's edge; see below */
 void sr_yield(CpuState *s);
+#ifndef __cplusplus
+/* One yield point's count of the slice; nonzero when the point must enter sr_yield (#3983).
+ *
+ * Only the runtime thread runs guest code, so only it counts: a relaxed load and store do it
+ * with plain instructions, where a locked read-modify-write cost a lock prefix on x86-64, a
+ * helper call per yield point on arm64 (outline atomics) and a retry loop without LSE. The
+ * count reaches zero at exactly the yield point it did then. The one writer from another
+ * thread, the preemption timer (sched_preempt_timer_check), stores 1 to end the slice and
+ * raises sr_preempt_due with it; a racing count can overwrite the 1 but not the flag, which
+ * sr_yield lowers on entry, so the timer's edge still reaches the next yield point. */
+static inline int sr_slice_tick(void) {
+    const int32_t left = (int32_t)atomic_load_explicit(&sr_timeslice, memory_order_relaxed) - 1;
+    atomic_store_explicit(&sr_timeslice, left, memory_order_relaxed);
+    return left <= 0 || atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) != 0;
+}
+#endif
 /* Returns 1 if the host wall-clock has crossed the vblank quantum since the last vblank
  * delivery. Defined in sched.c; safe to call from anywhere reactive. Used by SR_YIELD to
  * force a premature slice expiry when the recomp-emitted yield cadence is too sparse to
@@ -2846,7 +2878,7 @@ uint64_t sr_profile_test_lookup_drops(void);
  * the entered body's own entry SR_YIELD counts the block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (target_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_yield(s); \
@@ -2859,7 +2891,7 @@ uint64_t sr_profile_test_lookup_drops(void);
         sr_profile_block(target_pc); \
     } \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (target_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_yield(s); \
@@ -2874,7 +2906,7 @@ uint64_t sr_profile_test_lookup_drops(void);
         sr_profile_block(site_pc); \
     } \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (site_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_resume_park((s), (body), (resume_pc), (kind), (sp_entry)); \
@@ -3268,6 +3300,9 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
  * arena's free-range table is sized from it. */
 #define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
+/* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
+int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
+                                            uint32_t *base_out);
 void     sched_partition_release_high(uint32_t base, uint32_t size);
 /* Whether an address inside the thread-stack arena is free there; *end_out bounds the answer. */
 int      sched_stack_arena_free_at(uint32_t addr, uint32_t *end_out);

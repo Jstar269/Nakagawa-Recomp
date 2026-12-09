@@ -76,6 +76,21 @@ static bool player_app_font_root(char *out, size_t out_size) {
     return nk_platform_get_app_data_dir(out, out_size);
 }
 
+/* The root whose font folder the font status reads the project fonts from: the one a launch from
+ * `data_root` names as SR_FONTDIR (nk_launch_project_font_root), so the status and the runtime
+ * name the same fonts. On Android that is the app's bundled <files>/font (#4012). `data_root`
+ * itself when neither holds a font folder; the status then names those fonts missing. */
+static void player_project_font_root(const char *data_root, char *out, size_t out_size) {
+    char bundled_root[NK_MAX_PATH];
+    if (!out || out_size == 0) return;
+    if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+        bundled_root[0] = '\0';
+    }
+    if (!nk_launch_project_font_root(data_root, bundled_root, out, out_size)) {
+        snprintf(out, out_size, "%s", data_root ? data_root : "");
+    }
+}
+
 bool player_game_is_showcase(const GameRecord *game) {
     return game && strncmp(game->title_id, "showcase-", 9) == 0;
 }
@@ -2301,12 +2316,18 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* The play modes (#2055): "enhanced" and "title_play". Without "enhanced" the library
        keeps the fresh defaults, the development builds' "ace", "ace_titles" and
        "enhancement_60hz_discs" are mapped, and "title_play" is read after them, so its choice
-       for a title wins. Nothing but a title's Ace turns its 60 FPS game logic on: the global
-       "experimental_60hz" switch of earlier builds is not read. */
+       for a title wins. A present but malformed "enhanced" keeps the fresh defaults and still
+       honours "title_play", but suppresses the legacy mapping: contract 10.9 migrates only a
+       file with no "enhanced" member (#3666). Nothing but a title's Ace turns its 60 FPS game
+       logic on: the global "experimental_60hz" switch of earlier builds is not read. */
     {
         NkJsonNode *enhanced = nk_json_obj_get(root, "enhanced");
-        if (enhanced && nk_json_is_object(enhanced)) {
-            play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
+        if (enhanced) {
+            if (nk_json_is_object(enhanced)) {
+                play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
+            } else {
+                play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
+            }
         } else {
             play_settings_read_legacy(&app->settings, root);
             play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
@@ -6120,6 +6141,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"SAVES_PICKER_FAILED", "Picker not shown"},
     {"SAVES_RESTORE_FAILED", "Not restored"},
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
+    {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
@@ -8703,7 +8725,8 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
 static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
-                                                bool show_build_view) {
+                                                bool show_build_view,
+                                                const char *android_apk) {
     if (!app) return false;
     if (app->build_session.is_building) {
         player_app_set_error(
@@ -8713,7 +8736,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     if (game_index < 0 || game_index >= app->game_count) return false;
-    if (player_app_title_60hz_blocked(app, game_index)) {
+    /* A build for Android is the stock package, so the entry's enhancement has no say. */
+    if (!android_apk && player_app_title_60hz_blocked(app, game_index)) {
         player_app_set_error(
             app, "ENHANCEMENT_UNAVAILABLE", "60 FPS enhancement unavailable",
             "60 FPS game logic is on for this game, but its enhancement package is missing "
@@ -8743,6 +8767,12 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     /* This card's own image: another one can have the same disc ID. */
     snprintf(app->build_session.iso_path, sizeof(app->build_session.iso_path), "%s",
              game->iso_path);
+    if (android_apk) {
+        app->build_session.enhancement_package_id[0] = '\0';
+        app->build_session.enhancement_hook_only = false;
+        snprintf(app->build_session.android_apk_path,
+                 sizeof(app->build_session.android_apk_path), "%s", android_apk);
+    }
 
     char cli_path[NK_MAX_PATH];
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
@@ -8839,6 +8869,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
+        app->android_export.resume_after_tools = android_apk != NULL;
         app->prerequisites.items = list;
         app->prerequisites.item_count = (int)list.count;
         app->prerequisites.total_bytes = list.total_bytes;
@@ -8901,7 +8932,168 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 }
 
 bool player_app_start_package_build(PlayerApp *app, int game_index) {
-    return player_app_start_package_build_view(app, game_index, true);
+    return player_app_start_package_build_view(app, game_index, true, NULL);
+}
+
+bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
+                                         NkHostKind host) {
+    char value[PLAYER_LAUNCH_TITLE_VALUE_MAX];
+    return app && host != NK_HOST_ANDROID &&
+           player_app_launch_title_value(app, game_index, value, sizeof(value));
+}
+
+bool player_app_can_build_for_android(const PlayerApp *app, int game_index) {
+    return player_app_can_build_for_android_on(app, game_index, nk_platform_host_kind());
+}
+
+/* Whether android_export is games[game_index]'s: its disc ID and its image, so another
+   image with the same disc ID is not taken for it. */
+static bool player_android_export_is_for(const PlayerApp *app, int game_index) {
+    const PlayerAndroidExport *export_state = &app->android_export;
+    return game_index >= 0 && game_index < app->game_count && export_state->disc_id[0] &&
+           player_app_find_built_game(app, export_state->disc_id, export_state->iso_path) ==
+               game_index;
+}
+
+PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
+                                                             int game_index) {
+    if (!app || !player_android_export_is_for(app, game_index)) {
+        return PLAYER_ANDROID_EXPORT_IDLE;
+    }
+    if (app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING) {
+        /* A build the player no longer runs (stopped and not yet recorded) builds nothing. */
+        return player_app_build_session_is_android_export(app) && app->build_session.is_building
+            ? PLAYER_ANDROID_EXPORT_BUILDING : PLAYER_ANDROID_EXPORT_IDLE;
+    }
+    return app->android_export.state;
+}
+
+bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index) {
+    return app && game_index >= 0 && game_index < app->game_count &&
+           app->android_export.state == PLAYER_ANDROID_EXPORT_READY &&
+           strcmp(app->android_export.disc_id, app->games[game_index].disc_id) == 0 &&
+           !player_android_export_is_for(app, game_index);
+}
+
+bool player_app_android_export_blocked(const PlayerApp *app, int game_index) {
+    return app && app->build_session.is_building &&
+           player_app_android_export_state_for(app, game_index) != PLAYER_ANDROID_EXPORT_BUILDING;
+}
+
+void player_app_android_export_leave_ndk(PlayerApp *app) {
+    if (app && app->android_export.state == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
+        app->android_export.state = PLAYER_ANDROID_EXPORT_IDLE;
+    }
+}
+
+bool player_app_start_android_export(PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        !app->android_export.apk_path[0] || app->build_session.is_building ||
+        !player_app_can_build_for_android(app, game_index)) {
+        return false;
+    }
+    PlayerAndroidExport *export_state = &app->android_export;
+    const GameRecord *game = &app->games[game_index];
+    snprintf(export_state->disc_id, sizeof(export_state->disc_id), "%s", game->disc_id);
+    snprintf(export_state->iso_path, sizeof(export_state->iso_path), "%s", game->iso_path);
+    export_state->state = PLAYER_ANDROID_EXPORT_IDLE;
+    export_state->folder[0] = '\0';
+    export_state->failure_code[0] = '\0';
+    export_state->failure_message[0] = '\0';
+    export_state->log_file_path[0] = '\0';
+    export_state->resume_after_tools = false;
+    /* The dialog shows the build, so the build card does not open. */
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path) ||
+        !app->build_session.is_building) {
+        return false;
+    }
+    export_state->state = PLAYER_ANDROID_EXPORT_BUILDING;
+    export_state->session_generation = app->build_session.session_generation;
+    snprintf(export_state->log_file_path, sizeof(export_state->log_file_path), "%s",
+             app->build_session.log_file_path);
+    return true;
+}
+
+bool player_app_build_session_is_android_export(const PlayerApp *app) {
+    return app && app->build_session.android_apk_path[0] != '\0' &&
+           !player_app_build_session_is_prerequisite_fetch(app);
+}
+
+/* The codes nk_cli.py starts a build for Android's refusal with (tools/nk_cli.py). */
+static const char *const k_android_export_codes[] = {
+    "ANDROID_NDK_MISSING", "ANDROID_NDK_UNUSABLE", "ANDROID_APK_REQUIRED",
+    "ANDROID_APK_UNUSABLE", "ANDROID_APK_UNREADABLE", "ANDROID_SDL3_HEADERS_MISSING",
+    "ANDROID_EXPORT_STOCK_ONLY"
+};
+
+const char *player_android_export_code(const char *message, const char **rest) {
+    if (rest) *rest = message ? message : "";
+    if (!message) return NULL;
+    for (size_t i = 0; i < sizeof(k_android_export_codes) / sizeof(k_android_export_codes[0]);
+         ++i) {
+        size_t length = strlen(k_android_export_codes[i]);
+        if (strncmp(message, k_android_export_codes[i], length) == 0 && message[length] == ':') {
+            const char *after = message + length + 1u;
+            while (*after == ' ') after++;
+            if (rest) *rest = after;
+            return k_android_export_codes[i];
+        }
+    }
+    return NULL;
+}
+
+bool player_app_apply_android_export_outcome(PlayerApp *app) {
+    if (!player_app_build_session_is_android_export(app)) return false;
+    const PackageBuildSession *session = &app->build_session;
+    if (session->is_building ||
+        !(session->is_complete || session->is_failed || session->is_cancelled) ||
+        session->session_generation == 0 ||
+        session->session_generation == app->build_outcome_handled_generation) {
+        return false;
+    }
+    app->build_outcome_handled_generation = session->session_generation;
+    PlayerAndroidExport *export_state = &app->android_export;
+    snprintf(export_state->disc_id, sizeof(export_state->disc_id), "%s", session->disc_id);
+    snprintf(export_state->iso_path, sizeof(export_state->iso_path), "%s", session->iso_path);
+    export_state->session_generation = session->session_generation;
+    snprintf(export_state->log_file_path, sizeof(export_state->log_file_path), "%s",
+             session->log_file_path);
+    export_state->folder[0] = '\0';
+    export_state->failure_code[0] = '\0';
+    export_state->failure_message[0] = '\0';
+    if (session->is_complete && !session->is_failed && !session->is_cancelled) {
+        char root[NK_MAX_PATH];
+        const char separator = nk_platform_path_separator();
+        int written = -1;
+        if (player_app_data_root(app, root, sizeof(root))) {
+            written = snprintf(export_state->folder, sizeof(export_state->folder),
+                               "%s%cexports%candroid%c%s", root, separator, separator,
+                               separator, session->disc_id);
+        }
+        if (written < 0 || (size_t)written >= sizeof(export_state->folder)) {
+            export_state->folder[0] = '\0';
+        }
+        export_state->state = PLAYER_ANDROID_EXPORT_READY;
+        player_dev_log_add(app, "build", "%s: Android package written to %s", session->disc_id,
+                           export_state->folder[0] ? export_state->folder : "the exports folder");
+        return true;
+    }
+    if (session->is_cancelled) {
+        export_state->state = PLAYER_ANDROID_EXPORT_IDLE;
+        return true;
+    }
+    const char *rest = NULL;
+    const char *code = player_android_export_code(session->failure_boundary, &rest);
+    snprintf(export_state->failure_code, sizeof(export_state->failure_code), "%s",
+             code ? code : "");
+    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%s",
+             rest && rest[0] ? rest : "The build for Android stopped.");
+    export_state->state = code && (strcmp(code, "ANDROID_NDK_MISSING") == 0 ||
+                                   strcmp(code, "ANDROID_NDK_UNUSABLE") == 0)
+        ? PLAYER_ANDROID_EXPORT_NDK_MISSING : PLAYER_ANDROID_EXPORT_FAILED;
+    player_dev_log_add(app, "build", "%s: the build for Android stopped: %s", session->disc_id,
+                       session->failure_boundary[0] ? session->failure_boundary : "no message");
+    return true;
 }
 
 bool player_app_rebuild_package(PlayerApp *app, int game_index) {
@@ -9073,6 +9265,16 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
         player_app_set_error(app, "PREREQUISITE_TITLE_GONE", "Game not in the library",
                              message, "Back to library", VIEW_LIBRARY);
         return false;
+    }
+    /* The download was for a build for Android: that build starts, not the PC's. */
+    if (app->android_export.resume_after_tools) {
+        app->android_export.resume_after_tools = false;
+        /* Back to the Build for Android dialog, which shows the build; a refusal has
+           already opened its card. */
+        if (app->active_view == VIEW_PREREQ_PROGRESS || app->active_view == VIEW_PREREQ_CONSENT) {
+            app->active_view = VIEW_LIBRARY;
+        }
+        return player_app_start_android_export(app, game_index);
     }
     /* On a refusal the state helper has already opened the actionable card. */
     return player_app_start_package_build(app, game_index);
@@ -12014,6 +12216,8 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
     if (!app) return false;
     const PackageBuildSession *session = &app->build_session;
     if (!session->is_failed && !session->is_cancelled) return false;
+    /* A build for Android reports in its own dialog (player_app_apply_android_export_outcome). */
+    if (player_app_build_session_is_android_export(app)) return false;
     if (session->session_generation == 0 ||
         session->session_generation == app->build_outcome_handled_generation) {
         return false;
@@ -14578,17 +14782,20 @@ void player_app_refresh_font_status(PlayerApp *app) {
     NkFontSlotState states[NK_FONT_SLOT_COUNT];
     NkFontLatinIndexState latin_states[NK_FONT_LATIN_INDEX_COUNT];
     char root[NK_MAX_PATH];
+    char data_root[NK_MAX_PATH];
     char project_root[NK_MAX_PATH];
     char project_font_dir[NK_MAX_PATH * 2];
     if (!app) return;
     /* The user's imports come from the per-user font root, the same root the import, the removal
        and the preflight use; empty when none resolves, and the nk_font calls then report that the
-       cache location is unavailable. The project fonts come from the runtime root, as the
-       preflight reads them, so the two surfaces name the same font. */
+       cache location is unavailable. The project fonts come from the folder a launch names as
+       SR_FONTDIR, as the preflight reads them, so the two surfaces and the runtime name the same
+       font. */
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
-    if (!player_app_data_root(app, project_root, sizeof(project_root))) {
-        snprintf(project_root, sizeof(project_root), "%s", ".");
+    if (!player_app_data_root(app, data_root, sizeof(data_root))) {
+        snprintf(data_root, sizeof(data_root), "%s", ".");
     }
+    player_project_font_root(data_root, project_root, sizeof(project_root));
     nk_font_slot_states(root, project_root, states);
     snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", project_root,
              nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
@@ -14845,7 +15052,8 @@ static void player_build_compatibility_preflight_for_game(
         return;
     }
     /* The Fonts step reads the user's imports from the per-user font root; the project fonts
-     * stay under the runtime root, which is the second argument of the nk_font calls below. */
+     * come from the folder the launch names as SR_FONTDIR: under the runtime root, else the
+     * app's bundled files (player_project_font_root). */
     char font_root[NK_MAX_PATH];
     if (!player_app_font_root(font_root, sizeof(font_root))) font_root[0] = '\0';
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
@@ -15114,10 +15322,13 @@ static void player_build_compatibility_preflight_for_game(
         NkFontSlotState states[NK_FONT_SLOT_COUNT];
         NkFontLatinIndexState latin_states[NK_FONT_LATIN_INDEX_COUNT];
         char summary[2048] = "";
+        char project_root[NK_MAX_PATH];
         char project_font_dir[NK_MAX_PATH * 2];
         bool every_slot;
-        nk_font_slot_states(font_root, runtime_root, states);
-        snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", runtime_root,
+        /* The project fonts the launch will name as SR_FONTDIR (#4012). */
+        player_project_font_root(runtime_root, project_root, sizeof(project_root));
+        nk_font_slot_states(font_root, project_root, states);
+        snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", project_root,
                  nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
         nk_font_latin_index_states(font_root, project_font_dir, latin_states);
         every_slot = states[NK_FONT_SLOT_JAPANESE].source != NK_FONT_SOURCE_NONE &&
@@ -16509,7 +16720,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
-        if (!player_app_start_package_build_view(app, index, false)) {
+        if (!player_app_start_package_build_view(app, index, false, NULL)) {
             entry->state = PLAYER_REBUILD_PENDING;
             queue->paused = true;
             (void)player_app_rebuild_queue_save(app);

@@ -347,6 +347,16 @@ int main(void) {
         assert(PLAN_IS(p, 480, 132, 2880, 816, 1, 1));
 #undef PLAN_IS
     }
+    /* Fullscreen (#4001): Settings > Fullscreen chooses on a desktop; Android is always
+     * fullscreen, which SDL turns into immersive mode there. */
+    assert(!sdl3vk_wants_fullscreen(NULL, 0));
+    assert(!sdl3vk_wants_fullscreen("", 0));
+    assert(!sdl3vk_wants_fullscreen("0", 0));
+    assert(sdl3vk_wants_fullscreen("1", 0));
+    assert(sdl3vk_wants_fullscreen(NULL, 1));
+    assert(sdl3vk_wants_fullscreen("", 1));
+    assert(sdl3vk_wants_fullscreen("0", 1));
+    assert(sdl3vk_wants_fullscreen("1", 1));
     assert(sr_parse_render_scale(NULL, NULL, 4) == 1);
     assert(sr_parse_render_scale(NULL, "1", 4) == 1);
     assert(sr_parse_render_scale(NULL, "3", 4) == 3);

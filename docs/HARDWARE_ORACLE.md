@@ -1611,6 +1611,57 @@ One console is one data point; see §11. Nothing here closes issue #70
     word of `0x3c`, the attribute (0, then `0x4000`), index 0 then 1, block size `0x100`, 4 blocks, 3 free and 0
     waiting threads, and leaves the word after its 60 bytes untouched. Every free and delete returns 0, and the
     total and the largest free size end where they began.
+- **PSP-3000 single-case run of `partition-place` (2026-12-08)**: one PSP-3000, system software 6.61, through
+  PSPLink, XMB context, one launch on boot 303. `partition-place` (case 200,
+  `tests/fixtures/psp_oracle/probe_kernel_semantics.c`) at `d40719a76`: 20 records (19 rows and the done record),
+  all PASS, and the console's exception print was clean. #3908: where `sceKernelAllocPartitionMemory` places each
+  block type in the user partition (2), and what the aligned types do with their alignment. The raw host0 log
+  stays in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-08) |
+  | --- | --- | --- | --- |
+  | `PSP-KERNEL-PARTITION-001` | the 19 rows of the table below and `partition-place-done` (boot 303) | any other partition, context or memory state; which block a PSP picks when free ranges are fragmented other than as below | MEASURED: 20 records, all PASS |
+
+  PSP-3000 6.61 measurement (partition 2), by row in stream order:
+
+  | Row | Cell | PSP result |
+  | --- | --- | --- |
+  | `pp-free-start` | free sizes before any block | `sceKernelMaxFreeMemSize` `0x1632300`, `sceKernelTotalFreeMemSize` `0x16bd900` |
+  | `pp-low-pair` | Low, two `0x100` blocks | `0x0a0ef000`, then `0x0a0ef100` (bottom-up, packed) |
+  | `pp-high-pair` | High, two `0x100` blocks | `0x0b7eed00`, then `0x0b7eec00` (top-down, packed); the free top is `0x0b7eee00` |
+  | `pp-high-sizes` | High `0x101`, then High `0x1`, with the pair held | `0x0b7eea00` (a `0x200` slot), then `0x0b7ee900` |
+  | `pp-high-sizes` | alone after every free: High `0x1000`, then High `0x10` | `0x0b7ede00`, then `0x0b7eed00` |
+  | `pp-high-addr-arg` | High and Low `0x100` with a fifth argument of `0x1000` | each at the address it has without it: the argument is ignored |
+  | `pp-low-aligned-10`, `pp-low-aligned-40`, `pp-low-aligned-100`, `pp-low-aligned-1000` | LowAligned `0x1000` (lowest free address `0x0a0ef000`) | `0x0a0ef000` (that address is already 4 KiB aligned, so these rows do not discriminate) |
+  | `pp-low-aligned-10000` | LowAligned `0x1000`, alignment `0x10000` | `0x0a0f0000`: the lowest free address rounded up |
+  | `pp-high-aligned-10`, `pp-high-aligned-40`, `pp-high-aligned-100` | HighAligned `0x1000` and `0x1100` (free top `0x0b7eee00`) | `0x0b7ede00` and `0x0b7edd00` |
+  | `pp-high-aligned-1000` | HighAligned, alignment `0x1000` | `0x0b7ed000` for both sizes |
+  | `pp-high-aligned-10000` | HighAligned, alignment `0x10000` | `0x0b7e0000`: (top - size) rounded down to the alignment |
+  | `pp-low-aligned-gap` | Low `0x100` while a LowAligned `0x10000` block at `0x0a0f0000` is held | `0x0a0ef000`: the gap below it is used |
+  | `pp-high-aligned-gap` | High `0x100` while a HighAligned block at `0x0b7e0000` is held | `0x0b7eed00` |
+  | `pp-align-invalid` | LowAligned and HighAligned, alignment `0`, `3` or `0x60` | `0x800200e4` (both types) |
+  | `pp-align-invalid` | LowAligned and HighAligned, alignment `0x1000000` | accepted |
+  | `pp-free-end` | free sizes after every free | the same as `pp-free-start` |
+  | `partition-place-done` | the done record | PASS |
+
+  The rule for High: the address is the end of the highest free range that holds the block minus the size
+  rounded up to 256 bytes.
+
+  The runtime (`src/rt/hle_kernel_memory.c`, `h_AllocPartitionMemory`) placed High blocks bottom-up and ignored
+  the alignment of types 3 and 4, accepting any; it now follows the rules above, and
+  `tests/native/hle_thread_selftest.c` (`test_psp_measured_partition_place_20261208`) replays them relative to its
+  own partition's top and lowest free address.
+
+  Three rules the runtime follows are inferred, not measured, and this run is no evidence for them:
+  - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
+    lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
+  - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
+    block, and HighAligned takes the highest free range that holds the aligned block, passing over one that
+    holds it only unaligned. The run had one free range. Where the block lies inside the range it takes is
+    the measured rule above.
+  - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
+
+  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4288,6 +4339,7 @@ not expected PSP values.
 | `io-seek-eof` | `PSP-IO-EOF-001` | `MEASURED` (2026-11-02, `f484ef58`, boot 100; single launch, not in the campaign queue) | #1380: Memory Stick opens of a missing file without `PSP_O_CREAT`, seeks before the start from each whence and through `sceIoLseek32`, a write after a seek past the end (sizes, position, tail) and a read past the end, in a probe-owned directory; the gap bytes stay private |
 | `io-umd-eof` | `PSP-IO-EOF-002` | `MEASURED` (2026-11-04, `999f3ce3`, boot 116; single launch, not in the campaign queue) | #1380: read-only, a game disc in the drive: seeks past the end and before the start of two `disc0:` files and of the raw device `umd0:` through `sceIoLseek` and `sceIoLseek32`, each with the position after it, reads across and at the end (count, bytes changed, position), and the UMD state before and after; sizes, the last sector's number and the bytes read stay private |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | `MEASURED` (2026-11-17 UTC, PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible; built as case 141; single launch, not in the campaign queue) | #2640: cells the runtime stops at by name or answers from an emulator, with no device, dialog, GE or radio call and no handler installed: `sceRtcCheckValid` for a day of 0 or past the month's length; `sceRtcGetDayOfWeek` for a month of 0 or 13 to 24, a year of 0 or 10000 and a day past 1000000; `sceRtcGetTime_t` before 1970, past 32 bits and with one field out of range; `sceRtcTickAddYears` from a tick past year 9999; `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes; and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, each address recorded only as a difference from a block the probe allocated; the first TLS row records whether the free memory was one run ([how to read the TLS rows](#reading-the-safe-scalar-tls-rows)). 49 records. See the [2026-11-17 `safe-scalar` bullet](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |
