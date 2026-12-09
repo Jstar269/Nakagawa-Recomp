@@ -1330,6 +1330,17 @@ jobs:
             echo "SDL3_TTF_STAGED_LIBRARY_MISMATCH: dist/bin/libSDL3_ttf.so.0 must be the SDL3_ttf this job built" >&2
             exit 1
           fi
+          # SDL3's public headers, from the SDL3 this job built. Ubuntu 24.04 packages no SDL3,
+          # so a package build there can compile only against headers the bundle carries; they
+          # are under the licence the staged SDL3 notice already states.
+          mkdir -p dist/bin/include
+          cp -r /usr/local/include/SDL3 dist/bin/include/SDL3
+          test -s dist/bin/include/SDL3/SDL.h
+          test -s dist/bin/include/SDL3/SDL_vulkan.h
+          if [ -n "$(find dist/bin/include ! -type f ! -type d -print -quit)" ]; then
+            echo "SDL3_STAGED_HEADER_NOT_A_FILE: dist/bin/include must hold regular files only" >&2
+            exit 1
+          fi
           test -s dist/bin/assets/fonts/ui/manifest.json
           cp "$NAKAGAWA_TOOLCHAIN_JSON" dist/toolchain.json
           test -x dist/bin/nakagawa_player

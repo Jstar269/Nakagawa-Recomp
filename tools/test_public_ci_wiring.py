@@ -4805,6 +4805,10 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         self.assertLess(stage.index(verify), stage.index(backends))
         self.assertIn("SDL3_STAGED_LIBRARY_MISMATCH", stage)
         self.assertIn("SDL3_TTF_STAGED_LIBRARY_MISMATCH", stage)
+        # The headers a package build compiles against come from the same SDL3 build as the library.
+        self.assertIn("cp -r /usr/local/include/SDL3 dist/bin/include/SDL3", stage)
+        self.assertIn("test -s dist/bin/include/SDL3/SDL.h", stage)
+        self.assertIn("SDL3_STAGED_HEADER_NOT_A_FILE", stage)
 
     def test_linux_start_check_has_no_signing_permission_and_refuses_a_system_sdl3(self) -> None:
         job = self.blocks["candidate_linux_start"]
