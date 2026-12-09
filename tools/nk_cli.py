@@ -2038,6 +2038,179 @@ def _sdl3_include_has_headers(folder: Path) -> bool:
     return (folder / "SDL3" / "SDL_version.h").is_file()
 
 
+def _linux_host() -> bool:
+    """True when the build runs on Linux for this PC (a test seam)."""
+    return sys.platform.startswith("linux")
+
+
+def _linux_sdl3_gap() -> str | None:
+    """Why SDL3's development files cannot be used here, or None when they can."""
+    import nk_doctor_checks
+    try:
+        nk_doctor_checks.discover_sdl3_provider()
+    except nk_doctor_checks.Sdl3ProviderError as exc:
+        return str(exc)
+    return None
+
+
+def _linux_vulkan_gaps(environ: Mapping[str, str]) -> tuple[bool, bool]:
+    """(header found, link library found), asked of the compiler the build will run.
+
+    The Makefile compiles with `#include <vulkan/vulkan.h>` and links `-lvulkan`, with the
+    folders of VULKAN_SDK when that is set. With no compiler there is nothing to ask and both
+    are reported found: the player names a missing compiler first.
+    """
+    compiler = shutil.which(environ.get("CC") or "gcc", path=environ.get("PATH"))
+    if compiler is None:
+        return True, True
+    sdk = (environ.get("VULKAN_SDK") or "").strip()
+    include = [f"-I{sdk}/include"] if sdk else []
+    library = [f"-L{sdk}/lib"] if sdk else []
+    try:
+        header = subprocess.run(
+            [compiler, "-E", "-x", "c", *include, "-"], input="#include <vulkan/vulkan.h>\n",
+            capture_output=True, text=True, check=False, timeout=30,
+        ).returncode == 0
+        found = subprocess.run(
+            [compiler, *library, "-print-file-name=libvulkan.so"],
+            capture_output=True, text=True, check=False, timeout=30,
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return True, True
+    # The compiler prints the bare name back when no search folder holds the file.
+    return header, os.path.isabs(found) and Path(found).is_file()
+
+
+# The SDL3 an unpacked Linux release carries beside its player (#4053): bin/libSDL3.so.0 and
+# its public headers under bin/include/SDL3. Ubuntu 24.04 packages no SDL3, so there a game
+# is compiled against these headers, linked with this library, and given its own copy of it,
+# as a Windows package is given SDL3.dll.
+LINUX_SDL3_SONAME = "libSDL3.so.0"
+LINUX_BUNDLED_SDL3_ENV = "NK_LINUX_BUNDLED_SDL3"
+LINUX_SDL3_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _linux_install_bin() -> Path:
+    """bin/ of the install this source tree belongs to (<install>/source/tools/nk_cli.py)."""
+    return ROOT.parent / "bin"
+
+
+def _linux_sdl3_sdk(install_bin: Path, user_root: Path) -> Path:
+    """A folder SDL3_DIR can name, made from the install's library and headers.
+
+    The linker wants the library under its development name libSDL3.so, and the install
+    holds it under its soname only (and is not this build's to write into), so the two are
+    copied to <user data>/cache/linux-sdl3. The folder is named by a digest of what it holds
+    and marked complete last, so a stopped copy is made again and a new release gets its own.
+    """
+    library = install_bin / LINUX_SDL3_SONAME
+    if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
+        raise PackageBuildError(
+            f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is larger than the "
+            f"{LINUX_SDL3_MAX_BYTES} bytes a {LINUX_SDL3_SONAME} can be."
+        )
+    data = library.read_bytes()
+    if data[:4] != b"\x7fELF":
+        raise PackageBuildError(f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is not an ELF file.")
+    headers = [(header.name, header.read_bytes())
+               for header in sorted((install_bin / "include" / "SDL3").iterdir())
+               if header.is_file() and not header.is_symlink() and header.suffix == ".h"]
+    digest = hashlib.sha256(hashlib.sha256(data).digest())
+    for name, text in headers:
+        digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(text).digest())
+    cache_root = _require_child(user_root, user_root / "cache" / "linux-sdl3", "SDL3 cache")
+    folder = cache_root / f"sdk-{digest.hexdigest()[:32]}"
+    stamp = folder / ".complete"
+    if stamp.is_file():
+        return folder
+    if folder.exists():
+        shutil.rmtree(folder)
+    (folder / "include" / "SDL3").mkdir(parents=True, mode=0o700)
+    (folder / "lib").mkdir(mode=0o700)
+    for name, text in headers:
+        (folder / "include" / "SDL3" / name).write_bytes(text)
+    (folder / "lib" / "libSDL3.so").write_bytes(data)
+    stamp.write_text(f"{len(headers)} headers\n", encoding="ascii")
+    return folder
+
+
+def _linux_bundled_sdl3_environment(user_root: Path, environ: Mapping[str, str], *,
+                                    sdl3_gap=None) -> dict[str, str]:
+    """The variables that make a Linux build use the install's own SDL3, or none.
+
+    Nothing changes when the caller names an SDL3 (SDL3_DIR, SDL3_PATH), when the system
+    has SDL3's development files, or when the install carries no SDL3 headers (a development
+    checkout). RUNTIME_RUNPATH_ORIGIN=. makes the game look for the library beside itself,
+    where the package step puts the copy.
+    """
+    if environ.get("SDL3_DIR") or environ.get("SDL3_PATH"):
+        return {}
+    install_bin = _linux_install_bin()
+    library = install_bin / LINUX_SDL3_SONAME
+    if not library.is_file() or not (install_bin / "include" / "SDL3" / "SDL.h").is_file():
+        return {}
+    if (sdl3_gap or _linux_sdl3_gap)() is None:
+        return {}
+    return {
+        "SDL3_DIR": _linux_sdl3_sdk(install_bin, user_root).as_posix(),
+        "RUNTIME_RUNPATH_ORIGIN": ".",
+        LINUX_BUNDLED_SDL3_ENV: str(library),
+    }
+
+
+def _stage_linux_bundled_sdl3(package_dir: Path, environ: Mapping[str, str]) -> None:
+    """Give a game built against the install's SDL3 its own copy of that library."""
+    source = environ.get(LINUX_BUNDLED_SDL3_ENV)
+    if not source:
+        return
+    target = package_dir / LINUX_SDL3_SONAME
+    if target.is_dir() or target.is_symlink():
+        raise PackageBuildError(
+            f"{LINUX_SDL3_SONAME} staging collision: {target} is not a regular file."
+        )
+    if not Path(source).is_file():
+        raise PackageBuildError(
+            f"LINUX_BUNDLED_SDL3_UNUSABLE: {source}, which this game was linked with, is gone."
+        )
+    shutil.copyfile(source, target)
+    target.chmod(0o755)
+
+
+def linux_build_library_gaps(
+    environ: Mapping[str, str], *,
+    sdl3_gap=None, vulkan_gaps=None,
+) -> str | None:
+    """The refusal for a Linux package build whose development files are missing (#4053).
+
+    A game is compiled against SDL3's and Vulkan's headers and linked with both libraries.
+    Without them the build used to run for minutes and stop in the compiler with no name
+    the player could show. The message names each missing piece and what provides it.
+    """
+    sdl3_missing = (sdl3_gap or _linux_sdl3_gap)()
+    header, library = (vulkan_gaps or _linux_vulkan_gaps)(environ)
+    missing: list[str] = []
+    fixes: list[str] = []
+    if sdl3_missing:
+        missing.append("SDL3's development files (its headers and libSDL3.so)")
+        fixes.append(
+            "For SDL3, install libsdl3-dev where your distribution has it; Ubuntu 24.04 has "
+            "none: build SDL3 as docs/LINUX_DEVELOPMENT.md shows."
+        )
+    if not header or not library:
+        missing.append("Vulkan's " + (
+            "headers and loader library" if not header and not library
+            else "headers (vulkan/vulkan.h)" if not header else "loader library (libvulkan.so)"
+        ))
+        fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
+                     "on Fedora).")
+    if not missing:
+        return None
+    return (
+        "BUILD_LIBRARIES_MISSING: building a game needs " + " and ".join(missing) +
+        ", which this system does not have. " + " ".join(fixes)
+    )
+
+
 def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
     """The folder holding SDL3/SDL_version.h that an export compiles against.
 
@@ -2223,6 +2396,8 @@ def _stage_runtime_assets(package_dir: Path, *, target: str = "host") -> None:
                 f"VFPU asset staging collision: {vfpu_target} is a file, expecting a directory."
             )
         shutil.copytree(vfpu_source, vfpu_target, dirs_exist_ok=True)
+    if _linux_host() and target == "host":
+        _stage_linux_bundled_sdl3(package_dir, os.environ)
     # The Windows runtime DLLs belong to a package the PC runs, not to an Android one.
     windows_runtime = _windows_host() and target == "host"
     if windows_runtime and not (package_dir / "SDL3.dll").is_file():
@@ -3543,6 +3718,11 @@ def _package_preflight(st):
         st.reporter,
     )
     reporter.report("preflight", "START", f"Checking {disc_id} in your library")
+    if _linux_host() and _package_target(args) == "host":
+        # Before anything slow: the compiler would stop on the first missing header minutes in.
+        refusal = linux_build_library_gaps(os.environ)
+        if refusal:
+            raise PackageBuildError(refusal)
     user_root = _user_data_root(args.user_data_root)
     entry = _load_library_entry(user_root, disc_id, getattr(args, "iso_path", None))
     iso_path = Path(entry["iso_path"]).expanduser()
@@ -4687,6 +4867,12 @@ def _build_package(args: argparse.Namespace, stage_observer,
                     args, _user_data_root(args.user_data_root), os.environ)
                 for name in sorted(overrides):
                     reporter.log(f"ANDROID_EXPORT_ENV: {name}={overrides[name]}")
+                stack.enter_context(_environment_overrides(overrides))
+            elif _linux_host() and _package_target(args) == "host":
+                overrides = _linux_bundled_sdl3_environment(
+                    _user_data_root(args.user_data_root), os.environ)
+                for name in sorted(overrides):
+                    reporter.log(f"LINUX_BUNDLED_SDL3_ENV: {name}={overrides[name]}")
                 stack.enter_context(_environment_overrides(overrides))
             return _run_package_stages(st)
     except (PackageBuildError, OSError, ValueError, KeyError, TypeError) as exc:

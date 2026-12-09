@@ -6,6 +6,9 @@
 from __future__ import annotations
 from typing import Any
 
+import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,11 +17,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
+import nk_cli  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "tools" / "nk_cli.py"
@@ -555,6 +560,195 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(events[0]["stage"], "preflight")
             self.assertEqual(events[-1]["status"], "FAIL")
             self.assertIn("stage", events[-1])
+
+    def test_a_linux_build_without_the_development_files_is_refused_by_name(self) -> None:
+        """#4053: the refusal comes before the library is read, as a preflight failure the
+        player shows as "Build not started", and names each missing piece and its package."""
+        with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
+            progress = Path(tmpdir) / "progress.jsonl"
+            args = argparse.Namespace(disc_id="TEST99999", user_data_root=Path(tmpdir) / "data",
+                                      progress_json=str(progress), log_file=None)
+            stderr = io.StringIO()
+            with patch.object(nk_cli, "_linux_host", return_value=True), \
+                    patch.object(nk_cli, "_linux_sdl3_gap", return_value="SDL3 dependency is missing."), \
+                    patch.object(nk_cli, "_linux_vulkan_gaps", return_value=(False, True)), \
+                    patch.object(nk_cli, "_load_library_entry",
+                                 side_effect=AssertionError("refused before the library is read")), \
+                    contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                status = nk_cli.cmd_build_package(args)
+            self.assertNotEqual(status, 0)
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(event["stage"], event["status"]) for event in events],
+                             [("preflight", "START"), ("preflight", "FAIL")])
+            message = events[-1]["message"]
+            self.assertTrue(message.startswith("BUILD_LIBRARIES_MISSING: "), message)
+            for words in ("SDL3's development files", "Vulkan's headers (vulkan/vulkan.h)",
+                          "libvulkan-dev", "libsdl3-dev", "Ubuntu 24.04 has none",
+                          "docs/LINUX_DEVELOPMENT.md"):
+                self.assertIn(words, message)
+            self.assertNotIn("loader library", message)
+            # The player's card keeps 400 characters of the reason after the code.
+            self.assertLessEqual(len(message) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    def test_the_linux_library_check_names_only_what_is_missing(self) -> None:
+        def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
+            """The refusal, or an empty string when the build may go on."""
+            refusal = nk_cli.linux_build_library_gaps({}, sdl3_gap=lambda: sdl3,
+                                                      vulkan_gaps=lambda _environ: vulkan)
+            self.assertIsInstance(refusal, (str, type(None)))
+            return str(refusal) if refusal is not None else ""
+
+        self.assertEqual(gaps(None, (True, True)), "")
+        only_loader = gaps(None, (True, False))
+        self.assertIn("Vulkan's loader library (libvulkan.so)", only_loader)
+        self.assertNotIn("SDL3", only_loader)
+        both = gaps(None, (False, False))
+        self.assertIn("Vulkan's headers and loader library", both)
+        only_sdl3 = gaps("missing", (True, True))
+        self.assertIn("SDL3's development files", only_sdl3)
+        self.assertNotIn("Vulkan", only_sdl3)
+        everything = gaps("missing", (False, False))
+        self.assertLessEqual(len(everything) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
+        refuse = AssertionError("the Linux library check ran")
+        for linux, target in ((False, None), (True, "android")):
+            with self.subTest(linux=linux, target=target), \
+                    tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
+                args = argparse.Namespace(disc_id="TEST99999", user_data_root=Path(tmpdir) / "data",
+                                          progress_json=str(Path(tmpdir) / "p.jsonl"), log_file=None,
+                                          target=target)
+                with patch.object(nk_cli, "_linux_host", return_value=linux), \
+                        patch.object(nk_cli, "linux_build_library_gaps", side_effect=refuse), \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertNotEqual(nk_cli.cmd_build_package(args), 0)
+                events = (Path(tmpdir) / "p.jsonl").read_text(encoding="utf-8")
+                self.assertNotIn("BUILD_LIBRARIES_MISSING", events)
+
+    def _linux_install(self, tmp: Path) -> Path:
+        """An unpacked release: bin/ with the SDL3 library and headers, and source/ beside it."""
+        install_bin = tmp / "install" / "bin"
+        (install_bin / "include" / "SDL3").mkdir(parents=True)
+        (install_bin / "libSDL3.so.0").write_bytes(b"\x7fELF" + b"library bytes")
+        (install_bin / "include" / "SDL3" / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
+        (install_bin / "include" / "SDL3" / "SDL_vulkan.h").write_text("/* vulkan */\n", encoding="ascii")
+        (install_bin / "include" / "SDL3" / "notes.txt").write_text("not a header\n", encoding="ascii")
+        return install_bin
+
+    def test_a_linux_install_without_a_system_sdl3_builds_against_its_own(self) -> None:
+        """#4053: Ubuntu 24.04 packages no SDL3. The install's library and headers become an
+        SDL3_DIR, and the game looks for the library beside itself."""
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            install_bin = self._linux_install(tmp)
+            user_root = tmp / "data"
+            user_root.mkdir()
+            with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
+                overrides = nk_cli._linux_bundled_sdl3_environment(
+                    user_root, {}, sdl3_gap=lambda: "SDL3 dependency is missing.")
+                again = nk_cli._linux_bundled_sdl3_environment(
+                    user_root, {}, sdl3_gap=lambda: "SDL3 dependency is missing.")
+            self.assertEqual(overrides, again)
+            self.assertEqual(sorted(overrides),
+                             ["NK_LINUX_BUNDLED_SDL3", "RUNTIME_RUNPATH_ORIGIN", "SDL3_DIR"])
+            self.assertEqual(overrides["RUNTIME_RUNPATH_ORIGIN"], ".")
+            self.assertEqual(Path(overrides["NK_LINUX_BUNDLED_SDL3"]), install_bin / "libSDL3.so.0")
+            sdk = Path(overrides["SDL3_DIR"])
+            self.assertEqual(sdk.parent, user_root / "cache" / "linux-sdl3")
+            self.assertEqual((sdk / "lib" / "libSDL3.so").read_bytes(),
+                             (install_bin / "libSDL3.so.0").read_bytes())
+            self.assertEqual(sorted(path.name for path in (sdk / "include" / "SDL3").iterdir()),
+                             ["SDL.h", "SDL_vulkan.h"])
+            # The project's own discovery accepts the folder as an explicit SDL3.
+            import nk_doctor_checks
+            provider = nk_doctor_checks.discover_sdl3_provider(explicit=sdk)
+            self.assertEqual(provider.import_lib, (sdk / "lib" / "libSDL3.so").resolve())
+            # A stopped copy (no completion mark) is made again.
+            (sdk / ".complete").unlink()
+            (sdk / "lib" / "libSDL3.so").write_bytes(b"half")
+            with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
+                nk_cli._linux_bundled_sdl3_environment(user_root, {}, sdl3_gap=lambda: "missing")
+            self.assertEqual((sdk / "lib" / "libSDL3.so").read_bytes(),
+                             (install_bin / "libSDL3.so.0").read_bytes())
+
+    def test_the_installs_sdl3_is_not_used_when_another_is_named_present_or_none_is_carried(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            install_bin = self._linux_install(tmp)
+            user_root = tmp / "data"
+            user_root.mkdir()
+
+            def overrides(environ: dict[str, str], gap: str | None) -> dict[str, str]:
+                with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
+                    return dict(nk_cli._linux_bundled_sdl3_environment(
+                        user_root, environ, sdl3_gap=lambda: gap))
+
+            self.assertEqual(overrides({"SDL3_DIR": "/opt/sdl3"}, "missing"), {})
+            self.assertEqual(overrides({"SDL3_PATH": "/opt/sdl3"}, "missing"), {})
+            self.assertEqual(overrides({}, None), {})  # the system has SDL3: as before
+            (install_bin / "include" / "SDL3" / "SDL.h").unlink()
+            self.assertEqual(overrides({}, "missing"), {})  # a development checkout
+            self.assertFalse((user_root / "cache").exists())
+            (install_bin / "include" / "SDL3" / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
+            (install_bin / "libSDL3.so.0").write_bytes(b"not a library")
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "LINUX_BUNDLED_SDL3_UNUSABLE"):
+                overrides({}, "missing")
+
+    def test_a_game_linked_with_the_installs_sdl3_gets_its_own_copy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            install_bin = self._linux_install(tmp)
+            package = tmp / "package"
+            package.mkdir()
+            nk_cli._stage_linux_bundled_sdl3(package, {})
+            self.assertEqual(list(package.iterdir()), [])
+            environ = {"NK_LINUX_BUNDLED_SDL3": str(install_bin / "libSDL3.so.0")}
+            nk_cli._stage_linux_bundled_sdl3(package, environ)
+            self.assertEqual((package / "libSDL3.so.0").read_bytes(),
+                             (install_bin / "libSDL3.so.0").read_bytes())
+            (install_bin / "libSDL3.so.0").unlink()
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "LINUX_BUNDLED_SDL3_UNUSABLE"):
+                nk_cli._stage_linux_bundled_sdl3(package, environ)
+            # The package step calls it for a Linux build for this PC only.
+            calls: list[Path] = []
+            with patch.object(nk_cli, "_stage_linux_bundled_sdl3",
+                              side_effect=lambda folder, _environ: calls.append(folder)), \
+                    patch.object(nk_cli, "_windows_host", return_value=False):
+                with patch.object(nk_cli, "_linux_host", return_value=True):
+                    nk_cli._stage_runtime_assets(package, target="host")
+                    nk_cli._stage_runtime_assets(package, target="android")
+                with patch.object(nk_cli, "_linux_host", return_value=False):
+                    nk_cli._stage_runtime_assets(package, target="host")
+            self.assertEqual(calls, [package])
+
+    def test_the_vulkan_probe_asks_the_compiler_for_the_header_and_the_library(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
+            library = Path(tmpdir) / "libvulkan.so"
+            library.write_bytes(b"")
+            calls: list[list[str]] = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                if "-E" in command:
+                    self.assertEqual(kwargs["input"], "#include <vulkan/vulkan.h>\n")
+                    return subprocess.CompletedProcess(command, 1, "", "fatal error")
+                return subprocess.CompletedProcess(command, 0, f"{library}\n", "")
+
+            environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk"}
+            with patch.object(nk_cli.shutil, "which", return_value="/tools/gcc"), \
+                    patch.object(nk_cli.subprocess, "run", side_effect=run):
+                self.assertEqual(nk_cli._linux_vulkan_gaps(environ), (False, True))
+            self.assertIn("-I/sdk/include", calls[0])
+            self.assertEqual(calls[1], ["/tools/gcc", "-L/sdk/lib", "-print-file-name=libvulkan.so"])
+            # The compiler echoes the bare name when no folder holds the library.
+            with patch.object(nk_cli.shutil, "which", return_value="/tools/gcc"), \
+                    patch.object(nk_cli.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, "libvulkan.so\n", "")):
+                self.assertEqual(nk_cli._linux_vulkan_gaps({}), (True, False))
+            # No compiler: nothing to ask, and the player names the compiler first.
+            with patch.object(nk_cli.shutil, "which", return_value=None):
+                self.assertEqual(nk_cli._linux_vulkan_gaps({}), (True, True))
 
     def test_progress_json_to_file(self) -> None:
         """Verify --progress-json <file> writes JSON lines to a file."""
