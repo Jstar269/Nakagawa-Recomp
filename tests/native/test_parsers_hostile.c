@@ -17,6 +17,9 @@
 #include <errno.h>
 #include <signal.h>
 #if defined(_WIN32) || defined(_WIN64)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
 #include <windows.h>
 #include <wchar.h>
 #else
@@ -3050,6 +3053,49 @@ static void build_stage_top_folder_iso_test(const char *path, const char *top,
     free(image);
 }
 
+/* Standard error sent to `path` until stage_stderr_end, so a test can read the diagnostic a
+ * refusal printed. Returns the saved descriptor. */
+static int stage_stderr_begin(const char *path) {
+    int saved, fd;
+    fflush(stderr);
+#if defined(_WIN32) || defined(_WIN64)
+    saved = _dup(_fileno(stderr));
+    fd = _open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+    assert(saved >= 0 && fd >= 0);
+    assert(_dup2(fd, _fileno(stderr)) == 0);
+    _close(fd);
+#else
+    saved = dup(fileno(stderr));
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(saved >= 0 && fd >= 0);
+    assert(dup2(fd, fileno(stderr)) >= 0);
+    close(fd);
+#endif
+    return saved;
+}
+
+/* Puts standard error back and removes the log; whether the log held `needle`. */
+static bool stage_stderr_end(int saved, const char *path, const char *needle) {
+    char log[4096];
+    size_t got;
+    FILE *f;
+    fflush(stderr);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(_dup2(saved, _fileno(stderr)) == 0);
+    _close(saved);
+#else
+    assert(dup2(saved, fileno(stderr)) >= 0);
+    close(saved);
+#endif
+    f = fopen(path, "rb");
+    assert(f != NULL);
+    got = fread(log, 1, sizeof(log) - 1, f);
+    fclose(f);
+    log[got] = '\0';
+    remove(path);
+    return strstr(log, needle) != NULL;
+}
+
 /* #3621: setup writes its own files below the staged title's EXTRACTED folder: the staging
  * record, EXTRACTED/staging-record.txt, and the decrypted PRXs the runtime loads as modules,
  * EXTRACTED/decrypted/<name>.prx. Under the "." root a disc member that lands there would
@@ -3061,7 +3107,8 @@ static void test_iso_stage_refuses_the_extracted_folder(const char *test_dir) {
     fflush(stdout);
     const char sep = nk_platform_path_separator();
     const char *dot_root[] = { "." };
-    char iso_path[700], host_root[700], probe[800];
+    char iso_path[700], host_root[700], probe[800], log_path[700];
+    snprintf(log_path, sizeof(log_path), "%s%cstage_extracted_stderr.log", test_dir, sep);
     static const struct {
         const char *top, *middle, *leaf;
     } refused[] = {
@@ -3078,11 +3125,19 @@ static void test_iso_stage_refuses_the_extracted_folder(const char *test_dir) {
                  (unsigned)i);
         build_stage_top_folder_iso_test(iso_path, refused[i].top, refused[i].middle,
                                         refused[i].leaf);
+        const int saved = stage_stderr_begin(log_path);
         NkResult result = nk_iso_extract_game(iso_path, host_root, dot_root, 1, NULL, NULL);
+        /* The refusal is visible: it names itself and says nothing was written (#3621). */
+        const bool named = stage_stderr_end(
+            saved, log_path, "[STAGE_RESERVED_NAME] A disc member would be staged as EXTRACTED, ");
         if (result != NK_ERROR_INVALID_ISO)
             fprintf(stderr, "[HOSTILE_TEST] a member staged under \"%s\" gave %d, expected "
                     "NK_ERROR_INVALID_ISO\n", refused[i].top, (int)result);
         assert(result == NK_ERROR_INVALID_ISO);
+        if (!named)
+            fprintf(stderr, "[HOSTILE_TEST] a member staged under \"%s\" was refused without "
+                    "the [STAGE_RESERVED_NAME] disc-member diagnostic\n", refused[i].top);
+        assert(named);
         /* Refused while counting: the staging root, EBOOT.BIN included, was never written. */
         assert(!nk_platform_dir_exists(host_root));
         remove(iso_path);
