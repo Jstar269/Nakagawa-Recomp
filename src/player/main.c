@@ -2943,6 +2943,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         (void)player_app_fonts_import_from_psp(app);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS) {
+        /* The font note's Choose font files, where no PSP can be found by USB (#4034): the
+           PSP fonts step with its font picker, as that page's own Choose font files. */
+        player_app_font_note_open_fonts(app);
+        app->request_font_folder_picker = true;
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_CHECK_INPUT_AGAIN) {
         /* The title page's Check again (#308): the same build check, now,
            whatever its cache holds; the disc is not added again. */

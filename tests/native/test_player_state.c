@@ -23074,6 +23074,18 @@ int main(int argc, char **argv) {
         assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
                                                     "Connect your PSP by USB") != NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
+           and send the user to Choose font files; every PC keeps the USB route. */
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "this device") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "Choose font files") !=
+               NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "PC") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "USB") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS), "by USB") != NULL);
+        assert(strcmp(psp_app->wizard.font_message,
+                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */

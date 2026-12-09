@@ -784,14 +784,22 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                        and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
                     NkUiFlowRow flow;
                     const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                    /* Only a PC can find a PSP connected by USB: on Android the search lists
+                       drive roots the app cannot read, so there the note offers Choose font
+                       files on Settings > PSP fonts instead (#4034). */
+                    const bool pc = player_ui_host_is_pc(model->host);
+                    const char *get_label =
+                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
                     if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
                                          width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
                                              2.0f * NK_UI_SPACE_5)) {
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_GET_PSP_FONTS), flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_GET,
-                                         NK_UI_STR(TITLE_GET_PSP_FONTS), flags)) {
-                            result = action(PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS,
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
+                        if (nk_ui_button(ui,
+                                         pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                            : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
+                                         get_label, flags)) {
+                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
+                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
                                             model->title_index, PLAYER_UI_PRIMARY_NONE);
                         }
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
