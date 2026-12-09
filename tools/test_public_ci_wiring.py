@@ -5091,7 +5091,8 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                 if failed:
                     self.assertTrue(diagnostics[1].startswith(f"stage_runtime_dlls: FAIL: {diagnostic}: "), result.stderr)
                 else:
-                    self.assertIn(f"SDL3.dll in {Path('dist/bin')} has the bytes of ", result.stdout)
+                    # The separator is the step's Python's: a MinGW build under MSYSTEM prints "/".
+                    self.assertRegex(result.stdout, r"SDL3\.dll in dist[\\/]bin has the bytes of ")
                     self.assertIn(f"(SHA-256 {hashlib.sha256(contents).hexdigest()})", result.stdout)
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
