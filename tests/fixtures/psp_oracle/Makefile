@@ -341,6 +341,9 @@ else ifeq ($(CASE),at3-decode)
 CASE_ID = 111
 else ifeq ($(CASE),at3-delay-sweep)
 CASE_ID = 150
+# #3703: synthetic non-silent AT3 tracks built in RAM, swept over fact delays (probe.c).
+else ifeq ($(CASE),at3-synth-sweep)
+CASE_ID = 177
 else ifeq ($(CASE),mpeg-ycbcr)
 CASE_ID = 151
 else ifeq ($(CASE),fake-success)
@@ -914,7 +917,7 @@ ifneq ($(filter ge-nan vram-mirror ge-timing cpu-timing,$(CASE)),)
 LIBS := -lpspgum -lpspgu $(LIBS)
 endif
 # #1096: the AT3 decode probes link the user-mode ATRAC and utility stubs they call.
-ifneq ($(filter at3-decode at3-delay-sweep,$(CASE)),)
+ifneq ($(filter at3-decode at3-delay-sweep at3-synth-sweep,$(CASE)),)
 LIBS += -lpspatrac3 -lpsputility
 endif
 # #302: the sceMpeg probe carries its own complete sceMpeg import block (probe.c: PSPSDK's

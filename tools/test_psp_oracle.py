@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 173)
+        self.assertEqual(len(routes), 174)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4045,7 +4045,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200}
-                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
+                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4069,6 +4069,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("vfpu-compare"), "68")
         self.assertEqual(routes.get("sas-init"), "117")
         self.assertEqual(routes.get("at3-delay-sweep"), "150")
+        self.assertEqual(routes.get("at3-synth-sweep"), "177")
         self.assertEqual(routes.get("mpeg-ycbcr"), "151")
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
@@ -19500,6 +19501,35 @@ class ModuleStartProbeTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             parse_campaign_probe_output(
                 stream.replace("case_id=ms-idlist", "case_id=ms-idlist-x"), "module-start")
+
+
+class At3SynthSweepTests(unittest.TestCase):
+    """#3703: the at3-synth-sweep case builds its tracks from the same synthetic frame builder the
+    native bridge selftest decodes through the vendored ATRAC3 decoder, and reads no staged input."""
+
+    @staticmethod
+    def _shared(text: str) -> str:
+        start = text.index("/* at3-synth (#3703), the same text in")
+        return text[start:text.index("/* at3-synth end */", start)]
+
+    def test_the_frame_builder_is_the_bridge_selftests_text(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        native = (root / "tests/native/atrac3p_bridge_selftest.c").read_text(encoding="utf-8")
+        self.assertEqual(self._shared(probe), self._shared(native))
+        self.assertIn("static void at3_synth_unit(uint8_t *unit, uint32_t bytes, uint32_t tag)",
+                      self._shared(probe))
+
+    def test_the_case_reads_no_file_and_every_loop_is_bounded(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP\n#include")
+        section = probe[start:probe.index("#endif\n", start)]
+        for banned in ("sceIoOpen", "sceIoRead", "host0:/at3-", "while (", "for (;;)", "do {", "goto "):
+            self.assertNotIn(banned, section)
+        self.assertIn("call < AT3Y_CALLS", section)
+        self.assertIn("sceKernelDcacheWritebackInvalidateAll();\n    const int set_rc = sceAtracSetData(",
+                      section)
 
 if __name__ == "__main__":
     unittest.main()
