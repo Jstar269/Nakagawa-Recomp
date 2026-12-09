@@ -476,6 +476,10 @@ CASE_ID = 200
 # and HighAligned blocks take when the user partition's free memory is fragmented.
 else ifeq ($(CASE),partition-frag)
 CASE_ID = 202
+# 203: the High and HighAligned rows partition-frag could not make, sized from the free layout
+# the probe reads first (probe_kernel_semantics.c).
+else ifeq ($(CASE),partition-high-frag)
+CASE_ID = 203
 # 128: #1375 P1 plus non-invoking P2 registrations; 129/130 are separately guarded NULL invokes.
 else ifeq ($(CASE),null-code-registration)
 CASE_ID = 128
@@ -800,6 +804,9 @@ OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports
 else ifeq ($(CASE),partition-frag)
 TARGET = $(BUILD_DIR)/partition_frag
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),partition-high-frag)
+TARGET = $(BUILD_DIR)/partition_high_frag
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),io-seek-eof)
 TARGET = $(BUILD_DIR)/io_seek_eof
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1011,9 +1018,9 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceSuspendForUser=0x3E0271D3,0xA14
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceWlanDrv=0xD7763699,0x93440B11
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library KUBridge --forbid-library SystemCtrlForUser
 endif
-# partition-place, partition-frag: memory and file calls only; none of kernel-semantics'
-# interrupt, controller, suspend or WLAN imports, nothing from the bridge.
-ifneq ($(filter $(CASE),partition-place partition-frag),)
+# partition-place, partition-frag, partition-high-frag: memory and file calls only; none of
+# kernel-semantics' interrupt, controller, suspend or WLAN imports, nothing from the bridge.
+ifneq ($(filter $(CASE),partition-place partition-frag partition-high-frag),)
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library sceCtrl
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceSuspendForUser --forbid-library sceWlanDrv
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library KUBridge --forbid-library SystemCtrlForUser
