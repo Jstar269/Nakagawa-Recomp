@@ -26,10 +26,13 @@
 #include <unistd.h>
 #endif
 #include "nk_types.h"
+#include "nk_disc_verify.h"
 #include "nk_iso.h"
 #include "nk_json.h"
 #include "nk_library.h"
+#include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
+#include "nk_psp_container.h"
 #include "native_test_isolation.h"
 
 static void write_test_file(const char *path, const void *data, size_t size) {
@@ -2696,6 +2699,12 @@ static void device_join(char *out, size_t out_size, const char *prefix, const ch
 }
 
 #if defined(_WIN32) || defined(_WIN64)
+static NkPbpHomebrewView g_pipe_view;
+static DWORD WINAPI find_view_of_pipe_thread(LPVOID path) {
+    g_pipe_view = nk_pbp_homebrew_find_view((const char *)path, NULL, 0);
+    return 0;
+}
+
 /* Every reader of a disc image refuses a path that names a Windows device before it opens
  * it (#3337). The device-namespace spellings name this test's own image, which Windows opens
  * as that file, so a missing refusal reads the disc instead of failing; the reserved names
@@ -2741,6 +2750,23 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
         assert(nk_iso_extract_game(device, host_root, roots, 1, NULL, NULL) ==
                NK_ERROR_INVALID_ISO);
         assert(!nk_platform_dir_exists(host_root));
+
+        /* The whole-image hash and the disc-member decrypt (the decrypt CLI's reader) refuse
+         * it by name before the open (#3631); the image opens as a file if they do not. */
+        NkDiscDigest digest;
+        NkDiscExpandStatus hash_status;
+        assert(!nk_disc_hash_file(device, NULL, &digest, &hash_status));
+        assert(strcmp(hash_status.code, "DISC_PATH_IS_DEVICE") == 0);
+        assert(digest.sha1[0] == '\0' && digest.size_bytes == 0);
+
+        NkPspCtx psp_ctx;
+        uint8_t *plain = NULL;
+        size_t plain_size = 0;
+        nk_psp_ctx_init(&psp_ctx, NULL);
+        assert(nk_container_decrypt_disc_member_file(&psp_ctx, device, "PSP_GAME/SYSDIR/EBOOT.BIN",
+                                                     &plain, &plain_size) == NK_PSP_ERR_INPUT);
+        assert(strstr(psp_ctx.message, "DISC_PATH_IS_DEVICE") != NULL);
+        assert(plain == NULL && plain_size == 0);
     }
 
     /* The same image through spellings that are files: each reader reads it. */
@@ -2770,6 +2796,44 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
         assert(nk_iso_extract_game(files[i], host_root, roots, 1, NULL, NULL) == NK_OK);
         snprintf(probe, sizeof(probe), "%s%cDATA%cOK.BIN", host_root, sep, sep);
         assert(nk_platform_get_file_size(probe) == 7);
+
+        NkDiscDigest digest;
+        NkDiscExpandStatus hash_status;
+        assert(nk_disc_hash_file(files[i], NULL, &digest, &hash_status));
+        assert(digest.size_bytes == (uint64_t)nk_platform_get_file_size(absolute_iso));
+
+        NkPspCtx psp_ctx;
+        uint8_t *plain = NULL;
+        size_t plain_size = 0;
+        nk_psp_ctx_init(&psp_ctx, NULL);
+        (void)nk_container_decrypt_disc_member_file(&psp_ctx, files[i], "PSP_GAME/SYSDIR/EBOOT.BIN",
+                                                    &plain, &plain_size);
+        assert(strstr(psp_ctx.message, "DISC_PATH_IS_DEVICE") == NULL);
+        free(plain);
+    }
+
+    /* The homebrew image check opens nothing that names a device (#3631). A named pipe is a
+     * device path whose open is visible to its server: a client that connected is the open. */
+    {
+        const char pipe_path[] = "\\\\.\\pipe\\nk-hostile-3631-homebrew.iso";
+        HANDLE server = CreateNamedPipeA(pipe_path, PIPE_ACCESS_DUPLEX,
+                                         PIPE_TYPE_BYTE | PIPE_NOWAIT, 1, 4096, 4096, 0, NULL);
+        assert(server != INVALID_HANDLE_VALUE);
+        assert(nk_platform_path_is_device(pipe_path));
+        /* An open of the pipe would block on its first read, so the check runs on a thread
+         * that is given 10 s; a timeout closes the server end, which ends that read. */
+        HANDLE worker = CreateThread(NULL, 0, find_view_of_pipe_thread, (LPVOID)pipe_path, 0, NULL);
+        assert(worker != NULL);
+        bool finished = WaitForSingleObject(worker, 10000) == WAIT_OBJECT_0;
+        SetLastError(0);
+        BOOL connected = ConnectNamedPipe(server, NULL);
+        DWORD connect_error = GetLastError();
+        CloseHandle(server);
+        WaitForSingleObject(worker, INFINITE);
+        CloseHandle(worker);
+        assert(finished);
+        assert(!connected && connect_error == ERROR_PIPE_LISTENING);
+        assert(g_pipe_view == NK_PBP_HB_VIEW_NONE);
     }
     remove(iso_path);
     printf("[HOSTILE_TEST] Disc image readers refuse Windows device paths.\n");
