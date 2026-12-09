@@ -2920,16 +2920,23 @@ NkResult package_builder_start(
     const char *ldir = (log_dir && log_dir[0]) ? log_dir : ".";
     nk_platform_mkdir_p(ldir);
 
+    /* A build for Android has its own log, so the PC build's log for the disc stays. */
+    const bool android = session->android_apk_path[0] != '\0';
     snprintf(session->progress_file_path, sizeof(session->progress_file_path),
-             "%s%cbuild_%s_progress.jsonl", ldir, nk_platform_path_separator(), session->disc_id);
+             "%s%cbuild_%s%s_progress.jsonl", ldir, nk_platform_path_separator(),
+             session->disc_id, android ? "_android" : "");
     snprintf(session->log_file_path, sizeof(session->log_file_path),
-             "%s%cbuild_%s.log", ldir, nk_platform_path_separator(), session->disc_id);
+             "%s%cbuild_%s%s.log", ldir, nk_platform_path_separator(), session->disc_id,
+             android ? "_android" : "");
 
     nk_remove_utf8(session->progress_file_path);
     nk_remove_utf8(session->log_file_path);
     session->progress_file_offset = 0;
 
-    const char *argv[20];
+    /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
+       2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
+       and the NULL: 22. */
+    const char *argv[24];
     int argc = 0;
     argv[argc++] = python_path;
     argv[argc++] = cli_path;
@@ -2954,7 +2961,14 @@ NkResult package_builder_start(
        title's <disc id>-cull.json the same way: beside the timing package, the build is
        packages/<disc_id>-enhanced-<timing id>+<hook id>, and alone it is the build's one
        package (docs/ENHANCEMENT_CONTRACT.md section 9.9). */
-    if (session->enhancement_package_id[0]) {
+    if (android) {
+        /* The stock package for the Android app: nk_cli.py refuses an enhanced one
+           (ANDROID_EXPORT_STOCK_ONLY), so none is asked for. */
+        argv[argc++] = "--target";
+        argv[argc++] = "android";
+        argv[argc++] = "--android-apk";
+        argv[argc++] = session->android_apk_path;
+    } else if (session->enhancement_package_id[0]) {
         if (!session->enhancement_hook_only) argv[argc++] = "--experimental-60hz";
         if (session->enhancement_hook_only || strchr(session->enhancement_package_id, '+')) {
             argv[argc++] = "--ace-cull";

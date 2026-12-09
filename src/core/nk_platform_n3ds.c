@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __3DS__
+#include <3ds.h>
+#endif
 
 #define NK_3DS_DATA "sdmc:/3ds/nakagawa-lite"
 #define NK_3DS_LOGS NK_3DS_DATA "/logs"
@@ -89,6 +92,16 @@ int nk_platform_env_utf8(const char *name, char *out, size_t cap) {
     if (!value) return 0;
     return copy_path(value, out, cap) ? 1 : -1;
 }
+
+#ifdef __3DS__
+bool nk_platform_random_bytes(void *out, size_t n) {
+    if (n == 0) return true;
+    if (!out || R_FAILED(psInit())) return false;
+    Result result = PS_GenerateRandomBytes(out, n);
+    psExit();
+    return R_SUCCEEDED(result);
+}
+#endif
 
 /* FAT does not supply owner-only permissions. Creating a file on that
  * basis would violate the private-storage contract. */

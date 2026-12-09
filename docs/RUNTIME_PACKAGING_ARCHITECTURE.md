@@ -841,7 +841,7 @@ existing contract in effect. The earliest removal is in a later release.
 
 Maintainers check the notice at release review. The player and the readers
 enforce the option parsing and file checks described in this section. The
-v0.1.0 release notes will link to this policy when drafted
+draft [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#player-stability-policy) summarize this policy
 ([#2745](https://github.com/Jstar269/nakagawa-recomp/issues/2745)).
 
 ### The remaining contracts in detail
