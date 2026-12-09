@@ -509,11 +509,35 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                 )
                 self.assertEqual((library / "keep.bin").read_bytes(), b"library")
 
-    def _prepare_while_the_root_link_is_retargeted(self, kind: str) -> None:
+    def test_linked_games_root_spelling_is_returned_unchanged_while_it_reaches_the_install(self) -> None:
+        for kind in ("symlink", "junction"):
+            with self.subTest(kind=kind):
+                library = self.temp_dir / f"library-{kind}"
+                library.mkdir()
+                link = self.temp_dir / f"games-{kind}"
+                self._link_games_root(kind, link, library)
+                # The spelling differs from the real folder, so returning the
+                # resolved path instead would be visible here.
+                self.assertNotEqual(link.resolve(), link)
+
+                result = self._engine(claphanz=False).prepare_game(
+                    self.iso_file, destination_root=link
+                )
+                self.assertTrue(result.success, result.error_message)
+                self.assertEqual(str(result.prepared_root), str(link / RAW_ISO))
+                self.assertEqual(str(result.manifest_path), str(link / RAW_ISO / "manifest.json"))
+                self.assertTrue(result.prepared_root.is_dir())
+                self.assertTrue(result.manifest_path.is_file())
+
+    def _prepare_while_the_root_link_is_retargeted(self, kind: str, decoy: bool = False) -> None:
         library = self.temp_dir / f"library-{kind}"
         elsewhere = self.temp_dir / f"elsewhere-{kind}"
         library.mkdir()
         elsewhere.mkdir()
+        if decoy:
+            # Where the link now leads, a different folder already has the title's name.
+            (elsewhere / RAW_ISO).mkdir()
+            (elsewhere / RAW_ISO / "decoy.txt").write_bytes(b"decoy")
         link = self.temp_dir / f"games-{kind}"
         self._link_games_root(kind, link, library)
         real_mkdtemp = tempfile.mkdtemp
@@ -532,17 +556,34 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                 self.iso_file, destination_root=link
             )
         self.assertTrue(result.success, result.error_message)
-        self.assertEqual(list(elsewhere.iterdir()), [])
+        if decoy:
+            self.assertEqual([path.name for path in elsewhere.iterdir()], [RAW_ISO])
+            self.assertEqual(
+                [path.name for path in (elsewhere / RAW_ISO).iterdir()], ["decoy.txt"]
+            )
+        else:
+            self.assertEqual(list(elsewhere.iterdir()), [])
         self.assertEqual(
             sorted(path.name for path in library.iterdir()),
             sorted([f".promote_{RAW_ISO}.lock", RAW_ISO]),
         )
         self.assertTrue((library / RAW_ISO / "disc" / "game.iso").samefile(self.iso_file))
+        # The link no longer reaches the install, so the reported paths must be
+        # the real ones: both exist and are the output just prepared.
+        self.assertTrue(result.prepared_root.is_dir())
+        self.assertTrue(result.manifest_path.is_file())
+        self.assertTrue(result.prepared_root.samefile(library / RAW_ISO))
+        self.assertTrue(result.manifest_path.samefile(library / RAW_ISO / "manifest.json"))
 
     def test_linked_games_root_is_resolved_once_for_the_whole_transaction(self) -> None:
         for kind in ("symlink", "junction"):
             with self.subTest(kind=kind):
                 self._prepare_while_the_root_link_is_retargeted(kind)
+
+    def test_retargeted_root_with_a_same_named_folder_still_reports_the_real_install(self) -> None:
+        for kind in ("symlink", "junction"):
+            with self.subTest(kind=kind):
+                self._prepare_while_the_root_link_is_retargeted(kind, decoy=True)
 
     def test_live_staging_is_busy_and_not_swept(self) -> None:
         marker, manifest_bytes = self._seed_previous_install(RAW_ISO)

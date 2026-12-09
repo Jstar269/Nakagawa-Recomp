@@ -421,6 +421,26 @@ def _recover_interrupted_preparation(
     return []
 
 
+def _reported_install_folder(requested_root: Path, games_root: Path, disc_id: str) -> Path:
+    """The folder a successful preparation reports for ``disc_id``.
+
+    The whole transaction ran in ``games_root``, the games folder resolved once at
+    the start. The caller's own spelling (``requested_root``, possibly a link or
+    junction) is reported only while it still reaches that very install, so a
+    caller that kept it sees nothing change. If the link was pointed elsewhere
+    meanwhile, or its target is gone, the real folder is reported instead, so a
+    reported path always exists and is the install just prepared.
+    """
+    real = games_root / disc_id
+    named = requested_root / disc_id
+    try:
+        if os.path.samefile(named, real):
+            return named
+    except OSError:
+        pass
+    return real
+
+
 @contextmanager
 def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
     """Hold a non-blocking OS-level promotion lock for ``disc_id`` in ``games_root``.
@@ -1035,7 +1055,8 @@ class PreparationEngine:
                         label="replaced install folder", context=in_place,
                     )
 
-            final_manifest = requested_root / disc_id / "manifest.json"
+            installed_root = _reported_install_folder(requested_root, games_root, disc_id)
+            final_manifest = installed_root / "manifest.json"
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
 
             emit(PrepStage.READY, "Preparation complete! Ready to play.", completed=5, total=5)
@@ -1043,8 +1064,8 @@ class PreparationEngine:
             return PreparationResult(
                 success=True,
                 disc_id=disc_id,
-                # Reported as the caller named it; it is the folder worked on above.
-                prepared_root=requested_root / disc_id,
+                # The caller's spelling while it still reaches this install, else the real folder.
+                prepared_root=installed_root,
                 manifest_path=final_manifest,
                 elapsed_ms=elapsed_ms,
                 build=build,
