@@ -42,7 +42,7 @@ def require_local_history(
     *,
     label: str,
     hosted_required: bool = True,
-    include_blobs: bool = True,
+    recursive: bool = True,
     walk: bool = False,
     ranges: Sequence[str] = (),
 ) -> None:
@@ -52,15 +52,16 @@ def require_local_history(
     Other Git errors propagate; semantic failures in the tested tool never enter
     this helper. Hosted jobs that promise the history fail when it is incomplete.
     ``ranges`` checks commit ancestry without requiring unrelated older trees.
+    With ``recursive=False``, only the named objects themselves are required.
     """
     if not revisions:
         raise ValueError("a history check must name its required revisions")
 
-    def missing(objects: Sequence[str]) -> None:
+    def missing(objects: Sequence[str], *, detail: str = "required local objects") -> None:
         if not objects:
             return
         reason = (
-            f"LOCAL_GIT_HISTORY_MISSING: {label}: required local objects "
+            f"LOCAL_GIT_HISTORY_MISSING: {label}: {detail} "
             f"{', '.join(objects[:3])} (revisions {', '.join(revisions)}). "
             "Tests do not fetch Git history. Use a full clone without --filter or --depth, "
             "and obtain the named historical revisions before running tests."
@@ -85,23 +86,45 @@ def require_local_history(
             if kind not in {"commit", "tree", "blob", "tag"}:
                 raise RuntimeError(f"unexpected Git object header: {line}")
             object_ids.append(oid)
+        if not recursive:
+            return
         arguments = ["rev-list", "--objects", "--no-object-names", "--missing=print"]
         if not walk:
             arguments.append("--no-walk")
-        if not include_blobs:
-            arguments.append("--filter=blob:none")
         objects = run_git([*arguments, *object_ids, "--"], cwd=repo, capture_output=True, text=True, check=True)
         if objects.stderr:
             raise RuntimeError(f"could not traverse local Git objects: {objects.stderr}")
         missing([line[1:] for line in objects.stdout.splitlines() if line.startswith("?")])
-        if ranges:
+        for history_range in ranges:
             ancestors = run_git(
-                ["rev-list", "--missing=print", *ranges, "--"],
+                ["rev-list", "--missing=print", history_range, "--"],
                 cwd=repo, capture_output=True, text=True, check=True,
             )
             if ancestors.stderr:
                 raise RuntimeError(f"could not traverse local Git ancestry: {ancestors.stderr}")
             missing([line[1:] for line in ancestors.stdout.splitlines() if line.startswith("?")])
+            # A shallow boundary deliberately hides parents from rev-list, even
+            # when both endpoint commits are present. A boundary at the base is
+            # sufficient; one between it and the candidate can hide the ancestry
+            # the verifier needs. Do not turn a complete, unrelated history into
+            # a missing-history skip.
+            shallow = run_git(["rev-parse", "--git-path", "shallow"], cwd=repo,
+                              capture_output=True, text=True, check=True)
+            shallow_path = Path(shallow.stdout.strip())
+            if not shallow_path.is_absolute():
+                shallow_path = repo / shallow_path
+            try:
+                boundaries = set(shallow_path.read_text(encoding="ascii").splitlines())
+            except FileNotFoundError:
+                boundaries = set()
+            relevant = boundaries.intersection(ancestors.stdout.splitlines())
+            if relevant:
+                base, candidate = history_range.split("..")
+                ancestry = run_git(["merge-base", "--is-ancestor", base, candidate], cwd=repo,
+                                   capture_output=True, text=True, check=False)
+                if ancestry.returncode == 1:
+                    missing(sorted(relevant), detail="shallow ancestry ends at")
+                ancestry.check_returncode()
 
 
 class HistoryFixtureTests(unittest.TestCase):
@@ -188,6 +211,41 @@ class HistoryFixtureTests(unittest.TestCase):
         oid, _contents = self.remove_object(self.commits[1])
         self.assert_missing_skip(self.parity_result(), oid)
 
+    def test_shallow_ancestry_between_present_endpoints_is_unavailable(self) -> None:
+        (self.repo / ".git" / "shallow").write_text(self.commits[-1] + "\n", encoding="ascii")
+        self.remove_object(self.commits[1])
+        self.assert_missing_skip(self.parity_result(), self.commits[-1])
+        result = self.parity_result(hosted=True)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("shallow ancestry ends at", result.failures[0][1])
+
+    def test_shallow_base_keeps_the_complete_required_ancestry(self) -> None:
+        (self.repo / ".git" / "shallow").write_text(self.commits[0] + "\n", encoding="ascii")
+        try:
+            require_local_history(
+                self.repo, (self.commits[0], self.commits[-1]), label="depth-three control",
+                ranges=(f"{self.commits[0]}..{self.commits[-1]}",),
+            )
+        except unittest.SkipTest as error:
+            self.fail(f"a boundary at the base leaves the needed ancestry intact: {error}")
+        self.git("merge-base", "--is-ancestor", self.commits[0], self.commits[-1])
+
+    def test_complete_unrelated_commits_are_not_missing_history(self) -> None:
+        tree = self.git("rev-parse", self.commits[-1] + "^{tree}")
+        unrelated = self.git("commit-tree", tree, "-m", "unrelated synthetic root")
+        try:
+            require_local_history(
+                self.repo, (self.commits[0], unrelated), label="unrelated control",
+                ranges=(f"{self.commits[0]}..{unrelated}",),
+            )
+        except unittest.SkipTest as error:
+            self.fail(f"an unrelated history is a semantic result: {error}")
+        result = run_git(["merge-base", "--is-ancestor", self.commits[0], unrelated], cwd=self.repo,
+                         capture_output=True, check=False)
+        self.assertEqual(result.returncode, 1)
+
     def test_present_objects_do_not_skip_or_hide_semantic_verifier_errors(self) -> None:
         try:
             require_local_history(self.repo, (self.commits[0], self.commits[-1]), label="positive control")
@@ -243,7 +301,7 @@ class HistoryFixtureTests(unittest.TestCase):
                 ranges=(f"{self.commits[0]}..{self.commits[-1]}",),
             )
             self.assertEqual(os.environ["GIT_NO_LAZY_FETCH"], "0")
-        self.assertEqual(issued, ["cat-file", "rev-list", "rev-list"])
+        self.assertEqual(issued, ["cat-file", "rev-list", "rev-list", "rev-parse"])
 
     def test_offline_context_refuses_non_file_transport_before_running_a_helper(self) -> None:
         with offline_git():
@@ -266,6 +324,14 @@ class HistoryFixtureTests(unittest.TestCase):
         import test_provenance_attest_verify as parity
 
         calls = []
+        actual_run = subprocess.run
+
+        def checked_process(*args, **kwargs):
+            # An old or mutated parity reader must fail *before* any child can
+            # inherit the deliberately hostile caller value below.
+            environment = kwargs.get("env", os.environ)
+            self.assertEqual(environment.get("GIT_NO_LAZY_FETCH"), "1")
+            return actual_run(*args, **kwargs)
 
         def checked(**kwargs):
             self.assertEqual(os.environ.get("GIT_NO_LAZY_FETCH"), "1")
@@ -274,6 +340,7 @@ class HistoryFixtureTests(unittest.TestCase):
                                   "fatal": True}]}
 
         with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0"}), \
+                mock.patch.object(subprocess, "run", side_effect=checked_process), \
                 mock.patch.object(parity.verifier, "verify", side_effect=checked), \
                 mock.patch.object(parity.verifier, "verify_ephemeral", side_effect=checked):
             result = self.parity_result()
@@ -301,6 +368,26 @@ class HistoryFixtureTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "LOCAL_GIT_HISTORY_MISSING.*" + oid):
                     compat._shipped_release_notes("v0.0.0", "RELEASE_NOTES_v0.0.0.md")
             self.assertIsNone(compat._shipped_release_notes("v0.0.0", "absent.md"))
+
+    def test_release_notes_need_only_their_own_tree_path(self) -> None:
+        import test_compat_manifest as compat
+
+        self.git("tag", "-a", "v0.0.0", "-m", "synthetic annotated tag", self.commits[-1])
+        self.remove_object(self.commits[-1] + ":src")
+        with mock.patch.object(compat, "ROOT", self.repo):
+            try:
+                self.assertEqual(compat._shipped_release_notes("v0.0.0", "RELEASE_NOTES_v0.0.0.md"),
+                                 "Synthetic release notes: candidate\n")
+            except unittest.SkipTest as error:
+                self.fail(f"unrelated release trees are not needed: {error}")
+            for suffix in (":docs", "^{tree}", ""):
+                with self.subTest(missing=suffix or "annotated tag target"):
+                    oid, contents = self.remove_object(self.commits[-1] + suffix)
+                    try:
+                        with self.assertRaisesRegex(unittest.SkipTest, "LOCAL_GIT_HISTORY_MISSING"):
+                            compat._shipped_release_notes("v0.0.0", "RELEASE_NOTES_v0.0.0.md")
+                    finally:
+                        self.restore_object(oid, contents)
 
     def test_current_tree_readers_name_missing_local_objects(self) -> None:
         import test_fork_init

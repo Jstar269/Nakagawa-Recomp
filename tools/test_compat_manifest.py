@@ -172,15 +172,20 @@ def _shipped_release_notes(tag: str, name: str) -> str | None:
         if present.returncode == 1:
             return None
         present.check_returncode()
-        # Only the tag's trees and the named notes blob are needed. Requiring all
-        # other release blobs would needlessly skip a partial clone with the notes.
-        require_local_history(ROOT, (tag,), label="release notes", include_blobs=False)
-        listing = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "-z", tag, "--", f"docs/{name}"],
-                                 capture_output=True, check=True)
-        if not listing.stdout:
-            return None
-        oid = listing.stdout.split(b"\t", 1)[0].split()[2].decode("ascii")
-        require_local_history(ROOT, (oid,), label=f"release notes {tag}")
+        # Walk only the path to these notes: unrelated omitted trees or blobs
+        # must not skip notes whose own objects are already available locally.
+        tree = f"{tag}^{{tree}}"
+        require_local_history(ROOT, (tree,), label="release notes", recursive=False)
+        for part, kind in (("docs", b"tree"), (name, b"blob")):
+            listing = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "-z", tree, "--", part],
+                                     capture_output=True, check=True)
+            if not listing.stdout:
+                return None
+            entry = listing.stdout.split(b"\t", 1)[0].split()
+            if entry[1] != kind:
+                return None
+            tree = entry[2].decode("ascii")
+            require_local_history(ROOT, (tree,), label=f"release notes {tag}", recursive=False)
         shipped = subprocess.run(["git", "-C", str(ROOT), "show", f"{tag}:docs/{name}"],
                                  capture_output=True, check=True)
     return shipped.stdout.decode("utf-8")
