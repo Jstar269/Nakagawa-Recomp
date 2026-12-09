@@ -2731,7 +2731,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     if (session->iso_path[0]) {
         NkPbpHomebrewView view = nk_pbp_homebrew_find_view(session->iso_path, homebrew_folder,
                                                            sizeof(homebrew_folder));
-        char problem[512] = "";
+        /* Room for the seed's longest sentence: a path of up to 400 characters, then the
+         * reason. The reason is the part the player needs, so it is never cut. */
+        char problem[1024] = "";
         if (view == NK_PBP_HB_VIEW_MISSING) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program in %.300s has no copy of its Memory Stick folder "
@@ -2760,7 +2762,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                                            session->memstick_root, problem, sizeof(problem))) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program's folder could not be put on its Memory Stick: "
-                     "%.400s", problem);
+                     "%s", problem);
             return NK_ERROR_IO;
         }
     }
