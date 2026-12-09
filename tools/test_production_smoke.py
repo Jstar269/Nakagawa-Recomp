@@ -32,12 +32,14 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import analyze  # noqa: E402
+import hle_manifest  # noqa: E402
 import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
 import title_codegen_plan  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
+from test_hle_manifest import LIVE_MEMO  # noqa: E402
 from test_iso_parity import (  # noqa: E402
     build_plain_mips_elf,
     build_psp_container,
@@ -142,6 +144,14 @@ def build_synthetic_decrypted_prx() -> bytes:
     phoff = struct.unpack_from("<I", module, 28)[0]
     struct.pack_into("<I", module, phoff + 28, 0x100)
     return bytes(module)
+
+
+def setUpModule() -> None:
+    """The package plans build the live HLE manifest in title_codegen_plan, which reads
+    hle_manifest.build_manifest by name at call time. LIVE_MEMO serves those builds (#4087)."""
+    patcher = mock.patch.object(hle_manifest, "build_manifest", LIVE_MEMO.build_manifest)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class TestProductionSmoke(unittest.TestCase):
