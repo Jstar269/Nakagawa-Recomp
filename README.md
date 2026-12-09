@@ -204,9 +204,13 @@ The ZIP isn't code-signed, so Windows may warn you the first time. The
 the published checksum and verify the build attestation for `nakagawa_player.exe`. If both checks pass, report
 the detection as a possible false positive to your antivirus vendor.
 
-**Updating from v0.0.3 or older:** extract v0.0.4 into a new folder. It finds your library, saves and settings, and
-**Rebuild all** in the library rebuilds the games an older version built. **CHECK FOR UPDATES** (Settings > Updates)
-asks GitHub for a newer version when you select it and links to its release page.
+**Updating from v0.0.3 or older:** close the old player, then extract v0.0.4 into a new folder. It finds your
+library, saves and settings in your per-user data folder, and **Rebuild all** in the library rebuilds the games an
+older version built. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own
+`data` folder instead, and a new folder does not find them: follow
+[portable mode](docs/SETUP.md#portable-mode-portabletxt) before you start the new version. Either way, keep the old
+folder until the new version shows your games and saves. **CHECK FOR UPDATES** (Settings > Updates) asks GitHub for
+a newer version when you select it and links to its release page.
 
 You need:
 
@@ -226,7 +230,7 @@ You need:
 | *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). In the development version (`main`) it plays a game in each of its six modes until the last life is lost, and records each score; a game played to its time limit hasn't been tried ([#3465](https://github.com/Jstar269/nakagawa-recomp/issues/3465)). |
 | *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
 | Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
-| Any other PSP game | No tier | The player imports it and builds a package, and usually names anything that isn't supported; some games end without naming a cause. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
+| Any other PSP game | No tier | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
 
 Ratings are the words the player shows. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
@@ -267,7 +271,9 @@ follow [`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md); interactive pla
 A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
 `v0.0.4` tag, whose player calls itself `0.0.4`.
 
-1. Build the player from a checkout: `mingw32-make player`.
+1. Get the source and build the player from its folder:
+   `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
+   `mingw32-make player`.
 2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
    Later games go in through the **Add a disc image you own** tile in the library.
 3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that

@@ -1006,8 +1006,11 @@ for one commit produce identical binaries was not measured; the check above reus
 
 ### Per-user state (writable)
 
-Everything the player writes lives outside the install image, under the per-user root, so an
-upgrade or a second extracted version finds the same library, saves and settings. On Windows
+By default everything the player writes lives outside the install image, under the per-user root, so an
+upgrade or a second extracted version finds the same library, saves and settings. Portable mode is the
+exception: with `portable.txt` beside the executable the root is the `data` folder beside it, inside the
+install image, and a new extracted version finds it only after it is copied
+([`SETUP.md`](SETUP.md#portable-mode-portabletxt)). On Windows
 the root is `%LOCALAPPDATA%\Nakagawa` (then `FOLDERID_LocalAppData`, then `%APPDATA%`; never
 `USERPROFILE` alone, `nk_platform_resolve_windows_data_base`). `--user-data-root=<folder>`
 moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
@@ -1048,8 +1051,12 @@ who wants the new folder moves the earlier ones away. Each launch
 still starts one child process per title (Section 2, Option C), with the #297 run-package and
 save-root semantics unchanged.
 
-Updates today: Check for updates (`src/player/update_check.c`) downloads a release ZIP into
-`<user data>\downloads\`, keeps it only when its SHA-256 matches the published `.sha256`, and
+Updates today: Check for updates (`src/player/update_check.c`) asks GitHub for a newer release. Only a build
+that carries both update-signing keys downloads it, and only when the release carries both signatures of its
+checksum file ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); no release and no build of `main` carries those
+keys yet, so the player links to the release page instead. Where the download is available it puts the
+release ZIP into
+`<user data>\downloads\`, keeps it only when its SHA-256 matches the signed `.sha256`, and
 INSTALL unpacks it into `<folder>.partial` beside the running version, checks every file
 `SHA256SUMS.txt` lists, and renames it into place. It never replaces the running version and
 never touches the per-user folders. Removing an extracted folder removes the install image

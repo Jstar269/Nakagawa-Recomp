@@ -987,7 +987,7 @@ step says the privacy promise once. The left rail below is a design that is not 
   primary, the way out last ("NOT NOW", "CANCEL"); a destructive action is a danger button and is never the
   default focus.
 - Focus is trapped in the dialog and starts on the first button; BACK closes it with the safe choice.
-- Cases to cover: unreadable or unsupported disc image (a store package is not a disc image), a different release of
+- Cases to cover: unreadable or unsupported disc image (a store package is not a disc image, except the PSN release of a UMD game, which is imported as its disc), a different release of
   a known game (add as Experimental), build failure (stage named, log path shown), controller disconnected, quit to
   library. A disc whose program can't be decrypted gets the plain reason and its folder, never a request for a
   key file.

@@ -8,10 +8,12 @@ the two showcase demos without a screen. To play a game you own, start with
 
 ## Prerequisites
 
-**Using the release ZIP?** It carries the build tools, so you need only item 1 and item 7 of this list. Go to
+**Using the release ZIP?** It carries the build tools, so you need only item 1 of this list, and item 7 once you
+want to play a game of your own. The two showcase demos in the library's **Test this PC** row need no game. Go to
 [Install, update and uninstall](#install-update-and-uninstall-windows).
 
-Everything a new Windows machine needs to build from source, in one list. The versions are floors; the
+Everything a new Windows machine needs to build from source, in one list (item 7 is needed only to play a game
+of your own, not to build the player or run its tests). The versions are floors; the
 [supported baseline](#supported-development-baseline) says what is tested.
 
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
@@ -22,10 +24,12 @@ Everything a new Windows machine needs to build from source, in one list. The ve
    SDL3, SDL3_ttf, and the Vulkan headers and loader.
 4. **CPython 3.15.x** (3.14.x is also accepted) on `PATH`. Read [PATH order](#path-order) before you install the Python tooling.
 5. **The Vulkan SDK**, a current release, from [LunarG](https://vulkan.lunarg.com/sdk/home).
-   LunarG Vulkan SDK 1.4.363.1 is recommended for Windows development.
+   LunarG Vulkan SDK 1.4.363.1 is recommended for Windows development. With no SDK installed, the build uses the
+   MSYS2 Vulkan headers and loader of item 3 instead (the [supported baseline](#supported-development-baseline)
+   gives the order); the SDK's `glslc` is needed only to regenerate the checked-in shader headers.
 6. **Git for Windows**, to clone the repository and fetch optional third-party source.
-7. **Your own copy of the game** as an `.iso`, or as a compressed `.cso`, `.zso` or `.chd`
-   ([Compressed disc images](#compressed-disc-images)). If its executable is encrypted, the player decrypts it
+7. **Your own copy of the game**, only to play one: an `.iso`, a compressed `.cso`, `.zso` or `.chd`
+   ([Compressed disc images](#compressed-disc-images)), or the `EBOOT.PBP` of a PSN release of a UMD game. If its executable is encrypted, the player decrypts it
    locally; see [Encrypted executables](#encrypted-executables).
    Nothing in this repository ships or downloads a game; see [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md).
 
@@ -307,9 +311,11 @@ Two known limits:
 
 ### Your saves: the shared Memory Stick
 
-A built game starts on one Memory Stick that every game shares, as on a PSP: `saves/Memory Stick`
-in the data folder ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The `saves`
-folder holds:
+A built game starts on one Memory Stick that every game shares, as on a PSP: the `Memory Stick` folder in
+Nakagawa's `saves` folder ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). On Windows that is
+`%LOCALAPPDATA%\Nakagawa\saves\Memory Stick`, beside the `data` folder and not inside it; in
+[portable mode](#portable-mode-portabletxt) or with `--user-data-root` it is `saves\Memory Stick` inside that data
+folder. The `saves` folder holds:
 
 | In `saves/` | What it is |
 | --- | --- |
@@ -364,8 +370,11 @@ when the lock can be handed to the game's process.
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
-carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. The unpacked folder, or the installed
+carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. In a normal install the unpacked folder, or the installed
 program, holds nothing you create, so installing and removing it never touches your games or saves.
+[Portable mode](#portable-mode-portabletxt) is the exception: there your library, saves and settings are in the
+`data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
+somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
 works) and start `bin\nakagawa_player.exe`. For a Start-menu or Desktop entry, right-click the executable and
@@ -415,8 +424,9 @@ picture cannot be written after the list changed, the list is put back and the f
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
 **Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, **CHECK FOR UPDATES** only looks for a newer release. A build that carries an update-signing key ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)) can then download its ZIP and install it, two more clicks; installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
-one. No release and no build of `main` carries that key yet, so the player says it doesn't download updates itself and links to the release page: unpack the new ZIP into a new folder yourself. Your data is in the per-user folders below, so the new version finds it. Delete the old folder when you
-are done with it.
+one. No release and no build of `main` carries that key yet, so the player says it doesn't download updates itself and links to the release page: unpack the new ZIP into a new folder yourself. Your data is in the per-user folders below, so the new version finds it; a portable copy keeps its data
+beside the program instead, so follow the update step under [portable mode](#portable-mode-portabletxt) first. Delete the old folder only after the new
+version shows your games and saves.
 
 **Uninstall the program.**
 
@@ -626,7 +636,9 @@ copy a patch version from another machine into setup instructions.
 
 ## 1. Install the core toolchain
 
-Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run:
+Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run the two commands below. On a new
+MSYS2 the first one can update MSYS2 itself and then ask to close the terminal: say yes, open the **UCRT64**
+terminal again and run `pacman -Syu` once more before the second command.
 
 ```bash
 pacman -Syu
@@ -737,9 +749,14 @@ the checked-in generated shader includes are current.
 
 ## 2. Supply local game inputs
 
+Skip this section if you only build the player or play through it: the player stages what a game needs when
+you add its disc image ([`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md)), and [section 3](#3-build)'s first build needs
+no game. This section is for a manual title build with the manager or direct Make.
+
 The repository intentionally excludes all game content. Keep private inputs in
-the Git-ignored `place_game_here/` folder. The canonical runtime/build layout
-is:
+the Git-ignored `place_game_here/` folder. The layout below is the one the Hot Shots Tennis
+title file uses; another title's manifest names its own modules and data
+([`assets/titles/README.md`](../assets/titles/README.md)):
 
 ```text
 place_game_here/
@@ -816,7 +833,8 @@ extractor. Its formerly audited `0.2.0` snapshot and the measured comparison bou
 are retained as historical evidence in
 [`ISSUE196_DIRECT_XB.md`](archive/ISSUE196_DIRECT_XB.md); no optional checkout is required.
 
-`third_party/` and `place_game_here/` are local-only and ignored by Git. If you use `tools/validate_assets.py`, its optional `tools/reference_hashes.json` reference file is also local-only; it is not required by the normal build.
+`place_game_here/` is local-only and ignored by Git. `third_party/` is not: it holds the tracked dependencies the
+project ships, with their notices, and Git ignores only what you add there outside those tracked folders. If you use `tools/validate_assets.py`, its optional `tools/reference_hashes.json` reference file is also local-only; it is not required by the normal build.
 
 ### Plain module inputs
 
@@ -878,8 +896,8 @@ The player also takes a compressed disc image: a `.cso` (versions 1 and 2), a `.
 exactly as it reads one you added yourself. The identity is the SHA-256 of every byte of the compressed file (what
 `sha256sum` prints for it); the name carries its first 16 hexadecimal digits, or all 64 when another image already
 has that name, so two different images of one disc, such as a retail dump and a fan translation, keep two
-expansions. This needs free space for the whole `.iso` (up to 1.8 GB for a UMD) beside the compressed file, which
-you can keep or move. The work runs on a background worker with progress and cancel: each add reads the whole
+expansions. This needs free space for the whole `.iso` (up to 1.8 GB for a UMD) on the drive that
+holds the player's data folder, not beside the compressed file, which you can keep or move. The work runs on a background worker with progress and cancel: each add reads the whole
 file for its identity, and a file with the same bytes as one added before, under any name or in any folder,
 reuses that expansion. Otherwise the expansion is written beside its final name, its size is checked, the file is
 read once more to check that it did not change meanwhile, and the expansion is renamed into place, so a cancelled
@@ -1192,7 +1210,7 @@ To verify that system fonts are in place:
    - **CHOOSE FONT FILES** opens a file picker; the import reads every `.pgf` file in the folder of the files you pick.
    - **REMOVE IMPORTED FONTS** removes the imports.
 
-   Each button reports its outcome on that page. The setup wizard's **Fonts and display** step shows the same line and has the same three buttons. Both work with a keyboard, a mouse or a controller.
+   Each button reports its outcome on that page. The setup wizard has no fonts step: its steps are Welcome, Options, Game and Verify, so import your fonts on this Settings page after it. The page works with a keyboard, a mouse or a controller.
 4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. The game starts either way.
 
 ## 3. Build
@@ -1203,6 +1221,9 @@ The public checkout's end-to-end display build and player launch is:
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
 mingw32-make --no-print-directory display-smoke-player
 ```
+
+The first line puts MSYS2 ahead of everything else on `PATH`. If that MSYS2 has its own Python, set `PYTHON` to
+your python.org interpreter first, as [PATH order](#path-order) describes, so the build keeps using it.
 
 This generates the source-owned display fixture, runs the full two-phase pipeline,
 verifies the presented framebuffer, builds the native player, and exercises its Play
@@ -1223,10 +1244,11 @@ comes from that manifest:
 If `-GameName` is omitted, the manager uses the manifest's `game_name` or a portable
 ID fallback; an explicit value overrides that selection. Direct Make is title-neutral
 but does not run the manager planner; it must receive the validated
-`TITLE_MANIFEST` and every title-derived Make value explicitly. Direct Make also does
-not discover the Vulkan SDK, so set `VULKAN_SDK` or pass it as a Make variable.
+`TITLE_MANIFEST` and every title-derived Make value explicitly. Direct Make finds
+the Vulkan SDK itself when `VULKAN_SDK` is unset, in the order the
+[supported baseline](#supported-development-baseline) gives; set `VULKAN_SDK` or pass it as a Make variable to name one.
 
-To build a generated v1 runtime package for an imported disc in the player library:
+To build a runtime package (`nakagawa-aot-package`, currently schema 3) for an imported disc in the player library:
 
 ```powershell
 python tools/nk_cli.py build-package <disc_id>
@@ -1414,7 +1436,8 @@ and everything is written when the game exits, aborts or writes a crash report. 
 outside, such as by the player's Stop or Task Manager, can lose its last 50 ms of output.
 
 Keyboard controls mirror a PSP layout: `X` = Cross/confirm, `Z` = Circle/back, `A` = Square,
-`S` = Triangle, `Q`/`W` = L/R, Enter = Start, Shift = Select, and arrow keys = D-pad.
+`S` = Triangle, `Q`/`W` = L/R, Enter = Start, Shift = Select, and arrow keys = D-pad. The analog stick is
+`I` (up), `K` (down), `J` (left) and `L` (right); the arrow keys do not move it.
 SDL3 gamepads use the south/east/west/north face buttons as Cross/Circle/Square/Triangle.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
 even while a frame is slow.
@@ -2113,9 +2136,9 @@ core runtime dependencies.
 
 The opt-in LLVM IR backend (`CODEGEN_BACKEND=llvm`, [`LLVM_BACKEND.md`](LLVM_BACKEND.md))
 compiles generated LLVM IR with Clang and links it with `llvm-link`; its tests also run `opt`.
-Install them from MSYS2 UCRT64 once:
+Install them once, in the MSYS2 **UCRT64** terminal (not PowerShell):
 
-```powershell
+```bash
 pacman -S --needed mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-llvm-tools
 ```
 
@@ -2182,8 +2205,8 @@ outside the published repository.
 - **`SDL3.dll` missing:** for the release package, keep `bin/SDL3.dll` beside `bin/nakagawa_player.exe`; for a source build, install the MSYS2 UCRT64 SDL3 package so `tools/copy_build_assets.ps1` stages it beside `build/nakagawa_player.exe`.
 - **The player says its launcher cannot start (exit code 4):** the launcher needs `SDL3_ttf.dll` and its dependency closure beside `nakagawa_player.exe` (the player never searches for it by name, so a copy only on `PATH` is not used), and its UI fonts in `assets/fonts/ui`. Install the MSYS2 UCRT64 `sdl3-ttf` package and re-run `mingw32-make player`, which stages the whole closure, the fonts and their licence notices; the workspace doctor reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`, and the player names the missing part in its message.
 - **`PUBLIC_SAFE=1` active:** the runtime always compiles with `PUBLIC_SAFE=1`; the private-backend mode was retired on 2026-10-25. This mode links the public replacements — `iso_public.c` for ISO9660 lookups driven by `PSP_ISO`, `pgf_public.c` for fonts, and the SDL3 audio backend — plus `pgd_unavailable.c`. Disc routes keep working; PGD-protected data is refused in this mode, and the runtime refuses encrypted `~PSP` executables; the player decrypts them before a build (see [Encrypted executables](#encrypted-executables)).
-- **Missing ISO or missing extracted assets:** `place_game_here/ISO/<game>.iso` must be present, and `place_game_here/EXTRACTED/PSP_GAME/USRDIR/xbdata_extracted` (or configured `SR_DATAROOT`) must be populated. `SR_DATAROOT` may instead hold the read-only `<archive>.xb` archives; the runtime mounts those directly ([#298](https://github.com/Jstar269/nakagawa-recomp/issues/298)).
-- **No late PRX exports / asset lookups fail:** restore the required `place_game_here/EXTRACTED/` layout (decrypted `libfont.prx`, `scePsmf_library.prx`, `scePsmfP_library.prx`).
+- **Missing ISO or missing extracted assets in a manual Hot Shots Tennis build:** a game added through the player needs none of this layout; the player stages its files. For the manual build, `place_game_here/ISO/<game>.iso` must be present, and `place_game_here/EXTRACTED/PSP_GAME/USRDIR/xbdata_extracted` (or configured `SR_DATAROOT`) must be populated. `SR_DATAROOT` may instead hold the read-only `<archive>.xb` archives; the runtime mounts those directly ([#298](https://github.com/Jstar269/nakagawa-recomp/issues/298)).
+- **No late PRX exports / asset lookups fail in a manual title build:** restore the `place_game_here/EXTRACTED/` layout with the modules that title's manifest names, from your own disc. For Hot Shots Tennis they are the decrypted `libfont.prx`, `scePsmf_library.prx` and `scePsmfP_library.prx`; another game names its own.
 - **PSP font missing or text not rendering:** Run `python tools/nk_cli.py fonts status` to see each slot's source, and `python tools/nk_cli.py fonts import <folder>` for any slot that is missing. Your imported fonts are in `<user data>/fonts/v2/` with a `manifest.json`. See [System fonts](#system-fonts).
 - **Clean build omits chunks:** use the unchanged two-process `all` target; do not rewrite it as `all: pipeline compile`.
 - **Watchdog fires:** `SR_WATCHDOG_EXIT` counts vblanks since the last newly
@@ -2222,8 +2245,10 @@ folders, found both by the account this PC names and by their shape) becomes `~`
 attach it.
 
 In the launcher, **Settings > Problem report** does the same: it lists every file with its size, **Create the
-report** writes the ZIP, and **Open folder** shows it. The launcher runs the command above with your
-Python, so without a Python it shows the command to run yourself instead of failing quietly. Creating
+report** writes the ZIP, and **Open folder** shows it. The launcher runs the command above with the
+Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
+other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
+command to run yourself instead of failing quietly. Creating
 the report runs the toolchain check, which can take a minute.
 
 ### Windows host pitfalls
