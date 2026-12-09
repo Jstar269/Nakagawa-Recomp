@@ -2027,43 +2027,42 @@ static void pf_run(void)
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == KS_CASE_PARTITION_HIGH_FRAG
 /* PSP-KERNEL-PARTITION-003: where High and HighAligned blocks go when two free ranges hold them.
-   partition-frag (PSP-KERNEL-PARTITION-002) found the user partition already in two free ranges
-   in the XMB context: the largest, and above it a smaller "top" range. This case reads that
-   layout first and sizes every block from it:
+   The user partition in the XMB context is already in several free ranges: the largest ("main")
+   and smaller ones above it, whose sizes are not known in advance. This case finds them first:
 
-   pf3-layout   St = sceKernelTotalFreeMemSize - sceKernelMaxFreeMemSize (the free bytes outside
-                the largest range, taken as one top range); Thi = the end of a High 0x100 block
-                (the top range's end); a High block of St bytes (F, expected to fill the top
-                range exactly, at Tlo = Thi - St); Mhi = the end of a High block of St + 0x100
-                bytes (too big for the top range: the largest range's end). Words: total, max,
-                St, Thi, F's address, Mhi, layout (1 when F's address is Thi - St and Mhi is
-                below it).
-   pf3-high-fit with F filling the top range, a High block A of Sa = St / 2 bytes takes the
-                largest range's top and a High 0x1000 spacer B goes below it; F and A are freed.
-                Then the top range (St bytes) is the highest range, the hole A left (Sa bytes,
-                smaller) lies below it, and the largest range's rest below B. Requests of
-                r = Sa / 2 bytes, each freed before the next: High, HighAligned at 0x100,
-                HighAligned at 0x10000. The highest range gives Thi - r rounded down, the best
-                fit Mhi - r rounded down, the largest range B - r rounded down. Words: Sa, r,
-                F, A, B, layout; uid and address of each request.
-   pf3-high-aligned-skip  the smallest alignment AL >= 0x10000 at which the top range cannot
-                hold r2 = 0x10000 bytes ((Thi - r2) rounded down to AL lies below Tlo); with F
-                filling the top range, A of r2 + AL + 0x10000 bytes at the largest range's top,
-                B below it; F and A freed. HighAligned r2 at AL, then High r2. Words: AL, r2, F,
-                A, B, layout; uid and address of each.
-   pf3-free-start, pf3-free-end  the free sizes before and after.
-   A row whose layout word is 0 makes no request. */
+   pf3-layout   E = the end of a High block of MaxFreeMemSize bytes (the main range's end; the
+                block's address is its start L). St = the largest size, in steps of 0x100, of a
+                High block that lands at or above E (binary search): the largest free range above
+                main. F, a High block of St bytes, gives its address Tlo; with F held, S2 = the same
+                search again (the next largest range above main, 0 when none). Words: total, max,
+                L, E, St, Tlo, S2, layout (1 when St >= S2 + 0x400 and St >= 0x1000 and Tlo >= E).
+   pf3-high-fit with F filling the St range, a High block A of sa = St - 0x100 bytes takes main's
+                top [E - sa, E), and a spacer B of S2 + 0x100 bytes goes right below it; then A and F
+                are freed. Free now: the St range above main, the hole A (sa < St bytes) at main's
+                top, and main's rest below B; every other range above main is at most S2 bytes. A
+                request of r bytes, S2 < r <= sa, each freed before the next: High, HighAligned at
+                0x100, HighAligned at 0x10000. The highest range gives the St range, best fit the
+                hole A. Words: sa, r, F, A, B, setup (1 when A is at E - sa and B right below it);
+                uid and address of each request.
+   pf3-high-aligned-skip  r2 = S2 + 0x100 bytes; AL = the smallest power of two >= 0x100 at which
+                the St range cannot hold r2 aligned. HighAligned r2 at AL, at AL / 2, then High r2.
+                Words: AL, r2; uid and address of each.
+   pf3-free-start, pf3-free-end  the free sizes before and after; pf3-free-end is FAIL unless both
+                equal pf3-free-start's (every block freed).
+   Each search makes at most PF3_SEARCH_STEPS allocations, each freed at once.
+   A row whose layout or setup word is 0 makes no request. */
 
 #define PF3_PART 2
 #define PF3_HIGH 1
 #define PF3_HIGH_ALIGNED 4
 #define PF3_WORDS 16u
+#define PF3_SEARCH_STEPS 24u
 
 struct pf3_layout {
+    uint32_t e;
     uint32_t st;
-    uint32_t thi;
     uint32_t tlo;
-    uint32_t mhi;
+    uint32_t s2;
     int ok;
 };
 
@@ -2091,12 +2090,12 @@ static void pf3_free(SceUID uid)
     }
 }
 
-static void pf3_free_sizes(const char *case_id)
+static void pf3_free_sizes(const char *case_id, uint32_t *out, const uint32_t *start)
 {
-    uint32_t out[2];
     out[0] = (uint32_t)sceKernelMaxFreeMemSize();
     out[1] = (uint32_t)sceKernelTotalFreeMemSize();
-    hle_record(case_id, "PASS", out[0], out, 2);
+    const int same = start == NULL || (out[0] == start[0] && out[1] == start[1]);
+    hle_record(case_id, same ? "PASS" : "FAIL", out[0], out, 2);
 }
 
 static void pf3_request(uint32_t *out, unsigned i, int type, SceSize size, uint32_t align)
@@ -2107,60 +2106,70 @@ static void pf3_request(uint32_t *out, unsigned i, int type, SceSize size, uint3
     pf3_free(uid);
 }
 
+/* 1 when a High block of `size` bytes lands at or above `e`. */
+static int pf3_above(uint32_t size, uint32_t e)
+{
+    const SceUID uid = pf3_alloc(PF3_HIGH, size, 0);
+    const int above = uid >= 0 && pf3_addr(uid) >= e;
+    pf3_free(uid);
+    return above;
+}
+
+/* The largest multiple of 0x100 below `limit` whose High block lands at or above `e`; 0 when even
+   0x100 does not. */
+static uint32_t pf3_search(uint32_t e, uint32_t limit)
+{
+    if (!pf3_above(0x100u, e)) {
+        return 0u;
+    }
+    uint32_t lo = 1u;              /* in units of 0x100: lands above */
+    uint32_t hi = limit >> 8;      /* does not (main is the only range holding `limit`) */
+    for (unsigned step = 0; step < PF3_SEARCH_STEPS && hi - lo > 1u; step++) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (pf3_above(mid << 8, e)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo << 8;
+}
+
 static void pf3_read_layout(struct pf3_layout *l)
 {
     uint32_t out[PF3_WORDS];
     pf3_fill(out);
     hle_step("pf3-layout");
-    const uint32_t total = (uint32_t)sceKernelTotalFreeMemSize();
-    const uint32_t max = (uint32_t)sceKernelMaxFreeMemSize();
-    out[0] = total;
-    out[1] = max;
-    l->st = total > max ? total - max : 0u;
-    out[2] = l->st;
-    const SceUID p = pf3_alloc(PF3_HIGH, 0x100u, 0);
-    const uint32_t pa = pf3_addr(p);
-    pf3_free(p);
-    l->thi = p >= 0 ? pa + 0x100u : 0u;
-    out[3] = l->thi;
+    out[0] = (uint32_t)sceKernelTotalFreeMemSize();
+    out[1] = (uint32_t)sceKernelMaxFreeMemSize();
+    const uint32_t m = out[1] & ~0xffu;
+    l->e = 0u;
+    l->st = 0u;
     l->tlo = 0u;
-    l->mhi = 0u;
-    if (l->st >= 0x4000u && (l->st & 0xffu) == 0u && p >= 0) {
-        const SceUID f = pf3_alloc(PF3_HIGH, l->st, 0);
-        l->tlo = pf3_addr(f);
-        out[4] = l->tlo;
-        pf3_free(f);
-        const SceUID m = pf3_alloc(PF3_HIGH, l->st + 0x100u, 0);
-        l->mhi = m >= 0 ? pf3_addr(m) + l->st + 0x100u : 0u;
-        out[5] = l->mhi;
-        pf3_free(m);
+    l->s2 = 0u;
+    l->ok = 0;
+    const SceUID x = m >= 0x10000u ? pf3_alloc(PF3_HIGH, m, 0) : -1;
+    if (x >= 0) {
+        out[2] = pf3_addr(x);
+        l->e = out[2] + m;
+        out[3] = l->e;
+        pf3_free(x);
+        l->st = pf3_search(l->e, m);
+        out[4] = l->st;
+        if (l->st != 0u) {
+            const SceUID f = pf3_alloc(PF3_HIGH, l->st, 0);
+            l->tlo = pf3_addr(f);
+            out[5] = l->tlo;
+            if (f >= 0) {
+                l->s2 = pf3_search(l->e, m);
+                out[6] = l->s2;
+            }
+            pf3_free(f);
+        }
+        l->ok = l->st >= 0x1000u && l->st >= l->s2 + 0x400u && l->tlo != HLE_SENTINEL && l->tlo >= l->e;
     }
-    l->ok = l->tlo != 0u && l->tlo == l->thi - l->st && l->mhi != 0u && l->mhi <= l->tlo;
-    out[6] = l->ok ? 1u : 0u;
-    hle_record("pf3-layout", "PASS", out[6], out, 7);
-}
-
-/* F fills the top range; A (`a_size`) takes the largest range's top and B (0x1000) lies below
-   it; F and A are freed. Writes F, A, B and the layout word to out[2..5]; returns B's uid (held)
-   or -1 when the layout is not as expected. */
-static SceUID pf3_hole(const struct pf3_layout *l, uint32_t a_size, uint32_t *out)
-{
-    const SceUID f = pf3_alloc(PF3_HIGH, l->st, 0);
-    const SceUID a = pf3_alloc(PF3_HIGH, a_size, 0);
-    const SceUID b = pf3_alloc(PF3_HIGH, 0x1000u, 0);
-    out[2] = pf3_addr(f);
-    out[3] = pf3_addr(a);
-    out[4] = pf3_addr(b);
-    const int ok = f >= 0 && a >= 0 && b >= 0 && out[2] == l->tlo && out[3] == l->mhi - a_size &&
-                   out[4] == out[3] - 0x1000u;
-    out[5] = ok ? 1u : 0u;
-    pf3_free(f);
-    pf3_free(a);
-    if (!ok) {
-        pf3_free(b);
-        return -1;
-    }
-    return b;
+    out[7] = l->ok ? 1u : 0u;
+    hle_record("pf3-layout", "PASS", out[7], out, 8);
 }
 
 static void pf3_high_fit(const struct pf3_layout *l)
@@ -2168,20 +2177,30 @@ static void pf3_high_fit(const struct pf3_layout *l)
     uint32_t out[PF3_WORDS];
     pf3_fill(out);
     hle_step("pf3-high-fit");
-    const uint32_t sa = (l->st / 2u) & ~0xffu;
-    const uint32_t r = (sa / 2u) & ~0xffu;
+    const uint32_t sa = l->st - 0x100u;
+    const uint32_t r = (l->s2 + (sa - l->s2) / 2u + 0xffu) & ~0xffu;
     out[0] = sa;
     out[1] = r;
-    if (l->ok && r >= 0x1000u) {
-        const SceUID b = pf3_hole(l, sa, out);
-        if (b >= 0) {
+    if (l->ok && r > l->s2 && r <= sa) {
+        const SceUID f = pf3_alloc(PF3_HIGH, l->st, 0);
+        const SceUID a = pf3_alloc(PF3_HIGH, sa, 0);
+        const SceUID b = pf3_alloc(PF3_HIGH, l->s2 + 0x100u, 0);
+        out[2] = pf3_addr(f);
+        out[3] = pf3_addr(a);
+        out[4] = pf3_addr(b);
+        const int ok = f >= 0 && a >= 0 && b >= 0 && out[2] == l->tlo && out[3] == l->e - sa &&
+                       out[4] == out[3] - (l->s2 + 0x100u);
+        out[5] = ok ? 1u : 0u;
+        pf3_free(a);
+        pf3_free(f);
+        if (ok) {
             pf3_request(out, 6u, PF3_HIGH, r, 0u);
             pf3_request(out, 8u, PF3_HIGH_ALIGNED, r, 0x100u);
             pf3_request(out, 10u, PF3_HIGH_ALIGNED, r, 0x10000u);
-            pf3_free(b);
         }
+        pf3_free(b);
     }
-    hle_record("pf3-high-fit", "PASS", out[7], out, 12);
+    hle_record("pf3-high-fit", "PASS", out[5], out, 12);
 }
 
 static void pf3_high_aligned_skip(const struct pf3_layout *l)
@@ -2189,32 +2208,32 @@ static void pf3_high_aligned_skip(const struct pf3_layout *l)
     uint32_t out[PF3_WORDS];
     pf3_fill(out);
     hle_step("pf3-high-aligned-skip");
-    const uint32_t r2 = 0x10000u;
-    uint32_t al = 0x10000u;
-    while (al < 0x1000000u && ((l->thi - r2) & ~(al - 1u)) >= l->tlo) {
+    const uint32_t r2 = l->s2 + 0x100u;
+    const uint32_t thi = l->tlo + l->st;
+    uint32_t al = 0x100u;
+    while (al < 0x800000u && ((thi - r2) & ~(al - 1u)) >= l->tlo) {
         al <<= 1;
     }
     out[0] = al;
     out[1] = r2;
-    if (l->ok && ((l->thi - r2) & ~(al - 1u)) < l->tlo && l->st >= r2) {
-        const SceUID b = pf3_hole(l, r2 + al + 0x10000u, out);
-        if (b >= 0) {
-            pf3_request(out, 6u, PF3_HIGH_ALIGNED, r2, al);
-            pf3_request(out, 8u, PF3_HIGH, r2, 0u);
-            pf3_free(b);
-        }
+    if (l->ok && r2 <= l->st && ((thi - r2) & ~(al - 1u)) < l->tlo && al >= 0x200u) {
+        pf3_request(out, 2u, PF3_HIGH_ALIGNED, r2, al);
+        pf3_request(out, 4u, PF3_HIGH_ALIGNED, r2, al >> 1);
+        pf3_request(out, 6u, PF3_HIGH, r2, 0u);
     }
-    hle_record("pf3-high-aligned-skip", "PASS", out[7], out, 10);
+    hle_record("pf3-high-aligned-skip", "PASS", out[3], out, 8);
 }
 
 static void pf3_run(void)
 {
     struct pf3_layout l;
-    pf3_free_sizes("pf3-free-start");
+    uint32_t start[2];
+    uint32_t end[2];
+    pf3_free_sizes("pf3-free-start", start, NULL);
     pf3_read_layout(&l);
     pf3_high_fit(&l);
     pf3_high_aligned_skip(&l);
-    pf3_free_sizes("pf3-free-end");
+    pf3_free_sizes("pf3-free-end", end, start);
 }
 #endif /* KS_CASE_PARTITION_HIGH_FRAG */
 
