@@ -5359,19 +5359,32 @@ class TestSanitizedBringup(unittest.TestCase):
         )
 
 
+def _synthetic_capture(target: int) -> tuple[str, bytes]:
+    """A synthetic code capture at ``target`` (made-up words, no game bytes) and the name the
+    runtime gives those bytes, which the build's capture check requires (#4010)."""
+    import code_capture
+
+    capture = code_capture.Capture(load=target, target=target, pc=target, ra=0,
+                                   data=(0x03E00008).to_bytes(4, "little") + bytes(4))
+    return code_capture.capture_file_name(capture), code_capture.capture_bytes(capture)
+
+
 class TestBringupCaptureRounds(unittest.TestCase):
     """The bring-up's code-capture rounds (#1933), on synthetic captures with the package build
     and the launch faked: no game, PSP or network."""
 
-    CAPTURE_A = "code_capture_08a10000_0123456789abcdef.nkcap"
-    CAPTURE_B = "code_capture_08a20000_fedcba9876543210.nkcap"
+    CAPTURE_A, CAPTURE_A_BYTES = _synthetic_capture(0x08A10000)
+    CAPTURE_B, CAPTURE_B_BYTES = _synthetic_capture(0x08A20000)
+    CAPTURE_BYTES = {CAPTURE_A: CAPTURE_A_BYTES, CAPTURE_B: CAPTURE_B_BYTES}
 
     setUp = TestSanitizedBringup.setUp
 
-    def _run(self, launches, *, capture_rounds=None, case_root=None):
+    def _run(self, launches, *, capture_rounds=None, case_root=None, before_build=None):
         """Run cmd_bringup with one entry of ``launches`` per launch: None runs to a presented
         frame; ("wrote" | "already holds" | "names", NAME) stops at capture NAME, writing it to
-        the run's SR_CODE_CAPTURE folder unless it says "names" (a capture it did not write)."""
+        the run's SR_CODE_CAPTURE folder unless it says "names" (a capture it did not write).
+        ``before_build(capture_dir)`` runs as each package build starts, after the round's own
+        capture check."""
         if case_root is None:
             case_root = self.root / f"case-{len(list(self.root.iterdir()))}"
         self.case_root = case_root
@@ -5388,7 +5401,16 @@ class TestBringupCaptureRounds(unittest.TestCase):
         pending = list(launches)
 
         def fake_package_build(build_args, stage_observer=None):
-            self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
+            if before_build is not None:
+                before_build(build_args.user_data_root / "cache" / "bringup" / "ULUS99998"
+                             / "captures")
+            # The package build's own capture step (its preflight) and codegen arguments: the
+            # set bring-up hands over, or else the title's folder read again.
+            build = argparse.Namespace(args=build_args, disc_id="ULUS99998",
+                                       reporter=argparse.Namespace(log=lambda _text: None))
+            captures = nk_cli._package_code_captures(build, build_args.user_data_root)
+            with nk_cli._code_captures_in_codegen_args(captures):
+                self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
             stage_observer("codegen", "START", 0)
             stage_observer("codegen", "PASS", 3)
             build_args.aot_stage_result = {"status": "REUSED", "reason": "NONE"}
@@ -5432,7 +5454,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
                 ))
             verb, name = step
             if verb != "names":
-                (Path(env["SR_CODE_CAPTURE"]) / name).write_bytes(b"NKCODE01" + bytes(28))
+                (Path(env["SR_CODE_CAPTURE"]) / name).write_bytes(self.CAPTURE_BYTES[name])
             target = name.split("_")[2]
             return FakeProcess(1, (
                 f"DISPATCH_STOP reason=target-not-executable target=0x{target}\n"
@@ -5578,6 +5600,37 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
         self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
         self.assertIn("PACKAGE_UNSUPPORTED_PATH: code-capture folder", self.printed)
+
+    def test_a_damaged_capture_is_a_named_codegen_failure_not_a_build(self):
+        """Bring-up checks its captures with the player's build rule (#4010): a file that does
+        not hold the bytes its name records is refused by name before any build."""
+        case_root = self.root / "damaged-case"
+        capture_dir = case_root / "work" / "user-data" / "cache" / "bringup" / "ULUS99998" / "captures"
+        capture_dir.mkdir(parents=True)
+        (capture_dir / self.CAPTURE_A).write_bytes(self.CAPTURE_B_BYTES)
+        status, report = self._run([], case_root=case_root)
+        self.assertEqual(status, 1)
+        self.assertEqual(self.build_user_args, [], "no build ran")
+        self.assertEqual(self.launch_envs, [])
+        self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
+        self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {self.CAPTURE_A} does "
+                      "not hold the bytes its name records", self.printed)
+
+    def test_a_rounds_build_translates_the_set_the_round_checked_and_reported(self):
+        """Bring-up hands its round's checked captures to the package build (#4010), so the
+        build translates the set the round's report counts, even when the folder gains a
+        capture after the round's check."""
+        def capture_arrives(folder):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / self.CAPTURE_B).write_bytes(self.CAPTURE_B_BYTES)
+
+        status, report = self._run([None], before_build=capture_arrives)
+        self.assertEqual(status, 0, report)
+        self.assertEqual(self.build_user_args, [None],
+                         "the build translates the round's checked set (none), not the folder")
+        self.assertTrue((self.capture_dir / self.CAPTURE_B).is_file())
+        self.assertNotIn("code_capture", report)
 
     def test_the_round_limit_option_is_checked(self):
         self.assertEqual(nk_cli._capture_rounds_argument("3"), 3)

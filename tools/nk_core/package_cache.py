@@ -1470,6 +1470,17 @@ def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
+def code_capture_options(codegen_user_args: str) -> dict[str, int]:
+    """``code_captures``: how many ``--code-capture`` options a build's codegen arguments carry.
+
+    Each names one recorded code capture the build translates (#1933, #4010). The options are
+    part of the package's cache metadata, so build-report.json says how many captures the
+    package was built with. Named only when there is one, so a build without captures keeps
+    its codegen options and cache key byte for byte."""
+    count = sum(1 for token in codegen_user_args.split() if token.startswith("--code-capture="))
+    return {"code_captures": count} if count else {}
+
+
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
     """Select the same map as the Make recipe and its final codegen arguments."""
     value = _package_make_variable(environment, "SYMBOL_MAP").strip()
