@@ -1713,6 +1713,9 @@ int sr_callback_find_in_table(uint32_t uid);
 void hle_register_osk_handlers(void);
 int sr_callback_table_unregister(uint32_t uid);
 void sr_ctrl_sample(void);
+#ifdef __3DS__
+void nk_lite_poll_pad(void);
+#endif
 /* Late pad sampling and its latency measure (hle_input.c, ace.h); host-side only. */
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;

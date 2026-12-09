@@ -64,6 +64,9 @@ void nk_overlay_host_unbind(NkOverlayHost *host);
    after an unbind; for nk_ui_sdlr_get_stats (tests/native/test_overlay_host.c). */
 struct NkUiSdlr;
 const struct NkUiSdlr *nk_overlay_host_backend(const NkOverlayHost *host);
+/* The UI font bytes the host has read so far (nk_ui_ttf_loaded_bytes): the Japanese face
+   counts only once a page needed it (#4027). 0 for NULL. */
+size_t nk_overlay_host_font_bytes(const NkOverlayHost *host);
 
 /* The overlay's text engine and UI fonts on their own, for the runtime's other nk_ui surface,
    Ace Mode's in-game UI (src/rt/gpu_sdl3vk/ace_ui.h): the same search as
@@ -72,6 +75,11 @@ typedef struct NkOverlayFonts NkOverlayFonts;
 NkOverlayFonts *nk_overlay_fonts_create(const char *ui_root, char *error, size_t error_size);
 const NkUiTextBackend *nk_overlay_fonts_text(const NkOverlayFonts *fonts);
 void nk_overlay_fonts_destroy(NkOverlayFonts *fonts);
+
+/* One font set per process (#4027): a host and an NkOverlayFonts for the same ui_root share one
+   set of fonts, read once and freed with its last user. How many sets are open now, for a test
+   and the memory count. */
+unsigned nk_overlay_font_sets_open(void);
 
 /* The controller family the controls page names buttons for. */
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host);

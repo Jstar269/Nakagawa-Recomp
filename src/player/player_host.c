@@ -45,6 +45,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
         { "CWCheat database (*.db, *.ini)", "db;ini" },
         { "All Files (*.*)", "*" }
     };
+    static const SDL_DialogFileFilter apk_filters[] = {
+        { "Android app (*.apk)", "apk" }
+    };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
     if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
@@ -55,6 +58,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, true);
     } else if (what == PLAYER_HOST_PICK_CHEAT_DB) {
         SDL_ShowOpenFileDialog(callback, userdata, window, cheat_db_filters, 2,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_APK) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,
                                start_folder, false);
     } else {
         SDL_ShowOpenFileDialog(callback, userdata, window, disc_filters, 2,

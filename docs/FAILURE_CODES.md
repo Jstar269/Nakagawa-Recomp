@@ -183,6 +183,7 @@ The **Where** column of each table names the places a code can appear:
 
 | Code | Where | Meaning |
 | --- | --- | --- |
+| `ANDROID_EXPORT_STOCK_ONLY` | player | Build for Android makes the stock package only: the app imports no enhanced or Ace package. |
 | `BUILD_PACKAGE_FAILED` | report | The package could not be assembled. |
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
 | `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
@@ -191,6 +192,7 @@ The **Where** column of each table names the places a code can appear:
 | `PACKAGE_BUILD_INCOMPLETE` | route | The build finished without every file the package needs. |
 | `PACKAGE_BUILD_IN_PROGRESS` | player | A package build is already running. |
 | `PACKAGE_BUILD_REFUSED` | player | The build's preflight refused to start it. |
+| `PACKAGE_CODE_CAPTURE_INVALID` | route | A code capture a run recorded for the title (#1933) is damaged, or its name does not match its bytes, so the build's preflight refuses it rather than build without it. The message names the file and its folder: remove it and build again. The player shows it on the **Build not started** card (`PACKAGE_BUILD_REFUSED`). |
 | `PACKAGE_DISK_FULL` | player | The disk filled up during the build. |
 | `PACKAGE_INPUT_CHANGED` | route | An input changed while the package was being built. |
 | `PACKAGE_INPUT_MISSING` | route | An input file the package needs is missing. |
@@ -280,6 +282,13 @@ The **Where** column of each table names the places a code can appear:
 
 | Code | Where | Meaning |
 | --- | --- | --- |
+| `ANDROID_APK_PICKER_FAILED` | player | Build for Android: the file picker for the Nakagawa APK could not open, or returned a file too deep to read. |
+| `ANDROID_APK_REQUIRED` | player | Build for Android: no Nakagawa APK was named, so there is no SDL3 to link the game against. |
+| `ANDROID_APK_UNREADABLE` | player | Build for Android: the file chosen as the Nakagawa APK could not be read as an APK. |
+| `ANDROID_APK_UNUSABLE` | player | Build for Android: the APK holds no whole arm64 `libSDL3.so`, so it is not a Nakagawa APK the game can be built for. |
+| `ANDROID_NDK_MISSING` | player | Build for Android: Google's Android NDK, at the version the app is built with, is not installed. Nakagawa does not download it; the dialog says how to install it. |
+| `ANDROID_NDK_UNUSABLE` | player | Build for Android: the NDK named for the build has no Clang for the app's arm64 target. |
+| `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
 | `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |
