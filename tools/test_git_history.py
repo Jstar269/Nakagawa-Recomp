@@ -48,7 +48,8 @@ def require_local_history(
 ) -> None:
     """Preflight the objects a history test will read, without fetching them.
 
-    Git's explicit missing-object output is the only reason for a local SKIP.
+    Missing objects and ancestry hidden by a shallow boundary are the only
+    reasons for a local SKIP.
     Other Git errors propagate; semantic failures in the tested tool never enter
     this helper. Hosted jobs that promise the history fail when it is incomplete.
     ``ranges`` checks commit ancestry without requiring unrelated older trees.
@@ -95,6 +96,35 @@ def require_local_history(
         if objects.stderr:
             raise RuntimeError(f"could not traverse local Git objects: {objects.stderr}")
         missing([line[1:] for line in objects.stdout.splitlines() if line.startswith("?")])
+
+        def incomplete_shallows(visited: Sequence[str]) -> list[str]:
+            shallow = run_git(["rev-parse", "--git-path", "shallow"], cwd=repo,
+                              capture_output=True, text=True, check=True)
+            if shallow.stderr:
+                raise RuntimeError(f"could not locate shallow Git history: {shallow.stderr}")
+            shallow_path = Path(shallow.stdout.strip())
+            if not shallow_path.is_absolute():
+                shallow_path = repo / shallow_path
+            try:
+                boundaries = set(shallow_path.read_text(encoding="ascii").splitlines())
+            except FileNotFoundError:
+                boundaries = set()
+            relevant = boundaries.intersection(visited)
+            incomplete = []
+            for oid in sorted(relevant):
+                # Read the stored header: revision walking intentionally hides
+                # parents at a shallow boundary. An actual root has no hidden
+                # ancestry, even if a shallow file happens to name it.
+                commit = run_git(["cat-file", "commit", oid], cwd=repo, capture_output=True, check=True)
+                if commit.stderr:
+                    raise RuntimeError("could not inspect a shallow Git commit")
+                header = commit.stdout.split(b"\n\n", 1)[0]
+                if any(line.startswith(b"parent ") for line in header.splitlines()):
+                    incomplete.append(oid)
+            return incomplete
+
+        if walk:
+            missing(incomplete_shallows(objects.stdout.splitlines()), detail="shallow ancestry ends at")
         for history_range in ranges:
             ancestors = run_git(
                 ["rev-list", "--missing=print", history_range, "--"],
@@ -103,27 +133,16 @@ def require_local_history(
             if ancestors.stderr:
                 raise RuntimeError(f"could not traverse local Git ancestry: {ancestors.stderr}")
             missing([line[1:] for line in ancestors.stdout.splitlines() if line.startswith("?")])
-            # A shallow boundary deliberately hides parents from rev-list, even
-            # when both endpoint commits are present. A boundary at the base is
-            # sufficient; one between it and the candidate can hide the ancestry
-            # the verifier needs. Do not turn a complete, unrelated history into
-            # a missing-history skip.
-            shallow = run_git(["rev-parse", "--git-path", "shallow"], cwd=repo,
-                              capture_output=True, text=True, check=True)
-            shallow_path = Path(shallow.stdout.strip())
-            if not shallow_path.is_absolute():
-                shallow_path = repo / shallow_path
-            try:
-                boundaries = set(shallow_path.read_text(encoding="ascii").splitlines())
-            except FileNotFoundError:
-                boundaries = set()
-            relevant = boundaries.intersection(ancestors.stdout.splitlines())
+            # A boundary at the base is sufficient; one between the endpoints
+            # can hide required ancestry. Complete unrelated histories remain
+            # semantic results for the verifier, not missing-history skips.
+            relevant = incomplete_shallows(ancestors.stdout.splitlines())
             if relevant:
                 base, candidate = history_range.split("..")
                 ancestry = run_git(["merge-base", "--is-ancestor", base, candidate], cwd=repo,
                                    capture_output=True, text=True, check=False)
                 if ancestry.returncode == 1:
-                    missing(sorted(relevant), detail="shallow ancestry ends at")
+                    missing(relevant, detail="shallow ancestry ends at")
                 ancestry.check_returncode()
 
 
@@ -417,6 +436,48 @@ class HistoryFixtureTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"NK_PRIVATE_AUTHORITY": str(self.repo)}):
             case.run(result)
         self.assert_missing_skip(result, oid)
+
+    def test_private_replay_rejects_hidden_shallow_authority_history(self) -> None:
+        import test_admit_paths as admission
+
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="nk-history-authority-")))
+        authority = outside / "authority"
+        run_git(["clone", "--quiet", "--no-checkout", str(self.repo), str(authority)],
+                cwd=self.repo, capture_output=True, check=True)
+        ledger = authority / admission.admit_paths.TRUSTED_LEDGER
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text('{"records": []}\n', encoding="utf-8")
+        (authority / ".git" / "shallow").write_text(self.commits[-1] + "\n", encoding="ascii")
+        middle = self.commits[1]
+        (authority / ".git" / "objects" / middle[:2] / middle[2:]).unlink()
+        case = admission.RecompJsonRegressionTest("test_records_and_controls_are_byte_identical")
+        case.BASE, case.PR_HEAD, case.ADMITTED = self.commits
+        result = unittest.TestResult()
+        with mock.patch.object(admission, "ROOT", self.repo), \
+                mock.patch.dict(os.environ, {"NK_PRIVATE_AUTHORITY": str(authority)}):
+            case.run(result)
+        self.assert_missing_skip(result, self.commits[-1])
+        self.assertIn("private admission replay", result.skipped[0][1])
+
+    def test_full_walk_keeps_complete_history_and_ignores_unrelated_boundaries(self) -> None:
+        tree = self.git("rev-parse", self.commits[-1] + "^{tree}")
+        unrelated = self.git("commit-tree", tree, "-m", "unrelated shallow root")
+        for boundary in (None, unrelated, self.commits[0]):
+            with self.subTest(boundary=boundary):
+                if boundary:
+                    (self.repo / ".git" / "shallow").write_text(boundary + "\n", encoding="ascii")
+                try:
+                    require_local_history(self.repo, ("HEAD",), label="complete full walk", walk=True)
+                except unittest.SkipTest as error:
+                    self.fail(f"no required ancestor is hidden here: {error}")
+
+    def test_current_tree_does_not_require_ancestors_behind_a_shallow_boundary(self) -> None:
+        (self.repo / ".git" / "shallow").write_text(self.commits[-1] + "\n", encoding="ascii")
+        self.remove_object(self.commits[1])
+        try:
+            require_local_history(self.repo, ("HEAD",), label="current tree only")
+        except unittest.SkipTest as error:
+            self.fail(f"this consumer requires no ancestry: {error}")
 
 
 if __name__ == "__main__":
