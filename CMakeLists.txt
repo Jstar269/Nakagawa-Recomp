@@ -682,6 +682,13 @@ target_include_directories(test_package_builder PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
 target_link_libraries(test_package_builder PRIVATE nakagawa_core)
+# The same definitions as the Makefile's PACKAGE_BUILDER_TEST_BIN_CMD: the regression switch
+# keeps find_python_pass off the host's own interpreters (#3924).
+target_compile_definitions(test_package_builder PRIVATE
+    NK_PLAYER_UI_REGRESSION_TEST
+    PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
+    SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
+)
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 endif()
