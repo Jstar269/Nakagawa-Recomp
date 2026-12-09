@@ -107,6 +107,72 @@ class TestContainedDeleteSelftest(unittest.TestCase):
         self.assertIn("backend=3ds-fat-sdmc contained=1", out)
         self.assertIn("FAT operations checked", out)
 
+    @unittest.skipIf(os.name == "nt", "FAT adapter exercises the POSIX test filesystem")
+    def test_3ds_fresh_card_answers_free_space_and_paths(self):
+        # hle_io.c and hle_host.c's own text, built over the FAT backend: on a card with no
+        # Memory Stick folder yet, the free-space count and a Memory Stick path make the
+        # folder first, as the PC does, instead of answering a host I/O error.
+        free_space = hle_sources.function_text("static int io_memstick_card_free(uint64_t *free_clusters) {")
+        dir_path = hle_sources.function_text("static char *host_dir_path_alloc(const char *guest) {")
+        file_path = hle_sources.function_text("char *host_path_alloc(const char *guest) {")
+        source = Path(self.tmp) / "fresh_card.c"
+        source.write_text(r'''
+#define SR_CD_TEST_FAT 1
+#include "vfs_contained.h"
+#include <dirent.h>
+#include <stdint.h>
+#include <stdlib.h>
+#define SR_HOST_PATH_SEP '/'
+/* The PC's folder creation must not be what makes the folder here. */
+__attribute__((unused)) static int sr_ensure_directory_utf8(const char *path) { (void)path; return 0; }
+static uint32_t io_memstick_card_clusters(void) { return 1000u; }
+/* The walk needs the folder to exist, as io_virtual_ms_walk's opendir does; it counts 7 used. */
+static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    closedir(d);
+    *clusters += 7u;
+    return 1;
+}
+''' + dir_path + "\n" + free_space + "\n" + file_path + r'''
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    if (setenv("SR_MEMSTICK", argv[1], 1) != 0) return 2;
+    if (!strcmp(argv[2], "free")) {
+        uint64_t free_clusters = 0;
+        if (!io_memstick_card_free(&free_clusters) || free_clusters != 993u) {
+            printf("FRESH_CARD_FREE_FAILED %llu\n", (unsigned long long)free_clusters);
+            return 1;
+        }
+    } else {
+        char *path = host_path_alloc("PSP/SAVEDATA");
+        if (!path) { puts("FRESH_CARD_PATH_FAILED"); return 1; }
+        free(path);
+    }
+    puts("FRESH_CARD_OK");
+    return 0;
+}
+''', encoding="utf-8", newline="\n")
+        exe = Path(self.tmp) / "fresh_card"
+        build = subprocess.run(
+            [CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", RT, *POSIX_PROFILE,
+             "-o", str(exe), str(source)], capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr[-4000:])
+        card = Path(self.tmp) / "card"
+        for name in ("free", "path"):
+            stick = card / name / "3ds" / "nakagawa-lite" / "TEST01234" / "ms0"
+            self.assertFalse(stick.exists())
+            run = subprocess.run([str(exe), str(stick), name], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("FRESH_CARD_OK", run.stdout)
+            self.assertTrue(stick.is_dir())
+        blocked = card / "blocked"
+        blocked.write_bytes(b"")
+        run = subprocess.run([str(exe), str(blocked / "ms0"), "free"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("FRESH_CARD_FREE_FAILED", run.stdout)
+        self.assertIn("could not be read to compute the card's used space", run.stderr)
+
     @unittest.skipIf(os.name == "nt", "drive-colon fixture uses a POSIX host directory")
     def test_3ds_platform_limits_sd_output_to_its_own_directory(self):
         # The SDK builds the same source for ARM. Here two directory names stand

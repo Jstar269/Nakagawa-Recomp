@@ -1633,34 +1633,45 @@ static inline sr_cd_status sr_cd__fat_mkdir(const char *path) {
     return S_ISDIR(info.st_mode) ? SR_CD_ALREADY_EXISTS : SR_CD_NOT_A_DIRECTORY;
 }
 
-static inline sr_cd_status sr_cd_root_open(const char *path, sr_cd_root *out) {
-    if (!out) return SR_CD_INVALID_PATH;
-    out->path[0] = '\0';
-    if (!path || !*path || strlen(path) >= sizeof(out->path)) return SR_CD_INVALID_PATH;
+/* Make the title's Memory Stick folder, and any folder above it, when the card
+ * has none yet: the PC creates its Memory Stick folder before the first Memory
+ * Stick operation, and a fresh SD card must answer the same way. On the console
+ * only the configured sdmc: root is accepted. The PC fixture creates the
+ * missing components of its stand-in root. */
+static inline sr_cd_status sr_cd_fat_ensure_root(const char *path) {
+    if (!path || !*path || strlen(path) >= SR_CD_HOST_PATH_MAX) return SR_CD_INVALID_PATH;
 #ifndef SR_CD_TEST_FAT
     if (strcmp(path, sr_ms0_root()) != 0 || !sr_cd_rel_is_acceptable(path + sizeof("sdmc:/") - 1u))
         return SR_CD_INVALID_PATH;
+    const size_t first = sizeof("sdmc:/") - 1u;
+#else
+    const size_t first = path[0] == '/' ? 1u : 0u;
 #endif
     struct stat info;
     sr_cd_status st = sr_cd__fat_inspect(path, &info);
-#ifndef SR_CD_TEST_FAT
     if (st == SR_CD_NOT_FOUND) {
         char directory[SR_CD_HOST_PATH_MAX];
         strcpy(directory, path);
-        for (char *p = directory + sizeof("sdmc:/") - 1u; ; ++p) {
+        for (char *p = directory + first; ; ++p) {
             if (*p != '/' && *p != '\0') continue;
             char end = *p;
             *p = '\0';
-            st = sr_cd__fat_mkdir(directory);
+            if (mkdir(directory, 0777) != 0 && errno != EEXIST) return sr_cd__fat_errno();
             *p = end;
-            if (st != SR_CD_OK && st != SR_CD_ALREADY_EXISTS) return st;
             if (!end) break;
         }
         st = sr_cd__fat_inspect(path, &info);
     }
-#endif
     if (st != SR_CD_OK) return st;
-    if (!S_ISDIR(info.st_mode)) return SR_CD_NOT_A_DIRECTORY;
+    return S_ISDIR(info.st_mode) ? SR_CD_OK : SR_CD_NOT_A_DIRECTORY;
+}
+
+static inline sr_cd_status sr_cd_root_open(const char *path, sr_cd_root *out) {
+    if (!out) return SR_CD_INVALID_PATH;
+    out->path[0] = '\0';
+    if (!path || !*path || strlen(path) >= sizeof(out->path)) return SR_CD_INVALID_PATH;
+    sr_cd_status st = sr_cd_fat_ensure_root(path);
+    if (st != SR_CD_OK) return st;
     strcpy(out->path, path);
     return SR_CD_OK;
 }
@@ -1841,11 +1852,18 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
     if (info.st_nlink != 1) return SR_CD_NOT_CONTAINED;
     if (!strcmp(src, dst)) return SR_CD_OK;
     st = sr_cd__fat_inspect(dst, &info);
-    /* libctru rename() replaces by deleting the destination and retrying.
-     * The native path uses the file-only IPC instead. FAT has no atomic
-     * replacement IPC, so keep an existing destination intact. */
-    if (st == SR_CD_OK) return replace ? SR_CD_UNSUPPORTED_HOST : SR_CD_ALREADY_EXISTS;
-    if (st != SR_CD_NOT_FOUND) return st;
+    if (st == SR_CD_OK) {
+        if (!replace) return SR_CD_ALREADY_EXISTS;
+        if (S_ISDIR(info.st_mode)) return SR_CD_IS_DIRECTORY;
+        if (info.st_nlink != 1) return SR_CD_NOT_CONTAINED;
+        /* FAT has no atomic replacing rename. The destination is removed and
+         * then `from` is renamed. A stop between the two leaves `from` whole
+         * at its own name and nothing at `to`: only the content the caller
+         * asked to replace is gone, never the content moving there. */
+        if (unlink(dst) != 0) return sr_cd__fat_errno();
+    } else if (st != SR_CD_NOT_FOUND) {
+        return st;
+    }
 #ifdef SR_CD_TEST_FAT
     return rename(src, dst) == 0 ? SR_CD_OK : sr_cd__fat_errno();
 #else

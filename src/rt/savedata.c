@@ -1087,8 +1087,12 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
         return 0;
 #ifdef SR_CD_BACKEND_3DS
     /* One archive write for each staged member or journal, then one file flush. */
-    ok = !n || (n <= INT32_MAX && write(fileno(f), data, n) == (ssize_t)n);
-    if (!ok && nospace) *nospace = n <= INT32_MAX && errno == ENOSPC;
+    errno = 0;
+    ssize_t wrote = -1;
+    if (n && n <= INT32_MAX) wrote = write(fileno(f), data, n);
+    ok = !n || wrote == (ssize_t)n;
+    /* A short count sets no errno: the card took what it had room for. */
+    if (!ok && nospace) *nospace = wrote >= 0 || errno == ENOSPC;
     (void)mtime;
     time_ok = 0; /* SD devoptab exposes no timestamp setter. */
 #else
@@ -1478,12 +1482,6 @@ static int sd_roll_back(SavedataDir *d, const SdRecord *r, int *leftover) {
         (void)prev_name(pn, sizeof(pn), sl->name);
         (void)stage_name(sn, sizeof(sn), i);
         if (act[i] == RESTORE) {
-#ifdef SR_CD_BACKEND_3DS
-            /* This member is the verified new content. The old backup is still
-             * present, and a retry after dropping the member can restore it. */
-            if (m[i].present && !sd_drop(d, sl->name, sl->name)) return 0;
-            m[i].present = 0;
-#endif
             if (!sd_rename(d, pn, sl->name, m[i].present)) return 0;
             p[i].present = 0;
         } else if (act[i] == REMOVE) {

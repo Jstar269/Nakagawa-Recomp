@@ -110,7 +110,9 @@ char *sr_utf8_join_alloc(const char *left, const char *right, char separator) {
 static char *host_dir_path_alloc(const char *guest) {
     if (!guest) return NULL;
     const char *root = sr_ms0_root();
-#ifndef SR_CD_BACKEND_3DS
+#ifdef SR_CD_BACKEND_3DS
+    if (sr_cd_fat_ensure_root(root) != SR_CD_OK) return NULL;
+#else
     if (!sr_ensure_directory_utf8(root)) return NULL;
 #endif
     size_t root_len = strlen(root), guest_len = strlen(guest);
@@ -1048,7 +1050,12 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         struct stat child;
 #ifdef SR_CD_BACKEND_3DS
         char child_rel[SR_CD_REL_MAX];
-        if (!sr_cd_entry_name_is_acceptable(entry->d_name, strlen(entry->d_name))) continue;
+        if (!sr_cd_entry_name_is_acceptable(entry->d_name, strlen(entry->d_name))) {
+            fprintf(stderr, "sceIoDopen: host name '%s' in '%s' is not a contained Memory Stick "
+                            "name; skipping one entry\n", entry->d_name, guest_path);
+            list->skipped++;
+            continue;
+        }
         sr_cd_status child_st = sr_cd__fat_leaf_rel(rel, entry->d_name, child_rel);
         if (child_st == SR_CD_OK) child_st = sr_cd_fat_stat(&root, child_rel, &child);
         if (child_st == SR_CD_NOT_FOUND) continue;
