@@ -159,7 +159,7 @@ def store_state_findings(rel, lines):
             if len(matches) != 1:
                 findings.append(f"{rel}: {len(matches)} lines of the form {shape.pattern}")
             allowed.update(matches)
-    for name, (ctype, _, owner, _) in STORE_STATES.items():
+    for name, (ctype, *_) in STORE_STATES.items():
         storage = re.compile(rf"\b{name}{STORAGE}\b")
         definition = re.compile(rf"\s*{ctype}\s+{name}{STORAGE}(?:\s*=\s*0[uU]?)?\s*;\s*")
         rename = re.compile(rf"\s*#\s*(?:define|undef)\s+{name}\b.*")
