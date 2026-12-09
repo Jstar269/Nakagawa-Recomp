@@ -351,7 +351,7 @@ Download and verify the artifact as for the Windows bundle (`gh attestation veri
 
 ```sh
 find "$BUNDLE" -type f -exec chmod 0644 {} +
-find "$BUNDLE/bin" -type f -exec sh -c 'for f; do [ "$(head -c 4 "$f" | od -An -tx1 | tr -d "[:space:]")" = 7f454c46 ] && chmod 0755 "$f"; done' sh {} +
+find "$BUNDLE/bin" -type f -exec sh -c 'for f; do if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d "[:space:]")" = 7f454c46 ]; then chmod 0755 "$f"; fi; done' sh {} +
 ```
 
 Assemble the stage and its independent reference layout as for the ZIP, without `prereqs/` (the Linux package build uses the system's compiler, Make and CPython): `bin/` and `toolchain.json` from the bundle, `source/` from the frozen export, and the root release files. Then write the archive, with the downloaded bundle as `--approved-bundle`:
