@@ -1663,9 +1663,12 @@ bool player_stage_prepare_document(const char *uri, const char *display_name, in
                                         error, error_size)) return false;
     if (!font || stage_import_pgf_name(name)) return true;
     if (error && error_size) {
+        /* At most 100 bytes of the name, cut at a whole character. */
+        char shown[101];
+        player_stage_document_label(name, shown, sizeof(shown));
         snprintf(error, error_size,
-                 "The provider's file name \"%.100s\" does not identify a .pgf font. "
-                 "Choose it from a location that supplies its .pgf name.", name);
+                 "The provider's file name \"%s\" does not identify a .pgf font. "
+                 "Choose it from a location that supplies its .pgf name.", shown);
     }
     name[0] = '\0';
     return false;

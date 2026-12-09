@@ -311,10 +311,12 @@ typedef struct {
     char *uri;
     /* A font pick (#4031): every picked document, checked and imported in turn into
        font_result. font_document is the result of the document being copied now, font_check
-       whether that copy is only checked, and font_step of font_steps which copy it is. */
+       whether that copy is only checked, font_checked the outcome of its earlier check (NULL
+       when it had none), and font_step of font_steps which copy it is. */
     PlayerFontPick *fonts;
     NkFontImportResult *font_document;
     bool font_check;
+    const NkFontFileOutcome *font_checked;
     int font_step;
     int font_steps;
     PlayerStageImportLease *lease;
@@ -354,6 +356,10 @@ static bool content_import_font(void *ctx, const char *path, const char *name,
     if (job->font_check) {
         return nk_font_check_named_file(job->dir, name, job->font_document, error, error_size);
     }
+    if (job->font_checked) {
+        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,
+                                           job->font_document, error, error_size);
+    }
     return nk_font_import_named_file(job->data_root, job->dir, name,
                                     job->font_document, error, error_size);
 }
@@ -384,13 +390,15 @@ static PlayerStageImportOptions content_import_options(PlayerContentImport *job)
 /* One document of a font pick (player_font_import_documents), copied into the font inbox
    and checked or imported from there by content_import_font. */
 static bool content_import_font_document(void *ctx, int step, int steps, const char *uri,
-                                         bool check_only, NkFontImportResult *one,
+                                         bool check_only, const NkFontFileOutcome *checked,
+                                         NkFontImportResult *one,
                                          char *name, size_t name_size,
                                          char *error, size_t error_size) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     char path[NK_MAX_PATH];
     job->font_document = one;
     job->font_check = check_only;
+    job->font_checked = checked;
     job->font_step = step;
     job->font_steps = steps;
     return player_host_import_content_uri(uri, job->dir, true, content_import_options(job),

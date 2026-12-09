@@ -71,6 +71,11 @@ static bool font_name_equals_nocase(const char *name, const char *want) {
     return *a == 0 && *b == 0;
 }
 
+/* The one .pgf of a PSP's font folder that no game font slot uses (docs/SETUP.md). */
+static bool font_name_is_psp_non_game_font(const char *name) {
+    return font_name_equals_nocase(name, "arib.pgf");
+}
+
 bool nk_font_is_psp_font_filename(const char *name) {
     if (!name) return false;
     return nk_font_latin_index_from_filename(name) >= 0 ||
@@ -1351,8 +1356,16 @@ void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx) {
 }
 #endif
 
+/* What a file names, for a message: "Latin index 3", "the Korean slot" or "no slot". */
+static void font_target_text(char *out, size_t out_len, int slot, int latin_index) {
+    if (latin_index >= 0) snprintf(out, out_len, "Latin index %d", latin_index + 1);
+    else if (slot >= 0 && slot < NK_FONT_SLOT_COUNT) snprintf(out, out_len, "the %s slot", kSlotRole[slot]);
+    else snprintf(out, out_len, "no slot");
+}
+
 static bool font_import(const char *user_data_root, const char *folder, const char *only_name,
                            const char *const choose[NK_FONT_SLOT_COUNT], bool check_only,
+                           const NkFontFileOutcome *checked,
                            NkFontImportResult *result, char *out_error, size_t error_len) {
     FontFolderScan scan;
     NkFontInspection inspections[NK_FONT_IMPORT_MAX_FILES];
@@ -1425,10 +1438,12 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
         outcome->replacement = accepted && inspections[i].replacement;
         if (!accepted || inspections[i].slot < 0) {
             snprintf(outcome->detail, sizeof(outcome->detail), "refused: %s", inspections[i].slot_reason);
-            /* A file that was read, names no slot and does not carry a game font's name (a
-               PSP's arib.pgf) is left out by design; one named for a game font should have
-               been imported. */
-            outcome->not_game_font = !nk_font_is_psp_font_filename(scan.names[i]);
+            /* Left out by design: a font the reader accepted that names no slot and does not
+               carry a game font's name, and a PSP's arib.pgf whatever the reader said of it.
+               A file the reader refused is a broken font the user gave, and one named for a
+               game font should have been imported: both are failures, by name. */
+            outcome->not_game_font = font_name_is_psp_non_game_font(scan.names[i]) ||
+                (accepted && !nk_font_is_psp_font_filename(scan.names[i]));
         } else {
             int latin_index = nk_font_latin_index_from_filename(scan.names[i]);
             if (latin_index >= 0) {
@@ -1449,6 +1464,27 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
             }
         }
         free(bytes);
+    }
+
+    /* A file that was checked before (nk_font_import_checked_file) is imported only as what
+     * the check found. A copy that now names another slot or Latin index, by its bytes or by
+     * its name, is refused by name, so it cannot land where another file of the same pick
+     * does. */
+    if (checked && result->files[0].slot >= 0 &&
+        (result->files[0].slot != checked->slot ||
+         result->files[0].latin_index != checked->latin_index)) {
+        NkFontFileOutcome *outcome = &result->files[0];
+        char then[64];
+        char now[64];
+        font_target_text(then, sizeof(then), checked->slot, checked->latin_index);
+        font_target_text(now, sizeof(now), outcome->slot, outcome->latin_index);
+        snprintf(outcome->detail, sizeof(outcome->detail),
+                 "not imported: the file changed after it was checked (it named %s then and "
+                 "names %s now); pick it again", then, now);
+        outcome->slot = -1;
+        outcome->latin_index = -1;
+        memset(candidate_count, 0, sizeof(candidate_count));
+        memset(latin_candidate_count, 0, sizeof(latin_candidate_count));
     }
 
     /* Choose one file per slot: the named choice, else the only candidate. A slot with several
@@ -1807,7 +1843,7 @@ int nk_font_remove_imports(const char *user_data_root,
 bool nk_font_import_folder(const char *user_data_root, const char *folder,
                            const char *const choose[NK_FONT_SLOT_COUNT],
                            NkFontImportResult *result, char *out_error, size_t error_len) {
-    return font_import(user_data_root, folder, NULL, choose, false, result, out_error, error_len);
+    return font_import(user_data_root, folder, NULL, choose, false, NULL, result, out_error, error_len);
 }
 
 bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
@@ -1816,7 +1852,21 @@ bool nk_font_import_named_file(const char *user_data_root, const char *folder, c
         font_copy_text(out_error, error_len, "no file was given");
         return false;
     }
-    return font_import(user_data_root, folder, name, NULL, false, result, out_error, error_len);
+    return font_import(user_data_root, folder, name, NULL, false, NULL, result, out_error, error_len);
+}
+
+bool nk_font_import_checked_file(const char *user_data_root, const char *folder, const char *name,
+                                 const NkFontFileOutcome *checked, NkFontImportResult *result,
+                                 char *out_error, size_t error_len) {
+    if (!name || !*name) {
+        font_copy_text(out_error, error_len, "no file was given");
+        return false;
+    }
+    if (!checked) {
+        font_copy_text(out_error, error_len, "no check of the file was given");
+        return false;
+    }
+    return font_import(user_data_root, folder, name, NULL, false, checked, result, out_error, error_len);
 }
 
 bool nk_font_check_named_file(const char *folder, const char *name, NkFontImportResult *result,
@@ -1825,7 +1875,7 @@ bool nk_font_check_named_file(const char *folder, const char *name, NkFontImport
         font_copy_text(out_error, error_len, "no file was given");
         return false;
     }
-    return font_import(NULL, folder, name, NULL, true, result, out_error, error_len);
+    return font_import(NULL, folder, name, NULL, true, NULL, result, out_error, error_len);
 }
 
 bool nk_font_resolve_directory(const char *user_data_root,

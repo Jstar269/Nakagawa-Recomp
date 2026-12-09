@@ -601,10 +601,14 @@ whole, by its count, before anything is copied. Each picked PGF is copied to the
 folder and passed to the font cache as one file. A pick of several documents is checked before
 any of them is imported: documents that name the same font (two `ltn0.pgf`, or two files for
 the same generic slot) are all left out, as a folder holding them is, and the others are then
-imported. The message counts the fonts imported and names each document that should have been
-imported and was not, with its reason, by the provider's display name when the provider gave
-one. A file that is not one of the eighteen game fonts, such as a PSP's `arib.pgf`, is named
-as left out and is not a failure. If another font change holds the cache, the operation
+imported. The import copies each document again, and a document is imported only as what its
+check found: one whose second copy names another slot or Latin index, by its bytes or by its
+name, is not imported and says that it changed. The message counts the fonts imported and names
+each document that should have been imported and was not, with its reason, by the provider's
+display name when the provider gave one. A font the reader refuses, such as a truncated file,
+is such a failure whatever its name. A font the reader accepts that is not one of the eighteen
+game fonts, and a PSP's `arib.pgf`, are named as left out and are not failures. If another font
+change holds the cache, the operation
 reports that it is busy and can be retried. On a device this pick is not yet measured: the
 checks are host tests of the same code.
 

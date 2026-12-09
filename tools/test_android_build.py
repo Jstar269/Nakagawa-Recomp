@@ -617,6 +617,16 @@ class AndroidAppContractTests(unittest.TestCase):
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
         self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # A document imported after its check is held to what the check found: the second
+        # copy may carry other bytes or another name.
+        consume = main.split("static bool content_import_font(", 1)[1].split("\n}", 1)[0]
+        self.assertIn(
+            "    if (job->font_checked) {\n"
+            "        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,",
+            consume,
+        )
+        document = main.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("    job->font_checked = checked;\n", document)
 
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'

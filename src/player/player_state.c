@@ -14801,14 +14801,15 @@ void player_font_pick_free(PlayerFontPick *pick) {
    (out is that outcome, one the whole result). False when the document could not be copied,
    checked or imported: out then names it and says why. */
 static bool player_font_document_run(const PlayerFontPick *pick, int i, int step, int steps,
-                                     bool check_only, PlayerFontDocumentImportFn import_one,
+                                     bool check_only, const NkFontFileOutcome *checked,
+                                     PlayerFontDocumentImportFn import_one,
                                      void *ctx, NkFontImportResult *one, NkFontFileOutcome *out) {
     char reason[NK_FONT_DETAIL_MAX] = "";
     char name[sizeof(out->name)] = "";
     char ignored[256];
     memset(one, 0, sizeof(*one));
-    if (import_one(ctx, step, steps, pick->paths[i], check_only, one, name, sizeof(name), reason,
-                   sizeof(reason)) && one->file_count > 0) {
+    if (import_one(ctx, step, steps, pick->paths[i], check_only, checked, one, name, sizeof(name),
+                   reason, sizeof(reason)) && one->file_count > 0) {
         *out = one->files[0];
         return true;
     }
@@ -14873,8 +14874,8 @@ bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocument
         for (int i = 0; i < pick->count && !stopped; i++) {
             if (cancelled && cancelled(ctx)) {
                 stopped = true;
-            } else if (!player_font_document_run(pick, i, i, steps, true, import_one, ctx, one,
-                                                 &merged->files[i]) ||
+            } else if (!player_font_document_run(pick, i, i, steps, true, NULL, import_one, ctx,
+                                                 one, &merged->files[i]) ||
                        merged->files[i].slot < 0) {
                 settled[i] = true;
             }
@@ -14903,11 +14904,18 @@ bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocument
         }
     }
     for (int i = 0; i < pick->count && !stopped; i++) {
+        /* The check's outcome of this document. The import copies the document again, and the
+           provider may hand over other bytes or another name: it is imported only as what
+           the check found, which no other document of the pick names. */
+        NkFontFileOutcome checked;
+        const bool was_checked = pick->count > 1;
         if (settled[i]) continue;
+        checked = merged->files[i];
         if (cancelled && cancelled(ctx)) {
             stopped = true;
-        } else if (player_font_document_run(pick, i, pick->count > 1 ? pick->count + i : 0, steps,
-                                            false, import_one, ctx, one, &merged->files[i])) {
+        } else if (player_font_document_run(pick, i, was_checked ? pick->count + i : 0, steps,
+                                            false, was_checked ? &checked : NULL, import_one,
+                                            ctx, one, &merged->files[i])) {
             for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
                 if (one->slot_imported[slot]) merged->slot_imported[slot] = true;
             }

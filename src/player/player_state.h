@@ -2886,20 +2886,26 @@ typedef struct {
 PlayerFontPick *player_font_pick_from_list(const char *const *filelist);
 void player_font_pick_free(PlayerFontPick *pick);
 /* Copy one picked document and, with check_only, classify it without writing anything
-   (nk_font_check_named_file), else import it into the font cache (nk_font_import_named_file):
+   (nk_font_check_named_file), else import it into the font cache: as what an earlier check
+   of it found when checked is that check's outcome (nk_font_import_checked_file: the
+   provider may hand over other bytes or another name the second time), else as it is
+   (nk_font_import_named_file, checked NULL).
    one is the result of that one file, step of steps which of the pick's copies this is. name
    receives the document's file name as soon as it is known (the provider's display name),
    also when the call then fails. False with error when the document could not be copied,
    checked or imported. */
 typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int step, int steps, const char *uri,
-                                           bool check_only, NkFontImportResult *one,
+                                           bool check_only, const NkFontFileOutcome *checked,
+                                           NkFontImportResult *one,
                                            char *name, size_t name_size,
                                            char *error, size_t error_size);
 /* Import every document of a pick through import_one, merged into one result with one
    outcome per document, in the pick's order. A pick of several documents is checked first:
    documents that name the same Latin index, or the same generic slot, are all left
    unimported, as a folder holding them is (nk_font_import_folder), and only the others are
-   then imported. A document that could not be copied or imported is an outcome that is not
+   then imported, each only as what its check found: a document whose second copy names
+   another slot or Latin index is not imported and says so, so no two documents of a pick
+   are written to one cache file. A document that could not be copied or imported is an outcome that is not
    imported, with its name (the one import_one reported, else the .pgf name its URI carries,
    else its place in the pick) and the reason, never a silent skip. cancelled is asked before
    each copy. False with error only when the pick as a whole is refused (more files than one
