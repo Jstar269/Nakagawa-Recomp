@@ -14465,7 +14465,8 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     }
 
     /* Both lowered parts must be visible. A second refusal of the same part cannot replace
-       its first reason, and an unknown wire value cannot manufacture a device fact. */
+       its first reason, and a reason this build does not know names no device fact but still
+       says the part was not used. */
     graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED,
         "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=queue_no_compute\n"
         "BOOT_EVENT phase=twin_refused reason=format_blit\n"
@@ -14476,9 +14477,27 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     assert(snprintf(combined + n, sizeof(combined) - (size_t)n, "\n\n%s",
                     NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED)) > 0);
     assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, combined) == 0);
+    /* The fit check is exact: a buffer of the note's length (no room for its end) gets no
+       note, one byte more gets all of it, for the twin's own note and the combined one. */
+    {
+        const size_t len = strlen(combined);
+        assert(!player_app_graphics_preset_note(app, note, len) && note[0] == '\0');
+        assert(player_app_graphics_preset_note(app, note, len + 1u) && strcmp(note, combined) == 0);
+    }
     graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED,
         "BOOT_EVENT phase=twin_refused reason=format_blit_extra\n");
-    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    {
+        char unknown[512];
+        n = snprintf(unknown, sizeof(unknown), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), "Ultra",
+                     NK_UI_STR(SETTINGS_PRESET_TWIN_UNKNOWN_REFUSED));
+        assert(n > 0 && (size_t)n < sizeof(unknown));
+        if (!player_app_graphics_preset_note(app, note, sizeof(note)) || strcmp(note, unknown) != 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] a full colour refusal with an unknown reason was dropped\n");
+            exit(1);
+        }
+        assert(!player_app_graphics_preset_note(app, note, (size_t)n) && note[0] == '\0');
+        assert(player_app_graphics_preset_note(app, note, (size_t)n + 1u) && strcmp(note, unknown) == 0);
+    }
 
     /* A title's explicit off beats Ultra; a stray boot event cannot claim the preset's
        Full 32-bit colour was refused when the actual launch did not request it. */

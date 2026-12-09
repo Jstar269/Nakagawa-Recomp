@@ -861,7 +861,9 @@ The focused preset's detail panel also names device refusals from the latest lau
 failures name the missing compute queue or failed startup; later image-limit or allocation failures
 say affected frames used normal scaling, since another size can still work. Full 32-bit colour
 failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
-allocation and say native colour is used. When both fail, both complete messages appear as
+allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
+fallback) and say native colour is used; a reason this launcher does not know still says Full
+32-bit colour could not be used. When both fail, both complete messages appear as
 paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
 edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
 Authentic mode suppress a refusal note for an unrequested part.

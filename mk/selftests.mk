@@ -1389,9 +1389,19 @@ GPU_COHERENCE_RUN = @$(GPU_COHERENCE_LEG)
 
 # GPU_COHERENCE_BIN's compile flags, its link flags, and its inputs in link order; the mutant families
 # below build from the same three, so their binaries cannot drift from it.
+# The twin-refusal software-allocation leg refuses the software renderer's twin allocation by
+# wrapping calloc, as GE_PATCH_TESS_WRAP_MALLOC wraps malloc (Makefile); Apple's ld64 has no
+# --wrap, so there that leg prints a named SKIP.
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS :=
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS :=
+else
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS := -DNK_TEST_WRAP_CALLOC
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS := -Wl,--wrap=calloc
+endif
 GPU_COHERENCE_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
-	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
-GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS)
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(GPU_COHERENCE_WRAP_CALLOC_CFLAGS)
+GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS)
 GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
 	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
 
@@ -1649,6 +1659,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin-refusal authentic $(BUILD_DIR)/preset-twin-authentic.events
 	$(GPU_COHERENCE_RUN) --twin-refusal off $(BUILD_DIR)/preset-twin-off.events
 	$(GPU_COHERENCE_RUN) --twin-refusal renderer-failed $(BUILD_DIR)/preset-twin-renderer-failed.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-allocation $(BUILD_DIR)/preset-twin-software-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-fallback $(BUILD_DIR)/preset-twin-software-fallback.events
 	@$(MAKE) --no-print-directory gpu-coherence-selftest-snapbar-mutants
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants

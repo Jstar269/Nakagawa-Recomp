@@ -2956,7 +2956,9 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
                 ? NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED)
                 : app->twin_session_refusal == NK_TWIN_REFUSAL_STARTUP
                     ? NK_UI_STR(SETTINGS_PRESET_TWIN_STARTUP_REFUSED)
-                    : NK_UI_STR(SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED);
+                    : app->twin_session_refusal == NK_TWIN_REFUSAL_ALLOCATION
+                        ? NK_UI_STR(SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED)
+                        : NK_UI_STR(SETTINGS_PRESET_TWIN_UNKNOWN_REFUSED);
         size_t used = strlen(out);
         const int n = used
             ? snprintf(out + used, cap - used, "\n\n%s", detail)

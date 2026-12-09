@@ -16,6 +16,35 @@
 #endif
 #include <vulkan/vulkan.h>
 
+/* `--twin-refusal software-allocation` (#2150): while armed, the software renderer's twin slots
+ * (ge.c ge_twin_alloc: 0x100000 slots of 8 bytes) are refused as out of memory, so the
+ * production allocation-failure path runs. The link wraps calloc (Make's
+ * GPU_COHERENCE_WRAP_CALLOC_*); a linker without --wrap gets -1, and the leg prints a SKIP. */
+int coherence_twin_calloc_fail(int arm);
+#ifdef NK_TEST_WRAP_CALLOC
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
+static int s_twin_calloc_armed = 0, s_twin_calloc_refused = 0;
+void *__wrap_calloc(size_t count, size_t size) {
+    if (s_twin_calloc_armed && count == 0x00100000u && size == 8u) {
+        s_twin_calloc_refused++;
+        return NULL;
+    }
+    return __real_calloc(count, size);
+}
+int coherence_twin_calloc_fail(int arm) {
+    const int refused = s_twin_calloc_refused;
+    s_twin_calloc_armed = arm;
+    s_twin_calloc_refused = 0;
+    return refused;
+}
+#else
+int coherence_twin_calloc_fail(int arm) {
+    (void)arm;
+    return -1;
+}
+#endif
+
 /* Standalone support required by recomp.h and the production GE object. The test owns a
  * synthetic guest arena and never consumes game binaries, captures, or private inputs. */
 uint8_t *g_mem;
@@ -215,7 +244,9 @@ int main(int argc, char **argv) {
             twin_refusal = strcmp(mode, "format") == 0 ? 1 : strcmp(mode, "startup") == 0 ? 2
                            : strcmp(mode, "allocation") == 0 ? 3 : strcmp(mode, "supported") == 0 ? 4
                            : strcmp(mode, "authentic") == 0 ? 5 : strcmp(mode, "off") == 0 ? 6
-                           : strcmp(mode, "renderer-failed") == 0 ? 7 : 0;
+                           : strcmp(mode, "renderer-failed") == 0 ? 7
+                           : strcmp(mode, "software-allocation") == 0 ? 8
+                           : strcmp(mode, "software-fallback") == 0 ? 9 : 0;
             if (!twin_refusal) return 2;
             twin_event_path = argv[++i];
             twin_key = 1;
@@ -492,7 +523,7 @@ int main(int argc, char **argv) {
     const int gpu_started = gegpu_init();
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (twin_refusal) {
-        const int ok = gpu_started == (twin_refusal != 7) &&
+        const int ok = gpu_started == (twin_refusal < 7) &&
                        gegpu_selftest_twin_refusal_check(twin_refusal, twin_event_path);
         gegpu_shutdown();
         sdl3vk_shutdown();

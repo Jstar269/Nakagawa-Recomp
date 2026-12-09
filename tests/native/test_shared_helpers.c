@@ -405,13 +405,18 @@ static void test_preset_refusal_events(void) {
               "full colour refusal survives a timestamp and line end");
     }
     CHECK(nk_twin_refusal_event(NK_TWIN_REFUSAL_NONE) == NULL &&
+          nk_twin_refusal_event(NK_TWIN_REFUSAL_UNKNOWN) == NULL &&
           nk_twin_refusal_event((NkTwinRefusal)99) == NULL,
           "a missing or unknown refusal emits no event");
+    CHECK(nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=format_blit_extra") == NK_TWIN_REFUSAL_UNKNOWN &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=new_reason t_ns=5\n") == NK_TWIN_REFUSAL_UNKNOWN &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=") == NK_TWIN_REFUSAL_UNKNOWN,
+          "a full colour refusal whose reason this build does not know is still a refusal");
     CHECK(nk_twin_refusal_event_parse(NULL) == NK_TWIN_REFUSAL_NONE &&
-          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=format_blit_extra") == NK_TWIN_REFUSAL_NONE &&
           nk_twin_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=startup_failed") == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refusedX reason=format_blit") == NK_TWIN_REFUSAL_NONE &&
           nk_twin_refusal_event_parse("stderr: BOOT_EVENT phase=twin_refused reason=format_blit") == NK_TWIN_REFUSAL_NONE,
-          "unknown values and other messages do not become full colour refusals");
+          "other messages do not become full colour refusals");
     CHECK(strcmp(nk_fsr1_refusal_event(NK_FSR1_REFUSAL_IMAGE_LIMIT),
                  "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit") == 0 &&
           nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit t_ns=123") == NK_FSR1_REFUSAL_IMAGE_LIMIT,

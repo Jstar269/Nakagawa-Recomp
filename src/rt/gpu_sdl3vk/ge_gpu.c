@@ -974,13 +974,14 @@ static void twin_refusal_emit(void) {
     s_twin_refusal_reported = 1;
 }
 
-/* Startup can still fall back to the software GE, which has its own full-colour path.
- * Hold the GPU refusal until this renderer starts; an allocation failure during a run is
- * reported immediately. Neither the setting nor the requested launch line is rewritten. */
+/* Reported at once, whether or not this renderer then starts: every refusal site has already
+ * marked the twin unavailable for the run (ace_feature_unavailable), so a software GE that
+ * stands in after a failed start reads twin=off too and keeps native colour (#2150). Neither
+ * the setting nor the requested launch line is rewritten. */
 static void twin_refusal_record(NkTwinRefusal reason) {
     if (!s_twin_from_key || s_twin_refusal != NK_TWIN_REFUSAL_NONE) return;
     s_twin_refusal = reason;
-    if (s_ready) twin_refusal_emit();
+    twin_refusal_emit();
 }
 
 /* SR_GPU_TWIN_COLOR: unset, empty, "0" or "off" is 0 (off); "1" is 1 (full colour); "native" is 2
@@ -11941,10 +11942,7 @@ int gegpu_init(void) {
     s_dev = VK_NULL_HANDLE;   /* set by the first step, once sdl3vk lends its device */
     s_twin_refusal = NK_TWIN_REFUSAL_NONE;
     s_twin_refusal_reported = 0;
-    if (gegpu_init_parts()) {
-        twin_refusal_emit();
-        return 1;
-    }
+    if (gegpu_init_parts()) return 1;
     /* A failed init leaves nothing behind (the host falls back to the software renderer and
      * sdl3vk later destroys the device): what its steps made goes once the device is idle. */
     if (s_dev) {

@@ -183,13 +183,16 @@ typedef enum {
 const char *nk_fsr1_refusal_event(NkFsr1Refusal reason);
 NkFsr1Refusal nk_fsr1_refusal_event_parse(const char *line);
 
-/* Full 32-bit colour was requested but the GPU renderer kept native colour.
- * Stable wire reasons; the saved preset is not an effective device setting. */
+/* Full 32-bit colour was requested but the renderer kept native colour.
+ * Stable wire reasons; the saved preset is not an effective device setting. UNKNOWN is a
+ * twin_refused line whose reason this build does not know (a runtime from another build):
+ * parsed so the refusal still shows, never written. */
 typedef enum {
     NK_TWIN_REFUSAL_NONE = 0,
     NK_TWIN_REFUSAL_FORMAT_BLIT,
     NK_TWIN_REFUSAL_STARTUP,
     NK_TWIN_REFUSAL_ALLOCATION,
+    NK_TWIN_REFUSAL_UNKNOWN,
 } NkTwinRefusal;
 
 const char *nk_twin_refusal_event(NkTwinRefusal reason);

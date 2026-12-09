@@ -747,6 +747,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_FORMAT_REFUSED "Full 32-bit colour is off: this GPU cannot copy its colour and depth buffers. This session uses native colour."
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_STARTUP_REFUSED "Full 32-bit colour could not start. This session uses native colour."
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED "Full 32-bit colour is off: its extra buffers could not be allocated. This session uses native colour."
+#define NK_UI_EN_SETTINGS_PRESET_TWIN_UNKNOWN_REFUSED "Full 32-bit colour could not be used. This session uses native colour."
 #define NK_UI_EN_SETTINGS_PRESET_HANDHELD "Handheld"
 #define NK_UI_EN_SETTINGS_PRESET_HIGH "High"
 #define NK_UI_EN_SETTINGS_PRESET_LOW "Low"

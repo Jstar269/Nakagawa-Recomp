@@ -644,7 +644,7 @@ NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
     if (event_value_is(reason, length, "format_blit")) return NK_TWIN_REFUSAL_FORMAT_BLIT;
     if (event_value_is(reason, length, "startup_failed")) return NK_TWIN_REFUSAL_STARTUP;
     if (event_value_is(reason, length, "allocation_failed")) return NK_TWIN_REFUSAL_ALLOCATION;
-    return NK_TWIN_REFUSAL_NONE;
+    return NK_TWIN_REFUSAL_UNKNOWN;
 }
 #undef NK_TWIN_REFUSAL_PREFIX
 

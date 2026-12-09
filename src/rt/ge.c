@@ -3634,6 +3634,12 @@ static int ge_twin_alloc(void) {
     return 1;
 }
 
+/* The host's report that this renderer could not make the twin the launch line asked for
+ * (#2150): the runtime writes the launcher's allocation refusal event; NULL reports nothing more. */
+static void (*s_twin_refused_report)(void) = NULL;
+
+void ge_set_twin_refusal_report(void (*report)(void)) { s_twin_refused_report = report; }
+
 /* The switch, read once (see above); the messages are the Vulkan twin's. */
 static int ge_twin_decide(void) {
     s_twin_mode = 0;
@@ -3668,7 +3674,10 @@ static int ge_twin_decide(void) {
     s_twin_show_authentic = cap && strcmp(cap, "authentic") == 0;
     if (!ge_twin_alloc()) {
         fprintf(stderr, "TWIN: unavailable (the software renderer could not allocate its twin): native colour\n");
-        if (key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+        if (key) {
+            ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+            if (s_twin_refused_report) s_twin_refused_report();
+        }
         return 0;
     }
     /* The selftest's failing-befores: a running twin is never confirmed (KEY_CONFIRM, the line asked
