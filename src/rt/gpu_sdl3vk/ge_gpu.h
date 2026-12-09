@@ -328,6 +328,11 @@ void gegpu_selftest_ssaa_limits(unsigned long long budget_bytes, unsigned max_di
 /* The coherence selftest's init-fail run (--init-fail): with `on`, gegpu_init fails at its last
  * step that can fail, after every part has been set up. Call before gegpu_init. */
 void gegpu_selftest_init_fail(int on);
+/* Preset-refusal regression: 1 missing depth blit, 2 twin startup failure, 3 allocation
+ * during a synthetic draw, 4 supported, 5 Authentic, 6 twin off, 7 renderer startup fails.
+ * Prepare before init; check the emitted production boot file after init. */
+void gegpu_selftest_twin_refusal_prepare(int mode);
+int gegpu_selftest_twin_refusal_check(int mode, const char *event_path);
 /* After the init-fail run's gegpu_init: how many of the objects its steps made are still held
  * (0: the failed init released them all). */
 int gegpu_selftest_init_left(void);

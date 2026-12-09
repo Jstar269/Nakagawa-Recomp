@@ -193,7 +193,7 @@ struct PlayerUiNk {
     /* The Online play picker's rows (#1139): the shipped servers, then the list's. */
     PlayerUiOnlineServer settings_online_play_servers[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX];
     /* The graphics preset's note on the main Settings page (#2150). */
-    char settings_preset_note[192];
+    char settings_preset_note[512];
     char settings_interface_size[16];
     char settings_saves[NK_MAX_PATH];
     /* The play mode on the open title's page: what it turns on, and its last session, read

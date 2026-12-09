@@ -1642,6 +1642,13 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
+	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events
+	$(GPU_COHERENCE_RUN) --twin-refusal startup $(BUILD_DIR)/preset-twin-startup.events
+	$(GPU_COHERENCE_RUN) --twin-refusal allocation $(BUILD_DIR)/preset-twin-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal supported $(BUILD_DIR)/preset-twin-supported.events
+	$(GPU_COHERENCE_RUN) --twin-refusal authentic $(BUILD_DIR)/preset-twin-authentic.events
+	$(GPU_COHERENCE_RUN) --twin-refusal off $(BUILD_DIR)/preset-twin-off.events
+	$(GPU_COHERENCE_RUN) --twin-refusal renderer-failed $(BUILD_DIR)/preset-twin-renderer-failed.events
 	@$(MAKE) --no-print-directory gpu-coherence-selftest-snapbar-mutants
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants

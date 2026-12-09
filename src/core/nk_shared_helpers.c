@@ -607,6 +607,8 @@ const char *nk_fsr1_refusal_event(NkFsr1Refusal reason) {
     switch (reason) {
     case NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE: return NK_FSR1_REFUSAL_PREFIX "queue_no_compute";
     case NK_FSR1_REFUSAL_STARTUP: return NK_FSR1_REFUSAL_PREFIX "startup_failed";
+    case NK_FSR1_REFUSAL_IMAGE_LIMIT: return NK_FSR1_REFUSAL_PREFIX "image_limit";
+    case NK_FSR1_REFUSAL_IMAGE_ALLOCATION: return NK_FSR1_REFUSAL_PREFIX "image_allocation";
     default: return NULL;
     }
 }
@@ -618,9 +620,33 @@ NkFsr1Refusal nk_fsr1_refusal_event_parse(const char *line) {
     const size_t length = strcspn(reason, " \r\n");
     if (event_value_is(reason, length, "queue_no_compute")) return NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE;
     if (event_value_is(reason, length, "startup_failed")) return NK_FSR1_REFUSAL_STARTUP;
+    if (event_value_is(reason, length, "image_limit")) return NK_FSR1_REFUSAL_IMAGE_LIMIT;
+    if (event_value_is(reason, length, "image_allocation")) return NK_FSR1_REFUSAL_IMAGE_ALLOCATION;
     return NK_FSR1_REFUSAL_NONE;
 }
 #undef NK_FSR1_REFUSAL_PREFIX
+
+#define NK_TWIN_REFUSAL_PREFIX "BOOT_EVENT phase=twin_refused reason="
+const char *nk_twin_refusal_event(NkTwinRefusal reason) {
+    switch (reason) {
+    case NK_TWIN_REFUSAL_FORMAT_BLIT: return NK_TWIN_REFUSAL_PREFIX "format_blit";
+    case NK_TWIN_REFUSAL_STARTUP: return NK_TWIN_REFUSAL_PREFIX "startup_failed";
+    case NK_TWIN_REFUSAL_ALLOCATION: return NK_TWIN_REFUSAL_PREFIX "allocation_failed";
+    default: return NULL;
+    }
+}
+
+NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
+    const size_t prefix = sizeof(NK_TWIN_REFUSAL_PREFIX) - 1u;
+    if (!line || strncmp(line, NK_TWIN_REFUSAL_PREFIX, prefix) != 0) return NK_TWIN_REFUSAL_NONE;
+    const char *reason = line + prefix;
+    const size_t length = strcspn(reason, " \r\n");
+    if (event_value_is(reason, length, "format_blit")) return NK_TWIN_REFUSAL_FORMAT_BLIT;
+    if (event_value_is(reason, length, "startup_failed")) return NK_TWIN_REFUSAL_STARTUP;
+    if (event_value_is(reason, length, "allocation_failed")) return NK_TWIN_REFUSAL_ALLOCATION;
+    return NK_TWIN_REFUSAL_NONE;
+}
+#undef NK_TWIN_REFUSAL_PREFIX
 
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",

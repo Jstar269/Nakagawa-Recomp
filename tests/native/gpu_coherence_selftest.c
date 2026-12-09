@@ -197,6 +197,8 @@ static int validation_clean(void) {
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
     int ssaa_arg = 0, ssaa_expect = 0, scene_hash = 0, tex_scale_arg = 0, init_fail = 0, validation_arg = 0;
+    int twin_refusal = 0;
+    const char *twin_event_path = NULL;
     char tex_scale_key[24] = "";   /* ";texscale=N" for the Ace line, or "" */
     unsigned long long ssaa_budget_mb = 0;
     unsigned ssaa_dim = 0;
@@ -206,6 +208,31 @@ int main(int argc, char **argv) {
      * SR_ACE) must not change the configuration a cell expects. */
     if (!set_env("SR_ACE", "unset")) return 2;
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--twin-refusal") == 0) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+            if (i + 2 >= argc) return 2;
+            const char *mode = argv[++i];
+            twin_refusal = strcmp(mode, "format") == 0 ? 1 : strcmp(mode, "startup") == 0 ? 2
+                           : strcmp(mode, "allocation") == 0 ? 3 : strcmp(mode, "supported") == 0 ? 4
+                           : strcmp(mode, "authentic") == 0 ? 5 : strcmp(mode, "off") == 0 ? 6
+                           : strcmp(mode, "renderer-failed") == 0 ? 7 : 0;
+            if (!twin_refusal) return 2;
+            twin_event_path = argv[++i];
+            twin_key = 1;
+            twin_key_on = twin_refusal != 6;
+            authentic = twin_refusal == 5;
+            if (!set_env("SR_GPU_TWIN_COLOR", "unset") ||
+                !set_env("SR_BOOT_EVENT_FILE", twin_event_path)) return 2;
+            FILE *f = fopen(twin_event_path, "wb");
+            if (!f) return 2;
+            if (fclose(f) != 0) return 2;
+            gegpu_selftest_twin_refusal_prepare(twin_refusal);
+            continue;
+#else
+            fprintf(stderr, "twin-refusal requires the coherence selftest build\n");
+            return 2;
+#endif
+        }
         if (strcmp(argv[i], "--soft-shadow") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "gpu coherence selftest: --soft-shadow takes on, off or undeclared\n");
@@ -326,6 +353,8 @@ int main(int argc, char **argv) {
     (void)scene_hash;  /* read only in the sharp game text build */
     (void)glyphs_key;
     (void)soft_mode;   /* read only in the coherence build, not the mips or Ace filtering build */
+    (void)twin_refusal;
+    (void)twin_event_path;
     if (!host_mem_type_selection_ok()) return 1;
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
@@ -460,7 +489,18 @@ int main(int argc, char **argv) {
     }
     /* Vulkan is present from here on: a renderer that cannot set itself up (its buffers,
      * pipelines or Ace Mode resources) is the project's failure, not an environment skip. */
-    if (!gegpu_init()) {
+    const int gpu_started = gegpu_init();
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (twin_refusal) {
+        const int ok = gpu_started == (twin_refusal != 7) &&
+                       gegpu_selftest_twin_refusal_check(twin_refusal, twin_event_path);
+        gegpu_shutdown();
+        sdl3vk_shutdown();
+        free(arena);
+        return ok && validation_clean() ? 0 : 1;
+    }
+#endif
+    if (!gpu_started) {
         fprintf(stderr, "gpu coherence selftest: FAIL gegpu_init failed with Vulkan present\n");
         sdl3vk_shutdown();
         free(arena);

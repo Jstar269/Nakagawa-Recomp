@@ -11501,6 +11501,51 @@ void gegpu_selftest_init_fail(int on) {
     s_selftest_init_fail = on ? 1 : 0;
 }
 
+void gegpu_selftest_twin_refusal_prepare(int mode) {
+    s_selftest_twin_refusal = mode == 1 || mode == 5 || mode == 6 || mode == 7 ? 1
+                            : mode == 2 ? 2 : 0;
+    s_selftest_init_fail = mode == 7;
+}
+
+int gegpu_selftest_twin_refusal_check(int mode, const char *event_path) {
+    if (mode == 3) {
+        /* The first allocation in the real draw's twin path fails. It must turn the
+         * twin off, report it once, and finish drawing the ordinary image. */
+        if (!s_twin || !ace_effective()->twin) return 0;
+        TwinRun run = {0};
+        const unsigned long before = s_cnt_twin_alloc_fail;
+        s_twin_inject_fail = 1;
+        const int ran = twin_run_scene(&run);
+        const int reached = s_twin_inject_fail == 0;
+        s_twin_inject_fail = 0;
+        twin_run_free(&run);
+        if (!ran || !reached || s_twin || s_cnt_twin_alloc_fail != before + 1) return 0;
+    }
+    const NkTwinRefusal want = mode == 1 ? NK_TWIN_REFUSAL_FORMAT_BLIT
+                              : mode == 2 ? NK_TWIN_REFUSAL_STARTUP
+                              : mode == 3 ? NK_TWIN_REFUSAL_ALLOCATION : NK_TWIN_REFUSAL_NONE;
+    FILE *f = fopen(event_path, "rb");
+    if (!f) return 0;
+    char line[256];
+    int events = 0, wrong = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "BOOT_EVENT phase=twin_refused ", 30) != 0) continue;
+        events++;
+        if (nk_twin_refusal_event_parse(line) != want) wrong++;
+    }
+    const int read_failed = ferror(f);
+    fclose(f);
+    const int running = mode == 4;
+    if (read_failed || wrong || events != (want != NK_TWIN_REFUSAL_NONE) ||
+        !!s_twin != running || !!ace_effective()->twin != running) {
+        fprintf(stderr, "gpu coherence selftest: FAIL twin-refusal mode=%d events=%d wrong=%d "
+                        "twin=%d effective=%d\n", mode, events, wrong, s_twin, ace_effective()->twin);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS twin-refusal mode=%d production events=%d\n", mode, events);
+    return 1;
+}
+
 int gegpu_selftest_init_left(void) {
     int n = 0;
     n += s_pool != VK_NULL_HANDLE; n += s_rp != VK_NULL_HANDLE; n += s_rp_rmw != VK_NULL_HANDLE;

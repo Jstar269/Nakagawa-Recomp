@@ -1907,6 +1907,11 @@ static void *gui_record_upscale_pass(void *cmd, void *src, int w, int h, int out
  * Anime4K's CNN stages then FSR 1, whatever SR_PRESENT_UPSCALE says. Both are presentation only:
  * the guest's frame, the decoded movie, guest VRAM and captures are untouched. Both are off by
  * default. */
+static void gui_fsr1_record_refused(bool image_limit) {
+    sr_gui_boot_event("%s", nk_fsr1_refusal_event(image_limit ? NK_FSR1_REFUSAL_IMAGE_LIMIT
+                                                           : NK_FSR1_REFUSAL_IMAGE_ALLOCATION));
+}
+
 static void gui_upscale_init(void) {
     const char *value = getenv("SR_PRESENT_UPSCALE");
     int mode = fsr1_parse_mode(value);
@@ -1925,6 +1930,7 @@ static void gui_upscale_init(void) {
     if (mode == 1) {
         bool queue_lacks_compute;
         s_fsr1 = gui_fsr1_make(error, sizeof(error), &queue_lacks_compute);
+        fsr1_set_record_refusal(s_fsr1, gui_fsr1_record_refused);
         if (!s_fsr1) {
             fprintf(stderr, "sdl3vk: FSR 1 upscaling is unavailable (%s); the window scales as before\n",
                     error[0] ? error : "no Vulkan device");

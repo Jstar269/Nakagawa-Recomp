@@ -949,13 +949,39 @@ static int s_selftest_pipeline_create_fail = 0;   /* fail the next pipeline crea
 /* tex-make-fail, target-image-fail: this many of the next image memory allocations fail, as
  * vkAllocateMemory out of memory. */
 static int s_selftest_alloc_fail = 0;
+static int s_selftest_twin_refusal = 0;   /* 1: missing blit, 2: twin startup failure */
 #endif
 static int s_twin_unavailable = 0;         /* asked for and allowed, but this GPU refused it at init */
 static int s_twin_from_key = 0;            /* the launch line asks for the twin (twin=on): its report names the outcome */
+static NkTwinRefusal s_twin_refusal = NK_TWIN_REFUSAL_NONE;
+static int s_twin_refusal_reported = 0;
 #ifdef SR_GPU_COHERENCE_SELFTEST
 static int s_twin_inject_fail = 0;         /* the selftest: fail the Nth twin allocation from now */
 static int s_twin_inject_drain_fail = 0;   /* the selftest: twin_off_for_run's drain reports a failure */
 #endif
+
+static void gegpu_boot_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, sr_perf_now_ns(), format, args);
+    va_end(args);
+}
+
+static void twin_refusal_emit(void) {
+    const char *event = nk_twin_refusal_event(s_twin_refusal);
+    if (!s_twin_from_key || s_twin_refusal_reported || !event) return;
+    gegpu_boot_event("%s", event);
+    s_twin_refusal_reported = 1;
+}
+
+/* Startup can still fall back to the software GE, which has its own full-colour path.
+ * Hold the GPU refusal until this renderer starts; an allocation failure during a run is
+ * reported immediately. Neither the setting nor the requested launch line is rewritten. */
+static void twin_refusal_record(NkTwinRefusal reason) {
+    if (!s_twin_from_key || s_twin_refusal != NK_TWIN_REFUSAL_NONE) return;
+    s_twin_refusal = reason;
+    if (s_ready) twin_refusal_emit();
+}
 
 /* SR_GPU_TWIN_COLOR: unset, empty, "0" or "off" is 0 (off); "1" is 1 (full colour); "native" is 2
  * (the twin with native colour). Any other value is -1: refused, and the twin stays off. */
@@ -4496,6 +4522,7 @@ static void twin_off_for_run(const char *what) {
         char why[96];
         snprintf(why, sizeof(why), "%s could not be allocated", what);
         ace_feature_unavailable(ACE_FEATURE_TWIN, why);
+        twin_refusal_record(NK_TWIN_REFUSAL_ALLOCATION);
     }
     int drained = cmd_drain(GEGPU_BOUNDARY_LIFETIME);
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -11298,6 +11325,9 @@ void gegpu_ace_stats(GeGpuAceStats *out) {
 /* Make the run's twin resources (s_twin). Called by gegpu_init before any target exists; a
  * failure leaves the twin off. `color`: the twin's pass skips dither and the 16-bit colour snap. */
 static int twin_init(int color) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_twin_refusal == 2) return 0;
+#endif
     VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u };
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -11517,12 +11547,16 @@ static int gegpu_init_parts(void) {
         VkFormatProperties cf, df;
         vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &cf);
         vkGetPhysicalDeviceFormatProperties(s_pdev, s_depth_fmt, &df);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (s_selftest_twin_refusal == 1) df.optimalTilingFeatures &= ~blit;
+#endif
         if ((cf.optimalTilingFeatures & blit) != blit || (df.optimalTilingFeatures & blit) != blit) {
             fprintf(stderr, "TWIN: unavailable (no nearest blit of RGBA8 and %s on this GPU): native "
                     "colour at render scale %dx\n", s_depth32 ? "D32" : "D16", s_scale);
             if (s_twin_from_key)
                 ace_feature_unavailable(ACE_FEATURE_TWIN, s_depth32 ? "no nearest blit of RGBA8 and D32 on this GPU"
                                                                     : "no nearest blit of RGBA8 and D16 on this GPU");
+            twin_refusal_record(NK_TWIN_REFUSAL_FORMAT_BLIT);
             twin_req = 0;
             s_twin_unavailable = 1;
             if (s_ssaa > 1) ace_set_ssaa_effective(1, "the host twin, which renders its samples, is unavailable");
@@ -11807,6 +11841,7 @@ static int gegpu_init_parts(void) {
         fprintf(stderr, "TWIN: unavailable (the GPU could not make it): native colour at render "
                 "scale %dx\n", s_scale);
         if (s_twin_from_key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the GPU could not make it");
+        twin_refusal_record(NK_TWIN_REFUSAL_STARTUP);
         twin_release();
         s_twin_unavailable = 1;
         if (s_ssaa > 1) ace_set_ssaa_effective(1, "the host twin, which renders its samples, could not be made");
@@ -11820,6 +11855,7 @@ static int gegpu_init_parts(void) {
             fprintf(stderr, "TWIN: unavailable (no memory for its vertices): native colour at render scale "
                     "%dx\n", s_scale);
             if (s_twin_from_key) ace_feature_unavailable(ACE_FEATURE_TWIN, "no memory for its vertices");
+            twin_refusal_record(NK_TWIN_REFUSAL_ALLOCATION);
             twin_release();
             s_twin_unavailable = 1;
             ace_set_ssaa_effective(1, "no memory for the host twin's vertices");
@@ -11903,7 +11939,12 @@ static int gegpu_init_parts(void) {
 
 int gegpu_init(void) {
     s_dev = VK_NULL_HANDLE;   /* set by the first step, once sdl3vk lends its device */
-    if (gegpu_init_parts()) return 1;
+    s_twin_refusal = NK_TWIN_REFUSAL_NONE;
+    s_twin_refusal_reported = 0;
+    if (gegpu_init_parts()) {
+        twin_refusal_emit();
+        return 1;
+    }
     /* A failed init leaves nothing behind (the host falls back to the software renderer and
      * sdl3vk later destroys the device): what its steps made goes once the device is idle. */
     if (s_dev) {
