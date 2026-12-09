@@ -359,7 +359,7 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         self._kill_at("after-retire")
         retired_name = next(self.dest_root.glob(f"{RAW_ISO}.retired-*")).name
         stale_name = next(self.dest_root.glob(f".staging_{RAW_ISO}_*")).name
-        events = []
+        events: list[ProgressEvent] = []
         with mock.patch.object(json, "dump", side_effect=OSError("synthetic restart failure")):
             result = self._prepare(on_progress=events.append)
         self.assertFalse(result.success)
@@ -414,7 +414,7 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
             folder = self.dest_root / name
             folder.mkdir()
             (folder / "marker.bin").write_bytes(name.encode())
-        events = []
+        events: list[ProgressEvent] = []
         self._assert_ready_and_clean(self._prepare(on_progress=events.append))
         removed = [event.current_item for event in events
                    if event.operation == "Removed interrupted preparation folder"]
