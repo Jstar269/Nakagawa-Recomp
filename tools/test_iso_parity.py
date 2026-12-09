@@ -5631,6 +5631,18 @@ class PbpBoundaryCodeParityTests(unittest.TestCase):
         self.assertEqual(emitted, set(iso_inspect.PBP_BOUNDARY_CODES))
 
 
+def linux_install_with_sdl3(tmp: Path, *, library: bytes = b"\x7fELF" + b"library bytes") -> Path:
+    """bin/ of an unpacked Linux release under `tmp`: the SDL3 library (`library` is its
+    bytes) and its headers, with source/ beside it (#4053)."""
+    install_bin = tmp / "install" / "bin"
+    (install_bin / "include" / "SDL3").mkdir(parents=True)
+    (install_bin / "libSDL3.so.0").write_bytes(library)
+    (install_bin / "include" / "SDL3" / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
+    (install_bin / "include" / "SDL3" / "SDL_vulkan.h").write_text("/* vulkan */\n", encoding="ascii")
+    (install_bin / "include" / "SDL3" / "notes.txt").write_text("not a header\n", encoding="ascii")
+    return install_bin
+
+
 class PackageBuildFailureMessageTests(unittest.TestCase):
     """The generic compile/link failure branch names the first real diagnostic line."""
 
@@ -5788,6 +5800,74 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
             "TEST00113", planner, with_log=False, linux_host=True)
         self.assertEqual(rc, 2)
         self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("compile", "FAIL"))
+
+    @contextlib.contextmanager
+    def _a_linux_pc_with_only_the_installs_sdl3(self, library: bytes):
+        """A Linux PC with no SDL3 of its own, running an install that carries one."""
+        install_bin = linux_install_with_sdl3(self.temp_dir / f"install-{len(library)}",
+                                              library=library)
+        with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin), \
+                patch.object(nk_cli, "_linux_sdl3_gap", return_value="SDL3 dependency is missing."), \
+                patch.dict(os.environ, {"SDL3_DIR": "", "SDL3_PATH": ""}):
+            yield install_bin
+
+    def test_a_build_that_compiles_is_given_the_installs_sdl3_for_its_planner_only(self) -> None:
+        """#4053: the stages that generate and compile run with the install's SDL3 named, and
+        the variables are gone again when the build returns."""
+        environments: list[dict[str, str]] = []
+
+        def planner(command, **kwargs):
+            if _is_compiler_target_query(command):
+                return _REAL_SUBPROCESS_RUN(command, **kwargs)
+            environments.append(dict(kwargs["env"]))
+            return subprocess.CompletedProcess(list(command), 2, stdout="", stderr="make: Error 2\n")
+
+        with self._a_linux_pc_with_only_the_installs_sdl3(b"\x7fELF" + b"library bytes") as install_bin:
+            rc, events, _log = self._build_with_a_planner(
+                "TEST00115", planner, with_log=False, linux_host=True)
+            self.assertNotIn("NK_LINUX_BUNDLED_SDL3", os.environ)
+            self.assertEqual(os.environ["SDL3_DIR"], "")
+        self.assertEqual(rc, 2)
+        self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("compile", "FAIL"))
+        self.assertEqual(len(environments), 1)
+        sdk = Path(environments[0]["SDL3_DIR"])
+        self.assertEqual(sdk.parent, self.temp_dir / "user-TEST00115" / "cache" / "linux-sdl3")
+        self.assertEqual((sdk / "lib" / "libSDL3.so").read_bytes(),
+                         (install_bin / "libSDL3.so.0").read_bytes())
+        self.assertEqual(environments[0]["RUNTIME_RUNPATH_ORIGIN"], ".")
+        self.assertEqual(Path(environments[0]["NK_LINUX_BUNDLED_SDL3"]), install_bin / "libSDL3.so.0")
+
+    def test_a_damaged_install_sdl3_stops_a_sound_game_only_when_it_has_to_be_compiled(self) -> None:
+        """#4053: the game is checked first, and its refusals are its own (see
+        test_the_installs_own_sdl3_does_not_hide_what_is_wrong_with_the_game). A sound game
+        that has to be compiled is then refused by name before the planner runs: the build
+        did not start. A request a finished package answers compiles nothing and is served."""
+        commands: list[list[str]] = []
+        planner = self._recording_planner(commands, stderr="make: Error 2\n")
+        with self._a_linux_pc_with_only_the_installs_sdl3(b"truncated"):
+            rc, events, _log = self._build_with_a_planner(
+                "TEST00116", planner, with_log=False, linux_host=True)
+            self.assertEqual(rc, 1)
+            self.assertEqual(commands, [])
+            stages = [(event["stage"], event["status"]) for event in events]
+            self.assertEqual(stages[:2], [("preflight", "START"), ("preflight", "PASS")], stages)
+            self.assertEqual(stages[-1], ("preflight", "FAIL"), stages)
+            self.assertEqual(sum(status == "FAIL" for _stage, status in stages), 1, stages)
+            self.assertTrue(events[-1]["message"].startswith("LINUX_BUNDLED_SDL3_UNUSABLE: "), events[-1])
+            self.assertIn("is not an ELF file", events[-1]["message"])
+
+            def reused(st):
+                st.reporter.report("package", "PASS", "Package reused")
+                st.reporter.close()
+                return 0
+
+            with patch.object(nk_cli, "_package_cache_check", side_effect=reused):
+                rc, events, _log = self._build_with_a_planner(
+                    "TEST00117", planner, with_log=False, linux_host=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(commands, [])
+            self.assertEqual([event for event in events if event["status"] == "FAIL"], [])
+            self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("package", "PASS"))
 
     def test_linker_failure_names_first_diagnostic_and_exit_code(self) -> None:
         stderr = (

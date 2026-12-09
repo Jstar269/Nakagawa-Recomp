@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Callable, Iterable, Mapping
 import time
 import uuid
@@ -1250,38 +1251,60 @@ def linux_sdl3_gap() -> str | None:
     return None
 
 
-def linux_vulkan_gaps(environ: Mapping[str, str]) -> tuple[bool, bool]:
-    """(header found, link library found), asked of the compiler the build will run.
+# What the Vulkan check of a Linux package build asks Make to run (#4053). The recipe is
+# written with the build's own variables, so the header is looked for where the compile line
+# looks ($(CC) with $(CFLAGS)) and the loader where the link line looks ($(CC) with $(LDFLAGS)
+# and the Vulkan entry of $(LIBS)): the system folders, an SDK named by VULKAN_SDK, an
+# LDFLAGS of the caller's. No folder is named here.
+_VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
+_VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
+_VULKAN_PROBE_LIBRARY = "NK_VULKAN_LIBRARY"
+_VULKAN_PROBE_RULE = (
+    f"{_VULKAN_PROBE_GOAL}: ; "
+    "@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
+    f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi; "
+    "if printf '%s\\n' 'int main(void) { return 0; }' | $(CC) -x c - $(LDFLAGS) "
+    "$(filter -lvulkan%,$(LIBS)) -o \"$(BUILD_ROOT)/nk-vulkan-probe\" >/dev/null 2>&1; "
+    f"then echo {_VULKAN_PROBE_LIBRARY}=found; else echo {_VULKAN_PROBE_LIBRARY}=missing; fi"
+)
 
-    The Makefile compiles with `#include <vulkan/vulkan.h>` and links `-lvulkan`, with the
-    folders of VULKAN_SDK when that is set. With no compiler there is nothing to ask and both
-    are reported found: the player names a missing compiler first.
+
+def linux_vulkan_gaps(environ: Mapping[str, str], *,
+                      make_command: str | None = None) -> tuple[bool, bool]:
+    """(header found, link library found), asked of the build itself.
+
+    Make evaluates the Makefile as the build will, in `environ`, and runs one recipe that
+    preprocesses `#include <vulkan/vulkan.h>` with the compile flags and links an empty
+    program with the link flags and the Vulkan library the link names. Its build folder is a
+    temporary one, removed afterwards. With no Make or compiler, or a Makefile that Make
+    cannot evaluate, there is nothing to ask and both are reported found: the build names
+    that failure itself.
     """
-    compiler = shutil.which(environ.get("CC") or "gcc", path=environ.get("PATH"))
-    if compiler is None:
+    path = environ.get("PATH")
+    make = shutil.which(make_command or "make", path=path)
+    if make is None or shutil.which(environ.get("CC") or "gcc", path=path) is None:
         return True, True
-    sdk = (environ.get("VULKAN_SDK") or "").strip()
-    include = [f"-I{sdk}/include"] if sdk else []
-    library = [f"-L{sdk}/lib"] if sdk else []
     try:
-        header = subprocess.run(
-            [compiler, "-E", "-x", "c", *include, "-"], input="#include <vulkan/vulkan.h>\n",
-            capture_output=True, text=True, check=False, timeout=30,
-        ).returncode == 0
-        found = subprocess.run(
-            [compiler, *library, "-print-file-name=libvulkan.so"],
-            capture_output=True, text=True, check=False, timeout=30,
-        ).stdout.strip()
+        with tempfile.TemporaryDirectory(prefix="nk-vulkan-probe-") as build_root:
+            output = subprocess.run(
+                [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
+                 "--eval", f".PHONY: {_VULKAN_PROBE_GOAL}", "--eval", _VULKAN_PROBE_RULE,
+                 _VULKAN_PROBE_GOAL],
+                cwd=Path(__file__).resolve().parent.parent, env=dict(environ),
+                capture_output=True, text=True, check=False, timeout=120,
+            ).stdout
     except (OSError, subprocess.TimeoutExpired):
         return True, True
-    # The compiler prints the bare name back when no search folder holds the file.
-    return header, os.path.isabs(found) and Path(found).is_file()
+    answers = set(output.splitlines())
+    return (f"{_VULKAN_PROBE_HEADER}=missing" not in answers,
+            f"{_VULKAN_PROBE_LIBRARY}=missing" not in answers)
 
 
 def linux_build_library_gaps(
     environ: Mapping[str, str], *,
     sdl3_gap: Callable[[], str | None] | None = None,
     vulkan_gaps: Callable[[Mapping[str, str]], tuple[bool, bool]] | None = None,
+    make_command: str | None = None,
 ) -> str | None:
     """The refusal for a Linux package build whose development files are missing (#4053).
 
@@ -1290,11 +1313,15 @@ def linux_build_library_gaps(
     the player could show. The message names each missing piece and what provides it.
 
     The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
-    its first act, in the environment Make will run in, so a build whose inputs are refused
-    for a reason of their own, or that reuses a finished package, is never asked.
+    its first act, in the environment Make will run in and with the Make it will run
+    (`make_command`), so a build whose inputs are refused for a reason of their own, or that
+    reuses a finished package, is never asked.
     """
     sdl3_missing = (sdl3_gap or linux_sdl3_gap)()
-    header, library = (vulkan_gaps or linux_vulkan_gaps)(environ)
+    if vulkan_gaps is not None:
+        header, library = vulkan_gaps(environ)
+    else:
+        header, library = linux_vulkan_gaps(environ, make_command=make_command)
     missing: list[str] = []
     fixes: list[str] = []
     if sdl3_missing:

@@ -566,37 +566,66 @@ class NkCliProgressTests(unittest.TestCase):
         """#4053: a refusal about the game itself comes first. On a Linux PC with no SDL3,
         an encrypted executable is still reported as the encrypted boundary, which the user
         has to clear before any build can run; the library check never answers for it."""
+        no_sdl3 = nk_doctor_checks.Sdl3ProviderError("SDL3 dependency is missing.")
+        with patch.object(nk_doctor_checks, "discover_sdl3_provider", side_effect=no_sdl3):
+            status, events, text, _user_root = self._build_an_encrypted_game()
+        self.assertEqual(status, 1)
+        self.assertEqual([(event["stage"], event["status"]) for event in events],
+                         [("preflight", "START"), ("preflight", "FAIL")])
+        self.assertIn("ENCRYPTED_EXECUTABLE", events[-1]["message"])
+        self.assertNotIn("BUILD_LIBRARIES_MISSING", text)
+
+    def test_the_installs_own_sdl3_does_not_hide_what_is_wrong_with_the_game(self) -> None:
+        """#4053: the install's SDL3 is a step of a build that compiles, so a game the build
+        refuses is refused for its own reason whatever state that library is in: damaged
+        (which used to answer first, as LINUX_BUNDLED_SDL3_UNUSABLE), or sound (and then
+        nothing is copied for a game that will not be built)."""
+        from test_iso_parity import linux_install_with_sdl3
+
+        for library in (b"truncated", b"\x7fELF" + b"library bytes"):
+            with self.subTest(library=library), \
+                    tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+                install_bin = linux_install_with_sdl3(Path(tmpdir), library=library)
+                with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin), \
+                        patch.object(nk_cli, "_linux_sdl3_gap", return_value="missing"), \
+                        patch.dict(os.environ, {"SDL3_DIR": "", "SDL3_PATH": ""}):
+                    status, events, text, user_root = self._build_an_encrypted_game()
+                    self.assertEqual(status, 1)
+                    self.assertEqual([(event["stage"], event["status"]) for event in events],
+                                     [("preflight", "START"), ("preflight", "FAIL")])
+                    self.assertIn("ENCRYPTED_EXECUTABLE", events[-1]["message"])
+                    self.assertNotIn("LINUX_BUNDLED_SDL3_UNUSABLE", text)
+                    self.assertFalse((user_root / "cache" / "linux-sdl3").exists())
+
+    def _build_an_encrypted_game(self) -> tuple[int, list[dict], str, Path]:
+        """build-package on a Linux PC for a game whose executable is still encrypted:
+        (exit status, progress events, the progress text, the user data folder)."""
         from test_iso_parity import build_psp_container, create_test_iso_with_executables
 
-        with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
-            user_root = Path(tmpdir)
-            iso_path = user_root / "encrypted.iso"
-            create_test_iso_with_executables(iso_path, build_psp_container(), disc_id="ULUS99998")
-            (user_root / "library.json").write_text(json.dumps({
-                "schema_version": 1,
-                "games": [{
-                    "disc_id": "ULUS99998",
-                    "title_id": "experimental-ulus99998",
-                    "iso_path": str(iso_path),
-                    "selected_executable": "EBOOT.BIN",
-                    "is_experimental": True,
-                }],
-            }), encoding="utf-8")
-            progress = user_root / "progress.jsonl"
-            args = argparse.Namespace(disc_id="ULUS99998", user_data_root=user_root,
-                                      progress_json=str(progress), log_file=None)
-            no_sdl3 = nk_doctor_checks.Sdl3ProviderError("SDL3 dependency is missing.")
-            with patch.object(nk_cli, "_linux_host", return_value=True), \
-                    patch.object(nk_doctor_checks, "discover_sdl3_provider", side_effect=no_sdl3), \
-                    contextlib.redirect_stderr(io.StringIO()), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                status = nk_cli.cmd_build_package(args)
-            self.assertEqual(status, 1)
-            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual([(event["stage"], event["status"]) for event in events],
-                             [("preflight", "START"), ("preflight", "FAIL")])
-            self.assertIn("ENCRYPTED_EXECUTABLE", events[-1]["message"])
-            self.assertNotIn("BUILD_LIBRARIES_MISSING", progress.read_text(encoding="utf-8"))
+        scratch = tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_")
+        self.addCleanup(scratch.cleanup)
+        user_root = Path(scratch.name)
+        iso_path = user_root / "encrypted.iso"
+        create_test_iso_with_executables(iso_path, build_psp_container(), disc_id="ULUS99998")
+        (user_root / "library.json").write_text(json.dumps({
+            "schema_version": 1,
+            "games": [{
+                "disc_id": "ULUS99998",
+                "title_id": "experimental-ulus99998",
+                "iso_path": str(iso_path),
+                "selected_executable": "EBOOT.BIN",
+                "is_experimental": True,
+            }],
+        }), encoding="utf-8")
+        progress = user_root / "progress.jsonl"
+        args = argparse.Namespace(disc_id="ULUS99998", user_data_root=user_root,
+                                  progress_json=str(progress), log_file=None)
+        with patch.object(nk_cli, "_linux_host", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = nk_cli.cmd_build_package(args)
+        text = progress.read_text(encoding="utf-8")
+        return status, [json.loads(line) for line in text.splitlines()], text, user_root
 
     def _planner_library_check(self, argv_extra: list[str], *, linux: bool = True):
         """Run the package planner on a synthetic title with the library probes replaced.
@@ -695,12 +724,9 @@ class NkCliProgressTests(unittest.TestCase):
 
     def _linux_install(self, tmp: Path) -> Path:
         """An unpacked release: bin/ with the SDL3 library and headers, and source/ beside it."""
-        install_bin = tmp / "install" / "bin"
-        (install_bin / "include" / "SDL3").mkdir(parents=True)
-        (install_bin / "libSDL3.so.0").write_bytes(b"\x7fELF" + b"library bytes")
-        (install_bin / "include" / "SDL3" / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
-        (install_bin / "include" / "SDL3" / "SDL_vulkan.h").write_text("/* vulkan */\n", encoding="ascii")
-        (install_bin / "include" / "SDL3" / "notes.txt").write_text("not a header\n", encoding="ascii")
+        from test_iso_parity import linux_install_with_sdl3
+
+        install_bin: Path = linux_install_with_sdl3(tmp)
         return install_bin
 
     def test_a_linux_install_without_a_system_sdl3_builds_against_its_own(self) -> None:
@@ -788,33 +814,132 @@ class NkCliProgressTests(unittest.TestCase):
                     nk_cli._stage_runtime_assets(package, target="host")
             self.assertEqual(calls, [package])
 
-    def test_the_vulkan_probe_asks_the_compiler_for_the_header_and_the_library(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
-            library = Path(tmpdir) / "libvulkan.so"
-            library.write_bytes(b"")
-            calls: list[list[str]] = []
+    def test_the_vulkan_probe_asks_make_with_the_builds_own_flags(self) -> None:
+        """#4053: the probe names no folder. Make evaluates the Makefile in the build's
+        environment and runs the header through the compile flags and the loader through the
+        link flags, so both are found wherever the build would find them."""
+        rule = nk_doctor_checks._VULKAN_PROBE_RULE
+        for variable in ("$(CC) -E -x c $(CFLAGS) -", "$(LDFLAGS) $(filter -lvulkan%,$(LIBS))"):
+            self.assertIn(variable, rule)
+        for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I"):
+            self.assertNotIn(folder, rule)
+        calls: list[tuple[list[str], dict]] = []
 
+        def make(output: str):
             def run(command, **kwargs):
-                calls.append(command)
-                if "-E" in command:
-                    self.assertEqual(kwargs["input"], "#include <vulkan/vulkan.h>\n")
-                    return subprocess.CompletedProcess(command, 1, "", "fatal error")
-                return subprocess.CompletedProcess(command, 0, f"{library}\n", "")
+                calls.append((command, kwargs))
+                self.assertTrue(Path(command[2].partition("=")[2]).is_dir(), command)
+                return subprocess.CompletedProcess(command, 0, output, "")
+            return run
 
-            environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk"}
-            with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/gcc"), \
-                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=run):
-                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (False, True))
-            self.assertIn("-I/sdk/include", calls[0])
-            self.assertEqual(calls[1], ["/tools/gcc", "-L/sdk/lib", "-print-file-name=libvulkan.so"])
-            # The compiler echoes the bare name when no folder holds the library.
-            with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/gcc"), \
-                    patch.object(nk_doctor_checks.subprocess, "run",
-                                 return_value=subprocess.CompletedProcess([], 0, "libvulkan.so\n", "")):
-                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps({}), (True, False))
-            # No compiler: nothing to ask, and the player names the compiler first.
-            with patch.object(nk_doctor_checks.shutil, "which", return_value=None):
-                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps({}), (True, True))
+        def probe(output: str, environ: dict[str, str], **kwargs) -> tuple[bool, bool]:
+            with patch.object(nk_doctor_checks.shutil, "which",
+                              side_effect=lambda name, path=None: f"{path}/{name}"), \
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=make(output)):
+                found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ, **kwargs)
+            return found
+
+        environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk", "CC": "clang"}
+        self.assertEqual(probe("NK_VULKAN_HEADER=missing\nNK_VULKAN_LIBRARY=found\n", environ),
+                         (False, True))
+        command, kwargs = calls[0]
+        self.assertEqual(command[:2], ["/tools/make", "--no-print-directory"])
+        self.assertTrue(command[2].startswith("BUILD_ROOT="), command)
+        self.assertFalse(Path(command[2].partition("=")[2]).exists(), "the probe's folder was left")
+        self.assertEqual(command[3:], ["--eval", ".PHONY: nk-vulkan-build-probe", "--eval", rule,
+                                       "nk-vulkan-build-probe"])
+        # The build's environment as it is (VULKAN_SDK, CC, LDFLAGS are Make's to read), in
+        # the folder whose Makefile the build runs.
+        self.assertEqual(kwargs["env"], environ)
+        self.assertEqual(Path(kwargs["cwd"]), ROOT)
+        self.assertEqual(probe("NK_VULKAN_HEADER=found\nNK_VULKAN_LIBRARY=missing\n", environ,
+                               make_command="gmake"), (True, False))
+        self.assertEqual(calls[-1][0][0], "/tools/gmake")
+        self.assertEqual(probe("codegen profile: 0\nNK_VULKAN_HEADER=missing\n"
+                               "NK_VULKAN_LIBRARY=missing\n", environ), (False, False))
+        self.assertEqual(probe("NK_VULKAN_HEADER=found\nNK_VULKAN_LIBRARY=found\n", environ),
+                         (True, True))
+        # An answer is a whole line of the recipe's, not output that mentions one.
+        self.assertEqual(probe("echo NK_VULKAN_LIBRARY=missing; fi\nNK_VULKAN_HEADER=missing 2\n",
+                               environ), (True, True))
+        # Nothing to ask: Make could not evaluate the Makefile, Make or the compiler is not
+        # there, or Make did not run. The build names each of those itself.
+        self.assertEqual(probe("", environ), (True, True))
+        ran = len(calls)
+        for missing in ("make", "clang"):
+            with patch.object(nk_doctor_checks.shutil, "which",
+                              side_effect=lambda name, path=None, missing=missing:
+                              None if name == missing else f"/tools/{name}"), \
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=make("")):
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+        self.assertEqual(len(calls), ran)
+        for error in (OSError("no make"), subprocess.TimeoutExpired("make", 120)):
+            with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/x"), \
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=error):
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+
+    def test_the_library_check_asks_the_make_the_build_will_run(self) -> None:
+        import title_codegen_plan
+
+        asked: list[tuple[dict, dict]] = []
+
+        def vulkan(environ, **kwargs):
+            asked.append((dict(environ), kwargs))
+            return True, False
+
+        with patch.object(nk_doctor_checks, "linux_vulkan_gaps", side_effect=vulkan):
+            refusal = nk_doctor_checks.linux_build_library_gaps(
+                {"PATH": "/tools"}, sdl3_gap=lambda: None, make_command="gmake")
+        self.assertEqual(asked, [({"PATH": "/tools"}, {"make_command": "gmake"})])
+        self.assertIn("Vulkan's loader library (libvulkan.so)", str(refusal))
+        with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                patch.object(nk_doctor_checks, "linux_build_library_gaps",
+                             return_value=None) as gaps:
+            title_codegen_plan._refuse_missing_build_libraries("host", "gmake")
+        gaps.assert_called_once_with(os.environ, make_command="gmake")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_finds_what_the_builds_flags_find(self) -> None:
+        """#4053 with nothing standing in for Make or the compiler. The library and header
+        have names no system carries, so every answer is this test's own folders': a loader
+        that only an SDK's link folder holds is found (it used to be reported missing), and
+        one that no folder of the link line holds is not."""
+        import shutil
+
+        if shutil.which("make") is None or shutil.which(os.environ.get("CC") or "gcc") is None:
+            self.skipTest("TOOLCHAIN_MISSING: the Vulkan probe needs make and a C compiler")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_vulkan_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            compiler = os.environ.get("CC") or "gcc"
+            for sdk, folder in (("sdk-lib", "lib"), ("sdk-Lib", "Lib"), ("elsewhere", "any")):
+                (tmp / sdk / folder).mkdir(parents=True)
+                subprocess.run([compiler, "-shared", "-x", "c", os.devnull, "-o",
+                                str(tmp / sdk / folder / "libvulkan_nk_4053.so")], check=True)
+            (tmp / "sdk-none").mkdir()
+            (tmp / "sdk-lib" / "include" / "vulkan").mkdir(parents=True)
+            (tmp / "sdk-lib" / "include" / "vulkan" / "vulkan.h").write_text("/* scratch */\n",
+                                                                           encoding="ascii")
+
+            def probe(**variables: str) -> tuple[bool, bool]:
+                environ = {name: value for name, value in os.environ.items()
+                           if name not in {"VULKAN_SDK", "LDFLAGS", "CFLAGS", "LIBS"}}
+                environ.update({"LIBS": "-lSDL3 -lvulkan_nk_4053 -lm"}, **variables)
+                found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ)
+                return found
+
+            # The loader: only what the link line searches counts.
+            self.assertFalse(probe()[1])
+            self.assertFalse(probe(VULKAN_SDK=str(tmp / "sdk-none"))[1])
+            self.assertTrue(probe(VULKAN_SDK=str(tmp / "sdk-lib"))[1])
+            self.assertTrue(probe(VULKAN_SDK=str(tmp / "sdk-Lib"))[1])
+            self.assertFalse(probe(VULKAN_SDK=str(tmp / "elsewhere"))[1])
+            self.assertTrue(probe(LDFLAGS=f"-L{tmp / 'elsewhere' / 'any'}")[1])
+            # The header: only what the compile line searches counts.
+            self.assertFalse(probe(CFLAGS="-nostdinc")[0])
+            self.assertTrue(probe(CFLAGS=f"-nostdinc -I{tmp / 'sdk-lib' / 'include'}")[0])
+            # A link that names no Vulkan library needs none.
+            self.assertTrue(probe(LIBS="-lm")[1])
 
     def test_progress_json_to_file(self) -> None:
         """Verify --progress-json <file> writes JSON lines to a file."""

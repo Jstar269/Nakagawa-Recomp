@@ -4832,12 +4832,6 @@ def _build_package(args: argparse.Namespace, stage_observer,
                 for name in sorted(overrides):
                     reporter.log(f"ANDROID_EXPORT_ENV: {name}={overrides[name]}")
                 stack.enter_context(_environment_overrides(overrides))
-            elif _linux_host() and _package_target(args) == "host":
-                overrides = _linux_bundled_sdl3_environment(
-                    _user_data_root(args.user_data_root), os.environ)
-                for name in sorted(overrides):
-                    reporter.log(f"LINUX_BUNDLED_SDL3_ENV: {name}={overrides[name]}")
-                stack.enter_context(_environment_overrides(overrides))
             return _run_package_stages(st)
     except (PackageBuildError, OSError, ValueError, KeyError, TypeError) as exc:
         if isinstance(exc, ExperimentalProfileBuildError):
@@ -4892,14 +4886,39 @@ def _run_package_build_stages(st: Any) -> int:
     rc: int | None = _package_cache_check(st)
     if rc is not None:
         return rc
-    rc = _package_codegen(st)
-    if rc is not None:
-        return rc
-    rc = _package_compile(st)
-    if rc is not None:
-        return rc
-    _package_validate(st)
-    return _package_promote(st)
+    with _linux_bundled_sdl3_for_build(st):
+        rc = _package_codegen(st)
+        if rc is not None:
+            return rc
+        rc = _package_compile(st)
+        if rc is not None:
+            return rc
+        _package_validate(st)
+        return _package_promote(st)
+
+
+@contextlib.contextmanager
+def _linux_bundled_sdl3_for_build(st: Any):
+    """The install's own SDL3 in the environment of the stages that generate, compile and package.
+
+    Only those stages use a library, so this is asked only once the game itself has been
+    accepted (the preflight, its program files, its identity) and no finished package answers
+    the request. A game the build refuses is refused for its own reason whatever state the
+    install's SDL3 is in, and a reused package needs none (#4053). An unusable library is a
+    build that did not start: a failed preflight, like the planner's BUILD_LIBRARIES_MISSING.
+    """
+    if not (_linux_host() and _package_target(st.args) == "host"):
+        yield
+        return
+    try:
+        overrides = _linux_bundled_sdl3_environment(st.user_root, os.environ)
+    except PackageBuildError as exc:
+        st.reporter.report("preflight", "FAIL", str(exc))
+        raise
+    for name in sorted(overrides):
+        st.reporter.log(f"LINUX_BUNDLED_SDL3_ENV: {name}={overrides[name]}")
+    with _environment_overrides(overrides):
+        yield
 
 
 def print_progress(event: ProgressEvent) -> None:
