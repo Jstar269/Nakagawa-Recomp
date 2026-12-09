@@ -309,12 +309,14 @@ typedef struct {
     WizardStep wizard_step;
     unsigned flow_serial;
     char *uri;
-    /* A font pick (#4031): every picked document, imported in turn into font_result.
-       font_document is the result of the document being imported now. */
+    /* A font pick (#4031): every picked document, checked and imported in turn into
+       font_result. font_document is the result of the document being copied now, font_check
+       whether that copy is only checked, and font_step of font_steps which copy it is. */
     PlayerFontPick *fonts;
     NkFontImportResult *font_document;
-    int font_index;
-    int font_count;
+    bool font_check;
+    int font_step;
+    int font_steps;
     PlayerStageImportLease *lease;
     char library_path[NK_MAX_PATH];
     char data_root[NK_MAX_PATH];
@@ -337,9 +339,9 @@ static void content_import_progress(void *ctx, uint64_t copied, int64_t expected
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     if (expected > 0) {
         int percent = copied >= (uint64_t)expected ? 100 : (int)(copied * 100 / (uint64_t)expected);
-        /* A font pick's progress is over all of its documents. */
-        if (job->font && job->font_count > 1) {
-            percent = (job->font_index * 100 + percent) / job->font_count;
+        /* A font pick's progress is over all of its copies. */
+        if (job->font && job->font_steps > 1) {
+            percent = (job->font_step * 100 + percent) / job->font_steps;
         }
         SDL_SetAtomicInt(&job->percent, percent);
     }
@@ -349,6 +351,9 @@ static bool content_import_font(void *ctx, const char *path, const char *name,
                                 char *error, size_t error_size) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     (void)path;
+    if (job->font_check) {
+        return nk_font_check_named_file(job->dir, name, job->font_document, error, error_size);
+    }
     return nk_font_import_named_file(job->data_root, job->dir, name,
                                     job->font_document, error, error_size);
 }
@@ -377,17 +382,20 @@ static PlayerStageImportOptions content_import_options(PlayerContentImport *job)
 }
 
 /* One document of a font pick (player_font_import_documents), copied into the font inbox
-   and imported from there by content_import_font. */
-static bool content_import_font_document(void *ctx, int index, int count, const char *uri,
-                                         NkFontImportResult *one, char *error,
-                                         size_t error_size) {
+   and checked or imported from there by content_import_font. */
+static bool content_import_font_document(void *ctx, int step, int steps, const char *uri,
+                                         bool check_only, NkFontImportResult *one,
+                                         char *name, size_t name_size,
+                                         char *error, size_t error_size) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     char path[NK_MAX_PATH];
     job->font_document = one;
-    job->font_index = index;
-    job->font_count = count;
+    job->font_check = check_only;
+    job->font_step = step;
+    job->font_steps = steps;
     return player_host_import_content_uri(uri, job->dir, true, content_import_options(job),
-                                          path, sizeof(path), NULL, error, error_size);
+                                          path, sizeof(path), NULL, name, name_size,
+                                          error, error_size);
 }
 
 static int SDLCALL content_import_worker(void *ctx) {
@@ -399,7 +407,7 @@ static int SDLCALL content_import_worker(void *ctx) {
     } else {
         job->ok = player_host_import_content_uri(job->uri, job->dir, false,
                                                 content_import_options(job), job->path,
-                                                sizeof(job->path), NULL, job->error,
+                                                sizeof(job->path), NULL, NULL, 0, job->error,
                                                 sizeof(job->error));
     }
     if (!SDL_CompareAndSwapAtomicInt(&job->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {

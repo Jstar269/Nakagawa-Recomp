@@ -64,6 +64,20 @@ int nk_font_latin_index_from_filename(const char *name) {
     return -1;
 }
 
+static bool font_name_equals_nocase(const char *name, const char *want) {
+    const unsigned char *a = (const unsigned char *)name;
+    const unsigned char *b = (const unsigned char *)want;
+    while (*a && *b && tolower(*a) == tolower(*b)) { a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+bool nk_font_is_psp_font_filename(const char *name) {
+    if (!name) return false;
+    return nk_font_latin_index_from_filename(name) >= 0 ||
+           font_name_equals_nocase(name, nk_font_slot_psp_filename(NK_FONT_SLOT_JAPANESE)) ||
+           font_name_equals_nocase(name, nk_font_slot_psp_filename(NK_FONT_SLOT_KOREAN));
+}
+
 static void font_copy_text(char *out, size_t out_len, const char *text) {
     if (!out || out_len == 0) return;
     snprintf(out, out_len, "%s", text ? text : "");
@@ -1338,7 +1352,7 @@ void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx) {
 #endif
 
 static bool font_import(const char *user_data_root, const char *folder, const char *only_name,
-                           const char *const choose[NK_FONT_SLOT_COUNT],
+                           const char *const choose[NK_FONT_SLOT_COUNT], bool check_only,
                            NkFontImportResult *result, char *out_error, size_t error_len) {
     FontFolderScan scan;
     NkFontInspection inspections[NK_FONT_IMPORT_MAX_FILES];
@@ -1383,8 +1397,9 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
         return false;
     }
     font_sort_names(&scan);
-    if (!nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir)) ||
-        !nk_platform_mkdir_p_private(cache_dir)) {
+    if (!check_only &&
+        (!nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir)) ||
+         !nk_platform_mkdir_p_private(cache_dir))) {
         font_copy_text(out_error, error_len, "the PSP font cache folder cannot be created");
         return false;
     }
@@ -1410,6 +1425,10 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
         outcome->replacement = accepted && inspections[i].replacement;
         if (!accepted || inspections[i].slot < 0) {
             snprintf(outcome->detail, sizeof(outcome->detail), "refused: %s", inspections[i].slot_reason);
+            /* A file that was read, names no slot and does not carry a game font's name (a
+               PSP's arib.pgf) is left out by design; one named for a game font should have
+               been imported. */
+            outcome->not_game_font = !nk_font_is_psp_font_filename(scan.names[i]);
         } else {
             int latin_index = nk_font_latin_index_from_filename(scan.names[i]);
             if (latin_index >= 0) {
@@ -1484,6 +1503,9 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
             }
         }
     }
+
+    /* A check stops here: every file is classified and nothing was written. */
+    if (check_only) return true;
 
     /* Read each chosen file once more, check the bytes that will be copied, and stage them. */
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
@@ -1785,7 +1807,7 @@ int nk_font_remove_imports(const char *user_data_root,
 bool nk_font_import_folder(const char *user_data_root, const char *folder,
                            const char *const choose[NK_FONT_SLOT_COUNT],
                            NkFontImportResult *result, char *out_error, size_t error_len) {
-    return font_import(user_data_root, folder, NULL, choose, result, out_error, error_len);
+    return font_import(user_data_root, folder, NULL, choose, false, result, out_error, error_len);
 }
 
 bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
@@ -1794,7 +1816,16 @@ bool nk_font_import_named_file(const char *user_data_root, const char *folder, c
         font_copy_text(out_error, error_len, "no file was given");
         return false;
     }
-    return font_import(user_data_root, folder, name, NULL, result, out_error, error_len);
+    return font_import(user_data_root, folder, name, NULL, false, result, out_error, error_len);
+}
+
+bool nk_font_check_named_file(const char *folder, const char *name, NkFontImportResult *result,
+                              char *out_error, size_t error_len) {
+    if (!name || !*name) {
+        font_copy_text(out_error, error_len, "no file was given");
+        return false;
+    }
+    return font_import(NULL, folder, name, NULL, true, result, out_error, error_len);
 }
 
 bool nk_font_resolve_directory(const char *user_data_root,

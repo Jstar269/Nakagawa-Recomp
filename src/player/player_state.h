@@ -2864,7 +2864,12 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
 /* The message for an import's result: how many of its files were imported and, for each one
-   that was not, its name and why (also one stderr line each). */
+   that should have been and was not, its name and why, as a warning. A file left out by
+   design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no
+   failure, so a complete import of a PSP's font folder reads as done. A list too long for
+   the message ends with how many more it left out. One stderr line names each file that was
+   not imported: a FONT_NOT_IMPORTED line for a failure, a plain line for one left out by
+   design. */
 bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
 
 /* One answer of the font picker (#4031), held whole until the main thread takes it: every
@@ -2880,17 +2885,25 @@ typedef struct {
    memory runs out. */
 PlayerFontPick *player_font_pick_from_list(const char *const *filelist);
 void player_font_pick_free(PlayerFontPick *pick);
-/* Import one picked document into the font cache: one is the result of that one file,
-   index and count say which of the pick it is. False with error when the document could not
-   be copied or imported. */
-typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int index, int count, const char *uri,
-                                           NkFontImportResult *one, char *error,
-                                           size_t error_size);
-/* Import every document of a pick in turn through import_one, merged into one result. A
-   document that could not be copied or imported is an outcome that is not imported, with
-   its name and the reason, never a silent skip. cancelled is asked before each document.
-   False with error only when the pick as a whole is refused (more files than one import
-   holds, out of memory) or the import was cancelled. */
+/* Copy one picked document and, with check_only, classify it without writing anything
+   (nk_font_check_named_file), else import it into the font cache (nk_font_import_named_file):
+   one is the result of that one file, step of steps which of the pick's copies this is. name
+   receives the document's file name as soon as it is known (the provider's display name),
+   also when the call then fails. False with error when the document could not be copied,
+   checked or imported. */
+typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int step, int steps, const char *uri,
+                                           bool check_only, NkFontImportResult *one,
+                                           char *name, size_t name_size,
+                                           char *error, size_t error_size);
+/* Import every document of a pick through import_one, merged into one result with one
+   outcome per document, in the pick's order. A pick of several documents is checked first:
+   documents that name the same Latin index, or the same generic slot, are all left
+   unimported, as a folder holding them is (nk_font_import_folder), and only the others are
+   then imported. A document that could not be copied or imported is an outcome that is not
+   imported, with its name (the one import_one reported, else the .pgf name its URI carries,
+   else its place in the pick) and the reason, never a silent skip. cancelled is asked before
+   each copy. False with error only when the pick as a whole is refused (more files than one
+   import holds, out of memory) or the import was cancelled; merged is then empty. */
 bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocumentImportFn import_one,
                                   bool (*cancelled)(void *ctx), void *ctx,
                                   NkFontImportResult *merged, char *error, size_t error_size);

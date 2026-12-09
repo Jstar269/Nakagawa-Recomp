@@ -263,6 +263,7 @@ static ptrdiff_t player_host_sdl_io_read(void *ctx, void *buf, size_t cap) {
 bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
                                     PlayerStageImportOptions options,
                                     char *out_path, size_t out_path_size, char out_sha256[65],
+                                    char *out_name, size_t out_name_size,
                                     char *error, size_t error_size) {
     char filename[256];
     char *name = NULL;
@@ -272,6 +273,12 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
 #endif
     bool named = player_stage_prepare_document(uri, name, size, font, &options,
                                                 filename, sizeof(filename), error, error_size);
+    if (out_name && out_name_size) {
+        /* The name is known from here on, whatever happens to the copy: the one the
+           document is imported under, else the one its provider reported. */
+        if (named) player_stage_document_label(filename, out_name, out_name_size);
+        else player_stage_document_label(name, out_name, out_name_size);
+    }
     free(name);
     if (!named) return false;
     if (options.cancelled && options.cancelled(options.callback_ctx)) return false;

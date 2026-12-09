@@ -3642,6 +3642,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] pick_taken what=fonts main_thread=1", stdout)
         self.assertNotIn("main_thread=0", stdout)
 
+    def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
+        """#4031: Android's picker answers Choose font files with several content://
+        documents, and the launcher imported only the first. The regression build answers
+        the picker with three (PICK_FILES), through the launcher's own callback, queue and
+        import worker.
+
+        A desktop cannot open a content:// document, so each of the three is reported as
+        not imported, by name, and nothing is imported: that every one is reported is the
+        check. Failing before: one line, for the first document only."""
+        documents = ("ltn0.pgf", "jpn0.pgf", "kr0.pgf")
+        picked = "|".join(f"content://com.example/document/primary%3AFonts%2F{name}"
+                          for name in documents)
+        run = self.run_player(
+            "psp-fonts",
+            ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             f"PICK_FILES={picked}", "WAIT_MS=2000"))
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assert_next_ui_active(stdout)
+        self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+        reported = re.findall(r"^\[PLAYER\] FONT_NOT_IMPORTED: (\S+): not imported: "
+                              r"Nakagawa could not open the picked file", stderr, re.MULTILINE)
+        self.assertEqual(reported, list(documents), stderr)
+
     def test_settings_factory_reset_asks_then_moves_the_data_aside(self) -> None:
         """Owner 2026-10-29: Factory reset asks first, with Keep everything focused.
 

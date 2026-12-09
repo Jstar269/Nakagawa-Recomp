@@ -12494,6 +12494,40 @@ static void test_host_words_on_android(void) {
               strstr(dump, "Download") == NULL && strstr(dump, "indexed") == NULL,
           "a PC's PSP fonts keeps its USB route and its folder on this PC");
     nk_ui_destroy(ui);
+
+    /* The page's primary button is its main way in: Choose font files on a device, which
+       has no Get fonts from my PSP, and Get fonts from my PSP on a PC. */
+    for (int device = 0; device < 2; ++device) {
+        const NkUiDrawList *draw = NULL;
+        const NkUiTheme *theme;
+        bool choose;
+        bool get;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the PSP fonts buttons");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        theme = nk_ui_theme(ui);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, device ? FLOW_SETTINGS_FONTS_DEVICE : FLOW_SETTINGS_FONTS);
+            draw = end_frame(ui);
+        }
+        choose = find_command(draw, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_DRAW_RECTANGLE,
+                              theme->accent_dark) != NULL;
+        get = find_command(draw, PLAYER_UI_ID_SETTINGS_PSP_FONTS, NK_UI_DRAW_RECTANGLE,
+                           theme->accent_dark) != NULL;
+        CHECK(find_command(draw, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_DRAW_TEXT, 0u) != NULL,
+              "PSP fonts draws Choose font files");
+        if (device) {
+            CHECK(choose && !get, "on Android Choose font files is the primary button");
+        } else {
+            CHECK(get && !choose, "on a PC Get fonts from my PSP is the primary button");
+        }
+        nk_ui_destroy(ui);
+    }
 }
 
 /* With touch, the top bar's chip says TOUCH and the library's prompt bar offers FIND and

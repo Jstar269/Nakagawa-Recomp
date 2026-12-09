@@ -272,32 +272,45 @@ static void write_binary_file(const char *path, const unsigned char *bytes, size
     assert(fclose(file) == 0);
 }
 
-/* #4031: a font pick's documents, imported as the player imports a copied document: the
-   .pgf name its URI carries, read from source_dir by nk_font_import_named_file. fail_name is
-   a document the provider does not hand over. */
+/* #4031: a font pick's documents, checked and imported as the player does with a copied
+   document: the .pgf name its URI carries (display_name for a URI that carries none, as a
+   provider reports one), read from source_dir by nk_font_check_named_file or
+   nk_font_import_named_file. fail_name is a document the provider does not hand over. */
 typedef struct {
     const char *user_root;
     const char *source_dir;
     const char *fail_name;
-    int calls;
-    int cancel_after; /* cancelled() is true once this many documents were imported; 0 never */
-    int last_count;
+    const char *display_name;
+    int calls;        /* copies: checks and imports */
+    int checks;
+    int imports;
+    int cancel_after; /* cancelled() is true once this many copies were made; 0 never */
+    int last_steps;
 } FontPickTest;
 
-static bool font_pick_test_import(void *ctx, int index, int count, const char *uri,
-                                  NkFontImportResult *one, char *error, size_t error_size) {
+static bool font_pick_test_import(void *ctx, int step, int steps, const char *uri, bool check_only,
+                                  NkFontImportResult *one, char *name_out, size_t name_size,
+                                  char *error, size_t error_size) {
     FontPickTest *test = (FontPickTest *)ctx;
     char name[256];
-    assert(index == test->calls);
+    assert(step >= 0 && step < steps);
+    /* The checks come first, in the pick's order; a lone document is imported unchecked. */
+    assert(check_only ? step == test->checks : steps == 1 ? step == 0 : step >= steps / 2);
     test->calls++;
-    test->last_count = count;
+    if (check_only) test->checks++;
+    else test->imports++;
+    test->last_steps = steps;
     if (!player_stage_content_uri_font_filename(uri, name, sizeof(name), error, error_size)) {
-        return false;
+        if (!test->display_name) return false;
+        snprintf(name, sizeof(name), "%s", test->display_name);
+        error[0] = '\0';
     }
+    snprintf(name_out, name_size, "%s", name);
     if (test->fail_name && strcmp(name, test->fail_name) == 0) {
         snprintf(error, error_size, "Nakagawa could not open the picked file (synthetic provider).");
         return false;
     }
+    if (check_only) return nk_font_check_named_file(test->source_dir, name, one, error, error_size);
     return nk_font_import_named_file(test->user_root, test->source_dir, name, one, error,
                                      error_size);
 }
@@ -17864,6 +17877,26 @@ static void test_content_uri_opaque_font(void) {
     assert(player_stage_content_uri_font_filename("content://com.example/document/primary%3Afont%2Fltn0.PGF",
         name, sizeof(name), error, sizeof(error)));
     assert(strcmp(name, "ltn0.PGF") == 0);
+
+    /* The name a message gives a document whose URI is an opaque ID: its provider's display
+       name. Only the last path part, no control characters, never cut inside a character,
+       and nothing at all from a name that is not UTF-8. */
+    char label[256];
+    char small[9];
+    player_stage_document_label("kr0.pgf", label, sizeof(label));
+    assert(strcmp(label, "kr0.pgf") == 0);
+    player_stage_document_label("../../Fonts\\kr\t0\n.pgf", label, sizeof(label));
+    assert(strcmp(label, "kr0.pgf") == 0);
+    player_stage_document_label("\xe3\x81\x82\xe3\x81\x84\xe3\x81\x86.pgf", small, sizeof(small));
+    assert(strcmp(small, "\xe3\x81\x82\xe3\x81\x84") == 0);
+    player_stage_document_label("\xc3\xa9" "abcdefg.pgf", small, sizeof(small));
+    assert(strcmp(small, "\xc3\xa9" "abcdef") == 0);
+    snprintf(label, sizeof(label), "kept");
+    player_stage_document_label("bad\xff.pgf", label, sizeof(label));
+    assert(label[0] == '\0');
+    snprintf(label, sizeof(label), "kept");
+    player_stage_document_label(NULL, label, sizeof(label));
+    assert(label[0] == '\0');
 }
 
 static const uint8_t kImportAbc[] = { 'a', 'b', 'c' };
@@ -22322,14 +22355,12 @@ int main(int argc, char **argv) {
         snprintf(path, sizeof(path), "%s%cdump_three.pgf", source_dir, sep);
         write_binary_file(path, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
         assert(player_app_fonts_import_folder(font_app, source_dir));
-        /* #4031: the refused dump_broken.pgf is counted and named, after the counts. */
-        {
-            static const char expect[] =
-                "Imported 3 of 4 font files into the player's font cache. Not imported: "
-                "dump_broken.pgf (refused: ";
-            assert(strncmp(font_app->wizard.font_message, expect, sizeof(expect) - 1u) == 0);
-        }
-        assert(font_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        /* The refused dump_broken.pgf is not named as a game font, so it is left out by
+           design: it is named, and the import of the three fonts is still complete. */
+        assert(strcmp(font_app->wizard.font_message,
+                      "Imported 3 PSP font file(s) into the player's font cache. Left out, not a "
+                      "PSP game font: dump_broken.pgf.") == 0);
+        assert(font_app->wizard.font_message_kind == PLAYER_NOTE_DONE);
         assert(strstr(font_app->wizard.font_slot_detail[NK_FONT_SLOT_KOREAN], "your imported font") != NULL);
 
         /* Korean removed on its own: preflight is MISSING and names the slot. */
@@ -23200,7 +23231,9 @@ int main(int argc, char **argv) {
         test.fail_name = "ltn5.pgf";
         assert(player_font_import_documents(pick, font_pick_test_import, font_pick_test_cancelled,
                                             &test, merged, err, sizeof(err)));
-        assert(test.calls == 6 && test.last_count == 6);
+        /* All six are checked first; the three that name a slot of their own are then
+           imported, and the other three are not copied a second time. */
+        assert(test.calls == 9 && test.checks == 6 && test.imports == 3 && test.last_steps == 12);
         assert(merged->file_count == 6);
         assert(merged->imported_count == 3);
         assert(merged->latin_index_imported[0]);
@@ -23212,6 +23245,11 @@ int main(int argc, char **argv) {
         assert(strcmp(merged->files[2].name, "kr0.pgf") == 0 && merged->files[2].imported);
         assert(strcmp(merged->files[3].name, "broken.pgf") == 0 && !merged->files[3].imported);
         assert(strncmp(merged->files[3].detail, "refused: ", 9) == 0);
+        /* broken.pgf is not named as a game font: left out by design. A document that could
+           not be read is a failure whatever its name. */
+        assert(merged->files[3].not_game_font);
+        assert(!merged->files[0].not_game_font && !merged->files[4].not_game_font &&
+               !merged->files[5].not_game_font);
         assert(strcmp(merged->files[4].name, "ltn5.pgf") == 0 && !merged->files[4].imported);
         assert(strcmp(merged->files[4].detail,
                       "not imported: Nakagawa could not open the picked file (synthetic "
@@ -23227,16 +23265,13 @@ int main(int argc, char **argv) {
         nk_library_init(&pick_app->library);
         player_app_set_runtime_root(pick_app, per_user);
         assert(player_app_note_font_import(pick_app, merged, ""));
-        {
-            static const char expect[] =
-                "Imported 3 of 6 font files into the player's font cache. Not imported: "
-                "broken.pgf (refused: ";
-            assert(strncmp(pick_app->wizard.font_message, expect, sizeof(expect) - 1u) == 0);
-        }
-        assert(strstr(pick_app->wizard.font_message,
-                      "; ltn5.pgf (Nakagawa could not open the picked file (synthetic "
-                      "provider).)") != NULL);
-        assert(strstr(pick_app->wizard.font_message, "; file 6 of 6 (The provider's file name") != NULL);
+        /* Five of the six should have been imported; the sixth is only named. */
+        assert(strcmp(pick_app->wizard.font_message,
+                      "Imported 3 of 5 font files into the player's font cache. Not imported: "
+                      "ltn5.pgf (Nakagawa could not open the picked file (synthetic provider).); "
+                      "file 6 of 6 (The provider's file name \"notes.txt\" does not identify a "
+                      ".pgf font. Choose it from a location that supplies its .pgf name.). Left "
+                      "out, not a PSP game font: broken.pgf.") == 0);
         assert(pick_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
         assert(pick_app->wizard.font_own_count == 3);
 
@@ -23252,6 +23287,8 @@ int main(int argc, char **argv) {
             test.source_dir = source;
             assert(player_font_import_documents(one_pick, font_pick_test_import, NULL, &test,
                                                 merged, err, sizeof(err)));
+            /* A lone document has nothing to share a slot with: it is copied once. */
+            assert(test.calls == 1 && test.checks == 0 && test.last_steps == 1);
             assert(merged->file_count == 1 && merged->imported_count == 1);
             assert(player_app_note_font_import(pick_app, merged, ""));
             assert(strcmp(pick_app->wizard.font_message,
@@ -23260,14 +23297,24 @@ int main(int argc, char **argv) {
             player_font_pick_free(one_pick);
         }
 
-        /* 5. Cancelling stops between documents. */
+        /* 5. Cancelling stops between copies: among the checks, and between the checks and
+           the first import. Nothing of a cancelled pick is reported as a result. */
         memset(&test, 0, sizeof(test));
         test.user_root = per_user;
         test.source_dir = source;
         test.cancel_after = 2;
         assert(!player_font_import_documents(pick, font_pick_test_import, font_pick_test_cancelled,
                                              &test, merged, err, sizeof(err)));
-        assert(test.calls == 2);
+        assert(test.calls == 2 && test.imports == 0);
+        assert(strstr(err, "cancelled") != NULL);
+        assert(merged->file_count == 0 && merged->imported_count == 0);
+        memset(&test, 0, sizeof(test));
+        test.user_root = per_user;
+        test.source_dir = source;
+        test.cancel_after = 6;
+        assert(!player_font_import_documents(pick, font_pick_test_import, font_pick_test_cancelled,
+                                             &test, merged, err, sizeof(err)));
+        assert(test.checks == 6 && test.imports == 0);
         assert(strstr(err, "cancelled") != NULL);
         player_font_pick_free(pick);
 
@@ -23283,6 +23330,257 @@ int main(int argc, char **argv) {
         assert(test.calls == 0 && merged->file_count == 0);
         assert(strstr(err, "65 files were picked") != NULL);
         player_font_pick_free(pick);
+
+        /* 7. Exactly as many documents as one import holds are taken. These 64 are all
+           ltn0.pgf, so each is checked, none is imported, and each is an outcome that says
+           so. The message lists what fits and counts the rest. */
+        too_many[NK_FONT_IMPORT_MAX_FILES] = NULL;
+        pick = player_font_pick_from_list(too_many);
+        assert(pick != NULL && pick->picked == NK_FONT_IMPORT_MAX_FILES &&
+               pick->count == NK_FONT_IMPORT_MAX_FILES);
+        memset(&test, 0, sizeof(test));
+        test.user_root = per_user;
+        test.source_dir = source;
+        assert(player_font_import_documents(pick, font_pick_test_import, NULL, &test, merged,
+                                            err, sizeof(err)));
+        assert(test.checks == NK_FONT_IMPORT_MAX_FILES && test.imports == 0);
+        assert(merged->file_count == NK_FONT_IMPORT_MAX_FILES && merged->imported_count == 0);
+        for (int i = 0; i < NK_FONT_IMPORT_MAX_FILES; i++) {
+            assert(strcmp(merged->files[i].name, "ltn0.pgf") == 0 && !merged->files[i].imported);
+            assert(strcmp(merged->files[i].detail,
+                          "not imported: 64 picked files name Latin index 1; pick only one of "
+                          "them") == 0);
+        }
+        assert(!player_app_note_font_import(pick_app, merged, ""));
+        {
+            const char *message = pick_app->wizard.font_message;
+            const char *at = message;
+            char tail[48];
+            int listed = 0;
+            while ((at = strstr(at, "ltn0.pgf (64 picked files name Latin index 1; pick only "
+                                    "one of them)")) != NULL) {
+                listed++;
+                at++;
+            }
+            {
+                static const char lead[] =
+                    "No font was imported from 64 font files. Not imported: ltn0.pgf (";
+                assert(strncmp(message, lead, sizeof(lead) - 1u) == 0);
+            }
+            assert(listed >= 2 && listed < NK_FONT_IMPORT_MAX_FILES);
+            snprintf(tail, sizeof(tail), "them); and %d more.", NK_FONT_IMPORT_MAX_FILES - listed);
+            assert(strlen(message) > strlen(tail) &&
+                   strcmp(message + strlen(message) - strlen(tail), tail) == 0);
+        }
+        assert(pick_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        player_font_pick_free(pick);
+
+        /* 8. Several documents for one font in one pick: all of them are left out, as a
+           folder holding them is, and the rest of the pick is imported. Two documents named
+           ltn0.pgf share a Latin index; two files of other names that both hold a Latin font
+           share the generic Latin slot. A named and a generic Latin file share nothing. */
+        {
+            static const char *const twice[] = {
+                "content://com.example/document/primary%3AFonts%2Fltn0.pgf",
+                "content://com.example/document/primary%3AFonts%2Fjpn0.pgf",
+                "content://com.example/document/primary%3AOther%2Fltn0.pgf",
+                "content://com.example/document/primary%3AFonts%2Flatin_a.pgf",
+                "content://com.example/document/primary%3AFonts%2Flatin_b.pgf",
+                NULL
+            };
+            static const char *const apart[] = {
+                "content://com.example/document/primary%3AFonts%2Fltn0.pgf",
+                "content://com.example/document/primary%3AFonts%2Flatin_a.pgf",
+                NULL
+            };
+            PlayerFontPick *set;
+            snprintf(path, sizeof(path), "%s%clatin_a.pgf", source, sep);
+            write_binary_file(path, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+            snprintf(path, sizeof(path), "%s%clatin_b.pgf", source, sep);
+            write_binary_file(path, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+            set = player_font_pick_from_list(twice);
+            assert(set != NULL && set->count == 5);
+            memset(&test, 0, sizeof(test));
+            test.user_root = per_user;
+            test.source_dir = source;
+            assert(player_font_import_documents(set, font_pick_test_import, NULL, &test, merged,
+                                                err, sizeof(err)));
+            assert(test.checks == 5 && test.imports == 1);
+            assert(merged->file_count == 5 && merged->imported_count == 1);
+            assert(merged->files[1].imported && merged->slot_imported[NK_FONT_SLOT_JAPANESE]);
+            assert(!merged->latin_index_imported[0] && !merged->slot_imported[NK_FONT_SLOT_LATIN]);
+            assert(!merged->files[0].imported && !merged->files[2].imported);
+            assert(strcmp(merged->files[0].detail,
+                          "not imported: 2 picked files name Latin index 1; pick only one of "
+                          "them") == 0);
+            assert(strcmp(merged->files[2].detail, merged->files[0].detail) == 0);
+            assert(!merged->files[3].imported && !merged->files[4].imported);
+            assert(strcmp(merged->files[3].detail,
+                          "not imported: 2 picked files name the Latin slot; pick only one of "
+                          "them") == 0);
+            assert(strcmp(merged->files[4].detail, merged->files[3].detail) == 0);
+            assert(player_app_note_font_import(pick_app, merged, ""));
+            {
+                static const char lead[] =
+                    "Imported 1 of 5 font files into the player's font cache. Not imported: "
+                    "ltn0.pgf (2 picked files name Latin index 1; pick only one of them); "
+                    "ltn0.pgf (";
+                assert(strncmp(pick_app->wizard.font_message, lead, sizeof(lead) - 1u) == 0);
+            }
+            assert(pick_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+            player_font_pick_free(set);
+
+            set = player_font_pick_from_list(apart);
+            assert(set != NULL && set->count == 2);
+            memset(&test, 0, sizeof(test));
+            test.user_root = per_user;
+            test.source_dir = source;
+            assert(player_font_import_documents(set, font_pick_test_import, NULL, &test, merged,
+                                                err, sizeof(err)));
+            assert(test.checks == 2 && test.imports == 2);
+            assert(merged->imported_count == 2 && merged->files[0].imported &&
+                   merged->files[1].imported);
+            assert(merged->latin_index_imported[0] && merged->slot_imported[NK_FONT_SLOT_LATIN]);
+            player_font_pick_free(set);
+        }
+
+        /* 9. A document that fails after the reader accepted it (here its cache file cannot
+           be replaced) is a failure with that reason, not the reader's own outcome, and the
+           rest of the pick is still imported. */
+        {
+            static const char *const blocked[] = {
+                "content://com.example/document/primary%3AFonts%2Fltn5.pgf",
+                "content://com.example/document/primary%3AFonts%2Fkr0.pgf",
+                NULL
+            };
+            char held[900];
+            PlayerFontPick *set = player_font_pick_from_list(blocked);
+            assert(set != NULL && set->count == 2);
+            snprintf(held, sizeof(held), "%s%cfonts%cv2%cltn5.pgf", per_user, sep, sep, sep);
+            remove(held);
+            assert(nk_platform_mkdir_p(held));
+            snprintf(path, sizeof(path), "%s%ckeep", held, sep);
+            write_binary_file(path, kGoldenLatinPgf, 4u);
+            memset(&test, 0, sizeof(test));
+            test.user_root = per_user;
+            test.source_dir = source;
+            assert(player_font_import_documents(set, font_pick_test_import, NULL, &test, merged,
+                                                err, sizeof(err)));
+            assert(test.checks == 2 && test.imports == 2);
+            assert(merged->file_count == 2 && merged->imported_count == 1);
+            assert(strcmp(merged->files[0].name, "ltn5.pgf") == 0 && !merged->files[0].imported);
+            assert(strcmp(merged->files[0].detail,
+                          "not imported: the indexed Latin font could not be committed to the "
+                          "cache") == 0);
+            assert(merged->files[0].slot == -1 && !merged->files[0].not_game_font);
+            assert(strcmp(merged->files[1].name, "kr0.pgf") == 0 && merged->files[1].imported);
+            assert(test_remove_tree(held));
+            player_font_pick_free(set);
+        }
+
+        /* 10. A document whose URI is an opaque ID is named by the display name its provider
+           reported, also when it could not be read; without one, by its place in the pick. */
+        {
+            static const char *const opaque[] = {
+                "content://com.example/document/msf%3A1001", NULL
+            };
+            PlayerFontPick *set = player_font_pick_from_list(opaque);
+            assert(set != NULL && set->count == 1);
+            memset(&test, 0, sizeof(test));
+            test.user_root = per_user;
+            test.source_dir = source;
+            test.display_name = "kr0.pgf";
+            test.fail_name = "kr0.pgf";
+            assert(player_font_import_documents(set, font_pick_test_import, NULL, &test, merged,
+                                                err, sizeof(err)));
+            assert(merged->file_count == 1 && merged->imported_count == 0);
+            assert(strcmp(merged->files[0].name, "kr0.pgf") == 0);
+            assert(strcmp(merged->files[0].detail,
+                          "not imported: Nakagawa could not open the picked file (synthetic "
+                          "provider).") == 0);
+            test.display_name = NULL;
+            assert(player_font_import_documents(set, font_pick_test_import, NULL, &test, merged,
+                                                err, sizeof(err)));
+            assert(strcmp(merged->files[0].name, "file 1 of 1") == 0);
+            player_font_pick_free(set);
+        }
+
+        /* 11. A PSP's whole font folder: the eighteen game fonts and arib.pgf, which no game
+           font slot uses and the import refuses by design (docs/SETUP.md). The import is
+           complete and reads as done; arib.pgf is only named. A game font that is refused is
+           still a failure, by name and reason. (This arib.pgf is a synthetic stand-in.) */
+        {
+            char folder[768];
+            snprintf(folder, sizeof(folder), "%s%cfont_pick_psp_folder", base, sep);
+            assert(test_remove_tree(folder));
+            assert(nk_platform_mkdir_p(folder));
+            for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+                snprintf(path, sizeof(path), "%s%c%s", folder, sep, nk_font_latin_index_filename(index));
+                write_binary_file(path, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+            }
+            snprintf(path, sizeof(path), "%s%cjpn0.pgf", folder, sep);
+            write_binary_file(path, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+            snprintf(path, sizeof(path), "%s%ckr0.pgf", folder, sep);
+            write_binary_file(path, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
+            snprintf(path, sizeof(path), "%s%carib.pgf", folder, sep);
+            write_binary_file(path, kGoldenLatinPgf, 100u);
+            assert(player_app_fonts_import_folder(pick_app, folder));
+            assert(strcmp(pick_app->wizard.font_message,
+                          "Imported 18 PSP font file(s) into the player's font cache. Left out, "
+                          "not a PSP game font: arib.pgf.") == 0);
+            assert(pick_app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+            assert(pick_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+
+            snprintf(path, sizeof(path), "%s%cltn3.pgf", folder, sep);
+            write_binary_file(path, kGoldenLatinPgf, 100u);
+            assert(player_app_fonts_import_folder(pick_app, folder));
+            {
+                static const char lead[] =
+                    "Imported 17 of 18 font files into the player's font cache. Not imported: "
+                    "ltn3.pgf (refused: ";
+                static const char end[] = "). Left out, not a PSP game font: arib.pgf.";
+                const char *message = pick_app->wizard.font_message;
+                assert(strncmp(message, lead, sizeof(lead) - 1u) == 0);
+                assert(strlen(message) > sizeof(end) &&
+                       strcmp(message + strlen(message) - (sizeof(end) - 1u), end) == 0);
+            }
+            assert(pick_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+            assert(test_remove_tree(folder));
+        }
+
+        /* 12. A name too long for the message is cut at a whole character, and a list too
+           long for it says how many files it left out. */
+        {
+            char long_name[160] = "";
+            char shown[128] = "";
+            const char *message = pick_app->wizard.font_message;
+            const char *at;
+            char tail[48];
+            int listed = 0;
+            for (int i = 0; i < 40; i++) strcat(long_name, "\xe3\x81\x82");
+            strcat(long_name, ".pgf");
+            for (int i = 0; i < 33; i++) strcat(shown, "\xe3\x81\x82");
+            strcat(shown, " (no)");
+            memset(merged, 0, sizeof(*merged));
+            merged->file_count = NK_FONT_IMPORT_MAX_FILES;
+            merged->imported_count = 1;
+            merged->files[0].imported = true;
+            for (int i = 1; i < NK_FONT_IMPORT_MAX_FILES; i++) {
+                snprintf(merged->files[i].name, sizeof(merged->files[i].name), "%s",
+                         i == 1 ? long_name : "ltn9.pgf");
+                snprintf(merged->files[i].detail, sizeof(merged->files[i].detail), "not imported: no");
+            }
+            assert(player_app_note_font_import(pick_app, merged, ""));
+            assert(nk_json_validate_utf8((const uint8_t *)message, strlen(message)));
+            at = strstr(message, "Not imported: ");
+            assert(at != NULL && strncmp(at + 14, shown, strlen(shown)) == 0);
+            for (at = message; (at = strstr(at, "ltn9.pgf (no)")) != NULL; at++) listed++;
+            assert(listed >= 2 && listed < NK_FONT_IMPORT_MAX_FILES - 2);
+            snprintf(tail, sizeof(tail), "ltn9.pgf (no); and %d more.",
+                     NK_FONT_IMPORT_MAX_FILES - 2 - listed);
+            assert(strcmp(message + strlen(message) - strlen(tail), tail) == 0);
+            assert(strncmp(message, "Imported 1 of 64 font files into", 32) == 0);
+        }
 
         free(pick_app);
         free(merged);
