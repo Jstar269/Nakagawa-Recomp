@@ -7668,6 +7668,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         all_ids = re.findall(r"^CASE_ID = (\d+)$", self.makefile, re.MULTILINE)
         self.assertEqual(len(all_ids), len(set(all_ids)), "duplicate CASE_ID in Makefile")
 
+    def test_module_nostart_is_an_observation_case(self) -> None:
+        # Every PSP-HLE-MODULE-NOSTART-001 record is an unconditional PASS observation (#3939).
+        self.assertIn("hle-module-nostart", parse_golden.HLE_OBSERVATION_CASES)
+
     def test_each_family_links_the_probe_threadman_block_and_only_its_own_block(self) -> None:
         for case, _cid, stem, block, _macro, _test in self.ALL_FAMILIES:
             with self.subTest(case=case):
