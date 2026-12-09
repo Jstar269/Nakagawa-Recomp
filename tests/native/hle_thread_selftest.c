@@ -67889,12 +67889,22 @@ static void test_prx_stop_entry_boundaries(void) {
            "no-stop: translated module_start returns success");
     expect(s_synth_start_calls == 1u,
            "no-stop: translated module_start ran");
+    /* PSP-HLE-MODULE-NOSTART-001 measured this stop (0, no status write) for a module with no
+     * module_start either; this module has a module_start, so the answer here is inferred from
+     * that measurement and hardware-unmeasured.
+     * MUTANT: write a status on the no-entry stop -- the preset changes and the third check
+     * fails. */
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0,
-           "no-stop: undeclared module_stop succeeds without a guest call");
+           "no-stop: undeclared module_stop succeeds without a guest call (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
     expect(s_synth_stop_calls == 0u,
            "no-stop: module_stop is not called when no entry was declared");
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xdeadbeefu,
+           "no-stop: a stop with no module_stop entry writes no status");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
     expect(sr_syscall(&cpu, 0x2e0911aau) == 0,

@@ -1968,11 +1968,18 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     }
     if (mod->module_stop == 0) {
         /* A missing module_stop entry is not the module attribute that forbids stopping: the
-         * stop returns 0 and writes no status (PSP-HLE-MODULE-NOSTART-001
-         * nostart-unload-started-stop and nostart-stop-unload, PSP-3000 6.61). */
+         * stop returns 0 and writes no status. Measured for a module with no module_start
+         * either (PSP-HLE-MODULE-NOSTART-001 nostart-unload-started-stop and
+         * nostart-stop-unload, PSP-3000 6.61). A module that has a module_start and no
+         * module_stop gets the same answer by inference from those cells; that case is
+         * hardware-unmeasured. */
         fprintf(stderr, "PRX_MODULE_STOP_NO_ENTRY: sceKernelStopModule uid=0x%x "
-                        "has no declared module_stop entry; stopped with no entry run, "
-                        "as PSP-HLE-MODULE-NOSTART-001 measured\n", modid);
+                        "has no declared module_stop entry; stopped with no entry run (%s)\n",
+                modid,
+                mod->module_start == 0
+                    ? "as PSP-HLE-MODULE-NOSTART-001 measured"
+                    : "inferred from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a "
+                      "module_start");
         mod->state = MODULE_STATE_STOPPED;
         return 0;
     }
