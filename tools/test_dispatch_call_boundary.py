@@ -11,6 +11,7 @@ as a test failure rather than accepted as a kill.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import re
@@ -1770,6 +1771,7 @@ class _SharedObjects:
     def __init__(self) -> None:
         self._folder: scratch_dir.TemporaryDirectory | None = None
         self._objects: dict[tuple[object, ...], Path] = {}
+        self._builds: dict[tuple[object, ...], tuple[Path, str, str]] = {}
         self._sets = 0
         self._config: tuple[tuple[str, ...], subprocess.CompletedProcess[str], bytes] | None = None
         self._lock = threading.Lock()
@@ -1779,7 +1781,35 @@ class _SharedObjects:
             self._folder.cleanup()
         self._folder = None
         self._objects.clear()
+        self._builds.clear()
         self._config = None
+
+    def built(self, key: tuple[object, ...], work: Path) -> tuple[Path, str] | None:
+        """A finished depth-probe build kept under *key*, copied into *work*, or None.
+
+        The copy is every file the build left in its folder (the fixture, the generated code,
+        the harness, the header and the executable), so the caller finds what its own build
+        would have left there."""
+        with self._lock:
+            kept = self._builds.get(key)
+        if kept is None:
+            return None
+        folder, exe_name, output = kept
+        for item in folder.iterdir():
+            shutil.copy2(item, work / item.name)
+        return work / exe_name, output
+
+    def keep_build(self, key: tuple[object, ...], work: Path, exe: Path, output: str) -> None:
+        """Keep the finished build in *work* under *key* (see ``_depth_probe_build_key``)."""
+        with self._lock:
+            if key in self._builds:
+                return
+            folder = self._new_folder()
+        for item in work.iterdir():
+            if item.is_file():
+                shutil.copy2(item, folder / item.name)
+        with self._lock:
+            self._builds[key] = (folder, exe.name, output)
 
     def _new_folder(self) -> Path:
         if self._folder is None:
@@ -1872,6 +1902,36 @@ def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Pat
     return _gcc([CC or "gcc", *flags, *(str(path) for path in linked), "-lm", "-o", str(exe)])
 
 
+#: The in-tree files an unmutated depth-probe build reads: codegen and the tools it imports, the
+#: title header's generator, the runtime sources and headers, and the selftest the harness
+#: includes.
+_BUILD_INPUT_GLOBS = (("tools", "*.py"), ("src/rt", "*.[ch]"), ("tests/native", SELFTEST.name))
+
+
+def _depth_probe_build_key(words: tuple[int, ...], codegen_args: tuple[str, ...],
+                           mutate: dict[str, tuple[str, str]], vector: int | None,
+                           runtime_module: tuple[int, int, tuple[int, ...]] | None
+                           ) -> tuple[object, ...] | None:
+    """The key of a depth-probe build another test may already have made, or None.
+
+    Several tests build the same unmutated fixture with the same arguments (#3932). Such a build
+    is kept and copied, keyed on everything that goes into it: the fixture's words, the codegen
+    arguments, the exception vector, the runtime module, and the size and modification time of
+    every in-tree file it reads (``_BUILD_INPUT_GLOBS``), so an edited source is a new key. A
+    mutated build, and one whose codegen arguments name a file (``--extra-elf``), is never kept:
+    it is built by its own test."""
+    if mutate or any(arg.startswith("--extra-elf") for arg in codegen_args):
+        return None
+    inputs = tuple(sorted(
+        (f"{folder}/{entry.name}", stat.st_size, stat.st_mtime_ns)
+        for folder, pattern in _BUILD_INPUT_GLOBS if (ROOT / folder).is_dir()
+        for entry in os.scandir(ROOT / folder)   # a directory listing carries each stat cheaply
+        if entry.is_file() and fnmatch.fnmatchcase(entry.name, pattern)
+        for stat in (entry.stat(),)
+    ))
+    return (tuple(words), tuple(codegen_args), vector, runtime_module, inputs)
+
+
 def _build_depth_probe(
     words: tuple[int, ...], work: Path, *, codegen_args: tuple[str, ...] = (),
     mutate: dict[str, tuple[str, str]] | None = None, vector: int | None = None,
@@ -1893,6 +1953,11 @@ def _build_depth_probe(
     }
     if unknown:
         raise AssertionError(f"unsupported mutation target(s): {sorted(unknown)}")
+    build_key = _depth_probe_build_key(words, codegen_args, mutate, vector, runtime_module)
+    if build_key is not None:
+        kept = _SHARED_OBJECTS.built(build_key, work)
+        if kept is not None:
+            return kept
     elf = work / "fixture.elf"
     _write_minimal_elf(elf, words, base=_PROBE_BASE,
                        exported_entries=(vector,) if vector is not None else ())
@@ -1979,6 +2044,8 @@ def _build_depth_probe(
     )
     if compile_result.returncode != 0:
         return None, compile_result.stderr + compile_result.stdout
+    if build_key is not None:
+        _SHARED_OBJECTS.keep_build(build_key, work, exe, compile_result.stderr + compile_result.stdout)
     return exe, compile_result.stderr + compile_result.stdout
 
 
@@ -4572,6 +4639,67 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                 self.assertIn("#3932 generator failure", result.stderr)
             self.assertEqual(run.call_count, 2, "a failed run must not stand in for the next build's")
             self.assertFalse((work / _WORK_HEADER).exists())
+
+    def test_a_kept_build_serves_the_same_fixture_without_rebuilding(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            first.mkdir()
+            second.mkdir()
+            self.build(first)
+            commands = len(_GCC_COMMANDS)
+            with mock.patch(f"{__name__}.subprocess.run", wraps=subprocess.run) as run:
+                exe, output = _build_depth_probe(_linked_recursion(), second)
+            self.assertIsNotNone(exe, output)
+            assert exe is not None
+            self.assertEqual(run.call_count, 0, "the kept build ran codegen or the title header again")
+            self.assertEqual(len(_GCC_COMMANDS), commands, "the kept build compiled again")
+            self.assertEqual(exe, second / "depth_probe.exe")
+            # The caller finds every file its own build would have left, byte for byte.
+            files = sorted(item.name for item in first.iterdir() if item.is_file())
+            self.assertEqual(sorted(item.name for item in second.iterdir()), files)
+            for name in files:
+                self.assertEqual((second / name).read_bytes(), (first / name).read_bytes(), name)
+            # And the copied executable runs the fixture as the first build's does.
+            ran = [_run_depth_probe(folder / "depth_probe.exe", 16) for folder in (first, second)]
+            self.assertEqual(ran[0][0], 0, ran[0][1])
+            self.assertEqual(ran[1][0], 0, ran[1][1])
+            for field in ("v0", "a0", "v1"):
+                self.assertEqual(ran[1][2].get(field), ran[0][2].get(field), field)
+            self.assertEqual(ran[1][2].get("v0"), 16, ran[1][1])
+
+    def test_a_build_key_covers_every_input_and_no_mutant_is_kept(self) -> None:
+        words = _linked_recursion()
+        key = _depth_probe_build_key(words, (), {}, None, None)
+        self.assertIsNotNone(key)
+        assert key is not None
+        inputs = key[-1]
+        assert isinstance(inputs, tuple)
+        read = {entry[0] for entry in inputs}
+        for path in (CODEGEN_TOOL, TITLE_CONFIG_TOOL, RECOMP, RECOMP_H, GUEST_INTERP, SELFTEST,
+                     Path(__file__).resolve(), *_RUNTIME_UNITS):
+            self.assertIn(path.relative_to(ROOT).as_posix(), read)
+        # Every argument splits the key.
+        self.assertNotEqual(_depth_probe_build_key(words[:-1], (), {}, None, None), key)
+        self.assertNotEqual(_depth_probe_build_key(words, ("--stack-census",), {}, None, None), key)
+        self.assertNotEqual(_depth_probe_build_key(words, (), {}, 0x1000, None), key)
+        self.assertNotEqual(_depth_probe_build_key(words, (), {}, None, (0, 0, (0,))), key)
+        # A mutant, or a build that reads a file its arguments name, is built by its own test.
+        self.assertIsNone(_depth_probe_build_key(words, (), {"recomp.c": ("a", "b")}, None, None))
+        self.assertIsNone(_depth_probe_build_key(words, ("--extra-elf=module.elf@0x2000",), {}, None, None))
+        # An edited input is a new key: its size or its modification time changes.
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            source = root / "tools" / "codegen.py"
+            source.write_text("x = 1\n", encoding="utf-8")
+            with mock.patch(f"{__name__}.ROOT", root):
+                before = _depth_probe_build_key(words, (), {}, None, None)
+                source.write_text("x = 22\n", encoding="utf-8")
+                resized = _depth_probe_build_key(words, (), {}, None, None)
+                stat = source.stat()
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                touched = _depth_probe_build_key(words, (), {}, None, None)
+            self.assertEqual(len({before, resized, touched}), 3)
 
     def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
         def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
