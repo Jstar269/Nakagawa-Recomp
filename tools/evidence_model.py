@@ -161,6 +161,11 @@ def grade(record: EvidenceRecord, expected: EvidenceIdentity | None = None) -> E
     return EvidenceGrade.FRESHNESS_BOUND
 
 
+def _require_completion_grade(required: EvidenceGrade) -> None:
+    if required < EvidenceGrade.EXECUTED:
+        raise EvidenceError("completion requirements must be EXECUTED or stronger")
+
+
 def satisfies(
     record: EvidenceRecord,
     expected: EvidenceIdentity,
@@ -168,8 +173,7 @@ def satisfies(
 ) -> bool:
     """Return whether evidence meets an explicit minimum grade."""
 
-    if required < EvidenceGrade.EXECUTED:
-        raise EvidenceError("completion requirements must be EXECUTED or stronger")
+    _require_completion_grade(required)
     return grade(record, expected) >= required
 
 
@@ -180,6 +184,7 @@ def completion_units(
 ) -> int:
     """Count only records meeting the explicit grade; stale/proxy evidence earns zero."""
 
+    _require_completion_grade(required)
     credited_claims = {
         record.claim for record in records
         if satisfies(record, expected, required)
@@ -210,6 +215,7 @@ def absence_observed(
 
     if type(route_exercised) is not bool:
         raise EvidenceError("route_exercised must be a boolean")
+    _require_completion_grade(required_grade)
     return route_exercised and satisfies(record, expected, required_grade)
 
 
