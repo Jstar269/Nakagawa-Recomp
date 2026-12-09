@@ -4966,7 +4966,7 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
 
     static const char *const cases[] = {
         "valid", "disc", "guest-entry", "run-entry", "load-binding", "manifest-input-digest",
-        "manifest-corrupt", "manifest-missing", "image-corrupt", "identity-missing", "title-id"
+        "manifest-corrupt", "manifest-missing", "image-corrupt", "identity-missing", "title-id-before", "title-id-after"
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         assert(nk_platform_remove_tree(inbox, NULL));
@@ -4990,8 +4990,10 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
             "\"memory_stick_root\":\"savedata\",\"device_prefixes\":[\"disc0:\",\"ms0:\"]},"
             "\"hle_profile\":\"generic\",\"codegen_profile\":\"none\",\"feature_requirements\":[],"
             "\"verification_profile\":\"experimental-unverified\"}\n",
-            /* "title-id": a build manifest for another title on the same disc. */
-            i == 10 ? "experimental-ulus99997" : title, title, i == 1 ? "ULUS99997" : disc,
+            /* "title-id-before" and "title-id-after": a build manifest for another title on the same
+               disc, whose ID sorts before and after the library title, so a one-sided comparison
+               cannot pass either. */
+            i == 10 ? "experimental-ulus99997" : i == 11 ? "experimental-ulus99999" : title, title, i == 1 ? "ULUS99997" : disc,
             i == 4 ? 142622724u : 142622720u);
         assert(written > 0 && (size_t)written < sizeof(manifest));
         g_fixture_launch_manifest = manifest;
@@ -5048,9 +5050,9 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
             assert(!imported && reason[0]);
             snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
             assert(nk_platform_path_missing(path));
-            if (i == 10) {
+            if (i >= 10) {
                 if (!strstr(reason, "Packaged title manifest is invalid or does not match the library disc")) {
-                    fprintf(stderr, "generic import title-id refusal: %s\n", reason);
+                    fprintf(stderr, "generic import %s refusal: %s\n", cases[i], reason);
                 }
                 assert(strstr(reason, "Packaged title manifest is invalid or does not match the library disc"));
                 /* Nothing staged: the library root still holds only the local experimental profile. */
