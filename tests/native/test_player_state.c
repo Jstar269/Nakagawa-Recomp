@@ -15397,7 +15397,7 @@ static void test_texture_pack_path_rules(void) {
         "\\\\.\\pipe\\nakagawa-texpack-test", "//./COM1", "\\??\\C:\\packs",
         "\\\\?\\GLOBALROOT\\Device\\NakagawaTexpackTest", "\\\\?\\COM1",
         "C:\\packs\\NUL", "C:\\packs\\cOn .png", "C:\\packs\\LPT1:",
-        "C:\\packs\\COM\xc2\xb9", "\\\\?\\C:\\packs\\NUL"
+        "C:\\packs\\" "COM\xc2\xb9", "\\\\?\\C:\\packs\\NUL"
     };
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
         test_texture_pack_path_choice(devices[i], true, false, settings_path);
