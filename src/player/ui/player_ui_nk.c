@@ -256,6 +256,11 @@ struct PlayerUiNk {
     int music_reported;              /* the last PlayerUiMusicState written to the log */
     int pending_sound;               /* a PlayerUiSound for this frame, or -1 */
     NkUiId sound_focus;              /* focus after the last frame, for the move sound */
+    /* Draw on change (#4027): the frame the window shows, whether the next one is presented
+       whatever it shows, and whether the last one was presented. */
+    PlayerLauncherShown shown;
+    bool present_requested;
+    bool last_presented;
     /* Remove from library (#1304): the title the dialog is for, what it lists,
        and the saves box, which every dialog opens unticked. */
     PlayerRemovalPlan remove_plan;
@@ -4839,6 +4844,20 @@ static void player_ui_secret_draw(PlayerUiNk *player, NkUiScale scale, double no
                          scale.logical_w, scale.logical_h);
 }
 
+/* What a frame shows, for player_launcher_present_due: its draw list's digest with the
+   output's size, the safe area the list is drawn in and the ground colour around it. */
+static uint64_t player_ui_frame_key(uint64_t list_digest, int pixel_w, int pixel_h,
+                                    NkUiPixelRect safe_px, uint32_t ground) {
+    const uint32_t values[] = { (uint32_t)pixel_w, (uint32_t)pixel_h, (uint32_t)safe_px.x0,
+                                (uint32_t)safe_px.y0, (uint32_t)safe_px.x1,
+                                (uint32_t)safe_px.y1, ground };
+    uint64_t key = list_digest;
+    for (size_t i = 0u; i < sizeof(values) / sizeof(values[0]); ++i) {
+        key = (key ^ values[i]) * UINT64_C(1099511628211);
+    }
+    return key;
+}
+
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          SDL_Renderer *renderer, SDL_Window *window,
                          PlayerUiAction *out_action) {
@@ -4867,6 +4886,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         window == NULL) {
         return false;
     }
+    player->last_presented = false;
     player->build_built = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {
@@ -5989,12 +6009,19 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->pending_sound = -1;
         }
     }
-    {
-        /* The window's ground is the theme's page colour (N1: #0B0F14). */
-        uint32_t page = nk_ui_theme(player->ui)->surface;
-        (void)SDL_SetRenderDrawColor(renderer, (Uint8)(page >> 24), (Uint8)(page >> 16),
-                                     (Uint8)(page >> 8), 255u);
+    /* The window's ground is the theme's page colour (N1: #0B0F14). */
+    uint32_t page = nk_ui_theme(player->ui)->surface;
+    /* Draw on change (#4027): a frame that shows what the window already shows is laid
+       out (its actions, focus and sounds above are taken) but not drawn or presented. */
+    uint64_t frame_key = player_ui_frame_key(nk_ui_draw_list_digest(draw_list), pixel_w,
+                                             pixel_h, safe_px, page);
+    uint64_t now_ms = SDL_GetTicks();
+    if (!player_launcher_present_due(&player->shown, player->present_requested, frame_key,
+                                     now_ms)) {
+        return true;
     }
+    (void)SDL_SetRenderDrawColor(renderer, (Uint8)(page >> 24), (Uint8)(page >> 16),
+                                 (Uint8)(page >> 8), 255u);
     (void)SDL_RenderClear(renderer);   /* the whole window, the viewport aside */
     {
         SDL_Rect ui_rect = { safe_px.x0, safe_px.y0, safe_px.x1 - safe_px.x0,
@@ -6008,5 +6035,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (!drawn) return false;
     }
     SDL_RenderPresent(renderer);
+    player_launcher_note_presented(&player->shown, frame_key, now_ms);
+    player->present_requested = false;
+    player->last_presented = true;
     return true;
+}
+
+void player_ui_nk_request_present(PlayerUiNk *player) {
+    if (player != NULL) player->present_requested = true;
+}
+
+bool player_ui_nk_last_presented(const PlayerUiNk *player) {
+    return player != NULL && player->last_presented;
 }

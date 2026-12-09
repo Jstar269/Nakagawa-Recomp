@@ -23991,6 +23991,55 @@ int main(int argc, char **argv) {
             assert(PLAYER_LAUNCHER_AWAY_WAIT_MS >= 250u);
         }
 
+        /* #4027: the launcher presents a frame only when something changed, with a
+           heartbeat; an event, a new key or a first frame always presents. */
+        {
+            PlayerLauncherShown shown;
+            memset(&shown, 0, sizeof(shown));
+            /* Nothing shown yet: the first frame is presented, requested or not. */
+            assert(player_launcher_present_due(&shown, false, 7u, 0u));
+            assert(player_launcher_present_due(NULL, false, 7u, 0u));
+            player_launcher_note_presented(&shown, 7u, 1000u);
+            assert(shown.presented && shown.key == 7u && shown.at_ms == 1000u);
+            /* The same frame within the heartbeat: not presented again. */
+            assert(!player_launcher_present_due(&shown, false, 7u, 1000u));
+            assert(!player_launcher_present_due(&shown, false, 7u,
+                                                1000u + PLAYER_LAUNCHER_HEARTBEAT_MS - 1u));
+            /* An event reached the loop: presented, even with the same key. */
+            assert(player_launcher_present_due(&shown, true, 7u, 1001u));
+            /* Anything else the frame shows changed: presented. */
+            assert(player_launcher_present_due(&shown, false, 8u, 1001u));
+            /* The heartbeat. */
+            assert(player_launcher_present_due(&shown, false, 7u,
+                                               1000u + PLAYER_LAUNCHER_HEARTBEAT_MS));
+            /* A clock that went back counts as due. */
+            assert(player_launcher_present_due(&shown, false, 7u, 999u));
+            assert(PLAYER_LAUNCHER_HEARTBEAT_MS <= 1000u);
+
+            /* A launcher left alone for ten seconds, its loop waking every 50 ms
+               (player_frame_events' idle wake) with nothing changed: one present a
+               heartbeat, never one a wake. An event half-way presents that pass's frame. */
+            {
+                unsigned presents = 0u;
+                unsigned passes = 0u;
+                unsigned event_presents = 0u;
+                memset(&shown, 0, sizeof(shown));
+                for (uint64_t now = 0u; now < 10000u; now += 50u) {
+                    bool event = now == 4500u;
+                    ++passes;
+                    if (player_launcher_present_due(&shown, event, 42u, now)) {
+                        player_launcher_note_presented(&shown, 42u, now);
+                        ++presents;
+                        if (event) ++event_presents;
+                    }
+                }
+                assert(passes == 200u);
+                assert(event_presents == 1u);
+                /* t = 0, 1000, ..., 4000, the event at 4500, then 5500, ..., 9500. */
+                assert(presents == 11u);
+            }
+        }
+
         /* The child requests foreground once only after the launcher handoff
            marker exists and a visible, non-headless window is available. */
         {

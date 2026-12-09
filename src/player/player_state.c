@@ -7120,6 +7120,19 @@ PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_see
     return pace;
 }
 
+bool player_launcher_present_due(const PlayerLauncherShown *shown, bool requested,
+                                 uint64_t key, uint64_t now_ms) {
+    if (shown == NULL || !shown->presented || requested || key != shown->key) return true;
+    return now_ms < shown->at_ms || now_ms - shown->at_ms >= PLAYER_LAUNCHER_HEARTBEAT_MS;
+}
+
+void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, uint64_t now_ms) {
+    if (shown == NULL) return;
+    shown->presented = true;
+    shown->key = key;
+    shown->at_ms = now_ms;
+}
+
 /* Copies a boundary reason into the error card. A reason longer than the
  * card's buffer is shortened there and written whole to stderr, so it is
  * never silently lost. */
