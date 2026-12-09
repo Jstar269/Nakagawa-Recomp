@@ -147,6 +147,7 @@ PUBLIC_TARGETS := \
 	ge-vertex-cache-mutants \
 	ge-list-window-mutants \
 	ge-aa-line-mutants \
+	ge-specular-skip-mutants \
 	ge-tnl-census-selftest \
 	xr-selftest \
 	ge-patch-tess-selftest \
@@ -387,6 +388,7 @@ HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile vali
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills five broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM, no check that a VRAM target's rows end below main RAM)
 HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
 HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills thirteen broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function, distance in float32, u scaled by the texture's height, a reversed line's side flipped, coverage before flat shading)
+HELP_DESCRIPTION_ge-specular-skip-mutants := prove the GE CPU-profile selftest kills three broken black-specular skips (a power above 1 skipped, only the red channel tested, the register tested where the vertex colour is the material)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)

@@ -1058,7 +1058,7 @@ def _help_counts(description: str) -> list[int]:
 
 #: The mutant targets whose ``make help`` line states how many broken variants they kill.
 _COUNTED_MUTANT_TARGETS = frozenset({
-    "ge-vertex-cache-mutants", "ge-list-window-mutants", "ge-aa-line-mutants",
+    "ge-vertex-cache-mutants", "ge-list-window-mutants", "ge-aa-line-mutants", "ge-specular-skip-mutants",
     "gpu-coherence-selftest-snapbar-mutants", "gpu-coherence-twin-mutants", "gpu-dst-read-mutants",
     "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-line-mutants",
 })

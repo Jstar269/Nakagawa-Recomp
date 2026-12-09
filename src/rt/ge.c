@@ -5249,6 +5249,47 @@ void ge_pow_selftest_mul(const uint32_t a[2], const uint32_t b[2], uint32_t out[
     out[0] = p.x; out[1] = p.y; out[2] = q.x; out[3] = q.y;
 }
 
+/* Whether light l's specular term adds exactly +0 to every channel for any finite power s.
+ * light_vertex adds att*scol*ms*s per channel, where att is in [0, 1] and the light's specular
+ * colour scol and the material's specular colour ms are in [0, 1]: when scol or ms is zero
+ * in each channel, the product before s is +0, so the sum is +0 for any finite s, also when the
+ * compiler fuses the add into a multiply-add. A finite s is the caller's to establish. Real
+ * titles light with a black material specular often (Hot Shots Tennis's court: every lit
+ * vertex has two specular lights, #1296), and each such light skips a power per vertex.
+ *
+ * SR_GE_SPECULAR_SKIP_MUTANT (ge-specular-skip-mutants only; never in a product build)
+ * breaks the skip: 1 also skips a power above 1, which can be infinite, 2 checks only the red
+ * channel, 3 tests the specular colour register where MATERIALUPDATE takes the vertex colour. */
+#ifndef SR_GE_SPECULAR_SKIP_MUTANT
+#define SR_GE_SPECULAR_SKIP_MUTANT 0
+#endif
+static int light_specular_black(const LightConst *l, float msr, float msg, float msb) {
+#if SR_GE_SPECULAR_SKIP_MUTANT == 2
+    (void)msg; (void)msb;
+    return l->scol[0] == 0.0f || msr == 0.0f;
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 3
+    (void)msr; (void)msg; (void)msb;
+    const LightConsts *lc = light_consts();
+    return (l->scol[0] == 0.0f || lc->mat_spe[0] == 0.0f) &&
+           (l->scol[1] == 0.0f || lc->mat_spe[1] == 0.0f) &&
+           (l->scol[2] == 0.0f || lc->mat_spe[2] == 0.0f);
+#else
+    return (l->scol[0] == 0.0f || msr == 0.0f) &&
+           (l->scol[1] == 0.0f || msg == 0.0f) &&
+           (l->scol[2] == 0.0f || msb == 0.0f);
+#endif
+}
+
+/* Whether a positive ndh is at most 1, the range in which every power of it is finite. */
+static int specular_power_bounded(float ndh) {
+#if SR_GE_SPECULAR_SKIP_MUTANT == 1
+    (void)ndh;
+    return 1;
+#else
+    return ndh <= 1.0f;
+#endif
+}
+
 /* Per-vertex lighting in world space: emissive + scene ambient, plus per-light
  * ambient/diffuse/specular for up to 4 directional/point lights (spot treated as point).
  * Material colours come from the registers or the vertex colour per MATERIALUPDATE bits. */
@@ -5303,7 +5344,12 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
             float hd = sqrtf(hx*hx + hy*hy + hz*hz);
             if (hd > 0.0f) {
                 float ndh = (nx*hx + ny*hy + nz*hz) / hd;
-                if (ndh > 0.0f) {
+                /* For ndh in (0, 1] both powers give a finite s in [0, 1], so a black
+                 * specular term adds +0 and is skipped with its power. A normal whose length
+                 * lost bits to underflow can give ndh > 1, where a large coefficient makes s
+                 * infinite and the term NaN, which fails the vertex closed (CVtx::nf). */
+                if (ndh > 0.0f &&
+                    !(specular_power_bounded(ndh) && light_specular_black(l, msr, msg, msb))) {
                     float s = ge.spec_coef > 0.0f ? ge_light_pow(ndh, ge.spec_coef) : ndh;
                     r += att*l->scol[0]*msr*s;
                     g += att*l->scol[1]*msg*s;
@@ -5337,7 +5383,14 @@ static int ge_env_nolight(void) {
 }
 
 /* Decode morph targets first, then apply all active bone weights.  Patch tessellation consumes
- * these model-space values; doing either operation after tessellation changes the surface. */
+ * these model-space values; doing either operation after tessellation changes the surface.
+ * Flattened: every field reader, the per-vertex span check and the skinning products are
+ * inlined here, so one vertex costs no calls (a separate call per field and per bone, each
+ * reloading the vertex's span, was about a fifth of the GE front end on a court frame, #1296).
+ * Inlining moves no value across a rounding: each field is the same conversion and product, and
+ * no product of a reader feeds an addition, so a compiler that fuses a multiply into an add
+ * fuses the same operations either way. sr_*_slow stay calls (noinline). */
+__attribute__((flatten))
 static void decode_model_vtx(uint32_t addr, const VFmt *vf, ModelVtx *m) {
     vtx_linear_begin(addr, vf);
     read_pos(addr,vf,&m->x,&m->y,&m->z);

@@ -1338,6 +1338,117 @@ static void expect(int ok, const char *scenario, const char *what) {
     }
 }
 
+/* ---- Black specular terms (#1296) ----
+ *
+ * light_vertex skips the power of a specular term where, in each channel, the light's or the
+ * material's specular colour is zero, so the term adds +0, but only for ndh <= 1, where the power is
+ * finite. One lit triangle per case through the production T&L, its lit vertex colours read at
+ * a backend stand-in: a green-only material specular (the skip must test every channel), the
+ * specular colour from the vertex (MATERIALUPDATE bit 2) over a black register, a black
+ * material specular beside a lit diffuse colour, and a black specular term whose power is
+ * infinite. That last normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
+ * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
+ * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
+ * and the vertex non-finite: the triangle must stay dropped. ge-specular-skip-mutants requires
+ * each SR_GE_SPECULAR_SKIP_MUTANT to fail here with its own message. */
+#define LIST_SPECULAR  0x08140000u
+#define SPECULAR_VERTS 0x08148000u
+
+static GeVtx s_spec_vtx[3];
+static unsigned s_spec_tris;
+static int spec_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    (void)persp;
+    if (s_spec_tris++ == 0) { s_spec_vtx[0] = *a; s_spec_vtx[1] = *b; s_spec_vtx[2] = *c; }
+    return 1;
+}
+
+typedef struct {
+    const char *name;
+    uint32_t mat_update, mat_diffuse, mat_specular, light_specular, vertex_color;
+    float normal[3], light[3], coef;
+    int drawn;          /* 0: the triangle must be dropped as non-finite */
+    int r, g, b;        /* the lit colour of every vertex when drawn */
+} SpecCase;
+
+static void spec_run(const SpecCase *k) {
+    s_pc = LIST_SPECULAR;
+    emit_setup();
+    W(0x1D, 0);                                        /* no culling */
+    W(0x50, 1);                                        /* gouraud */
+    W(0x17, 1);                                        /* LIGHTINGENABLE */
+    W(0x18, 1); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);    /* light 0 only */
+    W(0x5F, 1);                                        /* light 0 directional, diffuse + specular */
+    W(0x63, f24(k->light[0])); W(0x64, f24(k->light[1])); W(0x65, f24(k->light[2]));
+    W(0x8F, 0); W(0x90, 0xFFFFFF); W(0x91, k->light_specular);
+    W(0x53, k->mat_update);
+    W(0x54, 0);                                        /* emissive */
+    W(0x56, k->mat_diffuse);                           /* also sets the ambient register */
+    W(0x55, 0);                                        /* ambient */
+    W(0x57, k->mat_specular);
+    W(0x58, 0xFF);                                     /* material alpha */
+    W(0x5B, f24(k->coef));
+    W(0x5C, 0); W(0x5D, 0xFF);                         /* scene ambient black, alpha 255 */
+    W(0x12, VT_TRANSFORM);
+    static const float pos[3][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 0.0f, 1.0f } };
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint32_t addr = SPECULAR_VERTS + i * VSTRIDE;
+        float p[3] = { pos[i][0], pos[i][1], FRONT };
+        memcpy(SR_HOST(addr), &k->vertex_color, 4);
+        memcpy(SR_HOST(addr + 4u), k->normal, sizeof k->normal);
+        memcpy(SR_HOST(addr + 16u), p, sizeof p);
+    }
+    prim(3, 3, SPECULAR_VERTS);
+    W(0x17, 0);
+    W(0x0F, 0);                                        /* FINISH */
+    W(0x0C, 0);                                        /* END */
+
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = spec_tri;
+    hooks.flush = hook_flush;
+    hooks.vram_dirty = hook_vram_dirty;
+    s_spec_tris = 0;
+    ge_set_gpu_hooks(&hooks);
+    char scenario[64];
+    snprintf(scenario, sizeof scenario, "specular_skip[%s]", k->name);
+    expect(ge_run_list(LIST_SPECULAR, 0) == 0, scenario, "list did not reach END");
+    ge_set_gpu_hooks(NULL);
+    s_scenarios++;
+    if (!k->drawn) {
+        expect(s_spec_tris == 0u, scenario, "a vertex whose specular power is infinite was drawn");
+        return;
+    }
+    if (s_spec_tris != 1u) {
+        expect(0, scenario, "the lit triangle did not reach the backend once");
+        return;
+    }
+    int bad = 0;
+    for (int i = 0; i < 3; i++) {
+        const GeVtx *v = &s_spec_vtx[i];
+        if (v->r != k->r || v->g != k->g || v->b != k->b || v->a != 255) {
+            fprintf(stderr, "specular_skip[%s]: vertex %d lit %d,%d,%d,%d, want %d,%d,%d,255\n",
+                    k->name, i, v->r, v->g, v->b, v->a, k->r, k->g, k->b);
+            bad = 1;
+        }
+    }
+    expect(!bad, scenario, "a lit colour is not the specular term's");
+}
+
+static void test_ge_specular_skip(void) {
+    const float t = ldexpf(1.0f + ldexpf(1.0f, -10), -72);
+    const SpecCase cases[] = {
+        { "green-material", 0u, 0x000000u, 0x00FF00u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0 },
+        { "vertex-colour", 4u, 0x000000u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255 },
+        { "black-material", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0 },
+        { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
+}
+
 /* Widescreen Fill (#1881), the software rasterizer's wing canvases. One list on a display
  * framebuffer: sceGuClear-style 64-pixel clear strips, a transform-mode quad from guest x -240
  * to 720 (rows 68..203), the band shapes below, and a through-mode bar over the screen's width
@@ -6021,6 +6132,7 @@ int main(int argc, char **argv) {
     test_ge_zbuf_installed_span();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
+    test_ge_specular_skip();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,
