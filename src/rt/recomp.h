@@ -1536,6 +1536,15 @@ uint32_t sr_register_count(void);  /* number of sr_register() calls performed so
  * in src/rt/stale_code.h (SR_STALE_DETECT, checked at cache-invalidate time,
  * never on this path), so enabling detection cannot slow dispatch itself. */
 RecompFn sr_lookup(uint32_t addr);
+/* The generation of the tables sr_lookup reads (#3986). Every change that can take away or
+ * replace a body it found calls sr_code_tables_changed, which advances it, so a body cached
+ * under an older generation is never returned again: a registration (sr_register, which may
+ * replace a body), a span reset (sr_exec_span_reset), and a runtime-placed module bound,
+ * unbound or reset (its binding takes its range from every static body). Registering a span
+ * only adds ownership, and sr_lookup caches only bodies it found, so it advances nothing.
+ * Defined in guest_interp.c. */
+extern atomic_int_least32_t sr_code_generation;
+void sr_code_tables_changed(void);
 
 /* Guest function names from tools/codegen.py --symbol-map (names and addresses only). The
  * generated sr_register_all() hands over one table sorted by address; size 0 means only the
