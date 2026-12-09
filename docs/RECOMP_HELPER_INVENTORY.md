@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **569** (declared in `recomp.h`: 484)
-- reach class: emitter-reached 93, production-runtime-only 435, selftest-only 0, address-only 7, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 487
+- helpers: **571** (declared in `recomp.h`: 486)
+- reach class: emitter-reached 94, production-runtime-only 435, selftest-only 0, address-only 7, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 489
 
 ## Helpers
 
@@ -184,7 +184,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_mark_code_pointer_entry` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_module_range_busy` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_note_import_return` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
-| `sched_partition_alloc_high` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_partition_alloc_high` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
+| `sched_partition_alloc_high_aligned` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_partition_release_high` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_pause_active` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_pause_count` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -518,6 +519,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_sin_truncate_bits` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_size_add_ok` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_size_mul_ok` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
+| `sr_slice_tick` | `rt/recomp.h` | yes | emitter-reached (via `SR_YIELD`, via `SR_YIELD_PARK`) | `rt/recomp.h`: upstream_derived |
 | `sr_sqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_begin` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_enter` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |

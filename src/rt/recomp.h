@@ -2793,7 +2793,24 @@ static inline void sr_host_stack_window_clear(void) {
     sr_host_stack_window.span = 0;
 }
 extern atomic_int_least32_t sr_timeslice;
+extern atomic_int_least32_t sr_preempt_due;  /* the preemption timer's edge; see below */
 void sr_yield(CpuState *s);
+#ifndef __cplusplus
+/* One yield point's count of the slice; nonzero when the point must enter sr_yield (#3983).
+ *
+ * Only the runtime thread runs guest code, so only it counts: a relaxed load and store do it
+ * with plain instructions, where a locked read-modify-write cost a lock prefix on x86-64, a
+ * helper call per yield point on arm64 (outline atomics) and a retry loop without LSE. The
+ * count reaches zero at exactly the yield point it did then. The one writer from another
+ * thread, the preemption timer (sched_preempt_timer_check), stores 1 to end the slice and
+ * raises sr_preempt_due with it; a racing count can overwrite the 1 but not the flag, which
+ * sr_yield lowers on entry, so the timer's edge still reaches the next yield point. */
+static inline int sr_slice_tick(void) {
+    const int32_t left = (int32_t)atomic_load_explicit(&sr_timeslice, memory_order_relaxed) - 1;
+    atomic_store_explicit(&sr_timeslice, left, memory_order_relaxed);
+    return left <= 0 || atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) != 0;
+}
+#endif
 /* Returns 1 if the host wall-clock has crossed the vblank quantum since the last vblank
  * delivery. Defined in sched.c; safe to call from anywhere reactive. Used by SR_YIELD to
  * force a premature slice expiry when the recomp-emitted yield cadence is too sparse to
@@ -2852,7 +2869,7 @@ uint64_t sr_profile_test_lookup_drops(void);
  * the entered body's own entry SR_YIELD counts the block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (target_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_yield(s); \
@@ -2865,7 +2882,7 @@ uint64_t sr_profile_test_lookup_drops(void);
         sr_profile_block(target_pc); \
     } \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (target_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_yield(s); \
@@ -2880,7 +2897,7 @@ uint64_t sr_profile_test_lookup_drops(void);
         sr_profile_block(site_pc); \
     } \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (site_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_resume_park((s), (body), (resume_pc), (kind), (sp_entry)); \
@@ -3274,6 +3291,9 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
  * arena's free-range table is sized from it. */
 #define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
+/* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
+int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
+                                            uint32_t *base_out);
 void     sched_partition_release_high(uint32_t base, uint32_t size);
 /* Whether an address inside the thread-stack arena is free there; *end_out bounds the answer. */
 int      sched_stack_arena_free_at(uint32_t addr, uint32_t *end_out);

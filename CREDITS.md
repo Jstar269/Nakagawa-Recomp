@@ -30,6 +30,7 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   GPL-2.0-or-later) and the block reader from `Core/FileSystems/BlockDevices.cpp` (GPL-2.0-or-later).
 - **PPSSPP SAS envelope** — the sceSasCore voice envelope (ADSR) model in [`src/rt/sas_envelope.h`](src/rt/PROVENANCE.md) is adapted from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HW/SasAudio.cpp`, `Core/HW/SasAudio.h` and `Core/HLE/sceSas.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later).
 - **PPSSPP ATRAC3+ refill behavior** — the `sceAtracDecodeData` refill result in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/AtracCtx2.cpp`, `Core/HLE/sceAtrac.cpp` and `Core/HLE/ErrorCodes.h`, GPL-2.0-or-later). The refill result is PPSSPP-derived, not PSP-measured.
+- **PPSSPP sceAtrac output channels** — the stereo output of a mono track set without a `sceAtracSetMOut*` call in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` (`Core/HLE/sceAtrac.cpp`, `Core/HLE/AtracCtx2.cpp` and `Core/HW/Atrac3Standalone.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later). It is PPSSPP-derived, not PSP-measured.
 - **PPSSPP system clock conversions** — the `sceKernelSysClock2USec` and `sceKernelSysClock2USecWide` arithmetic in [`src/rt/hle_kernel_time.c`](src/rt/PROVENANCE.md) follows PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/sceKernelTime.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later). It is PPSSPP-derived, not PSP-measured, except the one measured Wide call.
 - **PPSSPP MP3 low-level decode** — the `sceMp3LowLevelInit` and `sceMp3LowLevelDecode` contract in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `0028f30da6784570264a41ef6cce1c3963692ea7` (`Core/HLE/sceMp3.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later). It is PPSSPP-derived, not PSP-measured; the frames are decoded by minimp3.
 - **pataport — Alessio Giacobbe (AlessioGiacobbe) and the pataport contributors** — GPL-3.0-or-later. pataport is a port built on Nakagawa Recomp, pinned at `8c47d59a93d52e25e4611635311ae8b0e7428bd5`. From it:
@@ -103,6 +104,14 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   tag `v2.3` (commit `aadf3b0b8dbbabdb4d880b0fc714255fea436ff7`), kept byte-identical with its `LICENSE` in
   [`third_party/spdx/`](third_party/spdx/PROVENANCE.md); the SBOM tests check generated SPDX documents against it.
   Copyright © 2010-2022 Linux Foundation and its Contributors.
+- **NIST ACVP SLH-DSA test vectors — the National Institute of Standards and Technology** — NIST's terms in the
+  [ACVP-Server](https://github.com/usnistgov/ACVP-Server) README: software developed by NIST employees is not
+  subject to copyright protection within the United States, copies keep NIST's notice intact, modified works say
+  what changed and when, and NIST is acknowledged as the source. The SLH-DSA-SHA2-128s known answers that
+  `tests/native/test_nk_sig.c` checks the update verifier against come from revision
+  `c719d09ba78c58c8a2083f0967c23fafb2e088bc`, in
+  `gen-val/json-files/SLH-DSA-{keyGen,sigGen,sigVer}-FIPS205/internalProjection.json`. Changed 2026-12-07: a subset of cases is kept, most signatures only as their
+  SHA-256 and a modified signature as the one byte NIST changed. Nothing of it is in the player.
 - **Inno Setup 6.7.3 — Jordan Russell and Martijn Laan** — the Inno Setup License (a permissive, no-copyleft licence; text pinned by hash in [`assets/upstream/innosetup.lock.json`](assets/upstream/innosetup.lock.json)). A build tool for the Windows installer, not vendored: `tools/build_installer.py` runs the user's own pinned copy. The installer's `Setup.exe` embeds Inno's unmodified loader, whose copyright notice and web addresses stay intact.
 - **LLVM 21.1.8 — the LLVM Project** — Apache-2.0 WITH LLVM-exception. clang, lld, compiler-rt builtins, libunwind,
   libc++abi and libc++, built by `tools/android_toolchain.py` from the pinned release tarball for the on-device C

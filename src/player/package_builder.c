@@ -2133,7 +2133,11 @@ void package_builder_apply_event(
 typedef bool (*PathCandidateFn)(const char *candidate, void *context);
 
 /* The one PATH walk: every entry in order, each name in order, until accept takes a
- * candidate. A PATH entry too long for a candidate path cannot name a usable tool. */
+ * candidate. A PATH entry too long for a candidate path cannot name a usable tool. A
+ * relative entry (".", "tools", an empty one on POSIX) is skipped: it names a folder
+ * under whatever working directory the player was started from (a shortcut, a file
+ * association, a terminal), so a program planted there would run (#3749), as the
+ * working directory is never searched for tools/nk_cli.py either. */
 static bool walk_path_candidates(const char *const *names, size_t name_count,
                                  PathCandidateFn accept, void *context) {
     const char *path_env = getenv("PATH");
@@ -2146,7 +2150,7 @@ static bool walk_path_candidates(const char *const *names, size_t name_count,
     while (dir) {
         char *next = strchr(dir, sep);
         if (next) *next++ = '\0';
-        if (dir[0] && strlen(dir) < NK_MAX_PATH) {
+        if (nk_platform_path_is_absolute(dir) && strlen(dir) < NK_MAX_PATH) {
             for (size_t i = 0; i < name_count; i++) {
                 char candidate[NK_MAX_PATH * 2];
                 int written = snprintf(candidate, sizeof(candidate), "%.*s%c%s",
@@ -2379,22 +2383,6 @@ bool package_builder_find_python(char *out_path, size_t out_size) {
     return find_python_pass(false, out_path, out_size);
 }
 
-bool package_builder_find_python_in_root(const char *data_root,
-                                        char *out_path, size_t out_size) {
-    if (out_path && out_size) out_path[0] = '\0';
-    if (data_root && data_root[0] && out_path && out_size) {
-        char candidate[NK_MAX_PATH];
-        int n = snprintf(candidate, sizeof(candidate), "%s%cprerequisites%cpython%cpython.exe",
-                         data_root, nk_platform_path_separator(),
-                         nk_platform_path_separator(), nk_platform_path_separator());
-        if (n > 0 && (size_t)n < sizeof(candidate) &&
-            accept_python_candidate(candidate, true, out_path, out_size)) {
-            return true;
-        }
-    }
-    return package_builder_find_python(out_path, out_size);
-}
-
 /* Append "<root>/<rel>" unless root is empty or the slots are full. */
 static void cli_add_rooted(char out[][NK_MAX_PATH], int *count, int max_out,
                            const char *root, const char *rel) {
@@ -2553,6 +2541,51 @@ static bool bundled_tool_path(const char *bundle_root, const char *relative,
         !nk_platform_file_exists(candidate) || strlen(candidate) >= out_size) return false;
     memcpy(out_path, candidate, strlen(candidate) + 1);
     return true;
+}
+
+bool package_builder_release_install(const char *install_root) {
+    char cli[NK_MAX_PATH];
+    int count = 0;
+    if (!package_builder_toolchain_download_available() || !install_root || !install_root[0]) {
+        return false;
+    }
+    cli_add_rooted(&cli, &count, 1, install_root, "../source/tools/nk_cli.py");
+    return count == 1 && nk_platform_file_exists(cli);
+}
+
+bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
+                                        char *out_path, size_t out_size) {
+    if (out_path && out_size) out_path[0] = '\0';
+    if (!out_path || out_size == 0) return false;
+    char candidate[NK_MAX_PATH];
+    char tool_dir[NK_MAX_PATH];
+    /* 1. The release's own pinned CPython in prereqs/ beside bin/ (#1285). A host with a
+     * bundled tool folder (Android) runs only the programs in it, so the release tree never
+     * applies there, as in package_builder_resolve_bundled_tools. */
+    if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir)) && install_root && install_root[0] &&
+        package_builder_bundled_prerequisites_root(install_root, candidate, sizeof(candidate)) &&
+        nk_platform_dir_exists(candidate)) {
+        char python[NK_MAX_PATH];
+        if (bundled_tool_path(candidate, "python/python" PACKAGE_BUNDLE_EXE, python,
+                              sizeof(python)) &&
+            accept_python_candidate(python, true, out_path, out_size)) {
+            return true;
+        }
+    }
+    /* 2. The pinned CPython the player downloaded into its own data folder. */
+    if (data_root && data_root[0]) {
+        int n = snprintf(candidate, sizeof(candidate), "%s%cprerequisites%cpython%cpython.exe",
+                         data_root, nk_platform_path_separator(),
+                         nk_platform_path_separator(), nk_platform_path_separator());
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            accept_python_candidate(candidate, true, out_path, out_size)) {
+            return true;
+        }
+    }
+    /* 3. A release install stops here (#3749): PYTHON, the system MSYS2 folder and PATH
+     * are not its own, and even the version probe would start what they name. */
+    if (package_builder_release_install(install_root)) return false;
+    return package_builder_find_python(out_path, out_size);
 }
 
 PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_root,

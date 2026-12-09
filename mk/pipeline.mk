@@ -353,25 +353,42 @@ PLAYER_NK_UI_DEFS = -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL3 $(if $(filter yes,$(SDL3_
 ifdef NK_APP_IDENTITY_FLAGS
 PLAYER_NK_UI_DEFS += $(NK_APP_IDENTITY_FLAGS)
 endif
-# Check for updates verifies a minisign signature over each release's checksum file
-# (src/player/update_check.h) with nk_minisign_verify (src/core/nk_sig.c) on the
-# vendored Monocypher Ed25519 and BLAKE2b code.
+# Check for updates verifies two minisign signatures over each release's checksum file
+# (src/player/update_check.h): the Ed25519 one with nk_minisign_verify on the vendored
+# Monocypher Ed25519 and BLAKE2b code, and the post-quantum SLH-DSA-SHA2-128s one of
+# minisign 2 with nk_minisign2_verify (both in src/core/nk_sig.c).
 UPDATE_SIG_SRCS := src/core/nk_sig.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c
-# The update-signing public key (docs/RELEASE_SIGNING.md): the minisign public key the
-# owner commits as this file. When it is there, its base64 line is compiled into the
-# player and the update check's test as NK_UPDATE_SIGNING_KEY; when it is not, the build
-# carries no key and the player never downloads an update. A file that is there but is
-# not a minisign public key (an optional "untrusted comment: " line, then one base64 line
-# of "Ed", an 8-byte key ID and a 32-byte Ed25519 key) stops the build. The key comes
-# only from this committed file, so two builds of one commit embed the same key.
+# The update-signing public keys (docs/RELEASE_SIGNING.md): the two minisign public keys
+# the owner commits as these files, the Ed25519 one (minisign -G -E) and the
+# SLH-DSA-SHA2-128s one (minisign 2's default -G). When both are there, their base64
+# lines are compiled into the player and the update check's test as
+# NK_UPDATE_SIGNING_KEY and NK_UPDATE_SIGNING_KEY_PQ; when neither is, the build carries
+# no key and the player never downloads an update. Only one of the two, or a file that is
+# not a minisign public key of its kind (an optional "untrusted comment: " line, then one
+# base64 line of "Ed" or "SL", an 8-byte key ID and a 32-byte key), stops the build. The
+# keys come only from these committed files, so two builds of one commit embed the same
+# keys. The reader takes the file and the two-letter kind; it prints the base64 line, or
+# nothing.
 NK_UPDATE_KEY_FILE := assets/update_signing_key.pub
-NK_UPDATE_KEY_LINE := $(if $(wildcard $(NK_UPDATE_KEY_FILE)),$(strip $(shell "$(PYTHON)" -c "import base64, sys; lines = [l.strip() for l in open(sys.argv[1], encoding='ascii').read().splitlines() if l.strip()]; key = lines[-1] if 1 <= len(lines) <= 2 and (len(lines) == 1 or lines[0].startswith('untrusted comment: ')) else ''; raw = base64.b64decode(key, validate=True) if len(key) == 56 else b''; print(key if len(raw) == 42 and raw[:2] == b'Ed' else '')" "$(NK_UPDATE_KEY_FILE)")),)
+NK_UPDATE_KEY_PQ_FILE := assets/update_signing_key_pq.pub
+NK_UPDATE_KEY_READER := import base64, sys; lines = [l.strip() for l in open(sys.argv[1], encoding='ascii').read().splitlines() if l.strip()]; key = lines[-1] if 1 <= len(lines) <= 2 and (len(lines) == 1 or lines[0].startswith('untrusted comment: ')) else ''; raw = base64.b64decode(key, validate=True) if len(key) == 56 else b''; print(key if len(raw) == 42 and raw[:2] == sys.argv[2].encode('ascii') else '')
+NK_UPDATE_KEY_LINE := $(if $(wildcard $(NK_UPDATE_KEY_FILE)),$(strip $(shell "$(PYTHON)" -c "$(NK_UPDATE_KEY_READER)" "$(NK_UPDATE_KEY_FILE)" Ed)),)
+NK_UPDATE_KEY_PQ_LINE := $(if $(wildcard $(NK_UPDATE_KEY_PQ_FILE)),$(strip $(shell "$(PYTHON)" -c "$(NK_UPDATE_KEY_READER)" "$(NK_UPDATE_KEY_PQ_FILE)" SL)),)
 ifneq ($(wildcard $(NK_UPDATE_KEY_FILE)),)
 ifeq ($(NK_UPDATE_KEY_LINE),)
 $(error $(NK_UPDATE_KEY_FILE) is not a minisign public key; see docs/RELEASE_SIGNING.md)
 endif
 endif
-NK_UPDATE_KEY_DEFS := $(if $(NK_UPDATE_KEY_LINE),-DNK_UPDATE_SIGNING_KEY=\"$(NK_UPDATE_KEY_LINE)\",)
+ifneq ($(wildcard $(NK_UPDATE_KEY_PQ_FILE)),)
+ifeq ($(NK_UPDATE_KEY_PQ_LINE),)
+$(error $(NK_UPDATE_KEY_PQ_FILE) is not a minisign 2 SLH-DSA public key; see docs/RELEASE_SIGNING.md)
+endif
+endif
+ifneq ($(if $(NK_UPDATE_KEY_LINE),yes,no),$(if $(NK_UPDATE_KEY_PQ_LINE),yes,no))
+$(error the update-signing keys $(NK_UPDATE_KEY_FILE) and $(NK_UPDATE_KEY_PQ_FILE) are committed together or not at all; see docs/RELEASE_SIGNING.md)
+endif
+NK_UPDATE_KEY_DEFS := $(if $(NK_UPDATE_KEY_LINE),-DNK_UPDATE_SIGNING_KEY=\"$(NK_UPDATE_KEY_LINE)\" -DNK_UPDATE_SIGNING_KEY_PQ=\"$(NK_UPDATE_KEY_PQ_LINE)\",)
+NK_UPDATE_KEY_DEPS := $(wildcard $(NK_UPDATE_KEY_FILE) $(NK_UPDATE_KEY_PQ_FILE))
 PLAYER_SRCS := src/player/main.c src/player/player_host.c src/player/player_state.c src/player/input_settings.c src/player/iso_reader.c src/player/setup_staging.c src/player/package_builder.c src/player/update_check.c src/player/discord_presence.c $(PLAYER_ACHIEVEMENTS_SOURCES) src/player/cover_art.c src/player/adhoc_servers.c src/player/cheat_db.c $(UPDATE_SIG_SRCS) $(PLAYER_NK_UI_SRCS) $(PLAYER_CORE_SRCS)
 # The UI regression tests and pseudo launcher use the same scripted-event harness.
 PLAYER_UI_TEST_SRCS := src/player/player_ui_test.c
@@ -428,7 +445,7 @@ endif
 
 $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
-$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(wildcard $(NK_UPDATE_KEY_FILE)) $(PLAYER_ICON_OBJ)
+$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(PLAYER_LINK_SRCS) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
@@ -439,7 +456,7 @@ $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLA
 player: $(PLAYER_EXE)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $(PLAYER_EXE))) --include-ui-fonts --refresh
 
-PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(wildcard $(NK_UPDATE_KEY_FILE))
+PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS)
 PLAYER_UI_TEST_LINK_FLAGS = $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB)
 PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) -lSDL3 $(PLAYER_EXTRA_LIBS)
 PLAYER_UI_PSEUDO_EXE := $(BUILD_ROOT)/nakagawa_player_ui_pseudo_test$(EXE_EXT)

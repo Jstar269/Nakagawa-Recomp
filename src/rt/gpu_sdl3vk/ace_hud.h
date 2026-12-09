@@ -29,7 +29,8 @@
 #define ACE_HUD_MAX_BOX_AREA ((float)(ACE_SMOOTH_HUD_W * ACE_SMOOTH_HUD_H) / 4.0f)
 /* Boxes that together cover more than this many screens are not a HUD either. */
 #define ACE_HUD_MAX_SCREENS 2.0f
-/* How many render targets ace_hud keeps a list for (ge_gpu.c MAX_TGT is smaller). */
+/* How many render targets ace_hud keeps a list for: at least ge_gpu.c's MAX_TGT, which a static
+ * assertion there checks. */
 #define ACE_HUD_SLOTS 16
 
 typedef struct {

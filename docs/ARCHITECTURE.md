@@ -124,10 +124,12 @@ ordinary unexplained stack delta reports `FAILED`. An unobserved workload report
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
 A callable body that loads `$sp`, or writes it from two registers (#3576, as in
-`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write), owns its exit `$sp`,
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write unless `v0` is known to be
+negative, #3858), owns its exit `$sp`,
 so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
 `unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
-(`addu sp, sp, reg`) keeps the run-time verdict described under tail transfers, so its tail
+(`addu sp, sp, reg`, or a `subu` of a register known to be negative) keeps the run-time verdict
+described under tail transfers, so its tail
 transfers still carry the restore of an alloca by a negative size.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
@@ -662,7 +664,13 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
 build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)).
+([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+(`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
+each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
+`RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
+with `-fvisibility=hidden` and link with `-Wl,-Bsymbolic`, so calls between generated bodies and
+reads of runtime globals bind inside the library instead of through the PLT and GOT
+(`tools/test_android_build.py` checks a built library).
 Runtime, generated-code, and codegen profile changes have separate content-addressed invalidation
 stamps. C objects emit `-MMD -MP` dependency files so transitive headers participate in freshness.
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and
@@ -806,10 +814,19 @@ register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
 bound is where it landed; a move down is an alloca by a negative size and keeps the restore.
 An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
-restore. Once a restore is
-void, the first restore recorded after the release is the chain's. A body that leaves that way by
-returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
-for the enclosing drain and for an interpreted caller's continuation.
+restore. A `subu sp, sp, reg` whose register the frame walk knows to hold the same negative
+value on every path, set by `addiu`, `lui` and `ori` or a move, moves `$sp` up as that `addu`
+does, so it is a write of `$sp` from two registers and checked as one; for a move up that verdict
+is the `addu`'s. Under the census it keeps the run-time verdict as that `addu` does, so a partial
+alloca free written that way keeps the restore (#3858). The walk finds those values in a pass of
+its own before it decides any write of `$sp`, so a subu where a path that gives its register
+another value joins one that gives it a negative one is an alloca, whichever path it walks
+first; a subu that is a delay slot and a branch target is decided by both ways in (review
+of #3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
+a value it cannot see stays an alloca. Once a restore is void, the first restore recorded after
+the release is the chain's. A body that leaves that way by returning tells the drain that ran it
+(`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
+interpreted caller's continuation.
 
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
@@ -1292,7 +1309,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Android output pump (`src/core/nk_platform_posix.c`, [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) | A native thread, Android only, started by `nk_platform_host_startup` | An app process's stdout and stderr go nowhere on Android, so it copies their text, line by line, to the system log and to the run log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
-| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter, which the runtime thread resets at every switch, so a paused guest observes nothing. The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
+| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
 | Host worker (`src/rt/sched.c` `sched_host_work_*`, [#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)) | A native thread, started at the first item of a paced run | It makes a host call that would block the runtime thread: today a `sceIoRead`'s read of the disc image (`io_disc_fetch_run` in `src/rt/hle_io.c`), into a host buffer. It reads and writes no guest memory. The guest thread that asked waits in the scheduler and copies the bytes itself when its wait ends, so a paused guest, whose threads do not run, takes nothing; the read's results, refusals and position are the same call's as without the worker. Under the turbo and deterministic clocks nothing is handed over. |
 | SDL audio output (`src/rt/audio_sdl3.c`) | SDL's audio device thread consumes the bound channel streams | The guest reads only the queue depth, on its own calls. A pause stashes each queue and puts back exactly that depth on resume. If the stash fails, the device is paused, so nothing is consumed (`audio-selftest`). The device, and with it SDL's device thread, is opened on the runtime thread by the driver once, before the scheduler runs the guest's first instruction ([#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)): the open takes 45 to 92 ms, and no guest call waits on it. In a paced run it follows the scheduler thread's priority raise, so the device thread inherits it where the host passes priority on (Linux); the turbo and deterministic clocks raise nothing. The paced clock starts no later than that raise, so the open's time passes on it before the guest's first instruction: guest time, the VBLANK count and the VBLANK episodes owed start 45 to 92 ms in (3 to 5 VBLANKs), where they started near zero and the same time passed at the first audio call. Under the turbo and deterministic clocks no host time reaches the guest. `SR_AUDIO_DISABLED=1`, `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`), or `SR_HEADLESS=1` without `SR_AUDIO_BACKEND` opens no device. A run without the scheduler opens the device at its first audio call. |
 | Audio dump (`SR_AUDIODUMP`, postmix callback) | SDL's audio device thread | It writes the mixed output to a host WAV file and reads no guest memory. |

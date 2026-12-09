@@ -355,20 +355,22 @@ add_executable(test_player_state
     src/player/package_builder.c
     src/player/setup_staging.c
     # The white-box seams (subtest 19b, the member-path and whole-backup tests, the platform
-    # that cannot hand the stick lock to the title, a set-aside stopped part way) are compiled
-    # into this test's own copies of the four core files that hold them, as the Makefile's
-    # PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here first, so the static
-    # nakagawa_core never contributes its seam-free copies of these four objects.
+    # that cannot hand the stick lock to the title, a set-aside stopped part way, the font
+    # manifest failure) are compiled into this test's own copies of the five core files that
+    # hold them, as the Makefile's PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here
+    # first, so the static nakagawa_core never contributes its seam-free copies of these five
+    # objects.
     src/core/nk_title_manifest.c
     src/core/nk_zip.c
     src/core/nk_launch.c
     src/core/nk_memstick_layout.c
+    src/core/nk_font.c
 )
 target_include_directories(test_player_state PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
-# The seams, for the test and the two core files above, and scratch paths built on
+# The seams, for the test and the core files above, and scratch paths built on
 # SR_SELFTEST_BUILD_ROOT in the binary tree, like the other tests'.
 target_compile_definitions(test_player_state PRIVATE
     NK_TITLE_MANIFEST_TEST_SEAMS
@@ -689,54 +691,85 @@ add_test(NAME package_builder_test COMMAND test_package_builder)
 set_tests_properties(package_builder_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Update signatures: nk_minisign_verify (src/core/nk_sig.c) on the vendored
-# Monocypher Ed25519 and BLAKE2b code (third_party/monocypher/, imported unchanged).
-add_library(nk_update_sig STATIC
+# Monocypher Ed25519 and BLAKE2b code (third_party/monocypher/, imported unchanged),
+# and nk_minisign2_verify, the post-quantum SLH-DSA-SHA2-128s check of minisign 2.
+set(NK_UPDATE_SIG_SOURCES
     src/core/nk_sig.c
     third_party/monocypher/monocypher.c
     third_party/monocypher/monocypher-ed25519.c
 )
+add_library(nk_update_sig STATIC ${NK_UPDATE_SIG_SOURCES})
 target_include_directories(nk_update_sig PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
 )
+# The tests' copy also carries the TEST-ONLY SLH-DSA signer (NK_SIG_TEST_SIGNER) that
+# regenerates NIST's vectors and signs their synthetic releases; the player never links it.
+add_library(nk_update_sig_test STATIC ${NK_UPDATE_SIG_SOURCES})
+target_include_directories(nk_update_sig_test PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
+)
+target_compile_definitions(nk_update_sig_test PUBLIC NK_SIG_TEST_SIGNER)
 
-# The update-signing public key (docs/RELEASE_SIGNING.md), as the Makefile reads it:
-# when assets/update_signing_key.pub is there, its base64 line becomes
-# NK_UPDATE_SIGNING_KEY for the player and the update check's test; when it is not,
-# the build carries no key and the player never downloads an update. A file that is
-# there but is not a minisign public key stops the configure step.
-set(NK_UPDATE_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/update_signing_key.pub")
-set(NK_UPDATE_KEY_DEFINITIONS "")
-if(EXISTS "${NK_UPDATE_KEY_FILE}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NK_UPDATE_KEY_FILE}")
-    file(STRINGS "${NK_UPDATE_KEY_FILE}" NK_UPDATE_KEY_LINES)
-    list(FILTER NK_UPDATE_KEY_LINES EXCLUDE REGEX "^[ \t\r]*$")
-    list(LENGTH NK_UPDATE_KEY_LINES NK_UPDATE_KEY_LINE_COUNT)
-    set(NK_UPDATE_KEY_LINE "")
-    if(NK_UPDATE_KEY_LINE_COUNT EQUAL 1 OR NK_UPDATE_KEY_LINE_COUNT EQUAL 2)
-        list(GET NK_UPDATE_KEY_LINES -1 NK_UPDATE_KEY_LINE)
-        string(STRIP "${NK_UPDATE_KEY_LINE}" NK_UPDATE_KEY_LINE)
-        if(NK_UPDATE_KEY_LINE_COUNT EQUAL 2)
-            list(GET NK_UPDATE_KEY_LINES 0 NK_UPDATE_KEY_COMMENT)
-            if(NOT NK_UPDATE_KEY_COMMENT MATCHES "^untrusted comment: ")
-                set(NK_UPDATE_KEY_LINE "")
+# The update-signing public keys (docs/RELEASE_SIGNING.md), as the Makefile reads them:
+# when assets/update_signing_key.pub (Ed25519, "RW...") and
+# assets/update_signing_key_pq.pub (minisign 2 SLH-DSA, "U0...") are there, their base64
+# lines become NK_UPDATE_SIGNING_KEY and NK_UPDATE_SIGNING_KEY_PQ for the player and the
+# update check's test; when neither is, the build carries no key and the player never
+# downloads an update. Only one of the two, or a file that is not a minisign public key
+# of its kind, stops the configure step.
+function(nk_read_update_key file prefix out_var)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+    file(STRINGS "${file}" key_lines)
+    list(FILTER key_lines EXCLUDE REGEX "^[ \t\r]*$")
+    list(LENGTH key_lines key_line_count)
+    set(key_line "")
+    if(key_line_count EQUAL 1 OR key_line_count EQUAL 2)
+        list(GET key_lines -1 key_line)
+        string(STRIP "${key_line}" key_line)
+        if(key_line_count EQUAL 2)
+            list(GET key_lines 0 key_comment)
+            string(STRIP "${key_comment}" key_comment)
+            if(NOT key_comment MATCHES "^untrusted comment: ")
+                set(key_line "")
             endif()
         endif()
     endif()
-    # "Ed", an 8-byte key ID and a 32-byte key: 56 base64 characters starting "RW".
-    if(NOT NK_UPDATE_KEY_LINE MATCHES "^RW[A-Za-z0-9+/]+$")
-        set(NK_UPDATE_KEY_LINE "")
+    # Two kind letters, an 8-byte key ID and a 32-byte key: 42 bytes, so 56 base64
+    # characters with no padding, all of which decode. The prefix is the first three
+    # characters: two fixed by the kind letters, and a class for the third, whose high
+    # four bits finish the second letter. So this is the same check as the Makefile's
+    # base64 decode and kind compare.
+    if(NOT key_line MATCHES "^${prefix}[A-Za-z0-9+/]+$")
+        set(key_line "")
     endif()
-    string(LENGTH "${NK_UPDATE_KEY_LINE}" NK_UPDATE_KEY_LENGTH)
-    if(NOT NK_UPDATE_KEY_LENGTH EQUAL 56)
+    string(LENGTH "${key_line}" key_length)
+    if(NOT key_length EQUAL 56)
         message(FATAL_ERROR
-            "${NK_UPDATE_KEY_FILE} is not a minisign public key; see docs/RELEASE_SIGNING.md")
+            "${file} is not a minisign public key of its kind; see docs/RELEASE_SIGNING.md")
     endif()
-    set(NK_UPDATE_KEY_DEFINITIONS "NK_UPDATE_SIGNING_KEY=\"${NK_UPDATE_KEY_LINE}\"")
+    set(${out_var} "${key_line}" PARENT_SCOPE)
+endfunction()
+set(NK_UPDATE_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/update_signing_key.pub")
+set(NK_UPDATE_KEY_PQ_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/update_signing_key_pq.pub")
+set(NK_UPDATE_KEY_DEFINITIONS "")
+if(EXISTS "${NK_UPDATE_KEY_FILE}" OR EXISTS "${NK_UPDATE_KEY_PQ_FILE}")
+    if(NOT EXISTS "${NK_UPDATE_KEY_FILE}" OR NOT EXISTS "${NK_UPDATE_KEY_PQ_FILE}")
+        message(FATAL_ERROR
+            "the update-signing keys ${NK_UPDATE_KEY_FILE} and ${NK_UPDATE_KEY_PQ_FILE} are "
+            "committed together or not at all; see docs/RELEASE_SIGNING.md")
+    endif()
+    # "Ed" encodes as "RW" then one of Q-T; "SL" as "U0" then one of w-z.
+    nk_read_update_key("${NK_UPDATE_KEY_FILE}" "RW[Q-T]" NK_UPDATE_KEY_LINE)
+    nk_read_update_key("${NK_UPDATE_KEY_PQ_FILE}" "U0[w-z]" NK_UPDATE_KEY_PQ_LINE)
+    set(NK_UPDATE_KEY_DEFINITIONS
+        "NK_UPDATE_SIGNING_KEY=\"${NK_UPDATE_KEY_LINE}\""
+        "NK_UPDATE_SIGNING_KEY_PQ=\"${NK_UPDATE_KEY_PQ_LINE}\"")
 endif()
 
 add_executable(test_nk_sig tests/native/test_nk_sig.c)
-target_link_libraries(test_nk_sig PRIVATE nk_update_sig)
+target_link_libraries(test_nk_sig PRIVATE nk_update_sig_test)
 add_test(NAME nk_sig_test COMMAND test_nk_sig)
 
 # Check for updates on a fake transport and the recorded Releases API answer; it
@@ -751,7 +784,7 @@ target_include_directories(test_update_check PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
-target_link_libraries(test_update_check PRIVATE nakagawa_core nk_update_sig)
+target_link_libraries(test_update_check PRIVATE nakagawa_core nk_update_sig_test)
 if(NK_UPDATE_KEY_DEFINITIONS)
     target_compile_definitions(test_update_check PRIVATE ${NK_UPDATE_KEY_DEFINITIONS})
 endif()
@@ -1408,11 +1441,75 @@ set(NK_RUNTIME_H264_SUB_SOURCES
     src/rt/h264_ffmpeg_sub/libavutil/video_enc_params.c
 )
 
+# nk_package_optimization(<root> <runtime-var> <recomp-var>)
+# The levels a package build compiles the runtime and generated C at (#1730): PACKAGE_RUNTIME_OPT
+# and PACKAGE_RECOMP_OPT in tools/nk_core/package_cache.py, read from there so a title this file
+# builds and a PC package keep one definition (#3968).
+function(nk_package_optimization root runtime_var recomp_var)
+    set(source "${root}/tools/nk_core/package_cache.py")
+    file(STRINGS "${source}" lines REGEX "^PACKAGE_(RUNTIME|RECOMP)_OPT = ")
+    foreach(line IN LISTS lines)
+        if(NOT line MATCHES "^PACKAGE_(RUNTIME|RECOMP)_OPT = \"(-O[0-3sgz]?)\"$")
+            message(FATAL_ERROR "nk_package_optimization: cannot read '${line}' in ${source}")
+        endif()
+        if(DEFINED level_${CMAKE_MATCH_1})
+            message(FATAL_ERROR "nk_package_optimization: ${source} sets PACKAGE_${CMAKE_MATCH_1}_OPT twice")
+        endif()
+        set(level_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+    endforeach()
+    if(NOT DEFINED level_RUNTIME OR NOT DEFINED level_RECOMP)
+        message(FATAL_ERROR "nk_package_optimization: ${source} does not set both "
+            "PACKAGE_RUNTIME_OPT and PACKAGE_RECOMP_OPT")
+    endif()
+    set(${runtime_var} "${level_RUNTIME}" PARENT_SCOPE)
+    set(${recomp_var} "${level_RECOMP}" PARENT_SCOPE)
+endfunction()
+
+# nk_title_unit_fallbacks(<package-dir> <title-id> <out-var> <generated-source>...)
+# The units codegen gives a lower level because each holds one body over BODY_FALLBACK_BYTES
+# (tools/codegen.py, #1730), read from <title-id>_recomp_opt.mk as the Makefile reads it: a list
+# of <source>=<level> pairs. Codegen always writes that file, so a package without it, or a row
+# that names no generated source of the package, stops the configure.
+function(nk_title_unit_fallbacks package_dir title_id out_var)
+    set(opt_mk "${package_dir}/${title_id}_recomp_opt.mk")
+    if(NOT EXISTS "${opt_mk}")
+        message(FATAL_ERROR "nk_title_unit_fallbacks: ${package_dir} has no ${title_id}_recomp_opt.mk, "
+            "which codegen writes beside the generated C; rebuild the package")
+    endif()
+    set(pairs "")
+    file(STRINGS "${opt_mk}" rows)
+    foreach(row IN LISTS rows)
+        if(row MATCHES "^#" OR row STREQUAL "")
+            continue()
+        endif()
+        if(NOT row MATCHES "^RECOMP_UNIT_OPT_([A-Za-z0-9_.-]+) := (-O[0-3sgz]?)$")
+            message(FATAL_ERROR "nk_title_unit_fallbacks: cannot read '${row}' in ${opt_mk}")
+        endif()
+        set(unit "${package_dir}/${CMAKE_MATCH_1}.c")
+        # list(FIND), not if(IN_LIST): IN_LIST needs policy CMP0057, which a caller that sets
+        # no policy version (a script run by cmake -P) leaves unset before CMake 4.
+        list(FIND ARGN "${unit}" unit_index)
+        if(unit_index EQUAL -1)
+            message(FATAL_ERROR "nk_title_unit_fallbacks: ${opt_mk} names ${CMAKE_MATCH_1}, "
+                "which is not a generated source of the package")
+        endif()
+        list(APPEND pairs "${unit}=${CMAKE_MATCH_2}")
+    endforeach()
+    set(${out_var} "${pairs}" PARENT_SCOPE)
+endfunction()
+
 # nk_add_title_runtime(<target> <package-dir> <title-id>)
 # <package-dir> holds a package's generated sources: <title-id>_recomp.c, <title-id>_recomp_<n>.c,
-# <title-id>_recomp_funcs.h, any nk_lib_*.c, and sr_title_config.h. It is a build input outside
-# the repository (generated C is never committed). Needs the SDL3::SDL3 target, and
-# SDL3_ttf::SDL3_ttf for its headers (the library itself is loaded at run time).
+# <title-id>_recomp_funcs.h, <title-id>_recomp_opt.mk, any nk_lib_*.c, and sr_title_config.h. It
+# is a build input outside the repository (generated C is never committed). Needs the SDL3::SDL3
+# target, and SDL3_ttf::SDL3_ttf for its headers (the library itself is loaded at run time).
+#
+# Every object compiles at the package build's levels (nk_package_optimization): the runtime at
+# PACKAGE_RUNTIME_OPT, ge.c at GE_CFLAGS' own -O2, and the generated C at PACKAGE_RECOMP_OPT
+# with the Makefile's RECOMP_FLAGS, so a bundled title runs the same code a PC package does.
+# On an ELF target the library exports only what is declared visible (nk_android_title_main,
+# JNI_OnLoad and the Java_* entry points), and -Bsymbolic binds its own references, so a call
+# between generated bodies or a read of a runtime global goes through no PLT or GOT entry.
 function(nk_add_title_runtime target package_dir title_id)
     # Called from another project (android/app): the repository root and its source lists are
     # this file's directory and that directory's variables, not the caller's.
@@ -1441,6 +1538,17 @@ function(nk_add_title_runtime target package_dir title_id)
     if(NK_GE_RENDERER_SEAM)
         list(APPEND rt_defs SR_GE_RENDERER_SEAM)
     endif()
+    nk_package_optimization("${root}" runtime_opt recomp_opt)
+    nk_title_unit_fallbacks("${package_dir}" "${title_id}" unit_fallbacks ${generated})
+    # The Makefile's RECOMP_FLAGS after RECOMP_OPT; -ftrack-macro-expansion=0 is GCC's only.
+    set(recomp_flags -w -fno-strict-aliasing -fno-var-tracking)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        list(APPEND recomp_flags -ftrack-macro-expansion=0)
+    endif()
+    set(elf_visibility "")
+    if(NOT WIN32 AND NOT APPLE)
+        set(elf_visibility -fvisibility=hidden)
+    endif()
 
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add
     # only include paths and the NK_UI_WITH_* switches the UI files read. The top-level -Werror
@@ -1452,7 +1560,8 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/src/rt" "${root}/src/core" "${root}/src/ui" "${root}/src/rt/overlay"
         "${root}/third_party/clay" "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil" "${package_dir}")
-    target_compile_options(${target}_rt PRIVATE -O2 -fno-strict-aliasing -Wno-error)
+    target_compile_options(${target}_rt PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
+        ${elf_visibility})
     target_compile_definitions(${target}_rt PRIVATE ${rt_defs} NK_UI_WITH_SDL NK_UI_WITH_SDL3
         NK_UI_WITH_SDL_TTF NK_UI_WITH_VULKAN)
     target_link_libraries(${target}_rt PRIVATE SDL3::SDL3)
@@ -1464,7 +1573,7 @@ function(nk_add_title_runtime target package_dir title_id)
     # RT_GE_O: GE_CFLAGS.
     add_library(${target}_ge OBJECT "${root}/${NK_RUNTIME_GE_SOURCE}")
     target_include_directories(${target}_ge PRIVATE "${root}/src/rt")
-    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error)
+    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${elf_visibility})
     target_compile_definitions(${target}_ge PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
 
     # The ATRAC3+ import and its bridge: CFLAGS plus the import's include paths.
@@ -1472,7 +1581,8 @@ function(nk_add_title_runtime target package_dir title_id)
     target_include_directories(${target}_atrac PRIVATE "${root}/src/rt" "${root}/src/core"
         "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil")
-    target_compile_options(${target}_atrac PRIVATE -O2 -fno-strict-aliasing -Wno-error)
+    target_compile_options(${target}_atrac PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
+        ${elf_visibility})
     target_compile_definitions(${target}_atrac PRIVATE ${rt_defs})
     target_link_libraries(${target}_atrac PRIVATE SDL3::SDL3)
 
@@ -1488,27 +1598,37 @@ function(nk_add_title_runtime target package_dir title_id)
     add_library(${target}_h264 OBJECT ${h264sub})
     target_include_directories(${target}_h264 PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
-    target_compile_options(${target}_h264 PRIVATE -O2 -fno-strict-aliasing -w -std=c11
-        ${h264_symbols})
+    target_compile_options(${target}_h264 PRIVATE ${runtime_opt} -fno-strict-aliasing -w -std=c11
+        ${h264_symbols} ${elf_visibility})
     target_compile_definitions(${target}_h264 PRIVATE ${h264_defs})
     add_library(${target}_h264_api OBJECT ${h264api})
     target_include_directories(${target}_h264_api PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
-    target_compile_options(${target}_h264_api PRIVATE -O2 -fno-strict-aliasing -Wall -Wextra
-        -Wno-error -std=c11 ${h264_symbols})
+    target_compile_options(${target}_h264_api PRIVATE ${runtime_opt} -fno-strict-aliasing -Wall
+        -Wextra -Wno-error -std=c11 ${h264_symbols} ${elf_visibility})
     target_compile_definitions(${target}_h264_api PRIVATE ${h264_defs})
 
-    # Generated C: RECOMP_FLAGS (-O0 -w), with the package directory on the include path.
+    # Generated C: PACKAGE_RECOMP_OPT with RECOMP_FLAGS, and the package directory on the include
+    # path. A unit codegen gave a lower level takes it last, so it wins, as RECOMP_UNIT_OPT does.
     add_library(${target}_gen OBJECT ${generated})
     target_include_directories(${target}_gen PRIVATE "${package_dir}" "${root}/src/rt")
-    target_compile_options(${target}_gen PRIVATE -O0 -w)
+    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${elf_visibility})
     target_compile_definitions(${target}_gen PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
+    foreach(pair IN LISTS unit_fallbacks)
+        string(REGEX MATCH "^(.*)=(-O[0-3sgz]?)$" _ "${pair}")
+        set_property(SOURCE "${CMAKE_MATCH_1}" APPEND PROPERTY COMPILE_OPTIONS "${CMAKE_MATCH_2}")
+    endforeach()
 
     add_library(${target} SHARED
         $<TARGET_OBJECTS:${target}_rt> $<TARGET_OBJECTS:${target}_ge>
         $<TARGET_OBJECTS:${target}_atrac> $<TARGET_OBJECTS:${target}_h264>
         $<TARGET_OBJECTS:${target}_h264_api> $<TARGET_OBJECTS:${target}_gen>)
     target_link_libraries(${target} PRIVATE SDL3::SDL3 vulkan m)
+    if(elf_visibility)
+        # The caller's own sources (android/app adds nk_android_title.c) take the same visibility.
+        target_compile_options(${target} PRIVATE ${elf_visibility})
+        target_link_options(${target} PRIVATE -Wl,-Bsymbolic)
+    endif()
     if(WIN32)
         target_link_libraries(${target} PRIVATE ws2_32)
     endif()

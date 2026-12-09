@@ -95,6 +95,7 @@ void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc)
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
+atomic_int_least32_t sr_preempt_due;
 
 uint32_t sched_current_uid(void) { return 0u; }
 void sched_exit_current(int32_t status) { (void)status; }

@@ -444,9 +444,26 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
+Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
+since the last automatic backup. On the shared Memory Stick these are only this game's saves,
+the ones **Back up** on that page takes, so another game's saves never start or fill one.
+**Settings > Game > Auto save backups** keeps five versions per game by
+default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
+automatic backups. Only **Before play**
+backups count toward this limit. To recover an older version, open the game's **Saves** page,
+find the backup in the list and choose **Restore**. If a backup fails, the game still starts
+and the Library shows a notice. A developer launch using a different Memory Stick folder
+uses its own saves and skips the automatic backup. If that folder holds files and automatic
+backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
+
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
+data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
+the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
+folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
+`--user-data-root` set to a new empty folder.
 
 **Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
 real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
@@ -1673,7 +1690,15 @@ it needs all of the following:
   `build/` finds it automatically.
 - `python`, `gcc`, and `mingw32-make` from either the current environment or the
   player's per-user downloaded build tools. The player changes `PATH` only for
-  the build child; it never edits system `PATH` or the registry.
+  the build child; it never edits system `PATH` or the registry. A relative `PATH`
+  entry is skipped, because it names a folder under the one the player started from.
+- On a Windows release install (the player in `bin/` with `source/` beside it, from the
+  ZIP or the installer), BUILD PACKAGE and **Report a problem** run only the release's
+  own Python in `prereqs/` or the one the player downloaded into its data folder. They
+  never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
+  even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
+  Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
+  says that Python isn't available. A source checkout keeps the full search.
 - PowerShell. The unpacking of the downloaded Python archive (`Expand-Archive`)
   uses PowerShell 7 (`pwsh`) when it is installed and otherwise the built-in
   Windows PowerShell 5.1, so nothing needs installing; `NK_POWERSHELL` names a
@@ -1915,14 +1940,14 @@ The update check asks GitHub's public Releases API which versions of
 `Jstar269/nakagawa-recomp` exist, and nothing else. The request is anonymous: it names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
-first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its signature,
-`.sha256.minisig` (two small files from the same hosts), and checks the signature with the project's
-update-signing public key, which is built into the player
+first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
+`.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
+both signatures with the project's two update-signing public keys, which are built into the player
 ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
-one; on any mismatch the file is deleted. A release with no signature, a signature that doesn't match,
-or a build with no signing key gets no download from the player: the Updates page offers the release
+one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
+match, or a build without both signing keys gets no download from the player: the Updates page offers the release
 page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.

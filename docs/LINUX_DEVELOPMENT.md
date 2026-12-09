@@ -175,15 +175,43 @@ as a folder of the machine that built them (`readelf -d` shows `RUNPATH`):
 
 | Executable | Run path | Looks for `libSDL3.so.0` (and `libSDL3_ttf.so.0`) |
 | --- | --- | --- |
-| `bin/nakagawa_player` | `$ORIGIN` | beside itself, in `bin/` (the folder that holds the DLLs on Windows) |
+| `bin/nakagawa_player` | `$ORIGIN` | beside itself, in `bin/`, where `tools/stage_install.py` puts them (the folder that holds the DLLs on Windows) |
 | `bin/demos/packages/<disc id>/<demo>` | `$ORIGIN/../../..` | `bin/`, three folders up |
 
 A copy of the install in another folder therefore finds them with no `LD_LIBRARY_PATH` wrapper. A
 build run from its build folder finds a system SDL3 through the loader's own search, as before.
 CMake builds can add one folder for an SDL3 outside that search with
 `-DNK_PLAYER_EXTRA_RUNPATH=<folder>` (such a binary is not relocatable); the Makefile variables are
-`PLAYER_RUNPATH_ORIGIN` and `RUNTIME_RUNPATH_ORIGIN`. Staging the libraries into `bin/` is the
-stager's job and is not done yet. `showcase.py audit` (part of `make showcase-linux`) refuses a demo
+`PLAYER_RUNPATH_ORIGIN` and `RUNTIME_RUNPATH_ORIGIN`.
+
+`python3 tools/stage_install.py --dest <folder>` stages the libraries into `bin/`, so the install
+also starts on a machine with no SDL3 (Ubuntu 24.04 packages none). It reads the `DT_NEEDED` names
+of `libSDL3.so.0` and `libSDL3_ttf.so.0` (the player loads the second with `SDL_LoadObject`, beside
+itself first), recursively, and copies each library that is not the host's as a regular file under
+its soname, never as a link. The host's libraries stay the host's: the C library family and its
+loader, `libgcc_s.so.1`, `libstdc++.so.6` and the Vulkan loader `libvulkan.so.1`
+(`host_library_patterns` in `assets/third_party_components.json`). Each root comes from its
+override (`SDL3_SO`, `SDL3_TTF_SO`: the exact file) or the first of these folders that holds it:
+`pkg-config --variable=libdir` of `sdl3` and `sdl3-ttf`, `/usr/local/lib`, `/usr/local/lib64`,
+`/usr/lib/<gcc -print-multiarch>`, `/usr/lib64`, `/usr/lib`. A library that resolves to no file
+(`RUNTIME_LIBRARY_UNRESOLVED`), whose soname is not the name it was found under
+(`RUNTIME_LIBRARY_SONAME_MISMATCH`) or that has no licence record
+(`RUNTIME_LIBRARY_LICENCE_RECORD_MISSING`) stops the staging. So does a library that is not the
+release its record describes, because the notices name that release and its source revision. SDL3's
+release is read from its own bytes: the `SDL_GetRevision` string it carries (`SDL-3.4.22-4efb4a0`),
+read from the file, never by running it. When the name of the file the soname resolves to also
+names a release (`libSDL3.so.0.4.22` is SDL 3.4.22), the two must agree. SDL3_ttf carries no
+release string, so its release is read only from that file name (`libSDL3_ttf.so.0.2.2` is
+SDL_ttf 3.2.2), and a file of another release renamed to that name is not detected. A different
+release is `RUNTIME_LIBRARY_VERSION_MISMATCH`; an SDL3 with no revision string or more than one, or
+an SDL3_ttf file whose name carries no release, is `RUNTIME_LIBRARY_VERSION_UNKNOWN`. Build the
+pinned SDL3 and SDL3_ttf as above, or point
+`SDL3_SO` and `SDL3_TTF_SO` at them. `bin/` also gets
+`THIRD_PARTY_NOTICES/` (the SDL_ttf built as above carries FreeType, HarfBuzz, plutosvg and
+plutovg inside it, and each has its notice) and `runtime-manifest.json`, the size, SHA-256 and
+`DT_NEEDED` of the player and each library, with the host's libraries listed under
+`host_libraries`. `python3 tools/stage_runtime_dlls.py --target <folder>/bin --verify-runtime-manifest`
+checks an install against it. `showcase.py audit` (part of `make showcase-linux`) refuses a demo
 executable whose run path is absolute or lacks `$ORIGIN/../../..`, and the CTest
 `player_run_path_audit` refuses an absolute run path in the player. The installed copy of each
 showcase package drops the build's own files (dependency files, objects, the link map) and keeps the

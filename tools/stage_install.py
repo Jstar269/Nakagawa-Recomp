@@ -9,8 +9,11 @@ The install uses the release layout the player already searches
 
     <dest>/bin/nakagawa_player.exe   the built player, its runtime DLL closure,
                                      licence notices and UI fonts (on Linux the
-                                     player is ``bin/nakagawa_player``, with no
-                                     DLL closure: the system libraries apply)
+                                     player is ``bin/nakagawa_player``, beside
+                                     ``libSDL3.so.0``, ``libSDL3_ttf.so.0`` and
+                                     their non-host closure, which its ``$ORIGIN``
+                                     run path finds; the C library, the GCC
+                                     runtime and the Vulkan loader stay the host's)
     <dest>/source/                   the committed source tree (``git archive``),
                                      which carries tools/nk_cli.py, the Makefile
                                      and assets/prereq_manifest.json, so BUILD
@@ -54,9 +57,13 @@ not have written is skipped, so an edited marker cannot make it delete another f
 exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
 folder with no marker is refused. ``--dry-run`` lists what would go.
 
-The Windows install's ``bin/`` also carries ``runtime-manifest.json``
+The install's ``bin/`` also carries ``runtime-manifest.json``
 (``tools/stage_runtime_dlls.py``): the size, SHA-256 and imports of the player
-and every DLL beside it, the identity contract the portable ZIP shares.
+and every DLL (on Linux, every shared library) beside it, the identity contract
+the portable ZIP shares. On Linux the libraries resolve from the
+``SDL3_SO``/``SDL3_TTF_SO`` overrides or the build's pkg-config ``libdir`` and the
+usual library folders; a library that resolves to no file, has no licence record
+or is not the release its record describes fails the staging by name.
 
 ``--portable-zip`` writes the release's portable ZIP from an already staged
 folder (``docs/PREVIEW_RELEASE.md``) so the same commit and inputs give the same
@@ -113,6 +120,7 @@ import build_profile  # noqa: E402
 import make_app_icon  # noqa: E402
 from nk_core.package_cache import sha256_file  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
+import package_notices  # noqa: E402
 import publish_audit  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
 
@@ -411,18 +419,16 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
             runtime_stage = "STAGED"
         else:
-            # No DLL closure (the system loader resolves shared libraries), but the player
-            # still needs its UI fonts, the launcher music and the Redump list beside it,
-            # as `make player` stages them on every host.
+            # The ELF closure (#306): libSDL3.so.0 and libSDL3_ttf.so.0 beside the player,
+            # whose run path is $ORIGIN, so the install starts on a machine without SDL3.
+            # The UI fonts, the launcher music and the Redump list go with them, the
+            # licence notices and the runtime manifest last.
             try:
-                staged = [
-                    *stage_runtime_dlls.stage_ui_font_assets(bin_dir, repo_root=repo),
-                    *stage_runtime_dlls.stage_launcher_music(bin_dir, repo_root=repo),
-                    *stage_runtime_dlls.stage_redump_list(bin_dir, repo_root=repo),
-                ]
-            except stage_runtime_dlls.StageError as exc:
+                staged = stage_runtime_dlls.stage_linux_runtime_libraries(
+                    bin_dir, include_ui_fonts=True, repo_root=repo, runtime_manifest=True)
+            except (stage_runtime_dlls.StageError, package_notices.PackageRouteError) as exc:
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
-            runtime_stage = "SKIPPED_NOT_PE"
+            runtime_stage = "STAGED"
         commit = export_source(repo, stage / "source", commit)
         (stage / "nakagawa.ico").write_bytes(app_icon())
         record = {
@@ -492,13 +498,30 @@ def _exec_quote(value: str) -> str:
     return '"' + escaped.replace("%", "%%") + '"'
 
 
-def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS) -> list[Path]:
+def check_desktop_entry_values(**values: str) -> None:
+    """Refuse a value the desktop entry would have to hold with a line break in it.
+
+    Each entry key is one line, and the Exec quoting does not escape a line break, so such a
+    value would end the key early and leave a broken entry behind a successful install.
+    """
+    for name, value in values.items():
+        if "\n" in value or "\r" in value:
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_LINE_BREAK: the {name} {value!r} contains a line break, "
+                "which a desktop entry cannot hold; choose a name without one"
+            )
+
+
+def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
+                        player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
     dest = dest.resolve()
     data = xdg_data_home()
     entry = data / "applications" / DESKTOP_ENTRY_NAME
     icon = data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME
-    player = dest / "bin" / "nakagawa_player"
+    player = dest / "bin" / player_name
+    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
+                                  "player arguments": arguments, "data folder": str(data)})
     lines = [
         "[Desktop Entry]",
         "Type=Application",
@@ -1176,7 +1199,7 @@ def check_release_assets(names) -> list[str]:
 
     One ``nakagawa-recomp-<version>-windows-x64.zip`` and optionally one
     ``nakagawa-recomp-<version>-linux-x64.tar.gz``, each with its ``.sha256`` (and optionally that
-    file's ``.minisig``); the prerequisite source archive with its
+    file's ``.minisig`` and post-quantum ``.minisig2``); the prerequisite source archive with its
     ``.sha256``; optionally the platform's installer ``nakagawa-recomp-<version>-windows-x64-setup.exe``
     with its ``.sha256`` (and optionally ``.minisig``), only beside that platform's ZIP; one version
     throughout; and nothing else a launcher's name filter would keep as a second candidate.
@@ -1202,7 +1225,7 @@ def check_release_assets(names) -> list[str]:
         if matched:
             versions.add(matched[1])
             continue
-        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz))\.sha256(\.minisig)?", name)
+        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz))\.sha256(\.minisig2?)?", name)
         if checked and any(pattern.fullmatch(checked[1]) for pattern in
                            (_PLAYER_ZIP, _PLAYER_TAR, _SOURCE_ZIP, _SETUP_EXE)):
             # A signature signs the checksum file, so it needs the checksum and the archive both.
@@ -1590,6 +1613,12 @@ def main(argv=None) -> int:
             # nothing half done.
             for shortcut in shortcuts:
                 _check_shortcut_not_another_copys(shortcut, args.dest.resolve())
+        elif args.desktop_shortcut or args.start_menu_shortcut:
+            # Before staging, so a name the entry cannot hold leaves nothing half done.
+            check_desktop_entry_values(**{"install folder": str(args.dest.resolve()),
+                                          # The staged name, which follows a link.
+                                          "player name": args.player.resolve().name,
+                                          "player arguments": args.arguments})
         record = stage_install(
             args.dest, args.player, revision=args.revision,
             allow_player_source_mismatch=args.allow_player_source_mismatch,
@@ -1598,7 +1627,8 @@ def main(argv=None) -> int:
               f"into {args.dest.resolve()}")
         if not IS_WINDOWS:
             if args.desktop_shortcut or args.start_menu_shortcut:
-                entry, icon = write_desktop_entry(args.dest, args.arguments)
+                entry, icon = write_desktop_entry(args.dest, args.arguments,
+                                                  Path(record["player"]).name)
                 record_integration(args.dest, [entry, icon])
                 print(f"stage_install: desktop entry {entry}")
         else:

@@ -834,6 +834,12 @@ bool nk_platform_spawn_tool_at_priority(
  * tools there (the desktop finds its tools on PATH or in the prerequisites folder). */
 bool nk_platform_get_tool_dir(char *out_path, size_t max_len);
 
+/* The folder an app unpacks its bundled files to when that is a folder of its own: on Android
+ * NK_ANDROID_APP_DIR, the app's files folder, where the APK's "app" asset tree lands (the UI
+ * fonts, the project fonts under font/, the bundled titles). False on the desktop, whose bundled
+ * files are installed beside the program. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
+
 /* App-specific external package inbox on arm64 Android, or NULL when unavailable.
  * The launcher activity sets this environment value before starting the player. */
 const char *nk_platform_android_package_inbox(void);

@@ -582,6 +582,21 @@ class BuildToolTests(unittest.TestCase):
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_COMPILER_MISSING"):
             self.build(iscc=self.root / "nowhere" / "ISCC.exe")
 
+    def test_duplicate_checksum_rows_are_refused_before_the_compile(self):
+        # #3659: a dictionary kept the later row, so a wrong earlier digest for the same path was ignored.
+        sums = self.package / build_installer.SUMS_NAME
+        rows = sums.read_text(encoding="utf-8")
+        correct = next(line for line in rows.splitlines() if line.endswith("  bin/nakagawa_player.exe"))
+        for first in ("0" * 64 + "  bin/nakagawa_player.exe", correct):
+            with self.subTest(first=first[:8]):
+                sums.write_text(f"{first}\n{rows}", encoding="utf-8")
+                line = 1 + rows.splitlines().index(correct) + 1
+                with self.assertRaisesRegex(build_installer.InstallerError,
+                                            f"INSTALLER_PACKAGE_INVALID: .*line {line} repeats bin/nakagawa_player.exe"):
+                    self.build()
+                self.assertEqual(self.calls, [])
+                self.assertFalse((self.root / "out").exists())
+
     def test_a_package_that_changed_after_its_checksums_is_refused(self):
         (self.package / "bin" / "nakagawa_player.exe").write_bytes(b"tampered")
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_PACKAGE_CHANGED.*CHANGED: bin/nakagawa_player.exe"):

@@ -449,10 +449,10 @@ override GE_CFLAGS += -DSR_LITE_COMPACT_MEMORY
 override RECOMP_FLAGS += -DSR_LITE_COMPACT_MEMORY
 endif
 # An Android title is a shared library: its generated and GE objects are position
-# independent like the runtime's (the root Makefile adds -fPIC to CFLAGS).
+# independent and hide their symbols like the runtime's (the root Makefile adds both to CFLAGS).
 ifeq ($(NK_TARGET_OS),android)
-override GE_CFLAGS += -fPIC
-override RECOMP_FLAGS += -fPIC
+override GE_CFLAGS += -fPIC -fvisibility=hidden
+override RECOMP_FLAGS += -fPIC -fvisibility=hidden
 endif
 override RECOMP_FLAGS += $(STACK_CENSUS_CFLAG)
 override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED
