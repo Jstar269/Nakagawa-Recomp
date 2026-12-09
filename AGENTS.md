@@ -163,8 +163,9 @@ a path, or changing a byte-identical import, read
   code, with the code generated from them kept in the user's private build folder like a game's; carry in public source
   the firmware key tables of the classes PPSSPP 2.0 carries; read a dump that needs the user's own Fuse ID, which only
   the user supplies; run custom-firmware modules the user supplies; and run the user's own XMB, PS1 games through the
-  firmware's emulator, and UMD video and music. An install starts from an explicit user action (**Add firmware**).
-  Installing from a game disc automatically is a separate opt-in, documented on its own, that the maintainer enables.
+  firmware's emulator, and UMD video and music. An install, a fonts-only extraction from a disc's updater included,
+  starts from an explicit user action (**Add firmware**). Installing or extracting from a game disc automatically is a
+  separate opt-in, documented on its own, that the maintainer enables.
 - Still never: the project ships, commits, packages, uploads or sends anywhere any firmware or anything decrypted or
   generated from it, and neither the player nor any tool downloads firmware. The boot loader (IPL) is never decrypted
   or run. NAND and idStorage are not emulated and never written. No console-unique value comes from anyone but the
