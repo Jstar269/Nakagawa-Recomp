@@ -185,6 +185,11 @@ never a black screen.
 
 ### Building a disc title for New 3DS (Experimental, #4000)
 
+**Status: not yet run on a console (NOT_RUN).** This section describes the code and what
+its host tests check. No disc title has booted from this route on a New 3DS or in an
+emulator yet. The Old 3DS stop was seen only in an emulator, with the cube build; that is
+not a console measurement.
+
 The same target builds one disc the PC has already compiled. It reuses that disc's
 generated C and its flat image, and runs the title from the SD card. Pass the disc's
 validated title manifest (it must have a `disc` block) and its existing build directory:
@@ -199,8 +204,9 @@ manifest and the size of `build/<game>/<game>_image.bin`: the disc ID, the image
 entry, the exact image size, and the low guest backing a zero-based image needs. The build
 stops by name before compiling when an input is wrong: `LITE_TITLE_MANIFEST_REQUIRED`,
 `LITE_TITLE_GENERATED_INPUT_MISSING`, `LITE_TITLE_IMAGE_MISSING`,
-`LITE_TITLE_DISC_REQUIRED`, `LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or
-`LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks the memory budget with the
+`LITE_TITLE_DISC_REQUIRED`, `LITE_TITLE_REVISIONS_UNSUPPORTED` (the build accepts one disc
+ID, so a manifest that lists compatible revisions is refused),
+`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks the memory budget with the
 title's own image, a 4 MiB linear heap and the VFPU tables (`LITE_MEMORY_BUDGET_EXCEEDED`).
 RomFS carries only the build record and the project's VFPU tables. The game's data stays
 on the SD card, in one folder per disc:
@@ -234,9 +240,14 @@ because the card is slow for many small writes. A full buffer is named with
 name shows the runtime's last named log line.
 
 Guest `ms0:/` is the contained directory `ms0/` beside the title. It goes through the same
-contained path rules as the PC (FAT names, no host path outside the root). Saves are
-staged whole files with a journal, as on the PC. FAT has no directory flush, so the log
-names `SAVEDATA_SD_METADATA_NOT_DURABLE` once. The console runs one foreground game, so
+contained path rules as the PC (FAT names, no host path outside the root). A card with no
+`ms0/` folder yet gets one at the first Memory Stick operation, as the PC makes its folder.
+Saves are staged whole files with a journal, as on the PC. FAT has no directory flush, so
+the log names `SAVEDATA_SD_METADATA_NOT_DURABLE` once. FAT has no replacing rename either:
+where a save replaces a file (the one copy a list overwrite keeps, or a recovery putting
+the previous version back) the old file is removed and then the new one renamed. A stop
+between the two leaves the incoming file whole under its own name, and the next save
+operation's recovery finishes the job. The console runs one foreground game, so
 the save lock is held inside the process only. Old flat-layout imports do not exist on
 the 3DS. In deterministic runs the pad is read once at each guest VBlank, so input does
 not depend on when the host pumps.
