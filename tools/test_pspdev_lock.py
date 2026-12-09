@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 from pathlib import Path
 import sys
@@ -180,6 +182,138 @@ class LockValidationTests(unittest.TestCase):
         data["local_verification"]["tool_versions"]["psp-gcc"] = None
         with self.assertRaises(pspdev_lock.LockError):
             pspdev_lock.validate_lock(data)
+
+    def _refused(self, data: dict[str, Any], message: str, **kwargs: Any) -> None:
+        with self.assertRaises(pspdev_lock.LockError) as ctx:
+            pspdev_lock.validate_lock(data, **kwargs)
+        self.assertIn(message, str(ctx.exception))
+
+    def test_reviewed_at_must_be_an_explicit_utc_timestamp(self) -> None:
+        for bad in ("2026-12-09T10:00:00+00:00", "2026-12-09T10:00:00Q"):
+            with self.subTest(reviewed_at=bad):
+                data = copy.deepcopy(self.lock)
+                data["reviewed_at"] = bad
+                self._refused(data, "UTC Z suffix")
+        data = copy.deepcopy(self.lock)
+        data["reviewed_at"] = "2026-13-40T10:00:00Z"
+        self._refused(data, "not RFC 3339")
+
+    def test_archive_sha256_is_null_or_lowercase_hex(self) -> None:
+        for bad in ("A" * 64, "a" * 63, "g" * 64, 0):
+            with self.subTest(archive_sha256=bad):
+                data = copy.deepcopy(self.lock)
+                data["distribution"]["archive_sha256"] = bad
+                self._refused(data, "archive_sha256")
+
+    def test_container_digest_is_null_or_sha256_form(self) -> None:
+        for bad in ("sha256:" + "A" * 64, "sha256:" + "a" * 63,
+                    "docker.io/pspdev@sha256:" + "a" * 64):
+            with self.subTest(container_digest=bad):
+                data = copy.deepcopy(self.lock)
+                data["distribution"]["container_digest"] = bad
+                self._refused(data, "container_digest")
+
+    def test_snapshot_kind_and_release_disclaimer_are_enforced(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["snapshot"]["kind"] = "release-build"
+        self._refused(data, "source-review")
+        data = copy.deepcopy(self.lock)
+        data["snapshot"]["relationship_to_distribution"] = (
+            "The heads built the release artifacts."
+        )
+        self._refused(data, "avoid asserting")
+
+    def test_distribution_repository_must_be_the_official_repository(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["distribution"]["repository"] = "https://github.com/pspdev/pspdev-mirror"
+        self._refused(data, "official pspdev/pspdev repository")
+
+    def test_components_must_be_exactly_the_reviewed_set(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["components"]["pspsdk-fork"] = copy.deepcopy(data["components"]["pspsdk"])
+        self._refused(data, "extra=['pspsdk-fork']")
+        data = copy.deepcopy(self.lock)
+        del data["components"]["psp_packages"]
+        self._refused(data, "missing=['psp_packages']")
+
+    def test_tool_versions_must_be_exactly_the_reviewed_tools(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["tool_versions"]["psp-extra"] = "1.0.0"
+        self._refused(data, "extra=['psp-extra']")
+        data = copy.deepcopy(self.lock)
+        del data["local_verification"]["tool_versions"]["mksfoex"]
+        self._refused(data, "missing=['mksfoex']")
+
+    def test_local_verification_status_is_pending_local_or_complete(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["status"] = "done"
+        self._refused(data, "pending_local or complete")
+
+    def test_pending_local_status_requires_pending_evidence(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["status"] = "pending_local"
+        self._refused(data, "no evidence is pending")
+
+    def test_pending_evidence_is_reported_and_complete_status_refuses_it(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["distribution"]["archive_sha256"] = None
+        data["local_verification"]["status"] = "pending_local"
+        pending = pspdev_lock.validate_lock(copy.deepcopy(data))
+        self.assertIn(
+            "distribution archive SHA-256 is pending local/download verification",
+            pending,
+        )
+        data["local_verification"]["status"] = "complete"
+        self._refused(data, "evidence remains pending")
+
+    def test_require_local_refuses_pending_evidence(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["distribution"]["archive_sha256"] = None
+        data["local_verification"]["status"] = "pending_local"
+        self._refused(data, "complete local verification required", require_local=True)
+
+    def test_null_installation_method_and_host_platform_are_pending(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"].update(installation_method=None, host_platform=None,
+                                          status="pending_local")
+        pending = pspdev_lock.validate_lock(data)
+        self.assertIn("local installation method is pending", pending)
+        self.assertIn("local host platform is pending", pending)
+
+    def test_generated_binaries_must_keep_their_manifest_requirement(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["policy"]["tracked_generated_binaries_require_manifest"] = False
+        self._refused(data, "must remain true")
+
+    def test_empty_strings_are_refused(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["components"]["pspsdk"]["license_notes"] = "   "
+        self._refused(data, "must not be empty")
+
+    def test_cli_exits_1_on_a_refused_lock_and_prints_nothing_to_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            refused = root / "refused.json"
+            data = copy.deepcopy(self.lock)
+            data["policy"]["allow_moving_refs"] = True
+            refused.write_text(json.dumps(data), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = pspdev_lock.main(["--lock", str(refused)])
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("policy.allow_moving_refs must remain false", err.getvalue())
+
+            pending = root / "pending.json"
+            data = copy.deepcopy(self.lock)
+            data["distribution"]["archive_sha256"] = None
+            data["local_verification"]["status"] = "pending_local"
+            pending.write_text(json.dumps(data), encoding="utf-8")
+            err, sink = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(err):
+                code = pspdev_lock.main(["--lock", str(pending), "--require-local"])
+            self.assertEqual(code, 1)
+            self.assertIn("complete local verification required", err.getvalue())
 
     def test_public_evidence_matches_lock_and_covers_every_tool(self) -> None:
         evidence = json.loads(EVIDENCE_PATH.read_text(encoding="utf-8"))
