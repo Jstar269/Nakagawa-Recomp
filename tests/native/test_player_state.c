@@ -4928,6 +4928,12 @@ static void test_android_package_import_validates_before_publish(void) {
 
 /* This drives the actual import, package validator, readiness and launch-session builder
  * on the host. The arm64 header is an import fixture, not an executable device run. */
+static bool generic_import_count_other_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strcmp(name, "experimental") != 0) *(int *)ctx += 1;
+    return true;
+}
+
 static void test_android_generic_package_uses_its_build_manifest(void) {
     const char *disc = "ULUS99998", *title = "experimental-ulus99998";
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
@@ -4960,7 +4966,7 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
 
     static const char *const cases[] = {
         "valid", "disc", "guest-entry", "run-entry", "load-binding", "manifest-input-digest",
-        "manifest-corrupt", "manifest-missing", "image-corrupt", "identity-missing"
+        "manifest-corrupt", "manifest-missing", "image-corrupt", "identity-missing", "title-id"
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         assert(nk_platform_remove_tree(inbox, NULL));
@@ -4984,7 +4990,9 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
             "\"memory_stick_root\":\"savedata\",\"device_prefixes\":[\"disc0:\",\"ms0:\"]},"
             "\"hle_profile\":\"generic\",\"codegen_profile\":\"none\",\"feature_requirements\":[],"
             "\"verification_profile\":\"experimental-unverified\"}\n",
-            title, title, i == 1 ? "ULUS99997" : disc, i == 4 ? 142622724u : 142622720u);
+            /* "title-id": a build manifest for another title on the same disc. */
+            i == 10 ? "experimental-ulus99997" : title, title, i == 1 ? "ULUS99997" : disc,
+            i == 4 ? 142622724u : 142622720u);
         assert(written > 0 && (size_t)written < sizeof(manifest));
         g_fixture_launch_manifest = manifest;
         g_fixture_manifest_input_sha256 = i == 5 ? FIXTURE_SHA256 : NULL;
@@ -5040,6 +5048,16 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
             assert(!imported && reason[0]);
             snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
             assert(nk_platform_path_missing(path));
+            if (i == 10) {
+                if (!strstr(reason, "Packaged title manifest is invalid or does not match the library disc")) {
+                    fprintf(stderr, "generic import title-id refusal: %s\n", reason);
+                }
+                assert(strstr(reason, "Packaged title manifest is invalid or does not match the library disc"));
+                /* Nothing staged: the library root still holds only the local experimental profile. */
+                int other_entries = 0;
+                assert(nk_platform_list_dir(destination, generic_import_count_other_entry, &other_entries));
+                assert(other_entries == 0);
+            }
         }
         snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
         char *after_profile = read_text_file(path);
