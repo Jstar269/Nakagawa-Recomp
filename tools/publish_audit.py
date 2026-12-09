@@ -1828,7 +1828,9 @@ def _audit_artifact_members(members: Iterable[ArtifactMember], reference: Artifa
             _artifact_check_signing_record(prefix, reference)
         elif member.path == "toolchain.json":
             try:
-                commit = _artifact_toolchain_commit(json.loads(prefix))
+                assert member.open_bytes is not None
+                with member.open_bytes() as stream:
+                    commit = _artifact_toolchain_commit(json.loads(stream.read()))
             except ValueError as exc:
                 raise ArtifactAuditError("ARTIFACT_TOOLCHAIN_INVALID: unreadable source identity") from exc
             if commit != reference.source_commit:
