@@ -4647,6 +4647,17 @@ static void test_timing_package_activation(void) {
                strstr(text, "\"enhancements\": {\"timing\": \"synth.timing.60hz\"}, ") != NULL,
            "timing package: the bundle's runtime block names the active package");
     remove(output);
+    /* Ace with a timing package is the launcher's usual enhanced pair: both names, one block,
+     * with the separator between them that keeps the bundle valid JSON (#3946 review). */
+    sr_flight_set_enhancements("v1;hz=60");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"ace\": \"v1;hz=60\", "
+                            "\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: beside Ace, the bundle names both, separated");
+    sr_flight_set_enhancements(NULL);
+    remove(output);
     remove(events_path);
     sr_flight_test_disable();
     hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);

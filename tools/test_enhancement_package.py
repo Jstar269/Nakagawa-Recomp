@@ -5356,6 +5356,20 @@ class TestClipXWiden(unittest.TestCase):
             # It is not the 60 Hz toggle: no gate, no logic-update counter.
             self.assertNotIn("nk_enhancement_gate_30hz()) {", widened)
 
+    def test_a_code_hook_package_does_not_activate_a_timing_package(self) -> None:
+        """#3946 review: only a timing package rewrites game logic, so only it tells the runtime a
+        timing package is active. A code-hook package goes through the same package branch of the
+        generated startup and must not emit the activation."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            self._build(tmp, None, "authentic")
+            rc, out, widened = self._build(tmp, self._package(self.elf_bytes), "widened")
+            self.assertEqual(rc, 0, out)
+            registration = widened[widened.index("void sr_register_all(void) {"):]
+            self.assertIn("    if (nk_enhancement_on()) nk_enhancement_apply_data();", registration,
+                          "the code-hook build did not reach the package branch of the startup")
+            self.assertNotIn("sr_timing_package_activate", widened)
+
     @staticmethod
     def _call_to(target: int, text: str) -> str:
         match = re.search(r"[A-Za-z_0-9]*%08x[A-Za-z_0-9]*\(s\);" % target, text)
