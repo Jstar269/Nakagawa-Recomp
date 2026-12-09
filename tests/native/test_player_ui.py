@@ -5271,7 +5271,10 @@ class NativePlayerUiTests(unittest.TestCase):
         lines = stdout.splitlines()
         start = lines.index("[PLAYER_UI_TEST] wait_ms=4000 started")
         checks = sum(line.startswith("[PLAYER_UI_TEST] package_check ") for line in lines[start:])
-        self.assertGreaterEqual(len(idle), 40, stdout)
+        # Most wakes were laid out and not presented. The floor follows the presents, not the
+        # wake rate, so a loaded host that wakes less often still passes; failing-before, every
+        # wake presented and the two counts were equal.
+        self.assertGreaterEqual(len(idle), 2 * len(presented), stdout)
         self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1 + checks, stdout)
         self.assertGreaterEqual(len(presented), 4000 // heartbeat_ms - 1, stdout)
         # Nothing changed, so every frame shows the same picture, drawn or not.
