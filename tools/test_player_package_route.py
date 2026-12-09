@@ -2065,6 +2065,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         profile_path = user_root / "experimental" / DISC_ID / "profile.json"
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
         self.assertNotIn("codegen_profile", profile["manifest"])
+        imported_profile_bytes = profile_path.read_bytes()
 
         expected_root = self.root / "expected-generic-profile"
         expected_profile_path = nk_cli.write_experimental_profile(iso_path, expected_root)
@@ -2128,6 +2129,23 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout, output[-4000:])
         self.assertEqual(launched.returncode, 0, output[-4000:])
         self.assertIn("HEADLESS_ACCEPTANCE status=PASS", launched.stdout)
+        # Android Import and play keeps this same native import profile. The
+        # shared launcher must take the build's actual layout from the checked
+        # package even when no PC build has upgraded the local profile (#4068).
+        profile_path.write_bytes(imported_profile_bytes)
+        imported_launch = self.run_launch(
+            self.sandbox / "imported-generic-perf.csv", user_data_root=user_root,
+            accept_presented_frames=FRAMES,
+        )
+        imported_output = imported_launch.stdout + imported_launch.stderr
+        self.assertEqual(imported_launch.returncode, 0, imported_output[-4000:])
+        self.assertIn("HEADLESS_ACCEPTANCE status=PASS", imported_launch.stdout)
+        self.assertNotIn("needs its data folder", imported_output)
+        self.assertEqual(profile_path.read_bytes(), imported_profile_bytes)
+        packaged_manifest = package_dir / "title-manifest.json"
+        self.assertEqual(hashlib.sha256(packaged_manifest.read_bytes()).hexdigest(),
+                         package["inputs"]["manifest"]["sha256"])
+        self.assertEqual(json.loads(packaged_manifest.read_text(encoding="utf-8")), manifest)
         self.assertEqual(tracked_status(), before)
 
     def test_sealed_disc_goes_from_iso_to_play_through_the_player(self):

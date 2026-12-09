@@ -1477,6 +1477,11 @@ static const NkPackageBuildIdentity *g_fixture_build_identity = NULL;
 static const char *g_fixture_report_extra = "";
 static const char *g_fixture_guest_module_hash;
 static const char *g_fixture_runtime_extra = "";
+/* Exact build manifest optionally carried by an experimental package. */
+static const char *g_fixture_launch_manifest = NULL;
+static const char *g_fixture_manifest_input_sha256 = NULL;
+static uint32_t g_fixture_guest_entry = 0;
+static uint32_t g_fixture_run_entry = 0;
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
 static int g_fixture_generated_code_abi_epoch = NK_AOT_GENERATED_CODE_ABI_EPOCH;
@@ -1621,6 +1626,21 @@ static void write_runtime_package_fixture_variant(
         write_file(executable);
     }
     write_file(image);
+    char manifest_hash[65];
+    snprintf(manifest_hash, sizeof(manifest_hash), "%064d", 0);
+    char manifest_artifact[192] = "";
+    if (g_fixture_launch_manifest) {
+        char manifest_path[1100];
+        snprintf(manifest_path, sizeof(manifest_path), "%s%ctitle-manifest.json",
+                 package_dir, nk_platform_path_separator());
+        write_text_file(manifest_path, g_fixture_launch_manifest);
+        fixture_sha_file(manifest_path, manifest_hash);
+        snprintf(manifest_artifact, sizeof(manifest_artifact),
+                 ",{\"path\":\"title-manifest.json\",\"sha256\":\"%s\"}", manifest_hash);
+    }
+    if (g_fixture_manifest_input_sha256) {
+        snprintf(manifest_hash, sizeof(manifest_hash), "%s", g_fixture_manifest_input_sha256);
+    }
     /* package.json must carry the digest of the bytes actually on disk: the
        validator compares it against the file ("Package executable hash is
        stale"). For the stub payload this is exactly FIXTURE_SHA256. */
@@ -1677,11 +1697,11 @@ static void write_runtime_package_fixture_variant(
         "{\"analyzer_codegen_epoch\":\"analyzer-codegen-v1\","
         "\"analyzer_sha256\":\"%s\",\"codegen_options_sha256\":\"%s\","
         "\"codegen_sha256\":\"%s\",\"executable_sha256\":\"%s\","
-        "\"generated_code_abi_epoch\":%d,\"manifest_sha256\":\"%064d\","
+        "\"generated_code_abi_epoch\":%d,\"manifest_sha256\":\"%s\","
         "\"modules_sha256\":\"%s\",\"psp_header_sha256\":null,"
         "\"runtime_abi_epoch\":%d,\"title_input_identity_sha256\":\"%s\"}",
         analyzer_sha256, codegen_options_digest, codegen_sha256, input_executable_sha256,
-        g_fixture_generated_code_abi_epoch, 0,
+        g_fixture_generated_code_abi_epoch, manifest_hash,
         modules_digest, NK_AOT_RUNTIME_ABI_EPOCH, identity_digest);
     assert(aot_components_length > 0 && (size_t)aot_components_length < sizeof(aot_components_json));
     int native_components_length = snprintf(native_components_json, sizeof(native_components_json),
@@ -1712,11 +1732,11 @@ static void write_runtime_package_fixture_variant(
         "{\"format\":\"nakagawa-build-report\",\"schema_version\":1,"
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
-        "\"input_hashes\":{\"manifest\":{\"sha256\":\"%064d\"},"
+        "\"input_hashes\":{\"manifest\":{\"sha256\":\"%s\"},"
         "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
-        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256, input_modules,
+        title_id, (unsigned)abi_version, cache_json, manifest_hash, input_executable_sha256, input_modules,
         g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
@@ -1732,21 +1752,21 @@ static void write_runtime_package_fixture_variant(
     int package_length = snprintf(package_json, sizeof(package_json),
         "{\"format\":\"nakagawa-aot-package\",\"schema_version\":3,\"cache\":%s,"
         "\"title\":{\"id\":\"%s\",\"display_name\":\"Synthetic fixture\","
-        "\"kind\":\"retail\",\"manifest_sha256\":\"%064d\","
+        "\"kind\":\"retail\",\"manifest_sha256\":\"%s\","
         "\"protected_digest\":\"%064d\"},"
-        "\"inputs\":{\"manifest\":{\"sha256\":\"%064d\"},"
+        "\"inputs\":{\"manifest\":{\"sha256\":\"%s\"},"
         "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"title_input_identity\":%s,"
         "\"runtime\":{\"abi\":\"CpuState\",\"abi_version\":%u,"
-        "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x00000000\","
+        "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x%08x\","
         "\"runtime_contract\":null,\"runtime_bindings\":{},"
         "\"required_runtime_bindings\":[]%s},"
         "\"executable\":{\"path\":\"%s\",\"sha256\":\"%s\","
-        "\"guest_entry\":\"0x00000000\"},\"generated_objects\":[],"
+        "\"guest_entry\":\"0x%08x\"},\"generated_objects\":[],"
         "\"required_local_assets\":[],\"build_report\":\"build-report.json\"}\n",
-        cache_json, title_id, 0, 0, 0, input_executable_sha256, input_modules, identity_json,
-        (unsigned)abi_version, 0, g_fixture_runtime_extra, executable_relative_path,
-        executable_hash);
+        cache_json, title_id, manifest_hash, 0, manifest_hash, input_executable_sha256, input_modules, identity_json,
+        (unsigned)abi_version, 0, (unsigned)g_fixture_run_entry, g_fixture_runtime_extra, executable_relative_path,
+        executable_hash, (unsigned)g_fixture_guest_entry);
     assert(package_length > 0 && (size_t)package_length < sizeof(package_json));
     char package_path[1100];
     snprintf(package_path, sizeof(package_path), "%s%cpackage.json", package_dir,
@@ -1770,9 +1790,9 @@ static void write_runtime_package_fixture_variant(
         "{\"path\":\"package.json\",\"sha256\":\"%s\"},"
         "{\"path\":\"build-report.json\",\"sha256\":\"%s\"},"
         "{\"path\":\"%s\",\"sha256\":\"%s\"},"
-        "{\"path\":\"%s\",\"sha256\":\"%s\"}]}\n",
+        "{\"path\":\"%s\",\"sha256\":\"%s\"}%s]}\n",
         cache_key_json, identity_json, package_hash, report_hash, executable_relative_path,
-        executable_hash, image_relative, image_hash);
+        executable_hash, image_relative, image_hash, manifest_artifact);
     assert(completion_length > 0 && (size_t)completion_length < sizeof(completion_json));
     char completion_path[1100];
     snprintf(completion_path, sizeof(completion_path), "%s%ccompletion-manifest.json",
@@ -4901,6 +4921,127 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
     puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
+
+/* This drives the actual import, package validator, readiness and launch-session builder
+ * on the host. The arm64 header is an import fixture, not an executable device run. */
+static void test_android_generic_package_uses_its_build_manifest(void) {
+    const char *disc = "ULUS99998", *title = "experimental-ulus99998";
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], seed[NK_MAX_PATH], path[NK_MAX_PATH * 3];
+    char package[NK_MAX_PATH * 2], renamed[NK_MAX_PATH * 3];
+    char manifest[2048], hash[65], media[256], reason[1024], profile_id[64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(inbox, sizeof(inbox), "%s/generic-inbox", root) < (int)sizeof(inbox));
+    assert(snprintf(destination, sizeof(destination), "%s/generic-library", root) < (int)sizeof(destination));
+    assert(snprintf(iso, sizeof(iso), "%s/generic.iso", root) < (int)sizeof(iso));
+    assert(snprintf(seed, sizeof(seed), "%s/generic-library.seed", root) < (int)sizeof(seed));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Generic import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+        "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    NkGameEntry game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title);
+    snprintf(game.iso_path, sizeof(game.iso_path), "%s", iso);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    game.is_experimental = true;
+
+    static const char *const cases[] = {
+        "valid", "disc", "guest-entry", "run-entry", "load-binding", "manifest-input-digest",
+        "manifest-corrupt", "manifest-missing", "image-corrupt", "identity-missing"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        assert(nk_platform_remove_tree(inbox, NULL));
+        assert(nk_platform_remove_tree(destination, NULL));
+        assert(nk_platform_mkdir_p_private(destination));
+        /* The same writer main.c calls during native disc import, with its zero-layout profile. */
+        assert(nk_title_manifest_write_experimental_profile(
+            iso, true, disc, "Generic import fixture", "EBOOT.BIN", destination,
+            profile_id, sizeof(profile_id), reason, sizeof(reason)));
+        assert(strcmp(profile_id, title) == 0);
+        snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
+        char *before_profile = read_text_file(path);
+        assert(before_profile);
+        int written = snprintf(manifest, sizeof(manifest),
+            "{\"schema_version\":1,\"id\":\"%s\",\"game_name\":\"%s\","
+            "\"display_name\":\"Generic import fixture\",\"kind\":\"retail\","
+            "\"disc\":{\"id\":\"%s\",\"region\":\"NA\",\"revision_policy\":\"exact-disc-id\"},"
+            "\"executable\":{\"base\":142622720,\"entry\":142622976,\"load_address\":%u,"
+            "\"load_address_evidence\":\"provisional\",\"bss_metadata_source\":\"none\","
+            "\"extra_executable_spans\":[]},\"modules\":[],\"filesystem\":{\"data_root\":\"\","
+            "\"memory_stick_root\":\"savedata\",\"device_prefixes\":[\"disc0:\",\"ms0:\"]},"
+            "\"hle_profile\":\"generic\",\"codegen_profile\":\"none\",\"feature_requirements\":[],"
+            "\"verification_profile\":\"experimental-unverified\"}\n",
+            title, title, i == 1 ? "ULUS99997" : disc, i == 4 ? 142622724u : 142622720u);
+        assert(written > 0 && (size_t)written < sizeof(manifest));
+        g_fixture_launch_manifest = manifest;
+        g_fixture_manifest_input_sha256 = i == 5 ? FIXTURE_SHA256 : NULL;
+        g_fixture_guest_entry = i == 2 ? 142622980u : 142622976u;
+        g_fixture_run_entry = i == 3 ? 142622980u : 142622976u;
+        write_runtime_package_fixture_with_source_media(
+            inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, hash, seed, media);
+        g_fixture_launch_manifest = NULL;
+        g_fixture_manifest_input_sha256 = NULL;
+        g_fixture_guest_entry = g_fixture_run_entry = 0;
+        snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+        snprintf(path, sizeof(path), "%s/%s.exe", package, title);
+        snprintf(renamed, sizeof(renamed), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+        assert(nk_rename_utf8(path, renamed) == 0);
+        snprintf(path, sizeof(path), "%s/%s_image.bin", package, title);
+        snprintf(renamed, sizeof(renamed), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        assert(nk_rename_utf8(path, renamed) == 0);
+        snprintf(path, sizeof(path), "%s/title-manifest.json", package);
+        if (i == 6) write_text_file(path, "{}");
+        if (i == 7) assert(nk_remove_utf8(path) == 0);
+        if (i == 8) write_text_file(renamed, "changed image");
+        if (i == 9) {
+            snprintf(path, sizeof(path), "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+            assert(nk_remove_utf8(path) == 0);
+        }
+        bool imported = nk_launch_import_android_package(inbox, destination, &game, reason, sizeof(reason));
+        if (i == 0) {
+            if (!imported) fprintf(stderr, "generic import: %s\n", reason);
+            assert(imported);
+            assert(nk_launch_game_data_root_status(destination, &game, NULL, 0, reason, sizeof(reason)) ==
+                   NK_LAUNCH_DATA_ROOT_NOT_REQUIRED);
+            NkLaunchSession *session = (NkLaunchSession *)calloc(1, sizeof(*session));
+            assert(session);
+            NkResult result = nk_launch_prepare_session(session, &game, destination);
+            if (result != NK_OK) fprintf(stderr, "generic launch preparation: %s\n", session->last_error);
+            assert(result == NK_OK);
+            assert(session->base_address == 142622720u);
+            assert(session->entry_point == 142622976u);
+            assert(session->dataroot_path[0] == '\0' && session->package_launch);
+            free(session);
+            /* Readiness is stable after reopening; neither path rewrites the user's profile. */
+            NkGameEntry reopened = game;
+            assert(nk_launch_game_data_root_status(destination, &reopened, NULL, 0, NULL, 0) ==
+                   NK_LAUNCH_DATA_ROOT_NOT_REQUIRED);
+        } else {
+            if (imported) fprintf(stderr, "generic import unexpectedly accepted %s\n", cases[i]);
+            assert(!imported && reason[0]);
+            snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
+            assert(nk_platform_path_missing(path));
+        }
+        snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
+        char *after_profile = read_text_file(path);
+        assert(after_profile && strcmp(before_profile, after_profile) == 0);
+        free(before_profile);
+        free(after_profile);
+        printf("[PLAYER_STATE_TEST] generic package import %s PASS\n", cases[i]);
+    }
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
@@ -20675,6 +20816,13 @@ int main(int argc, char **argv) {
         test_graphics_preset_fsr1_refusal();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {
+        native_test_create_root("android-generic-import");
+        native_test_isolate_user_data_roots();
+        test_android_generic_package_uses_its_build_manifest();
+        test_android_package_import_validates_before_publish();
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--content-uri-import") == 0) {
         native_test_create_root("content-uri-import");
         native_test_isolate_user_data_roots();
@@ -20780,6 +20928,7 @@ int main(int argc, char **argv) {
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_package_import_validates_before_publish();
+    test_android_generic_package_uses_its_build_manifest();
     test_build_outcome_is_shown_once_per_session();
     test_android_export_outcome();
     test_display_path_hides_profile_folder();

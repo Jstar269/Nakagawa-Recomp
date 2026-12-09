@@ -878,9 +878,17 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     bool selected = false;
     if (game->is_experimental) {
         char profile_hash[65];
-        selected = nk_title_manifest_read_experimental_profile(
-            root, game->disc_id, game->title_id, game->selected_executable,
-            &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        NkRuntimePackageInfo package = {0};
+        if (nk_launch_validate_runtime_package(root, game, &package, NULL, 0) ==
+                NK_RUNTIME_PACKAGE_OK && package.launch_manifest_path[0]) {
+            selected = nk_title_manifest_read_package_title(
+                &package, game->disc_id, game->title_id, &snapshot,
+                identity_error, sizeof(identity_error));
+        } else {
+            selected = nk_title_manifest_read_experimental_profile(
+                root, game->disc_id, game->title_id, game->selected_executable,
+                &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        }
     } else {
         selected = launch_select_entry(game, &snapshot, identity_error,
                                        sizeof(identity_error));
@@ -1663,10 +1671,15 @@ NkResult nk_launch_prepare_session_with_declarations(
     NkTitleEntrySnapshot title_snapshot = {0};
     if (game->is_experimental) {
         char profile_hash[65];
-        if (!nk_title_manifest_read_experimental_profile(
+        bool selected = package_info.launch_manifest_path[0]
+            ? nk_title_manifest_read_package_title(
+                &package_info, game->disc_id, game->title_id, &title_snapshot,
+                identity_error, sizeof(identity_error))
+            : nk_title_manifest_read_experimental_profile(
                 root, game->disc_id, game->title_id, game->selected_executable,
                 &title_snapshot, profile_hash, identity_error,
-                sizeof(identity_error))) {
+                sizeof(identity_error));
+        if (!selected) {
             nk_title_catalog_snapshot_release(&title_snapshot);
             snprintf(session->last_error, sizeof(session->last_error), "%s",
                      identity_error[0] ? identity_error : "Experimental profile is invalid.");

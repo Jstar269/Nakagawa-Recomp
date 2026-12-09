@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -2123,6 +2124,42 @@ class PackageCacheTests(unittest.TestCase):
             _aot_gap_report(cache, 0), encoding="utf-8"
         )
         return package_dir, key, cache
+
+    def test_experimental_package_stages_its_exact_build_manifest(self) -> None:
+        """The production package stage carries the planner input through cleanup and hashing;
+        the fixture supplies compiled artifacts, so this needs no Android SDK or device."""
+        manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
+        manifest["id"] = self.identity["manifest"]["id"]
+        manifest["game_name"] = "synthetic"
+        manifest_path = self.root / "manifest.json"
+        manifest_bytes = (nk_cli.title_manifest.canonical_json(manifest) + "\n").encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+        self.inputs["manifest"]["sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        for experimental in (False, True):
+            with self.subTest(experimental=experimental):
+                package_dir, key, _cache = self._runtime_v3_package(f"manifest-{experimental}")
+                state = types.SimpleNamespace(
+                    actual_hash=self.inputs["executable"]["sha256"], build_dir=package_dir,
+                    cache_key=key, entry={"title_id": manifest["id"], "is_experimental": experimental},
+                    manifest=manifest, manifest_cache_path=manifest_path, module_dir=None,
+                    reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
+                    args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
+                )
+                nk_cli._package_validate(state)
+                packaged = package_dir / "title-manifest.json"
+                self.assertEqual(packaged.exists(), experimental)
+                if experimental:
+                    self.assertEqual(packaged.read_bytes(), manifest_bytes)
+                    completion = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+                    artifact = next(item for item in completion["artifacts"]
+                                    if item["path"] == "title-manifest.json")
+                    self.assertEqual(artifact["sha256"], self.inputs["manifest"]["sha256"])
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+                self.assertTrue(valid, reason)
+        # A file changed after the planner hashed it must not get a fresh completion record.
+        manifest_path.write_bytes(manifest_bytes + b" ")
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "manifest differs from the build input"):
+            nk_cli._package_validate(state)
 
     def _write_build_outputs(self, package_dir: Path) -> None:
         for name, text in {

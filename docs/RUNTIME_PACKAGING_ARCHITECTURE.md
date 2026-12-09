@@ -233,6 +233,16 @@ weaken artifact checking: every retained file is still covered by the manifest
 and hashed by the player. V2 packages continue to be checked with their original
 manifest and generated-object rules.
 
+Packages built for an experimental title also retain `title-manifest.json`, the exact manifest
+bytes the planner used. Its SHA-256 must equal `inputs.manifest.sha256`, and it is included in
+the completion manifest. The native package validator checks its title and disc identity,
+schema, executable load binding, and agreement with the package's guest entry and run entry.
+Shared readiness and launch read this validated manifest, so an imported package can launch
+even when the importing app still holds its initial zero-layout experimental profile. That
+local profile is left unchanged. Catalogued titles still launch from the catalogue; packages
+without this artifact retain the existing local-profile route. An old Android export for an
+uncatalogued disc needs a fresh PC build to carry the manifest.
+
 The cache key includes the canonical `title_input_identity` digest. The same
 record is stored under `<user data>/title-input-identities/<DISC_ID>/` and the
 completion marker. Native package validation compares the package against that
