@@ -3444,6 +3444,21 @@ static void memstick_fixture_path(char out[NK_MAX_PATH], const char *root, const
     assert(length > 0 && length < NK_MAX_PATH);
 }
 
+/* Whether root/relative ('/' between names) fits this host as a folder made in place or as a
+   file: under NK_MAX_PATH and within the platform's own limit. Built here from the documented
+   layout, never asked of the code under test. *length, when given, is its length. */
+static bool memstick_relative_fits(const char *root, const char *relative, bool folder,
+                                   size_t *length) {
+    const char sep = nk_platform_path_separator();
+    char path[NK_MAX_PATH * 2];
+    int written = snprintf(path, sizeof(path), "%s%c%s", root, sep, relative);
+    assert(written > 0 && (size_t)written < sizeof(path));
+    for (char *at = path + strlen(root); *at; ++at)
+        if (*at == '/') *at = sep;
+    if (length) *length = (size_t)written;
+    return (size_t)written < NK_MAX_PATH && !nk_platform_path_exceeds_limit(path, folder);
+}
+
 /* Whether the whole-save collision leg fits this host's path limit, computed here from the
    documented layout rather than asked of the code under test. The binding paths are the
    winner's deepest published file, Memory Stick.moving/PSP/SAVEDATA/TEST00001A/JOURNAL/
@@ -3753,6 +3768,203 @@ static void test_memstick_save_collision_names_a_too_long_path(const char *base)
     }
 }
 
+/* The first move's legacy saves. TEST06001/PSP/SAVEDATA/MOVESAVE holds one file; in a deep leg
+   it has a 40-character name and TEST06002/psp/savedata/movesave holds an older, different file
+   of the same name, so the move stages the newer first and keeps the second under its own
+   folder name. */
+#define MEMSTICK_MOVE_DEEP_FILE "MOVE-LONG-NAME-0123456789ABCDEFGHIJK.BIN"
+static void memstick_write_aged_file(const char *path, const char *bytes, uint32_t seconds);
+static void memstick_move_write_sources(const char *saves, bool deep) {
+    char folder[NK_MAX_PATH], path[NK_MAX_PATH];
+    const char *file = deep ? MEMSTICK_MOVE_DEEP_FILE : "DATA.BIN";
+    assert(strlen(MEMSTICK_MOVE_DEEP_FILE) == 40u);
+    memstick_fixture_path(folder, saves, "TEST06001/PSP/SAVEDATA/MOVESAVE");
+    assert(nk_platform_mkdir_p(folder));
+    memstick_fixture_path(path, folder, file);
+    write_file_utf8(path, "staged save");
+    if (!deep) return;
+    memstick_fixture_path(folder, saves, "TEST06002/psp/savedata/movesave");
+    assert(nk_platform_mkdir_p(folder));
+    memstick_fixture_path(path, folder, file);
+    memstick_write_aged_file(path, "kept save!!", 1000000000u);
+}
+
+/* Whether the first move of memstick_move_write_sources fits this host's path limit, computed
+   here from the documented layout rather than asked of the code under test. A shallow leg is
+   bound by the move's own journal: each record is written through a scratch folder made in
+   place, .nakagawa-migration/psp-savedata/unit-<16 hex> (the saves folder plus 55), as its
+   file `record` (plus 62). A deep leg is bound by its kept copy, Kept copies/TEST06002/PSP/
+   SAVEDATA/movesave/<40 characters> (plus 85); its staged copy and the scratch copy of either
+   are plus 83. *deepest is the deepest file. */
+static bool memstick_move_fits(const NkMemstickPaths *paths, bool deep, size_t *deepest) {
+    const char sep = nk_platform_path_separator();
+    char folder[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], kept[NK_MAX_PATH * 2];
+    char staged[NK_MAX_PATH * 2], scratch[NK_MAX_PATH * 2];
+    int a = snprintf(folder, sizeof(folder), "%s%cpsp-savedata%cunit-0000000000000000",
+                     paths->migration, sep, sep);
+    int b = snprintf(record, sizeof(record), "%s%crecord", folder, sep);
+    int c = snprintf(kept, sizeof(kept), "%s%cTEST06002%cPSP%cSAVEDATA%cmovesave%c%s",
+                     paths->kept_copies, sep, sep, sep, sep, sep, MEMSTICK_MOVE_DEEP_FILE);
+    int d = snprintf(staged, sizeof(staged), "%s%cPSP%cSAVEDATA%cMOVESAVE%c%s", paths->staging,
+                     sep, sep, sep, sep, deep ? MEMSTICK_MOVE_DEEP_FILE : "DATA.BIN");
+    int e = snprintf(scratch, sizeof(scratch), "%s%cunit-0000000000000000%c%s", paths->migration,
+                     sep, sep, deep ? MEMSTICK_MOVE_DEEP_FILE : "DATA.BIN");
+    assert(a > 0 && (size_t)a < sizeof(folder) && b > 0 && (size_t)b < sizeof(record) &&
+           c > 0 && (size_t)c < sizeof(kept) && d > 0 && (size_t)d < sizeof(staged) &&
+           e > 0 && (size_t)e < sizeof(scratch));
+    *deepest = deep ? strlen(kept) : strlen(record);
+    bool fits = strlen(record) < NK_MAX_PATH && strlen(staged) < NK_MAX_PATH &&
+                strlen(scratch) < NK_MAX_PATH &&
+                !nk_platform_path_exceeds_limit(folder, true) &&
+                !nk_platform_path_exceeds_limit(record, false) &&
+                !nk_platform_path_exceeds_limit(staged, false) &&
+                !nk_platform_path_exceeds_limit(scratch, false);
+    if (deep)
+        fits = fits && strlen(kept) < NK_MAX_PATH && !nk_platform_path_exceeds_limit(kept, false);
+    return fits;
+}
+
+/* The first move with the saves folder padded to `length` characters either moves every save,
+   whose deepest files read back, or names the limit, SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG,
+   before it writes anything: no layout record, journal, staged or kept copy. Replaying a group
+   names it the same way. Failing before: a shallow leg wrote the record and part of the journal
+   and stopped with MIGRATION_PLAN_IO; a deep leg finished (READY) with a kept copy past
+   NK_MAX_PATH that no later check could open (Linux), or stopped part-way with a
+   DESTINATION_CONFLICT or IO (Windows without long paths). */
+static void memstick_move_at_length(const char *base, const char *name, size_t length, bool deep,
+                                    bool fits) {
+    const char sep = nk_platform_path_separator();
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, name);
+    size_t used = strlen(saves);
+    if (used + 2u > length) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a "
+               "%lu-character saves folder cannot be built here. Rerun with a shorter TEMP or "
+               "TMPDIR\n", name, (unsigned long)used, (unsigned long)length);
+        return;
+    }
+    /* Pad with folders of at most 50 characters until the saves folder is `length` long. */
+    while (length - used > 61u) {
+        saves[used++] = sep;
+        memset(saves + used, 'p', 50u);
+        used += 50u;
+        saves[used] = '\0';
+    }
+    saves[used++] = sep;
+    memset(saves + used, 'q', length - used);
+    used = length;
+    saves[used] = '\0';
+    assert(strlen(saves) == length);
+    assert(nk_platform_mkdir_p(saves));
+    memstick_move_write_sources(saves, deep);
+
+    NkMemstickPaths paths;
+    NkMemstickSavePlan plan;
+    NkFileLock lock;
+    size_t deepest;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(memstick_move_fits(&paths, deep, &deepest) == fits);
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(plan.unit_count == (deep ? 2u : 1u) && plan.complete_legacy_scope);
+    assert(plan.units[0].decision == NK_MEMSTICK_PLAN_STAGE);
+    if (deep)
+        assert(plan.units[1].decision == NK_MEMSTICK_PLAN_KEEP &&
+               strcmp(plan.units[0].slot, "TEST06001") == 0 &&
+               strcmp(plan.units[1].slot, "TEST06002") == 0);
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+
+    if (!fits) {
+        /* The launch's own route: open the move step-wise, then the one-call form. */
+        for (int step = 0; step < 2; ++step) {
+            snprintf(error, sizeof(error), "unset");
+            NkMemstickSharedResult got = step
+                ? nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error))
+                : nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error));
+            if (got != NK_MEMSTICK_SHARED_REFUSED ||
+                strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") != 0)
+                fprintf(stderr, "first move with a %lu-character saves folder (%lu-character "
+                        "deepest path): result %d, \"%s\", expected REFUSED, SAVES_NOT_MOVED: "
+                        "MIGRATION_PATH_TOO_LONG\n", (unsigned long)length,
+                        (unsigned long)deepest, (int)got, error);
+            assert(got == NK_MEMSTICK_SHARED_REFUSED);
+            assert(strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") == 0);
+            assert(nk_platform_path_missing(paths.record) &&
+                   nk_platform_path_missing(paths.record_temp) &&
+                   nk_platform_path_missing(paths.migration) &&
+                   nk_platform_path_missing(paths.staging) &&
+                   nk_platform_path_missing(paths.kept_copies) &&
+                   nk_platform_path_missing(paths.stick));
+        }
+        /* Under a moving record, begin and the replay of the group name the limit too. */
+        NkMemstickLayout record;
+        assert(nk_memstick_layout_init(&record, NK_MEMSTICK_STATE_MOVING, "test"));
+        assert(nk_memstick_layout_write(saves, &record, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+        nk_memstick_layout_free(&record);
+        assert(nk_memstick_savedata_move_begin(saves, &plan) ==
+               NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(nk_platform_path_missing(paths.migration));
+        if (deep) {
+            assert(nk_memstick_replay_savedata(saves, &plan, 0u) ==
+                   NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+            assert(nk_platform_path_missing(paths.migration) &&
+                   nk_platform_path_missing(paths.staging) &&
+                   nk_platform_path_missing(paths.kept_copies));
+        }
+    } else {
+        snprintf(error, sizeof(error), "unset");
+        NkMemstickSharedResult got = nk_memstick_prepare_shared(saves, &plan, "test", error,
+                                                                sizeof(error));
+        if (got != NK_MEMSTICK_SHARED_READY)
+            fprintf(stderr, "first move with a %lu-character saves folder: result %d, \"%s\", "
+                    "expected READY\n", (unsigned long)length, (int)got, error);
+        assert(got == NK_MEMSTICK_SHARED_READY);
+        /* The deepest files read back: the limit is the host's, not one of ours. */
+        memstick_fixture_path(path, paths.stick, deep ? "PSP/SAVEDATA/MOVESAVE/" MEMSTICK_MOVE_DEEP_FILE
+                                                      : "PSP/SAVEDATA/MOVESAVE/DATA.BIN");
+        assert_file_text(path, "staged save");
+        if (deep) {
+            memstick_fixture_path(path, paths.kept_copies,
+                                  "TEST06002/PSP/SAVEDATA/movesave/" MEMSTICK_MOVE_DEEP_FILE);
+            assert(strlen(path) == deepest);
+            assert_file_text(path, "kept save!!");
+        }
+    }
+    memstick_fixture_path(path, saves, deep ? "TEST06001/PSP/SAVEDATA/MOVESAVE/"
+                                              MEMSTICK_MOVE_DEEP_FILE
+                                            : "TEST06001/PSP/SAVEDATA/MOVESAVE/DATA.BIN");
+    assert_file_text(path, "staged save");
+    if (deep) {
+        memstick_fixture_path(path, saves,
+                              "TEST06002/psp/savedata/movesave/" MEMSTICK_MOVE_DEEP_FILE);
+        assert_file_text(path, "kept save!!");
+    }
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+}
+
+static void test_memstick_first_move_names_a_too_long_path(const char *base) {
+    puts("[LAUNCH_TEST] First move names a journal or copy past the path limit before writing");
+    char probe[301];
+    memset(probe, 'a', 300u);
+    probe[300] = '\0';
+    if (nk_platform_path_exceeds_limit(probe, false)) {
+        /* Windows without long paths: a folder made in place holds at most 247 characters
+           (the journal's scratch folder is plus 55), a file at most 259 (a deep kept copy is
+           plus 85). */
+        memstick_move_at_length(base, "ms-move-fit", 192u, false, true);
+        memstick_move_at_length(base, "ms-move-over", 193u, false, false);
+        memstick_move_at_length(base, "ms-move-deep-fit", 174u, true, true);
+        memstick_move_at_length(base, "ms-move-deep-over", 175u, true, false);
+    } else {
+        /* Every path here is held to NK_MAX_PATH, 511 characters. */
+        memstick_move_at_length(base, "ms-move-fit", NK_MAX_PATH - 63u, false, true);
+        memstick_move_at_length(base, "ms-move-over", NK_MAX_PATH - 62u, false, false);
+        memstick_move_at_length(base, "ms-move-deep-fit", NK_MAX_PATH - 86u, true, true);
+        memstick_move_at_length(base, "ms-move-deep-over", NK_MAX_PATH - 85u, true, false);
+    }
+}
+
 static void memstick_write_aged_file(const char *path, const char *bytes, uint32_t seconds) {
     write_file_utf8(path, bytes);
 #if defined(_WIN32) || defined(_WIN64)
@@ -3829,6 +4041,28 @@ static void test_memstick_skipped_name_case(const char *base, const MemstickSkip
     const bool wrote_plan = !nk_platform_path_missing(immutable);
     assert(unlink(skipped) == 0);
 
+    /* The move writes each journal record through .nakagawa-migration/psp-savedata/
+       unit-<16 hex>/record, the saves folder plus 62 characters. Past the limit the move
+       names it before writing (#4106), and the rest of this leg cannot run. */
+    size_t record_length = 0u;
+    const bool record_fits = memstick_relative_fits(
+        layout.migration, "psp-savedata/unit-0000000000000000/record", false, &record_length);
+    if (!record_fits ||
+        !memstick_relative_fits(layout.migration, "psp-savedata/unit-0000000000000000", true,
+                                NULL)) {
+        assert(nk_memstick_savedata_move_begin(saves, &initial) ==
+               NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(nk_platform_path_missing(immutable) && nk_platform_path_missing(layout.staging));
+        assert_file_text(data, "synthetic legacy save");
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: its move writes a %lu-character journal record, past this "
+               "host's file-path limit; the move returned PATH_TOO_LONG and wrote nothing "
+               "(#4106). Rerun with a shorter TEMP or TMPDIR to run it\n", fixture->fixture,
+               (unsigned long)record_length);
+        nk_memstick_save_plan_free(&initial);
+        nk_platform_file_lock_release(&lock);
+        return;
+    }
     assert(nk_memstick_savedata_move_begin(saves, &initial) == NK_MEMSTICK_COLLISION_COPIED);
     assert(symlink(target, skipped) == 0);
     bool complete = true;
@@ -3983,6 +4217,34 @@ static void test_memstick_save_planner(const char *base) {
     assert(nk_platform_path_missing(layout->staging));
     assert(nk_platform_path_missing(layout->kept_copies));
     memstick_write_aged_file(path, fixtures[2].bytes, fixtures[2].seconds);
+    /* The deepest copy is a kept alternate, Kept copies/test00003/PSP/SAVEDATA/TEST00001p/
+       DATA.BIN (the saves folder plus 55 characters), deeper than its winner in Memory
+       Stick.moving (plus 53); each goes through a scratch folder made in place,
+       .nakagawa-migration/unit-<16 hex> (plus 42). Past the limit the replay names it before
+       writing (#4106), and the rest of this leg cannot run. */
+    size_t kept_length = 0u;
+    const bool kept_fits = memstick_relative_fits(
+        layout->kept_copies, "test00003/PSP/SAVEDATA/TEST00001p/DATA.BIN", false, &kept_length);
+    if (!kept_fits ||
+        !memstick_relative_fits(layout->migration, "unit-0000000000000000", true, NULL)) {
+        assert(nk_memstick_replay_savedata(roots[0], plan, 5u) ==
+               NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(nk_platform_path_missing(layout->staging) &&
+               nk_platform_path_missing(layout->kept_copies));
+        for (size_t i = 0; i < fixture_count; ++i) {
+            memstick_fixture_path(parent, roots[0], fixtures[i].folder);
+            memstick_fixture_path(path, parent, "DATA.BIN");
+            assert_file_text(path, fixtures[i].bytes);
+        }
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP planner-forward: its replay keeps a %lu-character copy, past "
+               "this host's file-path limit; the replay returned PATH_TOO_LONG and wrote nothing "
+               "(#4106). Rerun with a shorter TEMP or TMPDIR to run it\n",
+               (unsigned long)kept_length);
+        nk_platform_file_lock_release(&lock);
+        for (size_t i = 0; i < 2u; ++i) nk_memstick_save_plan_free(&plans[i]);
+        return;
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         assert(nk_memstick_replay_savedata(roots[0], plan, 2u) == NK_MEMSTICK_COLLISION_COPIED);
         assert(nk_memstick_replay_savedata(roots[0], plan, 5u) == NK_MEMSTICK_COLLISION_COPIED);
@@ -7168,6 +7430,7 @@ int main(int argc, char **argv) {
     test_memstick_layout(base, sep);
     test_memstick_save_collision(base);
     test_memstick_save_collision_names_a_too_long_path(base);
+    test_memstick_first_move_names_a_too_long_path(base);
 #if !defined(_WIN32) && !defined(_WIN64)
     test_memstick_skipped_slot(base);
 #endif
@@ -8175,9 +8438,9 @@ int main(int argc, char **argv) {
                    "of #2426 (N2/m1) were NOT_RUN because this host cannot make a folder link\n",
                    s_link_legs_not_run);
         if (s_path_limit_legs_not_run > 0)
-            printf("SKIP launch_resolution_test (exit 77): %d Memory Stick Bring In leg(s) were "
-                   "NOT_RUN because their paths pass this host's file-path limit; each is named "
-                   "above (#3854)\n", s_path_limit_legs_not_run);
+            printf("SKIP launch_resolution_test (exit 77): %d Memory Stick path-limit leg(s) "
+                   "were NOT_RUN because their paths pass this host's file-path limit; each is "
+                   "named above (#3854)\n", s_path_limit_legs_not_run);
         printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }
