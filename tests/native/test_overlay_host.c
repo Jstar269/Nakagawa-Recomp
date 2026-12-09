@@ -478,6 +478,36 @@ static void test_release_build_skips_the_working_folder(void) {
     nk_overlay_host_destroy(host);
 }
 
+/* #4027: the pause pages and an Ace run's UI read one font set per process. A host and an
+   NkOverlayFonts for the same folder share one set, which outlives either and goes with the
+   last; another folder's fonts are a set of their own. Failing-before: each read its own set
+   (two sets open, the whole set in memory twice). */
+static void test_one_font_set_per_process(const char *root) {
+    char error[256];
+    NkOverlayHost *host;
+    NkOverlayFonts *fonts;
+    NkOverlayFonts *other;
+    const NkUiTextBackend *text;
+    unsigned before = nk_overlay_font_sets_open();
+    host = nk_overlay_host_create(root, error, sizeof(error));
+    fonts = nk_overlay_fonts_create(root, error, sizeof(error));
+    CHECK(host != NULL && fonts != NULL, "one set: the host and the Ace UI's fonts open");
+    CHECK(nk_overlay_font_sets_open() == before + 1u, "one set: the two share one font set");
+    nk_overlay_host_destroy(host);
+    CHECK(nk_overlay_font_sets_open() == before + 1u, "one set: the set outlives the host");
+    text = nk_overlay_fonts_text(fonts);
+    CHECK(text != NULL && text->measure != NULL &&
+              text->measure(text->user, NK_UI_FONT_BODY, 16, "Resume", 6).width > 0.0f,
+          "one set: the Ace UI's fonts still measure after the host is gone");
+    /* "" is the runtime's own folder: not the folder above, so not its set. */
+    other = nk_overlay_fonts_create("", error, sizeof(error));
+    CHECK(other != NULL, "one set: fonts for the runtime's own folder open");
+    CHECK(nk_overlay_font_sets_open() == before + 2u, "one set: another folder gets its own set");
+    nk_overlay_fonts_destroy(other);
+    nk_overlay_fonts_destroy(fonts);
+    CHECK(nk_overlay_font_sets_open() == before, "one set: the last user frees the set");
+}
+
 int main(int argc, char **argv) {
     char error[256];
     const char *root = argc > 1 ? argv[1] : ".";
@@ -502,6 +532,7 @@ int main(int argc, char **argv) {
     test_fonts_from_a_utf8_folder(root);
     test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_BODY);
     test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_CJK);
+    test_one_font_set_per_process(root);
     g_host = nk_overlay_host_create(root, error, sizeof(error));
     if (g_host == NULL) {
         fprintf(stderr, "FAIL: create the host from %s: %s\n", root, error);

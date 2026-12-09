@@ -381,7 +381,15 @@ def _cmd_vram_sidecar(sidecar_path: Path, output_dir: Path) -> None:
 
 
 class PackageBuildError(ValueError):
-    """A named, fail-closed package build refusal."""
+    """A named, fail-closed package build refusal.
+
+    ``status`` is the exit status the command keeps for the refusal: 1 for the
+    CLI's own refusals, and the planner's status when the planner refused first.
+    """
+
+    def __init__(self, message: str, *, status: int = 1):
+        super().__init__(message)
+        self.status = status
 
 
 class ExperimentalProfileBuildError(PackageBuildError):
@@ -4229,7 +4237,7 @@ def _package_compile(st):
             )
             reporter.report("compile", "FAIL", boundary_err)
             reporter.close()
-            raise PackageBuildError(boundary_err)
+            raise PackageBuildError(boundary_err, status=completed.returncode)
         if "PACKAGE_UNSUPPORTED_PATH" in completed.stderr or "PACKAGE_UNSUPPORTED_PATH" in completed.stdout:
             output = completed.stderr + completed.stdout
             path_err = None
@@ -4244,7 +4252,7 @@ def _package_compile(st):
                 )
             reporter.report("compile", "FAIL", path_err)
             reporter.close()
-            raise PackageBuildError(path_err)
+            raise PackageBuildError(path_err, status=completed.returncode)
         reporter.report(
             "compile", "FAIL",
             _package_build_failure_message(
@@ -4690,7 +4698,7 @@ def _build_package(args: argparse.Namespace, stage_observer,
             stderr_message = str(exc)
         reporter.close()
         sys.stderr.write(f"Package build refused: {stderr_message}\n")
-        return 1
+        return exc.status if isinstance(exc, PackageBuildError) else 1
 
 
 def _run_package_stages(st: Any) -> int:

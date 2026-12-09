@@ -49,8 +49,11 @@ typedef enum {
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
-   "v" NK_PLAYER_VERSION " (MM-DD-YYYY)"; nothing else (tags, releases, the
-   tools' package version) reads it. */
+   "v" NK_PLAYER_VERSION " (MM-DD-YYYY)". tools/make_app_icon.py reads it for
+   the Windows executables, and android/app/build.gradle.kts for the APK's
+   versionName and versionCode: keep it one string literal on this line, of
+   the form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N, or both refuse it. Tags, releases
+   and the tools' package version do not read it. */
 #define NK_PLAYER_VERSION "0.0.4"
 
 typedef enum {

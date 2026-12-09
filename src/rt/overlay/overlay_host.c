@@ -188,6 +188,49 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     return ttf;
 }
 
+/* One font set per process (#4027). The pause pages (nk_overlay_host_create) and an Ace run's UI
+   (nk_overlay_fonts_create) each used to read the whole set; now the second user of a folder's
+   fonts shares the first's, and the set is freed when its last user lets go. Both users run on
+   the thread that presents frames, and an NkUiTtf keeps no state between calls that one could
+   see of the other's, so the share needs no lock. A different folder gets a set of its own. */
+static NkUiTtf *s_shared_ttf;
+static unsigned s_shared_users;
+static char s_shared_root[OVERLAY_PATH_MAX];
+static unsigned s_sets_open;
+
+static NkUiTtf *acquire_fonts(const char *ui_root, char *error, size_t error_size) {
+    const char *root = ui_root != NULL ? ui_root : "";
+    NkUiTtf *ttf;
+    if (s_shared_ttf != NULL && strcmp(s_shared_root, root) == 0) {
+        ++s_shared_users;
+        return s_shared_ttf;
+    }
+    ttf = open_fonts(ui_root, error, error_size);
+    if (ttf == NULL) return NULL;
+    ++s_sets_open;
+    if (s_shared_ttf == NULL && strlen(root) < sizeof(s_shared_root)) {
+        snprintf(s_shared_root, sizeof(s_shared_root), "%s", root);
+        s_shared_ttf = ttf;
+        s_shared_users = 1u;
+    }
+    return ttf;
+}
+
+static void release_fonts(NkUiTtf *ttf) {
+    if (ttf == NULL) return;
+    if (ttf == s_shared_ttf) {
+        if (--s_shared_users > 0u) return;
+        s_shared_ttf = NULL;
+        s_shared_root[0] = '\0';
+    }
+    --s_sets_open;
+    nk_ui_ttf_destroy(ttf);
+}
+
+unsigned nk_overlay_font_sets_open(void) {
+    return s_sets_open;
+}
+
 struct NkOverlayFonts {
     NkUiTtf *ttf;
     NkUiTextBackend text;
@@ -199,7 +242,7 @@ NkOverlayFonts *nk_overlay_fonts_create(const char *ui_root, char *error, size_t
         host_error(error, error_size, "out of memory");
         return NULL;
     }
-    fonts->ttf = open_fonts(ui_root, error, error_size);
+    fonts->ttf = acquire_fonts(ui_root, error, error_size);
     if (fonts->ttf == NULL) {
         free(fonts);
         return NULL;
@@ -215,7 +258,7 @@ const NkUiTextBackend *nk_overlay_fonts_text(const NkOverlayFonts *fonts) {
 
 void nk_overlay_fonts_destroy(NkOverlayFonts *fonts) {
     if (fonts == NULL) return;
-    nk_ui_ttf_destroy(fonts->ttf);
+    release_fonts(fonts->ttf);
     free(fonts);
 }
 
@@ -231,7 +274,7 @@ NkOverlayHost *nk_overlay_host_create(const char *ui_root, char *error, size_t e
         host_error(error, error_size, "out of memory");
         return NULL;
     }
-    host->ttf = open_fonts(ui_root, error, error_size);
+    host->ttf = acquire_fonts(ui_root, error, error_size);
     if (host->ttf == NULL) {
         nk_overlay_host_destroy(host);
         return NULL;
@@ -260,7 +303,7 @@ void nk_overlay_host_destroy(NkOverlayHost *host) {
     nk_ui_sdlr_destroy(host->backend);
     nk_ui_destroy(host->ui);
     nk_ui_prompt_images_free(&host->prompt_images);
-    nk_ui_ttf_destroy(host->ttf);
+    release_fonts(host->ttf);
     free(host);
 }
 

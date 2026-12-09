@@ -2381,6 +2381,86 @@ static void write_file_utf8(const char *path, const char *data) {
 }
 
 
+/* #4012: the project font folder a launch names as SR_FONTDIR (step 5 of
+ * nk_launch_prepare_session) and the player's font status reads. A package launch's asset root
+ * is the per-user data folder, which holds no font folder on Android; the APK's project fonts
+ * are unpacked to the app's bundled-files folder instead, <files>/font. The asset root's own
+ * folder stays first, and a root without one is never named. */
+static void test_project_font_root(const char *base, char sep) {
+    printf("[LAUNCH_TEST] Subtest: project font root (asset root, then the bundled files)\n");
+    char asset[700];
+    char bundled[700];
+    char asset_font[760];
+    char bundled_font[760];
+    char out[700];
+    snprintf(asset, sizeof(asset), "%s%cfont_root_asset", base, sep);
+    snprintf(bundled, sizeof(bundled), "%s%cfont_root_bundled", base, sep);
+    snprintf(asset_font, sizeof(asset_font), "%s%c%s", asset, sep, NK_FONT_PROJECT_SUBDIR);
+    snprintf(bundled_font, sizeof(bundled_font), "%s%c%s", bundled, sep, NK_FONT_PROJECT_SUBDIR);
+    assert(nk_platform_mkdir_p(asset));
+    assert(nk_platform_mkdir_p(bundled));
+
+    /* Neither root holds a font folder: nothing is named. */
+    strcpy(out, "stale");
+    assert(!nk_launch_project_font_root(asset, bundled, out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    /* Android: only the bundled files hold the fonts (the per-user data folder has none). */
+    assert(nk_platform_mkdir_p(bundled_font));
+    assert(nk_launch_project_font_root(asset, bundled, out, sizeof(out)));
+    assert(strcmp(out, bundled) == 0);
+    /* No bundled-files folder (the desktop): nothing beyond the asset root is read. */
+    assert(!nk_launch_project_font_root(asset, NULL, out, sizeof(out)));
+    assert(!nk_launch_project_font_root(asset, "", out, sizeof(out)));
+    assert(nk_launch_project_font_root(NULL, bundled, out, sizeof(out)));
+    assert(strcmp(out, bundled) == 0);
+
+    /* The asset root's own font folder comes first. */
+    assert(nk_platform_mkdir_p(asset_font));
+    assert(nk_launch_project_font_root(asset, bundled, out, sizeof(out)));
+    assert(strcmp(out, asset) == 0);
+    /* A root that does not fit is not cut short into another folder's name. */
+    assert(!nk_launch_project_font_root(asset, bundled, out, 4));
+    assert(out[0] == '\0');
+
+    /* A font *file* is not a font folder. */
+    remove_dir_utf8(asset_font);
+    write_file_utf8(asset_font, "not a folder");
+    assert(nk_launch_project_font_root(asset, bundled, out, sizeof(out)));
+    assert(strcmp(out, bundled) == 0);
+    assert(nk_remove_utf8(asset_font) == 0);
+
+#if !defined(__ANDROID__)
+    /* The desktop has no bundled-files folder, whatever the environment says. */
+    {
+        bool was_set = false;
+        char *saved = capture_environment_value("NK_ANDROID_APP_DIR", &was_set);
+        set_environment_value("NK_ANDROID_APP_DIR", bundled);
+        assert(!nk_platform_get_bundled_files_dir(out, sizeof(out)));
+        assert(out[0] == '\0');
+        restore_environment_value("NK_ANDROID_APP_DIR", saved, was_set);
+        free(saved);
+    }
+#else
+    /* Android: the activity's NK_ANDROID_APP_DIR, where the APK's "app" tree is unpacked. */
+    {
+        bool was_set = false;
+        char *saved = capture_environment_value("NK_ANDROID_APP_DIR", &was_set);
+        set_environment_value("NK_ANDROID_APP_DIR", bundled);
+        assert(nk_platform_get_bundled_files_dir(out, sizeof(out)));
+        assert(strcmp(out, bundled) == 0);
+        set_environment_value("NK_ANDROID_APP_DIR", "");
+        assert(!nk_platform_get_bundled_files_dir(out, sizeof(out)));
+        restore_environment_value("NK_ANDROID_APP_DIR", saved, was_set);
+        free(saved);
+    }
+#endif
+
+    remove_dir_utf8(bundled_font);
+    remove_dir_utf8(bundled);
+    remove_dir_utf8(asset);
+}
+
 static void test_launch_stop_functionality(const char *test_executable, const char *base, char sep) {
     printf("[LAUNCH_TEST] Subtest 21: nk_launch_stop state changes and process termination\n");
     fflush(stdout);
@@ -6879,6 +6959,7 @@ int main(int argc, char **argv) {
     snprintf(base, sizeof(base), "%s%claunch_resolution_tests", cache_dir, sep);
     assert(nk_platform_mkdir_p(base));
     test_homebrew_folder_named_as_picked(base);
+    test_project_font_root(base, sep);
     test_memstick_layout(base, sep);
     test_memstick_save_collision(base);
 #if !defined(_WIN32) && !defined(_WIN64)

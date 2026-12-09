@@ -10802,5 +10802,85 @@ class TestFormatVersion2(unittest.TestCase):
                         call(pkg)
 
 
+class TestPackageRefusalStatus(unittest.TestCase):
+    """The planner's status-2 refusals reach the caller instead of a generic 1."""
+
+    def setUp(self) -> None:
+        import nk_cli
+
+        self.nk_cli = nk_cli
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _refusal(self, output: str) -> Any:
+        """Run the package compile step with a planner that refused at status 2."""
+        from types import SimpleNamespace
+
+        st = SimpleNamespace(
+            aot_stage_dir=None,
+            args=SimpleNamespace(no_shared_libraries=True, target="windows"),
+            build_environment={},
+            command=["planner"],
+            log_command=lambda _command: None,
+            reporter=self.nk_cli._BuildProgressReporter(None),
+            reuse_source=None,
+            reuse_cache_stage=False,
+            stage_observer=None,
+            user_root=Path(self._tmp.name),
+        )
+        completed = subprocess.CompletedProcess(["planner"], 2, stdout=output, stderr="")
+        with mock.patch.object(self.nk_cli.subprocess, "run", return_value=completed):
+            with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+                self.nk_cli._package_compile(st)
+        return caught.exception
+
+    def test_a_refused_path_keeps_the_planners_status(self) -> None:
+        exc = self._refusal("PACKAGE_UNSUPPORTED_PATH: C:/a b\n")
+        self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_a_missing_private_backend_keeps_the_planners_status(self) -> None:
+        exc = self._refusal("PUBLIC_SAFE=0 requires the private PGF and PGD backends\n")
+        self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_the_build_wrapper_returns_the_refusal_status(self) -> None:
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(
+            disc_id="ULUS99999",
+            register_local_compatibility_record=False,
+            user_data_root=Path(self._tmp.name),
+            target="windows",
+            aot_stage_dir=None,
+        )
+
+        for refusal, expected in (
+            (self.nk_cli.PackageBuildError("refused", status=2), 2),
+            (self.nk_cli.PackageBuildError("refused"), 1),
+        ):
+            with self.subTest(expected=expected):
+                reporter = self.nk_cli._BuildProgressReporter(None)
+                with mock.patch.object(self.nk_cli, "_run_package_stages", side_effect=refusal):
+                    self.assertEqual(self.nk_cli._build_package(args, None, reporter), expected)
+
+    def test_the_command_entry_point_returns_the_refusal_status(self) -> None:
+        """The status survives the CLI wrapper, not only _build_package."""
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(
+            disc_id="ULUS99999",
+            user_data_root=Path(self._tmp.name),
+            target="windows",
+            aot_stage_dir=None,
+            build_speed=None,
+            progress_json=None,
+            log_file=None,
+            register_local_compatibility_record=False,
+        )
+        with mock.patch.object(
+                self.nk_cli, "_run_package_stages",
+                side_effect=self.nk_cli.PackageBuildError("refused", status=2)):
+            self.assertEqual(self.nk_cli.cmd_build_package(args), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

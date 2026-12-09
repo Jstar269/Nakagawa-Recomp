@@ -1530,6 +1530,15 @@ uint32_t sr_register_count(void);  /* number of sr_register() calls performed so
  * in src/rt/stale_code.h (SR_STALE_DETECT, checked at cache-invalidate time,
  * never on this path), so enabling detection cannot slow dispatch itself. */
 RecompFn sr_lookup(uint32_t addr);
+/* The generation of the tables sr_lookup reads (#3986). Every change that can take away or
+ * replace a body it found calls sr_code_tables_changed, which advances it, so a body cached
+ * under an older generation is never returned again: a registration (sr_register, which may
+ * replace a body), a span reset (sr_exec_span_reset), and a runtime-placed module bound,
+ * unbound or reset (its binding takes its range from every static body). Registering a span
+ * only adds ownership, and sr_lookup caches only bodies it found, so it advances nothing.
+ * Defined in guest_interp.c. */
+extern atomic_int_least32_t sr_code_generation;
+void sr_code_tables_changed(void);
 
 /* Guest function names from tools/codegen.py --symbol-map (names and addresses only). The
  * generated sr_register_all() hands over one table sorted by address; size 0 means only the
@@ -3285,6 +3294,9 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
  * arena's free-range table is sized from it. */
 #define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
+/* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
+int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
+                                            uint32_t *base_out);
 void     sched_partition_release_high(uint32_t base, uint32_t size);
 /* Whether an address inside the thread-stack arena is free there; *end_out bounds the answer. */
 int      sched_stack_arena_free_at(uint32_t addr, uint32_t *end_out);

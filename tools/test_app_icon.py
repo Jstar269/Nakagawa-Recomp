@@ -337,6 +337,38 @@ class VersionInfoScriptTests(unittest.TestCase):
         manifest = json.loads((ROOT / "assets" / "release_manifest.json").read_text("utf-8"))
         self.assertEqual(manifest["version"], version, "the release manifest and the player disagree")
 
+    def test_the_version_is_read_only_from_one_plain_literal(self) -> None:
+        """C joins adjacent literals: `"0.1.0" "-dev"` is the player's 0.1.0-dev, and reading the
+        first literal labelled that build 0.1.0 (review of #4019). Expectations written by hand."""
+        taken = {
+            '#define NK_PLAYER_VERSION "0.1.0"\n': "0.1.0",
+            '#define NK_PLAYER_VERSION "0.1.0-dev" /* the next release */\r\n': "0.1.0-dev",
+            '/* a */\n#define NK_PLAYER_VERSION\t"0.1.0-rc.2"  // a candidate\n': "0.1.0-rc.2",
+        }
+        refused = [
+            '#define NK_PLAYER_VERSION "0.1.0" "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" NK_SUFFIX\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" \\\n    "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* to be\n   continued */\n',
+            '#define NK_PLAYER_VERSION "0.1\\x2e0"\n',
+            '#define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#define NK_PLAYER_VERSION "0.1.0-beta.1"\n',
+            '#define NK_PLAYER_VERSION_MAJOR 0\n',
+            "",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / "player_ui_nk.h"
+            for text, version in taken.items():
+                with self.subTest(header=text):
+                    header.write_bytes(text.encode("utf-8"))
+                    self.assertEqual(make_app_icon.read_version(header), version)
+            for text in refused:
+                with self.subTest(header=text):
+                    header.write_bytes(text.encode("utf-8"))
+                    with self.assertRaises(make_app_icon.ResourceError):
+                        make_app_icon.read_version(header)
+
     def test_numeric_version_has_four_fields(self) -> None:
         self.assertEqual(make_app_icon.numeric_version("0.0.2-dev"), (0, 0, 2, 0))
         self.assertEqual(make_app_icon.numeric_version("1.20.300"), (1, 20, 300, 0))

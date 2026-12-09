@@ -12646,6 +12646,68 @@ static void test_play_mode_settings_mapping(void) {
     free(back);
 }
 
+/* Section 10.9: legacy migration applies only to a file with no "enhanced" member.
+ *
+ * Before: a present but non-object "enhanced" took the legacy branch, so a file that
+ * also listed "enhancement_60hz_discs" silently gained a saved Ace timing request for
+ * that disc. A malformed value must keep the fresh library defaults and still honour
+ * valid "title_play" entries; a missing member still migrates, and a valid object still
+ * takes the modern path.
+ */
+static void test_play_mode_settings_malformed_enhanced(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800];
+    char json[512];
+    PlayerPlayResolved r;
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_malformed_enhanced_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+
+    static const char *const malformed[] = {"null", "[]", "5", "true", "\"authentic\""};
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+        snprintf(json, sizeof(json),
+                 "{\"schema_version\": 2, \"enhanced\": %s,"
+                 " \"enhancement_60hz_discs\": [\"TEST91001\"],"
+                 " \"title_play\": {\"TEST91002\": {\"mode\": \"enhanced\"}}}",
+                 malformed[i]);
+        write_text_file(path, json);
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
+        assert(player_settings_title_play(&app->settings, "TEST91001") == NULL);
+        player_play_resolve(&app->settings, "TEST91001", &r);
+        assert(r.chosen == PLAYER_PLAY_LIBRARY && !r.on && !r.logic_60);
+        assert(app->settings.title_play_count == 1);
+        player_play_resolve(&app->settings, "TEST91002", &r);
+        assert(r.chosen == PLAYER_PLAY_ENHANCED && r.on);
+    }
+
+    /* Control: without "enhanced" the legacy disc still gains its saved Ace request. */
+    write_text_file(path,
+        "{\"schema_version\": 2, \"enhancement_60hz_discs\": [\"TEST91001\"]}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    player_play_resolve(&app->settings, "TEST91001", &r);
+    assert(r.chosen == PLAYER_PLAY_ACE && r.on && r.logic_60);
+
+    /* Control: a valid object takes the modern path and suppresses the legacy import. */
+    write_text_file(path,
+        "{\"schema_version\": 2, \"enhanced\": {\"default\": \"authentic\"},"
+        " \"enhancement_60hz_discs\": [\"TEST91001\"]}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.title_play_count == 0);
+    player_play_resolve(&app->settings, "TEST91001", &r);
+    assert(r.chosen == PLAYER_PLAY_LIBRARY && !r.on && !r.logic_60);
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(app);
+}
+
 /* Clean pitched sound (contract 11.3.1, 11.2 item 2) at both levels: a library "sas" and a
  * title's own "sas" are read, the title's wins either way, and both survive a save and a
  * load; a file from before the play modes leaves it off. */
@@ -20376,6 +20438,7 @@ int main(int argc, char **argv) {
     test_package_case_sibling_is_outside();
     test_play_mode_settings();
     test_play_mode_settings_mapping();
+    test_play_mode_settings_malformed_enhanced();
     test_title_play_full_table_makes_room();
     test_play_mode_smooth_motion();
     test_play_mode_sas_settings();
