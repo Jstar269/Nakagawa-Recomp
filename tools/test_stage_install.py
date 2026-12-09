@@ -177,7 +177,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(calls, ["bin", "source"])
         self.assertTrue((dest / "bin" / "nakagawa_player.exe").is_file())
         self.assertFalse((dest / "source").exists())
-        self.assertIn(dest / "bin", stage_install.plan_uninstall(dest)["remove"])
+        self.assertIn(dest.resolve() / "bin", stage_install.plan_uninstall(dest)["remove"])
         stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
         self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
 
@@ -1089,7 +1089,7 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertIn("assets/redump/redump-psp.zip", record["runtime_files"])
         self.assertIn(stage_runtime_dlls.LAUNCHER_MUSIC_TRACK.as_posix(), record["runtime_files"])
         # The marker it writes still passes the uninstall checks.
-        self.assertIn(dest / "bin", stage_install.plan_uninstall(dest)["remove"])
+        self.assertIn(dest.resolve() / "bin", stage_install.plan_uninstall(dest)["remove"])
 
     def test_desktop_entry_is_a_parsable_ini_with_quoted_exec(self):
         dest = self.root / "Nakagawa Recomp"
@@ -1614,6 +1614,65 @@ def _make_stage(root: Path, *, reverse: bool, mtime: float) -> Path:
     # A stale SHA256SUMS.txt from an earlier step is rewritten, never trusted.
     (stage / "SHA256SUMS.txt").write_text("stale\r\n", encoding="utf-8")
     return stage
+
+
+class DesktopBackendTests(unittest.TestCase):
+    """#4055: a release's libSDL3.so.0 must name every backend library a desktop needs."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bin = Path(tmp.name) / "bin"
+        self.bin.mkdir()
+        self.backends = stage_runtime_dlls.LINUX_DESKTOP_BACKENDS["libSDL3.so.0"]
+
+    def write_sdl3(self, *, without: str | None = None, needed: tuple[str, ...] = ()) -> None:
+        data: bytes = synthetic_elf(soname="libSDL3.so.0", needed=("libc.so.6",) + needed)
+        data += b"".join(name.encode("ascii") + b"\0" for _purpose, name in self.backends
+                         if name != without and name not in needed)
+        (self.bin / "libSDL3.so.0").write_bytes(data)
+
+    def test_a_library_that_names_every_backend_passes(self) -> None:
+        self.write_sdl3()
+        self.assertEqual(stage_runtime_dlls.verify_desktop_backends(self.bin), ["libSDL3.so.0"])
+        self.assertEqual(stage_runtime_dlls.main(["--target", str(self.bin), "--verify-desktop-backends"]), 0)
+
+    def test_a_backend_linked_directly_counts(self) -> None:
+        self.write_sdl3(needed=("libX11.so.6",))
+        self.assertEqual(stage_runtime_dlls.verify_desktop_backends(self.bin), ["libSDL3.so.0"])
+
+    def test_each_missing_backend_is_refused_by_name(self) -> None:
+        for purpose, name in self.backends:
+            with self.subTest(backend=name):
+                self.write_sdl3(without=name)
+                with self.assertRaises(stage_runtime_dlls.StageError) as raised:
+                    stage_runtime_dlls.verify_desktop_backends(self.bin)
+                message = str(raised.exception)
+                self.assertTrue(message.startswith("RUNTIME_LIBRARY_BACKEND_MISSING: "), message)
+                self.assertIn(f"{purpose} ({name})", message)
+                for _other_purpose, other in self.backends:
+                    if other != name:
+                        self.assertNotIn(f"({other})", message)
+
+    def test_a_longer_name_is_not_the_backend(self) -> None:
+        """``libX11.so.6`` inside ``libX11.so.60`` or ``mylibX11.so.6`` is another library."""
+        self.write_sdl3(without="libX11.so.6")
+        library = self.bin / "libSDL3.so.0"
+        library.write_bytes(library.read_bytes() + b"libX11.so.60\0mylibX11.so.6\0")
+        with self.assertRaisesRegex(stage_runtime_dlls.StageError, "RUNTIME_LIBRARY_BACKEND_MISSING.*libX11"):
+            stage_runtime_dlls.verify_desktop_backends(self.bin)
+
+    def test_the_command_fails_by_name_and_a_missing_library_is_refused(self) -> None:
+        self.write_sdl3(without="libpulse.so.0")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = stage_runtime_dlls.main(["--target", str(self.bin), "--verify-desktop-backends"])
+        self.assertEqual(status, 1)
+        self.assertIn("RUNTIME_LIBRARY_BACKEND_MISSING", stderr.getvalue())
+        self.assertIn("PulseAudio audio (libpulse.so.0)", stderr.getvalue())
+        (self.bin / "libSDL3.so.0").unlink()
+        with self.assertRaisesRegex(stage_runtime_dlls.StageError, "RUNTIME_FILE_MISSING: libSDL3.so.0"):
+            stage_runtime_dlls.verify_desktop_backends(self.bin)
 
 
 class PortableZipTests(unittest.TestCase):
@@ -2535,8 +2594,8 @@ class UninstallTests(unittest.TestCase):
     def test_dry_run_lists_and_removes_nothing(self):
         summary = stage_install.uninstall(self.dest, dry_run=True)
         self.assertTrue(summary["dry_run"])
-        self.assertIn(str(self.dest / "bin"), summary["removed"])
-        self.assertIn(str(self.dest / "source"), summary["removed"])
+        self.assertIn(str((self.dest / "bin").resolve()), summary["removed"])
+        self.assertIn(str((self.dest / "source").resolve()), summary["removed"])
         self.assertTrue((self.dest / "bin" / "SDL3.dll").is_file())
         self.assertTrue(self.lnk.is_file())
         self.assertTrue((self.dest / stage_install.MARKER).is_file())
@@ -2615,10 +2674,10 @@ class UninstallTests(unittest.TestCase):
                 self.assertFalse((folder / "installed.dll").exists())
                 marker = folder / marker_name
                 data = folder / "Data"
-                self.assertIn(str(marker), summary["kept"])
+                self.assertIn(str(marker.resolve()), summary["kept"])
                 self.assertEqual(marker.read_bytes(), b"marker")
                 if os.name == "nt":
-                    self.assertIn(str(data), summary["kept"])
+                    self.assertIn(str(data.resolve()), summary["kept"])
                     self.assertEqual((data / "save.sav").read_bytes(), b"save")
                 else:
                     self.assertFalse(data.exists())
@@ -2738,7 +2797,7 @@ class UninstallTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = stage_install.main(["--uninstall", "--dry-run", "--dest", str(dest)])
         self.assertEqual(code, 0, err.getvalue())
-        self.assertIn(str(dest / "bin"), json.loads(out.getvalue())["removed"])
+        self.assertIn(str((dest / "bin").resolve()), json.loads(out.getvalue())["removed"])
         self.assertTrue((dest / "bin" / "assets" / "redump" / "redump-psp.zip").is_file())
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -2869,7 +2928,7 @@ class UninstallTests(unittest.TestCase):
         with mock.patch.object(stage_install, "_remove_path", spy):
             stage_install.uninstall(self.dest)
         self.assertEqual(order[-1], self.lnk)
-        self.assertEqual(order[0], self.dest / "bin")
+        self.assertEqual(order[0], self.dest.resolve() / "bin")
 
     def test_the_command_line_reports_json_and_flags_misuse(self):
         out = io.StringIO()

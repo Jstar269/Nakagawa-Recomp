@@ -90,8 +90,10 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 ### Type
 
 Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
-back to Geist and then Noto Sans JP. Sizes are logical px; tracking is CSS letter-spacing (it follows every
-character).
+back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
+character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
+the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
 | --- | --- | --- | --- | --- |
@@ -305,6 +307,13 @@ The demos (their art is the project's own drawing), the find box and Reduce moti
 The launcher's loop asks nk_ui how long it may wait for input (`nk_ui_wait_s`, `test_wait_follows_motion`): one
 display frame while something moves, until the waves' next 30 Hz step while they play, else 50 ms. It used to wait
 50 ms whenever nothing scrolled, so the waves stepped at 20 Hz.
+
+Every wake lays the frame out, but the launcher presents it only when something changed (#4027), as the pause menu
+does: when an event reached the loop (input, focus, a window, display or render-device change, a worker's result),
+when the frame's draw list differs from the one the window shows (`nk_ui_draw_list_digest`, with the window's size
+and ground colour), or once a second (`PLAYER_LAUNCHER_HEARTBEAT_MS`). A launcher left alone on a still screen
+presents one frame a second instead of one a wake (`player_launcher_present_due`, `test_player_state.c`;
+`test_idle_launcher_presents_only_its_heartbeat` in `tests/native/test_player_ui.py`).
 
 Moves and colour changes are Clay transitions: a container's `NkUiStyle.transition` names what eases (its colours,
 its box) and `transition_s` over how long, with Clay's ease-out, from its old value to its new one. A container's

@@ -3780,8 +3780,9 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_nostart_code, &nostart_base),
                "runtime placement: a module without a start routine loads");
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
         rt_capture_begin();
-        uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+        uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, RT_STATUS_ADDR);
         out = rt_capture_end();
         /* The start answers with the module's UID, as the PSP does (PSP-HLE-SELFSTOP-001):
          * Persona 3 Portable starts a start-less library and takes an answer of 0 or less as a
@@ -3792,6 +3793,27 @@ static void test_runtime_placed_modules(void) {
                    sr_hle_test_started_export(RT_EXPORT_NID) == nostart_base + RT_QUERY,
                "runtime placement: a start-less module starts by linking its exports, running nothing, "
                "and the start answers with its UID");
+        /* The start writes status 0 (PSP-HLE-MODULE-NOSTART-001 nostart-start, PSP-3000 6.61).
+         * MUTANT: leave the status word unwritten -- the preset 0xFFFFFFFF stays and this fails. */
+        expect(MEM_R32(RT_STATUS_ADDR) == 0u,
+               "runtime placement: the start of a start-less module writes status 0");
+        /* PSP-HLE-MODULE-NOSTART-001 (PSP-3000 6.61): a second start of a start-less module is
+         * SCE_KERNEL_ERROR_ERROR, and an unload while it is started is NOT_REMOVABLE and leaves
+         * it loaded, its module_stop not run.
+         * MUTANT: answer the second start with ALREADY_STARTED -- the first check fails.
+         * MUTANT: refuse the started unload with ALREADY_LOADED -- the second check fails. */
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, RT_STATUS_ADDR) == 0x80020001u &&
+                   s_rt_start_calls == starts,
+               "runtime placement: a second start of a start-less module is SCE_KERNEL_ERROR_ERROR");
+        /* MUTANT: write status 0 on the refused second start -- the preset changes and this
+         * fails (nostart-start-twice measured no write). */
+        expect(MEM_R32(RT_STATUS_ADDR) == 0xFFFFFFFFu,
+               "runtime placement: a refused second start of a start-less module writes no status");
+        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0x80020138u &&
+                   s_rt_stop_calls == stops &&
+                   sr_module_code_is_bound(&s_rt_nostart_code, NULL),
+               "runtime placement: a started start-less module is not removable and stays loaded");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -67787,8 +67809,9 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     ret = sr_syscall(&cpu, 0x2e0911aau);
-    expect(ret == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: unload still-running module returns SCE_ERROR_MODULE_ALREADY_LOADED");
+    expect(ret == 0x80020138u,
+           "gate on: unload of a started module returns NOT_REMOVABLE (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001's start-less cells; hardware-unmeasured with a module_start)");
 
     /* Stop the module */
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
@@ -67897,8 +67920,9 @@ static void test_real_module_start_lifecycle(void) {
            "gate on: missing module_stop is not reported as executed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_no_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: a module that could not stop cannot be unloaded");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
+           "gate on: a module that could not stop cannot be unloaded (NOT_REMOVABLE, inferred "
+           "from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     /* Clean up */
     hle_test_setenv("SR_REAL_MODULE_START", "0");
@@ -67928,12 +67952,22 @@ static void test_prx_stop_entry_boundaries(void) {
            "no-stop: translated module_start returns success");
     expect(s_synth_start_calls == 1u,
            "no-stop: translated module_start ran");
+    /* PSP-HLE-MODULE-NOSTART-001 measured this stop (0, no status write) for a module with no
+     * module_start either; this module has a module_start, so the answer here is inferred from
+     * that measurement and hardware-unmeasured.
+     * MUTANT: write a status on the no-entry stop -- the preset changes and the third check
+     * fails. */
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0,
-           "no-stop: undeclared module_stop succeeds without a guest call");
+           "no-stop: undeclared module_stop succeeds without a guest call (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
     expect(s_synth_stop_calls == 0u,
            "no-stop: module_stop is not called when no entry was declared");
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xdeadbeefu,
+           "no-stop: a stop with no module_stop entry writes no status");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
     expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
@@ -67957,8 +67991,9 @@ static void test_prx_stop_entry_boundaries(void) {
            "untranslated-stop: untranslated module_stop is not called");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_untranslated_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "untranslated-stop: module remains started after stop refusal");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
+           "untranslated-stop: module remains started after stop refusal (NOT_REMOVABLE, "
+           "inferred from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();

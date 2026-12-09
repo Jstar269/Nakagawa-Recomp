@@ -5245,6 +5245,85 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("assert_device_resets result=PASS actual=1", stdout)
         self.assertNotIn("assert_device_resets result=FAIL", stdout)
 
+    @staticmethod
+    def frames_after(stdout: str, marker: str) -> list[dict[str, str]]:
+        """The frame records printed after the first line that starts with `marker`."""
+        lines = stdout.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith(marker))
+        return parse_frames("\n".join(lines[start + 1:]))
+
+    def test_idle_launcher_presents_only_its_heartbeat(self) -> None:
+        """#4027: a launcher left alone lays its frame out at every wake but presents one
+        only when it differs from what the window shows, and once a heartbeat
+        (PLAYER_LAUNCHER_HEARTBEAT_MS, player_launcher_present_due), so the window never
+        holds a frame older than that. Failing-before: every wake presented, about 20 a
+        second at the 50 ms idle wake."""
+        heartbeat_ms = source_number("src/player/player_state.h",
+                                     r"#define PLAYER_LAUNCHER_HEARTBEAT_MS (\d+)u",
+                                     "the launcher's heartbeat")
+        run = self.run_player("ready", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500", "WAIT_MS=4000"))
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        idle = self.frames_after(stdout, "[PLAYER_UI_TEST] wait_ms=4000 started")
+        presented = [frame for frame in idle if frame["presented"] == "1"]
+        # The library's package check runs again now and then on a worker; its result is an
+        # event, which presents (test_every_event_presents_its_frame).
+        lines = stdout.splitlines()
+        start = lines.index("[PLAYER_UI_TEST] wait_ms=4000 started")
+        checks = sum(line.startswith("[PLAYER_UI_TEST] package_check ") for line in lines[start:])
+        # Most wakes were laid out and not presented. The floor follows the presents, not the
+        # wake rate, so a loaded host that wakes less often still passes; failing-before, every
+        # wake presented and the two counts were equal.
+        self.assertGreaterEqual(len(idle), 2 * len(presented), stdout)
+        self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1 + checks, stdout)
+        self.assertGreaterEqual(len(presented), 4000 // heartbeat_ms - 1, stdout)
+        # Nothing changed, so every frame shows the same picture, drawn or not.
+        self.assertEqual(len({frame["pixels"] for frame in idle}), 1, stdout)
+
+    def test_every_event_presents_its_frame(self) -> None:
+        """#4027: input, focus, a window shown again or moved to another display's scale,
+        and a render device reset each present the frame of the pass they arrive in, even
+        when the frame's draw list is unchanged (the window may have lost what it showed).
+        Each is the script step that frame reports (script_step counts from 1)."""
+        steps = ("WAIT_LAID_OUT=5000", "WAIT_MS=1500",
+                 "FOCUS_LOST", "WAIT_MS=1300", "FOCUS_GAINED", "WAIT_MS=1300",
+                 "WINDOW_EXPOSED", "WAIT_MS=1300", "DISPLAY_SCALE_CHANGED", "WAIT_MS=1300",
+                 "RENDER_DEVICE_RESET", "WAIT_MS=1300", "MOUSE_MOVE=4,4", "WAIT_MS=1300",
+                 "MOUSE_WHEEL=-1", "WAIT_MS=1300", "KEY_RIGHT", "WAIT_MS=1300")
+        run = self.run_player("ready", steps)
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        for index, step in enumerate(steps, start=1):
+            if step.startswith("WAIT_"):
+                continue
+            first = next(frame for frame in frames if int(frame["script_step"]) == index)
+            self.assertEqual(first["presented"], "1", f"{step}: {first}")
+        # Between the events the launcher was idle: most of its wakes presented nothing.
+        idle = [frame for frame in frames if int(frame["script_step"]) >= 1 and
+                steps[int(frame["script_step"]) - 1] == "WAIT_MS=1300"]
+        self.assertGreater(sum(frame["presented"] == "0" for frame in idle),
+                           len(idle) // 2, stdout)
+
+    def test_a_screen_that_changes_without_an_event_presents(self) -> None:
+        """#4027: a change no SDL event reports (a synthetic build the frame loop polls to
+        its end) still presents the frame that shows it: its draw list differs from the
+        window's. Every frame whose view differs from the frame before was presented."""
+        run = self.run_player("library", ("START_SYNTHETIC_BUILD=2", "WAIT_MS=2200"),
+                              wait_background=True)
+        stdout = str(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        # A view an action changed after the frame was drawn shows from the next frame.
+        changes = [index for index in range(1, len(frames))
+                   if frames[index]["view"] != frames[index - 1]["view"]]
+        self.assertTrue(changes, stdout)
+        for index in changes:
+            shown = frames[index:index + 2]
+            self.assertIn("1", [frame["presented"] for frame in shown],
+                          f"{frames[index]['view']}: {stdout}")
+
     def music_workers(self, stdout: str) -> list[str]:
         return [line for line in stdout.splitlines()
                 if line.startswith("[PLAYER_UI_TEST] launch_worker_start ")]
@@ -7183,6 +7262,43 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn(5, phases, stdout)
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
+
+    JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+
+    def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
+        """The frames of a one-title library, the Japanese face read on first need, or with
+        NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500"),
+            env_extra={"NK_UI_TEST_EAGER_FONTS": "1"} if eager else None,
+            library_titles=1, library_first_title_name=title_name)
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        frames = [frame for frame in parse_frames(stdout) if frame["view"] == "library"]
+        self.assertGreater(len(frames), 3, stdout)
+        return frames
+
+    def test_a_latin_library_never_reads_the_japanese_font(self) -> None:
+        """#4027: the Japanese face (most of the font set's bytes) is read only when a text
+        needs it. A library of Latin names draws the same picture without ever reading it.
+        Failing-before: the launcher read every face at start-up and reported no font_bytes."""
+        lazy = self.library_fonts("Synthetic title", eager=False)
+        eager = self.library_fonts("Synthetic title", eager=True)
+        japanese = self.JAPANESE_FONT.stat().st_size
+        self.assertEqual({frame["font_bytes"] for frame in eager}, {eager[0]["font_bytes"]})
+        self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
+                         {int(eager[0]["font_bytes"]) - japanese})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
+    def test_a_japanese_title_draws_with_its_font_from_its_first_frame(self) -> None:
+        """#4027: a Japanese title name reads the Japanese face while its first frame is laid
+        out, so no frame shows it with missing glyphs, and the library looks as it did with
+        every face read at start-up."""
+        name = "テスト ゲーム"  # katakana: "test game"
+        lazy = self.library_fonts(name, eager=False)
+        eager = self.library_fonts(name, eager=True)
+        self.assertEqual({frame["font_bytes"] for frame in lazy}, {eager[0]["font_bytes"]})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
 
     def test_problem_report_counts_every_file_beyond_the_list(self) -> None:
         """Audit 2026-11-17 F-8e71bba5: the page lists 16 of the report's files and says
