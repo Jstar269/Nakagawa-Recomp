@@ -515,9 +515,16 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         cases = {
             "published form": ({good: encode(dict(package, published_package=1))},
                                "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            # The field's presence claims the published form, as the validator reads it.
+            "published form, null": ({good: encode(dict(package, published_package=None))},
+                                     "ENHANCEMENT_PACKAGE_GAME_BYTES"),
             "file name": ({"assets/enhancements/ace.json": encode(package)}, "ENHANCEMENT_PACKAGE_NAME"),
             "status left out": ({good: encode({k: v for k, v in package.items() if k != "status"})},
                                 "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            # Only the exact status is exempt: no prefix, case or padding of it.
+            **{f"status {status!r}": ({good: encode(dict(package, status=status))},
+                                      "ENHANCEMENT_PACKAGE_GAME_BYTES")
+               for status in ("experimental-v2", "Experimental", "experimental ", "published")},
         }
         for label, (content, code) in cases.items():
             with self.subTest(label):

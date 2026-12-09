@@ -2891,7 +2891,9 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
             # Its executable pin and declared memory ranges are the public boundary,
             # so a shipped declaration stays reviewable without pretending it is
             # a published AOT package.
-            if document.get("published_package") is not None:
+            # Presence, as enhancement_package.validate_package reads it: a null value still
+            # claims the published form.
+            if "published_package" in document:
                 findings.append(Finding(
                     "ENHANCEMENT_PACKAGE_GAME_BYTES", path,
                     "Experimental status is unavailable in the published format"))
