@@ -529,16 +529,21 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                 self.assertTrue(result.prepared_root.is_dir())
                 self.assertTrue(result.manifest_path.is_file())
 
-    def _prepare_while_the_root_link_is_retargeted(self, kind: str, decoy: bool = False) -> None:
-        library = self.temp_dir / f"library-{kind}"
-        elsewhere = self.temp_dir / f"elsewhere-{kind}"
+    def _prepare_while_the_root_link_is_retargeted(
+        self, kind: str, decoy: bool = False, at: str = "staging"
+    ) -> None:
+        """Point the games link elsewhere ``at`` "staging" (before mkdtemp) or "completion"
+        (inside the callback that receives the final progress event)."""
+        tag = f"{kind}-{at}-{int(decoy)}"
+        library = self.temp_dir / f"library-{tag}"
+        elsewhere = self.temp_dir / f"elsewhere-{tag}"
         library.mkdir()
         elsewhere.mkdir()
         if decoy:
             # Where the link now leads, a different folder already has the title's name.
             (elsewhere / RAW_ISO).mkdir()
             (elsewhere / RAW_ISO / "decoy.txt").write_bytes(b"decoy")
-        link = self.temp_dir / f"games-{kind}"
+        link = self.temp_dir / f"games-{tag}"
         self._link_games_root(kind, link, library)
         real_mkdtemp = tempfile.mkdtemp
 
@@ -551,11 +556,24 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
             self._link_games_root(kind, link, elsewhere)
             return real_mkdtemp(*args, **kwargs)
 
-        with mock.patch.object(tempfile, "mkdtemp", retarget_then_mkdtemp):
-            result = self._engine(claphanz=False).prepare_game(
-                self.iso_file, destination_root=link
+        completions: list[str] = []
+
+        def retarget_on_completion(event: ProgressEvent) -> None:
+            if event.operation == "Preparation complete! Ready to play.":
+                completions.append(event.operation)
+                retarget_then_mkdtemp()
+
+        engine = self._engine(claphanz=False)
+        if at == "completion":
+            result = engine.prepare_game(
+                self.iso_file, destination_root=link, on_progress=retarget_on_completion
             )
+        else:
+            with mock.patch.object(tempfile, "mkdtemp", retarget_then_mkdtemp):
+                result = engine.prepare_game(self.iso_file, destination_root=link)
         self.assertTrue(result.success, result.error_message)
+        if at == "completion":
+            self.assertEqual(len(completions), 1)
         if decoy:
             self.assertEqual([path.name for path in elsewhere.iterdir()], [RAW_ISO])
             self.assertEqual(
@@ -584,6 +602,45 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         for kind in ("symlink", "junction"):
             with self.subTest(kind=kind):
                 self._prepare_while_the_root_link_is_retargeted(kind, decoy=True)
+
+    def test_link_retargeted_by_the_completion_callback_still_reports_the_real_install(self) -> None:
+        # The paths are decided after the last callback, so a change made while the
+        # application handles the completion event is seen.
+        for kind in ("symlink", "junction"):
+            for decoy in (False, True):
+                with self.subTest(kind=kind, decoy=decoy):
+                    self._prepare_while_the_root_link_is_retargeted(
+                        kind, decoy=decoy, at="completion"
+                    )
+
+    def test_install_lost_during_the_completion_callback_is_a_named_failure_not_a_success(self) -> None:
+        def move_folder_away(root: Path) -> None:
+            root.rename(root.with_name("moved-away"))
+
+        def remove_manifest(root: Path) -> None:
+            (root / "manifest.json").unlink()
+
+        for name, damage in (("folder", move_folder_away), ("manifest", remove_manifest)):
+            with self.subTest(lost=name):
+                dest = self.temp_dir / f"games-lost-{name}"
+
+                fired: list[str] = []
+
+                def damage_on_completion(
+                    event: ProgressEvent, dest: Path = dest, damage=damage, fired: list[str] = fired
+                ) -> None:
+                    if event.operation == "Preparation complete! Ready to play.":
+                        fired.append(event.operation)
+                        damage(dest / RAW_ISO)
+
+                result = self._engine(claphanz=False).prepare_game(
+                    self.iso_file, destination_root=dest, on_progress=damage_on_completion
+                )
+                self.assertEqual(len(fired), 1)
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_code, "PREPARATION_OUTPUT_INVALID")
+                self.assertIsNone(result.prepared_root)
+                self.assertIsNone(result.manifest_path)
 
     def test_live_staging_is_busy_and_not_swept(self) -> None:
         marker, manifest_bytes = self._seed_previous_install(RAW_ISO)

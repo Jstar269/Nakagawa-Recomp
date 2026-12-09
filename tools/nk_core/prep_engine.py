@@ -428,17 +428,27 @@ def _reported_install_folder(requested_root: Path, games_root: Path, disc_id: st
     the start. The caller's own spelling (``requested_root``, possibly a link or
     junction) is reported only while it still reaches that very install, so a
     caller that kept it sees nothing change. If the link was pointed elsewhere
-    meanwhile, or its target is gone, the real folder is reported instead, so a
-    reported path always exists and is the install just prepared.
+    meanwhile, or its target is gone, the real folder is reported instead.
+
+    The chosen folder and its manifest are checked before they are returned. If
+    either is missing (the install was removed or moved after promotion), this
+    raises ``PreparationOutputError`` so the caller gets the named failure rather
+    than a success that points at nothing.
     """
     real = games_root / disc_id
     named = requested_root / disc_id
+    chosen = real
     try:
         if os.path.samefile(named, real):
-            return named
+            chosen = named
     except OSError:
         pass
-    return real
+    if not chosen.is_dir() or not (chosen / "manifest.json").is_file():
+        raise PreparationOutputError(
+            f"The new {disc_id} install is no longer at its folder (its folder or manifest "
+            "is missing), so no ready result is reported. Run preparation again."
+        )
+    return chosen
 
 
 @contextmanager
@@ -1055,11 +1065,14 @@ class PreparationEngine:
                         label="replaced install folder", context=in_place,
                     )
 
+            emit(PrepStage.READY, "Preparation complete! Ready to play.", completed=5, total=5)
+
+            # Decided last, after the completion callback and every other step
+            # that can change where the install is reachable, and verified: a
+            # path that does not exist is never reported as a success.
             installed_root = _reported_install_folder(requested_root, games_root, disc_id)
             final_manifest = installed_root / "manifest.json"
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
-
-            emit(PrepStage.READY, "Preparation complete! Ready to play.", completed=5, total=5)
 
             return PreparationResult(
                 success=True,
