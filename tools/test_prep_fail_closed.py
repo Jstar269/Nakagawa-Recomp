@@ -28,11 +28,14 @@ The suite pins the claims the Python preparation route previously got wrong:
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -267,6 +270,13 @@ def _paused_preparation(root: str, destination: str, image: str, checkpoint: str
     print(json.dumps({"success": result.success, "error": result.error_message}), flush=True)
 
 
+def _make_junction(link: Path, target: Path) -> None:
+    """Create a Windows directory junction; it needs no privilege, unlike a symbolic link."""
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(link))
+
+
 class InterruptedPreparationTests(PreparationFailClosedCase):
     """#3778: restarting the production caller recovers every interrupted transition."""
 
@@ -274,6 +284,32 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         super().setUp()
         self.iso_file = self.temp_dir / "raw.iso"
         _create_mock_iso(self.iso_file, disc_id=RAW_ISO)
+        self._read_only: list[Path] = []
+
+    def tearDown(self) -> None:
+        # A read-only entry would survive the base class's best-effort removal.
+        for path in self._read_only:
+            with contextlib.suppress(OSError):
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        super().tearDown()
+
+    def _make_read_only(self, path: Path) -> None:
+        os.chmod(path, stat.S_IREAD)
+        self._read_only.append(path)
+
+    def _assert_image_still_read_only(self, image_bytes: bytes) -> None:
+        """The user's image keeps its attribute, its bytes and its own name."""
+        self.assertFalse(self.iso_file.stat().st_mode & stat.S_IWRITE)
+        self.assertEqual(self.iso_file.read_bytes(), image_bytes)
+
+    def _retired(self) -> list[Path]:
+        return sorted(self.dest_root.glob(f"{RAW_ISO}.retired-*"))
+
+    def _assert_new_install_in_place(self) -> None:
+        target = self.dest_root / RAW_ISO
+        manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["iso_path"], str(self.iso_file.resolve()))
+        self.assertTrue((target / "disc" / "game.iso").samefile(self.iso_file))
 
     def _start_paused(self, checkpoint: str) -> subprocess.Popen:
         marker = self.temp_dir / "paused"
@@ -421,19 +457,90 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         for name in names:
             self.assertIn(name, removed)
 
-    def test_linked_games_root_is_refused_without_writing_outside_it(self) -> None:
-        outside = self.temp_dir / "outside"
-        outside.mkdir()
-        (outside / "keep.bin").write_bytes(b"outside")
+    def _link_games_root(self, kind: str, link: Path, library: Path) -> None:
+        """Make ``link`` name ``library`` as a symbolic link or a Windows junction."""
+        if kind == "junction":
+            if os.name != "nt":
+                self.skipTest("junctions exist only on Windows")
+            _make_junction(link, library)
+            return
         try:
-            self.dest_root.symlink_to(outside, target_is_directory=True)
+            link.symlink_to(library, target_is_directory=True)
         except OSError as exc:
             self.skipTest(f"host cannot create a directory symlink: {exc}")
-        result = self._prepare()
-        self.assertFalse(result.success)
-        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
-        self.assertEqual([path.name for path in outside.iterdir()], ["keep.bin"])
-        self.assertEqual((outside / "keep.bin").read_bytes(), b"outside")
+
+    def test_linked_games_root_installs_and_recovers_in_the_folder_it_names(self) -> None:
+        for kind in ("symlink", "junction"):
+            with self.subTest(kind=kind):
+                library = self.temp_dir / f"library-{kind}"
+                library.mkdir()
+                (library / "keep.bin").write_bytes(b"library")
+                link = self.temp_dir / f"games-{kind}"
+                self._link_games_root(kind, link, library)
+                engine = self._engine(claphanz=False)
+
+                result = engine.prepare_game(self.iso_file, destination_root=link)
+                self.assertTrue(result.success, result.error_message)
+                self.assertEqual(result.prepared_root, link / RAW_ISO)
+                self.assertTrue((library / RAW_ISO / "manifest.json").is_file())
+                self.assertTrue(link.is_symlink() or link.is_junction())
+
+                # An interrupted replacement, as a killed run leaves it, reached through the link.
+                retired = library / f"{RAW_ISO}.retired-1-01234567"
+                (library / RAW_ISO).rename(retired)
+                stale = library / f".staging_{RAW_ISO}_abandoned"
+                stale.mkdir()
+                (stale / "partial.bin").write_bytes(b"partial")
+                with mock.patch.object(json, "dump", side_effect=OSError("synthetic restart failure")):
+                    result = engine.prepare_game(self.iso_file, destination_root=link)
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_message, "synthetic restart failure")
+                self.assertTrue((library / RAW_ISO / "manifest.json").is_file())
+                self.assertFalse(retired.exists())
+                self.assertFalse(stale.exists())
+
+                result = engine.prepare_game(self.iso_file, destination_root=link)
+                self.assertTrue(result.success, result.error_message)
+                self.assertEqual(
+                    sorted(path.name for path in library.iterdir()),
+                    sorted([f".promote_{RAW_ISO}.lock", RAW_ISO, "keep.bin"]),
+                )
+                self.assertEqual((library / "keep.bin").read_bytes(), b"library")
+
+    def _prepare_while_the_root_link_is_retargeted(self, kind: str) -> None:
+        library = self.temp_dir / f"library-{kind}"
+        elsewhere = self.temp_dir / f"elsewhere-{kind}"
+        library.mkdir()
+        elsewhere.mkdir()
+        link = self.temp_dir / f"games-{kind}"
+        self._link_games_root(kind, link, library)
+        real_mkdtemp = tempfile.mkdtemp
+
+        def retarget_then_mkdtemp(*args, **kwargs):
+            # The link is pointed somewhere else after recovery, before staging.
+            try:
+                os.unlink(link)
+            except OSError:
+                os.rmdir(link)
+            self._link_games_root(kind, link, elsewhere)
+            return real_mkdtemp(*args, **kwargs)
+
+        with mock.patch.object(tempfile, "mkdtemp", retarget_then_mkdtemp):
+            result = self._engine(claphanz=False).prepare_game(
+                self.iso_file, destination_root=link
+            )
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(
+            sorted(path.name for path in library.iterdir()),
+            sorted([f".promote_{RAW_ISO}.lock", RAW_ISO]),
+        )
+        self.assertTrue((library / RAW_ISO / "disc" / "game.iso").samefile(self.iso_file))
+
+    def test_linked_games_root_is_resolved_once_for_the_whole_transaction(self) -> None:
+        for kind in ("symlink", "junction"):
+            with self.subTest(kind=kind):
+                self._prepare_while_the_root_link_is_retargeted(kind)
 
     def test_live_staging_is_busy_and_not_swept(self) -> None:
         marker, manifest_bytes = self._seed_previous_install(RAW_ISO)
@@ -541,6 +648,315 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                     self.assertIn(entry, result.error_message)
                     self.assertTrue(path.exists() or path.is_symlink())
                     self.assertEqual((outside / "keep.bin").read_bytes(), b"outside")
+
+    @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")
+    def test_junction_at_a_title_owned_name_is_refused_and_left_where_it_is(self) -> None:
+        outside = self.temp_dir / "outside"
+        outside.mkdir()
+        (outside / "keep.bin").write_bytes(b"outside")
+        for entry in (RAW_ISO, f"{RAW_ISO}.retired-1-01234567", f".staging_{RAW_ISO}_abandoned"):
+            with self.subTest(entry=entry):
+                shutil.rmtree(self.dest_root, ignore_errors=True)
+                self.dest_root.mkdir()
+                path = self.dest_root / entry
+                _make_junction(path, outside)
+                result = self._prepare()
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+                self.assertIn(entry, result.error_message)
+                self.assertTrue(path.is_junction())
+                self.assertEqual(
+                    sorted(child.name for child in self.dest_root.iterdir()),
+                    sorted([f".promote_{RAW_ISO}.lock", entry]),
+                )
+                self.assertEqual([child.name for child in outside.iterdir()], ["keep.bin"])
+                self.assertEqual((outside / "keep.bin").read_bytes(), b"outside")
+
+    def test_read_only_source_image_is_prepared_again_and_left_unchanged(self) -> None:
+        image_bytes = self.iso_file.read_bytes()
+        self._make_read_only(self.iso_file)
+        for _ in range(3):
+            self._assert_ready_and_clean(self._prepare())
+            self._assert_image_still_read_only(image_bytes)
+
+    def test_read_only_source_image_installs_after_a_failed_first_run(self) -> None:
+        image_bytes = self.iso_file.read_bytes()
+        self._make_read_only(self.iso_file)
+        with mock.patch.object(json, "dump", side_effect=OSError("synthetic manifest refusal")):
+            result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_FAILED")
+        self.assertEqual(result.error_message, "synthetic manifest refusal")
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self._assert_ready_and_clean(self._prepare())
+        self._assert_image_still_read_only(image_bytes)
+
+    def test_read_only_source_image_installs_after_a_killed_first_run(self) -> None:
+        image_bytes = self.iso_file.read_bytes()
+        self._make_read_only(self.iso_file)
+        self._kill_at("iso-linked")
+        stale = next(self.dest_root.glob(f".staging_{RAW_ISO}_*"))
+        self.assertTrue((stale / "disc" / "game.iso").samefile(self.iso_file))
+        self._assert_ready_and_clean(self._prepare())
+        self._assert_image_still_read_only(image_bytes)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to delete a read-only name")
+    def test_shared_read_only_image_is_never_made_writable_to_finish_a_removal(self) -> None:
+        image_bytes = self.iso_file.read_bytes()
+        self._make_read_only(self.iso_file)
+        self._assert_ready_and_clean(self._prepare())
+        unsupported = OSError(errno.EINVAL, "synthetic: no such delete request", None, 87)
+        with mock.patch.object(
+            prep_engine, "_windows_delete_keeping_attributes", side_effect=unsupported
+        ):
+            # A removal that keeps failing: first after promotion, then in recovery.
+            for attempt in ("after promotion", "in recovery"):
+                with self.subTest(attempt=attempt):
+                    result = self._prepare()
+                    self.assertFalse(result.success)
+                    self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+                    (retired,) = self._retired()
+                    self.assertIn(retired.name, result.error_message)
+                    self.assertIn("read-only", result.error_message)
+                    self.assertTrue((retired / "disc" / "game.iso").samefile(self.iso_file))
+                    self._assert_image_still_read_only(image_bytes)
+                    self._assert_new_install_in_place()
+                    self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self._assert_ready_and_clean(self._prepare())
+        self._assert_image_still_read_only(image_bytes)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to delete a read-only name")
+    def test_failed_run_names_its_staging_folder_when_it_cannot_remove_it(self) -> None:
+        image_bytes = self.iso_file.read_bytes()
+        self._make_read_only(self.iso_file)
+        unsupported = OSError(errno.EINVAL, "synthetic: no such delete request", None, 87)
+        events: list[ProgressEvent] = []
+        with (
+            mock.patch.object(
+                prep_engine, "_windows_delete_keeping_attributes", side_effect=unsupported
+            ),
+            mock.patch.object(json, "dump", side_effect=OSError("synthetic manifest refusal")),
+        ):
+            result = self._prepare(on_progress=events.append)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_FAILED")
+        (stale,) = self.dest_root.glob(f".staging_{RAW_ISO}_*")
+        self.assertTrue(result.error_message.startswith("synthetic manifest refusal"))
+        self.assertIn(f"The staging folder {stale.name} could not be removed", result.error_message)
+        self.assertIn(stale.name, [event.current_item for event in events
+                                   if event.operation == "Staging folder left in place"])
+        self.assertEqual(events[-1].stage, prep_engine.PrepStage.FAILED)
+        self._assert_image_still_read_only(image_bytes)
+        self._assert_ready_and_clean(self._prepare())
+        self._assert_image_still_read_only(image_bytes)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to delete a read-only name")
+    def test_read_only_entries_owned_by_a_stale_folder_are_removed(self) -> None:
+        unsupported = OSError(errno.EINVAL, "synthetic: no such delete request", None, 87)
+        for delete_request in ("supported", "unsupported"):
+            with self.subTest(delete_request=delete_request):
+                stale = self.dest_root / f".staging_{RAW_ISO}_abandoned"
+                (stale / "sub").mkdir(parents=True)
+                (stale / "sub" / "own.bin").write_bytes(b"own")
+                self._make_read_only(stale / "sub" / "own.bin")
+                self._make_read_only(stale / "sub")
+                patch = (
+                    contextlib.nullcontext() if delete_request == "supported"
+                    else mock.patch.object(
+                        prep_engine, "_windows_delete_keeping_attributes", side_effect=unsupported
+                    )
+                )
+                with patch:
+                    self._assert_ready_and_clean(self._prepare())
+
+    def test_replaced_install_that_cannot_be_removed_is_reported_and_kept_whole(self) -> None:
+        marker, manifest_bytes = self._seed_previous_install(RAW_ISO)
+        real_rmtree = shutil.rmtree
+
+        def refuse_retired(path, *args, ignore_errors=False, **kwargs):
+            # What a persistent refusal looks like to a caller of shutil.rmtree.
+            if Path(path).name.startswith(f"{RAW_ISO}.retired-"):
+                if ignore_errors:
+                    return None
+                raise OSError("synthetic removal refusal")
+            return real_rmtree(path, *args, ignore_errors=ignore_errors, **kwargs)
+
+        events: list[ProgressEvent] = []
+        with mock.patch.object(shutil, "rmtree", refuse_retired):
+            for attempt in ("after promotion", "in recovery"):
+                with self.subTest(attempt=attempt):
+                    events.clear()
+                    result = self._prepare(on_progress=events.append)
+                    self.assertFalse(result.success)
+                    self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+                    (retired,) = self._retired()
+                    self.assertIn(f"Could not remove {retired.name}", result.error_message)
+                    self.assertIn("synthetic removal refusal", result.error_message)
+                    self.assertEqual(
+                        "install is in place" in result.error_message, attempt == "after promotion"
+                    )
+                    self.assertEqual(events[-1].stage, prep_engine.PrepStage.FAILED)
+                    self.assertEqual((retired / "marker.bin").read_bytes(), marker)
+                    self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
+                    self._assert_new_install_in_place()
+                    self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self._assert_ready_and_clean(self._prepare())
+
+    def test_failed_promotion_and_failed_rollback_keep_the_previous_install_retired(self) -> None:
+        marker, manifest_bytes = self._seed_previous_install(RAW_ISO)
+        real_rename = Path.rename
+
+        def refuse_promotion_and_rollback(source, destination):
+            if source.name.startswith(f".staging_{RAW_ISO}_"):
+                raise OSError("synthetic promotion refusal")
+            if source.name.startswith(f"{RAW_ISO}.retired-"):
+                raise OSError("synthetic rollback refusal")
+            return real_rename(source, destination)
+
+        with mock.patch.object(Path, "rename", refuse_promotion_and_rollback):
+            result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        (retired,) = self._retired()
+        self.assertIn(retired.name, result.error_message)
+        self.assertIn("synthetic promotion refusal", result.error_message)
+        self.assertIn("synthetic rollback refusal", result.error_message)
+        self.assertEqual((retired / "marker.bin").read_bytes(), marker)
+        self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
+        self.assertFalse((self.dest_root / RAW_ISO).exists())
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        # The next run puts it back before it stages anything, even when it then fails.
+        with mock.patch.object(json, "dump", side_effect=OSError("synthetic restart failure")):
+            self.assertFalse(self._prepare().success)
+        self._assert_previous_install_intact(RAW_ISO, marker, manifest_bytes)
+        self._assert_ready_and_clean(self._prepare())
+
+    def test_retired_install_is_kept_while_the_title_folder_is_not_a_complete_install(self) -> None:
+        # (the title folder has its disc reference, its manifest bytes)
+        title_folders: dict[str, tuple[bool, bytes | str | None]] = {
+            "empty-manifest-only": (False, b""),
+            "no-manifest": (True, None),
+            "empty-manifest": (True, b""),
+            "manifest-not-utf-8": (True, b"\xff\xfe\x00 not text"),
+            "manifest-not-an-object": (True, b"[]"),
+            "manifest-of-another-disc": (True, "another-disc"),
+        }
+        for name, (with_disc_reference, manifest) in title_folders.items():
+            with self.subTest(title_folder=name):
+                shutil.rmtree(self.dest_root, ignore_errors=True)
+                # The retired folder is a real, complete install made by the production route.
+                self._assert_ready_and_clean(self._prepare())
+                target = self.dest_root / RAW_ISO
+                good_manifest = (target / "manifest.json").read_bytes()
+                retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+                target.rename(retired)
+                target.mkdir()
+                if with_disc_reference:
+                    (target / "disc").mkdir()
+                    (target / "disc" / "iso_path.txt").write_text(
+                        str(self.iso_file.resolve()), encoding="utf-8"
+                    )
+                if manifest == "another-disc":
+                    manifest = json.dumps(
+                        {**json.loads(good_manifest), "disc_id": "TEST00009"}
+                    ).encode("utf-8")
+                if manifest is not None:
+                    (target / "manifest.json").write_bytes(manifest)
+                before = sorted(child.relative_to(target).as_posix() for child in target.rglob("*"))
+                events: list[ProgressEvent] = []
+                with mock.patch.object(json, "dump", side_effect=OSError("synthetic staging failure")):
+                    result = self._prepare(on_progress=events.append)
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_message, "synthetic staging failure")
+                self.assertTrue(retired.is_dir(), "the retired install was deleted")
+                self.assertEqual((retired / "manifest.json").read_bytes(), good_manifest)
+                self.assertTrue((retired / "disc" / "game.iso").samefile(self.iso_file))
+                self.assertTrue((retired / "build.json").is_file())
+                self.assertEqual(
+                    sorted(child.relative_to(target).as_posix() for child in target.rglob("*")),
+                    before,
+                )
+                kept = [event for event in events if event.operation == "Keeping retired folder"]
+                self.assertEqual([event.current_item for event in kept], [retired.name])
+                self.assertIn("not a complete install", kept[0].message)
+                # Only a complete new install lets the retired folder go.
+                self._assert_ready_and_clean(self._prepare())
+
+    def test_stale_retired_folder_is_removed_once_the_title_folder_is_a_complete_install(self) -> None:
+        self._assert_ready_and_clean(self._prepare())
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        retired.mkdir()
+        (retired / "marker.bin").write_bytes(b"older install")
+        events: list[ProgressEvent] = []
+        with mock.patch.object(json, "dump", side_effect=OSError("synthetic staging failure")):
+            result = self._prepare(on_progress=events.append)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_message, "synthetic staging failure")
+        self.assertFalse(retired.exists())
+        self.assertIn(retired.name, [event.current_item for event in events
+                                     if event.operation == "Removed interrupted preparation folder"])
+        self._assert_new_install_in_place()
+
+    def test_title_folder_created_during_promotion_never_costs_the_previous_install(self) -> None:
+        marker, manifest_bytes = self._seed_previous_install(RAW_ISO)
+        target = self.dest_root / RAW_ISO
+        real_rename = Path.rename
+
+        def other_program_then_rename(source, destination):
+            if source.name.startswith(f".staging_{RAW_ISO}_"):
+                target.mkdir()
+                (target / "other.bin").write_bytes(b"other program")
+            return real_rename(source, destination)
+
+        with mock.patch.object(Path, "rename", other_program_then_rename):
+            result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        (retired,) = self._retired()
+        self.assertIn(f"kept in {retired.name}", result.error_message)
+        self.assertEqual((target / "other.bin").read_bytes(), b"other program")
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        # A later run that fails while staging must not delete it either.
+        with mock.patch.object(json, "dump", side_effect=OSError("synthetic staging failure")):
+            self.assertFalse(self._prepare().success)
+        self.assertEqual((retired / "marker.bin").read_bytes(), marker)
+        self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
+        self.assertEqual((target / "other.bin").read_bytes(), b"other program")
+        self._assert_ready_and_clean(self._prepare())
+
+    def test_previous_install_is_kept_when_the_promoted_folder_fails_the_output_check(self) -> None:
+        marker, manifest_bytes = self._seed_previous_install(RAW_ISO)
+        target = self.dest_root / RAW_ISO
+        real_rename = Path.rename
+
+        def promote_then_lose_the_manifest(source, destination):
+            result = real_rename(source, destination)
+            if source.name.startswith(f".staging_{RAW_ISO}_"):
+                # As after power loss: the manifest write was never made durable.
+                (target / "manifest.json").write_bytes(b"")
+            return result
+
+        with mock.patch.object(Path, "rename", promote_then_lose_the_manifest):
+            result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        (retired,) = self._retired()
+        self.assertIn(retired.name, result.error_message)
+        self.assertIn("Nothing was removed", result.error_message)
+        self.assertEqual((retired / "marker.bin").read_bytes(), marker)
+        self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
+        self._assert_ready_and_clean(self._prepare())
+
+    def test_ordinary_replacement_is_not_reported_as_an_interrupted_preparation(self) -> None:
+        self._assert_ready_and_clean(self._prepare())
+        events: list[ProgressEvent] = []
+        self._assert_ready_and_clean(self._prepare(on_progress=events.append))
+        operations = [event.operation for event in events]
+        self.assertNotIn("interrupted", " ".join(operations).lower())
+        self.assertIn("Removed replaced install folder", operations)
+        stages = [event.stage for event in events]
+        first_ready = stages.index(prep_engine.PrepStage.READY)
+        self.assertEqual(set(stages[first_ready:]), {prep_engine.PrepStage.READY})
 
 
 class RouteBlockedTests(PreparationFailClosedCase):
