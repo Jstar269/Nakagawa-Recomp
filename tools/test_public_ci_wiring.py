@@ -4797,6 +4797,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         for pin in ("SDL3_VERSION", "SDL3_COMMIT", "SDL3_TTF_VERSION", "SDL3_TTF_COMMIT"):
             value = re.search(rf"(?m)^      {pin}: \"?([0-9a-f.]+)\"?$", text)
             self.assertIsNotNone(value, pin)
+            assert value is not None
             self.assertIn(f"{pin}={value[1]}\n", ci, f"{pin} must be the release ci.yml builds and tests")
         stage = _step_script(_named_step(text, "Stage the binary and runtime closure"))
         verify = "python tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest"
