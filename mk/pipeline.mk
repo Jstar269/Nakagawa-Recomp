@@ -424,7 +424,32 @@ $(PLAYER_ATRAC_O): $(PLAYER_ATRAC_SRC) src/player/ui/player_ui_at3.h src/player/
 	@$(call nk_mkdir,$(@D))
 	$(CC) -std=c99 -O2 -Wall -Wextra $(PLAYER_ATRAC_INCLUDES) $(DEPFLAGS) -c $(PLAYER_ATRAC_SRC) -o $@
 -include $(PLAYER_ATRAC_OBJS:.o=.d)
-PLAYER_LINK_SRCS = $(filter-out $(PLAYER_DISC_EXPAND_SRC),$(PLAYER_SRCS)) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS)
+# The UI units (the nk_ui core, its SDL edge and renderer backend, and the launcher's screens
+# and host pieces) are compiled on their own at NK_UI_OPT (mk/nk_ui.mk), not on the player's
+# one compile line at RUNTIME_OPT: layout, text measuring, the draw list and the background
+# waves run on every launcher frame (#4027). Each program that compiles them with different
+# defines has its own object folder: the player, the UI test build
+# (NK_PLAYER_UI_REGRESSION_TEST) and the pseudo-launcher (that define and the generated pseudo
+# catalog). CMakeLists.txt gives the same files the same options
+# (tools/test_build_system_parity.py).
+PLAYER_UI_UNIT_SRCS := $(PLAYER_NK_UI_SRCS)
+PLAYER_UI_OBJ_DIR := $(BUILD_ROOT)/player-objects/ui
+PLAYER_UI_TEST_OBJ_DIR := $(BUILD_ROOT)/player-objects/ui-test
+PLAYER_UI_PSEUDO_OBJ_DIR := $(BUILD_ROOT)/player-objects/ui-pseudo
+PLAYER_UI_OBJS := $(patsubst %.c,$(PLAYER_UI_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
+PLAYER_UI_TEST_OBJS := $(patsubst %.c,$(PLAYER_UI_TEST_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
+PLAYER_UI_PSEUDO_OBJS := $(patsubst %.c,$(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
+PLAYER_UI_UNIT_DEPS = $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP)
+PLAYER_UI_UNIT_COMPILE = $(CC) $(NK_UI_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(PLAYER_INCLUDES) $(DEPFLAGS)
+$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS): | player-vulkan-check sdl3-check
+$(PLAYER_UI_OBJS): $(PLAYER_UI_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS)
+	@$(call nk_mkdir,$(@D))
+	$(PLAYER_UI_UNIT_COMPILE) -c $< -o $@
+$(PLAYER_UI_TEST_OBJS): $(PLAYER_UI_TEST_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS)
+	@$(call nk_mkdir,$(@D))
+	$(PLAYER_UI_UNIT_COMPILE) -DNK_PLAYER_UI_REGRESSION_TEST -c $< -o $@
+-include $(PLAYER_UI_OBJS:.o=.d) $(PLAYER_UI_TEST_OBJS:.o=.d) $(PLAYER_UI_PSEUDO_OBJS:.o=.d)
+PLAYER_LINK_SRCS = $(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS)) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS)
 
 # Both icon objects come from one rule over a per-target generated script: the player's
 # says the build's display name ("Nakagawa Recomp" unless APP_NAME renames it), a title's
@@ -445,9 +470,9 @@ endif
 
 $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
-$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
+$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(PLAYER_LINK_SRCS) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
+	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(PLAYER_UI_OBJS) $(PLAYER_LINK_SRCS) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
 # Stage the SDL3/SDL3_ttf runtime DLL closure and its licence notices beside
 # the player (#421) so launches from Explorer or a plain cmd.exe (no MSYS2 on
@@ -465,18 +490,22 @@ PLAYER_UI_PSEUDO_CATALOG := $(PLAYER_UI_PSEUDO_DIR)/nk_ui_pseudo_text.h
 
 $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): | player-vulkan-check sdl3-check
 
-$(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_DEPS)
+$(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DEPS)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra -DNK_PLAYER_UI_REGRESSION_TEST $(PLAYER_NK_UI_DEFS) \
-		$(PLAYER_UI_TEST_LINK_FLAGS) $(PLAYER_LINK_SRCS) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+		$(PLAYER_UI_TEST_LINK_FLAGS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py
 	"$(PYTHON)" tests/native/test_player_ui.py --write-pseudo-catalog "$@"
 
-$(PLAYER_UI_PSEUDO_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_DEPS) $(PLAYER_UI_PSEUDO_CATALOG)
-	$(CC) $(RUNTIME_OPT) -Wall -Wextra -DNK_PLAYER_UI_REGRESSION_TEST $(PLAYER_NK_UI_DEFS) \
-		-I"$(PLAYER_UI_PSEUDO_DIR)" -DNK_UI_TRANSLATION_HEADER=\"nk_ui_pseudo_text.h\" \
-		$(PLAYER_UI_TEST_LINK_FLAGS) $(PLAYER_LINK_SRCS) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+PLAYER_UI_PSEUDO_DEFS = -DNK_PLAYER_UI_REGRESSION_TEST -I"$(PLAYER_UI_PSEUDO_DIR)" -DNK_UI_TRANSLATION_HEADER=\"nk_ui_pseudo_text.h\"
+$(PLAYER_UI_PSEUDO_OBJS): $(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS) $(PLAYER_UI_PSEUDO_CATALOG)
+	@$(call nk_mkdir,$(@D))
+	$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS) -c $< -o $@
+
+$(PLAYER_UI_PSEUDO_EXE): $(PLAYER_SRCS) $(PLAYER_UI_PSEUDO_OBJS) $(PLAYER_UI_TEST_DEPS) $(PLAYER_UI_PSEUDO_CATALOG)
+	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_UI_PSEUDO_DEFS) $(PLAYER_NK_UI_DEFS) \
+		$(PLAYER_UI_TEST_LINK_FLAGS) $(PLAYER_UI_PSEUDO_OBJS) $(PLAYER_LINK_SRCS) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
 
 .PHONY: player-ui-pseudo-smoke
 player-ui-pseudo-smoke: private export NAKAGAWA_PLAYER_UI_TEST_EXE := $(PLAYER_UI_PSEUDO_EXE)

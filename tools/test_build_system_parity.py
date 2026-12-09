@@ -172,6 +172,91 @@ def cmake_disc_expand_opt(cmake_text: str) -> str | None:
     return match.group(1) if match else None
 
 
+# The Make variables whose files are the player's UI units, and the CMake lists that hold the
+# same files (mk/nk_ui.mk and the "Keep this explicit source inventory in sync" block).
+MAKE_UI_UNIT_LISTS = ("$(NK_UI_CORE_SRCS)", "$(NK_UI_EDGE_SRCS)", "src/ui/backend/nk_ui_sdlr.c",
+                      "$(NK_UI_PLAYER_C5_SRCS)", "$(NK_UI_PLAYER_HOST_SRCS)")
+CMAKE_UI_UNIT_LISTS = ("${NK_UI_CORE_SOURCES}", "${NK_UI_EDGE_SOURCES}", "${NK_UI_BACKEND_SOURCES}",
+                       "${NK_UI_PLAYER_C5_SOURCES}", "${NK_UI_PLAYER_HOST_SOURCES}")
+# Each player program and the UI objects it links: its own folder, compiled with its defines.
+MAKE_UI_PROGRAMS = (
+    ("$(PLAYER_EXE):", "$(PLAYER_UI_OBJS)", ""),
+    ("$(PLAYER_UI_TEST_EXE):", "$(PLAYER_UI_TEST_OBJS)", "-DNK_PLAYER_UI_REGRESSION_TEST"),
+    ("$(PLAYER_UI_PSEUDO_EXE):", "$(PLAYER_UI_PSEUDO_OBJS)", "$(PLAYER_UI_PSEUDO_DEFS)"),
+)
+
+
+def _make_rule(makefile_text: str, head: str) -> list[str] | None:
+    """The rule whose first line starts with head: that line, then its recipe lines."""
+    start = makefile_text.find(f"\n{head}")
+    if start < 0:
+        return None
+    lines = makefile_text[start + 1:].split("\n")
+    recipe_end = next((index for index, line in enumerate(lines[1:], 1) if not line.startswith("\t")),
+                      len(lines))
+    return lines[:recipe_end]
+
+
+def make_ui_opt(makefile_text: str) -> list[str] | None:
+    """The options the Makefile compiles the player's UI units with, when each player program
+    links UI objects of its own that are compiled with those options and its defines, and no
+    program compiles a UI source on its link line."""
+    match = re.search(r"^NK_UI_OPT\s*\?=\s*(.+?)\s*$", makefile_text, re.MULTILINE)
+    if match is None:
+        return None
+    if "\nPLAYER_UI_UNIT_SRCS := $(PLAYER_NK_UI_SRCS)\n" not in makefile_text:
+        return None
+    unit_list = re.search(r"^PLAYER_NK_UI_SRCS\s*:=\s*(.+)$", makefile_text, re.MULTILINE)
+    if unit_list is None or tuple(unit_list.group(1).split()) != MAKE_UI_UNIT_LISTS:
+        return None
+    compile_line = re.search(r"^PLAYER_UI_UNIT_COMPILE\s*=\s*(.+)$", makefile_text, re.MULTILINE)
+    if compile_line is None or not compile_line.group(1).startswith("$(CC) $(NK_UI_OPT) "):
+        return None
+    if "RUNTIME_OPT" in compile_line.group(1):
+        return None
+    link_srcs = re.search(r"^PLAYER_LINK_SRCS\s*=\s*(.+)$", makefile_text, re.MULTILINE)
+    if link_srcs is None or not link_srcs.group(1).startswith(
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS))"):
+        return None
+    for program, objects, defines in MAKE_UI_PROGRAMS:
+        link_rule = _make_rule(makefile_text, f"{program} $(PLAYER_SRCS) {objects} ")
+        if link_rule is None:
+            return None
+        link_command = " ".join(link_rule[1:])
+        if f"{objects} $(PLAYER_LINK_SRCS)" not in link_command or "$(PLAYER_SRCS)" in link_command:
+            return None
+        object_rule = _make_rule(makefile_text, f"{objects}: ")
+        if object_rule is None:
+            return None
+        commands = [line for line in object_rule[1:] if "$(PLAYER_UI_UNIT_COMPILE)" in line]
+        if len(commands) != 1 or " -c $< -o $@" not in commands[0]:
+            return None
+        if commands[0].split("$(PLAYER_UI_UNIT_COMPILE)")[1].split(" -c ")[0].strip() != defines:
+            return None
+    return match.group(1).split()
+
+
+def cmake_ui_opt(cmake_text: str) -> list[str] | None:
+    """The options CMake gives the same UI units through their source COMPILE_OPTIONS."""
+    options = re.search(r"^set\(NK_UI_COMPILE_OPTIONS\s+([^)]+)\)$", cmake_text, re.MULTILINE)
+    applied = re.search(r"set_source_files_properties\(\s*([^)]*?)\s+PROPERTIES\s+COMPILE_OPTIONS\s+"
+                        r"\"\$\{NK_UI_COMPILE_OPTIONS\}\"\)", cmake_text)
+    if options is None or applied is None:
+        return None
+    if not set(CMAKE_UI_UNIT_LISTS) <= set(applied.group(1).split()):
+        return None
+    return options.group(1).split()
+
+
+def ui_selftest_compiles(makefile_text: str) -> list[str]:
+    """Every compile command of a UI selftest that builds the nk_ui core from source: the
+    whole command, its continuation lines joined."""
+    joined = makefile_text.replace("\\\n", " ")
+    return [line for line in joined.split("\n")
+            if "$(CC) -std=c99" in line
+            and ("$(NK_UI_CORE_SRCS)" in line or "$(NK_UI_NATIVE_CORE_SRCS)" in line or "$$host_srcs" in line)]
+
+
 class BuildSystemParityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.makefile_text = read_makefile(ROOT)
@@ -194,6 +279,67 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertNotEqual(make_disc_expand_opt(self.makefile_text), cmake_disc_expand_opt(mutated))
         unlinked = self.makefile_text.replace("$(PLAYER_LINK_SRCS)", "$(PLAYER_SRCS)")
         self.assertIsNone(make_disc_expand_opt(unlinked))
+
+    def test_ui_units_are_optimised_in_both(self) -> None:
+        """Layout, text measuring, the draw list and the waves run on every launcher frame
+        (#4027), so both build systems compile the UI units at one optimised level, apart from
+        the player's RUNTIME_OPT, and neither lets the level fuse floating-point operations."""
+        make_options = make_ui_opt(self.makefile_text)
+        cmake_options = cmake_ui_opt(self.cmake_text)
+        self.assertIsNotNone(make_options, "the Makefile does not build the player's UI units as "
+                             "objects of each program at NK_UI_OPT")
+        assert make_options is not None
+        self.assertIn(make_options[0], ("-O1", "-O2", "-O3"))
+        self.assertIn("-ffp-contract=off", make_options)
+        self.assertEqual(make_options, cmake_options,
+                         "Make and CMake compile the UI units with different options")
+
+    def test_ui_unit_comparison_sees_a_one_sided_change(self) -> None:
+        """The comparison above can fail: an option changed in one build file only differs, and
+        a program that goes back to compiling the UI sources on its link line is not counted."""
+        self.assertIsNotNone(make_ui_opt(self.makefile_text))
+        self.assertIsNotNone(cmake_ui_opt(self.cmake_text))
+        mutated = self.cmake_text.replace("set(NK_UI_COMPILE_OPTIONS -O2 -ffp-contract=off)",
+                                          "set(NK_UI_COMPILE_OPTIONS -O2)")
+        self.assertNotEqual(mutated, self.cmake_text)
+        self.assertNotEqual(make_ui_opt(self.makefile_text), cmake_ui_opt(mutated))
+        unlisted = self.cmake_text.replace("${NK_UI_PLAYER_C5_SOURCES} ${NK_UI_PLAYER_HOST_SOURCES} ",
+                                           "${NK_UI_PLAYER_HOST_SOURCES} ")
+        self.assertNotEqual(unlisted, self.cmake_text)
+        self.assertIsNone(cmake_ui_opt(unlisted))
+        for program, objects, defines in MAKE_UI_PROGRAMS:
+            with self.subTest(program=program):
+                relinked = self.makefile_text.replace(f"{objects} $(PLAYER_LINK_SRCS)", "$(PLAYER_LINK_SRCS)")
+                self.assertNotEqual(relinked, self.makefile_text)
+                self.assertIsNone(make_ui_opt(relinked))
+                if defines:
+                    bare = self.makefile_text.replace(f"$(PLAYER_UI_UNIT_COMPILE) {defines} -c",
+                                                      "$(PLAYER_UI_UNIT_COMPILE) -c")
+                    self.assertNotEqual(bare, self.makefile_text)
+                    self.assertIsNone(make_ui_opt(bare))
+        unfiltered = self.makefile_text.replace(
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS))",
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC),$(PLAYER_SRCS))")
+        self.assertNotEqual(unfiltered, self.makefile_text)
+        self.assertIsNone(make_ui_opt(unfiltered))
+        slow = self.makefile_text.replace("PLAYER_UI_UNIT_COMPILE = $(CC) $(NK_UI_OPT) ",
+                                          "PLAYER_UI_UNIT_COMPILE = $(CC) $(RUNTIME_OPT) ")
+        self.assertNotEqual(slow, self.makefile_text)
+        self.assertIsNone(make_ui_opt(slow))
+
+    def test_ui_golden_selftests_build_at_the_ui_level(self) -> None:
+        """The draw-list goldens are compared by selftests that compile the nk_ui core from
+        source; each builds at NK_UI_OPT, so the goldens hold for the code the player runs."""
+        compiles = ui_selftest_compiles(self.makefile_text)
+        self.assertGreaterEqual(len(compiles), 12)
+        for command in compiles:
+            self.assertIn("$(CC) -std=c99 $(NK_UI_OPT) ", command)
+        dropped = self.makefile_text.replace("$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \\\n"
+                                             "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui",
+                                             "$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \\\n"
+                                             "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui")
+        self.assertNotEqual(dropped, self.makefile_text)
+        self.assertTrue(any("$(NK_UI_OPT)" not in command for command in ui_selftest_compiles(dropped)))
 
     def test_disc_expand_malloc_wrap_is_conditional_in_both(self) -> None:
         """test_disc_expand's failing-allocator case links with -Wl,--wrap=malloc, which Apple's
