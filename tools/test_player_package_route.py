@@ -1223,6 +1223,10 @@ def build_failure_report(
 
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
+    object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
+    # One `make sdl3-check` result per build root: the probe reads only the Makefile's
+    # parse-time SDL3 check, which no test changes, so each test need not parse it again.
+    _sdl3_probes: ClassVar[dict[Path, subprocess.CompletedProcess]] = {}
     keep_scratch = False  # Set by build_failure_message for a build that had to pass; see _remove_scratch.
 
     @classmethod
@@ -1231,6 +1235,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # the class (and the package planner's Make runs inherit it), never the checkout's
         # build/ where a developer's private builds live.
         cls.binary_dir = _class_scratch_build_root(cls, "player-route")
+        # The compiled objects the class's builds leave behind, removed with the scratch root
+        # (#4032). A test whose subject is not compilation starts its data folder's object
+        # cache from them (seed_object_cache), as a player that already built another title
+        # does; the tests that assert what compiles or count its progress start empty.
+        cls.object_snapshot = cls.binary_dir.parent / "object-snapshot"
 
     def setUp(self):
         self.temporary = scratch_dir.TemporaryDirectory(prefix="nk-player-route-")
@@ -1373,11 +1382,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The package route links SDL3; a host without the supported toolchain
         # is a SKIP carrying the Makefile's own remedy, not a failed route.
         make_name = "mingw32-make" if os.name == "nt" else "make"
-        probe = subprocess.run(
-            [make_name, "--no-print-directory", "sdl3-check",
-             f"BUILD_ROOT={self.binary_dir.as_posix()}"],
-            cwd=ROOT, capture_output=True, text=True,
-        )
+        probe = self._sdl3_probes.get(self.binary_dir)
+        if probe is None:
+            probe = subprocess.run(
+                [make_name, "--no-print-directory", "sdl3-check",
+                 f"BUILD_ROOT={self.binary_dir.as_posix()}"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self._sdl3_probes[self.binary_dir] = probe
         self.skip_if_toolchain_unusable(probe)
         for binary in (self.player, self.harness, self.validator):
             if not binary.is_file():
@@ -1441,6 +1453,34 @@ class TestPlayerPackageRoute(unittest.TestCase):
             reason = next(line for line in output.splitlines()
                           if "sdl3 dependency is missing" in line.lower())
             self.skipTest(reason.strip())
+
+    # ---- the class's compiled objects ------------------------------------------
+
+    def keep_object_cache(self, user_root: Path) -> None:
+        """When the test ends, add the objects user_root's builds compiled to the snapshot."""
+        def keep() -> None:
+            cache = package_cache.ObjectCache(package_cache.object_cache_root(user_root))
+            for entry in cache.entries():
+                kept = self.object_snapshot / entry.parent.name / entry.name
+                if not kept.exists():
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(entry, kept)
+        # Cleanups run last-in first-out, so this runs before setUp's scratch removal.
+        self.addCleanup(keep)
+
+    def seed_object_cache(self, user_root: Path) -> None:
+        """Start user_root's object cache from the snapshot, then keep what the test adds.
+
+        Only for a test that asserts nothing about what compiles: which objects the snapshot
+        holds depends on the tests that ran before (none, when the test runs alone), and a
+        build that finds an object there reuses it instead of compiling it.
+        """
+        cache_root = package_cache.object_cache_root(user_root)
+        for entry in package_cache.ObjectCache(self.object_snapshot).entries():
+            seeded = cache_root / entry.parent.name / entry.name
+            seeded.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(entry, seeded)
+        self.keep_object_cache(user_root)
 
     # ---- the two halves ------------------------------------------------------
 
@@ -1948,6 +1988,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         a kernel library no handler serves, so its run stops there by name.
         """
         self.require_homebrew_toolchain()
+        # Builds with an empty object cache: the class's cold build of an imported program.
+        self.keep_object_cache(self.user_root)
         eboot = self.homebrew_folder(build_homebrew_eboot(self.root / "homebrew"), "NKPHASE5", {})
         _key, title = self.import_and_build_homebrew(eboot)
         self.assertEqual(title, "Nakagawa PSP Recompilation Oracle")
@@ -1964,6 +2006,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         the import's copy.
         """
         self.require_homebrew_toolchain()
+        self.seed_object_cache(self.user_root)
         eboot = self.homebrew_folder(
             build_homebrew_eboot(self.root / "probe-build", HOMEBREW_VIEW_FIXTURE), "NKHBVIEW",
             {"DATA.TXT": b"shipped beside the program"},
@@ -2056,6 +2099,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
             title="Synthetic Experimental Disc",
         )
         user_root = self.root / "generic-user-data"
+        self.seed_object_cache(user_root)
         # This is the profile shape emitted by the native player's current
         # experimental import path; it predates the shared Python writer's
         # generic ELF layout and codegen_profile declaration.
@@ -2198,6 +2242,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
         user_root = self.root / "sealed-user-data"
         user_root.mkdir()
+        self.seed_object_cache(user_root)
         decrypted_dir = decrypted_module_dir(user_root, DISC_ID)
         assert decrypted_dir is not None
         decrypted_eboot = decrypted_dir / "EBOOT.elf"
@@ -2640,6 +2685,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def test_build_validates_and_launches_through_the_player(self):
         self.skip_if_toolchain_unavailable()
+        # Builds with an empty object cache: the progress checks below count compiled parts.
+        self.keep_object_cache(self.user_root)
         self._bind_fixed_address_main(LOW_FIXED_ADDRESS_BASE)
         before = tracked_status()
 
@@ -2891,6 +2938,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def test_builds_share_compiled_objects_through_the_data_folder(self):
         """#1306: a rebuild compiles nothing, and another title compiles no runtime file."""
         self.skip_if_toolchain_unavailable()
+        # Builds with an empty object cache: the first build must reuse nothing.
+        self.keep_object_cache(self.user_root)
         log_path = self.user_root / "logs" / f"build_{DISC_ID}.log"
         timings = []
 
@@ -2946,6 +2995,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def test_synthetic_package_reliability_ten_builds_rebuild_and_reuse(self):
         """#1286/#278: ten BUILD sessions, one stale-package rebuild, then reuse."""
         self.skip_if_toolchain_unavailable()
+        # Builds with an empty object cache: the first session is a whole cold build.
+        self.keep_object_cache(self.user_root)
         before = tracked_status()
         package_dir = self.user_root / "packages" / DISC_ID
         executable = package_dir / "display_smoke.exe"
