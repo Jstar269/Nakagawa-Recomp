@@ -309,6 +309,12 @@ typedef struct {
     WizardStep wizard_step;
     unsigned flow_serial;
     char *uri;
+    /* A font pick (#4031): every picked document, imported in turn into font_result.
+       font_document is the result of the document being imported now. */
+    PlayerFontPick *fonts;
+    NkFontImportResult *font_document;
+    int font_index;
+    int font_count;
     PlayerStageImportLease *lease;
     char library_path[NK_MAX_PATH];
     char data_root[NK_MAX_PATH];
@@ -331,6 +337,10 @@ static void content_import_progress(void *ctx, uint64_t copied, int64_t expected
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     if (expected > 0) {
         int percent = copied >= (uint64_t)expected ? 100 : (int)(copied * 100 / (uint64_t)expected);
+        /* A font pick's progress is over all of its documents. */
+        if (job->font && job->font_count > 1) {
+            percent = (job->font_index * 100 + percent) / job->font_count;
+        }
         SDL_SetAtomicInt(&job->percent, percent);
     }
 }
@@ -340,19 +350,19 @@ static bool content_import_font(void *ctx, const char *path, const char *name,
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     (void)path;
     return nk_font_import_named_file(job->data_root, job->dir, name,
-                                    &job->font_result, error, error_size);
+                                    job->font_document, error, error_size);
 }
 
 static void content_import_release(PlayerContentImport *job) {
     if (!player_stage_finish_import(job->lease, false)) {
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: The abandoned copy needs recovery.\n");
     }
+    player_font_pick_free(job->fonts);
     free(job->uri);
     free(job);
 }
 
-static int SDLCALL content_import_worker(void *ctx) {
-    PlayerContentImport *job = (PlayerContentImport *)ctx;
+static PlayerStageImportOptions content_import_options(PlayerContentImport *job) {
     PlayerStageImportOptions options = {
         .max_bytes = job->font ? 64ULL * 1024 * 1024 : 2ULL * 1024 * 1024 * 1024,
         .keep_digest = !job->font,
@@ -363,9 +373,35 @@ static int SDLCALL content_import_worker(void *ctx) {
         .consume = job->font ? content_import_font : NULL,
         .callback_ctx = job,
     };
-    job->ok = player_host_import_content_uri(job->uri, job->dir, job->font, options,
-                                            job->path, sizeof(job->path), NULL,
-                                            job->error, sizeof(job->error));
+    return options;
+}
+
+/* One document of a font pick (player_font_import_documents), copied into the font inbox
+   and imported from there by content_import_font. */
+static bool content_import_font_document(void *ctx, int index, int count, const char *uri,
+                                         NkFontImportResult *one, char *error,
+                                         size_t error_size) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    char path[NK_MAX_PATH];
+    job->font_document = one;
+    job->font_index = index;
+    job->font_count = count;
+    return player_host_import_content_uri(uri, job->dir, true, content_import_options(job),
+                                          path, sizeof(path), NULL, error, error_size);
+}
+
+static int SDLCALL content_import_worker(void *ctx) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    if (job->font) {
+        job->ok = player_font_import_documents(job->fonts, content_import_font_document,
+                                               content_import_cancelled, job, &job->font_result,
+                                               job->error, sizeof(job->error));
+    } else {
+        job->ok = player_host_import_content_uri(job->uri, job->dir, false,
+                                                content_import_options(job), job->path,
+                                                sizeof(job->path), NULL, job->error,
+                                                sizeof(job->error));
+    }
     if (!SDL_CompareAndSwapAtomicInt(&job->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {
         content_import_release(job);
     }
@@ -380,12 +416,16 @@ static void content_import_refused(PlayerApp *app, bool font, const char *error)
     }
 }
 
-static void content_import_start(PlayerApp *app, const char *uri, bool font) {
+/* A disc image's document (uri), or a font pick's documents (fonts, owned from here on). */
+static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick *fonts) {
+    bool font = fonts != NULL;
     PlayerContentImport *job = (PlayerContentImport *)calloc(1, sizeof(*job));
     if (!job) {
+        player_font_pick_free(fonts);
         content_import_refused(app, font, "Out of memory while starting the import.");
         return;
     }
+    job->fonts = fonts;
     char sep = nk_platform_path_separator();
     int n = -1;
     if (nk_platform_get_app_data_dir(job->data_root, sizeof(job->data_root))) {
@@ -393,18 +433,20 @@ static void content_import_start(PlayerApp *app, const char *uri, bool font) {
                  : snprintf(job->dir, sizeof(job->dir), "%s%cimports", job->data_root, sep);
     }
     if (n <= 0 || (size_t)n >= sizeof(job->dir)) {
-        free(job);
+        content_import_release(job);
         content_import_refused(app, font, "Nakagawa could not locate its imports folder.");
         return;
     }
-    size_t uri_size = strlen(uri) + 1u;
-    job->uri = (char *)malloc(uri_size);
-    if (!job->uri) {
-        free(job);
-        content_import_refused(app, font, "Out of memory while retaining the picked document.");
-        return;
+    if (!font) {
+        size_t uri_size = strlen(uri) + 1u;
+        job->uri = (char *)malloc(uri_size);
+        if (!job->uri) {
+            content_import_release(job);
+            content_import_refused(app, font, "Out of memory while retaining the picked document.");
+            return;
+        }
+        memcpy(job->uri, uri, uri_size);
     }
-    memcpy(job->uri, uri, uri_size);
     snprintf(job->library_path, sizeof(job->library_path), "%s", app->library.library_path);
     job->font = font;
     job->origin = app->active_view;
@@ -461,7 +503,7 @@ static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
     player_app_finish_content_import(app, false);
     if (player_stage_is_content_uri(selected_path)) {
-        content_import_start(app, selected_path, false);
+        content_import_start(app, selected_path, NULL);
         return;
     }
     player_inspect_picked_file(app, selected_path);
@@ -584,37 +626,43 @@ static void trigger_file_picker(SDL_Window *window, PlayerApp *app) {
                             on_file_dialog_callback, app);
 }
 
-/* On a desktop a picked PGF identifies the folder; a provider pick is a
- * single document and is imported as such. */
+/* On a desktop a picked PGF identifies the folder; a provider pick is a set
+ * of documents, every one of which is imported (#4031). The whole list is
+ * queued, as one PlayerFontPick. */
 static void on_font_files_dialog_callback(void *userdata, const char *const *filelist, int filter) {
     (void)userdata;
     (void)filter;
     if (!filelist) {
         fprintf(stderr, "[PLAYER] The font picker could not open: %s\n", SDL_GetError());
     } else if (filelist[0]) {
-        player_queue_picked_path(&s_font_pick, filelist[0]);
+        PlayerFontPick *pick = player_font_pick_from_list(filelist);
+        void *old = SDL_SetAtomicPointer(&s_font_pick, pick ? (void *)pick
+                                                            : (void *)&s_pick_allocation_failed);
+        if (old != &s_pick_allocation_failed) player_font_pick_free((PlayerFontPick *)old);
     }
 }
 
 static void player_take_font_pick(PlayerApp *app) {
     if (s_content_import) return;
-    char *path = (char *)SDL_SetAtomicPointer(&s_font_pick, NULL);
-    if (!path) return;
-    if (path == &s_pick_allocation_failed) {
-        content_import_refused(app, true, "Out of memory retaining the picked font.");
+    void *taken = SDL_SetAtomicPointer(&s_font_pick, NULL);
+    if (!taken) return;
+    if (taken == &s_pick_allocation_failed) {
+        content_import_refused(app, true, "Out of memory retaining the picked fonts.");
         return;
     }
+    PlayerFontPick *pick = (PlayerFontPick *)taken;
     char folder[NK_MAX_PATH];
-    if (player_stage_is_content_uri(path)) {
-        content_import_start(app, path, true);
-    } else if (player_path_parent_folder(path, folder, sizeof(folder))) {
+    if (player_stage_is_content_uri(pick->paths[0])) {
+        content_import_start(app, NULL, pick);
+        return;
+    } else if (player_path_parent_folder(pick->paths[0], folder, sizeof(folder))) {
         player_ui_test_report_pick_taken("fonts");
         player_app_remember_picker_folder(app, folder, true);
         (void)player_app_fonts_import_folder(app, folder);
     } else {
         content_import_refused(app, true, "The picked font file's folder could not be read.");
     }
-    free(path);
+    player_font_pick_free(pick);
 }
 
 static void trigger_font_folder_picker(SDL_Window *window, PlayerApp *app) {

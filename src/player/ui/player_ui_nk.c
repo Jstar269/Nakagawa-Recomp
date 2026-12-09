@@ -1052,6 +1052,9 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     }
     model.title_name = game->title_name;
     model.disc_id = game->disc_id;
+    /* While a font is not the user's own, a card that offers Add to library points to
+       Settings, PSP fonts (#4031). */
+    model.fonts_hint = player_preflight_fonts_pointer(preflight);
     model.badge = nk_disc_id_is_non_retail_key(game->disc_id) ? NK_UI_STR(ADAPTER_BADGE_UNOFFICIAL) : NULL;
     model.iso_path = game->source_image_path[0] ? game->source_image_path : game->iso_path;
     if (model.kind == PLAYER_UI_DISC_BLOCKED) {
@@ -1442,6 +1445,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
+    model.host = nk_platform_host_kind();
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
         case VIEW_CHEAT_DB:
@@ -2473,7 +2477,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             }
             case VIEW_DEVELOPER_LOG: focus = PLAYER_UI_ID_DEVELOPER_LOG_CLOSE; break;
-            case VIEW_PSP_FONTS: focus = PLAYER_UI_ID_SETTINGS_PSP_FONTS; break;
+            case VIEW_PSP_FONTS:
+                /* A device has no Get fonts from my PSP (#4031). */
+                focus = player_ui_host_is_pc(nk_platform_host_kind())
+                    ? PLAYER_UI_ID_SETTINGS_PSP_FONTS : PLAYER_UI_ID_SETTINGS_IMPORT_FONTS;
+                break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
                    next. CANCEL is the download's only control; a finished check

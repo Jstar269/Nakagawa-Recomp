@@ -851,6 +851,9 @@ bool player_preflight_check_blocks(const PlayerPreflightCheck *check);
 /* The first blocking check, or NULL when the game can be added. */
 const PlayerPreflightCheck *player_preflight_blocking_check(
     const PlayerCompatibilityPreflight *preflight);
+/* True when the disc card points to Settings, PSP fonts (#4031): the fonts check is there
+   and not every PSP font is the user's own. */
+bool player_preflight_fonts_pointer(const PlayerCompatibilityPreflight *preflight);
 
 #define PLAYER_DEV_LOG_LINES 256
 #define PLAYER_DEV_LOG_LINE_MAX 240
@@ -2860,7 +2863,37 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+/* The message for an import's result: how many of its files were imported and, for each one
+   that was not, its name and why (also one stderr line each). */
 bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
+
+/* One answer of the font picker (#4031), held whole until the main thread takes it: every
+   path or content:// document it returned, in order. picked is how many it returned; count
+   how many are held, at most NK_FONT_IMPORT_MAX_FILES. One allocation; free it with
+   player_font_pick_free. */
+typedef struct {
+    int picked;
+    int count;
+    char *paths[NK_FONT_IMPORT_MAX_FILES];
+} PlayerFontPick;
+/* The picker's NULL-terminated list as one PlayerFontPick; NULL for an empty list or when
+   memory runs out. */
+PlayerFontPick *player_font_pick_from_list(const char *const *filelist);
+void player_font_pick_free(PlayerFontPick *pick);
+/* Import one picked document into the font cache: one is the result of that one file,
+   index and count say which of the pick it is. False with error when the document could not
+   be copied or imported. */
+typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int index, int count, const char *uri,
+                                           NkFontImportResult *one, char *error,
+                                           size_t error_size);
+/* Import every document of a pick in turn through import_one, merged into one result. A
+   document that could not be copied or imported is an outcome that is not imported, with
+   its name and the reason, never a silent skip. cancelled is asked before each document.
+   False with error only when the pick as a whole is refused (more files than one import
+   holds, out of memory) or the import was cancelled. */
+bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocumentImportFn import_one,
+                                  bool (*cancelled)(void *ctx), void *ctx,
+                                  NkFontImportResult *merged, char *error, size_t error_size);
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,

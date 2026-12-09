@@ -12518,6 +12518,16 @@ const PlayerPreflightCheck *player_preflight_blocking_check(
     return NULL;
 }
 
+bool player_preflight_fonts_pointer(const PlayerCompatibilityPreflight *preflight) {
+    if (!preflight) return false;
+    for (size_t i = 0; i < preflight->count; i++) {
+        if (strcmp(preflight->checks[i].code, "SYSTEM_FONTS") == 0) {
+            return preflight->checks[i].status != PREFLIGHT_OK;
+        }
+    }
+    return false;
+}
+
 static void player_preflight_add(PlayerCompatibilityPreflight *preflight,
                                  const char *code, PlayerPreflightStatus status,
                                  const char *message, const unsigned int *issues,
@@ -14641,20 +14651,43 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
         player_app_refresh_font_status(app);
         return false;
     }
-    if (result->imported_count == 0) {
-        /* Say why, from the first file that was not used: a refusal, or several files for one slot. */
-        const char *reason = "no .pgf file names a PSP font slot";
-        for (int i = 0; i < result->file_count; i++) {
-            if (result->files[i].detail[0] != '\0' && strstr(result->files[i].detail, "not imported") != NULL) {
-                reason = result->files[i].detail;
-                break;
-            }
-            if (result->files[i].detail[0] != '\0' && strncmp(result->files[i].detail, "refused", 7) == 0) {
-                reason = result->files[i].detail;
-            }
+    /* Every file the import considered and did not import is named, with its reason, on one
+       stderr line each and after the counts in the message (#4031): the screen shows two
+       lines of it, so the counts lead. */
+    char skipped_list[NK_FONT_TEXT_MAX] = "";
+    int skipped = 0;
+    for (int i = 0; i < result->file_count && i < NK_FONT_IMPORT_MAX_FILES; i++) {
+        const NkFontFileOutcome *file = &result->files[i];
+        const char *why = file->detail[0] != '\0' ? file->detail : "not imported";
+        char entry[320];
+        if (file->imported) continue;
+        fprintf(stderr, "[PLAYER] FONT_NOT_IMPORTED: %s: %s\n", file->name, why);
+        if (strncmp(why, "not imported: ", 14) == 0) why += 14;
+        snprintf(entry, sizeof(entry), "%s%.100s (%.200s)", skipped > 0 ? "; " : "",
+                 file->name[0] != '\0' ? file->name : "a file", why);
+        player_font_append(skipped_list, sizeof(skipped_list), entry);
+        skipped++;
+    }
+    if (skipped > 0) fflush(stderr);
+    if (result->imported_count == 0 && result->file_count > 0) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
+                 "No font was imported from %d font file%s. Not imported: %.900s.",
+                 result->file_count, result->file_count == 1 ? "" : "s", skipped_list);
+        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+    } else if (result->imported_count == 0) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
+                 "No font was imported: no .pgf file names a PSP font slot.");
+        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+    } else if (skipped > 0) {
+        char replacements[96] = "";
+        if (result->replacement_count > 0) {
+            snprintf(replacements, sizeof(replacements), " (%d %s, not your PSP's own)",
+                     result->replacement_count,
+                     result->replacement_count == 1 ? "is a replacement font" : "are replacement fonts");
         }
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
-                 "No font was imported: %.400s.", reason);
+                 "Imported %d of %d font files into the player's font cache%s. Not imported: %.800s.",
+                 result->imported_count, result->file_count, replacements, skipped_list);
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
     } else if (result->replacement_count > 0) {
         /* A replacement font is imported, but it is not the PSP's own, so the message does
@@ -14672,6 +14705,113 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
     }
     player_app_refresh_font_status(app);
     return result->imported_count > 0;
+}
+
+PlayerFontPick *player_font_pick_from_list(const char *const *filelist) {
+    size_t bytes = sizeof(PlayerFontPick);
+    int picked = 0;
+    PlayerFontPick *pick;
+    char *text;
+    if (!filelist || !filelist[0]) return NULL;
+    while (filelist[picked]) {
+        if (picked < NK_FONT_IMPORT_MAX_FILES) bytes += strlen(filelist[picked]) + 1u;
+        if (picked == INT_MAX - 1) break;
+        picked++;
+    }
+    pick = (PlayerFontPick *)calloc(1, bytes);
+    if (!pick) return NULL;
+    pick->picked = picked;
+    pick->count = picked < NK_FONT_IMPORT_MAX_FILES ? picked : NK_FONT_IMPORT_MAX_FILES;
+    text = (char *)(pick + 1);
+    for (int i = 0; i < pick->count; i++) {
+        size_t size = strlen(filelist[i]) + 1u;
+        memcpy(text, filelist[i], size);
+        pick->paths[i] = text;
+        text += size;
+    }
+    return pick;
+}
+
+void player_font_pick_free(PlayerFontPick *pick) {
+    free(pick);
+}
+
+/* Add one document's outcome to the merged result. */
+static void player_font_merge_outcome(NkFontImportResult *merged, const NkFontFileOutcome *file) {
+    if (merged->file_count >= NK_FONT_IMPORT_MAX_FILES) return;
+    merged->files[merged->file_count++] = *file;
+}
+
+bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocumentImportFn import_one,
+                                  bool (*cancelled)(void *ctx), void *ctx,
+                                  NkFontImportResult *merged, char *error, size_t error_size) {
+    NkFontImportResult *one;
+    if (error && error_size) error[0] = '\0';
+    if (!merged) return false;
+    memset(merged, 0, sizeof(*merged));
+    if (!pick || pick->count <= 0 || !import_one) {
+        if (error && error_size) snprintf(error, error_size, "no font file was picked");
+        return false;
+    }
+    if (pick->picked > NK_FONT_IMPORT_MAX_FILES) {
+        if (error && error_size) {
+            snprintf(error, error_size, "%d files were picked, and one import takes at most %d; "
+                     "choose fewer at a time", pick->picked, NK_FONT_IMPORT_MAX_FILES);
+        }
+        return false;
+    }
+    one = (NkFontImportResult *)malloc(sizeof(*one));
+    if (!one) {
+        if (error && error_size) snprintf(error, error_size, "out of memory while importing the fonts");
+        return false;
+    }
+    for (int i = 0; i < pick->count; i++) {
+        char reason[NK_FONT_DETAIL_MAX] = "";
+        const char *uri = pick->paths[i];
+        bool ok;
+        if (cancelled && cancelled(ctx)) {
+            if (error && error_size) snprintf(error, error_size, "the import was cancelled");
+            free(one);
+            return false;
+        }
+        memset(one, 0, sizeof(*one));
+        ok = import_one(ctx, i, pick->count, uri, one, reason, sizeof(reason));
+        if (ok && one->file_count > 0) {
+            for (int f = 0; f < one->file_count && f < NK_FONT_IMPORT_MAX_FILES; f++) {
+                player_font_merge_outcome(merged, &one->files[f]);
+            }
+            for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
+                if (one->slot_imported[slot]) merged->slot_imported[slot] = true;
+            }
+            for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+                if (one->latin_index_imported[index]) merged->latin_index_imported[index] = true;
+            }
+            merged->imported_count += one->imported_count;
+            merged->replacement_count += one->replacement_count;
+        } else {
+            /* Not copied, or refused before the reader saw it: the document's own name when
+               the import got that far, else the .pgf name its URI carries, else its place in
+               the pick. */
+            NkFontFileOutcome failed;
+            char name[sizeof(failed.name)] = "";
+            char ignored[256];
+            memset(&failed, 0, sizeof(failed));
+            if (one->file_count > 0 && one->files[0].name[0] != '\0') {
+                snprintf(name, sizeof(name), "%s", one->files[0].name);
+            } else if (!player_stage_content_uri_font_filename(uri, name, sizeof(name), ignored,
+                                                               sizeof(ignored))) {
+                snprintf(name, sizeof(name), "file %d of %d", i + 1, pick->count);
+            }
+            snprintf(failed.name, sizeof(failed.name), "%s", name);
+            failed.slot = -1;
+            failed.latin_index = -1;
+            snprintf(failed.detail, sizeof(failed.detail), "not imported: %.900s",
+                     reason[0] != '\0' ? reason : "the file could not be read");
+            player_font_merge_outcome(merged, &failed);
+        }
+    }
+    free(one);
+    return true;
 }
 
 bool player_app_fonts_import_from_psp(PlayerApp *app) {
