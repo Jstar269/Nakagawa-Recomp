@@ -1323,6 +1323,10 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         enter = _c_function_body(gui, "gui_pause_enter")
         self.assert_has(enter, r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening the pause menu no longer lets the display sleep")
+        # The setter only runs if the entry guard lets a closed menu through.
+        self.assert_has(enter, r"if \(!s_sdl3 \|\| s_pause_open\) return;\s*"
+                               r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
+                        "opening a closed pause menu no longer reaches the play-paused setter")
         leave = _c_function_body(gui, "gui_pause_leave")
         self.assert_has(leave, r"s_pause_open = 0;\s*sdl3vk_set_play_paused\(0\);",
                         "closing the pause menu no longer keeps the display awake")
