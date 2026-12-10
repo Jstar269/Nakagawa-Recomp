@@ -16108,7 +16108,11 @@ static void test_texture_pack_path_rules(void) {
         "\\\\.\\pipe\\nakagawa-texpack-test", "//./COM1", "\\??\\C:\\packs",
         "\\\\?\\GLOBALROOT\\Device\\NakagawaTexpackTest", "\\\\?\\COM1",
         "C:\\packs\\NUL", "C:\\packs\\cOn .png", "C:\\packs\\LPT1:",
-        "C:\\packs\\" "COM\xc2\xb9", "\\\\?\\C:\\packs\\NUL"
+        "C:\\packs\\" "COM\xc2\xb9", "\\\\?\\C:\\packs\\NUL",
+        /* A reserved name in a middle component is refused too, not only in the last one: no
+           Win32 folder can have that name, so the pack reader never sees the path. */
+        "C:\\packs\\NUL\\HD pack", "C:/packs/con.txt/HD pack", "C:\\packs\\COM1 \\HD pack",
+        "\\\\?\\C:\\packs\\LPT1\\HD pack", "\\\\server\\share\\AUX\\pack"
     };
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
         test_texture_pack_path_choice(devices[i], true, false, settings_path);
@@ -16117,15 +16121,18 @@ static void test_texture_pack_path_rules(void) {
     static const char *const folders[] = {
         "C:\\", "C:\\packs\\CONSOLE", "C:\\packs\\COM10", "C:/packs/HD pack",
         "\\\\server\\share\\pack", "\\\\?\\C:\\packs\\HD pack",
-        "\\\\?\\UNC\\server\\share\\pack", "//?/C:/packs/HD pack"
+        "\\\\?\\UNC\\server\\share\\pack", "//?/C:/packs/HD pack",
+        "C:\\packs\\CONSOLE\\HD pack", "C:\\packs\\COM10\\HD pack"
     };
     for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++)
         test_texture_pack_path_choice(folders[i], false, false, settings_path);
-    puts("TEXTURE_PACK_PATHS PASS: Windows devices refused by inspect, choose and settings load; "
+    puts("TEXTURE_PACK_PATHS PASS: Windows devices, a reserved name in any component included, "
+         "refused by inspect, choose and settings load; "
          "ordinary and extended-length filesystem choices retained");
 #else
     /* These are real POSIX folders and packs, not merely names accepted by a predicate. */
-    static const char *const leaves[] = {"NUL", "CON.txt", "COM\xc2\xb9", "C:\\packs", "\\\\?\\pack"};
+    static const char *const leaves[] = {"NUL", "CON.txt", "COM\xc2\xb9", "C:\\packs", "\\\\?\\pack",
+                                           "AUX/HD pack"};
     for (size_t i = 0; i < sizeof(leaves) / sizeof(leaves[0]); i++) {
         char folder[NK_MAX_PATH], ini[NK_MAX_PATH];
         int n = snprintf(folder, sizeof(folder), "%s/%s", native_test_get_root(), leaves[i]);

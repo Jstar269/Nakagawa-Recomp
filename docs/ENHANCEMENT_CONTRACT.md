@@ -1644,8 +1644,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   other games only (`nk_texrepl_names_game`; disc IDs compare in one form, upper case without `-` or `_`) or more
   than 64, and a folder that is not a full UTF-8 path under 512 bytes. On Windows the player also refuses a device
   path before reading the pack, using `nk_platform_path_is_device`: device namespaces, unsupported extended
-  namespaces and reserved DOS device names. Supported extended-length drive and UNC filesystem paths remain
-  usable; on POSIX, names such as `NUL` are ordinary folder names. Loading a saved choice applies the same path
+  namespaces and a reserved DOS device name in any component of the path, not only the last. Supported
+  extended-length drive and UNC filesystem paths remain usable; on POSIX, names such as `NUL` are ordinary
+  folder names. Loading a saved choice applies the same path
   check and reports a skipped choice in the settings notice. The runtime checks `[games]` again against
   the run's `SR_DISC_ID` when it reads the pack, so a `textures.ini` changed after the launch check is still refused
   for a game it does not name (a run with no `SR_DISC_ID` refuses a pack that names any game). A refused pack is

@@ -349,8 +349,8 @@ absence of regressions with a real game and pack have not been measured.
    it lists, and **Texture pack** turns on for that game.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
 
-Choose an ordinary filesystem folder. On Windows, device-namespace paths and reserved names such as `NUL` are
-refused before the pack is read; supported extended-length drive and network-share folder paths remain usable.
+Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as
+`NUL` anywhere in them are refused before the pack is read; supported extended-length drive and network-share folder paths remain usable.
 On POSIX, those device-like names remain ordinary folder names. A saved device-path choice is skipped when
 settings load, with a notice counting the skipped choices.
 
