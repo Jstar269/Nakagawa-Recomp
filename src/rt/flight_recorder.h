@@ -338,6 +338,12 @@ const char *sr_flight_build_id(void);
  * "enhancements": {"ace": "<line>"}, and tools/flight_diff.py refuses to compare it. NULL or ""
  * clears it; an authentic run never calls this, so its bundle is unchanged. */
 void sr_flight_set_enhancements(const char *ace_line);
+/* Marks the run as executing a timing package's rewritten game logic (sr_timing_package_activate,
+ * recomp.h, #3946): the runtime block then carries "enhancements": {"timing": "<package id>"}
+ * (beside "ace" and "present_upscale" when those are on too), and tools/flight_diff.py refuses to
+ * compare it. The id is a validated package id, at most 64 characters of [a-z0-9._-]. NULL or ""
+ * clears it. */
+void sr_flight_set_timing_package(const char *package_id);
 /* Marks the run's window as upscaled (SR_PRESENT_UPSCALE, gpu_sdl3vk/fsr1_pass.h, and/or
  * SR_MOVIE_UPSCALE, gpu_sdl3vk/anime4k_pass.h; the mode is up to 31 characters, e.g.
  * "fsr1+movie-anime4k"): the runtime
@@ -439,6 +445,7 @@ static inline void sr_watch_set_thread_source(SrWatchThreadSource source) { (voi
 static inline void sr_flight_init(void) {}
 static inline const char *sr_flight_build_id(void) { return ""; }
 static inline void sr_flight_set_enhancements(const char *ace_line) { (void)ace_line; }
+static inline void sr_flight_set_timing_package(const char *package_id) { (void)package_id; }
 static inline void sr_flight_set_present_upscale(const char *mode) { (void)mode; }
 static inline int sr_flight_class_enabled(uint32_t event_class) {
     (void)event_class;
