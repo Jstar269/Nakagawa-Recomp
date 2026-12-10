@@ -1912,11 +1912,22 @@ class TestPlayerPackageRoute(unittest.TestCase):
         manifest = release / "source" / "assets" / "prereq_manifest.json"
         self.assertEqual(release_layout_problems(release, manifest, path_value), [])
 
+        # An installed Vulkan SDK the way the LunarG installer leaves one, named by VULKAN_SDK
+        # and VK_SDK_PATH (#4199). Its header stops any compile that includes it, so a build
+        # that reached it instead of the bundle's ucrt64 headers fails by name.
+        installed_sdk = self.root / "InstalledVulkanSDK" / "1.4.999.0"
+        (installed_sdk / "Include" / "vulkan").mkdir(parents=True)
+        (installed_sdk / "Include" / "vulkan" / "vulkan.h").write_text(
+            '#error "the build used an installed Vulkan SDK, not the bundle (#4199)"\n', encoding="ascii")
+        (installed_sdk / "Lib").mkdir()
+        (installed_sdk / "Lib" / "vulkan-1.lib").write_bytes(b"not an import library\n")
+
         session = {name.casefold() for name in WINDOWS_SESSION_VARIABLES}
         environment = {key: value for key, value in self._isolated_profile_env().items()
                        if key.casefold() in session}
         environment.update(PATH=path_value, NK_BUILD_ROOT=str(self.root / "b"),
-                           SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+                           SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                           VULKAN_SDK=str(installed_sdk), VK_SDK_PATH=str(installed_sdk))
         built = subprocess.run(
             [str(self.harness), "--build-package", str(release / "bin"), str(self.user_root), DISC_ID,
              str(self.user_root / "logs")],
@@ -1928,6 +1939,18 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(Path(route.get("bundle", "")).resolve(), prereqs.resolve(), built.stdout)
         self.assertEqual(Path(route["python"]).resolve(), (prereqs / "python" / "python.exe").resolve())
         self.assertEqual(Path(route["cli"]).resolve(), (release / "source" / "tools" / "nk_cli.py").resolve())
+        # Every quoted search path on the build's compile and link lines is the release's or
+        # the test's own, and the Vulkan ones are the bundle's.
+        build_log = (self.user_root / "logs" / f"build_{DISC_ID}.log").read_text(
+            encoding="utf-8", errors="replace")
+        search_paths = re.findall(r'-[IL]"([^"]+)"', build_log)
+        bundle_prefix = (prereqs / "msys64" / "ucrt64").resolve()
+        self.assertIn(bundle_prefix, {Path(path).resolve().parent for path in search_paths})
+        for path in search_paths:
+            resolved = Path(path).resolve()
+            self.assertTrue(resolved.is_relative_to(release.resolve())
+                            or resolved.is_relative_to(self.root.resolve()), path)
+            self.assertFalse(resolved.is_relative_to(installed_sdk.resolve()), path)
         validated = self.run_validator()
         self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
 
