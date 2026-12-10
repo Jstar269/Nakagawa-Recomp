@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
+from test_ci_test_shards import _posix_sh_env
 from test_codegen_runtime_modules import OVERLAY_LINK, basic_code_overlay
 from test_import_name_safety import build_synthetic_import_prx
 from import_fixtures import build_module_elf
@@ -1537,6 +1538,11 @@ class CompileObjectReuseTests(unittest.TestCase):
             self.skipTest("TOOLCHAIN_MISSING: the compile-phase reuse test needs gcc")
         if self.make is None:
             self.skipTest("the compile-phase reuse test needs make")
+        # The recipes call mkdir -p, which mingw32-make runs through sh (cmd.exe otherwise).
+        self.sh_env = _posix_sh_env()
+        if self.sh_env is None:
+            self.skipTest("POSIX_SH_MISSING: no POSIX sh on PATH or in the Git for Windows install; "
+                          "the compile-phase recipes use mkdir -p (docs/SETUP.md PATH order)")
         assert self.make is not None
         scratch = tempfile.TemporaryDirectory(prefix="nk-object-reuse-")
         self.addCleanup(scratch.cleanup)
@@ -1553,7 +1559,7 @@ class CompileObjectReuseTests(unittest.TestCase):
     def compile(self, build: str, opt: str = "-O0", *, extra: str = "",
                 library_cache=None, jobs: int = 2) -> tuple[int, str]:
         build_dir = (self.root / build).as_posix()
-        env = dict(os.environ, BUILD_DIR=build_dir, OPT=opt,
+        env = dict(self.sh_env, BUILD_DIR=build_dir, OPT=opt,
                    EXTRA=f"{build_dir}/{extra}" if extra else "")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
