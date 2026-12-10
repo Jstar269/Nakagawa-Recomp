@@ -2207,7 +2207,7 @@ check (the one slow step).
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title), each at most 16 MiB: a longer run keeps its first and latest parts and one `[nakagawa] OUTPUT_CUT:` line between them ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |

@@ -213,6 +213,7 @@ The **Where** column of each table names the places a code can appear:
 | `PACKAGE_PRIVATE_IDENTITY_PATH` | route | A retail title's package, which records local executable and module hashes, would be written inside the repository. |
 | `PACKAGE_PSP_HEADER_REQUIRED` | route | The manifest takes BSS metadata from the PSP header, and no `--psp-header` was given. |
 | `PACKAGE_REBUILD_NOT_INCOMPATIBLE` | player | Rebuild was asked for, but the package is not marked incompatible (it is missing or already usable). |
+| `PACKAGE_REBUILD_REQUIRED` | player | The package's game program was built by an older Nakagawa and writes its log without a size limit, so it is not started (#3750). Rebuild the package; nothing was started, and the package and saves are unchanged. |
 | `PACKAGE_REPORT_TOO_LARGE` | route | The package's `build-report.json` would exceed the size or structure limits of the package reader. |
 | `PACKAGE_REUSE_INVALID` | route | The reusable generated-code source is missing, incomplete or fails its cache check, or the reuse options conflict. |
 | `PACKAGE_REUSE_REFUSED` | route | The reusable package's cache key differs from this build's, so its generated C is not reused. |

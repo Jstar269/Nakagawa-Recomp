@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h> /* getenv: nk_shared_output_relayed_env */
 #include <string.h> /* memcpy, memset: the SHA-256 below */
 
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
@@ -91,8 +92,29 @@ bool nk_shared_text_copy(char *out, size_t out_capacity, const char *text,
 
 void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes);
 
-/* Writes the same formatted line to stderr_stream and, when path is nonempty, to an
- * append-binary event file. The caller supplies one timestamp for both records. */
+/* The bounded-output launch capability (#3750), version 1. A launcher that reads the game's
+ * stdout and stderr through a pipe and keeps the file itself sets SR_OUTPUT_RELAY to this
+ * value; a runtime that knows the capability then writes every boot event to stderr only, so
+ * each one reaches the launcher in order with the rest of its output, and never appends to
+ * SR_BOOT_EVENT_FILE itself. The launcher asks a package's executable whether it holds this
+ * text (nk_launch_runtime_relays_output) and refuses to start one that does not. A later,
+ * incompatible version of the hand-off gets a new value. */
+#define NK_OUTPUT_RELAY_ENV "SR_OUTPUT_RELAY"
+#define NK_OUTPUT_RELAY_VERSION "nakagawa-output-relay-1"
+
+/* True when the launcher relays this process's output (SR_OUTPUT_RELAY holds this version). */
+bool nk_shared_output_relayed(void);
+/* The same test for the runtime's own named-stop writers (recomp.c, hle.c,
+ * hle_kernel_module.c, sched.c), which some selftests link without this file's definitions:
+ * relayed, each writes its stop line to stderr instead of appending it to the file. */
+static inline bool nk_shared_output_relayed_env(void) {
+    const char *value = getenv(NK_OUTPUT_RELAY_ENV);
+    return value && strcmp(value, NK_OUTPUT_RELAY_VERSION) == 0;
+}
+
+/* Writes the formatted line to stderr_stream and, when SR_BOOT_EVENT_FILE names a file and the
+ * output is not relayed, also appends it to that file. Relayed, the stderr line is the record
+ * (the launcher writes the file). The caller supplies one timestamp for both records. */
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args);

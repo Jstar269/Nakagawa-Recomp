@@ -876,6 +876,12 @@
         "player"
       ]
     },
+    "PACKAGE_REBUILD_REQUIRED": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
     "PACKAGE_REPORT_TOO_LARGE": {
       "stage": "package",
       "in": [

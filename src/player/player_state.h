@@ -1232,6 +1232,13 @@ struct PlayerApp {
     char online_play_console_note[160];
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
+    /* What a relayed run's lines said (#3750), read as the relay hands them on rather than
+       from the file, whose middle may be left out: a line that starts "BOOT_EVENT ", and the
+       last named stop. Cleared by each launch. */
+    bool relay_boot_event_seen;
+    bool relay_semantic_stop;
+    char relay_stop_boundary[96];
+    unsigned int relay_stop_issue;
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -2763,6 +2770,11 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 #define PLAYER_GAME_START_NOTE_MS 5000u
 #define PLAYER_GAME_START_TIMEOUT_MS 15000u
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms);
+
+/* For a caller that waited for the game itself (the command line's launches): finish reading
+ * the ended game's output, so its run file is complete and every boot event read (#3750).
+ * The game must have exited or been stopped. Nothing to do when its output was not relayed. */
+void player_app_finish_game_output(PlayerApp *app);
 
 /* Commit the inspected, successfully staged title to the persistent library
  * and enter PLAYER_VIEW_READY_LIBRARY. Runtime readiness remains separate:

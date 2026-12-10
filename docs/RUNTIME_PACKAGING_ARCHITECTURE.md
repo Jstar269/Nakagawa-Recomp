@@ -524,8 +524,30 @@ are exactly the components the build tools compare before they reuse a
 package, so "outdated" means "a rebuild would change it".
 
 An outdated package is not incompatible. Nothing in the format changed, the
-validator accepts it, and it launches. A package that records no identity
-(no planner digest, as hand-made fixtures have) is not judged at all.
+validator accepts it, and it launches, with the one exception below. A package
+that records no identity (no planner digest, as hand-made fixtures have) is not
+judged at all.
+
+**A package whose game program writes its own log needs one rebuild
+([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).** The
+launcher reads a running game's output through a pipe and writes the run file
+itself, within a fixed bound ([A game's output and its bound](#a-games-output-and-its-bound)).
+A game program (the runtime in a package) built before that appends its boot
+events to the run file on its own, around any bound, so a long run could still
+fill the disk. Such a package is not started, outdated or not: the player shows
+`PACKAGE_REBUILD_REQUIRED` ("Rebuild needed": the game was built by an older
+Nakagawa, rebuild it to play it, your saves are not changed), and Play anyway
+does not start it either. The check runs before anything is touched, so the
+package, the shared Memory Stick and the saves stay as they were; one rebuild
+(Rebuild, or Rebuild all) brings the package up to date. The launcher asks the
+executable whether it relays its output: the text `nakagawa-output-relay-1`
+(`NK_OUTPUT_RELAY_VERSION` in `src/core/nk_shared_helpers.h`) is in every game
+program that does, found in its bytes as the cheats markers are, so the check
+needs no package format change. A launch with no run file (a bare runtime
+started by hand) relays nothing and refuses nothing. This replaces the earlier
+rule that every outdated compatible package stays launchable: a log that grows
+without limit while a game runs was a release must-fix, and only the launcher,
+not an older game program, can keep the file within its bound.
 
 **How a future release bumps it: it does not have to.** Any change to those
 files moves the identity, so every release that changes the runtime or the
@@ -547,7 +569,8 @@ What the player does (it suggests a rebuild and never forces one):
   at the next start while outdated games remain.
 * Each outdated card says "Built by an older Nakagawa. Rebuild for the latest
   fixes.", and the title page offers Rebuild beside PLAY. PLAY asks once a
-  session (Rebuild now or Play anyway); Play anyway launches as before.
+  session (Rebuild now or Play anyway); Play anyway launches as before, except
+  a package that needs the one rebuild above.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD PACKAGE. The library line counts ("Rebuilding 2 of 5", or
@@ -598,6 +621,39 @@ for its own package folder and is only ever moved back into it.
 Saves live outside the package and are not touched, and the cache keeps its
 reuse: when only the runtime changed, the generated C is kept and only the
 native objects are rebuilt.
+
+### A game's output and its bound
+
+While a game runs, the launcher reads its stdout and stderr through a pipe on a
+thread of its own (`src/core/nk_launch.c`) and writes them to the run file,
+`player-boot-<pid>-<n>.events` in the cache folder, which becomes
+`logs/game-<DISC_ID>-last.txt` when the game ends. The file never passes
+16 MiB (`NK_LAUNCH_RUN_LOG_MAX_BYTES`), however long the game runs, and the
+launcher holds a fixed amount of memory for it:
+
+* Output up to 16 MiB is the file, byte for byte.
+* Past that, the file keeps the run's first MiB (startup, versions, the first
+  failure), then one line that says what was left out, then the latest output:
+  at least the last 8 MiB, up to the bound. The line reads
+  `[nakagawa] OUTPUT_CUT: <N> bytes of this run's output were left out here to
+  keep this file within 16 MiB: ...`, with how much the run had written by then.
+* The `BOOT_EVENT` lines of the part left out follow that line (the latest 64 of
+  them; the line counts any others), so a stop or a stall the run reported
+  stays in its log.
+* Every line that holds `BOOT_EVENT` reaches the player as it is read, before
+  the file is written, wherever the bound later cuts: a named stop in the part
+  left out still names the card. Once the player reads them, a game that writes
+  more than 256 KiB of such lines faster than the player takes them waits for
+  it; none is dropped.
+* A write the file refuses is reported, as before: the developer log and the
+  launcher's stderr name the OS error, and the run's output is not hidden.
+
+The game program writes its events to stderr only when the launcher relays its
+output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that
+was ended without a stop (a crash, a killed process) leaves its run file behind;
+the next start removes such files from the cache folder, never one a launcher
+that still runs holds open, and never through a link. Android has no relay yet:
+its game writes the run log itself (#3750 tracks it).
 
 ### Generated-code stage reuse (bring-up)
 
@@ -1036,7 +1092,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |
 | `Nakagawa\saves\Memory Stick\` | the shared Memory Stick (#2744), the root (`SR_MEMSTICK`) of every package launch that is not given an `SR_MEMSTICK`. Beside it are the layout record `nakagawa-saves.json`, `Kept copies\`, the move's and the lock's own files, and the per-game `<DISC_ID>\` folders of v0.0.1 to v0.0.3, left as they are for an older player (a launch other than a package launch still uses its `<DISC_ID>\` folder when it has no root of its own) | runtime, player |
-| `Nakagawa\logs\` | `game-<DISC_ID>-last.txt`, the last game session's output; the player's build logs (`build_<DISC_ID>.log`, `build_<DISC_ID>_progress.jsonl`) and `prerequisite-fetch.log` | player |
+| `Nakagawa\logs\` | `game-<DISC_ID>-last.txt`, the last game session's output, at most 16 MiB ([its bound](#a-games-output-and-its-bound)); the player's build logs (`build_<DISC_ID>.log`, `build_<DISC_ID>_progress.jsonl`) and `prerequisite-fetch.log` | player |
 | `Nakagawa\cache\` | the platform cache folder (`NK_PATH_CACHE`) | player |
 | `Nakagawa\fonts\` | optional UI font overrides | user |
 
