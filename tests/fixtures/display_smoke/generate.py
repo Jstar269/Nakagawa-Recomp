@@ -1421,6 +1421,163 @@ def cheats_windowed(build_dir: Path, win32: bool | None = None) -> int:
     return 0
 
 
+# The twin-refusal title (#2150): the display-smoke title's own runtime objects, driver.c and its
+# main included, linked with this guest instead of the recompiled one. The software renderer reports
+# a refused twin allocation only through the hook driver.c registers when SR_ACE turns Ace Mode on
+# (ge_set_twin_refusal_report), so a run of this title is the one place that registration can be
+# seen: the selftests link ge.c without driver.c. The guest is C, because the display-smoke guest
+# draws nothing through the GE (its one PRIM has no vertices) and the twin is decided at the first
+# colour write. It writes a list that draws one sprite, then runs it through the production software
+# renderer while the twin's slots (ge.c ge_twin_alloc: 0x100000 slots of 8 bytes) are refused as
+# out of memory. The link wraps calloc (mk/smoke_gates.mk); nothing else in the runtime changes.
+TWIN_REFUSAL_TITLE_STEM = "twin-refusal-title"
+TWIN_REFUSAL_LIST = 0x08900000
+TWIN_REFUSAL_VERTICES = 0x08900100
+TWIN_REFUSAL_EVENT = "BOOT_EVENT phase=twin_refused reason=allocation_failed"
+TWIN_REFUSAL_ACE_LINE = ("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;"
+                         "tess=off;twin=on")
+
+
+def twin_refusal_title_source() -> str:
+    """The C guest of the twin-refusal title, registered at the display-smoke entry."""
+    return f"""// Written by tests/fixtures/display_smoke/generate.py (twin-refusal-title); do not edit.
+#include "recomp.h"
+#include "ge_shared.h"
+
+#include <stdio.h>
+#include <string.h>
+
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
+static int s_twin_slots_armed, s_twin_slots_refused;
+
+/* While armed, the twin's slots (ge.c ge_twin_alloc) are refused as out of memory. */
+void *__wrap_calloc(size_t count, size_t size) {{
+    if (s_twin_slots_armed && count == 0x00100000u && size == 8u) {{
+        s_twin_slots_refused++;
+        return NULL;
+    }}
+    return __real_calloc(count, size);
+}}
+
+static void twin_title_put32(uint32_t addr, uint32_t value) {{
+    memcpy(SR_HOST(addr), &value, sizeof value);
+}}
+
+static void twin_title_vertex(uint32_t addr, uint32_t rgba, float x, float y) {{
+    const float z = 0.0f;
+    twin_title_put32(addr, rgba);
+    memcpy(SR_HOST(addr + 4u), &x, sizeof x);
+    memcpy(SR_HOST(addr + 8u), &y, sizeof y);
+    memcpy(SR_HOST(addr + 12u), &z, sizeof z);
+}}
+
+/* One 16 x 16 through-mode sprite into the 8888 framebuffer at the start of VRAM. */
+static void twin_title_entry(CpuState *s) {{
+    static const uint32_t list[][2] = {{
+        {{0x10u, 0x{TWIN_REFUSAL_VERTICES >> 24:02x}u << 16}},          /* BASE */
+        {{0x9Cu, 0u}}, {{0x9Du, 512u | (0x04u << 16)}},  /* FBP, FBW */
+        {{0xD2u, 3u}}, {{0xD3u, 0u}},                    /* 8888, clear mode off */
+        {{0x1Du, 0u}}, {{0x1Eu, 0u}}, {{0x1Fu, 0u}},       /* no lighting, texture, fog */
+        {{0x22u, 0u}}, {{0x23u, 0u}}, {{0x24u, 0u}},       /* no alpha, depth, stencil test */
+        {{0x25u, 0u}}, {{0x27u, 0u}}, {{0x28u, 0u}},       /* no AA, colour test, logic op */
+        {{0xE7u, 1u}}, {{0xE8u, 0u}}, {{0xE9u, 0u}},       /* no depth write, no masks */
+        {{0x15u, 0u}}, {{0x16u, (271u << 10) | 479u}},   /* region */
+        {{0xD4u, 0u}}, {{0xD5u, (271u << 10) | 479u}},   /* scissor */
+        {{0x20u, 0u}}, {{0x21u, 0u}},                    /* no dither, no blend */
+        {{0x12u, (7u << 2) | (3u << 7) | (1u << 23)}},   /* 8888 colour, float position, through */
+        {{0x01u, 0x{TWIN_REFUSAL_VERTICES & 0xFFFFFF:06x}u}},                  /* VADDR */
+        {{0x04u, (6u << 16) | 2u}},                      /* one sprite */
+        {{0x0Fu, 0u}}, {{0x0Cu, 0u}},                    /* FINISH, END */
+    }};
+    for (uint32_t i = 0; i < sizeof list / sizeof list[0]; i++)
+        twin_title_put32(0x{TWIN_REFUSAL_LIST:08x}u + 4u * i, (list[i][0] << 24) | list[i][1]);
+    twin_title_vertex(0x{TWIN_REFUSAL_VERTICES:08x}u, 0xFF808080u, 0.0f, 0.0f);
+    twin_title_vertex(0x{TWIN_REFUSAL_VERTICES + 16:08x}u, 0xFF808080u, 16.0f, 16.0f);
+    s_twin_slots_armed = 1;
+    const uint32_t stopped = ge_run_list(0x{TWIN_REFUSAL_LIST:08x}u, 0);
+    s_twin_slots_armed = 0;
+    printf("TWIN_REFUSAL_TITLE ran=%d refused=%d twin_mode=%d\\n", stopped == 0u,
+           s_twin_slots_refused, ge_twin_mode());
+    fflush(stdout);
+    s->r[2] = 0;
+    s->pc = s->r[31];
+}}
+
+void sr_register_all(void) {{
+    sr_exec_span_reset();
+    (void)sr_exec_span_register(0x{ENTRY:08x}u, 0x{ENTRY + 8:08x}u);
+    sr_register(0x{ENTRY:08x}u, twin_title_entry);
+}}
+"""
+
+
+def twin_refusal_title(out: Path) -> int:
+    """Write the twin-refusal title's C guest (mk/smoke_gates.mk compiles and links it)."""
+    write_if_changed(out, twin_refusal_title_source().encode("ascii"))
+    return 0
+
+
+def twin_refusal(build_dir: Path) -> int:
+    """Run the twin-refusal title as the player starts a title with the twin asked for (#2150).
+
+    The Ace line carries twin=on and SR_BOOT_EVENT_FILE names the session's event file, as the
+    launcher sets them; the run is headless, so the software renderer draws. The refused allocation
+    must reach the event file as exactly one allocation_failed refusal, which only driver.c's
+    registration writes: a run whose driver registers no hook, or one that writes another reason,
+    fails here.
+    """
+    build_dir = build_dir.resolve()
+    executable = (build_dir / f"{TWIN_REFUSAL_TITLE_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / TWIN_REFUSAL_TITLE_STEM).resolve()
+    image_path = (build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()
+    command = [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}",
+               "none", "none"]
+    env = os.environ.copy()
+    # The run's Ace line and event file are this route's; nothing else may decide its twin.
+    for key in ("SR_DISC_ID", "SR_RECORD", "SR_REPLAY", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
+                "SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_VIDEO", "SR_UI_ROOT", "SR_EXIT_AT_VBLANK",
+                "SR_PADSCRIPT", "SR_PAUSE_SCRIPT", "SR_GE_CAPTURE_FRAME", "SR_GPU_GE",
+                "SR_GPU_TWIN_COLOR", "SR_GPU_TWIN_CAPTURE", "SR_ACE_REPORT", "SR_ACE_LOAD_AUTO",
+                "SR_QUIET"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory(prefix="display-smoke-twin-", dir=build_dir) as temp:
+        events_path = Path(temp) / "boot.events"
+        env.update({
+            "SDL_AUDIO_DRIVER": "dummy",
+            "SDL_AUDIODRIVER": "dummy",
+            "SR_WINDOW_HIDDEN": _window_hidden(),
+            "SR_ACE": TWIN_REFUSAL_ACE_LINE,
+            "SR_BOOT_EVENT_FILE": str(events_path),
+        })
+        completed = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
+                                   timeout=120, check=False)
+        events = events_path.read_text(encoding="utf-8") if events_path.is_file() else ""
+    output = completed.stdout + completed.stderr
+    stem = build_dir / TWIN_REFUSAL_TITLE_STEM
+    write_if_changed(Path(f"{stem}.stdout.log"), completed.stdout.encode("utf-8"))
+    write_if_changed(Path(f"{stem}.stderr.log"), completed.stderr.encode("utf-8"))
+    write_if_changed(Path(f"{stem}.events.log"), events.encode("utf-8"))
+    if completed.returncode != 0:
+        sys.stderr.write(output)
+        raise RuntimeError(f"the twin-refusal title exited {completed.returncode}")
+    required = (
+        "TWIN_REFUSAL_TITLE ran=1 refused=1 twin_mode=0",
+        "TWIN: unavailable (the software renderer could not allocate its twin): native colour",
+    )
+    if failure := evidence_failure(output, required, ("UNKNOWN NID", "NONPLT_MISS", "status=FAIL")):
+        sys.stderr.write(output)
+        raise RuntimeError(f"twin-refusal evidence {failure}")
+    refusals = [line for line in events.splitlines() if "phase=twin_refused" in line]
+    if refusals != [TWIN_REFUSAL_EVENT]:
+        sys.stderr.write(output)
+        raise RuntimeError(f"the event file holds the twin refusals {refusals!r}, not exactly "
+                           f"one {TWIN_REFUSAL_EVENT!r}")
+    print("DISPLAY_SMOKE_TWIN_REFUSAL status=PASS refused=1 event=allocation_failed")
+    return 0
+
+
 def run_quit(build_dir: Path, win32: bool | None = None) -> int:
     """Close the runtime's window while the fixture guest is still running (#1377).
 
@@ -2990,6 +3147,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the guest built with a timing package: on, it is refused the checkpoint and stamped",
     )
     timing_package_parser.add_argument("--build-dir", type=Path, required=True)
+    twin_title_parser = subparsers.add_parser(
+        "twin-refusal-title", help="write the C guest the twin-refusal title links in place of the recompiled one",
+    )
+    twin_title_parser.add_argument("--out", type=Path, required=True)
+    twin_refusal_parser = subparsers.add_parser(
+        "twin-refusal",
+        help="run the twin-refusal title with the twin asked for and its allocation refused",
+    )
+    twin_refusal_parser.add_argument("--build-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.offscreen and not args.gui:
         run_parser.error("--offscreen requires --gui")
@@ -3031,6 +3197,10 @@ def main(argv: list[str] | None = None) -> int:
             return cheats_windowed(args.build_dir)
         if args.command == "timing-package":
             return timing_package_smoke(args.build_dir)
+        if args.command == "twin-refusal-title":
+            return twin_refusal_title(args.out)
+        if args.command == "twin-refusal":
+            return twin_refusal(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as error:
         sys.stderr.write(f"DISPLAY_SMOKE_{args.command.upper()} status=FAIL: {error}\n")

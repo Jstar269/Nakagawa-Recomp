@@ -14846,6 +14846,19 @@ static void test_graphics_preset_fsr1_refusal(void) {
     graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED,
         "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=startup_failed t_ns=90\n");
     assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, startup_note) == 0);
+    static const struct { const char *event, *format; } frame_failures[] = {
+        {"BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit\n",
+         NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED)},
+        {"BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation\n",
+         NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED)}
+    };
+    for (size_t i = 0; i < sizeof(frame_failures) / sizeof(frame_failures[0]); ++i) {
+        char expected[192];
+        int n = snprintf(expected, sizeof(expected), frame_failures[i].format, "Medium");
+        assert(n > 0 && (size_t)n < sizeof(expected));
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, frame_failures[i].event);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, expected) == 0);
+    }
     player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
     assert(player_app_graphics_preset_note(app, note, sizeof(note)) &&
            strstr(note, "Ultra is used") && !strstr(note, "normal scaling"));
@@ -14868,6 +14881,144 @@ static void test_graphics_preset_fsr1_refusal(void) {
     free(loaded);
     free(work);
     puts("[PLAYER_STATE_TEST] FSR 1 runtime refusal preserves the saved preset PASS");
+}
+
+static void test_graphics_preset_twin_refusal(const char *event_path) {
+    const char *normal =
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. Authentic uses your settings.";
+    const char *refusal =
+        "BOOT_EVENT phase=twin_refused reason=format_blit t_ns=90\n";
+    char producer_event[1024];
+    if (event_path) {
+        FILE *f = nk_fopen_utf8(event_path, "rb");
+        assert(f != NULL);
+        const size_t n = fread(producer_event, 1, sizeof(producer_event) - 1u, f);
+        assert(n > 0u && n < sizeof(producer_event) - 1u && !ferror(f));
+        assert(fclose(f) == 0);
+        producer_event[n] = '\0';
+        refusal = producer_event;
+    }
+#if NK_UI_ALTERNATE_CATALOG
+    char expected[512];
+    const int expected_len = snprintf(expected, sizeof(expected), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED),
+                                     "Ultra", NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
+    assert(expected_len > 0 && (size_t)expected_len < sizeof(expected));
+#else
+    const char *expected =
+        "Ultra stays selected. Full 32-bit colour is off: this GPU cannot copy its colour and depth buffers. This session uses native colour.";
+#endif
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && loaded && work);
+    player_app_settings_init_default(&app->settings);
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "%s", "TEST92150");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s", "Full colour preset fixture");
+    app->games[0].is_sample = true;
+
+    char note[512], settings_file[NK_MAX_PATH];
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, NULL);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, refusal);
+    if (!player_app_graphics_preset_note(app, note, sizeof(note)) || strcmp(note, expected) != 0) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] full colour device refusal did not reach the preset note\n");
+        exit(1);
+    }
+    assert(player_app_graphics_preset(app) == PLAYER_PRESET_ULTRA);
+    assert(strstr(app->launch_session.config.ace_spec, ";twin=on") != NULL);
+    snprintf(settings_file, sizeof(settings_file), "%s%ctwin-preset-settings.json",
+             native_test_get_root(), nk_platform_path_separator());
+    assert(player_app_save_settings(app, settings_file) == NK_OK);
+    assert(player_app_load_settings(loaded, settings_file) == NK_OK);
+    assert(player_app_graphics_preset(loaded) == PLAYER_PRESET_ULTRA);
+    assert(player_app_graphics_preset_note(loaded, note, sizeof(note)) && strcmp(note, normal) == 0);
+    assert(nk_remove_utf8(settings_file) == 0);
+
+    char small[16] = "old";
+    assert(!player_app_graphics_preset_note(app, small, sizeof(small)) && small[0] == '\0');
+    /* Another choice must not inherit Ultra's device result; selecting it again still
+       names the same last launch until a fresh session clears the result. */
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_HIGH);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strstr(note, "High is used"));
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, expected) == 0);
+
+    static const struct { const char *event, *detail; } failures[] = {
+        {"BOOT_EVENT phase=twin_refused reason=startup_failed\n",
+         NK_UI_STR(SETTINGS_PRESET_TWIN_STARTUP_REFUSED)},
+        {"BOOT_EVENT phase=twin_refused reason=allocation_failed\n",
+         NK_UI_STR(SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED)}
+    };
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        char want[512];
+        const int n = snprintf(want, sizeof(want), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED),
+                               "Ultra", failures[i].detail);
+        assert(n > 0 && (size_t)n < sizeof(want));
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, failures[i].event);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, want) == 0);
+    }
+
+    /* Both lowered parts must be visible. A second refusal of the same part cannot replace
+       its first reason, and a reason this build does not know names no device fact but still
+       says the part was not used. */
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED,
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=queue_no_compute\n"
+        "BOOT_EVENT phase=twin_refused reason=format_blit\n"
+        "BOOT_EVENT phase=twin_refused reason=startup_failed\n");
+    char combined[512];
+    int n = snprintf(combined, sizeof(combined), NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED), "Ultra");
+    assert(n > 0 && (size_t)n < sizeof(combined));
+    assert(snprintf(combined + n, sizeof(combined) - (size_t)n, "\n\n%s",
+                    NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED)) > 0);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, combined) == 0);
+    /* The fit check is exact: a buffer of the note's length (no room for its end) gets no
+       note, one byte more gets all of it, for the twin's own note and the combined one. */
+    {
+        const size_t len = strlen(combined);
+        assert(!player_app_graphics_preset_note(app, note, len) && note[0] == '\0');
+        assert(player_app_graphics_preset_note(app, note, len + 1u) && strcmp(note, combined) == 0);
+    }
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED,
+        "BOOT_EVENT phase=twin_refused reason=format_blit_extra\n");
+    {
+        char unknown[512];
+        n = snprintf(unknown, sizeof(unknown), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), "Ultra",
+                     NK_UI_STR(SETTINGS_PRESET_TWIN_UNKNOWN_REFUSED));
+        assert(n > 0 && (size_t)n < sizeof(unknown));
+        if (!player_app_graphics_preset_note(app, note, sizeof(note)) || strcmp(note, unknown) != 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] a full colour refusal with an unknown reason was dropped\n");
+            exit(1);
+        }
+        assert(!player_app_graphics_preset_note(app, note, (size_t)n) && note[0] == '\0');
+        assert(player_app_graphics_preset_note(app, note, (size_t)n + 1u) && strcmp(note, unknown) == 0);
+    }
+
+    /* A title's explicit off beats Ultra; a stray boot event cannot claim the preset's
+       Full 32-bit colour was refused when the actual launch did not request it. */
+    PlayerTitlePlay *title = &app->settings.title_play[0];
+    memset(title, 0, sizeof(*title));
+    snprintf(title->key, sizeof(title->key), "%s", "TEST92150");
+    title->mode = PLAYER_PLAY_LIBRARY;
+    title->logic_60 = -1;
+    for (int p = 0; p < PLAYER_PART_COUNT; ++p) title->part[p] = -1;
+    title->part[PLAYER_PART_TWIN] = 0;
+    app->settings.title_play_count = 1;
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, refusal);
+    assert(strstr(app->launch_session.config.ace_spec, ";twin=off") != NULL);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    app->settings.title_play_count = 0;
+
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, NULL);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_AUTHENTIC, refusal);
+    assert(strcmp(app->launch_session.config.ace_spec, "off") == 0);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    free(app);
+    free(loaded);
+    free(work);
+    puts("[PLAYER_STATE_TEST] full colour runtime refusal preserves the saved preset PASS");
 }
 
 static void test_graphics_presets(void) {
@@ -20842,6 +20993,11 @@ int main(int argc, char **argv) {
         test_graphics_preset_fsr1_refusal();
         return 0;
     }
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--preset-twin-refusal") == 0) {
+        native_test_create_root("preset-twin-refusal");
+        test_graphics_preset_twin_refusal(argc == 3 ? argv[2] : NULL);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {
         native_test_create_root("android-generic-import");
         native_test_isolate_user_data_roots();
@@ -20988,6 +21144,7 @@ int main(int argc, char **argv) {
     test_player_nickname();
     test_graphics_presets();
     test_graphics_preset_fsr1_refusal();
+    test_graphics_preset_twin_refusal(NULL);
     test_play_mode_line_parses_in_runtime();
     test_play_mode_line_room();
     test_play_mode_upscale_settings();

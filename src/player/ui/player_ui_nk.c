@@ -112,6 +112,8 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
 
 /* The backups the Saves dialog keeps (#1883), newest first. */
 #define PLAYER_UI_SAVES_LIST_CAP 64u
+/* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
+#define PLAYER_UI_PRESET_NOTE_CAP 512
 
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
@@ -193,7 +195,7 @@ struct PlayerUiNk {
     /* The Online play picker's rows (#1139): the shipped servers, then the list's. */
     PlayerUiOnlineServer settings_online_play_servers[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX];
     /* The graphics preset's note on the main Settings page (#2150). */
-    char settings_preset_note[192];
+    char settings_preset_note[PLAYER_UI_PRESET_NOTE_CAP];
     char settings_interface_size[16];
     char settings_saves[NK_MAX_PATH];
     /* The play mode on the open title's page: what it turns on, and its last session, read
@@ -415,7 +417,8 @@ struct PlayerUiNk {
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
     char ace_line_reported[PLAYER_PART_COUNT * 64 + 192]; /* the play line last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
-    char preset_note_reported[200];                /* the global preset's page note */
+    /* the global preset's page note: "value=<label>|note=" and the whole note */
+    char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
     int disc_reported_view;  /* the game-found card whose rows were printed, or -1 */
 #endif
     bool ready;

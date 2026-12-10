@@ -905,6 +905,16 @@ CUSTOM. Going CUSTOM by any edit keeps what the pages showed: the parts the pres
 game keeps the preset, since the game's own value wins over it. A settings file from v0.0.2 with a preset chosen keeps
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
+The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
+failures name the missing compute queue or failed startup; later image-limit or allocation failures
+say affected frames used normal scaling, since another size can still work. Full 32-bit colour
+failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
+allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
+fallback) and say native colour is used; a reason this launcher does not know still says Full
+32-bit colour could not be used. When both fail, both complete messages appear as
+paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
+edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
+Authentic mode suppress a refusal note for an unrequested part.
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
 page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout below remains a design that is not built:
 

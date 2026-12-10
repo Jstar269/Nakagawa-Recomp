@@ -2541,7 +2541,8 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn(
             f"DISPLAY_SMOKE_BASE0_NAME    := {display_generator.BASE0_ARTIFACT_STEM}\n", makefile)
         run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
-        self.assertTrue(run_recipe.rstrip().endswith("\t$(MAKE) display-smoke-cheats-base0"), run_recipe)
+        self.assertTrue(run_recipe.rstrip().endswith(
+            "\t$(MAKE) display-smoke-cheats-base0\n\t$(MAKE) display-smoke-twin-refusal-run"), run_recipe)
         recipe = makefile.split("\ndisplay-smoke-cheats-base0:\n", 1)[1].split("\n\n", 1)[0]
         for part in (
             "generate --out-dir $(DISPLAY_SMOKE_BASE0_FIXTURE)",
@@ -2564,6 +2565,67 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("\tdisplay-smoke-cheats-base0 \\\n", makefile)
         clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean", clean)
+
+    def test_twin_refusal_route_links_the_display_smoke_runtime_with_driver_main(self):
+        """The route's link is the display-smoke title's runtime, driver.o (its main) included (#2150)."""
+        makefile = read_makefile(ROOT)
+        run = makefile.split("\ndisplay-smoke-twin-refusal-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("twin-refusal-title --out $(DISPLAY_SMOKE_TWIN_TITLE).c",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-twin-refusal-link",
+                     "twin-refusal --build-dir $(DISPLAY_SMOKE_DIR)",
+                     "DISPLAY_SMOKE_TWIN_REFUSAL status=SKIP"):
+            self.assertIn(part, run)
+        link = makefile.split("\ndisplay-smoke-twin-refusal-link:", 1)[1].split("\n\n", 1)[0]
+        # The wrap is the conditional option gpu-coherence-selftest links with (no --wrap on a Mac).
+        self.assertIn("$(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS)", link)
+        self.assertNotIn("--wrap", link)
+        self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
+        self.assertNotIn("filter-out", link)
+        # The arguments are display-smoke's own, so its runtime objects are reused, not rebuilt.
+        smoke = makefile.split("\ndisplay-smoke:\n", 1)[1].split("\n\n", 1)[0]
+        args = makefile.split("\nDISPLAY_SMOKE_TITLE_ARGS = ", 1)[1].split("\ndisplay-smoke-twin-refusal:", 1)[0]
+        def words(text: str) -> list[str]:
+            return sorted(word for word in text.split() if word != chr(92))   # without line continuations
+
+        self.assertEqual(words(args), words(smoke.split("$(MAKE) all", 1)[1].split("\n\t\"$(PYTHON)\"", 1)[0]))
+        source = display_generator.twin_refusal_title_source()
+        self.assertIn(f"sr_register(0x{display_generator.ENTRY:08x}u, twin_title_entry);", source)
+        self.assertIn("count == 0x00100000u && size == 8u", source)
+        self.assertNotIn("ge_set_twin_refusal_report", source)
+
+    def test_twin_refusal_judgement_needs_exactly_the_allocation_event(self):
+        """Only one allocation_failed refusal in the event file passes; none, or another reason, fails."""
+        ok_output = ("TWIN_REFUSAL_TITLE ran=1 refused=1 twin_mode=0\n",
+                     "TWIN: unavailable (the software renderer could not allocate its twin): native colour\n")
+        cases = {
+            "pass": ([display_generator.TWIN_REFUSAL_EVENT], ok_output, None),
+            "no hook": ([], ok_output, "not exactly one"),
+            "wrong reason": (["BOOT_EVENT phase=twin_refused reason=startup_failed"], ok_output,
+                             "not exactly one"),
+            "twice": ([display_generator.TWIN_REFUSAL_EVENT] * 2, ok_output, "not exactly one"),
+            "not refused": ([display_generator.TWIN_REFUSAL_EVENT],
+                            ("TWIN_REFUSAL_TITLE ran=1 refused=0 twin_mode=1\n", ""), "omits"),
+        }
+        for name, (events, (stdout, stderr), failure) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                envs: list[dict[str, str]] = []
+
+                def fake_run(command, *, envs=envs, events=events, stdout=stdout, stderr=stderr, **kwargs):
+                    envs.append(kwargs["env"])
+                    lines = ["BOOT_EVENT phase=init public_safe=1", *events]
+                    Path(kwargs["env"]["SR_BOOT_EVENT_FILE"]).write_text(
+                        "".join(line + "\n" for line in lines), encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0, stdout, stderr)
+
+                with mock.patch.object(display_generator.subprocess, "run", fake_run), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    if failure is None:
+                        self.assertEqual(display_generator.twin_refusal(Path(temp)), 0)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            display_generator.twin_refusal(Path(temp))
+                self.assertEqual(envs[0]["SR_ACE"], display_generator.TWIN_REFUSAL_ACE_LINE)
+                self.assertNotIn("SR_GPU_TWIN_COLOR", envs[0])
 
     def test_display_smoke_run_includes_the_timing_package_route(self):
         # #3946: hosted CI runs display-smoke-run, so the timing-package route is part of it.
