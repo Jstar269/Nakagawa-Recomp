@@ -112,6 +112,8 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
 
 /* The backups the Saves dialog keeps (#1883), newest first. */
 #define PLAYER_UI_SAVES_LIST_CAP 64u
+/* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
+#define PLAYER_UI_PRESET_NOTE_CAP 512
 
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
@@ -193,7 +195,7 @@ struct PlayerUiNk {
     /* The Online play picker's rows (#1139): the shipped servers, then the list's. */
     PlayerUiOnlineServer settings_online_play_servers[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX];
     /* The graphics preset's note on the main Settings page (#2150). */
-    char settings_preset_note[192];
+    char settings_preset_note[PLAYER_UI_PRESET_NOTE_CAP];
     char settings_interface_size[16];
     char settings_saves[NK_MAX_PATH];
     /* The play mode on the open title's page: what it turns on, and its last session, read
@@ -415,7 +417,8 @@ struct PlayerUiNk {
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
     char ace_line_reported[PLAYER_PART_COUNT * 64 + 192]; /* the play line last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
-    char preset_note_reported[200];                /* the global preset's page note */
+    /* the global preset's page note: "value=<label>|note=" and the whole note */
+    char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
     int disc_reported_view;  /* the game-found card whose rows were printed, or -1 */
 #endif
     bool ready;
@@ -1075,6 +1078,9 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     }
     model.title_name = game->title_name;
     model.disc_id = game->disc_id;
+    /* While a font is not the user's own, a card that offers Add to library points to
+       Settings, PSP fonts (#4031). */
+    model.fonts_hint = player_preflight_fonts_pointer(preflight);
     model.badge = nk_disc_id_is_non_retail_key(game->disc_id) ? NK_UI_STR(ADAPTER_BADGE_UNOFFICIAL) : NULL;
     model.iso_path = game->source_image_path[0] ? game->source_image_path : game->iso_path;
     if (model.kind == PLAYER_UI_DISC_BLOCKED) {
@@ -1465,6 +1471,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
+    model.host = nk_platform_host_kind();
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
         case VIEW_CHEAT_DB:
@@ -2496,7 +2503,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             }
             case VIEW_DEVELOPER_LOG: focus = PLAYER_UI_ID_DEVELOPER_LOG_CLOSE; break;
-            case VIEW_PSP_FONTS: focus = PLAYER_UI_ID_SETTINGS_PSP_FONTS; break;
+            case VIEW_PSP_FONTS:
+                /* A device has no Get fonts from my PSP (#4031). */
+                focus = player_ui_host_is_pc(nk_platform_host_kind())
+                    ? PLAYER_UI_ID_SETTINGS_PSP_FONTS : PLAYER_UI_ID_SETTINGS_IMPORT_FONTS;
+                break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
                    next. CANCEL is the download's only control; a finished check

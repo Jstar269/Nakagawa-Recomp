@@ -384,6 +384,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
                FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
+               /* PSP fonts on Android (#4031). */
+               FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
@@ -523,9 +525,11 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
             disc.disc_id = "TEST00001";
             rows = k_disc_rows_fonts;
             count = sizeof(k_disc_rows_fonts) / sizeof(k_disc_rows_fonts[0]);
+            disc.fonts_hint = true; /* #4031: the fonts row is not Ready */
             break;
         case FLOW_DISC_BLOCKED:
             disc.kind = PLAYER_UI_DISC_BLOCKED;
+            disc.fonts_hint = true; /* its fonts row is not Ready either, but nothing is added */
             disc.reason = "Nakagawa couldn't decrypt the game's program: it uses an encryption "
                           "Nakagawa doesn't cover yet. You can put a decrypted EBOOT.elf from your own copy in "
                           "D:/Synthetic Players/Long User Name/Nakagawa Recomp/data/runtime/"
@@ -589,7 +593,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
         : which == FLOW_SETTINGS_BUILD_CACHE ? PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE
-        : which == FLOW_SETTINGS_FONTS ? PLAYER_UI_SETTINGS_PAGE_FONTS
+        : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
+            ? PLAYER_UI_SETTINGS_PAGE_FONTS
         : which == FLOW_SETTINGS_ACCESSIBILITY ? PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
                 which == FLOW_SETTINGS_ACE_TITLE
@@ -856,7 +861,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             "Nakagawa couldn't reach GitHub. Check your internet connection and try again "
             "later. Nothing was changed.";
     }
-    if (which == FLOW_SETTINGS_FONTS) {
+    if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
+        if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
             settings.font_lines[settings.font_line_count++] = k_font_lines[i];
         }
@@ -3792,6 +3798,17 @@ static void test_disc_cards(void) {
     CHECK(dump_flow_case(FLOW_DISC_UNTESTED, dump, sizeof(dump)) &&
               strstr(dump, "Not tested with this game yet") != NULL,
           "an untested disc says so in plain words");
+    /* #4031: adding a game points to Settings, PSP fonts while a font is not the user's own;
+       a disc that is not added, or one whose fonts are all the user's own, does not. */
+    CHECK(dump_flow_case(FLOW_DISC_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "Optional: add your PSP's own fonts") != NULL,
+          "a disc card with fonts missing points to Settings, PSP fonts");
+    CHECK(dump_flow_case(FLOW_DISC_SUPPORTED, dump, sizeof(dump)) &&
+              strstr(dump, "Optional: add your PSP's own fonts") == NULL,
+          "a disc card with every font the user's own has no fonts pointer");
+    CHECK(dump_flow_case(FLOW_DISC_BLOCKED, dump, sizeof(dump)) &&
+              strstr(dump, "Optional: add your PSP's own fonts") == NULL,
+          "a disc that can't be added has no fonts pointer");
     CHECK(dump_flow_case(FLOW_DISC_BLOCKED, dump, sizeof(dump)) &&
               strstr(dump, "ADD TO LIBRARY") == NULL &&
               strstr(dump, "couldn't decrypt the game's program") != NULL &&
@@ -4643,6 +4660,38 @@ static void test_settings_pages(void) {
         }
         g_flow_text_size_pct = saved_text;
     }
+    {
+        /* A GPU may refuse both preset parts. Both complete paragraphs must remain readable
+         * in the existing scrolling detail panel, including the smallest/largest-text view. */
+        char refused[512];
+        int n = snprintf(refused, sizeof(refused), NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED),
+                         "Ultra");
+        CHECK(n > 0 && (size_t)n < sizeof(refused), "preset refusal prefix fits");
+        if (n > 0 && (size_t)n < sizeof(refused)) {
+            int tail = snprintf(refused + n, sizeof(refused) - (size_t)n, "\n\n%s",
+                                NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
+            CHECK(tail > 0 && (size_t)tail < sizeof(refused) - (size_t)n, "both preset refusals fit");
+            g_enhanced_preset_note = refused;
+            /* enhanced_panel_reads joins rendered lines with spaces. Keep the actual model's
+             * paragraph break, but compare every rendered word in that helper's form. */
+            char rendered[512];
+            memcpy(rendered, refused, (size_t)n);
+            int joined = snprintf(rendered + n, sizeof(rendered) - (size_t)n, " %s",
+                                  NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
+            CHECK(joined > 0 && (size_t)joined < sizeof(rendered) - (size_t)n,
+                  "whole rendered refusal text fits");
+            const int saved_text = g_flow_text_size_pct;
+            g_flow_text_size_pct = 150;
+            CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 960, 540,
+                                       "Graphics preset", "Ultra",
+                                       "Applies to every game in Enhanced and Ace, not in "
+                                       "Authentic. A game's own part choices come first.",
+                                       rendered, true),
+                  "both device refusals can be read whole at 960x540 and 150% text");
+            g_flow_text_size_pct = saved_text;
+        }
+    }
+    g_enhanced_preset_note = NULL;
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_ACE_MODE;
     CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 1280, 720, "Play mode", "Enhanced",
                                "The default for every game; each game's page can choose its "
@@ -12831,7 +12880,59 @@ static void test_host_words_on_android(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Built for this PC and ready to play.") != NULL,
           "a PC's ready package is built for this PC");
+
+    /* #4031: Settings, PSP fonts. A device copies the .pgf files to itself and chooses them;
+       Get fonts from my PSP, which looks for a PSP among a PC's drives, is a PC's. */
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "Download") != NULL && strstr(dump, "indexed") != NULL &&
+              strstr(dump, "storage") != NULL && strstr(dump, "flash0:/font") != NULL &&
+              strstr(dump, "\"CHOOSE FONT FILES\"") != NULL,
+          "on Android PSP fonts says to copy the files to the device and choose them");
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "this PC") == NULL && strstr(dump, "USB") == NULL &&
+              strstr(dump, "GET FONTS FROM MY PSP") == NULL &&
+              strstr(dump, "Get fonts from my PSP") == NULL,
+          "on Android PSP fonts offers no PC folder and no Get fonts from my PSP");
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "USB") != NULL && strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL &&
+              strstr(dump, "\"CHOOSE FONT FILES\"") != NULL &&
+              strstr(dump, "Download") == NULL && strstr(dump, "indexed") == NULL,
+          "a PC's PSP fonts keeps its USB route and its folder on this PC");
     nk_ui_destroy(ui);
+
+    /* The page's primary button is its main way in: Choose font files on a device, which
+       has no Get fonts from my PSP, and Get fonts from my PSP on a PC. */
+    for (int device = 0; device < 2; ++device) {
+        const NkUiDrawList *draw = NULL;
+        const NkUiTheme *theme;
+        bool choose;
+        bool get;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the PSP fonts buttons");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        theme = nk_ui_theme(ui);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, device ? FLOW_SETTINGS_FONTS_DEVICE : FLOW_SETTINGS_FONTS);
+            draw = end_frame(ui);
+        }
+        choose = find_command(draw, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_DRAW_RECTANGLE,
+                              theme->accent_dark) != NULL;
+        get = find_command(draw, PLAYER_UI_ID_SETTINGS_PSP_FONTS, NK_UI_DRAW_RECTANGLE,
+                           theme->accent_dark) != NULL;
+        CHECK(find_command(draw, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_DRAW_TEXT, 0u) != NULL,
+              "PSP fonts draws Choose font files");
+        if (device) {
+            CHECK(choose && !get, "on Android Choose font files is the primary button");
+        } else {
+            CHECK(get && !choose, "on a PC Get fonts from my PSP is the primary button");
+        }
+        nk_ui_destroy(ui);
+    }
 }
 
 /* With touch, the top bar's chip says TOUCH and the library's prompt bar offers FIND and

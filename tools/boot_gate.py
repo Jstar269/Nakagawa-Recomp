@@ -76,6 +76,13 @@ ACE_ON_RE = re.compile(r"(?:^|\s)ACE_MODE: on \(")
 # "ACE_MODE: present upscale <mode>" line and a phase=present_upscale boot event. Its window is
 # enhanced, so it is never boot evidence either.
 PRESENT_UPSCALE_RE = re.compile(r"(?:^|\s)ACE_MODE: present upscale (\S+)")
+# A run whose timing package is active (SR_EXPERIMENTAL_60HZ=1 with a timing_frame_presentation
+# package built in, #3946) runs rewritten game logic, with or without an Ace line. The generated
+# startup says so in a phase=timing_active event (src/rt/hle_route.c) and, when the build records
+# its timing identity, in a phase=timing_package record with mode=timing
+# (src/core/nk_shared_helpers.c). Either one means the run is never boot evidence; mode=stock is
+# a timing build launched with the package off, which stays eligible.
+TIMING_ACTIVE_PHASE = "timing_active"
 
 
 def _parse_nonnegative_int(value: str | None) -> tuple[int, bool]:
@@ -157,6 +164,11 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         upscale_event = next((event for event in events if event.get("phase") == "present_upscale"), None)
         if upscale_event is not None:
             present_upscale = upscale_event.get("mode") or "unknown"
+    timing_package = any(
+        event.get("phase") == TIMING_ACTIVE_PHASE
+        or (event.get("phase") == "timing_package" and event.get("mode") == "timing")
+        for event in events
+    )
     reached = {phase: phase in phases for phase in EXPECTED}
     sequence_ok = milestones_in_order(phases, EXPECTED)
 
@@ -223,6 +235,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         reasons.append("ace-mode-run")
     if present_upscale is not None:
         reasons.append("present-upscale-run")
+    if timing_package:
+        reasons.append("timing-package-run")
 
     ok = not reasons
     last_phase = phases[-1] if phases else "not-started"
@@ -247,6 +261,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         "faults": faults[-20:],
         "aceMode": ace_mode,
         "presentUpscale": present_upscale,
+        "timingPackage": timing_package,
         "disqualifyingReasons": reasons,
         "events": events,
         "logPath": os.path.abspath(path),

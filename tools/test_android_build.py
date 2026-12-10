@@ -589,13 +589,17 @@ class AndroidAppContractTests(unittest.TestCase):
         source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
         disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
         font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("content_import_start(app, selected_path, false);", disc_route)
-        self.assertIn("content_import_start(app, path, true);", font_route)
+        self.assertIn("content_import_start(app, selected_path, NULL);", disc_route)
+        # A font pick hands the worker every picked document (#4031).
+        self.assertIn("content_import_start(app, NULL, pick);", font_route)
         starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
         worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
         self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
+        document = source.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
         self.assertIn("player_host_import_content_uri(", worker)
-        self.assertEqual(source.count("player_host_import_content_uri("), 1)
+        self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
+        self.assertIn("player_host_import_content_uri(", document)
+        self.assertEqual(source.count("player_host_import_content_uri("), 2)
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
@@ -610,7 +614,19 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
         self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
-        self.assertIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # The font picker's whole list is queued, not its first path alone (#4031).
+        self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
+        self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # A document imported after its check is held to what the check found: the second
+        # copy may carry other bytes or another name.
+        consume = main.split("static bool content_import_font(", 1)[1].split("\n}", 1)[0]
+        self.assertIn(
+            "    if (job->font_checked) {\n"
+            "        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,",
+            consume,
+        )
+        document = main.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("    job->font_checked = checked;\n", document)
 
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'

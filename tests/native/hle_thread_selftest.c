@@ -4625,6 +4625,68 @@ static void test_enhancement_logic_speed(void) {
     sr_enhancement_register_updates(NULL);
 }
 
+/* A timing package's activation (#3946) is what evidence policy reads. Before it, the bundle has
+ * no enhancements block; sr_timing_package_activate, which the generated startup calls when
+ * SR_EXPERIMENTAL_60HZ=1 turns a timing package on, sets the switch the acceptance checkpoint
+ * (gui.c) refuses on, writes the timing_active boot event tools/boot_gate.py refuses on and stamps
+ * the bundle's runtime.enhancements with the package's id. */
+static int timing_selftest_read(const char *path, char *text, size_t cap) {
+    FILE *file = fopen(path, "rb");
+    size_t got = file ? fread(text, 1u, cap - 1u, file) : 0u;
+    if (file) fclose(file);
+    text[got] = '\0';
+    return got > 0u;
+}
+
+static void test_timing_package_activation(void) {
+    const char *output = HLE_BUILD_ROOT "/timing_package_flight_selftest.json";
+    const char *events_path = HLE_BUILD_ROOT "/timing_package_events_selftest.txt";
+    static char text[16384];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    remove(output);
+    remove(events_path);
+    g_timing_package_on = 0;
+    sr_flight_set_timing_package(NULL);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) && strstr(text, "\"enhancements\"") == NULL,
+           "timing package: before activation the bundle carries no enhancements block");
+    remove(output);
+    sr_flight_test_disable();
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
+    sr_timing_package_activate("synth.timing.60hz");
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
+    expect(timing_selftest_read(events_path, text, sizeof(text)) &&
+               strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,
+           "timing package: activation writes the timing_active boot event");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: the bundle's runtime block names the active package");
+    remove(output);
+    /* Ace with a timing package is the launcher's usual enhanced pair: both names, one block,
+     * with the separator between them that keeps the bundle valid JSON (#3946 review). */
+    sr_flight_set_enhancements("v1;hz=60");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"ace\": \"v1;hz=60\", "
+                            "\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: beside Ace, the bundle names both, separated");
+    sr_flight_set_enhancements(NULL);
+    remove(output);
+    remove(events_path);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    sr_flight_set_timing_package(NULL);
+    g_timing_package_on = 0;
+}
+
 /* Save states (#2146): while a load replays, nothing is proven until the state's checkpoint
  * matches, so no guest write may reach the Memory Stick. The production sceIoRemove and sceIoOpen
  * handlers stop the run by name before the host file changes (the selftest's stop seam longjmps
@@ -7063,6 +7125,7 @@ static void test_fd_namespace(void) {
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();
+    test_timing_package_activation();
 
     /* Fill every ordinary slot to cover the upper bound and prove std slots can
      * never be reached by allocation, even when the table is exhausted. */
@@ -47631,7 +47694,8 @@ static const GeGpuHooks s_mirror_xfer_hooks = {
  * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
  * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
  * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
- * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+ * what scalar loads there read. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's transfers doing both
+ * on a PSP-3000, 32-bit, RAM to VRAM and VRAM to RAM. */
 static void test_ge_block_transfer_vram_mirror(void) {
     const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
     reset_fixture();
