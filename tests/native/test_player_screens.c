@@ -12784,6 +12784,110 @@ static void test_safe_area_pixel_rect(void) {
     CHECK(r.x0 == 0 && r.y0 == 0 && r.x1 == 800 && r.y1 == 600, "a window with no size is the whole");
 }
 
+/* #4034: only a PC can find a PSP connected by USB, so on Android neither the game page's font
+   note nor the wizard's Fonts step offers Get fonts from my PSP or tells the user to connect the
+   PSP by USB. The note offers Choose font files, which asks for Settings > PSP fonts and its
+   picker, and the step keeps Choose font files and Remove imported fonts. A PC keeps the search. */
+static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *title,
+                                          const PlayerUiWizardModel *wizard, NkUiId activate_id,
+                                          char *dump, size_t dump_size) {
+    PlayerUiAction result;
+    if (activate_id != 0u) {
+        NkUiEvent activate;
+        nk_ui_focus(ui, activate_id);
+        memset(&activate, 0, sizeof(activate));
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_push_event(ui, &activate);
+    }
+    nk_ui_begin(ui, 0.0);
+    result = title != NULL ? player_ui_screen_title(ui, title) : player_ui_screen_wizard(ui, wizard);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, dump_size);
+    return result;
+}
+
+static void test_android_fonts_offer_no_psp_search(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    NkUi *ui;
+    PlayerUiTitleModel title;
+    PlayerUiWizardModel wizard;
+    PlayerUiAction act;
+    static char dump[CASE_DUMP_CAP];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the font routes");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+
+    memset(&title, 0, sizeof(title));
+    title.title = &k_titles[6];
+    title.title_index = 6u;
+    title.logical_width = 1280.0f;
+    title.logical_height = 800.0f;
+    title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+    title.host = NK_HOST_ANDROID;
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "Text uses stand-in fonts.") != NULL &&
+              strstr(dump, "\"CHOOSE FONT FILES\"") != NULL && strstr(dump, "\"HIDE\"") != NULL,
+          "on Android the font note offers Choose font files and Hide");
+    CHECK(strstr(dump, "GET FONTS FROM MY PSP") == NULL,
+          "on Android the font note never offers Get fonts from my PSP");
+    act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE, dump,
+                              sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS && act.title_index == 6u,
+          "on Android the font note's Choose font files asks for the fonts page's picker");
+    act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_FONT_NOTE_GET, dump,
+                              sizeof(dump));
+    CHECK(act.kind != PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS,
+          "on Android nothing on the font note starts the search for a PSP");
+    title.host = NK_HOST_WINDOWS;
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL &&
+              strstr(dump, "CHOOSE FONT FILES") == NULL,
+          "a PC's font note keeps Get fonts from my PSP");
+    act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_FONT_NOTE_GET, dump,
+                              sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS,
+          "a PC's font note still looks for a PSP");
+
+    memset(&wizard, 0, sizeof(wizard));
+    wizard.step = 4;
+    wizard.logical_width = 1280.0f;
+    wizard.logical_height = 800.0f;
+    wizard.host = NK_HOST_ANDROID;
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"CHOOSE FONT FILES\"") != NULL &&
+              strstr(dump, "\"REMOVE IMPORTED FONTS\"") != NULL,
+          "on Android the Fonts step offers Choose font files and Remove imported fonts");
+    CHECK(strstr(dump, "GET FONTS FROM MY PSP") == NULL &&
+              strstr(dump, "Get fonts from my PSP") == NULL && strstr(dump, "by USB") == NULL &&
+              strstr(dump, "this device") != NULL,
+          "on Android the Fonts step neither offers nor names the search for a PSP by USB");
+    act = android_fonts_frame(ui, NULL, &wizard, PLAYER_UI_ID_WIZARD_PSP_FONTS, dump,
+                              sizeof(dump));
+    CHECK(!(act.kind == PLAYER_UI_ACTION_WIZARD &&
+            (PlayerUiWizardOp)act.primary == PLAYER_UI_WIZARD_PSP_FONTS),
+          "on Android nothing on the Fonts step starts the search for a PSP");
+    act = android_fonts_frame(ui, NULL, &wizard, PLAYER_UI_ID_WIZARD_IMPORT_FONTS, dump,
+                              sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_WIZARD &&
+              (PlayerUiWizardOp)act.primary == PLAYER_UI_WIZARD_IMPORT_FONTS,
+          "on Android the Fonts step's Choose font files opens the picker");
+    wizard.host = NK_HOST_LINUX;
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL && strstr(dump, "by USB") != NULL,
+          "a PC's Fonts step keeps Get fonts from my PSP and its USB help");
+    nk_ui_destroy(ui);
+}
+
 static void test_host_words_on_android(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -13889,6 +13993,7 @@ int main(int argc, char **argv) {
     test_binding_labels_fit();
     test_input_chip_words();
     test_host_words_on_android();
+    test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_bar_shows_compiled_parts();

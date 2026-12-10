@@ -1209,7 +1209,7 @@ To verify that system fonts are in place:
    - **REMOVE IMPORTED FONTS** removes the imports.
 
    Each button reports its outcome on that page. The setup wizard's **Fonts and display** step shows the same line and has the same three buttons. Both work with a keyboard, a mouse or a controller.
-4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. The game starts either way.
+4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
 
 ## 3. Build
 
