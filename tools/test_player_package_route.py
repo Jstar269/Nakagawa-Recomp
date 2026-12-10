@@ -1221,6 +1221,63 @@ def build_failure_report(
     return "\n".join(parts)
 
 
+def copy_cached_objects(source_root: Path, destination_root: Path) -> None:
+    """Copy each object of one object cache into another under the same key (#4032).
+
+    An object's key names its compiler, its exact compile command and its preprocessed
+    input (package_cache.object_cache_key), so a copied object is found only by a compile
+    of the same input with the same flags and compiler; a changed input compiles afresh.
+    """
+    for entry in package_cache.ObjectCache(source_root).entries():
+        copied = destination_root / entry.parent.name / entry.name
+        if not copied.exists():
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(entry, copied)
+
+
+class TestObjectCacheSeed(unittest.TestCase):
+    """#4032: a seeded object cache never hands a build an object compiled from other inputs."""
+
+    COMMAND = "gcc -O0 -Isrc/rt -c src/rt/hle.c -o /b/x/hle.o"
+
+    def key(self, line: str = COMMAND, *, preprocessed: bytes = b"int x;\n",
+            compiler: str = "gcc.exe:1") -> str:
+        command = package_cache.parse_compile_command(line)
+        assert command is not None
+        return str(package_cache.object_cache_key(
+            command, compiler_identity_text=compiler, build_dir="/b", preprocessed=preprocessed,
+        ))
+
+    def test_a_seeded_object_is_reused_only_for_the_inputs_it_was_compiled_from(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch_root = Path(scratch)
+            compiled = scratch_root / "hle.o"
+            compiled.write_bytes(b"object compiled from int x at -O0")
+            first = package_cache.ObjectCache(package_cache.object_cache_root(scratch_root / "first"))
+            self.assertTrue(first.store(self.key(), compiled))
+
+            snapshot = scratch_root / "object-snapshot"
+            copy_cached_objects(first.root, snapshot)
+            seeded = package_cache.ObjectCache(package_cache.object_cache_root(scratch_root / "seeded"))
+            copy_cached_objects(snapshot, seeded.root)
+
+            fetched = scratch_root / "fetched.o"
+            self.assertTrue(seeded.fetch(self.key(), fetched), "the same compile reuses the seed")
+            self.assertEqual(fetched.read_bytes(), compiled.read_bytes())
+            changed = {
+                "source": self.key(preprocessed=b"int y;\n"),
+                "flags": self.key(self.COMMAND.replace("-O0", "-O2")),
+                "compiler": self.key(compiler="gcc.exe:2"),
+            }
+            for what, key in changed.items():
+                with self.subTest(changed=what):
+                    self.assertNotEqual(key, self.key())
+                    fetched.unlink(missing_ok=True)
+                    self.assertFalse(seeded.fetch(key, fetched),
+                                     f"a stale seed was reused after its {what} changed")
+                    self.assertFalse(fetched.exists())
+
+
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
     object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
@@ -1459,12 +1516,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def keep_object_cache(self, user_root: Path) -> None:
         """When the test ends, add the objects user_root's builds compiled to the snapshot."""
         def keep() -> None:
-            cache = package_cache.ObjectCache(package_cache.object_cache_root(user_root))
-            for entry in cache.entries():
-                kept = self.object_snapshot / entry.parent.name / entry.name
-                if not kept.exists():
-                    kept.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(entry, kept)
+            copy_cached_objects(package_cache.object_cache_root(user_root), self.object_snapshot)
         # Cleanups run last-in first-out, so this runs before setUp's scratch removal.
         self.addCleanup(keep)
 
@@ -1475,11 +1527,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         holds depends on the tests that ran before (none, when the test runs alone), and a
         build that finds an object there reuses it instead of compiling it.
         """
-        cache_root = package_cache.object_cache_root(user_root)
-        for entry in package_cache.ObjectCache(self.object_snapshot).entries():
-            seeded = cache_root / entry.parent.name / entry.name
-            seeded.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(entry, seeded)
+        copy_cached_objects(self.object_snapshot, package_cache.object_cache_root(user_root))
         self.keep_object_cache(user_root)
 
     # ---- the two halves ------------------------------------------------------
