@@ -543,6 +543,32 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
 
+    def test_the_surface_takes_the_keys_back_with_the_window_focus(self) -> None:
+        """#4030: a touch on a handheld's second screen moves the system focus there, and once it
+        came back the game's buttons stayed dead until the pause menu was opened. Keys reach SDL
+        only through the focused view's key listener, and SDL requests the focus for its surface
+        when it creates it, on a resume and when it hides its text field, never on a window focus
+        change, and from Android 7 on a focus loss without a stop brings no resume. Both
+        activities use NakagawaHost's surface (test_no_accelerometer_request_on_a_device_without_one),
+        which takes the focus when its window gets the window focus back and no view holds it, and
+        leaves it with a view that does (SDL's text field while the on-screen keyboard is open)."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        surface = host[host.index("    static final class Surface extends SDLSurface {"):]
+        surface = surface[:surface.index("\n    }\n")]
+        method = re.search(r"@Override\s+public void onWindowFocusChanged\(boolean hasWindowFocus\) \{(.*?)\n        \}",
+                           surface, re.S)
+        self.assertIsNotNone(method, "NakagawaHost.Surface does not take the focus back with the window's")
+        assert method is not None
+        body = re.sub(r"//[^\n]*", "", method.group(1))
+        self.assertIn("super.onWindowFocusChanged(hasWindowFocus);", body)
+        take = re.search(r"if \(hasWindowFocus && getRootView\(\)\.findFocus\(\) == null\) \{(.*?)\}", body, re.S)
+        self.assertIsNotNone(take, "the surface must take the focus only on a regain with no view holding it")
+        assert take is not None
+        self.assertIn("requestFocus();", take.group(1))
+        self.assertEqual(body.count("requestFocus()"), 1, "the focus is requested only inside that test")
+        self.assertLess(body.index("super.onWindowFocusChanged(hasWindowFocus);"), body.index("requestFocus();"))
+
     def test_back_reaches_sdl_on_android_16_and_newer(self) -> None:
         """On Android 16 and newer an app that targets API 36+ gets no KEYCODE_BACK and no
         onBackPressed. With no back callback registered, the system finished the activity
