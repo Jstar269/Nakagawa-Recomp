@@ -16,6 +16,7 @@ import ast
 from collections.abc import Iterator, Mapping
 import contextlib
 from contextlib import contextmanager, redirect_stdout
+import copy
 import io
 import math
 import os
@@ -411,6 +412,96 @@ def _derive_source_test_pairs(root: Path) -> dict[str, set[str]]:
                 if call_resolved and call_resolved in existing:
                     pairs.setdefault(call_resolved, set()).add(module)
     return pairs
+
+
+_RESPELLINGS = ("alias", "loop", "parameter", "unpack", "walrus", "attribute")
+
+
+def _respell_glob_owner(source: str, how: str) -> str:
+    """*source* with the owner of each glob statement bound one step earlier: ``how`` is ``alias`` (``_o = owner``),
+    ``loop`` (``for _o in [owner]``), ``parameter`` (a function the owner is passed to), ``unpack``
+    (``_o, _p = owner, owner``), ``walrus`` (``if (_o := owner)``) or ``attribute`` (a class attribute)."""
+    compound = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
+                ast.AsyncFunctionDef, ast.ClassDef, ast.Match)
+    counter = [0]
+
+    class Replace(ast.NodeTransformer):
+        def __init__(self, name: ast.expr) -> None:
+            self.name = name
+            self.owner: ast.expr | None = None
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if self.owner is None and isinstance(node.func, ast.Attribute) and node.func.attr in {"glob", "rglob"}:
+                self.owner = node.func.value
+                node.func.value = self.name
+                return node
+            return self.generic_visit(node)
+
+    def globs(node: ast.AST) -> bool:
+        return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in {"glob", "rglob"}
+                   for n in ast.walk(node))
+
+    def rewrite(body: list[ast.stmt]) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        for stmt in body:
+            if isinstance(stmt, compound):
+                for field in ("body", "orelse", "finalbody"):
+                    if isinstance(getattr(stmt, field, None), list):
+                        setattr(stmt, field, rewrite(getattr(stmt, field)))
+                if isinstance(stmt, ast.Try):
+                    for handler in stmt.handlers:
+                        handler.body = rewrite(handler.body)
+                if isinstance(stmt, ast.Match):
+                    for case in stmt.cases:
+                        case.body = rewrite(case.body)
+                out.append(stmt)
+                continue
+            if not globs(stmt):
+                out.append(stmt)
+                continue
+            counter[0] += 1
+            n = counter[0]
+            name = f"_o{n}"
+            replacer = Replace(ast.Name(id=name, ctx=ast.Load()))
+            changed = replacer.visit(copy.deepcopy(stmt))
+            owner = replacer.owner
+            assert owner is not None
+            store = ast.Name(id=name, ctx=ast.Store())
+            if how == "alias":
+                out += [ast.Assign(targets=[store], value=owner, lineno=0), changed]
+            elif how == "loop":
+                out.append(ast.For(target=store, iter=ast.List(elts=[owner], ctx=ast.Load()), body=[changed],
+                                   orelse=[], lineno=0))
+            elif how == "parameter":
+                arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=name)], kwonlyargs=[], kw_defaults=[],
+                                          defaults=[])
+                out += [ast.FunctionDef(name=f"_f{n}", args=arguments, body=[changed], decorator_list=[],
+                                        returns=None, type_params=[], lineno=0),
+                        ast.Expr(value=ast.Call(func=ast.Name(id=f"_f{n}", ctx=ast.Load()), args=[owner],
+                                                keywords=[]))]
+            elif how == "unpack":
+                other = ast.Name(id=f"_p{n}", ctx=ast.Store())
+                out += [ast.Assign(targets=[ast.Tuple(elts=[store, other], ctx=ast.Store())],
+                                   value=ast.Tuple(elts=[owner, copy.deepcopy(owner)], ctx=ast.Load()), lineno=0),
+                        changed]
+            elif how == "walrus":
+                out.append(ast.If(test=ast.NamedExpr(target=store, value=owner), body=[changed], orelse=[]))
+            elif how == "attribute":
+                holder = f"_H{n}"
+                out.append(ast.ClassDef(name=holder, bases=[], keywords=[], decorator_list=[], type_params=[],
+                                        body=[ast.Assign(targets=[ast.Name(id=f"v{n}", ctx=ast.Store())],
+                                                         value=owner, lineno=0)]))
+                changed = Replace(ast.Attribute(value=ast.Name(id=holder, ctx=ast.Load()), attr=f"v{n}",
+                                                ctx=ast.Load())).visit(copy.deepcopy(stmt))
+                out.append(changed)
+            else:
+                raise ValueError(how)
+        return out
+
+    tree = ast.parse(source)
+    tree.body = rewrite(tree.body)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree) + "\n"
 
 
 class TestSourceFileTestSelection(unittest.TestCase):
@@ -1775,6 +1866,179 @@ class TestSourceFileTestSelection(unittest.TestCase):
                              "    list(d.glob('*.c'))"),
     }
 
+    #: One step from the glob (review of #4146, round 7): the alias, loop literal or attribute the reviewer
+    #: re-spelled each family with.  Each is followed to both folders or named, never silent.
+    _ONE_STEP_SHAPES = {
+        "one_match_sequence": ("def scan(pair):\n"
+                               "    match pair:\n"
+                               "        case [a, b]:\n"
+                               "            for d in (a, b):\n"
+                               "                list(d.glob('*.c'))\n"
+                               "scan((RT, CORE))"),
+        "one_match_module_const": ("F = (RT, CORE)\n"
+                                   "match F:\n"
+                                   "    case (a, b):\n"
+                                   "        for d in (a, b):\n"
+                                   "            list(d.glob('*.c'))"),
+        "one_try_import_alias": ("try:\n"
+                                 "    from paths import RT as R\n"
+                                 "except ImportError:\n"
+                                 "    R = CORE\n"
+                                 "X = R\n"
+                                 "list(X.glob('*.c'))"),
+        "one_setdefault_list_append": ("D = {}\n"
+                                       "D.setdefault('k', []).append(RT)\n"
+                                       "D.setdefault('k', []).append(CORE)\n"
+                                       "for d in D['k']:\n"
+                                       "    list(d.glob('*.c'))"),
+        "one_match_loop_literal": ("def scan(pair):\n"
+                                   "    match pair:\n"
+                                   "        case (a, b):\n"
+                                   "            for d in (a, b):\n"
+                                   "                list(d.glob('*.c'))\n"
+                                   "scan((RT, CORE))"),
+        "one_match_list_then_loop": ("def scan(pair):\n"
+                                     "    match pair:\n"
+                                     "        case (a, b):\n"
+                                     "            L = [a, b]\n"
+                                     "            for d in L:\n"
+                                     "                list(d.glob('*.c'))\n"
+                                     "scan((RT, CORE))"),
+        "one_match_alias": ("def scan(pair):\n"
+                            "    match pair:\n"
+                            "        case (a, b):\n"
+                            "            d = a\n"
+                            "            list(d.glob('*.c'))\n"
+                            "scan((RT, CORE))"),
+        "one_import_loop_literal": ("try:\n"
+                                    "    from paths import RT as R\n"
+                                    "except ImportError:\n"
+                                    "    R = CORE\n"
+                                    "for d in (R,):\n"
+                                    "    list(d.glob('*.c'))"),
+        "one_import_alias": ("try:\n"
+                             "    from paths import RT as R\n"
+                             "except ImportError:\n"
+                             "    R = CORE\n"
+                             "X = R\n"
+                             "list(X.glob('*.c'))"),
+        "one_enum_loop_literal": ("import enum\n"
+                                  "class Dirs(enum.Enum):\n"
+                                  "    A = RT\n"
+                                  "    B = CORE\n"
+                                  "for d in (Dirs.A.value, Dirs.B.value):\n"
+                                  "    list(d.glob('*.c'))"),
+        "one_enum_alias": ("import enum\n"
+                           "class Dirs(enum.Enum):\n"
+                           "    A = RT\n"
+                           "    B = CORE\n"
+                           "X = Dirs.A.value\n"
+                           "list(X.glob('*.c'))"),
+        "one_namedtuple_loop_literal": ("import collections\n"
+                                        "P = collections.namedtuple('P', 'a b')\n"
+                                        "p = P(RT, CORE)\n"
+                                        "for d in (p.a, p.b):\n"
+                                        "    list(d.glob('*.c'))"),
+        "one_namedtuple_alias": ("import collections\n"
+                                 "P = collections.namedtuple('P', 'a b')\n"
+                                 "p = P(RT, CORE)\n"
+                                 "X = p.a\n"
+                                 "list(X.glob('*.c'))"),
+        "one_simplenamespace_loop_literal": ("import types\n"
+                                             "NS = types.SimpleNamespace(a=RT, b=CORE)\n"
+                                             "for d in [NS.a, NS.b]:\n"
+                                             "    list(d.glob('*.c'))"),
+        "one_dataclass_loop_literal": ("import dataclasses\n"
+                                       "@dataclasses.dataclass\n"
+                                       "class P:\n"
+                                       "    a: object\n"
+                                       "    b: object\n"
+                                       "p = P(RT, CORE)\n"
+                                       "for d in (p.a, p.b):\n"
+                                       "    list(d.glob('*.c'))"),
+        "one_getattr_alias": ("class C:\n"
+                              "    a = RT\n"
+                              "    b = CORE\n"
+                              "for n in ('a', 'b'):\n"
+                              "    X = getattr(C, n)\n"
+                              "    list(X.glob('*.c'))"),
+        "one_vars_list_loop": ("class C:\n"
+                               "    a = RT\n"
+                               "    b = CORE\n"
+                               "L = list(vars(C).values())\n"
+                               "for d in L:\n"
+                               "    list(d.glob('*.c'))"),
+        "one_attribute_target_alias": ("import types\n"
+                                       "t = types.SimpleNamespace()\n"
+                                       "for t.d in (RT, CORE):\n"
+                                       "    X = t.d\n"
+                                       "    list(X.glob('*.c'))"),
+        "one_setdefault_subscript_loop": ("D = {}\n"
+                                          "D.setdefault('k', []).append(RT)\n"
+                                          "D.setdefault('k', []).append(CORE)\n"
+                                          "for d in D['k']:\n"
+                                          "    list(d.glob('*.c'))"),
+        "one_setdefault_list_then_loop": ("D = {}\n"
+                                          "D.setdefault('k', []).append(RT)\n"
+                                          "D.setdefault('k', []).append(CORE)\n"
+                                          "L = D['k']\n"
+                                          "for d in L:\n"
+                                          "    list(d.glob('*.c'))"),
+        "one_return_of_a_match_capture": ("def pick(pair):\n"
+                                          "    match pair:\n"
+                                          "        case (a, b):\n"
+                                          "            return a\n"
+                                          "X = pick((RT, CORE))\n"
+                                          "list(X.glob('*.c'))"),
+        "one_method_return_of_a_match_capture": ("class P:\n"
+                                                 "    def pick(self, pair):\n"
+                                                 "        match pair:\n"
+                                                 "            case (a, b):\n"
+                                                 "                return a\n"
+                                                 "X = P().pick((RT, CORE))\n"
+                                                 "list(X.glob('*.c'))"),
+        "one_reflection_alias": ("class C:\n"
+                                 "    a = RT\n"
+                                 "    b = CORE\n"
+                                 "g = getattr\n"
+                                 "for n in ('a', 'b'):\n"
+                                 "    X = g(C, n)\n"
+                                 "    list(X.glob('*.c'))"),
+        "one_return_of_a_capture_of_a_constant": ("PAIR = (RT, CORE)\n"
+                                                  "def pick():\n"
+                                                  "    match PAIR:\n"
+                                                  "        case (a, b):\n"
+                                                  "            return a\n"
+                                                  "X = pick()\n"
+                                                  "list(X.glob('*.c'))"),
+        "one_method_return_of_a_capture_of_a_constant": ("PAIR = (RT, CORE)\n"
+                                                         "class P:\n"
+                                                         "    def pick(self):\n"
+                                                         "        match PAIR:\n"
+                                                         "            case (a, b):\n"
+                                                         "                return a\n"
+                                                         "X = P().pick()\n"
+                                                         "list(X.glob('*.c'))"),
+        "one_reflection_alias_of_an_instance": ("class C:\n"
+                                                "    pass\n"
+                                                "c = C()\n"
+                                                "c.a = RT\n"
+                                                "c.b = CORE\n"
+                                                "g = getattr\n"
+                                                "for n in ('a', 'b'):\n"
+                                                "    X = g(c, n)\n"
+                                                "    list(X.glob('*.c'))"),
+        "one_holder_module_and_namespace": ("import types\n"
+                                            "import paths\n"
+                                            "class H:\n"
+                                            "    def first(self):\n"
+                                            "        self.m = paths\n"
+                                            "    def second(self):\n"
+                                            "        self.m = types.SimpleNamespace(D=CORE)\n"
+                                            "    def read(self):\n"
+                                            "        list(self.m.D.glob('*.c'))"),
+    }
+
     def _shape_modules(self) -> dict[str, str]:
         header = dedent(self._SHAPES_HEADER)
         return {f"test_{name}.py": header + text + "\n"
@@ -1821,16 +2085,61 @@ class TestSourceFileTestSelection(unittest.TestCase):
         """The fail-closed default (review of #4146, round 5): a glob whose owner is bound by a form the guard
         does not model, or read through an attribute nothing binds, is named by ``tree_reader_unfollowed``."""
         header = dedent(self._SHAPES_HEADER)
-        modules = {f"test_{name}.py": header + text + "\n" for name, text in self._UNKNOWN_BINDING_SHAPES.items()}
+        shapes = {**self._UNKNOWN_BINDING_SHAPES, **self._ONE_STEP_SHAPES}
+        modules = {f"test_{name}.py": header + text + "\n" for name, text in shapes.items()}
         with tempfile.TemporaryDirectory() as tmp:
             root = self._fake_root(tmp, ("src/rt", "src/core"), modules)
             found = contrib_check.tree_reading_modules(root, {})
             unfollowed = contrib_check.tree_reader_unfollowed(root, {})
-            for name, text in self._UNKNOWN_BINDING_SHAPES.items():
+            for name, text in shapes.items():
                 module = f"tools.test_{name}"
                 with self.subTest(shape=name):
                     followed = {folder for folder, _pattern, _recursive in found.get(module, ())}
                     self.assertTrue(module in unfollowed or followed == {"src/rt", "src/core"}, text)
+
+    #: Rows whose glob owner is not the folder (``Path.glob(RT, ...)`` reads the folder from an argument), so an
+    #: alias of the owner is an alias of ``Path``, not of a folder.
+    _NOT_AN_OWNER = frozenset({"unbound_method"})
+
+    def test_a_one_step_respelling_of_a_followed_row_is_followed_or_named_never_silent(self) -> None:
+        """The invariant (review of #4146, round 7): a glob is followed only when every step behind its owner is
+        a form the guard models, so an alias, a loop over a literal list, a parameter, a tuple-unpack, a walrus
+        or an attribute hop in front of a followed glob keeps its folders or is named, and never passes."""
+        header = dedent(self._SHAPES_HEADER)
+        modules: dict[str, str] = {}
+        for name, text in {**self._FOLLOWED, **self._UNKNOWN_BINDING_SHAPES, **self._ONE_STEP_SHAPES}.items():
+            if name in self._NOT_AN_OWNER:
+                continue
+            for how in _RESPELLINGS:
+                modules[f"test_{name}__{how}.py"] = _respell_glob_owner(header + text + "\n", how)
+        self.assertGreater(len(modules), 600)
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = ('from pathlib import Path\n'
+                      'ROOT = Path(__file__).resolve().parent.parent\n'
+                      'RT = ROOT / "src" / "rt"\n'
+                      'SORTED = sorted((RT, ROOT / "src" / "core"))\n'
+                      'LABEL = "label"\n')
+            root = self._fake_root(tmp, ("src/rt", "src/core"), {**modules, "paths.py": helper})
+            found = contrib_check.tree_reading_modules(root, {})
+            unfollowed = contrib_check.tree_reader_unfollowed(root, {})
+            for filename, text in modules.items():
+                module = "tools." + filename[:-3]
+                with self.subTest(shape=module):
+                    followed = {folder for folder, _pattern, _recursive in found.get(module, ())}
+                    self.assertTrue(module in unfollowed or followed == {"src/rt", "src/core"}, text)
+
+    def test_an_expression_form_the_guard_does_not_list_is_never_trusted(self) -> None:
+        """The resolver's fallthrough (review of #4146, round 7): an expression node type it does not list is
+        reported by name, so a form added to the language or missed in the list can never pass as fine."""
+        class Unlisted(ast.expr):
+            _fields = ()
+
+        facts = contrib_check._module_facts(ast.parse("RT = 1\n"), Path.cwd())
+        reason, _keys = facts._expression_facts(ast.List(elts=[Unlisted()], ctx=ast.Load()))
+        self.assertIsNotNone(reason)
+        self.assertIn("Unlisted", reason or "")
+        reason, keys = facts._expression_facts(ast.List(elts=[ast.Constant(value=1)], ctx=ast.Load()))
+        self.assertEqual((reason, keys), (None, set()))
 
     def test_a_module_that_declares_its_scans_is_not_reported_for_what_the_guard_cannot_follow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
