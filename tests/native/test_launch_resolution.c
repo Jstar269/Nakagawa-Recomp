@@ -3943,6 +3943,83 @@ static void memstick_move_at_length(const char *base, const char *name, size_t l
     nk_memstick_save_plan_free(&plan);
 }
 
+/* A source whose slot name is long: the move writes a record for it at
+   .nakagawa-migration/<slot>.json (the saves folder plus 20 + 1 + the slot + 5), which is
+   deeper than the journal's own record (plus 62) once the slot has more than 36 characters, so
+   only the per-source record check can refuse it. The save itself is the shallowest one a plan
+   reads, <slot>/PSP/SAVEDATA/A/B (the saves folder plus 1 + the slot + 17), so it exists
+   wherever its record would not fit. The names are measured here from that layout, not asked
+   of the code under test. */
+#define MEMSTICK_MOVE_LONG_SLOT "SLOT-NAME-IS-LONG-0123456789-0123456789-0123456789-ABCDEFGHIJKL"
+static void memstick_move_long_slot_at_length(const char *base, const char *name, size_t length,
+                                              bool fits) {
+    const char sep = nk_platform_path_separator();
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], error[512];
+    assert(strlen(MEMSTICK_MOVE_LONG_SLOT) == 60u);
+    memstick_fixture_path(saves, base, name);
+    size_t used = strlen(saves);
+    if (used + 2u > length) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a "
+               "%lu-character saves folder cannot be built here. Rerun with a shorter TEMP or "
+               "TMPDIR\n", name, (unsigned long)used, (unsigned long)length);
+        return;
+    }
+    while (length - used > 61u) {
+        saves[used++] = sep;
+        memset(saves + used, 'p', 50u);
+        used += 50u;
+        saves[used] = '\0';
+    }
+    saves[used++] = sep;
+    memset(saves + used, 'q', length - used);
+    used = length;
+    saves[used] = '\0';
+    assert(nk_platform_mkdir_p(saves));
+    memstick_fixture_path(path, saves, MEMSTICK_MOVE_LONG_SLOT "/PSP/SAVEDATA/A");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(path, saves, MEMSTICK_MOVE_LONG_SLOT "/PSP/SAVEDATA/A/B");
+    write_file_utf8(path, "long slot save");
+
+    NkMemstickPaths paths;
+    NkMemstickSavePlan plan;
+    NkFileLock lock;
+    char record[NK_MAX_PATH * 2];
+    assert(nk_memstick_layout_paths(saves, &paths));
+    int n = snprintf(record, sizeof(record), "%s%c%s.json", paths.migration, sep,
+                     MEMSTICK_MOVE_LONG_SLOT);
+    assert(n > 0 && (size_t)n < sizeof(record));
+    const bool record_fits = (size_t)n < NK_MAX_PATH && !nk_platform_path_exceeds_limit(record, false);
+    assert(record_fits == fits);
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(plan.unit_count == 1u && plan.complete_legacy_scope &&
+           !strcmp(plan.units[0].slot, MEMSTICK_MOVE_LONG_SLOT));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    snprintf(error, sizeof(error), "unset");
+    NkMemstickSharedResult got = nk_memstick_prepare_shared(saves, &plan, "test", error,
+                                                            sizeof(error));
+    if (fits) {
+        if (got != NK_MEMSTICK_SHARED_READY)
+            fprintf(stderr, "long-slot first move at %lu characters: result %d, \"%s\"\n",
+                    (unsigned long)length, (int)got, error);
+        assert(got == NK_MEMSTICK_SHARED_READY);
+    } else {
+        if (got != NK_MEMSTICK_SHARED_REFUSED ||
+            strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") != 0)
+            fprintf(stderr, "long-slot first move at %lu characters: result %d, \"%s\", expected "
+                    "REFUSED, SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG\n",
+                    (unsigned long)length, (int)got, error);
+        assert(got == NK_MEMSTICK_SHARED_REFUSED);
+        assert(strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") == 0);
+        assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.migration) &&
+               nk_platform_path_missing(paths.staging) && nk_platform_path_missing(paths.stick));
+    }
+    memstick_fixture_path(path, saves, MEMSTICK_MOVE_LONG_SLOT "/PSP/SAVEDATA/A/B");
+    assert_file_text(path, "long slot save");
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+}
+
 static void test_memstick_first_move_names_a_too_long_path(const char *base) {
     puts("[LAUNCH_TEST] First move names a journal or copy past the path limit before writing");
     char probe[301];
@@ -3956,12 +4033,18 @@ static void test_memstick_first_move_names_a_too_long_path(const char *base) {
         memstick_move_at_length(base, "ms-move-over", 193u, false, false);
         memstick_move_at_length(base, "ms-move-deep-fit", 174u, true, true);
         memstick_move_at_length(base, "ms-move-deep-over", 175u, true, false);
+        /* The record <slot>.json of a 60-character slot is the migration folder plus 66 (the
+           saves folder plus 86); the file limit is 259. */
+        memstick_move_long_slot_at_length(base, "ms-move-slot-fit", 173u, true);
+        memstick_move_long_slot_at_length(base, "ms-move-slot-over", 174u, false);
     } else {
         /* Every path here is held to NK_MAX_PATH, 511 characters. */
         memstick_move_at_length(base, "ms-move-fit", NK_MAX_PATH - 63u, false, true);
         memstick_move_at_length(base, "ms-move-over", NK_MAX_PATH - 62u, false, false);
         memstick_move_at_length(base, "ms-move-deep-fit", NK_MAX_PATH - 86u, true, true);
         memstick_move_at_length(base, "ms-move-deep-over", NK_MAX_PATH - 85u, true, false);
+        memstick_move_long_slot_at_length(base, "ms-move-slot-fit", NK_MAX_PATH - 87u, true);
+        memstick_move_long_slot_at_length(base, "ms-move-slot-over", NK_MAX_PATH - 86u, false);
     }
 }
 
