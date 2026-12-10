@@ -723,13 +723,18 @@ class TestPlayerPackageDeterminism(unittest.TestCase):
         PACKAGE again and get the same package identity back rather than a new one.
         """
         before = digest_map(self.packages["a"])
+        # The same route as the first build: the player puts the UCRT64 bin first on its build's
+        # PATH, and the cache key names the compiler driver found there. A direct nk_cli run under
+        # this process's PATH can find another driver first (a compiler cache's gcc.exe), which
+        # rightly keys another package, so it could not tell a reuse from a rebuild (#4189).
         rebuilt = subprocess.run(
-            [sys.executable, str(TOOLS / "nk_cli.py"), "build-package", DISC_ID,
-             "--user-data-root", str(self.roots["a"])],
+            [str(self.harness), "--build-package", str(ROOT), str(self.roots["a"]), DISC_ID,
+             str(self.roots["a"] / "logs")],
             cwd=ROOT, capture_output=True, text=True, timeout=1800,
         )
         self.assertEqual(rebuilt.returncode, 0,
                          rebuilt.stdout[-4000:] + rebuilt.stderr[-4000:])
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", rebuilt.stdout)
         self.assertTrue(
             "PACKAGE_REUSED:" in rebuilt.stdout or "Package reused:" in rebuilt.stdout,
             "an unchanged input set did not reuse its verified package",
