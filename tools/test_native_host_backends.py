@@ -876,6 +876,44 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("s_pause_host = NULL;", release)
         self.assertIn("s_pause_host_tried = 0;", release)
 
+    def test_an_active_timing_package_refuses_the_acceptance_checkpoint(self) -> None:
+        """#3946 review: an active timing package rewrites game logic, so the acceptance checkpoint
+        must refuse it by name and never reach PASS. No selftest reaches gui_init or the checkpoint's
+        parse (both are outside gui-present-selftest); the full runtime is run for it, without a
+        window, by display-smoke-timing-package. This pins the source beside that run, as the Ace
+        refusal is pinned: dropping or inverting either check in these lines fails here."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        parse = _function_body(gui, "static void gui_headless_acceptance_parse(void) {")
+        refusal = ("    if (g_timing_package_on) {\n"
+                   '        fprintf(stderr, "TIMING_PACKAGE: the acceptance checkpoint needs an '
+                   'authentic run; refused\\n");\n'
+                   "        s_headless_accept_invalid = 1;\n"
+                   "        s_headless_accept_timing = 1;\n"
+                   "        return;\n"
+                   "    }\n")
+        self.assertTrue(refusal in parse, "an active timing package no longer refuses the checkpoint")
+        self.assertLess(parse.index("s_headless_accept_requested = 1;"), parse.index(refusal),
+                        "the timing refusal runs before the checkpoint is known to be asked for")
+        self.assertLess(parse.index(refusal), parse.index("strtoull("),
+                        "a frame target is read for a run whose timing package is active")
+        self.assertEqual(gui.count("s_headless_accept_timing = 1;"), 1,
+                         "the timing refusal is set somewhere other than the checkpoint's parse")
+        ready = _function_body(gui, "int gui_headless_acceptance_ready(void) {")
+        self.assertTrue("return s_headless_accept_requested && !s_headless_accept_invalid &&" in ready,
+                      "a refused checkpoint can still become ready")
+
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        event = ("    if (s_headless_accept_requested && s_headless_accept_timing) {\n"
+                 '        sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL '
+                 'reason=timing_package");\n'
+                 "        return;\n"
+                 "    }\n")
+        self.assertTrue(event in init, "a timing-package refusal is no longer named in the boot events")
+        self.assertLess(init.index("gui_headless_acceptance_parse();"), init.index(event))
+        for later in ("reason=invalid_frame_target", "reason=offscreen_presenter"):
+            self.assertLess(init.index(event), init.index(later),
+                            f"a timing-package run is reported as {later} instead")
+
 
     def test_pause_notice_is_wired_when_the_menu_is_unavailable(self) -> None:
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")

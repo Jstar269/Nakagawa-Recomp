@@ -14,11 +14,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import history_audit
 from nk_core.git_isolation import run_git
 from ci_test_shards import nightly_tier
+from test_git_history import offline_git, require_all_local_history
 from typing import Any
 
 
 class TestHistoryAudit(unittest.TestCase):
     def test_repository_baseline(self):
+        # The baseline lists every object this checkout's refs reach, and in a partial clone
+        # that listing fetches the absent blobs one by one: fenced and preflighted (#4080).
+        self.enterContext(offline_git())
+        require_all_local_history(history_audit.ROOT, label="repository baseline")
         baseline = history_audit.get_repository_baseline(history_audit.ROOT)
         # The key is always present ("unknown" when neither ref resolves), so the
         # value is what is checked: a full object name.
@@ -80,6 +85,11 @@ class TestHistoryAudit(unittest.TestCase):
 
     @nightly_tier
     def test_full_history_audit_report_generation(self):
+        # The report reads every object this checkout's refs reach. In a partial clone Git
+        # would fetch the absent ones from the promisor remote, so the read is kept offline
+        # and absent history is a named result instead (#4080).
+        self.enterContext(offline_git())
+        require_all_local_history(history_audit.ROOT, label="full-history audit report")
         report = history_audit.generate_full_history_audit_report(history_audit.ROOT)
         self.assertIn("status", report)
         self.assertIn("baseline", report)

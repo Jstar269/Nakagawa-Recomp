@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "debug.h" /* the store instruments' armed word, which arming SR_WATCH notes */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -307,7 +309,14 @@ void sr_trace_window_record(uint32_t pc, const char *text);
  * check the exported flag once and hand an armed store to recomp.h's cold
  * sr_watch_armed_store, so the disabled path adds only a predicted-false branch
  * and no diagnostic call. */
-extern int g_sr_watch_enabled;
+extern int g_sr_watch_enabled_storage;  /* read as g_sr_watch_enabled */
+/* A store instrument's state (debug.h, #3978): read by a name that is not an lvalue and
+ * written only by its setter, which notes SR_WATCH's armed bit. */
+#define g_sr_watch_enabled ((int)g_sr_watch_enabled_storage)
+static inline void sr_set_watch_enabled(int value) {
+    g_sr_watch_enabled_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, value != 0);
+}
 #define SR_WATCH_ACTIVE() (g_sr_watch_enabled)
 void sr_watch_configure(void);
 void sr_watch_note_vblank(uint32_t vblank);
@@ -329,6 +338,12 @@ const char *sr_flight_build_id(void);
  * "enhancements": {"ace": "<line>"}, and tools/flight_diff.py refuses to compare it. NULL or ""
  * clears it; an authentic run never calls this, so its bundle is unchanged. */
 void sr_flight_set_enhancements(const char *ace_line);
+/* Marks the run as executing a timing package's rewritten game logic (sr_timing_package_activate,
+ * recomp.h, #3946): the runtime block then carries "enhancements": {"timing": "<package id>"}
+ * (beside "ace" and "present_upscale" when those are on too), and tools/flight_diff.py refuses to
+ * compare it. The id is a validated package id, at most 64 characters of [a-z0-9._-]. NULL or ""
+ * clears it. */
+void sr_flight_set_timing_package(const char *package_id);
 /* Marks the run's window as upscaled (SR_PRESENT_UPSCALE, gpu_sdl3vk/fsr1_pass.h, and/or
  * SR_MOVIE_UPSCALE, gpu_sdl3vk/anime4k_pass.h; the mode is up to 31 characters, e.g.
  * "fsr1+movie-anime4k"): the runtime
@@ -430,6 +445,7 @@ static inline void sr_watch_set_thread_source(SrWatchThreadSource source) { (voi
 static inline void sr_flight_init(void) {}
 static inline const char *sr_flight_build_id(void) { return ""; }
 static inline void sr_flight_set_enhancements(const char *ace_line) { (void)ace_line; }
+static inline void sr_flight_set_timing_package(const char *package_id) { (void)package_id; }
 static inline void sr_flight_set_present_upscale(const char *mode) { (void)mode; }
 static inline int sr_flight_class_enabled(uint32_t event_class) {
     (void)event_class;

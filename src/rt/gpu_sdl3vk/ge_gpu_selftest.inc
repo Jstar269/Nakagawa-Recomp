@@ -11501,6 +11501,91 @@ void gegpu_selftest_init_fail(int on) {
     s_selftest_init_fail = on ? 1 : 0;
 }
 
+/* The runtime's report of a software renderer that could not allocate its twin (driver.c's
+ * sr_driver_twin_refused), made here as the runtime makes it: the same event, the same file. */
+static void coherence_twin_soft_refused(void) {
+    gegpu_boot_event("%s", nk_twin_refusal_event(NK_TWIN_REFUSAL_ALLOCATION));
+}
+
+/* gpu_coherence_selftest.c: while armed, the software renderer's twin slots cannot be allocated.
+ * Returns the refused calls since the last arming, or -1 when the link cannot wrap calloc. */
+int coherence_twin_calloc_fail(int arm);
+
+void gegpu_selftest_twin_refusal_prepare(int mode) {
+    s_selftest_twin_refusal = mode == 1 || mode == 5 || mode == 6 || mode == 7 ? 1
+                            : mode == 2 ? 2 : 0;
+    s_selftest_init_fail = mode >= 7;
+    ge_set_twin_refusal_report(coherence_twin_soft_refused);
+}
+
+int gegpu_selftest_twin_refusal_check(int mode, const char *event_path) {
+    int soft_mode = -1;
+    if (mode >= 7) {
+        /* The renderer did not start: as the host does, the software GE draws, and decides its
+         * own twin from the run's Ace state at its first colour write (ge.c ge_twin_decide). */
+        if (mode == 8 && coherence_twin_calloc_fail(1) < 0) {
+            printf("gpu coherence selftest: SKIP twin-refusal mode=8: this link cannot wrap calloc\n");
+            return 1;
+        }
+        ge_set_gpu_hooks(NULL);
+        ge_twin_set_mode(-1);
+        const int ran = ge_run_list(twin_list(), 0) == 0;
+        const int refused = mode == 8 ? coherence_twin_calloc_fail(0) : 0;
+        soft_mode = ge_twin_mode();
+        ge_twin_set_mode(-1);
+        if (!ran || (mode == 8 && refused <= 0)) {
+            fprintf(stderr, "gpu coherence selftest: FAIL twin-refusal mode=%d: the software run %s\n", mode,
+                    !ran ? "did not run" : "never reached the twin's allocation");
+            return 0;
+        }
+        if (soft_mode != (mode == 9)) {
+            fprintf(stderr, "gpu coherence selftest: FAIL twin-refusal mode=%d software twin mode=%d, want %d\n",
+                    mode, soft_mode, mode == 9);
+            return 0;
+        }
+    }
+    if (mode == 3) {
+        /* The first allocation in the real draw's twin path fails. It must turn the
+         * twin off, report it once, and finish drawing the ordinary image. */
+        if (!s_twin || !ace_effective()->twin) return 0;
+        TwinRun run = {0};
+        const unsigned long before = s_cnt_twin_alloc_fail;
+        s_twin_inject_fail = 1;
+        const int ran = twin_run_scene(&run);
+        const int reached = s_twin_inject_fail == 0;
+        s_twin_inject_fail = 0;
+        twin_run_free(&run);
+        if (!ran || !reached || s_twin || s_cnt_twin_alloc_fail != before + 1) return 0;
+    }
+    /* 7: the GPU's refusal is the run's, though its renderer then failed and the software GE drew
+     * (in native colour, checked above); 8: the software GE's own allocation failure. */
+    const NkTwinRefusal want = mode == 1 || mode == 7 ? NK_TWIN_REFUSAL_FORMAT_BLIT
+                              : mode == 2 ? NK_TWIN_REFUSAL_STARTUP
+                              : mode == 3 || mode == 8 ? NK_TWIN_REFUSAL_ALLOCATION : NK_TWIN_REFUSAL_NONE;
+    FILE *f = fopen(event_path, "rb");
+    if (!f) return 0;
+    char line[256];
+    int events = 0, wrong = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "BOOT_EVENT phase=twin_refused ", 30) != 0) continue;
+        events++;
+        if (nk_twin_refusal_event_parse(line) != want) wrong++;
+    }
+    const int read_failed = ferror(f);
+    fclose(f);
+    const int running = mode == 4;                  /* the GPU renderer's twin */
+    const int effective = mode == 4 || mode == 9;   /* 9: the software GE's full colour */
+    if (read_failed || wrong || events != (want != NK_TWIN_REFUSAL_NONE) ||
+        !!s_twin != running || !!ace_effective()->twin != effective) {
+        fprintf(stderr, "gpu coherence selftest: FAIL twin-refusal mode=%d events=%d wrong=%d "
+                        "twin=%d effective=%d\n", mode, events, wrong, s_twin, ace_effective()->twin);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS twin-refusal mode=%d production events=%d software-twin=%d\n", mode,
+           events, soft_mode);
+    return 1;
+}
+
 int gegpu_selftest_init_left(void) {
     int n = 0;
     n += s_pool != VK_NULL_HANDLE; n += s_rp != VK_NULL_HANDLE; n += s_rp_rmw != VK_NULL_HANDLE;

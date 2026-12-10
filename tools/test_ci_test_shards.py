@@ -114,6 +114,25 @@ def _step_bash() -> tuple[str | None, str]:
                   + (", ".join(checked) if checked else "no Git install location known") + ")")
 
 
+def _posix_sh_env(environ: dict[str, str] | None = None,
+                  roots: Sequence[Path] | None = None) -> dict[str, str] | None:
+    """A copy of the environment with a POSIX sh on PATH, or None when no sh exists anywhere.
+
+    make recipes run through sh; without one, mingw32-make falls back to cmd.exe. A sh already
+    on PATH is used as-is. Otherwise Git for Windows' usr\\bin is put first, from the Git install
+    that owns git (docs/SETUP.md "PATH order").
+    """
+    env = dict(os.environ if environ is None else environ)
+    if shutil.which("sh", path=env.get("PATH", "")) is not None:
+        return env
+    for root in (_git_for_windows_roots() if roots is None else roots):
+        sh = Path(root) / "usr" / "bin" / "sh.exe"
+        if sh.is_file():
+            env["PATH"] = str(sh.parent) + os.pathsep + env.get("PATH", "")
+            return env
+    return None
+
+
 @contextlib.contextmanager
 def _importable_from(folder: Path) -> Iterator[None]:
     """Put ``folder`` first on sys.path for the block, as ``PYTHONPATH=tools`` does in CI."""
@@ -1272,6 +1291,23 @@ class SplitCliTests(unittest.TestCase):
                 result = self.run_in(self.files(), data, "--check", "--num-shards", "2")
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
                 self.assertIn(message, result.stderr)
+
+
+class PosixShEnvTests(unittest.TestCase):
+    """_posix_sh_env finds the POSIX sh that make recipes need, from git's Git for Windows install."""
+
+    def test_git_usr_bin_is_put_first_when_sh_is_not_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Git"
+            (root / "usr" / "bin").mkdir(parents=True)
+            (root / "usr" / "bin" / "sh.exe").write_text("", encoding="utf-8")
+            env = _posix_sh_env({"PATH": str(Path(tmp) / "no-sh-here")}, roots=[root])
+        assert env is not None
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(root / "usr" / "bin"))
+
+    def test_no_sh_on_path_or_in_any_git_install_is_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(_posix_sh_env({"PATH": tmp}, roots=[Path(tmp) / "Git"]))
 
 
 if __name__ == "__main__":
