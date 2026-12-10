@@ -6,6 +6,7 @@
    Layout follows the design system (docs/PLAYER_UI_DESIGN.md). */
 
 #include "player_ui_nk.h"
+#include "nk_steam_shortcuts.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
@@ -1126,16 +1127,18 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                dialogs; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
-               built, so it asks first. A larger text size wraps the row. */
+               built, so it asks first. A larger text size wraps the row. Add to Steam
+               is offered only on a host where it can work (#4002): never on Android,
+               where its dialog could only say it is unavailable. */
             bool can_report = title->disc_id != NULL && title->disc_id[0] != '\0';
-            if (can_report || title->can_remove || title->can_add_to_steam ||
-                title->can_build_for_android) {
+            bool offer_steam = title->can_add_to_steam && nk_steam_host_supported(model->host);
+            if (can_report || title->can_remove || offer_steam || title->can_build_for_android) {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
                 NkUiFlowRow flow;
                 if (nk_ui_flow_begin(ui, &flow, TITLE_ID_REMOVE_ROW, &row,
                                      width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
-                    if (title->can_add_to_steam) {
+                    if (offer_steam) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u)) {
                             result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, model->title_index,

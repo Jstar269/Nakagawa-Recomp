@@ -5376,8 +5376,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* The page shows this title alone, so only it is filled. */
             (void)player_ui_fill_title(player, app, index, true, &player->titles[index]);
             {
+                /* Only where a shortcut can be written (#4002): the host's answer is the one
+                   the dialog would give (nk_steam_find_root). */
                 char value[PLAYER_LAUNCH_TITLE_VALUE_MAX];
                 player->titles[index].can_add_to_steam =
+                    nk_steam_host_supported(nk_platform_host_kind()) &&
                     player_app_launch_title_value(app, index, value, sizeof(value));
             }
             player->titles[index].can_build_for_android =
