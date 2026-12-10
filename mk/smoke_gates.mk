@@ -105,7 +105,32 @@ display-smoke-run: display-smoke
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) videorec --build-dir $(DISPLAY_SMOKE_DIR) --in-place \
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
+	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
+
+# display-smoke-timing-package builds the same guest with a synthetic timing package (category
+# timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
+# with the package on (SR_EXPERIMENTAL_60HZ=1) executes rewritten game logic, so it is never
+# Authentic evidence: asked for the acceptance checkpoint it must refuse and name the package
+# (gui.c), and its flight bundle must name the package beside an Ace line in one block that is
+# valid JSON and passes the schema. The same build with the package off (the switch unset, 0 or
+# 01) must not name it: its checkpoint launch gets the no-window presenter's reason, and its
+# bundle has no enhancements block. No window, GPU or game is needed, and display-smoke-run runs
+# it, so hosted CI runs it wherever it runs the display smoke.
+display-smoke-timing-package:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) generate --out-dir $(DISPLAY_SMOKE_TIMING_FIXTURE) \
+		--frames $(DISPLAY_SMOKE_FRAMES) --timing-package
+	$(MAKE) all \
+		GAME_NAME=$(DISPLAY_SMOKE_TIMING_NAME) \
+		GAME_ELF=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.prx \
+		GAME_BASE=$(DISPLAY_SMOKE_BASE) \
+		GAME_ENTRY=$(DISPLAY_SMOKE_BASE) \
+		GAME_PSP_HEADER=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.psp \
+		GAME_EXTRA_ELFS= TITLE_MANIFEST= \
+		BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) \
+		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
+		ENHANCEMENT_PACKAGE=$(DISPLAY_SMOKE_TIMING_FIXTURE)/timing.json
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) timing-package --build-dir $(DISPLAY_SMOKE_TIMING_DIR)
 
 # display-smoke-cheats-base0 builds the same guest with its image at 0, as a title manifest with
 # "base": 0 has its image loaded, and runs the full runtime with a CWCheat file (#2639). A cheat
@@ -178,6 +203,7 @@ display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_RECORD_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean
+	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean
 
 # Public title qualification (issue #699). title-qualification validates the checked-in
 # public manifests, input profiles and staging declarations without building or launching.

@@ -139,6 +139,20 @@ IMAGE_SIZE = DATA_VADDR + DATA_MEMORY_SIZE
 # A PSP address that is user memory and no part of the guest's image.
 CHEATS_OUTSIDE_IMAGE = 0x09000000
 
+# The timing-package route (#3946) builds this guest once more with a synthetic timing package
+# (category timing_frame_presentation) and runs the full runtime with the package switched on and
+# off. Keep the stem equal to the Makefile's DISPLAY_SMOKE_TIMING_NAME.
+TIMING_ARTIFACT_STEM = "display-smoke-timing"
+TIMING_PACKAGE_ID = "display-smoke.timing.synthetic"
+# The package's one site: the guest's frame-count compare (slti t9, s0, FRAMES in _entry_words).
+# Its transform halves the immediate, so a run with the package on ends after half the frames.
+TIMING_SITE_OFFSET = 0xBC
+# A valid Ace line with Ace on, in the form the runtime writes it back (ace_format in src/rt/ace.c),
+# so the bundle's stamp is this text: Ace with a timing package is the launcher's normal enhanced pairing.
+TIMING_ACE_LINE = "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off"
+# SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE in src/rt/recomp.h.
+ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE = 43
+
 _HOST_PRESENT_SUBMITTED_RE = re.compile(
     r"^HOST_PRESENT_SUBMITTED f=\d+ buf=0x[0-9a-fA-F]{8} "
     r"fmt=[0-3] stride=\d+$"
@@ -820,7 +834,44 @@ def manifest_bytes(prx: bytes, psp_header: bytes, frames: int, double_buffer: bo
     return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("ascii")
 
 
-def generate(out_dir: Path, frames: int = DEFAULT_FRAMES, double_buffer: bool = False) -> int:
+def timing_package(prx: bytes, frames: int) -> dict[str, object]:
+    """The synthetic timing package of the timing-package route (#3946), for the guest ``prx``.
+
+    Its one site halves the guest's frame count, so the rewritten logic is guest-visible: a run
+    with the package on ends on frame ``frames // 2``. Codegen verifies the executable digest and
+    the site's stock word before it builds anything from it (tools/enhancement_package.py).
+    """
+    if frames % 2:
+        raise ValueError(f"the timing package halves the frame count, and {frames} is odd")
+    stock = _entry_words(frames)[TIMING_SITE_OFFSET // 4]
+    return {
+        "schema_version": 1,
+        "id": TIMING_PACKAGE_ID,
+        "display_name": "Display smoke synthetic timing package",
+        "version": "1.0.0",
+        "category": "timing_frame_presentation",
+        "target_title_id": TIMING_ARTIFACT_STEM,
+        "game_version": "1.00",
+        "executable_sha256": sha256(prx),
+        "capabilities": ["probability_per_update_x0_5"],
+        "rng_policy": {
+            "mode": "rescale_probability",
+            "reason": "Halve the one per-frame threshold of the synthetic guest.",
+        },
+        "sites": [
+            {
+                "id": "SMOKE_FRAMES",
+                "function": "display_main",
+                "insn_offset": TIMING_SITE_OFFSET,
+                "stock_digest": sha256(struct.pack("<I", stock)),
+                "transform": "probability_per_update_x0.5",
+            },
+        ],
+    }
+
+
+def generate(out_dir: Path, frames: int = DEFAULT_FRAMES, double_buffer: bool = False,
+             with_timing_package: bool = False) -> int:
     prx = build_prx(frames, double_buffer)
     psp_header = build_psp_header()
     outputs = {
@@ -828,6 +879,14 @@ def generate(out_dir: Path, frames: int = DEFAULT_FRAMES, double_buffer: bool = 
         out_dir / "guest.psp": psp_header,
         out_dir / "manifest.json": manifest_bytes(prx, psp_header, frames, double_buffer),
     }
+    if with_timing_package:
+        if double_buffer:
+            raise ValueError("the timing package is written for the one-buffer guest")
+        # The package and the sidecar that names its one function, where codegen looks for it.
+        outputs[out_dir / "timing.json"] = (
+            json.dumps(timing_package(prx, frames), indent=2, sort_keys=True) + "\n").encode("ascii")
+        outputs[out_dir / "timing.symbols.json"] = (
+            json.dumps({"display_main": f"0x{ENTRY:08x}"}) + "\n").encode("ascii")
     changed = [str(path) for path, data in outputs.items() if write_if_changed(path, data)]
     state = "updated" if changed else "unchanged"
     print(
@@ -2723,6 +2782,150 @@ def savestate_smoke(build_dir: Path) -> int:
     return 0
 
 
+_TIMING_REFUSAL = "TIMING_PACKAGE: the acceptance checkpoint needs an authentic run; refused"
+_TIMING_ACTIVE = f"BOOT_EVENT phase=timing_active package={TIMING_PACKAGE_ID}"
+_CHECKPOINT = "BOOT_EVENT phase=headless_acceptance status="
+
+
+def timing_checkpoint_evidence_failure(active: bool, returncode: int, output: str) -> str | None:
+    """Judge one acceptance-checkpoint launch of the timing build; None when it holds (#3946).
+
+    The launch asks for the checkpoint on the no-window presenter, which can never grant one, so
+    no window is needed: what is judged is the reason the runtime names first (gui_init in
+    src/rt/gui.c). With the package on it must be the package, said before the presenter is even
+    looked at. With the package off the same build must not name it: it gets the presenter's
+    reason, as a build with no package does.
+    """
+    if active:
+        required = (_TIMING_ACTIVE, _TIMING_REFUSAL, f"{_CHECKPOINT}FAIL reason=timing_package")
+        forbidden = (f"{_CHECKPOINT}PASS", f"{_CHECKPOINT}FAIL reason=offscreen_presenter")
+    else:
+        required = (f"{_CHECKPOINT}FAIL reason=offscreen_presenter",)
+        forbidden = (f"{_CHECKPOINT}PASS", "phase=timing_active", "TIMING_PACKAGE:",
+                     f"{_CHECKPOINT}FAIL reason=timing_package")
+    if failure := evidence_failure(output, required, forbidden):
+        return failure
+    if returncode != ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE:
+        return f"exited {returncode}, not the checkpoint's refusal ({ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE})"
+    return None
+
+
+def timing_bundle_evidence_failure(active: bool, bundle_text: str) -> str | None:
+    """Judge the flight bundle of one plain run of the timing build; None when it holds (#3946).
+
+    With the package and Ace on, the bundle the runtime wrote must parse as JSON, pass the
+    schema, and name both in ``runtime.enhancements``: a writer that left the separator out
+    between the two would write a file no tool can read. With both off the same build's bundle
+    carries no ``enhancements`` block at all, as an authentic run's does.
+    """
+    try:
+        bundle = json.loads(bundle_text)
+    except json.JSONDecodeError as error:
+        return f"is not JSON: {error}"
+    # tools/flight_diff.py owns the bundle's schema check.
+    tools = str(ROOT / "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    import flight_diff
+    try:
+        flight_diff.validate_bundle(bundle)
+    except ValueError as error:
+        return f"does not pass the schema: {error}"
+    enhancements = bundle["runtime"].get("enhancements")
+    expected = {"ace": TIMING_ACE_LINE, "timing": TIMING_PACKAGE_ID} if active else None
+    if enhancements != expected:
+        return f"has runtime.enhancements {enhancements!r}, expected {expected!r}"
+    return None
+
+
+def _timing_route_run(build_dir: Path, tag: str, switch: str | None, arguments: list[str],
+                      extra_env: dict[str, str]) -> tuple[int, str]:
+    """Run the timing build once on the no-window presenter: its exit code and output.
+
+    ``switch`` is SR_EXPERIMENTAL_60HZ for the run, or None to leave it unset.
+    """
+    executable = (build_dir / f"{TIMING_ARTIFACT_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / TIMING_ARTIFACT_STEM).resolve()
+    image_path = (build_dir / f"{TIMING_ARTIFACT_STEM}_image.bin").resolve()
+    command = [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}",
+               "none", "none", "--sched", "--gui", *arguments]
+    env = os.environ.copy()
+    # Each run names its own switch, checkpoint, Ace line and recorder; nothing inherited may
+    # decide them, silence the lines that are judged, or end the run another way.
+    for key in ("SR_EXPERIMENTAL_60HZ", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_ACE", "SR_ACE_REPORT",
+                "SR_ACE_LOAD_AUTO", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER", "SR_WATCH",
+                "SR_PRESENT_UPSCALE", "SR_MOVIE_UPSCALE", "SR_DISC_ID", "SR_RECORD", "SR_REPLAY",
+                "SR_CHEATS", "SR_QUIET", "SR_BOOT_EVENT_FILE", "SR_EXIT_AT_VBLANK", "SR_PADSCRIPT",
+                "SR_PAUSE_SCRIPT", "SR_GE_CAPTURE_FRAME", "SR_VIDEOREC_DIR", "SR_TEX_DUMP"):
+        env.pop(key, None)
+    env.update({
+        "SDL_VIDEO_DRIVER": "dummy",
+        "SDL_VIDEODRIVER": "dummy",
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_AUDIODRIVER": "dummy",
+        "SR_VIDEO": "offscreen",
+        **extra_env,
+    })
+    if switch is not None:
+        env["SR_EXPERIMENTAL_60HZ"] = switch
+    completed = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
+                               timeout=120, check=False)
+    write_if_changed(build_dir / f"{TIMING_ARTIFACT_STEM}.{tag}.stdout.log", completed.stdout.encode("utf-8"))
+    write_if_changed(build_dir / f"{TIMING_ARTIFACT_STEM}.{tag}.stderr.log", completed.stderr.encode("utf-8"))
+    return completed.returncode, completed.stdout + completed.stderr
+
+
+def timing_package_smoke(build_dir: Path) -> int:
+    """Run the guest built with a timing package, with the package on and off (#3946).
+
+    A run with a timing package on executes rewritten game logic, so it is never Authentic
+    evidence. Asked for the acceptance checkpoint, the full runtime must refuse and name the
+    package; and its flight bundle must name the package beside an Ace line in one block that is
+    valid JSON and passes the schema. The same build with the package off (the switch unset, "0",
+    or any value that is not exactly "1") must do neither.
+    """
+    build_dir = build_dir.resolve()
+    frames = int(_read_manifest(build_dir / "fixture")["frames"])
+    for tag, switch in (("checkpoint-on", "1"), ("checkpoint-unset", None), ("checkpoint-0", "0"),
+                        ("checkpoint-01", "01")):
+        returncode, output = _timing_route_run(
+            build_dir, tag, switch, [], {"SR_HEADLESS_ACCEPT_PRESENTED_FRAMES": "1"})
+        if failure := timing_checkpoint_evidence_failure(switch == "1", returncode, output):
+            sys.stderr.write(output)
+            raise RuntimeError(f"timing-package checkpoint evidence ({tag}) {failure}")
+    with tempfile.TemporaryDirectory(prefix="display-smoke-timing-") as temp_dir:
+        for tag, active in (("flight-on", True), ("flight-off", False)):
+            # The package's site halves the frame count, so the frame the guest ends on says
+            # whether the rewritten logic ran.
+            final_pixel = final_frame_first_pixel(frames // 2 if active else frames)
+            bundle_path = Path(temp_dir) / f"{tag}.json"
+            returncode, output = _timing_route_run(
+                build_dir, tag, "1" if active else None,
+                [f"--expect-u32=0x{FRAMEBUFFER:08x}:0x{final_pixel:08x}"],
+                {"SR_FLIGHT": "ge,present;4096", "SR_FLIGHT_OUTPUT": str(bundle_path),
+                 **({"SR_ACE": TIMING_ACE_LINE} if active else {})})
+            markers = (f"DRIVER_EXPECT_U32 addr=0x{FRAMEBUFFER:08x} got=0x{final_pixel:08x} "
+                       f"expected=0x{final_pixel:08x} status=PASS",
+                       *((_TIMING_ACTIVE,) if active else ()))
+            forbidden = ("UNKNOWN NID", "NONPLT_MISS", "INTERP_REJECT", "status=FAIL",
+                         *(() if active else ("phase=timing_active",)))
+            failure = evidence_failure(output, markers, forbidden)
+            if failure is None and returncode != 0:
+                failure = f"exited {returncode}"
+            if failure:
+                sys.stderr.write(output)
+                raise RuntimeError(f"timing-package run evidence ({tag}) {failure}")
+            if failure := timing_bundle_evidence_failure(active, bundle_path.read_text(encoding="utf-8")):
+                raise RuntimeError(f"timing-package flight bundle ({tag}) {failure}")
+    print(
+        f"DISPLAY_SMOKE_TIMING-PACKAGE status=PASS package={TIMING_PACKAGE_ID} "
+        f"checkpoint_on=refused:timing_package checkpoint_off=3 "
+        f"bundle_on=ace+timing bundle_off=none frames_on={frames // 2} frames_off={frames}"
+    )
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2731,6 +2934,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     generate_parser.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
     generate_parser.add_argument("--double-buffer", action="store_true",
                                  help="alternate the two drawing surfaces for complete recording frames")
+    generate_parser.add_argument("--timing-package", action="store_true",
+                                 help="also write the synthetic timing package the timing-package route builds with")
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("--build-dir", type=Path, required=True)
     run_parser = subparsers.add_parser("run")
@@ -2780,6 +2985,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the base-0 guest with cheats on in windows that cannot show the cheats marker",
     )
     cheats_windowed_parser.add_argument("--build-dir", type=Path, required=True)
+    timing_package_parser = subparsers.add_parser(
+        "timing-package",
+        help="run the guest built with a timing package: on, it is refused the checkpoint and stamped",
+    )
+    timing_package_parser.add_argument("--build-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.offscreen and not args.gui:
         run_parser.error("--offscreen requires --gui")
@@ -2790,7 +3000,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         if args.command == "generate":
-            return generate(args.out_dir, frames=args.frames, double_buffer=args.double_buffer)
+            return generate(args.out_dir, frames=args.frames, double_buffer=args.double_buffer,
+                            with_timing_package=args.timing_package)
         if args.command == "verify":
             return verify(args.build_dir)
         if args.command == "run":
@@ -2818,6 +3029,8 @@ def main(argv: list[str] | None = None) -> int:
             return savestate_smoke(args.build_dir)
         if args.command == "cheats-windowed":
             return cheats_windowed(args.build_dir)
+        if args.command == "timing-package":
+            return timing_package_smoke(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as error:
         sys.stderr.write(f"DISPLAY_SMOKE_{args.command.upper()} status=FAIL: {error}\n")
