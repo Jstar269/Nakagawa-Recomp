@@ -1260,6 +1260,24 @@ class TestDocumentClassRouting(unittest.TestCase):
             with self.subTest(changed=changed):
                 self.assertEqual(self.route(changed).get("tools.test_docs", "absent"), expected)
 
+    def test_the_document_rule_alone_never_narrows_for_a_page_outside_the_prose_set(self) -> None:
+        """``_document_test_classes`` holds its own line: ``narrowing_blockers`` also stops these
+        changes, and neither check may lean on the other."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools" / "test_docs.py").write_text(
+                TestClassLevelRouting.PREAMBLE + dedent(self.BODY), encoding="utf-8")
+            with mock.patch.object(contrib_check, "NARROWABLE_MODULES", {"tools.test_docs": self.REVIEW}):
+                for changed, expected in (
+                    (["README.md"], ("Light", "ReadsReadme", "UsesBuilds")),
+                    (["assets/README.md"], None),
+                    (["README.md", "docs/cleanroom/README.md"], None),
+                ):
+                    with self.subTest(changed=changed):
+                        self.assertEqual(contrib_check._document_test_classes(changed, root),
+                                         {"tools.test_docs": expected})
+
     def test_uncertain_document_routes_run_whole(self) -> None:
         cases = {
             "not on the list": dict(review=None),
