@@ -4032,32 +4032,33 @@ static void selftest_explicit_cap_halves_scanout_flips(void) {
 
 /* ---- present pacing bench ----------------------------------------------------------------
  * present_slot_due_at() is the player's present pacing rule and already takes its clock as an
- * argument, so this bench needs no window, GPU or wall clock: a synthetic display flips at a
- * fixed rate, every flip is one fake present, and the rule decides whether that flip reaches
- * the queue. The bench prints measurements only; the test module holds the thresholds, so a
- * failing case names the number that missed.
+ * argument, so this bench needs no window, GPU or wall clock. Its stream is the guest's
+ * presents, not the display's flips: the game calls sceDisplaySetFrameBuf on its own VBLANK,
+ * so a host display faster than the game only repeats a shown frame. The cases drive the rule
+ * with a producer that presents at 59.94, 60.000 or 144 Hz, and the rule decides which present
+ * reaches the queue. The bench prints measurements only; the test module holds the thresholds.
  *
- * `wake_ns` models the host's sleep granularity: a presenter cannot notice a flip before its
+ * `wake_ns` models the host's sleep granularity: a presenter cannot call the rule before its
  * next timer tick, so each arrival is delayed by 0..wake_ns, drawn from a fixed seed. A case
- * that injects a stall presents one flip late; the flips it covers are skipped, as a presenter
- * that could not take them would skip them. The gap across the stall is reported apart from
- * the worst gap, and the first gap after it as the recovery gap, so "the stall was long" and
- * "the pace came back without a burst" stay separate questions. */
+ * that injects a stall presents one flip late; the presents it covers are skipped, as a
+ * presenter that could not take them would skip them. The gap across the stall is reported
+ * apart from the worst gap, and the first gap after it as the recovery gap, so "the stall was
+ * long" and "did the pace come back" stay separate questions. */
 typedef struct {
     const char *name;
-    uint64_t period_num;    /* display flip period = period_num / period_den ns */
+    uint64_t period_num;    /* producer present period = period_num / period_den ns */
     uint64_t period_den;
-    uint64_t frames;        /* flips to run */
-    uint64_t late_frame;    /* 1-based flip that arrives late; 0 = none */
-    uint64_t late_ns;       /* how late that flip arrives */
+    uint64_t frames;        /* presents to run */
+    uint64_t late_frame;    /* 1-based present that arrives late; 0 = none */
+    uint64_t late_ns;       /* how late that present arrives */
     uint64_t wake_ns;       /* host sleep granularity; 0 = exact wake */
 } PacingBenchCase;
 
 static const PacingBenchCase s_pacing_bench_cases[] = {
-    /* 60.000 Hz and 144 Hz are a host display; 59.94 Hz is the cap's own rate. */
-    { "steady_60hz",    1000000000ull, 60ull,    3600u, 0u, 0u, 0u },
-    { "steady_59_94hz", 1001000000000ull, 60000ull, 3596u, 0u, 0u, 0u },
-    { "steady_144hz",   1000000000ull, 144ull,   8640u, 0u, 0u, 0u },
+    /* 59.94 Hz is the cap; 60.000 and 144 Hz are producers faster than it. */
+    { "producer_60hz",    1000000000ull, 60ull,    3600u, 0u, 0u, 0u },
+    { "producer_59_94hz", 1001000000000ull, 60000ull, 3596u, 0u, 0u, 0u },
+    { "producer_144hz",   1000000000ull, 144ull,   8640u, 0u, 0u, 0u },
     { "late_frame",     1001000000000ull, 60000ull, 3596u, 600u, 40000000ull, 0u },
     { "long_stall",     1001000000000ull, 60000ull, 3596u, 600u, 500000000ull, 0u },
     { "wake_1ms",       1001000000000ull, 60000ull, 3596u, 0u, 0u, 1000000ull },
@@ -4092,10 +4093,11 @@ static void pacing_bench_run(const PacingBenchCase *c, PacingBenchResult *out) {
             now += c->late_ns;
             state = 1;
         }
-        /* The stall covers every flip before the late present: a presenter that was not
+        /* The stall covers every present before the late one: a presenter that was not
          * running could not take them, and they must not arrive out of order afterwards. */
         if (out->last_ns && now <= out->last_ns) {
-            out->skipped++;
+            if (state) out->skipped++;
+            else out->dropped++;
             continue;
         }
         if (!present_slot_due_at(now)) {

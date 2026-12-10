@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
-"""The player's present pacing, measured against a synthetic display.
+"""The player's present pacing, measured against a synthetic producer.
 
-``present_slot_due_at()`` in ``src/rt/gui.c`` is the player's present pacing rule: output slots
-sit one cap period apart, a submission takes the nearest slot, and a second submission inside
-one slot is dropped. It already takes the host clock as an argument, so the ``--pacing-bench``
-mode of ``SR_GUI_PRESENT_SELFTEST`` drives it with a fake clock and a fake present, with no
-window, GPU or wall clock.
+``present_slot_due_at()`` in ``src/rt/gui.c`` decides which presented frame reaches the display:
+output slots sit one cap period apart, a submission takes the nearest slot, and a second
+submission inside one slot is dropped. It already takes the host clock as an argument, so the
+``--pacing-bench`` mode of ``SR_GUI_PRESENT_SELFTEST`` drives it with a fake clock and a fake
+present, with no window, GPU or wall clock.
 
-Each case is one display that flips at a fixed rate, with every flip presented once. The bench
-prints the update rate and the worst gap between updates, and this module holds the thresholds:
-a steady display at or above the cap must keep the cap's rate without holding any frame longer
-than one and a half cap periods, and a stall must not leave the pacer behind once it recovers.
+The cases are producers, not displays: the game presents on its own VBLANK, so a host display
+refreshing at 60.000 Hz or 144 Hz never reaches this rule, and a faster display repeats a frame.
+A producer at or under the cap must present every frame; a faster producer must be held to the
+cap without a burst. A stall may hold one frame, and the recovery gap says whether the rule
+came back at once. The scheduler's own frame limiter (``vblank_pace`` in ``src/rt/sched.c``)
+paces the guest to 59.94 Hz and is measured by the scheduler selftest, not here.
+
 The build is the sources of ``make gui-present-selftest`` against a small timer header, so the
 suite also runs on a host with no SDL3.
 """
@@ -28,7 +31,6 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ("src/rt/gui.c", "src/rt/ace.c", "src/core/nk_shared_helpers.c")
 CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
-NS_PER_MS = 1e6
 
 # The selftest includes <SDL3/SDL_video.h> but uses nothing from it, and reads SDL only for its
 # monotonic clock.
@@ -100,42 +102,46 @@ class PresentPacingTests(unittest.TestCase):
         """One cap period, in milliseconds, as the bench measured the cap."""
         return 1000.0 / self.cases[case]["cap_hz"]
 
-    def assert_rate_is_the_cap(self, case: str, rate_field: str = "rate") -> None:
+    def assert_rate_is_the_cap(self, case: str, field: str = "rate") -> None:
         cap = self.cases[case]["cap_hz"]
-        got = self.cases[case][rate_field]
+        got = self.cases[case][field]
         self.assertAlmostEqual(got, cap, delta=0.05,
-                               msg=f"{case}: {rate_field} {got} misses the cap {cap}")
+                               msg=f"{case}: {field} {got} misses the cap {cap}")
 
-    def assert_no_held_frame(self, case: str, periods: float) -> None:
-        bound = periods * self.period_ms(case)
+    def assert_worst_gap(self, case: str, bound_ms: float) -> None:
         got = self.cases[case]["worst_gap_ms"]
-        self.assertLessEqual(got, bound,
-                             msg=f"{case}: worst gap {got} ms exceeds {bound} ms")
+        self.assertLessEqual(got, bound_ms, msg=f"{case}: worst gap {got} ms exceeds {bound_ms} ms")
 
-    def test_steady_60_000_hz_display_keeps_the_cap_without_a_doubled_frame(self) -> None:
-        case = "steady_60hz"
-        self.assertGreaterEqual(self.cases[case]["rate"], 59.8)
-        self.assertLessEqual(self.cases[case]["rate"], 60.05)
-        self.assert_no_held_frame(case, 1.5)
-
-    def test_steady_59_94_hz_display_presents_every_flip(self) -> None:
-        case = "steady_59_94hz"
+    def test_a_59_94_hz_producer_presents_every_flip(self) -> None:
+        case = "producer_59_94hz"
         self.assert_rate_is_the_cap(case)
         self.assertEqual(self.cases[case]["dropped"], 0)
-        self.assert_no_held_frame(case, 1.5)
+        self.assertEqual(self.cases[case]["skipped"], 0)
+        self.assert_worst_gap(case, self.period_ms(case) + 1.0)
 
-    def test_steady_144_hz_display_keeps_the_cap(self) -> None:
-        case = "steady_144hz"
+    def test_a_60_000_hz_producer_is_held_to_the_cap(self) -> None:
+        """0.06 Hz faster than the cap: the cap drops the one flip in 1001 it must."""
+        case = "producer_60hz"
         self.assert_rate_is_the_cap(case)
-        self.assert_no_held_frame(case, 1.5)
+        self.assertGreaterEqual(self.cases[case]["dropped"], 1)
+        self.assertEqual(self.cases[case]["skipped"], 0)
+        self.assert_worst_gap(case, 2.0 * self.period_ms(case) + 1.0)
 
-    def test_one_late_frame_catches_up_without_drift(self) -> None:
+    def test_a_144_hz_producer_is_held_to_the_cap(self) -> None:
+        case = "producer_144hz"
+        self.assert_rate_is_the_cap(case)
+        self.assertGreaterEqual(self.cases[case]["dropped"], 1)
+        self.assert_worst_gap(case, 2.0 * self.period_ms(case) + 1.0)
+
+    def test_one_late_frame_returns_to_the_grid_and_moves_its_phase(self) -> None:
+        """The rule re-anchors the slot grid on the late frame, so the next gap is short."""
         case = "late_frame"
         self.assert_rate_is_the_cap(case, "rate_after_stall")
         self.assertGreaterEqual(self.cases[case]["stall_gap_ms"], 40.0)
         self.assertGreaterEqual(self.cases[case]["skipped"], 1.0)
-        self.assertLessEqual(self.cases[case]["recovery_gap_ms"], self.period_ms(case) + 2.0)
-        self.assert_no_held_frame(case, 1.5)
+        self.assertGreater(self.cases[case]["recovery_gap_ms"], 0.0)
+        self.assertLess(self.cases[case]["recovery_gap_ms"], self.period_ms(case))
+        self.assert_worst_gap(case, self.period_ms(case) + 1.0)
 
     def test_a_long_stall_recovers_without_a_burst(self) -> None:
         case = "long_stall"
@@ -143,17 +149,20 @@ class PresentPacingTests(unittest.TestCase):
         self.assertGreaterEqual(self.cases[case]["stall_gap_ms"], 500.0)
         self.assertGreaterEqual(self.cases[case]["skipped"], 10.0)
         self.assertLessEqual(self.cases[case]["recovery_gap_ms"], 2.0 * self.period_ms(case))
-        self.assert_no_held_frame(case, 1.5)
+        self.assert_worst_gap(case, self.period_ms(case) + 1.0)
 
     def test_one_millisecond_wakes_hold_the_cap(self) -> None:
         case = "wake_1ms"
         self.assert_rate_is_the_cap(case)
-        self.assert_no_held_frame(case, 1.5)
+        self.assertEqual(self.cases[case]["skipped"], 0)
+        self.assert_worst_gap(case, self.period_ms(case) + 1.0 + 0.5)
 
     def test_fifteen_point_six_millisecond_wakes_hold_the_cap(self) -> None:
+        """A host timer one tick late costs one long frame, never the rate."""
         case = "wake_15_6ms"
         self.assert_rate_is_the_cap(case)
-        self.assert_no_held_frame(case, 2.0)
+        self.assertEqual(self.cases[case]["skipped"], 0)
+        self.assert_worst_gap(case, self.period_ms(case) + 15.6 + 0.5)
 
 
 if __name__ == "__main__":
