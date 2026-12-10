@@ -33,7 +33,13 @@ summary names none of it.
   synthetic manifests are public-scope. Analyzer executable spans and
   manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
-- PGD/amctrl surfaces remain excluded pending qualified provenance and
+- PGD-protected data stays unsupported: the runtime links
+  `src/rt/pgd_unavailable.c` and refuses it
+  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Of amctrl,
+  the public tree carries only a decrypt-only subset without the PGD functions,
+  `src/core/nk_psp_amctrl.c`, which turns the PSN release of a UMD game
+  (NPUMDIMG) into its disc image ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
+  the rest of amctrl remains excluded pending qualified provenance and
   distribution review. The derived PGF reader `src/rt/pgf.c` was retired on
   2026-10-25; the public PGF reader is the project-authored
   `src/rt/pgf_public.c` ([#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)).
@@ -55,9 +61,13 @@ remains on the linked live issue.
 - Trusted refresh path for modified source hashes in the public provenance
   ledger: established through [issue #132](https://github.com/Jstar269/nakagawa-recomp/issues/132)
   and documented under "Reviewed refresh of an existing public path" in
-  [`docs/PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md). A content
-  hash may be refreshed in place for a path whose classification and record are
-  unchanged; establishing or re-authenticating an attestation needs the
+  [`docs/PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md). Superseded:
+  that record let a content hash be refreshed in place, but since
+  [#1673](https://github.com/Jstar269/nakagawa-recomp/issues/1673) the committed
+  ledger carries claims only and no content hash, so an edit to an existing
+  public path changes no control
+  ([Refreshing after an ordinary change](PUBLICATION_READINESS.md#refreshing-after-an-ordinary-change)).
+  Establishing or re-authenticating an attestation still needs the
   maintainer-controlled trusted evidence this workflow requires.
 - Exotic VFPU NaN/Inf matrix and multiply bit-pattern program:
   [issue #40](https://github.com/Jstar269/nakagawa-recomp/issues/40).
