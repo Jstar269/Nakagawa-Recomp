@@ -34,7 +34,8 @@ You can try the included demos without a game. The PSP's own fonts are optional:
 
 1. Open the [Releases page](https://github.com/Jstar269/Nakagawa-Recomp/releases) and the **v0.0.4** release.
 2. Download `nakagawa-recomp-0.0.4-windows-x64.zip` and `nakagawa-recomp-0.0.4-windows-x64.zip.sha256`, and keep them
-   in one folder. The `prerequisite-sources.zip` and GitHub's **Source code** archives are not the player.
+   in one folder. The `nakagawa-recomp-<version>-prerequisite-sources.zip` file (the sources of the build tools the
+   player ZIP carries), its `.sha256` and GitHub's **Source code** archives are not the player.
 3. In File Explorer, open that folder, type `powershell` in the address bar and press Enter. Run:
 
    ```powershell
@@ -76,9 +77,11 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 ## 4. Try a demo before you add a disc
 
-If the setup wizard opens, choose **Skip to library**. In the library's **Test this PC** row, open a **Showcase
-demo** and choose **PLAY**. The demos come with the Windows release ZIP and need no game
-([`SHOWCASE.md`](SHOWCASE.md)).
+The player starts on its library. The player shows its buttons and headings in capital letters; this guide writes
+them as the player's text has them, so **Test this PC** appears as TEST THIS PC. In the library's **Test this PC**
+row, open a **Showcase demo** and choose **PLAY**. The demos come with the Windows release ZIP and need no game
+([`SHOWCASE.md`](SHOWCASE.md)). If you opened the setup wizard, **Skip to library** on its first page returns to the
+library.
 
 - **3D cube:** **I/J/K/L** or the controller's left stick turn the cube, **X** or the controller's bottom face button
   plays a tone, and **Enter** or the controller's Start button ends the demo.
@@ -91,15 +94,24 @@ a retail game works.
 
 ## 5. Add your Hot Shots Tennis disc
 
-1. Choose **START SETUP WIZARD** on an empty library, or the **Add a disc image you own** card if games are already
-   listed. (Dropping the `.iso` onto the window also adds it.)
+On an empty library, use the setup wizard:
+
+1. Choose **Start setup wizard**.
 2. The wizard has four steps: **Welcome**, **Options**, **Game** and **Verify**. On Welcome choose **Get started**. On
    Options, leave **Developer mode** off (it starts off) and choose **Continue**.
-3. On Game, choose **Choose a disc image**, pick your retained `.iso`, then choose **Verify this disc**.
-4. On Verify, check that the disc ID tag reads **UCUS98701** and the title is Hot Shots Tennis: Get a Grip. If the ID
-   differs, or the badge reads **Not tested yet** or **Not recognised**, this is not the tested disc.
-5. Choose **Copy files and continue**, wait for the copy to finish, then choose **Continue**. The game's card appears
-   in the library.
+3. On Game, choose **Choose a disc image** and pick your retained `.iso`, or drop the `.iso` onto the window. The
+   wizard reads the disc and moves on to Verify by itself.
+4. On Verify, check that the disc ID tag reads **UCUS98701**, the title is Hot Shots Tennis: Get a Grip and the
+   badge reads **Known game**. If the ID differs, or the badge reads **Not tested yet** or **Not recognised**, this is
+   not the tested disc.
+5. Choose **Copy files and continue** and wait while the badge reads **Copying files**. When the copy is done, the
+   player shows the library with the game's card; there is nothing more to choose.
+
+**If the library already lists games**, choose the **Add a disc image you own** card and pick your `.iso`, or drop
+the `.iso` onto the library. The empty library's **Choose a disc image** button does the same. This way skips the
+wizard: the player opens the disc's own page. Check that it reads **Game found**, with the disc ID **UCUS98701** and
+Hot Shots Tennis: Get a Grip, then choose **Add to library**. The player then copies the game's files on the
+wizard's Verify page (**Copying files**) and shows the library with the game's card, as in step 5.
 
 The player finds the game from the disc's `PARAM.SFO` and decrypts the game's encrypted program files from your own
 disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` for this disc. If it names a file it

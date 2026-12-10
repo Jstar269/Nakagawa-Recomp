@@ -191,10 +191,13 @@ your own copy of its game.
 
 [Download v0.0.4](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4), the latest release: one ZIP for
 Windows 11, 64-bit. It includes the build tools, so there is nothing else to install.
+[Your first game on Windows](docs/FIRST_GAME.md) walks through these steps one at a time, from checking the download
+and trying a demo to adding your disc and finding your saves.
 
-Follow [Your first game on Windows](docs/FIRST_GAME.md) to check the download, extract it, try a demo and prepare your
-own disc. Nakagawa decrypts your own disc
-on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
+1. Extract the ZIP and start `bin\nakagawa_player.exe`.
+2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
+   on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
+3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.4.md) say what works, what doesn't, and
