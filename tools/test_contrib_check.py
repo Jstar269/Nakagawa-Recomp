@@ -1335,11 +1335,14 @@ class TestDocumentClassRouting(unittest.TestCase):
         self.assertIsNotNone(contrib_check.python_test_selection(["src/rt/ge.c"])["tools.test_build_truth"])
 
     def test_prose_documents(self) -> None:
-        for path in ("AGENTS.md", "CONTRIBUTING.md", "README.md", "docs/SETUP.md", "docs/README.md"):
+        # Spelled through the constant and synthetic names: a document named in this module selects
+        # it for every change to that document (_doc_reader_tests_for_paths).
+        for path in (*sorted(contrib_check.PROSE_ROOT_DOCUMENTS), "docs/SETUP.md", "docs/README.md",
+                     "docs/ANY_PAGE.md"):
             with self.subTest(path=path):
                 self.assertTrue(contrib_check.is_prose_document(path))
-        for path in ("docs/cleanroom/PGF_CONVERTER_SPEC.md", "docs/decisions/README.md", "assets/README.md",
-                     "NOTICE.md", "CREDITS.md", "third_party/stb/PROVENANCE.md", "docs/images/a.png",
+        for path in ("docs/cleanroom/ANY_SPEC.md", "docs/decisions/README.md", "assets/README.md",
+                     "ANY_NOTICE.md", "third_party/stb/PROVENANCE.md", "docs/images/a.png",
                      "docs/x.txt", "src/rt/README.md", "Makefile"):
             with self.subTest(path=path):
                 self.assertFalse(contrib_check.is_prose_document(path))
@@ -1350,7 +1353,11 @@ class TestDocumentClassRouting(unittest.TestCase):
         route = "tools.test_player_package_route"
         path = ROOT / "tools" / "test_player_package_route.py"
         text = path.read_text(encoding="utf-8")
-        for changed in ("docs/SMOKE_TEST.md", "README.md", "docs/PREVIEW_RELEASE.md", "AGENTS.md"):
+        # The release pages the route module itself reads, found in its text, so this module names
+        # no page of its own (a page named here would select this module for every edit to it).
+        pages = sorted(set(re.findall(r'ROOT / "docs" / "(\w+\.md)"', text)))
+        self.assertGreaterEqual(len(pages), 2, "the route module no longer reads release pages by name")
+        for changed in (*(f"docs/{page}" for page in pages), "README.md", "AGENTS.md"):
             with self.subTest(changed=changed):
                 selection = contrib_check.python_test_selection([changed])
                 self.assertEqual(sorted(selection), contrib_check.python_test_modules([changed]))
