@@ -3991,7 +3991,9 @@ static void memstick_move_long_slot_at_length(const char *base, const char *name
     assert(n > 0 && (size_t)n < sizeof(record));
     const bool record_fits = (size_t)n < NK_MAX_PATH && !nk_platform_path_exceeds_limit(record, false);
     assert(record_fits == fits);
-    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    /* A slot of this length is not a stock name the folder listing finds: name it as an input. */
+    const NkMemstickPlanInput inputs[] = {{MEMSTICK_MOVE_LONG_SLOT, NULL}};
+    assert(nk_memstick_plan_stock_legacy(saves, inputs, 1u, NULL, 0u, &plan));
     assert(plan.unit_count == 1u && plan.complete_legacy_scope &&
            !strcmp(plan.units[0].slot, MEMSTICK_MOVE_LONG_SLOT));
     assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
@@ -4033,10 +4035,10 @@ static void test_memstick_first_move_names_a_too_long_path(const char *base) {
         memstick_move_at_length(base, "ms-move-over", 193u, false, false);
         memstick_move_at_length(base, "ms-move-deep-fit", 174u, true, true);
         memstick_move_at_length(base, "ms-move-deep-over", 175u, true, false);
-        /* The record <slot>.json of a 60-character slot is the migration folder plus 66 (the
-           saves folder plus 86); the file limit is 259. */
-        memstick_move_long_slot_at_length(base, "ms-move-slot-fit", 173u, true);
-        memstick_move_long_slot_at_length(base, "ms-move-slot-over", 174u, false);
+        /* No leg for a long slot here: its save folder, <slot>/PSP/SAVEDATA/A (the saves folder
+           plus 76), reaches the 247-character folder limit before the slot's record
+           <slot>.json (plus 86) reaches the 259-character file limit, so the save could not be
+           made where the record would not fit. */
     } else {
         /* Every path here is held to NK_MAX_PATH, 511 characters. */
         memstick_move_at_length(base, "ms-move-fit", NK_MAX_PATH - 63u, false, true);
