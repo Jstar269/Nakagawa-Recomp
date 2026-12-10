@@ -913,7 +913,8 @@ bool nk_platform_path_is_absolute(const char *path);
    device-namespace path (\\.\ in any slash mix), for the object-manager prefix \??\, for an
    extended-length path (\\?\ in any slash mix) other than its drive form (a drive letter,
    ':' and a separator after the prefix) and its share form (\\?\UNC\server\...), and when
-   the last component is a reserved device name (CON,
+   any component (the last or one before it, a UNC server or share name included) is a
+   reserved device name (CON,
    PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9, COM or LPT with a superscript 1-3;
    ASCII case-insensitive, with or without an extension, a colon, trailing dots or spaces).
    Ordinary drive, drive-root and UNC share paths are not devices. POSIX: always false. The
