@@ -1827,7 +1827,8 @@ class _TreeFacts:
             if not dicts:
                 return None
             pairs = [(k, v) for d in dicts for k, v in zip(d.keys, d.values, strict=True) if k is not None]
-            whole = _dotted_key(fn.value) not in self.dict_incomplete
+            held = _dotted_key(fn.value) or ""
+            whole = held not in self.dict_incomplete and self.constants.get(held, ([], True))[1]
             if name == "keys":
                 return [k for k, _ in pairs], whole
             if name == "values":
@@ -1864,6 +1865,13 @@ class _TreeFacts:
             return [e for part in present for e in part[0]], all(part[1] for part in present)
         return None
 
+    @staticmethod
+    def _unites_itself(binding: _Binding, key: str) -> bool:
+        """``D = D | {...}``: a mapping or set grown by a union the scan does not follow."""
+        whole = binding.whole
+        return (isinstance(whole, ast.BinOp) and isinstance(whole.op, ast.BitOr)
+                and _dotted_key(whole.left) == key)
+
     def _derive_constants(self) -> None:
         for _ in range(3):
             constants: dict[str, _Items] = {}
@@ -1877,13 +1885,16 @@ class _TreeFacts:
                     elif items is not None:
                         elements, complete = constants.get(key, ([], True))
                         constants[key] = (elements + items[0], complete and items[1])
-                    elif binding.aug or self.derives(binding.whole, scope):
+                    elif binding.aug or self.derives(binding.whole, scope) or self._unites_itself(binding, key):
                         elements, _complete = constants.get(key, ([], True))
                         constants[key] = (elements, False)
             incomplete: set[str] = set()
             for mutation in self.mutations:
                 elements, complete = constants.get(mutation.key, ([], True))
                 elements = elements + mutation.elements
+                if any(self.derives(value, mutation.scope) and not _folders_of(value, self.env, self.anchors)
+                       for value in mutation.elements):
+                    complete = False  # a value the scan cannot name (a parameter a call hands a folder)
                 for added in mutation.items:
                     found = self.items_of(added, mutation.scope)
                     if found is None:
@@ -2035,10 +2046,13 @@ def _tree_scans_and_findings(node: ast.AST, facts: _TreeFacts, root: Path) -> tu
         elements, complete = items
         names = {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
         body_candidates = [c for stmt in body for c in _scan_candidates(stmt) if _glob_use(c) is not None]
+        unresolved = False
         for element in elements:
             bound: dict[str, ast.expr] = {}
             _bind_target(target, element, bound)
             for name, expr in bound.items():
+                if facts.derives(expr, facts.scope(loop)) and not _folders_of(expr, env, anchors):
+                    unresolved = True  # a folder the loop takes that the scan cannot name (a parameter's value)
                 for folder in _folders_of(expr, env, anchors):
                     scoped = {**env, name: folder}
                     for candidate in body_candidates:
@@ -2046,7 +2060,7 @@ def _tree_scans_and_findings(node: ast.AST, facts: _TreeFacts, root: Path) -> tu
                         scans |= got
                         if known and not rebound(candidate):
                             covered.add(id(candidate))
-        if not complete and any(facts.derives(element, facts.scope(loop)) for element in elements):
+        if (not complete or unresolved) and any(facts.derives(element, facts.scope(loop)) for element in elements):
             for candidate in body_candidates:
                 use = _glob_use(candidate)
                 if use is not None and use.owner is not None and any(
@@ -2270,7 +2284,9 @@ def tree_reading_modules(
     ``itertools.chain``, a slice, ``+``, ``*``, a conditional, ``.keys()``, ``.values()`` and ``.items()``; a
     container filled in place after it is bound (``append``, ``add``, ``insert``, ``extend``, ``setdefault``,
     ``update``, an item or slice assignment, the unbound ``list.append(F, x)``), also through an alias
-    (``G = F``) or a parameter of a function of the module (``fill(F)``);
+    (``G = F``) or a parameter of a function of the module (``fill(F)``); a mapping or set grown with ``|=``
+    or ``D = D | {...}`` and a fill whose value is a parameter that a call hands a folder
+    (``def add(x): F.append(x)``) are reported as only partly followed;
     ``X.glob``, ``X.rglob``, either method named without a call (``map(X.glob, ...)``), ``Path.glob(X, p)``
     and ``getattr(X, "glob")``.  A glob of anything derived from such a folder that is not followed (a
     function's result, a parameter or a callback that a call hands one, ``RT.parent``, ``RT / name``,

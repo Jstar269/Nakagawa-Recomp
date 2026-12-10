@@ -899,6 +899,20 @@ class TestSourceFileTestSelection(unittest.TestCase):
         "fill_append_computed": "def pick(x):\n    return x\nF = []\nF.append(pick(RT))\nfor d in F:\n    list(d.glob('*.c'))",
         "fill_item_computed": "def pick(x):\n    return x\nD = {}\nD['k'] = pick(RT)\nfor d in D.values():\n    list(d.glob('*.c'))",
         "fill_empty_then_derived": "F = []\nF.append(RT.parent)\nfor d in F:\n    list(d.glob('*.c'))",
+        # a fill whose value is a parameter, a mapping grown by an operator
+        "fill_value_from_parameter": ("F = [RT]\ndef add(x):\n    F.append(x)\nadd(CORE)\n"
+                                      "for d in F:\n    list(d.glob('*.c'))"),
+        "fill_value_from_method": ("class T:\n    def __init__(self):\n        self.F = [RT]\n"
+                                   "    def add(self, x):\n        self.F.append(x)\n"
+                                   "    def run(self):\n        self.add(CORE)\n        for d in self.F:\n"
+                                   "            list(d.glob('*.c'))"),
+        "fill_item_from_parameter": ("D = {'a': RT}\ndef put(k, v):\n    D[k] = v\nput('b', CORE)\n"
+                                     "for d in D.values():\n    list(d.glob('*.c'))"),
+        "dict_union_assignment": "D = {'a': RT}\nD |= {'b': CORE}\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "dict_union_rebinding": ("D = {'a': RT}\nD = D | {'b': CORE}\n"
+                                 "for k, d in D.items():\n    list(d.glob('*.c'))"),
+        "dict_union_keys": "D = {RT: 1}\nD |= {CORE: 2}\nfor d in D.keys():\n    list(d.glob('*.c'))",
+        "set_union_assignment": "S = {RT}\nS |= {CORE}\nfor d in S:\n    list(d.glob('*.c'))",
         # a method called without its folder, or a folder changed after it is named
         "unbound_method_mapped": "list(map(Path.glob, BOTH, ['*.c'] * 2))",
         "method_caller": "from operator import methodcaller\nlist(methodcaller('glob', '*.c')(RT))",
