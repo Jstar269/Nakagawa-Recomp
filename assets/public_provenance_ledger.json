@@ -1628,6 +1628,14 @@
       }
     },
     {
+      "path": "docs/FIRST_GAME.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/FORKING.md",
       "classification": "reviewed_documentation",
       "evidence": {
