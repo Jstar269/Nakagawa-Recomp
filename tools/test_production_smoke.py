@@ -838,16 +838,20 @@ class TestProductionSmokePackage(unittest.TestCase):
         """The package build compiled each object it reports, itself, with no cache.
 
         The route prints an ``OBJECT_CACHE:`` count (and any ``SHARED_LIBRARY:`` line) only
-        when it has a cache, so neither may appear. Make echoes each compile it runs, so the
-        objects those commands write must be exactly the build report's compiled objects:
-        a build that took any object from a cache or from an earlier build in the same
-        folder fails here (#4190 review). Returns the number of objects compiled.
+        when it has a cache, so neither may appear. Make echoes each compile it runs (C
+        through the compiler, the Windows icon through windres), so the objects those
+        commands write must be exactly the build report's compiled objects: a build that
+        took any object from a cache or from an earlier build in the same folder fails here
+        (#4190 review). Returns the number of objects compiled.
         """
         output = run.stdout + run.stderr
         reuse = [line for line in output.splitlines()
                  if line.startswith(("OBJECT_CACHE:", "SHARED_LIBRARY:"))]
         self.assertEqual(reuse, [], "a build whose subject is compilation used a cache")
-        echoed = sorted(path.name for path in title_codegen_plan.planned_compile_objects(output, ROOT))
+        echoed = [path.name for path in title_codegen_plan.planned_compile_objects(output, ROOT)]
+        echoed += [Path(match.group(1)).name for match in re.finditer(
+            r'^\S*windres\S*\s.*?\s-o\s+"?([^"\s]+\.o)"?\s*$', output, re.MULTILINE)]
+        echoed.sort()
         reported = sorted(Path(record["path"]).name
                           for record in report["artifacts"]["compiled_objects"])
         self.assertTrue(reported, "the build report lists no compiled object")
