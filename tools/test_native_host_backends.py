@@ -163,9 +163,27 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    run = subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True, text=True,
-                         timeout=300)
-    return _finish_harness_run(test_case, run, out, env, test_source, profile, extra_runs,
+    return _run_harness([str(out)], env, test_case, test_source, profile, extra_runs,
+                        passed_marker)
+
+
+def _run_harness(
+    argv: list[str],
+    env: dict[str, str],
+    test_case: unittest.TestCase,
+    label: str,
+    profile: Path,
+    extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
+) -> str:
+    """Run one harness and apply the gate's contract to it (see _finish_harness_run).
+
+    This is the only place the gate starts a native harness, so a test that drives this
+    with a real command covers the delegation _build_and_run depends on: removing it would
+    have to write a second spawn somewhere else.
+    """
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
                                passed_marker)
 
 
@@ -185,7 +203,7 @@ def _named_not_run(returncode: int, stdout: str) -> str | None:
 def _finish_harness_run(
     test_case: unittest.TestCase,
     run: subprocess.CompletedProcess[str],
-    binary: Path,
+    argv: list[str],
     env: dict[str, str],
     label: str,
     profile: Path,
@@ -209,7 +227,7 @@ def _finish_harness_run(
             test_case.assertIn(passed_marker, run.stdout)
     # Other command-line modes of the same binary run against the same profile.
     for args in extra_runs:
-        mode = subprocess.run([str(binary), *args], cwd=ROOT, env=env, capture_output=True,
+        mode = subprocess.run([*argv, *args], cwd=ROOT, env=env, capture_output=True,
                               text=True, timeout=300)
         test_case.assertEqual(
             mode.returncode, 0,
@@ -248,9 +266,8 @@ class HarnessExitContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
             root = Path(tmp)
             run = subprocess.CompletedProcess(["harness"], returncode, stdout, "")
-            return _finish_harness_run(
-                proxy, run, root / "harness", {}, "harness", root, (), marker
-            )
+            return _finish_harness_run(proxy, run, [str(root / "harness")], {}, "harness",
+                                       root, (), marker)
 
     def test_only_a_skip_line_names_a_not_run(self) -> None:
         self.assertIsNone(_named_not_run(77, "nothing was skipped\n"))
@@ -275,6 +292,17 @@ class HarnessExitContractTests(unittest.TestCase):
     def test_a_zero_run_with_the_marker_passes(self) -> None:
         text = self._MARKER + "\n"
         self.assertEqual(self._finish(0, text, self._MARKER), text)
+
+    def test_a_real_command_is_held_to_the_same_contract(self) -> None:
+        # Drives the one function the gate spawns a harness through. Deleting that call
+        # from _build_and_run cannot leave this green: this command is a real process.
+        command = [sys.executable, "-c",
+                   "print('SKIP ms-stage-over-receipt: needs 403 characters'); "
+                   "raise SystemExit(77)"]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            with self.assertRaises(unittest.SkipTest) as caught:
+                _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp))
+        self.assertIn("SKIP ms-stage-over-receipt", str(caught.exception))
 
 
 class NativeHostBackendTests(unittest.TestCase):
