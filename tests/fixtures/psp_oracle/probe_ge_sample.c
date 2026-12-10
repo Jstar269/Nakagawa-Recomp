@@ -5617,8 +5617,11 @@ static int hle_run(void)
  *   took a syscall exception in the enqueue of its first transfer list).
  *   ctl-enq-empty     a list of FINISH and END only
  *   ctl-enq-ram       a 64x4 transfer from one RAM buffer to another; its known answer is all
- *                     256 words copied. Anything else is FAIL, and every later row is SKIP
- *                     with GX_CTL_RAM_FAILED (0xa5a50100): no VRAM row runs.
+ *                     256 words copied, and no VRAM row runs without it. A list that finishes
+ *                     with fewer is FAIL, and every later row is SKIP with GX_CTL_RAM_FAILED
+ *                     (0xa5a50100). A refused enqueue (FAIL) or a wait that times out
+ *                     (TIMEOUT) makes every later row SKIP with GX_SENTINEL (0xa5a5a5a5), as
+ *                     ctl-enq-empty does when it does not finish (ctl-enq-ram included).
  *
  *   Each transfer cell writes only the 256-byte VRAM granules that hold the CPU-view place or
  *   the linear place of one of its words, and the granule on each side of those ("the window").

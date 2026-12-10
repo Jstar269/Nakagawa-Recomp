@@ -3319,7 +3319,7 @@
         "issues": [
           3578
         ],
-        "risk": "low; game context only: per the #3343 rule it runs only when sceDisplayGetFrameBuf succeeds and reports no framebuffer scanned out, and any scanout (one at 0x04000000 included) or a failed query makes every record SKIP before the GE or VRAM is touched; no VRAM row runs unless the RAM-to-RAM control copies all 256 words (otherwise that control is FAIL and every later row SKIP with 0xa5a50100); VRAM writes only inside each cell's window (the transferred words and one 256-byte granule on each side), saved to a static buffer first and written back; bounded waits with sceGeBreak; the module refuses to stop while a list may still be queued",
+        "risk": "low; game context only: per the #3343 rule it runs only when sceDisplayGetFrameBuf succeeds and reports no framebuffer scanned out, and any scanout (one at 0x04000000 included) or a failed query makes every record SKIP before the GE or VRAM is touched; no VRAM row runs unless the RAM-to-RAM control finishes with all 256 words copied (if it finishes with fewer, it is FAIL and every later row SKIP with 0xa5a50100; if its enqueue is refused (FAIL) or its wait times out (TIMEOUT), every later row is SKIP with 0xa5a5a5a5, as every row after the empty list is when that list does not finish); VRAM writes only inside each cell's window (the transferred words and one 256-byte granule on each side), saved to a static buffer first and written back; bounded waits with sceGeBreak; the module refuses to stop while a list may still be queued",
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {

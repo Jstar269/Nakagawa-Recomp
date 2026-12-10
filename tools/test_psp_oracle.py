@@ -22224,8 +22224,9 @@ class Record20261015Tests(unittest.TestCase):
 
 
 #: Host stand-ins for the PSP calls of the ge-transfer-mirror section (probe_ge_sample.c).
-#: The display query, the enqueue's RAM-to-RAM copy and the VRAM block come from the scenario
-#: on the command line; every enqueue is logged.
+#: The display query (its result and the exact address it reports), the enqueue's RAM-to-RAM
+#: copy, which enqueue is refused and from which enqueue on the GE stays busy come from the
+#: scenario on the command line; every enqueue attempt is logged.
 _GX_HOST_PROLOGUE = r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -22238,6 +22239,8 @@ static volatile int s_gx_pending;
 static int g_fb_rc;
 static uint32_t g_fb_top;
 static uint32_t g_copy_words;
+static int g_reject_enqueue;
+static int g_busy_from;
 static int g_enqueues;
 static uint32_t g_host_vram[0x00200000u / 4u];
 static void hle_step(const char *step) { (void)step; }
@@ -22253,7 +22256,7 @@ static void hle_record(const char *id, const char *status, uint32_t result, cons
 static int sceDisplayGetFrameBuf(void **top, int *width, int *format, int sync)
 {
     (void)sync;
-    *top = g_fb_top ? (void *)&g_host_vram[0] : NULL;
+    *top = (void *)(uintptr_t)g_fb_top;   /* the scenario's address, as the PSP reports it */
     *width = 512;
     *format = 3;
     return g_fb_rc;
@@ -22262,7 +22265,12 @@ static void sceKernelDcacheWritebackAll(void) {}
 static uint32_t sceKernelGetSystemTimeLow(void) { return 0u; }
 static int sceKernelDelayThread(uint32_t us) { (void)us; return 0; }
 static int sceGeListSync(int qid, int mode) { (void)qid; (void)mode; return 0; }
-static int sceGeDrawSync(int mode) { (void)mode; return PSP_GE_LIST_DONE; }
+/* Done, unless the scenario holds the GE busy from enqueue g_busy_from on. */
+static int sceGeDrawSync(int mode)
+{
+    (void)mode;
+    return g_busy_from > 0 && g_enqueues >= g_busy_from ? 2 : PSP_GE_LIST_DONE;
+}
 static int sceGeBreak(int mode, PspGeBreakParam *param) { (void)mode; (void)param; return 0; }
 static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg);
 static volatile uint32_t *gx_uncached(uint32_t *p) { return p; }
@@ -22276,6 +22284,9 @@ static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg)
     const uint32_t *words = (const uint32_t *)list;
     g_enqueues++;
     printf("ENQ %08x\n", (unsigned)words[0]);
+    if (g_enqueues == g_reject_enqueue) {
+        return (int)0x80000103u;   /* the scenario refuses this enqueue: nothing is queued */
+    }
     /* The RAM-to-RAM control: copy the first g_copy_words words, as a GE that copied only
        that many would. Transfers that touch VRAM change nothing here. */
     if ((words[0] & 0x00fffff0u) == (gx_ram_address(s_gx_ram) & 0x00fffff0u) &&
@@ -22289,12 +22300,14 @@ static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4) {
+    if (argc != 6) {
         return 2;
     }
     g_fb_rc = (int)strtoul(argv[1], NULL, 0);
     g_fb_top = (uint32_t)strtoul(argv[2], NULL, 0);
     g_copy_words = (uint32_t)strtoul(argv[3], NULL, 0);
+    g_reject_enqueue = (int)strtoul(argv[4], NULL, 0);
+    g_busy_from = (int)strtoul(argv[5], NULL, 0);
     const int ok = hle_run();
     printf("END ok=%d enqueues=%d\n", ok, g_enqueues);
     return 0;
@@ -22308,13 +22321,15 @@ class GeTransferMirrorHostTests(unittest.TestCase):
 
     The section of probe_ge_sample.c is compiled as written except its includes, the PSP
     `sync`, and the two address helpers (gx_uncached, gx_vram) that map a buffer to the PSP's
-    uncached view; the stand-ins return host buffers. The display query and how many words the
-    RAM-to-RAM control copies are the scenario.
+    uncached view; the stand-ins return host buffers. The display query, how many words the
+    RAM-to-RAM control copies, a refused enqueue and a GE that stays busy are the scenario.
     """
 
     tmp: ClassVar[str]
     exe: ClassVar[str]
     ACTIVE_SCANOUT = 0x04000000
+    #: A second active framebuffer address (the plain view, past the first 480x272 8888 buffer).
+    OTHER_SCANOUT = 0x04088000
     FAILED = 0x80000107
     CELLS = ("ctl-dst-plain", "dst-cross-0420", "dst-in-0420", "dst-in-0460", "dst-cross-0440",
              "ctl-src-plain", "src-cross-0420", "src-in-0420", "src-in-0460", "src-cross-0440")
@@ -22357,9 +22372,10 @@ class GeTransferMirrorHostTests(unittest.TestCase):
         if result.returncode != 0:
             raise AssertionError("the ge-transfer-mirror host harness did not compile:\n" + result.stderr)
 
-    def _run(self, fb_rc: int, fb_top: int, copy_words: int) -> SimpleNamespace:
-        result = subprocess.run([self.exe, hex(fb_rc), hex(fb_top), str(copy_words)],
-                                capture_output=True, text=True, check=False)
+    def _run(self, fb_rc: int, fb_top: int, copy_words: int, reject_enqueue: int = 0,
+             busy_from: int = 0) -> SimpleNamespace:
+        result = subprocess.run([self.exe, hex(fb_rc), hex(fb_top), str(copy_words), str(reject_enqueue),
+                                 str(busy_from)], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         records: dict[str, tuple[str, int, list[int]]] = {}
         for line in result.stdout.splitlines():
@@ -22383,18 +22399,18 @@ class GeTransferMirrorHostTests(unittest.TestCase):
 
     def test_any_scanout_or_a_failed_query_refuses_before_the_ge(self) -> None:
         # The #3343 rule the README and manifest describe: draw only when the query succeeds
-        # and reports no framebuffer. The active scanout at 0x04000000 is a refusal.
-        for rc, top, expected in ((0, self.ACTIVE_SCANOUT, None), (self.FAILED, 0, self.FAILED)):
+        # and reports no framebuffer. An active scanout is a refusal, and every record carries
+        # the address scanned out (two different addresses, so no constant passes), or the
+        # failed query's result.
+        for rc, top, expected in ((0, self.ACTIVE_SCANOUT, self.ACTIVE_SCANOUT),
+                                  (0, self.OTHER_SCANOUT, self.OTHER_SCANOUT),
+                                  (self.FAILED, 0, self.FAILED)):
             with self.subTest(rc=hex(rc), top=hex(top)):
                 run = self._run(rc, top, 256)
                 self.assertEqual(run.enqueues, 0)
                 self.assertEqual(run.ok, 1)
-                values = {value for _status, value, _words in run.records.values()}
-                self.assertEqual({status for status, _value, _words in run.records.values()}, {"SKIP"})
-                self.assertEqual(len(values), 1)
-                self.assertNotEqual(values, {0})
-                if expected is not None:
-                    self.assertEqual(values, {expected})
+                for name, (status, value, _words) in run.records.items():
+                    self.assertEqual((status, value), ("SKIP", expected), name)
 
     def test_a_ram_control_short_of_256_words_stops_before_vram(self) -> None:
         for copied in (0, 255):
@@ -22406,6 +22422,27 @@ class GeTransferMirrorHostTests(unittest.TestCase):
                 self.assertEqual(run.ok, 0)
                 for cell in (*self.CELLS, "gx-restore"):
                     self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A50100), cell)
+
+    def test_a_ram_control_that_does_not_finish_stops_with_the_sentinel(self) -> None:
+        # A refused enqueue (FAIL) and a wait that times out (TIMEOUT) are not a finished list
+        # with the wrong count: every later row is SKIP with 0xa5a5a5a5, not 0xa5a50100.
+        for label, reject, busy, status in (("refused", 2, 0, "FAIL"), ("timeout", 0, 2, "TIMEOUT")):
+            with self.subTest(label):
+                run = self._run(0, 0, 256, reject_enqueue=reject, busy_from=busy)
+                self.assertEqual(run.records["ctl-enq-empty"][0], "PASS")
+                self.assertEqual(run.records["ctl-enq-ram"][0], status)
+                self.assertEqual(run.enqueues, 2)
+                self.assertEqual(run.ok, 0)
+                for cell in (*self.CELLS, "gx-restore"):
+                    self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A5A5A5), cell)
+
+    def test_an_empty_list_that_does_not_finish_skips_the_ram_control(self) -> None:
+        run = self._run(0, 0, 256, reject_enqueue=1)
+        self.assertEqual(run.records["ctl-enq-empty"][0], "FAIL")
+        self.assertEqual(run.enqueues, 1)
+        self.assertEqual(run.ok, 0)
+        for name in ("ctl-enq-ram", *self.CELLS, "gx-restore"):
+            self.assertEqual(run.records[name][:2], ("SKIP", 0xA5A5A5A5), name)
 
     def test_operator_instructions_state_the_guard_the_probe_runs(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -22421,5 +22458,14 @@ class GeTransferMirrorHostTests(unittest.TestCase):
                 flat = " ".join(text.split())
                 self.assertIn("no framebuffer scanned out", flat)
                 self.assertNotIn("scans out the", flat)
+                # The two reasons a RAM control that is not the known answer leaves, as hle_run
+                # gives them (the host tests above run each).
+                self.assertIn("finishes with fewer, it is FAIL and every later row SKIP with", flat)
+                self.assertIn("refused (FAIL) or its wait times out (TIMEOUT), every later row is SKIP with",
+                              flat)
+                self.assertNotIn("copies all 256 words; otherwise", flat)
+                self.assertNotIn("otherwise that control is FAIL", flat)
+                reasons = re.findall(r"SKIP with `?(0x[0-9a-f]{8})", flat)
+                self.assertEqual(reasons, ["0xa5a50100", "0xa5a5a5a5"])
         self.assertNotIn("all of VRAM", " ".join(note.split()))
         self.assertIn("each cell's window", " ".join(note.split()))
