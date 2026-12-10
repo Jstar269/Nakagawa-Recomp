@@ -937,22 +937,24 @@ class TestRouteToolchainProbe(unittest.TestCase):
     def test_a_linux_host_with_gcc_skips_the_real_provider_as_windows_only(self) -> None:
         """#4208: hosted python_tools (Linux, gcc on PATH) fails on a TOOLCHAIN_MISSING skip.
 
-        The real-provider fixture needs the MSYS2 UCRT64 toolchain, which no Linux host has;
-        its skip there must count as WINDOWS_ONLY in the gate's own summary, not as a
-        missing compiler.
+        Runs the real-provider test itself, as unittest -v does in a hosted shard, on a host
+        whose PATH holds only gcc (as on a Linux runner), and gives that run's own output to
+        the gate's parser (tools/ci_test_shards.py skip_prefix_summary): the test must skip,
+        and its skip must count as WINDOWS_ONLY, not as a missing compiler, whichever
+        statement in it raises the skip.
         """
         import ci_test_shards
 
         def which(name, *_args, **_kwargs):
             return "/usr/bin/gcc" if name == "gcc" else None
 
+        fixture = TestRouteToolchainProbe("test_a_compiler_moved_aside_behind_the_same_path_is_noticed")
+        output = io.StringIO()
         with patch("shutil.which", side_effect=which):
-            installed, missing = real_sdl3_provider_prerequisites()
-        self.assertIsNone(installed)
-        self.assertIn("an MSYS2 UCRT64 gcc first on PATH", missing)
-        line = (f"{self.id()} ... skipped "
-                f"{real_sdl3_provider_skip_reason(missing)!r}")
-        summary = ci_test_shards.skip_prefix_summary(line)
+            result = unittest.TextTestRunner(stream=output, verbosity=2).run(fixture)
+        self.assertEqual((result.testsRun, len(result.skipped), result.failures, result.errors),
+                         (1, 1, [], []), output.getvalue())
+        summary = ci_test_shards.skip_prefix_summary(output.getvalue())
         self.assertTrue(summary.endswith(" TOOLCHAIN_MISSING=0"), summary)
         self.assertIn("WINDOWS_ONLY=1", summary)
 
