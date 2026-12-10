@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -32,6 +33,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import analyze  # noqa: E402
+import enhancement_package  # noqa: E402
 import hle_manifest  # noqa: E402
 import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
@@ -39,6 +41,7 @@ import nk_cli  # noqa: E402
 import prxload  # noqa: E402
 import title_codegen_plan  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
+from test_flight_diff import event as flight_event_fixture, make_bundle as flight_bundle_fixture  # noqa: E402
 from test_hle_manifest import LIVE_MEMO  # noqa: E402
 from test_iso_parity import (  # noqa: E402
     build_plain_mips_elf,
@@ -2561,6 +2564,254 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("\tdisplay-smoke-cheats-base0 \\\n", makefile)
         clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean", clean)
+
+    def test_display_smoke_run_includes_the_timing_package_route(self):
+        # #3946: hosted CI runs display-smoke-run, so the timing-package route is part of it.
+        gen = display_generator
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"DISPLAY_SMOKE_TIMING_NAME    := {gen.TIMING_ARTIFACT_STEM}\n", makefile)
+        run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\t$(MAKE) display-smoke-timing-package\n", run_recipe)
+        recipe = makefile.split("\ndisplay-smoke-timing-package:\n", 1)[1].split("\n\n", 1)[0]
+        for part in (
+            "generate --out-dir $(DISPLAY_SMOKE_TIMING_FIXTURE)",
+            "--frames $(DISPLAY_SMOKE_FRAMES) --timing-package",
+            "$(MAKE) all",
+            "GAME_NAME=$(DISPLAY_SMOKE_TIMING_NAME)",
+            "GAME_ELF=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.prx",
+            "GAME_BASE=$(DISPLAY_SMOKE_BASE) ",
+            "GAME_ENTRY=$(DISPLAY_SMOKE_BASE) ",
+            "GAME_PSP_HEADER=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.psp",
+            "GAME_EXTRA_ELFS= TITLE_MANIFEST=",
+            "BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR)",
+            "FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1",
+            "ENHANCEMENT_PACKAGE=$(DISPLAY_SMOKE_TIMING_FIXTURE)/timing.json",
+            "$(DISPLAY_SMOKE_GENERATOR) timing-package --build-dir $(DISPLAY_SMOKE_TIMING_DIR)",
+        ):
+            self.assertIn(part, recipe)
+        self.assertIn("\tdisplay-smoke-timing-package \\\n", makefile)
+        clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean", clean)
+        # The refusal's exit code and the lines the route judges are the runtime's own.
+        recomp_h = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
+        self.assertIn("#define SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE "
+                      f"{gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE}\n", recomp_h)
+
+    def test_timing_package_fixture_is_a_valid_timing_package_for_the_guest(self):
+        gen = display_generator
+        frames = 60
+        with tempfile.TemporaryDirectory(prefix="display-smoke-timing-fixture-") as temp_dir:
+            plain, timed = Path(temp_dir) / "plain", Path(temp_dir) / "timed"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gen.generate(plain, frames=frames), 0)
+                self.assertEqual(gen.generate(timed, frames=frames, with_timing_package=True), 0)
+            # Only the route that asks for the package gets one; the guest is the same guest.
+            self.assertEqual(sorted(path.name for path in plain.iterdir()),
+                             ["guest.prx", "guest.psp", "manifest.json"])
+            prx = (timed / "guest.prx").read_bytes()
+            self.assertEqual(prx, (plain / "guest.prx").read_bytes())
+            package = json.loads((timed / "timing.json").read_text(encoding="ascii"))
+            symbols = json.loads((timed / "timing.symbols.json").read_text(encoding="ascii"))
+        self.assertEqual(package, gen.timing_package(prx, frames))
+        enhancement_package.validate_package(copy.deepcopy(package))
+        self.assertEqual(package["category"], "timing_frame_presentation")
+        self.assertEqual(package["id"], gen.TIMING_PACKAGE_ID)
+        self.assertEqual(package["target_title_id"], gen.TIMING_ARTIFACT_STEM)
+        self.assertEqual(package["executable_sha256"], hashlib.sha256(prx).hexdigest())
+        # The one site is the guest's frame-count compare: slti t9, s0, FRAMES.
+        (site,) = package["sites"]
+        self.assertEqual(symbols, {site["function"]: f"0x{gen.ENTRY:08x}"})
+        stock = gen._entry_words(frames)[site["insn_offset"] // 4]
+        self.assertEqual((stock >> 26, stock & 0xFFFF), (0x0A, frames))
+        self.assertEqual(site["stock_digest"], enhancement_package.compute_stock_words_digest([stock]))
+        # A halved odd count is not a frame count, and the recording guest has another layout.
+        with self.assertRaisesRegex(ValueError, "is odd"):
+            gen.timing_package(prx, 61)
+        with tempfile.TemporaryDirectory(prefix="display-smoke-timing-fixture-") as temp_dir:
+            with self.assertRaisesRegex(ValueError, "one-buffer guest"):
+                gen.generate(Path(temp_dir), frames=frames, double_buffer=True, with_timing_package=True)
+
+    @staticmethod
+    def _timing_checkpoint_output(named: bool, activated: bool | None = None) -> str:
+        """What the timing build prints when it is asked for the checkpoint without a window.
+
+        ``named``: gui_init refused the checkpoint for the package (src/rt/gui.c); otherwise it
+        went on to the no-window presenter's reason. ``activated``: the generated startup said the
+        package is on (src/rt/hle_route.c); by default, exactly when the refusal names it.
+        """
+        gen = display_generator
+        lines = ["BOOT_EVENT phase=init public_safe=1 t_ns=1"]
+        if named if activated is None else activated:
+            lines.append(f"BOOT_EVENT phase=timing_active package={gen.TIMING_PACKAGE_ID} t_ns=2")
+        if named:
+            lines += ["TIMING_PACKAGE: the acceptance checkpoint needs an authentic run; refused",
+                      "BOOT_EVENT phase=headless_acceptance status=FAIL reason=timing_package t_ns=3"]
+        else:
+            lines.append("BOOT_EVENT phase=headless_acceptance status=FAIL reason=offscreen_presenter t_ns=3")
+        lines.append("BOOT_EVENT phase=headless_acceptance status=FAIL reason=window_presenter_unavailable t_ns=4")
+        return "\n".join(lines) + "\n"
+
+    def test_timing_checkpoint_judgement_needs_the_refusal_to_follow_the_switch(self):
+        gen = display_generator
+        judge = gen.timing_checkpoint_evidence_failure
+        refused = gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE
+        named, passed_on = self._timing_checkpoint_output(True), self._timing_checkpoint_output(False)
+        self.assertIsNone(judge(True, refused, named))
+        self.assertIsNone(judge(False, refused, passed_on))
+        # A runtime whose checkpoint does not look at the package: the active run is passed on.
+        unchecked = self._timing_checkpoint_output(False, activated=True)
+        self.assertIn("omits: TIMING_PACKAGE:", judge(True, refused, unchecked))
+        # A runtime that refuses the wrong way round: the disabled run is named instead.
+        inverted = self._timing_checkpoint_output(True, activated=False)
+        self.assertIn("omits: BOOT_EVENT phase=headless_acceptance status=FAIL reason=offscreen_presenter",
+                      judge(False, refused, inverted))
+        self.assertIn("contains: TIMING_PACKAGE:", judge(False, refused, passed_on + inverted))
+        # Each line of the active refusal is required, and none of the disabled run's is allowed.
+        for line in named.splitlines()[1:4]:
+            with self.subTest(dropped=line):
+                self.assertIn("omits", judge(True, refused, named.replace(line + "\n", "")))
+        self.assertIn("contains", judge(True, refused, named + passed_on))
+        self.assertIn("contains: phase=timing_active", judge(
+            False, refused, self._timing_checkpoint_output(False, activated=True)))
+        # A granted checkpoint is never accepted, whatever else the run printed.
+        granted = "BOOT_EVENT phase=headless_acceptance status=PASS presented=1 t_ns=9\n"
+        for active, output in ((True, named), (False, passed_on)):
+            with self.subTest(active=active):
+                self.assertIn("status=PASS", judge(active, refused, output + granted))
+                self.assertIn("exited 42", judge(active, 42, output))
+                self.assertIn("exited 0", judge(active, 0, output))
+                # SR_HEADLESS_ACCEPTANCE_EXIT_NOT_REACHED (src/rt/recomp.h): a launch that never
+                # reached the checkpoint exits above the refusal, and is never accepted either.
+                self.assertIn("exited 44", judge(active, 44, output))
+
+    @staticmethod
+    def _timing_bundle_text(enhancements: dict | None) -> str:
+        bundle = flight_bundle_fixture([flight_event_fixture(1, "sched", kind=3, arg1=0x110, version=3)],
+                                       version=3)
+        if enhancements is not None:
+            bundle["runtime"]["enhancements"] = enhancements
+        return json.dumps(bundle)
+
+    def test_timing_bundle_judgement_needs_one_valid_block_naming_ace_and_the_package(self):
+        gen = display_generator
+        judge = gen.timing_bundle_evidence_failure
+        both = {"ace": gen.TIMING_ACE_LINE, "timing": gen.TIMING_PACKAGE_ID}
+        on, off = self._timing_bundle_text(both), self._timing_bundle_text(None)
+        # The schema (assets/flight_recorder_schema.json) accepts the fixture's Ace line and package id.
+        self.assertIsNone(judge(True, on))
+        self.assertIsNone(judge(False, off))
+        # What a writer with no separator between the two stamps leaves: not JSON at all.
+        written = f'"ace": "{gen.TIMING_ACE_LINE}", "timing": "{gen.TIMING_PACKAGE_ID}"'
+        self.assertEqual(on.count(written), 1)
+        self.assertIn("is not JSON", judge(True, on.replace(written, written.replace('", "timing"', '""timing"'))))
+        # Valid JSON that the schema refuses, and a schema-valid block that is not the run's.
+        self.assertIn("does not pass the schema", judge(True, self._timing_bundle_text({**both, "timing": "Not An Id"})))
+        for label, block in (("timing only", {"timing": gen.TIMING_PACKAGE_ID}),
+                             ("ace only", {"ace": gen.TIMING_ACE_LINE}),
+                             ("another package", {**both, "timing": "another.package"}),
+                             ("no block", None)):
+            with self.subTest(block=label):
+                self.assertIn("expected", judge(True, self._timing_bundle_text(block)))
+        # The disabled run's bundle carries no block: any stamp there is a failure.
+        self.assertIn("expected None", judge(False, on))
+        self.assertIn("expected None", judge(False, self._timing_bundle_text({"timing": gen.TIMING_PACKAGE_ID})))
+
+    def test_timing_package_route_runs_the_timing_build_with_the_package_on_and_off(self):
+        gen = display_generator
+        frames = 60
+        calls = []
+        faults: dict[str, object] = {}
+
+        def fake_run(command, **kwargs):
+            env = dict(kwargs["env"])
+            calls.append((list(command), env, kwargs["cwd"]))
+            active = env.get("SR_EXPERIMENTAL_60HZ") == "1"
+            if "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES" in env:
+                named = faults.get("checkpoint", active)
+                return subprocess.CompletedProcess(
+                    command, gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE, "",
+                    self._timing_checkpoint_output(named, activated=active))
+            pixel = gen.final_frame_first_pixel(faults.get("frames_on", frames // 2) if active else frames)
+            block = {"ace": env["SR_ACE"], "timing": gen.TIMING_PACKAGE_ID} if active else None
+            text = self._timing_bundle_text(block)
+            Path(env["SR_FLIGHT_OUTPUT"]).write_text(faults.get("bundle", lambda t: t)(text), encoding="utf-8")
+            lines = [f"BOOT_EVENT phase=timing_active package={gen.TIMING_PACKAGE_ID} t_ns=2"] if active else []
+            lines.append(f"DRIVER_EXPECT_U32 addr=0x{gen.FRAMEBUFFER:08x} got=0x{pixel:08x} "
+                         f"expected={command[-1].split(':')[1]} "
+                         f"status={'PASS' if command[-1].endswith(f':0x{pixel:08x}') else 'FAIL'}")
+            return subprocess.CompletedProcess(command, 0, "", "\n".join(lines) + "\n")
+
+        ambient = {
+            "SR_EXPERIMENTAL_60HZ": "1", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES": "7", "SR_ACE": "off",
+            "SR_FLIGHT": "hle;8", "SR_FLIGHT_OUTPUT": "elsewhere.json", "SR_FLIGHT_TRIGGER": "ge-draw:1",
+            "SR_PRESENT_UPSCALE": "fsr1", "SR_QUIET": "1", "SR_BOOT_EVENT_FILE": "events.txt",
+            "SR_VIDEO": "gdi", "SR_REPLAY": "run.nkrec", "SR_CHEATS": "1",
+        }
+        with tempfile.TemporaryDirectory(prefix="display-smoke-timing-") as temp_dir:
+            build_dir = Path(temp_dir)
+            (build_dir / "fixture").mkdir()
+            (build_dir / "fixture" / "manifest.json").write_text(f'{{"frames": {frames}}}\n', encoding="ascii")
+            suffix = ".exe" if os.name == "nt" else ""
+            (build_dir / f"{gen.TIMING_ARTIFACT_STEM}{suffix}").write_bytes(b"runtime")
+            (build_dir / f"{gen.TIMING_ARTIFACT_STEM}_image.bin").write_bytes(b"image")
+            with mock.patch.dict(os.environ, ambient), mock.patch.object(
+                gen.subprocess, "run", side_effect=fake_run
+            ), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(gen.main(["timing-package", "--build-dir", str(build_dir)]), 0)
+            logs = sorted(path.name for path in build_dir.glob("*.log"))
+            passing_calls = list(calls)
+            # Each way the runtime can be wrong fails the route by name.
+            for fault, value, message in (
+                ("checkpoint", False, "timing-package checkpoint evidence (checkpoint-on) omits: TIMING_PACKAGE:"),
+                ("checkpoint", True, "timing-package checkpoint evidence (checkpoint-unset) omits: "
+                 "BOOT_EVENT phase=headless_acceptance status=FAIL reason=offscreen_presenter"),
+                ("bundle", lambda text: text.replace('", "timing"', '""timing"'),
+                 "timing-package flight bundle (flight-on) is not JSON"),
+                ("frames_on", frames, "timing-package run evidence (flight-on) omits: DRIVER_EXPECT_U32"),
+            ):
+                with self.subTest(fault=fault, value=value):
+                    faults.clear()
+                    faults[fault] = value
+                    with mock.patch.dict(os.environ, ambient), mock.patch.object(
+                        gen.subprocess, "run", side_effect=fake_run
+                    ), contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(gen.main(["timing-package", "--build-dir", str(build_dir)]), 1)
+                    self.assertIn(f"DISPLAY_SMOKE_TIMING-PACKAGE status=FAIL: {message}", err.getvalue())
+        self.assertIn(
+            f"DISPLAY_SMOKE_TIMING-PACKAGE status=PASS package={gen.TIMING_PACKAGE_ID} "
+            "checkpoint_on=refused:timing_package checkpoint_off=3 bundle_on=ace+timing bundle_off=none "
+            f"frames_on={frames // 2} frames_off={frames}", out.getvalue())
+        stem = gen.TIMING_ARTIFACT_STEM
+        self.assertEqual(logs, sorted(
+            f"{stem}.{tag}.{stream}.log"
+            for tag in ("checkpoint-on", "checkpoint-unset", "checkpoint-0", "checkpoint-01", "flight-on", "flight-off")
+            for stream in ("stdout", "stderr")))
+        # Four checkpoint launches (the switch on, unset, "0", "01"), then the two plain runs.
+        self.assertEqual([env.get("SR_EXPERIMENTAL_60HZ") for _, env, _ in passing_calls],
+                         ["1", None, "0", "01", "1", None])
+        self.assertEqual([env.get("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES") for _, env, _ in passing_calls],
+                         ["1", "1", "1", "1", None, None])
+        self.assertEqual([env.get("SR_ACE") for _, env, _ in passing_calls],
+                         [None, None, None, None, gen.TIMING_ACE_LINE, None])
+        self.assertEqual([env.get("SR_FLIGHT") for _, env, _ in passing_calls],
+                         [None, None, None, None, "ge,present;4096", "ge,present;4096"])
+        image = str((build_dir / f"{stem}_image.bin").resolve())
+        for index, (command, env, cwd) in enumerate(passing_calls):
+            self.assertEqual(command[1:9], [
+                "--image", image, f"0x{gen.BASE:08x}", f"0x{gen.ENTRY:08x}", "none", "none", "--sched", "--gui"])
+            expected_frames = None if index < 4 else frames // 2 if index == 4 else frames
+            self.assertEqual(command[9:], [] if expected_frames is None else [
+                f"--expect-u32=0x{gen.FRAMEBUFFER:08x}:0x{gen.final_frame_first_pixel(expected_frames):08x}"])
+            self.assertEqual(env["SR_VIDEO"], "offscreen")
+            for selector in ("SDL_VIDEO_DRIVER", "SDL_VIDEODRIVER", "SDL_AUDIO_DRIVER", "SDL_AUDIODRIVER"):
+                self.assertEqual(env[selector], "dummy")
+            # Nothing inherited may decide the run, silence its lines or stamp its bundle.
+            for inherited in ("SR_FLIGHT_TRIGGER", "SR_PRESENT_UPSCALE", "SR_QUIET", "SR_BOOT_EVENT_FILE",
+                              "SR_REPLAY", "SR_CHEATS"):
+                self.assertNotIn(inherited, env)
+            if index >= 4:
+                self.assertNotEqual(env["SR_FLIGHT_OUTPUT"], "elsewhere.json")
+            self.assertEqual(Path(cwd), ROOT)
 
     def test_display_smoke_offscreen_without_gui_is_a_usage_error(self):
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(None):

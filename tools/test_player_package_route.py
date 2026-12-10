@@ -3804,10 +3804,138 @@ class TestRuntimeManifest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("RUNTIME_MANIFEST_MISSING", stderr.getvalue())
 
+    def test_a_staged_file_must_have_the_bytes_of_its_required_source(self) -> None:
+        # The release job's proof that bin/SDL3.dll is the locked install's (#4120).
+        source = Path(self._temp.name) / "locked" / "SDL3.dll"
+        source.parent.mkdir()
+        staged = self.bin / "SDL3.dll"
+        contents = staged.read_bytes()
+        source.write_bytes(contents)
+        self.assertEqual(self.stager.verify_staged_identical(self.bin, "SDL3.dll", source),
+                         hashlib.sha256(contents).hexdigest())
+        flipped = contents[:-1] + bytes([contents[-1] ^ 1])
+        for label, other in (("same size", flipped), ("longer", contents + b"\0"), ("shorter", contents[:-1]),
+                             ("empty", b"")):
+            for changed, kept in ((source, staged), (staged, source)):
+                with self.subTest(difference=label, changed=changed.parent.name):
+                    changed.write_bytes(other)
+                    kept.write_bytes(contents)
+                    with self.assertRaises(self.stager.StageError) as raised:
+                        self.stager.verify_staged_identical(self.bin, "SDL3.dll", source)
+                    message = str(raised.exception)
+                    self.assertTrue(message.startswith("STAGED_FILE_MISMATCH: "), message)
+                    self.assertIn(f"{len(other)} bytes, SHA-256 {hashlib.sha256(other).hexdigest()}", message)
+                    self.assertIn(f"{len(contents)} bytes, SHA-256 {hashlib.sha256(contents).hexdigest()}", message)
+
+    def test_a_file_that_cannot_be_read_is_neither_a_match_nor_a_difference(self) -> None:
+        locked = Path(self._temp.name) / "locked"
+        locked.mkdir()
+        source = locked / "SDL3.dll"
+        source.write_bytes((self.bin / "SDL3.dll").read_bytes())
+        (locked / "folder.dll").mkdir()
+        cases = (
+            ("the staged file is absent", "absent.dll", source, "the staged file"),
+            ("the source is absent", "SDL3.dll", locked / "absent.dll", "its required source"),
+            ("the source is a folder", "SDL3.dll", locked / "folder.dll", "its required source"),
+            # Neither exists: two files that cannot be read are not two equal files.
+            ("both are absent", "absent.dll", locked / "absent.dll", "the staged file"),
+        )
+        for label, name, required, role in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(self.stager.StageError) as raised:
+                    self.stager.verify_staged_identical(self.bin, name, required)
+                message = str(raised.exception)
+                self.assertTrue(message.startswith(f"STAGED_FILE_UNREADABLE: {role} "), message)
+                self.assertNotIn("STAGED_FILE_MISMATCH", message)
+
+    def test_an_identity_requirement_names_one_file_of_the_folder_and_its_source(self) -> None:
+        parse = self.stager.parse_identical_requirement
+        self.assertEqual(parse("SDL3.dll=C:/msys64/ucrt64/bin/SDL3.dll"),
+                         ("SDL3.dll", Path("C:/msys64/ucrt64/bin/SDL3.dll")))
+        # Only the first "=" separates: a source path may hold one.
+        self.assertEqual(parse("SDL3.dll=/opt/a=b/SDL3.dll"), ("SDL3.dll", Path("/opt/a=b/SDL3.dll")))
+        for text in ("SDL3.dll", "SDL3.dll=", "SDL3.dll= ", "=source.dll", "", "../SDL3.dll=source.dll",
+                     "sub/SDL3.dll=source.dll", "..=source.dll", ".=source.dll"):
+            with self.subTest(text=text), self.assertRaises(self.stager.StageError) as raised:
+                parse(text)
+            self.assertTrue(str(raised.exception).startswith("STAGED_FILE_REQUIREMENT_INVALID: "))
+
+    def _verify_cli(self, *requirements: str, manifest_error: Exception | None = None) -> tuple[int, str, str]:
+        import contextlib
+        import io
+
+        arguments = ["--target", str(self.bin), "--verify-runtime-manifest"]
+        for requirement in requirements:
+            arguments += ["--require-identical", requirement]
+
+        def verified(target: Path) -> dict:
+            if manifest_error is not None:
+                raise manifest_error
+            return {"files": []}
+
+        with patch.object(self.stager, "verify_runtime_manifest", verified), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = self.stager.main(arguments)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_identity_requirements_fail_closed(self) -> None:
+        locked = Path(self._temp.name) / "locked"
+        locked.mkdir()
+        for name in ("SDL3.dll", "zlib1.dll"):
+            (locked / name).write_bytes((self.bin / name).read_bytes())
+        sdl = f"SDL3.dll={locked / 'SDL3.dll'}"
+        zlib = f"zlib1.dll={locked / 'zlib1.dll'}"
+        status, stdout, stderr = self._verify_cli(sdl, zlib)
+        self.assertEqual((status, stderr), (0, ""))
+        digest = hashlib.sha256((self.bin / "SDL3.dll").read_bytes()).hexdigest()
+        self.assertIn(f"SDL3.dll in {self.bin} has the bytes of {locked / 'SDL3.dll'} (SHA-256 {digest})", stdout)
+        self.assertIn(f"zlib1.dll in {self.bin} has the bytes of ", stdout)
+
+        # A manifest that does not verify stops the run before any requirement is read.
+        status, stdout, stderr = self._verify_cli(
+            sdl, manifest_error=self.stager.RuntimeManifestError("RUNTIME_FILE_CHANGED: fixture"))
+        self.assertEqual(status, 1)
+        self.assertIn("RUNTIME_FILE_CHANGED", stderr)
+        self.assertNotIn("has the bytes of", stdout)
+
+        # Every requirement is checked: a later one that fails fails the run.
+        (locked / "zlib1.dll").write_bytes(b"MZ\0\0another build")
+        for requirements in ((sdl, zlib), (zlib, sdl), (zlib,)):
+            with self.subTest(requirements=requirements):
+                status, _stdout, stderr = self._verify_cli(*requirements)
+                self.assertEqual(status, 1)
+                self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_MISMATCH: ", stderr)
+        status, _stdout, stderr = self._verify_cli(f"SDL3.dll={locked / 'absent.dll'}")
+        self.assertEqual(status, 1)
+        self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_UNREADABLE: its required source ", stderr)
+        status, _stdout, stderr = self._verify_cli("SDL3.dll=")
+        self.assertEqual(status, 1)
+        self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_REQUIREMENT_INVALID: ", stderr)
+
+    def test_cli_identity_requirement_belongs_to_manifest_verification(self) -> None:
+        import contextlib
+        import io
+
+        # Any other mode would stage or write first; the requirement must not be dropped silently.
+        for mode in ([], ["--runtime-manifest"], ["--write-runtime-manifest-only"], ["--verify-desktop-backends"]):
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised:
+                self.stager.main(["--target", str(self.bin), *mode,
+                                  "--require-identical", f"SDL3.dll={self.bin / 'SDL3.dll'}"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--require-identical is a check of --verify-runtime-manifest", stderr.getvalue())
+
     def test_release_binaries_are_staged_with_the_manifest(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "provenance-attestation.yml").read_text(encoding="utf-8")
         self.assertIn("tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest",
                       workflow)
+        # The staged SDL3.dll is compared with the locked install's by the stager, not by a cmp
+        # the job's MSYS2 packages do not provide (#4120).
+        self.assertIn(
+            '"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest \\\n'
+            '            --require-identical "SDL3.dll=$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")"\n',
+            workflow)
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         self.assertIn("tools/stage_install.py --portable-zip", preview)
         self.assertNotIn("CreateFromDirectory", preview)

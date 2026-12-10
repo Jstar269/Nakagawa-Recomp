@@ -2528,13 +2528,30 @@ static size_t nk_iso_stage_host_name_length(const char *name, size_t length) {
     return length;
 }
 
+/* The top-level host names the stager keeps for itself: the staged EBOOT.BIN, and EXTRACTED,
+ * where the player writes its staging record and the decrypted PRXs the runtime loads as
+ * modules (setup_staging.c; SR_MODULE_DIR in nk_launch.c) (#3621). A disc member staged under
+ * either name would replace that file or be replaced by it. Returns the reserved name that
+ * `name` (`length` bytes) is stored as on Win32 (any case, trailing dots or spaces), or NULL. */
+static const char *nk_iso_stage_reserved_name(const char *name, size_t length) {
+    static const char *const reserved[] = { "EBOOT.BIN", "EXTRACTED" };
+    length = nk_iso_stage_host_name_length(name, length);
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        if (length == strlen(reserved[i]) && strncasecmp(name, reserved[i], length) == 0)
+            return reserved[i];
+    }
+    return NULL;
+}
+
 /* A configured content root's first component is a top-level host entry beside the staged
- * EBOOT.BIN. Refuse one that Win32 would store as that file (any case, trailing dots or spaces)
- * before a directory is created where the executable is written. */
-static bool nk_iso_stage_root_names_eboot(const char *path) {
-    size_t length = strcspn(path, "/");
-    return nk_iso_stage_host_name_length(path, length) == 9u &&
-           strncasecmp(path, "EBOOT.BIN", 9u) == 0;
+ * EBOOT.BIN. Refuse one that names a reserved top-level entry before a directory is created
+ * there. */
+static bool nk_iso_stage_root_names_reserved(const char *path) {
+    const char *reserved = nk_iso_stage_reserved_name(path, strcspn(path, "/"));
+    if (!reserved) return false;
+    fprintf(stderr, "[STAGE_RESERVED_NAME] A configured content root would be staged as %s, "
+            "which setup keeps for its own files. Nothing was written.\n", reserved);
+    return true;
 }
 
 #define NK_ISO_STAGE_NAME_BYTES 256u
@@ -2897,12 +2914,18 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
                    walk->relative_prefix, entry->name)
         : snprintf(child_path, sizeof(child_path), "%s", entry->name);
     if (written < 0 || (size_t)written >= sizeof(child_path)) return false;
-    /* Under the "." root a top-level member lands beside the staged EBOOT.BIN. Win32 drops
-     * trailing dots and spaces, so "EBOOT.BIN." and "eboot.bin " name that file too; refuse
-     * them in the counting pass, before EBOOT.BIN or anything else is written. */
-    if (!walk->relative_prefix[0] &&
-        nk_iso_stage_host_name_length(entry->name, strlen(entry->name)) == 9u &&
-        strncasecmp(entry->name, "EBOOT.BIN", 9u) == 0) return false;
+    /* Under the "." root a top-level member lands beside the staged EBOOT.BIN and setup's own
+     * EXTRACTED folder. Win32 drops trailing dots and spaces, so "EBOOT.BIN." and "extracted "
+     * name them too; refuse them in the counting pass, before anything is written (#3621). */
+    if (!walk->relative_prefix[0]) {
+        const char *reserved = nk_iso_stage_reserved_name(entry->name, strlen(entry->name));
+        if (reserved) {
+            if (walk->count_only)
+                fprintf(stderr, "[STAGE_RESERVED_NAME] A disc member would be staged as %s, "
+                        "which setup keeps for its own files. Nothing was written.\n", reserved);
+            return false;
+        }
+    }
     /* A byte-identical duplicate of an earlier member is staged once, through that member, so it
      * is neither counted nor written here. The directory check already compared its bytes. */
     if (walk->drop && ordinal < walk->drop_count && walk->drop[ordinal]) return true;
@@ -3051,7 +3074,7 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
         (loose_content_root_count != 0u && !loose_content_roots)) return NK_ERROR_GENERIC;
     for (size_t i = 0; i < loose_content_root_count; i++) {
         if (!nk_iso_stage_root_path_valid(loose_content_roots[i]) ||
-            nk_iso_stage_root_names_eboot(loose_content_roots[i])) return NK_ERROR_INVALID_ISO;
+            nk_iso_stage_root_names_reserved(loose_content_roots[i])) return NK_ERROR_INVALID_ISO;
         for (size_t previous = 0; previous < i; previous++) {
             if (nk_iso_stage_root_paths_overlap(loose_content_roots[i],
                                                 loose_content_roots[previous]))

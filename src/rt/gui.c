@@ -150,6 +150,7 @@ static int      s_headless_accept_parsed;
 static int      s_headless_accept_requested;
 static int      s_headless_accept_invalid;
 static int      s_headless_accept_ace;   /* refused: an Ace Mode run (ace.h) */
+static int      s_headless_accept_timing;   /* refused: a timing package is active (ace.h) */
 static int      s_headless_accept_ready;
 static int      s_headless_accept_complete;
 static uint32_t s_headless_accept_target;
@@ -205,6 +206,15 @@ static void gui_headless_acceptance_parse(void) {
         fprintf(stderr, "ACE_MODE: the acceptance checkpoint needs an authentic run; refused\n");
         s_headless_accept_invalid = 1;
         s_headless_accept_ace = 1;
+        return;
+    }
+    /* So is a run whose timing package is active (#3946): its game logic is rewritten whether or
+     * not the launch line asks for Ace. The generated startup sets the switch before this is read
+     * (sr_register_all runs before gui_init and the driver's acceptance check). */
+    if (g_timing_package_on) {
+        fprintf(stderr, "TIMING_PACKAGE: the acceptance checkpoint needs an authentic run; refused\n");
+        s_headless_accept_invalid = 1;
+        s_headless_accept_timing = 1;
         return;
     }
     errno = 0;
@@ -2078,6 +2088,10 @@ void gui_init(const char *title) {
     if (g_ace_on) sr_gui_boot_event("BOOT_EVENT phase=ace_mode on=1");
     if (s_headless_accept_requested && s_headless_accept_ace) {
         sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=ace_mode");
+        return;
+    }
+    if (s_headless_accept_requested && s_headless_accept_timing) {
+        sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=timing_package");
         return;
     }
     if (s_headless_accept_requested && s_headless_accept_invalid) {
