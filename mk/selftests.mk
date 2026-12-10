@@ -1008,12 +1008,12 @@ HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous
 nk_selftest_obj = $(1)/$(if $(filter /%,$(2))$(findstring :,$(2)),abs/$(notdir $(basename $(2))),$(subst ../,up/,$(basename $(2)))).o
 # nk_selftest_objs(folder, inputs): each .c input's object and each object input, in input order.
 nk_selftest_objs = $(foreach input,$(2),$(if $(filter %.c,$(input)),$(call nk_selftest_obj,$(1),$(input)),$(input)))
-# A dry run (-n) writes no file.
-nk_dry_run = $(findstring n,$(firstword -$(MAKEFLAGS)))
 # The compile record's writer: it creates the object folders, and when NK_SELFTEST_COMMAND plus
 # the text of the NK_SELFTEST_FOLD files differs from the record it deletes the objects and
-# dependency (and coverage) files beneath the record, then writes it.
-NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv[1]); [pathlib.Path(f).mkdir(parents=True, exist_ok=True) for f in sys.argv[2:]]; text = os.environ['NK_SELFTEST_COMMAND'] + ''.join(pathlib.Path(f).read_text(encoding='utf-8') for f in os.environ['NK_SELFTEST_FOLD'].split()); stale = not (record.is_file() and record.read_text(encoding='utf-8') == text); [p.unlink() for p in (sorted(record.parent.rglob('*')) if stale else []) if p.suffix in ('.o', '.d', '.gcno', '.gcda')]; stale and record.write_text(text, encoding='utf-8')
+# dependency (and coverage) files beneath the record, then writes it. It also writes the link's
+# response file (link.rsp, the NK_SELFTEST_OBJS list) beside it: under a long scratch BUILD_ROOT
+# the link line is longer than the 8191 bytes cmd.exe runs (see psmf-media-selftest).
+NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv[1]); [pathlib.Path(f).mkdir(parents=True, exist_ok=True) for f in sys.argv[2:]]; text = os.environ['NK_SELFTEST_COMMAND'] + ''.join(pathlib.Path(f).read_text(encoding='utf-8') for f in os.environ['NK_SELFTEST_FOLD'].split()); stale = not (record.is_file() and record.read_text(encoding='utf-8') == text); [p.unlink() for p in (sorted(record.parent.rglob('*')) if stale else []) if p.suffix in ('.o', '.d', '.gcno', '.gcda')]; stale and record.write_text(text, encoding='utf-8'); (record.parent / 'link.rsp').write_text(os.environ['NK_SELFTEST_OBJS'], encoding='utf-8')
 
 # nk_selftest_rules(folder, flags variable, inputs, what every compile waits for, configure
 # variable, configured header): the compile record, one compile rule per .c input and the
@@ -1025,6 +1025,7 @@ NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv
 define nk_selftest_rules
 $(1)/compile.cmd: export NK_SELFTEST_COMMAND = $$(CC) $$($(2)) $$(RUNTIME_PROFILE_HASH) $(3)
 $(1)/compile.cmd: export NK_SELFTEST_FOLD = $(6)
+$(1)/compile.cmd: export NK_SELFTEST_OBJS = $(call nk_selftest_objs,$(1),$(3))
 $(1)/compile.cmd: FORCE
 	$(if $(5),$$($(5)))
 	$(if $(filter-out $(words $(call nk_selftest_objs,$(1),$(3))),$(words $(sort $(call nk_selftest_objs,$(1),$(3))))),$$(error two selftest inputs compile to one object in $(1)))"$$(PYTHON)" -c "$$(NK_SELFTEST_RECORD_PY)" "$$@" $(sort $(dir $(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3)))))
@@ -1044,10 +1045,8 @@ HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTES
 HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
 $(eval $(call nk_selftest_rules,$(HLE_THREAD_SELFTEST_OBJ_DIR),HLE_THREAD_SELFTEST_CFLAGS,$(HLE_THREAD_SELFTEST_INPUTS),$(GENERIC_TITLE_CONFIG_HEADER)))
 
-# The object list goes through a response file: under a long scratch BUILD_ROOT the link line
-# is longer than the 8191 bytes cmd.exe runs (see psmf-media-selftest).
+# The objects' compile record wrote the link's response file (link.rsp).
 hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_OBJS)
-	$(if $(nk_dry_run),,$(file >$(HLE_THREAD_SELFTEST_OBJ_DIR)/link.rsp,$(HLE_THREAD_SELFTEST_OBJS)))
 	$(CC) $(HLE_THREAD_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) @$(HLE_THREAD_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 
 hle-thread-selftest: hle-thread-selftest-build
@@ -1106,7 +1105,6 @@ HLE_TITLE_SELFTEST_CONFIGURE = "$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELF
 $(eval $(call nk_selftest_rules,$(HLE_TITLE_SELFTEST_OBJ_DIR),HLE_TITLE_SELFTEST_CFLAGS,$(HLE_TITLE_SELFTEST_INPUTS),,HLE_TITLE_SELFTEST_CONFIGURE,$(HLE_TITLE_SELFTEST_HEADER)))
 
 hle-title-selftest-one: $(HLE_TITLE_SELFTEST_OBJS)
-	$(if $(nk_dry_run),,$(file >$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp,$(HLE_TITLE_SELFTEST_OBJS)))
 	$(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 	$(HLE_TITLE_SELFTEST_EXE) --title-config
 

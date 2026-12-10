@@ -122,6 +122,10 @@ class SelftestObjectTests(unittest.TestCase):
         self.assertEqual(len(self.compiles(first)), 88, "one compile per selftest source")
         self.assertEqual(len(set(self.compiles(first))), 88, "every source has its own object")
         self.assertEqual(len(self.links(first)), 1)
+        response = self.tmp / "unchanged" / "ci" / "selftest-obj" / "hle_thread_selftest" / "link.rsp"
+        listed = response.read_text(encoding="utf-8").split()
+        self.assertEqual([name for name in listed if name in self.compiles(first)], self.compiles(first),
+                         "the link's response file names every compiled object, in compile order")
         second = self.build("unchanged")
         self.assertEqual(self.compiles(second), [], "nothing changed, so nothing compiles")
         self.assertEqual(len(self.links(second)), 1, "the link runs on every build, as before")
