@@ -536,7 +536,7 @@ static void test_texture_hash(void) {
      * a pack with no ranges hashes as it always did. All textures here are synthetic. */
     make_pack(dir, sizeof(dir), "texrepl_pack_range0");
     pack_path(path, sizeof(path), "texrepl_pack_range0", "textures.ini");
-    write_text(path, "[options]\nhash = xxh32\nignoreAddress = true\n[hashranges]\n0,512,512 = 512,256\n08804000,16,16 = 16,8\n");
+    write_text(path, "[options]\nhash = xxh32\nignoreAddress = true\n[hashranges]\n0,512,512 = 512,256\n0,16,16 = 16,4\n08804000,16,16 = 16,8\n");
     p = nk_texrepl_open(dir, 0, err, sizeof(err));
     CHECK(p != NULL, "open: %s", err);
     if (!p) return;
@@ -552,6 +552,10 @@ static void test_texture_hash(void) {
         uint32_t hown = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08804000u, 16, 16, 16, 3, 0);
         CHECK(hown == nk_texrepl_xxh32(mem, 16 * 8 * 4, 0xBACD7814u),
               "ignoreAddress: a texture's own range lost to the address-0 range (%08x)", hown);
+        /* The same size at an address with no range of its own takes the address-0 range. */
+        uint32_t hany = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08800000u, 16, 16, 16, 3, 0);
+        CHECK(hany == nk_texrepl_xxh32(mem, 16 * 4 * 4, 0xBACD7814u),
+              "ignoreAddress: a texture with no range of its own missed the address-0 range (%08x)", hany);
     }
     nk_texrepl_close(p);
 
