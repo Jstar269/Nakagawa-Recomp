@@ -430,8 +430,11 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa never fakes what it can't do: it doesn't pretend that something
-unsupported, missing or not built yet worked. When a game needs something
+Nakagawa is built not to fake what it can't do: it doesn't pretend that
+something unsupported, missing or not built yet worked. One known exception is
+the PSP's sound reverb (SAS effect): a game that turns it on gets success, but
+no reverb is played and nothing is logged
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something
 Nakagawa doesn't support, it usually stops and names the missing piece, but
 not always: some games end without naming a cause, and some keep running on
 a black screen.
