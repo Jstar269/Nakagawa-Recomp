@@ -185,6 +185,12 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
     if (!path || !path[0] || !out) {
         return verify_fail(status, NK_DISC_INTERNAL, "No disc image was given to hash.");
     }
+    /* A path that names a Windows device is refused by name before it is opened (#3337,
+       #3631): a library entry's path is never inspected before the check worker reads it. */
+    if (nk_shared_path_is_device(path)) {
+        return verify_fail(status, NK_DISC_PATH_IS_DEVICE,
+                           "This path names a Windows device, not a disc image file.");
+    }
     FILE *f = nk_fopen_utf8(path, "rb");
     if (!f) {
         return verify_fail(status, NK_DISC_READ_FAILED,
