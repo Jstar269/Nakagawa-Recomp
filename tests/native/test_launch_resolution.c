@@ -43,9 +43,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <utime.h>
@@ -53,6 +55,7 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <direct.h>
+#include <process.h>
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
@@ -2541,7 +2544,68 @@ static uint64_t relay_test_env_u64(const char *name) {
 
 /* The probe's part: the pattern, and the events at their place. Returns false on a failed
    write. */
+/* A boot event as the runtime writes it (nk_shared_boot_event_vwrite, which gui.c and driver.c
+   call): to stderr, and only there when the launcher relays the output. */
+static void relay_test_runtime_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+/* A process the probe leaves behind, holding its output open (NK_LAUNCH_TEST_OUTPUT_HOLDER
+   names the file that gets its process ID): it sleeps, then ends. False when it could not be
+   started. */
+static bool relay_test_leave_holder(const char *pid_path) {
+    FILE *pid_file = fopen(pid_path, "wb");
+    if (!pid_file) return false;
+    bool ok;
+#if defined(_WIN32) || defined(_WIN64)
+    /* Started with the probe's own standard handles, which are the output pipe's write end,
+       as a program a game starts inherits them. Its mode comes on its command line, so it does
+       not depend on how the C runtime passes environment changes on. */
+    wchar_t self[NK_MAX_PATH];
+    wchar_t command[NK_MAX_PATH + 32];
+    DWORD length = GetModuleFileNameW(NULL, self, NK_MAX_PATH);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION started;
+    memset(&startup, 0, sizeof(startup));
+    memset(&started, 0, sizeof(started));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = out;
+    startup.hStdError = err;
+    ok = length > 0u && length < NK_MAX_PATH &&
+         SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+         SetHandleInformation(err, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+         _snwprintf(command, NK_MAX_PATH + 32, L"\"%ls\" --output-holder", self) > 0 &&
+         CreateProcessW(self, command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startup,
+                        &started);
+    if (ok) {
+        ok = fprintf(pid_file, "%lu", (unsigned long)started.dwProcessId) > 0;
+        CloseHandle(started.hThread);
+        CloseHandle(started.hProcess);
+    }
+#else
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child == 0) {
+        /* Holds the inherited stdout and stderr, which are the pipe's write end. */
+        sleep(30);
+        _exit(0);
+    }
+    ok = child > 0 && fprintf(pid_file, "%ld", (long)child) > 0;
+#endif
+    if (fclose(pid_file) != 0) ok = false;
+    return ok;
+}
+
 static bool relay_test_write_output(void) {
+    const char *holder = getenv("NK_LAUNCH_TEST_OUTPUT_HOLDER");
+    if (holder && *holder && !relay_test_leave_holder(holder)) return false;
     const char *bytes_text = getenv("NK_LAUNCH_TEST_OUTPUT_BYTES");
     if (!bytes_text || !*bytes_text) return true;
 #if defined(_WIN32) || defined(_WIN64)
@@ -2558,15 +2622,16 @@ static bool relay_test_write_output(void) {
     for (uint64_t at = 0u; at < total || (events && at == events_at);) {
         if (events && at == events_at) {
             if (fflush(stdout) != 0) return false;
+            /* Through the runtime's writer, as a game's events reach the launcher. */
             for (uint64_t n = 1u; n <= event_count; n++) {
                 if (n == event_count) {
-                    if (fputs(RELAY_TEST_STOP_LINE "\n", stderr) < 0) return false;
-                } else if (fprintf(stderr, "BOOT_EVENT phase=probe-flood n=%llu\n",
-                                   (unsigned long long)n) < 0) {
-                    return false;
+                    relay_test_runtime_event("%s", RELAY_TEST_STOP_LINE);
+                } else {
+                    relay_test_runtime_event("BOOT_EVENT phase=probe-flood n=%llu",
+                                             (unsigned long long)n);
                 }
             }
-            if (fflush(stderr) != 0) return false;
+            if (ferror(stderr)) return false;
             events = false;
             continue;
         }
@@ -2963,6 +3028,57 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     relay_test_run(&session, run_path, (uint64_t)40u * 1024u * 1024u, true, -1, 0u, &run);
     (void)relay_test_assert_cut(run_path, &run, true, true, &gap_end, &kept);
     assert(run.lines.lines == 0u);
+
+    /* Events inside a flood with no line end: each starts a line of its own, so none is
+       swallowed by the endless line before it, and each reaches the reader. */
+    relay_test_run(&session, run_path, (uint64_t)40u * 1024u * 1024u, true,
+                   (int64_t)20 * 1024 * 1024 + 7, 100u, &run);
+    assert(run.lines.stop_seen && run.lines.probe_events == 99u && run.lines.lines == 100u);
+    assert(run.report.dropped_lines == 0u);
+    (void)relay_test_assert_cut(run_path, &run, true, false, &gap_end, &kept);
+    assert(kept == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+
+    /* A process the game left running still holds the pipe after the game exits: the final
+       read waits only as long as it is given, says the output did not reach its end, and
+       keeps what arrived. */
+    {
+        char pid_path[1000 + 16];
+        snprintf(pid_path, sizeof(pid_path), "%s%cholder.pid", root, sep);
+        (void)remove(pid_path);
+        (void)remove(run_path);
+        copy_field(session.boot_event_file_path, sizeof(session.boot_event_file_path), run_path);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_HOLDER", pid_path);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", "4096");
+        assert(nk_launch_start(&session) == NK_OK);
+        assert(nk_launch_wait(&session, -1) == 0);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_HOLDER", NULL, false);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", NULL, false);
+        char *pid_text = read_text_file(pid_path);
+        assert(pid_text != NULL);
+        long holder_pid = strtol(pid_text, NULL, 10);
+        free(pid_text);
+        assert(holder_pid > 0 && nk_platform_process_id_running((int)holder_pid));
+        NkLaunchOutputReport report;
+        RelayTestLines lines;
+        memset(&lines, 0, sizeof(lines));
+        time_t started = time(NULL);
+        nk_launch_output_finish(&session, relay_test_take_line, &lines, 500u, &report);
+        assert(time(NULL) - started <= 5);
+        assert(session.output_relay == NULL);
+        assert(report.relayed && !report.reached_end && report.read_error == 0);
+        assert(report.write_error == 0 && report.output_bytes == 4096u);
+        assert(relay_test_file_size(run_path) == 4096u);
+#if defined(_WIN32) || defined(_WIN64)
+        /* The game's job ends what it left running when the launcher lets the game go. */
+        assert(nk_platform_process_id_running((int)holder_pid));
+        nk_launch_stop(&session);
+        assert(test_child_exited((int)holder_pid, 10000u));
+#else
+        assert(kill((pid_t)holder_pid, SIGKILL) == 0);
+        nk_launch_stop(&session);
+#endif
+        assert(remove(pid_path) == 0);
+    }
 
     /* Events in the part left out: every one reaches the reader, the named stop included;
        the file keeps the latest NK_LAUNCH_RUN_LOG_GAP_EVENTS of them after the marker and
@@ -7682,6 +7798,14 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return write_launch_environment_probe();
     }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The process relay_test_leave_holder leaves behind: it holds the output pipe it
+       inherited until it is ended. */
+    if (argc > 1 && strcmp(argv[1], "--output-holder") == 0) {
+        Sleep(30000);
+        return 0;
+    }
+#endif
 
     native_test_create_root("launch-resolution");
     native_test_isolate_user_data_roots();

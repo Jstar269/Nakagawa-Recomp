@@ -530,6 +530,13 @@ void nk_launch_stop(NkLaunchSession *session);
    it. */
 bool nk_launch_runtime_relays_output(const char *executable_path);
 
+/* True, with output_relay_refused set and last_error saying a rebuild is needed, when this
+   session would relay its game's output (the host can, and a run file is named) and its
+   runtime cannot (nk_launch_runtime_relays_output). nk_launch_start refuses such a session
+   with NK_ERROR_INVALID_EXECUTABLE before it touches the shared stick; a caller that does
+   work of its own before the start (the player's save backup) asks first. */
+bool nk_launch_refuses_runtime_output(NkLaunchSession *session);
+
 /* A line the relay hands on, without its newline (and a '\r' before it), NUL-terminated. */
 typedef void (*NkLaunchOutputLineFn)(void *context, const char *line, size_t length);
 

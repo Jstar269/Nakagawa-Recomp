@@ -20481,6 +20481,41 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 5u);
     puts("AUTO_SAVE_BACKUP rotation PASS");
 
+    /* #3750: a package whose game program writes its own log is refused by name before the
+       save backup: no backup is made or rotated away, and the saves are as they were. */
+    {
+        /* A whole package, valid but for a game program that predates the relay. */
+        char older[NK_MAX_PATH];
+        removal_test_path(older, sizeof(older), scratch, "older-runtime.exe", NULL, NULL);
+        write_text_file(older, "a game program from before the output relay");
+        write_runtime_package_fixture_with_source_media(
+            scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, older, source);
+        player_app_runtime_package_cache_invalidate(app);
+        write_text_file(renamed, "changed before a refused launch");
+        PlayerSaveBackup before_refusal[8], after_refusal[8];
+        size_t backups_before = player_app_list_save_backups(app, 0, before_refusal, 8, NULL);
+        bool started = player_app_launch_game(app, 0);
+        assert(!app->is_game_running);
+        (void)started;
+        assert(strcmp(app->last_error.error_code, "PACKAGE_REBUILD_REQUIRED") == 0);
+        assert(strcmp(app->last_error.title, "Rebuild needed") == 0);
+        assert(strstr(app->last_error.message, "Your saves are not changed") != NULL);
+        assert(app->launch_session.output_relay_refused);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+        assert(player_app_list_save_backups(app, 0, after_refusal, 8, NULL) == backups_before);
+        for (size_t i = 0; i < backups_before; ++i)
+            assert(strcmp(before_refusal[i].path, after_refusal[i].path) == 0);
+        assert(saves_test_has_text(renamed, "changed before a refused launch"));
+        write_runtime_package_fixture_with_source_media(
+            scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, source);
+        player_app_runtime_package_cache_invalidate(app);
+        assert(nk_remove_utf8(older) == 0);
+        write_text_file(renamed, "version 4");
+        puts("AUTO_SAVE_BACKUP refused package makes no backup PASS");
+    }
+
     write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 0}");
     assert(player_app_load_settings(app, settings) == NK_OK);
     assert(player_app_save_settings(app, settings) == NK_OK);
@@ -26882,6 +26917,18 @@ int main(int argc, char **argv) {
         assert(run_log_count_lines(run_log_last, "were kept; 17 more were left out.") == 1u);
         assert(dev_log_contains(rep, "the run file keeps its first and latest parts"));
         assert(dev_log_contains(rep, "(17 BOOT_EVENT lines among them not kept)"));
+        /* Copy details names the stop and the run's last eight events, which the kept log
+           still holds after its marker. */
+        {
+            char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
+            assert(player_app_format_error_report(rep, "test", report_text,
+                                                  sizeof(report_text)) > 0);
+            assert(strstr(report_text, "unsupported-interpreter-form") != NULL);
+            assert(strstr(report_text, "Last boot events:") != NULL);
+            assert(strstr(report_text, "BOOT_EVENT phase=synthetic-later n=80\n") != NULL);
+            assert(strstr(report_text, "BOOT_EVENT phase=synthetic-later n=73\n") != NULL);
+            assert(strstr(report_text, "BOOT_EVENT phase=synthetic-later n=72\n") == NULL);
+        }
         set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "");
         set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "");
         set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "");

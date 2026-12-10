@@ -2963,6 +2963,7 @@ static void sched_record_deadlock_stop(void) {
 #endif
     }
     if (!events) return;
+    if (relayed) nk_shared_relayed_event_begin(events);
     fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
             SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
     if (relayed)

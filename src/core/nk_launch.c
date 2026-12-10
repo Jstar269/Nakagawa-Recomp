@@ -3203,6 +3203,34 @@ bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_proce
     return listed && scan.failed == 0u;
 }
 
+/* Whether this start relays the game's output: the host can, and the session (or an outer
+   launcher) names a run file. */
+static bool launch_relays_output(const NkLaunchSession *session) {
+    char inherited[NK_MAX_PATH];
+    if (nk_platform_env_utf8("SR_BOOT_EVENT_FILE", inherited, sizeof(inherited)) <= 0)
+        inherited[0] = '\0';
+    return nk_platform_can_relay_game_output() &&
+           (session->boot_event_file_path[0] || inherited[0]);
+}
+
+/* The game's output goes through the launcher wherever the host can carry it (#3750), so the
+   run file stays bounded and every BOOT_EVENT line still reaches the player. A runtime built
+   before that appends its boot events to the file itself, around any bound: it is refused,
+   and a rebuild of its package brings it up to date. */
+bool nk_launch_refuses_runtime_output(NkLaunchSession *session) {
+    if (!session) return false;
+    session->output_relay_refused = false;
+    if (!launch_relays_output(session) ||
+        nk_launch_runtime_relays_output(session->executable_path))
+        return false;
+    session->output_relay_refused = true;
+    snprintf(session->last_error, sizeof(session->last_error),
+             "This game's package was built by an older version of Nakagawa, whose game "
+             "program writes its log without a size limit. Rebuild the package to play it; "
+             "your saves are not changed.");
+    return true;
+}
+
 static NkResult launch_start_child(NkLaunchSession *session) {
     if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
         snprintf(session->last_error, sizeof(session->last_error),
@@ -3280,31 +3308,13 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     }
 
-    /* The game's output goes through the launcher wherever the host can carry it (#3750), so
-       the run file stays bounded and every BOOT_EVENT line still reaches the player. A runtime
-       built before that appends its boot events to the file itself, around any bound: it is
-       refused here, before anything (the shared stick, a homebrew seed) is touched, and a
-       rebuild of its package brings it up to date. */
-    bool relay_output = false;
-    {
-        char inherited[NK_MAX_PATH];
-        if (nk_platform_env_utf8("SR_BOOT_EVENT_FILE", inherited, sizeof(inherited)) <= 0)
-            inherited[0] = '\0';
-        relay_output = nk_platform_can_relay_game_output() &&
-                       (session->boot_event_file_path[0] || inherited[0]);
-    }
-    session->output_relay_refused = false;
     /* A start on a session whose last run's output was never read to its end ends that relay
        first, so no thread or file is left behind. */
     if (session->output_relay) nk_launch_output_finish(session, NULL, NULL, 0u, NULL);
-    if (relay_output && !nk_launch_runtime_relays_output(session->executable_path)) {
-        session->output_relay_refused = true;
-        snprintf(session->last_error, sizeof(session->last_error),
-                 "This game's package was built by an older version of Nakagawa, whose game "
-                 "program writes its log without a size limit. Rebuild the package to play it; "
-                 "your saves are not changed.");
-        return NK_ERROR_INVALID_EXECUTABLE;
-    }
+    /* Refused here too, before anything (the shared stick, a homebrew seed) is touched, for a
+       caller that did not ask first (nk_launch_refuses_runtime_output). */
+    bool relay_output = launch_relays_output(session);
+    if (nk_launch_refuses_runtime_output(session)) return NK_ERROR_INVALID_EXECUTABLE;
 
     /* Build environment variables via runtime provider */
     char env_iso[NK_MAX_PATH + 16];

@@ -7487,6 +7487,14 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                  work->boot_event_file_path);
     }
 
+    /* A package that needs its one rebuild (#3750) is refused before the save backup, so
+       nothing in the saves folder changes. */
+    if (nk_launch_refuses_runtime_output(session)) {
+        printf("[PLAYER] Runtime process spawn failed: %s\n", session->last_error);
+        work->result = NK_ERROR_INVALID_EXECUTABLE;
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        return;
+    }
     player_save_backup_before_launch(work);
     if (work->save_backup_error[0]) {
         fprintf(stderr, "[PLAYER] SAVE_BACKUP_FAILED: %s: %s\n",

@@ -647,6 +647,10 @@ launcher holds a fixed amount of memory for it:
   it; none is dropped.
 * A write the file refuses is reported, as before: the developer log and the
   launcher's stderr name the OS error, and the run's output is not hidden.
+* When the game ends, the player reads what is left of its output for up to 3
+  seconds. A process the game started that still holds the output does not keep
+  it waiting longer: the developer log says the output was still open, and the
+  file keeps what arrived. On Windows the game's job then ends such a process.
 
 The game program writes its events to stderr only when the launcher relays its
 output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that

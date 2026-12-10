@@ -104,6 +104,15 @@ void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes);
 
 /* True when the launcher relays this process's output (SR_OUTPUT_RELAY holds this version). */
 bool nk_shared_output_relayed(void);
+
+/* Before a boot event written to a relayed stream (#3750): a line end, so the event starts a
+   line of its own even after output that did not end one (a game's text with no newline, or
+   another stream's partial flush). The launcher's reader takes only a line that starts with
+   BOOT_EVENT as an event, and a line too long for it as no line at all, so without this an
+   event after such output would be lost. The empty line it may leave is part of the log. */
+static inline void nk_shared_relayed_event_begin(FILE *stream) {
+    (void)fputc('\n', stream);
+}
 /* The same test for the runtime's own named-stop writers (recomp.c, hle.c,
  * hle_kernel_module.c, sched.c), which some selftests link without this file's definitions:
  * relayed, each writes its stop line to stderr instead of appending it to the file. */

@@ -4764,7 +4764,9 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
     }
     if (nk_shared_output_relayed_env()) {
         /* The launcher relays this process's output (#3750): the line goes to stderr, in
-           order with the rest, and the launcher writes the file. */
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
         fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
                 boundary, 308u);
         fflush(stderr);
