@@ -2943,12 +2943,38 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
         const int n = snprintf(out, cap,
             app->fsr1_session_refusal == NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE
                 ? NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED)
-                : NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED),
+                : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_LIMIT
+                    ? NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED)
+                    : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_ALLOCATION
+                        ? NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED)
+                        : NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED),
             row->label);
-        if (n > 0 && (size_t)n < cap) return true;
-        out[0] = '\0';
-        return false;
+        if (n <= 0 || (size_t)n >= cap) {
+            out[0] = '\0';
+            return false;
+        }
     }
+    if (row->part[PLAYER_PART_TWIN] == 1 &&
+        app->twin_session_preset == player_app_graphics_preset(app) &&
+        app->twin_session_refusal != NK_TWIN_REFUSAL_NONE) {
+        const char *detail =
+            app->twin_session_refusal == NK_TWIN_REFUSAL_FORMAT_BLIT
+                ? NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED)
+                : app->twin_session_refusal == NK_TWIN_REFUSAL_STARTUP
+                    ? NK_UI_STR(SETTINGS_PRESET_TWIN_STARTUP_REFUSED)
+                    : app->twin_session_refusal == NK_TWIN_REFUSAL_ALLOCATION
+                        ? NK_UI_STR(SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED)
+                        : NK_UI_STR(SETTINGS_PRESET_TWIN_UNKNOWN_REFUSED);
+        size_t used = strlen(out);
+        const int n = used
+            ? snprintf(out + used, cap - used, "\n\n%s", detail)
+            : snprintf(out, cap, NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), row->label, detail);
+        if (n <= 0 || (size_t)n >= cap - used) {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    if (out[0]) return true;
     /* The parts it sets, "with A, B and C on" or "with A on and B off", in short words (crisp
        text, FSR 1, full 32-bit colour): the line must stay one line, so the page fits 960 x 540
        and 853 x 480 (test_player_screens.c). */
@@ -7063,6 +7089,8 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->render_card_text[0] = '\0';
     app->fsr1_session_preset = PLAYER_PRESET_CUSTOM;
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
+    app->twin_session_preset = PLAYER_PRESET_CUSTOM;
+    app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
     app->render_effects_text[0] = '\0';
@@ -7730,6 +7758,13 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (work->play_mode != PLAYER_PLAY_AUTHENTIC &&
         app->launch_session.config.present_upscale == NK_PRESENT_UPSCALE_FSR1) {
         app->fsr1_session_preset = work->settings.graphics_preset;
+    }
+    const PlayerGraphicsPresetRow *preset = player_graphics_preset_row(work->settings.graphics_preset);
+    if (work->play_mode != PLAYER_PLAY_AUTHENTIC && preset && preset->part[PLAYER_PART_TWIN] == 1) {
+        PlayerPlayResolved requested;
+        player_play_resolve(&work->settings, work->game.disc_id, &requested);
+        if (requested.on && requested.part[PLAYER_PART_TWIN] == 1)
+            app->twin_session_preset = work->settings.graphics_preset;
     }
     app->running_start_ms = (int64_t)time(NULL) * 1000;
     /* The library may have changed while the work ran: find the game again. */
@@ -8448,6 +8483,14 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
         if (app->fsr1_session_preset != PLAYER_PRESET_CUSTOM &&
             app->fsr1_session_refusal == NK_FSR1_REFUSAL_NONE) {
             app->fsr1_session_refusal = refusal;
+        }
+        return;
+    }
+    NkTwinRefusal twin_refusal = nk_twin_refusal_event_parse(line);
+    if (twin_refusal != NK_TWIN_REFUSAL_NONE) {
+        if (app->twin_session_preset != PLAYER_PRESET_CUSTOM &&
+            app->twin_session_refusal == NK_TWIN_REFUSAL_NONE) {
+            app->twin_session_refusal = twin_refusal;
         }
         return;
     }

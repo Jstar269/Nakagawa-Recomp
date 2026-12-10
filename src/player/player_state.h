@@ -1467,6 +1467,8 @@ struct PlayerApp {
        game hidden is the one remembered. */
     int fsr1_session_preset;          /* requesting preset for the current launch */
     NkFsr1Refusal fsr1_session_refusal;
+    int twin_session_preset;         /* only a preset that requested full colour for this launch */
+    NkTwinRefusal twin_session_refusal;
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
