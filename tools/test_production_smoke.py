@@ -833,6 +833,19 @@ class TestProductionSmokePackage(unittest.TestCase):
                           if "sdl3 dependency is missing" in line.lower())
             self.skipTest(reason.strip())
 
+    @staticmethod
+    def echoed_objects(run: subprocess.CompletedProcess) -> list[str]:
+        """The names of the objects a package build's echoed commands wrote, sorted.
+
+        Make echoes every compile it runs: C through the compiler and the Windows icon
+        through windres. The cold builds and the incremental repeat count them the same way.
+        """
+        output = run.stdout + run.stderr
+        echoed = [path.name for path in title_codegen_plan.planned_compile_objects(output, ROOT)]
+        echoed += [Path(match.group(1)).name for match in re.finditer(
+            r'^\S*windres\S*\s.*?\s-o\s+"?([^"\s]+\.o)"?\s*$', output, re.MULTILINE)]
+        return sorted(echoed)
+
     def assert_compiled_every_object(self, run: subprocess.CompletedProcess,
                                      report: dict[str, Any]) -> int:
         """The package build compiled each object it reports, itself, with no cache.
@@ -848,10 +861,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         reuse = [line for line in output.splitlines()
                  if line.startswith(("OBJECT_CACHE:", "SHARED_LIBRARY:"))]
         self.assertEqual(reuse, [], "a build whose subject is compilation used a cache")
-        echoed = [path.name for path in title_codegen_plan.planned_compile_objects(output, ROOT)]
-        echoed += [Path(match.group(1)).name for match in re.finditer(
-            r'^\S*windres\S*\s.*?\s-o\s+"?([^"\s]+\.o)"?\s*$', output, re.MULTILINE)]
-        echoed.sort()
+        echoed = self.echoed_objects(run)
         reported = sorted(Path(record["path"]).name
                           for record in report["artifacts"]["compiled_objects"])
         self.assertTrue(reported, "the build report lists no compiled object")
@@ -1366,6 +1376,14 @@ class TestProductionSmokePackage(unittest.TestCase):
         report = json.loads(report_bytes)
         compiled_count = self.assert_compiled_every_object(first, report)
 
+        def object_stamps() -> dict[str, tuple[int, int]]:
+            return {path.relative_to(self.build_dir).as_posix(): (path.stat().st_mtime_ns,
+                                                                   path.stat().st_size)
+                    for path in sorted(self.build_dir.rglob("*.o"))}
+
+        first_objects = object_stamps()
+        self.assertEqual(len(first_objects), compiled_count)
+
         self.assertEqual(package["format"], "nakagawa-aot-package")
         self.assertEqual(package["schema_version"], 3)
         self.assertEqual(package["title"]["id"], self.manifest["id"])
@@ -1421,7 +1439,11 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         second_output = second.stdout + second.stderr
         self.assertNotIn("OBJECT_CACHE:", second_output)
-        self.assertEqual(title_codegen_plan.planned_compile_objects(second_output, ROOT), [])
+        # Counted as the cold builds count (C and windres alike), and checked on disk too,
+        # so a compile Make did not echo is caught as well (#4190 review). The report
+        # still lists every object of the package, byte for byte as the first build's.
+        self.assertEqual(self.echoed_objects(second), [], "the incremental repeat compiled")
+        self.assertEqual(object_stamps(), first_objects, "the incremental repeat rewrote objects")
         self.assertEqual(package_path.read_bytes(), package_bytes)
         self.assertEqual(report_path.read_bytes(), report_bytes)
 
