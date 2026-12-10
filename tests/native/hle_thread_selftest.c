@@ -20603,12 +20603,24 @@ static void test_savedata_host_out_of_memory_reading_sfo(void) {
            "an unencrypted save can be planted");
     snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKHEAPSLOT/DATA.BIN", root);
 
-    /* No block over 64 KiB, as on a fragmented heap: the PARAM.SFO needs only its own size. */
-    sr_savedata_test_alloc_limit(64u * 1024u);
+    /* A heap whose largest block is exactly the PARAM.SFO's size, as on a fragmented heap: the
+     * read needs a buffer of the file's own size, not one byte more. */
+    char sfo[600];
+    snprintf(sfo, sizeof(sfo), "%s/PSP/SAVEDATA/NKHEAPSLOT/PARAM.SFO", root);
+    const long sfo_bytes = hle_test_host_file_size(sfo);
+    expect(sfo_bytes > 1 && sfo_bytes < 64 * 1024, "the planted PARAM.SFO has a small, known size");
+    sr_savedata_test_alloc_limit(sfo_bytes > 1 ? (size_t)sfo_bytes : 0u);
     expect(sdt_run(2u /* LOAD */, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
            "a load needs no PARAM.SFO buffer larger than the file");
     expect(sdt_run(16u /* READDATA */, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
            "a READDATA needs no PARAM.SFO buffer larger than the file");
+
+    /* One byte less than the file: the whole file must be read, so this host has no memory for it. */
+    sr_savedata_test_alloc_limit(sfo_bytes > 1 ? (size_t)sfo_bytes - 1u : 0u);
+    expect(sdt_run(2u, "NKHEAP", "SLOT") == 0x80110305u && MEM_R8(SDT_BUF) == 0xeeu,
+           "a load never reads the PARAM.SFO into a buffer smaller than the file");
+    expect(sdt_run(16u, "NKHEAP", "SLOT") == 0x80110321u && MEM_R8(SDT_BUF) == 0xeeu,
+           "a READDATA never reads the PARAM.SFO into a buffer smaller than the file");
 
     /* No memory at all. */
     sr_savedata_test_alloc_limit(0u);
