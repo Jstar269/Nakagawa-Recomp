@@ -11,6 +11,7 @@ as a test failure rather than accepted as a kill.
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import hashlib
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -1770,8 +1772,8 @@ class _SharedObjects:
 
     def __init__(self) -> None:
         self._folder: scratch_dir.TemporaryDirectory | None = None
-        #: key -> (object, the files its compile read or None if that list is not trusted, their digest)
-        self._objects: dict[tuple[object, ...], tuple[Path, tuple[str, ...] | None, str]] = {}
+        #: key -> (object, its record, or None when its compile left none that can be trusted)
+        self._objects: dict[tuple[object, ...], tuple[Path, _ObjectRecord | None]] = {}
         self._builds: dict[tuple[object, ...], tuple[Path, str, str]] = {}
         self._sets = 0
         self._config: tuple[tuple[str, ...], subprocess.CompletedProcess[str], bytes] | None = None
@@ -1863,11 +1865,13 @@ class _SharedObjects:
         key = (label, keyed, _digest(source), _digest(header), tuple(copies), sources)
         with self._lock:
             found = self._objects.get(key)
-            if (found is not None and found[1] is not None
-                    and _read_files_digest(found[1], found[0].parent) == found[2]):
-                return found[0]
-            # No object yet, or a file its compile read (a header the key does not name) has other
-            # content now: compile it again.
+            if found is not None and found[1] is not None:
+                record = found[1]
+                expected = _object_command(_shared_flags(keyed, record.obj.parent), record.depfile,
+                                           record.unit, record.obj)
+                if _record_trusted(record, expected):
+                    return found[0]
+            # No object yet, or its record is not one to trust (see ``_record_trusted``): compile it.
             folder = self._new_folder()
             (folder / _WORK_HEADER).write_bytes(header)
             compiled = unit
@@ -1877,14 +1881,14 @@ class _SharedObjects:
                 compiled = folder / unit.name
                 compiled.write_bytes(source)
             obj = folder / (unit.stem + ".o")
-            shared_flags = [str(folder) if flag == "<work>" else flag for flag in keyed]
             depfile = folder / (unit.stem + ".d")
-            result = _gcc([CC or "gcc", *shared_flags, "-MD", "-MF", str(depfile),
-                           "-c", str(compiled), "-o", str(obj)])
+            command = _object_command(_shared_flags(keyed, folder), depfile, compiled, obj)
+            result = _gcc(command)
             if result.returncode != 0 or not obj.is_file():
                 return None   # the build compiles the unit itself and reports the compiler's error
-            read = _dependency_files(depfile)
-            self._objects[key] = (obj, read, "" if read is None else _read_files_digest(read, folder))
+            # A compile whose record cannot be trusted still yields its object for this build, but
+            # nothing is kept that a later build could take for current.
+            self._objects[key] = (obj, _record_object(obj, compiled, command, depfile))
             return obj
 
 
@@ -1955,41 +1959,102 @@ def _make_words(text: str) -> list[str] | None:
     return words
 
 
-def _dependency_files(depfile: Path, check_exist: bool = True) -> tuple[str, ...] | None:
-    """The files a compile read, from the make rule ``-MD -MF`` wrote, or None when that list cannot
-    be trusted: the file is missing or empty, is not one rule (``target: prerequisites``), holds
-    make syntax gcc does not write, or (``check_exist``) names a file that is not there after a compile
-    that succeeded. An object with no trusted list is never reused."""
+def _shared_flags(keyed: tuple[str, ...], folder: Path) -> list[str]:
+    """The build's flags with its scratch folder replaced by the shared object's own folder."""
+    return [str(folder) if flag == "<work>" else flag for flag in keyed]
+
+
+def _object_command(shared_flags: list[str], depfile: Path, compiled: Path, obj: Path) -> list[str]:
+    """The one compiler command line that makes a shared object and its dependency record."""
+    return [CC or "gcc", *shared_flags, "-MD", "-MF", str(depfile), "-c", str(compiled), "-o", str(obj)]
+
+
+_COMPILER_IDENTITY: dict[str, str] = {}
+
+
+def _compiler_identity() -> str:
+    """Which compiler this run uses: where it is and what ``--version`` says, once per run."""
+    cc = CC or "gcc"
+    if cc not in _COMPILER_IDENTITY:
+        run = subprocess.run([cc, "--version"], capture_output=True, text=True)
+        _COMPILER_IDENTITY[cc] = f"{shutil.which(cc)}|{_digest((run.stdout + run.stderr).encode('utf-8'))}"
+    return _COMPILER_IDENTITY[cc]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ObjectRecord:
+    """What a shared object was made from, kept beside it (#3932): trusted only while all of it holds."""
+
+    obj: Path
+    unit: Path                              # the translation unit the compile read
+    depfile: Path
+    command: tuple[str, ...]                # the exact command line of the compile that made it
+    compiler: str                           # that compile's compiler (``_compiler_identity``)
+    obj_digest: str                         # the object's own bytes
+    files: tuple[tuple[str, str], ...]      # every file the compile listed, with its digest then
+
+
+def _dependency_rule(depfile: Path, check_exist: bool = True) -> tuple[str, tuple[str, ...]] | None:
+    """(target, prerequisites) of the one make rule ``-MD -MF`` wrote, or None when that file cannot
+    be read completely: it is missing, not UTF-8, empty, cut off (no final newline, or a line that
+    continues into nothing), holds make syntax gcc does not write, is not one ``target:`` rule, or
+    (``check_exist``) names a file that is not there after a compile that succeeded."""
     try:
         text = depfile.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
+        return None
+    if not text.endswith("\n") or re.search(r"\\\r?\n\Z", text):
         return None
     words = _make_words(text)
     if not words:
         return None
     if words[0].endswith(":") and len(words[0]) > 1:
-        prerequisites = words[1:]
-    elif len(words) > 1 and words[1] == ":":
-        prerequisites = words[2:]
+        target, prerequisites = words[0][:-1], words[1:]
+    elif len(words) > 2 and words[1] == ":":
+        target, prerequisites = words[0], words[2:]
     else:
         return None
     if check_exist and not all(Path(name).is_file() for name in prerequisites):
         return None
-    return tuple(sorted(set(prerequisites)))
+    return target, tuple(sorted(set(prerequisites)))
 
 
-def _read_files_digest(files: tuple[str, ...], own_folder: Path) -> str:
-    """One digest of the contents of *files*, apart from those in *own_folder* (the shared copies
-    and header, which an object's key already names by their bytes). A file that is gone digests
-    as absent, so an object compiled against it is not reused."""
-    digest = hashlib.sha256()
-    for name in files:
-        path = Path(name)
-        if own_folder in path.parents:
-            continue
-        digest.update(name.encode("utf-8"))
-        digest.update(_digest(path.read_bytes()).encode("ascii") if path.is_file() else b"absent")
-    return digest.hexdigest()
+def _dependency_files(depfile: Path, check_exist: bool = True) -> tuple[str, ...] | None:
+    """The files a compile read, or None when the record is unreadable or lists none."""
+    rule = _dependency_rule(depfile, check_exist)
+    return rule[1] if rule is not None and rule[1] else None
+
+
+def _record_object(obj: Path, unit: Path, command: list[str], depfile: Path) -> _ObjectRecord | None:
+    """The record of a compile that just succeeded, or None if its dependency file cannot vouch for it.
+
+    It must parse completely, name exactly *obj* as its target, list at least one file and the
+    translation unit itself (compared as resolved paths), and every listed file must exist."""
+    rule = _dependency_rule(depfile)
+    if rule is None:
+        return None
+    target, prerequisites = rule
+    if Path(target).resolve() != obj.resolve():
+        return None
+    if not prerequisites or unit.resolve() not in {Path(name).resolve() for name in prerequisites}:
+        return None
+    return _ObjectRecord(
+        obj=obj, unit=unit, depfile=depfile, command=tuple(command), compiler=_compiler_identity(),
+        obj_digest=_digest(obj.read_bytes()),
+        files=tuple((name, _digest(Path(name).read_bytes())) for name in prerequisites),
+    )
+
+
+def _record_trusted(record: _ObjectRecord, command: list[str]) -> bool:
+    """Whether the object the record describes is still the one that compile made from what is on disk
+    now: the same command line and compiler, the object's bytes unchanged, and every listed file there
+    with the digest it had. Anything else compiles again."""
+    if record.command != tuple(command) or record.compiler != _compiler_identity():
+        return False
+    if not record.obj.is_file() or _digest(record.obj.read_bytes()) != record.obj_digest:
+        return False
+    return all(Path(name).is_file() and _digest(Path(name).read_bytes()) == digest
+               for name, digest in record.files)
 
 
 def tearDownModule() -> None:  # noqa: N802 -- unittest's hook name
@@ -4509,6 +4574,27 @@ class GeneratedCallDepthTests(unittest.TestCase):
         )
 
 
+def _make_escaped(name: str) -> str:
+    """A file name as gcc writes it into a make rule: ``$`` doubled, ``#`` and spaces escaped."""
+    return name.replace("$", "$$").replace("#", "\\#").replace(" ", "\\ ")
+
+
+def _make_rule(target: Path, *names: Path | str) -> str:
+    """The text of a dependency file: ``target: name ...`` on one line, as gcc writes it."""
+    escaped = (_make_escaped(name.as_posix() if isinstance(name, Path) else name) for name in names)
+    return f"{_make_escaped(target.as_posix())}: {' '.join(escaped)}\n"
+
+
+def _fake_compile(command: list[str], extra: tuple[Path, ...] = ()) -> subprocess.CompletedProcess[str]:
+    """A stand-in compiler run: the object, and the dependency file a successful ``gcc -MD -MF`` writes
+    (the object as its target, then the translation unit and any *extra* file it read)."""
+    obj = Path(command[command.index("-o") + 1])
+    obj.write_bytes(b"object")
+    unit = Path(command[command.index("-c") + 1])
+    Path(command[command.index("-MF") + 1]).write_text(_make_rule(obj, unit, *extra), encoding="utf-8")
+    return subprocess.CompletedProcess(command, 0, "", "")
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the shared runtime objects")
 class SharedRuntimeObjectTests(unittest.TestCase):
     """#3932: the unmutated runtime units and harnesses are compiled once per run and linked as
@@ -4672,11 +4758,7 @@ class SharedRuntimeObjectTests(unittest.TestCase):
         self.assertIn(RECOMP.name, scans[SELFTEST.name])
 
     def test_a_harness_object_is_reused_only_for_the_same_text_copies_flags_and_header(self) -> None:
-        def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
-            Path(command[-1]).write_bytes(b"object")
-            # What gcc -MD -MF writes: the rule for the object, here naming nothing else it read.
-            Path(command[command.index("-MF") + 1]).write_text(f"{Path(command[-1]).name}:\n", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, "", "")
+        fake_gcc = _fake_compile
 
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
                 mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
@@ -4850,12 +4932,7 @@ class SharedRuntimeObjectTests(unittest.TestCase):
         compile's own dependency list decides: another content, even at the same size and time,
         compiles again, and an unchanged header does not."""
         def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
-            # What gcc -MD -MF does: the rule naming every file the compile read.
-            depfile = Path(command[command.index("-MF") + 1])
-            unit = command[command.index("-c") + 1]
-            depfile.write_text(f"{command[-1]}: {unit} \\\n {transitive.as_posix()}\n", encoding="utf-8")
-            Path(command[-1]).write_bytes(b"object")
-            return subprocess.CompletedProcess(command, 0, "", "")
+            return _fake_compile(command, extra=(transitive,))
 
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
                 mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
@@ -4935,38 +5012,156 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                 self.assertIsNotNone(second)
                 self.assertNotEqual(second, first, f"the object built from the old header under {name!r} was reused")
 
-    def test_a_dependency_list_that_cannot_be_read_never_lets_an_object_be_reused(self) -> None:
-        listings = {
-            "unparsable": "{obj}: a$b.h\n",
-            "empty": "",
-            "names a missing file": "{obj}: {missing}\n",
+    _MARKER_MAIN = '#include <stdio.h>\nint harness_mark(void);\nint main(void) { printf("%d\\n", harness_mark()); return 0; }\n'
+
+    def _marker_run(self, obj: Path, work: Path) -> str:
+        """Link *obj* with a main that prints the harness's marker and run it, as the builds do: the
+        program's output, or what went wrong."""
+        main = work / "main.c"
+        main.write_text(self._MARKER_MAIN, encoding="utf-8")
+        exe = work / "marker.exe"
+        link = subprocess.run([CC or "gcc", str(obj), str(main), "-o", str(exe)], capture_output=True, text=True)
+        if link.returncode != 0:
+            return "LINK FAILED"
+        return subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip()
+
+    def _real_case(
+        self,
+        depfile_edit: Callable[[Path, Path, Path, Path], None] | None = None,
+        record_edit: Callable[[_SharedObjects, tuple[object, ...], Path], None] | None = None,
+        header_changes: bool = True,
+    ) -> tuple[list[str], list[int]]:
+        """One real compile, link and run of a harness whose header is then replaced by other bytes of the
+        same size and modification time: (the programs' outputs, the compiles each object_for made).
+
+        ``depfile_edit(depfile, unit, obj, header)`` rewrites the dependency file after the first compile
+        (what a damaged record looks like); ``record_edit(objects, key, obj)`` damages the kept record."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            result = real_gcc(command)
+            if depfile_edit is not None and len(compiles) == 1 and result.returncode == 0:
+                depfile_edit(Path(command[command.index("-MF") + 1]), Path(command[command.index("-c") + 1]),
+                             Path(command[-1]), header)
+            return result
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            root = Path(tmp)
+            work, include = root / "work", root / "include"
+            work.mkdir()
+            include.mkdir()
+            header = include / "sr_coro.h"
+            header.write_text("#define STARTUP_MARK 1\n", encoding="utf-8")
+            stat = header.stat()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text('#include "sr_coro.h"\nint harness_mark(void) { return STARTUP_MARK; }\n',
+                                              encoding="utf-8")
+            flags = ["-O0", "-I", str(work), "-I", str(include)]
+            objects = _SharedObjects()
+            self.addCleanup(objects.cleanup)
+            outputs: list[str] = []
+            counts: list[int] = []
+            with mock.patch(f"{__name__}._gcc", side_effect=gcc):
+                first = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(first)
+                assert first is not None
+                outputs.append(self._marker_run(first, work))
+                counts.append(len(compiles))
+                if record_edit is not None:
+                    record_edit(objects, next(iter(objects._objects)), first)
+                if header_changes:
+                    header.write_text("#define STARTUP_MARK 2\n", encoding="utf-8")   # the same size
+                    os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))        # and the same time
+                second = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(second)
+                assert second is not None
+                outputs.append(self._marker_run(second, work))
+                counts.append(len(compiles))
+        return outputs, counts
+
+    def test_an_untouched_tree_reuses_its_object_in_a_real_compile_link_and_run(self) -> None:
+        outputs, counts = self._real_case(header_changes=False)
+        self.assertEqual(outputs, ["1", "1"])
+        self.assertEqual(counts, [1, 1], "an untouched tree compiled its harness object again")
+
+    def test_every_way_a_dependency_record_can_be_wrong_compiles_again_in_a_real_run(self) -> None:
+        """Each case damages the record of the real compile in one way (the dependency file it wrote, or
+        the kept record), and the next build, after the header is replaced by the same size and time, must
+        compile again and run the new header: a damaged record never stands in for a good one."""
+        def write(text: str) -> Callable[[Path, Path, Path, Path], None]:
+            def edit(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+                depfile.write_text(text, encoding="utf-8", newline="")
+            return edit
+
+        def rule(*names: str) -> Callable[[Path, Path, Path, Path], None]:
+            """A rule for the real target, naming 'unit', 'header', 'work header' or a literal word, in order."""
+            def edit(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+                known = {"unit": unit, "header": header, "work header": unit.with_name(_WORK_HEADER)}
+                words = [known.get(name, name) for name in names]
+                depfile.write_text(_make_rule(obj, *words), encoding="utf-8", newline="")
+            return edit
+
+        def other_target(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj.with_name("other.o"), unit), encoding="utf-8", newline="")
+
+        def truncated(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            backslash = chr(92)
+            depfile.write_text(f"{_make_escaped(obj.as_posix())}: {_make_escaped(unit.as_posix())} {backslash}\n",
+                               encoding="utf-8", newline="")
+
+        def cut_off(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj, unit).rstrip("\n"), encoding="utf-8", newline="")
+
+        def unknown_syntax(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj, unit).rstrip("\n") + " # the header is not listed\n",
+                               encoding="utf-8", newline="")
+
+        def missing_file(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj, unit, header.with_name("gone.h")), encoding="utf-8", newline="")
+
+        def other_command(objects: _SharedObjects, key: tuple[object, ...], obj: Path) -> None:
+            kept, record = objects._objects[key]
+            assert record is not None
+            objects._objects[key] = (kept, dataclasses.replace(record, command=(*record.command, "-DNK_OTHER")))
+
+        def other_compiler(objects: _SharedObjects, key: tuple[object, ...], obj: Path) -> None:
+            kept, record = objects._objects[key]
+            assert record is not None
+            objects._objects[key] = (kept, dataclasses.replace(record, compiler="another compiler"))
+
+        def replaced_object(objects: _SharedObjects, key: tuple[object, ...], obj: Path) -> None:
+            obj.write_bytes(b"not the object the compile wrote")
+
+        depfile_cases = {
+            "empty": write(""),
+            "target only": rule(),
+            "wrong target": other_target,
+            "source missing from the list": rule("work header"),
+            "extra unknown syntax": unknown_syntax,
+            "truncated mid-line": truncated,
+            "cut off before the newline": cut_off,
+            "a listed file missing": missing_file,
         }
-        for label, listing in listings.items():
-            with self.subTest(listing=label), scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
-                    mock.patch(f"{__name__}._gcc") as gcc:
-                work = Path(tmp)
-                (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
-                (work / self._HARNESS).write_text("int harness;\n", encoding="utf-8")
-
-                def fake_gcc(command: list[str], listing: str = listing, work: Path = work
-                              ) -> subprocess.CompletedProcess[str]:
-                    Path(command[-1]).write_bytes(b"object")
-                    Path(command[command.index("-MF") + 1]).write_text(
-                        listing.format(obj=command[-1], missing=(work / "gone.h").as_posix()), encoding="utf-8")
-                    return subprocess.CompletedProcess(command, 0, "", "")
-
-                gcc.side_effect = fake_gcc
-                flags = ["-O0", "-I", str(work)]
-                for _build in range(2):
-                    self.assertIsNotNone(self.objects.object_for(work / self._HARNESS, flags, work))
-                self.assertEqual(gcc.call_count, 2, "an object whose dependency list is unreliable was reused")
+        for label, edit in depfile_cases.items():
+            with self.subTest(record=label):
+                outputs, counts = self._real_case(depfile_edit=edit)
+                self.assertEqual(outputs, ["1", "2"], f"{label}: the stale harness ran")
+                self.assertEqual(counts, [1, 2], f"{label}: the object was reused")
+        # A good record, a header that changed: its digest no longer matches.
+        outputs, counts = self._real_case()
+        self.assertEqual((outputs, counts), (["1", "2"], [1, 2]), "digest mismatch")
+        # A good record that no longer describes what is on disk or how it was made.
+        for label, record_edit in {"another command line": other_command, "another compiler": other_compiler,
+                                   "object replaced after the record": replaced_object}.items():
+            with self.subTest(record=label):
+                outputs, counts = self._real_case(record_edit=record_edit, header_changes=False)
+                self.assertEqual(outputs, ["1", "1"], f"{label}: the wrong object ran")
+                self.assertEqual(counts, [1, 2], f"{label}: the object was reused")
 
     def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
-        def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
-            Path(command[-1]).write_bytes(b"object")
-            # What gcc -MD -MF writes: the rule for the object, here naming nothing else it read.
-            Path(command[command.index("-MF") + 1]).write_text(f"{Path(command[-1]).name}:\n", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, "", "")
+        fake_gcc = _fake_compile
 
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
                 mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
