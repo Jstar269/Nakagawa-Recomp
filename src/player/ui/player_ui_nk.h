@@ -45,7 +45,8 @@ typedef enum {
     PLAYER_UI_ROUTE_STEAM = 9,     /* a title's Add to Steam (#2152) */
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
     PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
-    PLAYER_UI_ROUTE_CHEATS = 12    /* a title's cheats: each one on or off (#2639) */
+    PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
+    PLAYER_UI_ROUTE_ANDROID = 13   /* a title's Build for Android (#3956, Experimental) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -169,7 +170,10 @@ typedef enum {
                                              which opens Settings > PSP fonts and looks for a PSP */
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
-    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE  /* the start card's Cancel while the saves move (#2744) */
+    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
+    PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
+    PLAYER_UI_ACTION_ANDROID            /* a Build for Android dialog control; .primary carries
+                                           the op (PlayerUiAndroidOp) */
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -205,6 +209,17 @@ typedef enum {
     PLAYER_UI_STEAM_ADD,                 /* Add to Steam: write the shortcut */
     PLAYER_UI_STEAM_ACCOUNT_BASE = 0x100 /* + the account's row: choose that account */
 } PlayerUiSteamOp;
+
+/* What a Build for Android dialog control asks for (PLAYER_UI_ACTION_ANDROID, #3956). Back
+   is PLAYER_UI_ACTION_BACK. */
+typedef enum {
+    PLAYER_UI_ANDROID_OP_NONE = 0,
+    PLAYER_UI_ANDROID_OP_CHOOSE_APK,     /* the host's file picker for the Nakagawa APK */
+    PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
+    PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
+    PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+} PlayerUiAndroidOp;
 
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
 typedef enum {
@@ -409,6 +424,9 @@ typedef struct {
     bool saves_move_cancelling;
     unsigned long saves_move_done;
     unsigned long saves_move_total;
+    /* BUILD FOR ANDROID (EXPERIMENTAL) is offered (#3956): one of the user's own games, on
+       a PC. Last, so positional fixture lists stay valid. */
+    bool can_build_for_android;
 } PlayerUiTitle;
 
 typedef struct {
@@ -613,6 +631,9 @@ typedef struct {
     /* Blocked: the files the disc needs (#308). With files, the card offers
        Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* Not every PSP font is the user's own: a card that offers Add to library has one
+       line pointing to Settings, PSP fonts (#4031). */
+    bool fonts_hint;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -1030,6 +1051,9 @@ typedef struct {
     double display_refresh_hz;
     float logical_width;
     float logical_height;
+    /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
+       and offers Get fonts from my PSP only on a PC (#4031). */
+    NkHostKind host;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.
@@ -1362,6 +1386,13 @@ enum {
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
+    PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
+    PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
+    PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
+    PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
+    PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
+    PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
+    PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -1743,6 +1774,42 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model);
 
+/* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
+   Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
+   Stop build; once built, the export's folder, how to get it onto the phone and Open
+   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   screen saying how to install it, with Check again and Back. */
+typedef enum {
+    PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
+    PLAYER_UI_ANDROID_BUILDING,
+    PLAYER_UI_ANDROID_READY,
+    PLAYER_UI_ANDROID_FAILED,
+    PLAYER_UI_ANDROID_NDK_MISSING
+} PlayerUiAndroidStage;
+
+typedef struct {
+    const char *title;          /* the game */
+    size_t title_index;
+    PlayerUiAndroidStage stage;
+    const char *apk_name;       /* the chosen APK's file name, or NULL for none */
+    const char *progress;       /* BUILDING: what the build is doing now */
+    unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
+    unsigned parts_total;
+    const char *folder;         /* READY: the export's folder */
+    const char *problem;        /* FAILED: what the build said */
+    const char *log_path;       /* FAILED: the build's log, or NULL */
+    const char *blocked;        /* why Build can't start now, or NULL */
+    float logical_width;
+    float logical_height;
+    /* Another image with this disc ID was built into the same folder: Build replaces it. */
+    bool replaces_other_image;
+} PlayerUiAndroidModel;
+
+PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *model);
+/* The control a stage the dialog has just reached leads to: Open folder once built, Check
+   again on the NDK screen, Back while it builds (never Stop build), Build otherwise. */
+NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage);
+
 /* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
    with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A
    cheat that cannot run says so in its state and gives the reason under its name, by the
@@ -1991,6 +2058,8 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 /* Test only: the game whose picture is behind the library (the art rest), -1 for
    none; *shown tells it fading in or whole from fading out. */
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
+/* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
+size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif
@@ -2019,8 +2088,16 @@ bool player_ui_nk_music_decoding(const PlayerUiNk *player);
 const char *player_ui_nk_music_state_name(const PlayerUiNk *player);
 /* The open game page's clip state (player_ui_snd0_state_name), for reports. */
 const char *player_ui_nk_snd0_state_name(const PlayerUiNk *player);
-/* Draws one launcher frame. False when it could not be drawn; *out_action still
-   holds an action the frame committed, which the caller applies either way. */
+/* The next frame is presented whatever it shows (player_launcher_present_due): an event
+   reached the loop, or a pass drew nothing. NULL player is a no-op. */
+void player_ui_nk_request_present(PlayerUiNk *player);
+/* Whether the last frame player_ui_nk_render finished was presented; false when it showed
+   the same as the frame already in the window and was not drawn again. */
+bool player_ui_nk_last_presented(const PlayerUiNk *player);
+/* Lays out one launcher frame and presents it when something changed
+   (player_launcher_present_due); an unchanged frame is laid out, not drawn, and still
+   counts as drawn. False when it could not be drawn; *out_action still holds an action the
+   frame committed, which the caller applies either way. */
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          struct SDL_Renderer *renderer,
                          struct SDL_Window *window,

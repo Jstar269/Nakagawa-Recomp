@@ -2594,9 +2594,11 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             sr_ms0_classify(path, NULL) == SR_MS0_OWNED)
             fp = ms0_fopen_guest_utf8(path, L"w+b", MS0_OPEN_BY_MODE, &open_status);
         exclusive_found = !fp && exclusive && open_status == SR_CD_ALREADY_EXISTS;
+#ifndef SR_CD_BACKEND_3DS
         if (!fp && !writing && !creating && !read_only_create &&
             open_status == SR_CD_NOT_FOUND && hp && ms0_try_legacy_flat_import(path, hp))
             fp = ms0_fopen_guest_utf8(path, mode, existence, &open_status);
+#endif
 #endif
         /* io-edge-ms-rdonly-creat-excl measured a missing name in an existing directory only; a
          * missing parent directory is not that cell and keeps the named boundary. */

@@ -158,6 +158,37 @@ class BootGateTests(unittest.TestCase):
         self.assertFalse(events_only["ok"])
         self.assertEqual(events_only["disqualifyingReasons"], ["ace-mode-run"])
 
+    def test_direct_timing_package_run_is_never_boot_evidence(self) -> None:
+        # A runtime started with SR_EXPERIMENTAL_60HZ=1 runs a timing package's rewritten game
+        # logic with no Ace line (#3946). The generated startup says so in the producer's
+        # timing_package record (src/core/nk_shared_helpers.c) and in the runtime's
+        # timing_active event (src/rt/hle_route.c); either one refuses a clean boot.
+        clean_tail = [event("first_frame", source="cpu", nonzero_pixels=9)]
+
+        def observed(mode: str, declaration: str) -> str:
+            digest = "-" if declaration == "-" else "c" * 64
+            return (f"BOOT_EVENT phase=timing_package mode={mode} disc_id=TEST30340 disc_version=1.00 "
+                    f"executable_sha256={'a' * 64} declaration_id={declaration} "
+                    f"declaration_sha256={digest} symbol_map_sha256={digest}\n")
+
+        timing = self.parse([observed("timing", "synth.timing.60hz")] + self.ordered_prefix() + clean_tail)
+        self.assertFalse(timing["ok"])
+        self.assertTrue(timing["timingPackage"])
+        self.assertFalse(timing["aceMode"])
+        self.assertEqual(timing["disqualifyingReasons"], ["timing-package-run"])
+        active = self.parse(self.ordered_prefix()[:2] + [event("timing_active", package="synth.timing.60hz")]
+                            + self.ordered_prefix()[2:] + clean_tail)
+        self.assertFalse(active["ok"])
+        self.assertTrue(active["timingPackage"])
+        self.assertEqual(active["disqualifyingReasons"], ["timing-package-run"])
+        # Stock controls: a timing build launched with the switch off, and a build with no
+        # declaration, both observe mode=stock and stay eligible, as does a log with neither.
+        for stock in ([observed("stock", "synth.timing.60hz")], [observed("stock", "-")], []):
+            with self.subTest(stock=stock):
+                result = self.parse(stock + self.ordered_prefix() + clean_tail)
+                self.assertTrue(result["ok"], result["disqualifyingReasons"])
+                self.assertFalse(result["timingPackage"])
+
     def test_present_upscale_run_is_never_boot_evidence(self) -> None:
         # SR_PRESENT_UPSCALE=fsr1 (#1273) enhances the window; src/rt/gui.c stamps the run with
         # an ACE_MODE line and a phase=present_upscale boot event, so a clean boot still fails.

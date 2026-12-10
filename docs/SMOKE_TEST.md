@@ -51,7 +51,7 @@ moves or deletes it.
 ### Step 4: Settings persist across a restart
 
 1. Open Settings: click the **SETTINGS** tab, or press `S`.
-2. Change a setting, for example **Resolution**, **Frame pacing**, or **Reduce motion** under **Accessibility**.
+2. Change a setting, for example **Resolution**, **Frame pacing**, or **Motion** under **Settings > Accessibility**.
 3. Leave Settings with **DONE**.
 4. Quit the player (press `Esc` in the library, or close the window).
 5. Start the player again, the same executable as in Step 2 (`build/nakagawa_player.exe` or `bin/nakagawa_player.exe`), and reopen Settings.
@@ -60,10 +60,10 @@ moves or deletes it.
 
 ### Step 5: Controller settings open
 
-1. In Settings, click **CONTROLLER SETTINGS**.
-2. Look over the controller screen.
+1. In Settings, open **Controls**.
+2. Look over the Controls screen.
 
-**Expected result:** Pass if the Controller Settings screen opens and shows whether a controller is connected, the mapping for all 14 PSP buttons, the analog stick dead zone and trigger threshold with **CALIBRATE STICK**, and the live input view.
+**Expected result:** Pass if the Controls screen opens and shows whether a controller is connected, the mapping for all 14 PSP buttons, the analog stick dead zone and trigger threshold with **CALIBRATE STICK**, and the live input view.
 
 ### Step 6: Add a disc image (synthetic or showcase image)
 

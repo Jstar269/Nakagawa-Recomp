@@ -1245,6 +1245,68 @@ class ProvenanceRefreshTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("TRUSTED_INPUT_CANDIDATE_CONTROLLED", result.stderr)
 
+    def test_a_symlink_blob_stops_the_refresh_as_the_hosted_reader_does(self) -> None:
+        """Failing-before (#3658): the refresh tree reader checked only the object kind, so a
+        mode-120000 blob (a symlink, whose content is its target) was read as a file, while
+        provenance_attest_verify refuses the same tree.  Both now require 100644 or 100755."""
+        import provenance_attest_verify as verifier
+
+        fixture = _RefreshFixture(self)
+
+        def git_input(text: str, *argv: str) -> str:
+            # Bytes on stdin: text mode would turn each \n into \r\n on Windows, and
+            # mktree would keep the \r in every path name.
+            out = run_git(argv, cwd=fixture.repo, input=text.encode("utf-8"), check=True,
+                          capture_output=True).stdout
+            return cast(bytes, out).decode("utf-8").strip()
+
+        target = git_input("guide-target.md", "hash-object", "-w", "--stdin")
+        docs = fixture._git("ls-tree", f"{fixture.baseline}:docs").splitlines()
+        self.assertEqual(len(docs), 1, docs)
+        self.assertTrue(docs[0].startswith("100644 blob ") and docs[0].endswith("\tguide.md"), docs)
+        docs_tree = git_input(f"120000 blob {target}\tguide.md\n", "mktree")
+        root = [
+            f"040000 tree {docs_tree}\tdocs" if line.endswith("\tdocs") else line
+            for line in fixture._git("ls-tree", fixture.baseline).splitlines()
+        ]
+        tree = git_input("\n".join(root) + "\n", "mktree")
+        self.assertIn(f"120000 blob {target}\tdocs/guide.md",
+                      fixture._git("ls-tree", "-r", tree).splitlines())
+
+        # The hosted reader already refuses this tree.
+        with self.assertRaises(verifier.VerifyError) as hosted:
+            verifier.read_tree(fixture.repo, tree)
+        self.assertEqual(hosted.exception.code, "TREE_INVALID")
+
+        ledger_out = fixture.tmp / "out" / "ledger.json"
+        export_out = fixture.tmp / "out" / "export.json"
+        result = subprocess.run(
+            [
+                sys.executable, str(REFRESH_TOOL), "refresh-reviewed",
+                "--trusted-ledger", str(fixture.trusted_ledger),
+                "--candidate-tree", str(fixture.repo), "--trusted-tree", tree,
+                "--trusted-policy", str(fixture.trusted_policy),
+                "--trusted-manifest", str(fixture.trusted_manifest),
+                "--output", str(ledger_out), "--export-output", str(export_out),
+                "--paths", "src/rt/existing.c",
+            ],
+            cwd=fixture.repo, env=isolated_git_env(root=fixture.repo),
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("TRUSTED_TREE_INVALID", result.stderr)
+        self.assertIn("regular file", result.stderr)
+        self.assertFalse(ledger_out.exists())
+        self.assertFalse(export_out.exists())
+
+        # Control: the fixture's own regular-file trees still pass this reader.
+        self.assertIn("docs/guide.md", provenance_ledger._tree_blobs(
+            fixture.repo, fixture._git("rev-parse", f"{fixture.baseline}^{{tree}}")))
+        executable = git_input("#!/bin/sh\n", "hash-object", "-w", "--stdin")
+        regular = fixture._git("ls-tree", fixture.baseline).splitlines()
+        mixed = git_input("\n".join([*regular, f"100755 blob {executable}\trun.sh"]) + "\n", "mktree")
+        self.assertIn("run.sh", provenance_ledger._tree_blobs(fixture.repo, mixed))
+
     def test_candidate_tree_cannot_be_used_as_trusted_tree(self) -> None:
         fixture = _RefreshFixture(self)
         result = fixture.refresh("src/rt/existing.c", trusted_tree=str(fixture.repo))
@@ -3520,9 +3582,61 @@ class GeneratedControlWriteTests(unittest.TestCase):
                 trusted_policy=fixture.trusted_policy,
                 trusted_manifest=fixture.trusted_manifest,
             )
-        self.assertEqual(ctx.exception.code, "REFRESH_OUTPUT_INVALID")
+        # Since #3658 the tree reader refuses the symlink blob itself, before any output is planned;
+        # the output guard behind it (REFRESH_OUTPUT_INVALID) keeps its direct test above and the two
+        # end-to-end tests below.
+        self.assertEqual(ctx.exception.code, "TRUSTED_TREE_INVALID")
         self.assertEqual(victim.read_bytes(), victim_bytes,
                          "the aliased-to file must not receive the generated export")
+
+    def _refresh_through_a_worktree_alias(self, control: str, target: Path) -> None:
+        """End to end, with a tree the reader accepts: *control* is a regular blob in Git, but the
+        candidate's working file is a symlink to ``docs/guide.md`` that status does not report.
+        The output guard in refresh_reviewed must still refuse to write through it (#3658 review)."""
+        fixture = _RefreshFixture(self)
+        self._require_symlinks(fixture.repo)
+        victim = fixture.repo / "docs" / "guide.md"
+        victim_bytes = victim.read_bytes()
+        run_git(["update-index", "--assume-unchanged", control],
+                cwd=fixture.repo, check=True, capture_output=True)
+        alias = fixture.repo / control
+        alias.unlink()
+        try:
+            alias.symlink_to(target)
+        except (OSError, NotImplementedError) as error:  # pragma: no cover - host dependent
+            self.skipTest(f"host cannot create symlinks: {error}")
+        self.assertEqual(alias.resolve(), victim.resolve())
+        status = run_git(["status", "--porcelain"], cwd=fixture.repo,
+                         check=True, capture_output=True, text=True).stdout
+        self.assertEqual(status, "", "the alias must be invisible to status for this test")
+        self.assertTrue(fixture._git("ls-tree", "HEAD", control).startswith("100644 blob "),
+                        "the candidate tree must still hold a regular file for this test")
+
+        with self.assertRaises(provenance_ledger.RefreshError) as ctx:
+            provenance_ledger.refresh_reviewed(
+                trusted_ledger=fixture.trusted_ledger,
+                candidate_tree=str(fixture.repo),
+                trusted_tree=fixture.baseline,
+                paths=["docs/guide.md"],
+                trusted_policy=fixture.trusted_policy,
+                trusted_manifest=fixture.trusted_manifest,
+            )
+        self.assertEqual(ctx.exception.code, "REFRESH_OUTPUT_INVALID")
+        self.assertIn(f"candidate control path {control} is a symlink", str(ctx.exception))
+        self.assertEqual(victim.read_bytes(), victim_bytes,
+                         "the aliased-to file must not receive a generated control")
+        self.assertTrue(alias.is_symlink())
+
+    def test_an_aliased_export_in_the_worktree_cannot_redirect_a_refresh(self) -> None:
+        """The output guard for ``PUBLIC_EXPORT.json``: without it the refresh returns normally and
+        ``docs/guide.md`` holds the generated export."""
+        self._refresh_through_a_worktree_alias("PUBLIC_EXPORT.json", Path("docs") / "guide.md")
+
+    def test_an_aliased_ledger_in_the_worktree_cannot_redirect_a_refresh(self) -> None:
+        """The same for ``assets/public_provenance_ledger.json``, the refresh's other output, whose
+        guard is a separate call."""
+        self._refresh_through_a_worktree_alias(
+            "assets/public_provenance_ledger.json", Path("..") / "docs" / "guide.md")
 
     # -- staging residue ---------------------------------------------------
     def test_failed_staging_write_leaves_no_partial_temporary(self) -> None:

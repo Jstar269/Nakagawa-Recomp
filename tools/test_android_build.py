@@ -23,7 +23,9 @@ named by its environment variables.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -393,9 +395,10 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
 
     def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
-        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK
-        carries their licence texts from the same pinned checkout it builds them from, beside the
-        project UI fonts and their own OFL texts."""
+        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), and plutosvg and
+        plutovg (MIT, SDLTTF_PLUTOSVG is on by default with the vendored libraries); the APK carries
+        their licence texts from the same pinned checkout it builds them from, beside the project UI
+        fonts and their own OFL texts."""
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
         self.assertIsNotNone(stage)
@@ -407,10 +410,16 @@ class AndroidAppContractTests(unittest.TestCase):
         for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
                              ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
                              ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
-                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING")):
+                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING"),
+                             ("SDL_ttf/external/plutosvg/LICENSE", "plutosvg-LICENSE"),
+                             ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE")):
             self.assertIn(f'from(File(depsDir, "{source}"))', body)
             self.assertIn(f'rename {{ "{name}" }}', body)
-        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 4)
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 6)
+        # Every submodule deps.cmake pins is one the APK names the licence of.
+        deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+        for path in re.findall(r'"(external/[a-z]+)=[0-9a-f]{40}"', deps):
+            self.assertIn(f'from(File(depsDir, "SDL_ttf/{path}/', body, path)
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -541,6 +550,32 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
 
+    def test_the_surface_takes_the_keys_back_with_the_window_focus(self) -> None:
+        """#4030: a touch on a handheld's second screen moves the system focus there, and once it
+        came back the game's buttons stayed dead until the pause menu was opened. Keys reach SDL
+        only through the focused view's key listener, and SDL requests the focus for its surface
+        when it creates it, on a resume and when it hides its text field, never on a window focus
+        change, and from Android 7 on a focus loss without a stop brings no resume. Both
+        activities use NakagawaHost's surface (test_no_accelerometer_request_on_a_device_without_one),
+        which takes the focus when its window gets the window focus back and no view holds it, and
+        leaves it with a view that does (SDL's text field while the on-screen keyboard is open)."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        surface = host[host.index("    static final class Surface extends SDLSurface {"):]
+        surface = surface[:surface.index("\n    }\n")]
+        method = re.search(r"@Override\s+public void onWindowFocusChanged\(boolean hasWindowFocus\) \{(.*?)\n        \}",
+                           surface, re.S)
+        self.assertIsNotNone(method, "NakagawaHost.Surface does not take the focus back with the window's")
+        assert method is not None
+        body = re.sub(r"//[^\n]*", "", method.group(1))
+        self.assertIn("super.onWindowFocusChanged(hasWindowFocus);", body)
+        take = re.search(r"if \(hasWindowFocus && getRootView\(\)\.findFocus\(\) == null\) \{(.*?)\}", body, re.S)
+        self.assertIsNotNone(take, "the surface must take the focus only on a regain with no view holding it")
+        assert take is not None
+        self.assertIn("requestFocus();", take.group(1))
+        self.assertEqual(body.count("requestFocus()"), 1, "the focus is requested only inside that test")
+        self.assertLess(body.index("super.onWindowFocusChanged(hasWindowFocus);"), body.index("requestFocus();"))
+
     def test_back_reaches_sdl_on_android_16_and_newer(self) -> None:
         """On Android 16 and newer an app that targets API 36+ gets no KEYCODE_BACK and no
         onBackPressed. With no back callback registered, the system finished the activity
@@ -589,13 +624,17 @@ class AndroidAppContractTests(unittest.TestCase):
         source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
         disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
         font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("content_import_start(app, selected_path, false);", disc_route)
-        self.assertIn("content_import_start(app, path, true);", font_route)
+        self.assertIn("content_import_start(app, selected_path, NULL);", disc_route)
+        # A font pick hands the worker every picked document (#4031).
+        self.assertIn("content_import_start(app, NULL, pick);", font_route)
         starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
         worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
         self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
+        document = source.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
         self.assertIn("player_host_import_content_uri(", worker)
-        self.assertEqual(source.count("player_host_import_content_uri("), 1)
+        self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
+        self.assertIn("player_host_import_content_uri(", document)
+        self.assertEqual(source.count("player_host_import_content_uri("), 2)
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
@@ -610,7 +649,19 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
         self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
-        self.assertIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # The font picker's whole list is queued, not its first path alone (#4031).
+        self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
+        self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # A document imported after its check is held to what the check found: the second
+        # copy may carry other bytes or another name.
+        consume = main.split("static bool content_import_font(", 1)[1].split("\n}", 1)[0]
+        self.assertIn(
+            "    if (job->font_checked) {\n"
+            "        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,",
+            consume,
+        )
+        document = main.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("    job->font_checked = checked;\n", document)
 
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'
@@ -1225,6 +1276,133 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         self.assertEqual(application.get(f"{ANDROID_NS}allowBackup"), "false")
 
 
+class AndroidReleaseSigningTests(unittest.TestCase):
+    """The release APK (#4004): unsigned unless the builder names a keystore from outside the
+    repository, with the passwords only in the environment, and never with a local-only bundle.
+
+    Gradle runs the decision's own cases (the run { } block after releaseSigningFrom) on every build,
+    hosted CI's Android build included; these checks keep that function, its wiring and the guides in
+    step, and keep every signing setting out of the repository and CI."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    SETTINGS = {"nk.signing.storeFile", "nk.signing.keyAlias", "NK_ANDROID_SIGNING_STORE_FILE",
+                "NK_ANDROID_SIGNING_KEY_ALIAS", "NK_ANDROID_SIGNING_STORE_PASSWORD", "NK_ANDROID_SIGNING_KEY_PASSWORD"}
+
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _function(self) -> str:
+        match = re.search(r"(?ms)^fun releaseSigningFrom\(.*?^\}$", self._gradle())
+        self.assertIsNotNone(match, "build.gradle.kts has no releaseSigningFrom")
+        assert match is not None
+        return match.group(0)
+
+    def test_the_release_apk_is_signed_only_by_the_settings(self) -> None:
+        gradle = self._gradle()
+        # One signing configuration, made only when the settings name one, and the release build
+        # type's only signing comes from it: no settings, no signingConfig, an unsigned APK.
+        self.assertEqual(re.findall(r"\bsigningConfig\s*=.*", gradle),
+                         ['signingConfig = releaseSigning?.let { signingConfigs.getByName("nkRelease") }'])
+        self.assertEqual(gradle.count("create(\"nkRelease\")"), 1)
+        self.assertRegex(gradle, r"(?s)signingConfigs \{\s*releaseSigning\?\.let \{ signing ->\s*create\(\"nkRelease\"\) \{")
+        for field in ("storeFile", "storePassword", "keyAlias", "keyPassword"):
+            self.assertEqual(re.findall(rf"(?m)^\s*{field} = (.*)$", gradle), [f"signing.{field}"], field)
+        # No build type but release is touched: debug keeps the throwaway debug key.
+        self.assertNotRegex(gradle, r'getByName\("debug"\)')
+        self.assertRegex(gradle, r"(?m)^val releaseSigning: ReleaseSigning\? = releaseSigningFrom\(\n"
+                                 r"\s*\{ name -> findProperty\(name\) as String\? \},\n"
+                                 r"\s*\{ name -> System\.getenv\(name\) \},\n\s*repoRoot,")
+
+    def test_passwords_are_read_only_from_the_environment(self) -> None:
+        function = self._function()
+        self.assertIn('setting(null, "NK_ANDROID_SIGNING_STORE_PASSWORD")', function)
+        self.assertIn('setting(null, "NK_ANDROID_SIGNING_KEY_PASSWORD")', function)
+        self.assertIn('setting("nk.signing.storeFile", "NK_ANDROID_SIGNING_STORE_FILE")', function)
+        self.assertIn('setting("nk.signing.keyAlias", "NK_ANDROID_SIGNING_KEY_ALIAS")', function)
+        # The four values are taken in the order the map names them: a destructuring in another
+        # order hands the alias to the store password (Gradle's own check caught that once).
+        order = [function.index(f'"{name}" to setting(') for name in (
+            "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE", "nk.signing.keyAlias or NK_ANDROID_SIGNING_KEY_ALIAS",
+            "NK_ANDROID_SIGNING_STORE_PASSWORD", "NK_ANDROID_SIGNING_KEY_PASSWORD")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("val (store, alias, storePassword, keyPassword) = named.values.map { it!! }", function)
+        # A password given as a property is refused, not ignored, so it is never silently on a
+        # command line or in a properties file.
+        self.assertRegex(function, r'for \(name in listOf\("nk\.signing\.storePassword", "nk\.signing\.keyPassword"\)\) \{\s*'
+                                   r"require\(propertyOf\(name\) == null\)")
+        # The record never prints a password or the alias.
+        record = re.search(r"(?s)data class ReleaseSigning\(.*?\n\}", self._gradle())
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertIn('override fun toString(): String = "ReleaseSigning(storeFile=$storeFile, keyAlias=<set>, passwords=<set>)"',
+                      record.group(0))
+
+    def test_the_keystore_stays_outside_the_checkout_and_local_bundles_are_never_signed(self) -> None:
+        function = self._function()
+        self.assertIn("require(storeFile.isAbsolute)", function)
+        self.assertIn("require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath()))", function)
+        self.assertIn("require(isFile(storeFile))", function)
+        # No refusal prints a value it was given, the keystore's path included (review of #4213):
+        # every message names settings only, so none interpolates a setting's value.
+        messages = re.findall(r"(?s)require\(.*?\) \{(.*?)\n?\s*\}\n", function)
+        self.assertEqual(len(messages), 6, messages)
+        for message in messages:
+            for value in ("store", "storeFile", "alias", "storePassword", "keyPassword", "checkout", "named", "it"):
+                self.assertNotRegex(message, r"\$\{?" + value + r"\b", message)
+        self.assertIn("require(localBundles.isEmpty())", function)
+        self.assertIn("require(missing.isEmpty())", function)
+        call = re.search(r"(?s)\nval releaseSigning: ReleaseSigning\? = releaseSigningFrom\((.*?)\n\) \{ it\.isFile \}", self._gradle())
+        self.assertIsNotNone(call)
+        assert call is not None
+        self.assertIn('"nk.demos".takeIf { findProperty("nk.demos") != null }', call.group(1))
+        self.assertIn('"nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() }', call.group(1))
+
+    def test_gradle_checks_every_refusal_on_every_build(self) -> None:
+        gradle = self._gradle()
+        block = re.search(r"(?s)\n// Checked on every build, as the version scheme is\..*?\nrun \{\n(.*?)\n\}\n", gradle)
+        self.assertIsNotNone(block, "the release signing self-check is gone")
+        assert block is not None
+        checks = block.group(1)
+        # Off by default, on with all four, from the environment alone.
+        self.assertIn("check(signing(emptyMap()).getOrThrow() == null)", checks)
+        self.assertIn("check(signing(all).getOrThrow() == ReleaseSigning(", checks)
+        self.assertIn("check(signing(environmentOnly).getOrNull()?.keyAlias == \"check-alias\")", checks)
+        # Each refusal: one setting missing in turn, a password as a property, a keystore inside the
+        # checkout, a relative path, a missing file and a local bundle; none repeats a secret.
+        for case in ("all.keys.map { name -> all - name }",
+                     'all + ("nk.signing.storePassword" to "check-store-secret")',
+                     'all + ("nk.signing.keyPassword" to "check-key-secret")',
+                     'all + ("nk.signing.storeFile" to File(repoRoot, "android/nk-release-check.keystore").path)',
+                     'all + ("nk.signing.storeFile" to "nk-release-check.keystore")',
+                     "signing(all, isFile = false)",
+                     'signing(all, bundles = listOf("nk.demos"))',
+                     "check((settings.values + repoRoot.path).none { message.contains(it) })"):
+            self.assertIn(case, checks)
+
+    def test_the_guides_name_the_settings_gradle_reads(self) -> None:
+        gradle_names = set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", self._gradle()))
+        refused = {"nk.signing.storePassword", "nk.signing.keyPassword"}
+        self.assertEqual(gradle_names - refused, self.SETTINGS)
+        for page in ("ANDROID_DEVELOPMENT.md", "RELEASE_SIGNING.md"):
+            text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+            named = set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", text))
+            with self.subTest(page=page):
+                self.assertLessEqual(named, gradle_names, "the guide names a setting Gradle does not read")
+            self.assertIn("app-release-unsigned.apk", text, page)
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", guide)) - refused,
+                         self.SETTINGS)
+        self.assertIn("gradle -p android assembleRelease -Pnk.abis=arm64-v8a", guide)
+
+    def test_no_workflow_holds_a_signing_setting(self) -> None:
+        """The APK signing key is the owner's and stays off CI (#4004): no workflow names a signing
+        setting, a keystore or apksigner's sign command."""
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow.name):
+                self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
+
+
 # The device scratch folder, kept out of literals: the publication audit reads a literal
 # temporary-folder path as a local path.
 SCRATCH = runner.DEVICE_SCRATCH_ROOT
@@ -1566,6 +1744,46 @@ class AndroidPackageTargetTests(unittest.TestCase):
         source = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
         self.assertIn('planner.extend(("--target", package_target))', source)
 
+    def test_the_command_line_parses_the_target_and_its_default(self) -> None:
+        """The argument layer accepts exactly host and android, and leaves the target unset
+        without the flag, so the planner's default (android on Android) still applies."""
+        import nk_cli  # noqa: PLC0415
+
+        seen: list[Any] = []
+
+        def record(args: Any) -> int:
+            seen.append(args)
+            return 0
+
+        with mock.patch.object(nk_cli, "cmd_build_package", side_effect=record):
+            for argument, expected in (([], None), (["--target", "android"], "android"),
+                                       (["--target", "host"], "host")):
+                with self.subTest(target=expected), \
+                        mock.patch.object(sys, "argv",
+                                          ["nk_cli.py", "build-package", "ULUS99998", *argument]):
+                    self.assertEqual(nk_cli.main(), 0)
+                self.assertEqual(seen[-1].target, expected)
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "argv", ["nk_cli.py", "build-package", "ULUS99998",
+                                                  "--target", "ios"]), \
+                    contextlib.redirect_stderr(stderr), \
+                    self.assertRaises(SystemExit) as caught:
+                nk_cli.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--target", stderr.getvalue())
+
+    def test_the_apk_sdl3_member_is_the_apps_arm64_abi(self) -> None:
+        """The package links the APK's libSDL3.so, so the member names the ABI the app
+        Gradle build ships (android/app/build.gradle.kts, `nk.abis`: arm64-v8a first)."""
+        import nk_cli  # noqa: PLC0415
+
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        line = next(text for text in gradle.splitlines()
+                    if "nk.abis" in text and "?:" in text)
+        abis = re.findall(r'"([^"]+)"', line)[-1].split(",")
+        self.assertEqual(abis[0], "arm64-v8a")
+        self.assertEqual(nk_cli.ANDROID_APK_SDL3_MEMBER, f"lib/{abis[0]}/libSDL3.so")
+
 
 def _elf_header(machine: int, elf_type: int = 3, elf_class: int = 2) -> bytes:
     """A bare 64-byte ELF header, for the cases the header alone refuses."""
@@ -1637,6 +1855,35 @@ class AndroidPackageExportTests(unittest.TestCase):
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
         self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
+
+    def test_the_player_knows_every_refusal_and_names_the_pinned_ndk(self) -> None:
+        # The player's Build for Android dialog reads the code a refusal starts with: its
+        # table is exactly the ANDROID_* codes nk_cli.py refuses an export with, and its NDK
+        # screen names the version discovery accepts.
+        cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
+        refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
+        refusals.discard("ANDROID_EXPORT_ENV")
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        self.assertEqual(set(re.findall(r'"(ANDROID_[A-Z0-9_]+)"', table.group(1))), refusals)
+        text = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        for name in ("NK_UI_EN_REMOVE_ANDROID_NDK_NOTE", "NK_UI_EN_REMOVE_ANDROID_NDK_STEPS"):
+            line = re.search(rf"#define {name} (.*)", text)
+            self.assertIsNotNone(line, name)
+            assert line is not None
+            self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
+        # The result card sends the export to the folder the app's launcher imports from.
+        launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                    "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn('getExternalFilesDir("package-import")', launcher)
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
+        assert steps is not None
+        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
@@ -1965,6 +2212,139 @@ class AndroidPackageExportTests(unittest.TestCase):
                 self.assertEqual(os.environ[name], "during")
             self.assertEqual(os.environ[name], "before")
             self.assertNotIn(name + "_NEW", os.environ)
+
+    def _command_args(self, **overrides: Any) -> mock.Mock:
+        """A build-package command line, as argparse hands it to cmd_build_package."""
+        args = mock.Mock(
+            disc_id="ULUS99998", user_data_root=self.user, target="android",
+            enhancement_package=None, experimental_60hz=False, code_hook_package=None,
+            ace_cull=False, build_speed=None, progress_json=None, log_file=None,
+            register_local_compatibility_record=False, android_ndk=None, android_apk=None,
+            aot_stage_dir=None)
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_an_export_refuses_the_variants_through_the_command(self) -> None:
+        """The command itself refuses an enhanced or Ace export with ANDROID_EXPORT_STOCK_ONLY,
+        and only a build for Android on another host is held to that rule."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        with mock.patch.object(plan.sys, "platform", "linux"):
+            for name, value in (("enhancement_package", Path("package.json")),
+                                ("experimental_60hz", True),
+                                ("code_hook_package", Path("hook.json")),
+                                ("ace_cull", True)):
+                with self.subTest(option=name):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        status = self.nk_cli.cmd_build_package(self._command_args(**{name: value}))
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                status = self.nk_cli.cmd_build_package(
+                    self._command_args(target="host", ace_cull=True))
+        # The PC's own route keeps its variants: no Android refusal or requirement reaches it.
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+        self.assertNotIn("ANDROID_APK_REQUIRED", stderr.getvalue())
+
+    def test_an_export_package_is_recognized_only_in_the_app_inbox_layout(self) -> None:
+        """Only exports/android/<disc>/packages/<disc> is an export package: that check names
+        where the title-input-identities/ copy and the swap backups go."""
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998")
+        self.assertTrue(self.nk_cli._is_android_export_package(export / "packages" / "ULUS99998"))
+        for other in (export / "packages" / "ULUS99997",
+                      self.user / "data" / "android" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "exports" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "exports" / "ios" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "packages" / "ULUS99998",
+                      export / "packages"):
+            with self.subTest(path=other.relative_to(self.user).as_posix()):
+                self.assertFalse(self.nk_cli._is_android_export_package(other))
+
+    def test_a_configured_toolchain_and_sdl3_are_used_as_given(self) -> None:
+        """The developer route: CC, ANDROID_SDL3_INCLUDE and ANDROID_SDL3_LIBDIR set in the
+        environment are used, and nothing is copied over them."""
+        headers = self.root / "android-headers"
+        (headers / "SDL3").mkdir(parents=True)
+        (headers / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n",
+                                                         encoding="ascii")
+        libdir = self.root / "apk-libs"
+        libdir.mkdir()
+        (libdir / "libSDL3.so").write_bytes(b"\x7fELF synthetic")
+        environ = {"CC": str(self.root / "aarch64-linux-android29-clang"),
+                   "ANDROID_SDL3_INCLUDE": str(headers),
+                   "ANDROID_SDL3_LIBDIR": str(libdir)}
+        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                               return_value="aarch64-unknown-linux-android29"):
+            overrides = self.nk_cli._android_export_environment(
+                mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
+        self.assertEqual(overrides, {})
+        # A folder named for SDL3 that holds no libSDL3.so is not the SDL3 the title links.
+        environ["ANDROID_SDL3_LIBDIR"] = str(self.root / "no-library")
+        (self.root / "no-library").mkdir()
+        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                               return_value="aarch64-unknown-linux-android29"), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_REQUIRED"):
+            self.nk_cli._android_export_environment(
+                mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
+
+    def test_the_export_destination_is_its_own_inbox_folder(self) -> None:
+        """The cache check chooses the export's package folder, not the PC's, before any
+        build (a stubbed check: it stops once the destination and the cache key are set)."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        manifest = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(
+            encoding="utf-8"))
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64,
+            args=mock.Mock(target="android", enhancement_package=None, experimental_60hz=False,
+                           code_hook_package=None, ace_cull=False, instruction_trace=False,
+                           aot_stage_dir=None),
+            cache_dir=self.user / "cache" / "packages" / "ULUS99998",
+            cached_header=None, disc_id="ULUS99998",
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest=manifest,
+            manifest_cache_path=self.root / "manifest.json", module_dir=None,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            title_input_identity={"disc": {"id": "ULUS99998", "disc_version": None}},
+            user_root=self.user,
+        )
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        with mock.patch.object(plan.sys, "platform", "linux"), \
+                mock.patch.object(self.nk_cli, "_select_enhancement_package",
+                                  return_value=(None, self.user / "packages" / "ULUS99998")), \
+                mock.patch.object(self.nk_cli, "_current_package_cache_key", return_value=key), \
+                mock.patch.object(self.nk_cli.package_cache, "package_cache_key",
+                                  return_value=None), \
+                mock.patch.object(self.nk_cli.package_cache, "compare_cache_keys",
+                                  return_value=mock.Mock(action="rebuild", reasons=[])), \
+                mock.patch.object(self.nk_cli.package_cache, "validate_package_cache",
+                                  return_value=(False, "package is missing")), \
+                mock.patch.object(self.nk_cli.package_cache, "aot_stage_root",
+                                  return_value=self.user / "cache" / "aot-stages" / "stage"), \
+                mock.patch.object(self.nk_cli.package_cache, "evaluate_aot_stage",
+                                  return_value=mock.Mock(accepted=False)):
+            self.nk_cli._package_cache_check(state)
+        self.assertEqual(state.target_dir, self.nk_cli.android_export_root(
+            self.user, "ULUS99998") / "packages" / "ULUS99998")
+
+    def test_an_export_never_lands_in_the_checkout(self) -> None:
+        """The export is written under the per-user data root; one inside the checkout is
+        refused before anything is read or built (AGENTS.md section 5)."""
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.nk_cli.cmd_build_package(
+                self._command_args(user_data_root=ROOT / "exports"))
+        self.assertNotEqual(status, 0)
+        self.assertIn("must stay in per-user data", stderr.getvalue())
+        # The same command with a per-user root gets past that refusal to its own checks.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.nk_cli.cmd_build_package(self._command_args())
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("must stay in per-user data", stderr.getvalue())
 
 
 # A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package
@@ -2460,6 +2840,12 @@ elif command == "checkout":
 elif command == "submodule":
     if os.environ.get("NK_TEST_SUBMODULE_FAIL"):
         sys.exit(1)
+    # Each <path>=<commit> the superproject records, checked out as its own .git/HEAD.
+    for entry in filter(None, os.environ.get("NK_TEST_SUBMODULE_HEADS", "").split(";")):
+        path, commit = entry.split("=")
+        os.makedirs(os.path.join(folder, path, ".git"), exist_ok=True)
+        with open(os.path.join(folder, path, ".git", "HEAD"), "w", encoding="utf-8") as out:
+            out.write(commit)
 elif command == "rev-parse":
     try:
         with open(os.path.join(folder, ".git", "HEAD"), encoding="utf-8") as src:
@@ -2610,18 +2996,163 @@ class AndroidPinnedDependencyTests(unittest.TestCase):
         self.log = self.work / "git.log"
         self.deps = self.work / "deps"
 
-    def _configure(self, *, submodules_fail: bool) -> tuple[int, list[str]]:
+    def _pins(self) -> tuple[str, str, dict[str, str]]:
+        deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+        sdl = re.search(r"set\(NK_SDL3_COMMIT ([0-9a-f]{40})\)", deps)
+        ttf = re.search(r"set\(NK_SDL3_TTF_COMMIT ([0-9a-f]{40})\)", deps)
+        assert sdl is not None and ttf is not None
+        submodules = dict(re.findall(r'"(external/[a-z]+)=([0-9a-f]{40})"', deps))
+        self.assertEqual(sorted(submodules), ["external/freetype", "external/harfbuzz", "external/plutosvg",
+                                              "external/plutovg"])
+        return sdl.group(1), ttf.group(1), submodules
+
+    def _run(self, *, fetch: bool | None = None, submodules_fail: bool = False,
+             submodule_heads: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         self.log.write_text("", encoding="utf-8")
         env = dict(os.environ, NK_TEST_GIT_LOG=str(self.log))
         env.pop("NK_TEST_SUBMODULE_FAIL", None)
         if submodules_fail:
             env["NK_TEST_SUBMODULE_FAIL"] = "1"
-        ran = subprocess.run([cast_str(self.cmake), f"-DNK_ANDROID_DEPS_DIR={self.deps.as_posix()}",
-                              f"-DGIT_EXECUTABLE={self.git.as_posix()}", "-P",
-                              str(ANDROID / "app" / "deps.cmake")],
-                             env=env, capture_output=True, text=True, timeout=300, check=False)
+        heads = self._pins()[2] if submodule_heads is None else submodule_heads
+        env["NK_TEST_SUBMODULE_HEADS"] = ";".join(f"{path}={commit}" for path, commit in heads.items())
+        command = [cast_str(self.cmake), f"-DNK_ANDROID_DEPS_DIR={self.deps.as_posix()}",
+                   f"-DGIT_EXECUTABLE={self.git.as_posix()}"]
+        if fetch is not None:
+            command.append(f"-DNK_ANDROID_DEPS_FETCH={'ON' if fetch else 'OFF'}")
+        return subprocess.run(command + ["-P", str(ANDROID / "app" / "deps.cmake")],
+                              env=env, capture_output=True, text=True, timeout=300, check=False)
+
+    def _git_commands(self) -> list[str]:
+        """Each git command the run gave, without its -c options and its -C folder."""
+        commands = []
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            words = line.split()
+            while words[:1] in (["-c"], ["-C"]):
+                words = words[2:]
+            commands.append(words[0] if words else "")
+        return commands
+
+    def _configure(self, *, submodules_fail: bool) -> tuple[int, list[str]]:
+        ran = self._run(submodules_fail=submodules_fail)
         fetches = [line for line in self.log.read_text(encoding="utf-8").splitlines() if " fetch " in line]
         return ran.returncode, fetches
+
+    @staticmethod
+    def _checkout(folder: Path, commit: str) -> None:
+        """A checkout as the fake git reads one: <folder>/.git/HEAD, and a source file beside it."""
+        (folder / ".git").mkdir(parents=True, exist_ok=True)
+        (folder / ".git" / "HEAD").write_text(commit, encoding="utf-8")
+        (folder / "CMakeLists.txt").write_text("# declared source\n", encoding="utf-8")
+
+    def _declare(self) -> None:
+        sdl, ttf, submodules = self._pins()
+        self._checkout(self.deps / "SDL", sdl)
+        self._checkout(self.deps / "SDL_ttf", ttf)
+        for path, commit in submodules.items():
+            self._checkout(self.deps / "SDL_ttf" / path, commit)
+
+    def _tree(self) -> dict[str, str]:
+        return {path.relative_to(self.deps).as_posix(): path.read_text(encoding="utf-8")
+                for path in sorted(self.deps.rglob("*")) if path.is_file()}
+
+    def test_declared_sources_are_used_offline_and_left_as_they_are(self) -> None:
+        """nk.depsFetch=false (#4005): a builder's own checkouts at the pins, with no stamp of a
+        fetch beside them, are used as they are: git only reads (rev-parse), and nothing in the
+        folder is written, not even the fetch's lock or stamp."""
+        self._declare()
+        before = self._tree()
+        ran = self._run(fetch=False)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        commands = self._git_commands()
+        self.assertTrue(commands)
+        self.assertEqual(set(commands) - {"--version"}, {"rev-parse"}, commands)
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(sorted(p.name for p in self.deps.iterdir()), ["SDL", "SDL_ttf"])
+
+    def test_a_declared_source_off_its_pin_stops_the_build_and_is_kept(self) -> None:
+        """Each problem is named, nothing is fetched, and the builder's folders keep every file
+        (a folder put aside is moved out of the dependency folder, never deleted)."""
+        sdl, _, submodules = self._pins()
+        other = "0" * 40
+        aside = self.work / "aside"
+        aside.mkdir()
+
+        def missing_sdl(deps: Path) -> None:
+            (deps / "SDL").rename(aside / f"{deps.name}-SDL")
+
+        def sdl_not_a_checkout(deps: Path) -> None:
+            (deps / "SDL" / ".git").rename(aside / f"{deps.name}-SDL.git")
+
+        def sdl_elsewhere(deps: Path) -> None:
+            (deps / "SDL" / ".git" / "HEAD").write_text(other, encoding="utf-8")
+
+        def submodule_not_checked_out(deps: Path) -> None:
+            (deps / "SDL_ttf" / "external" / "harfbuzz" / ".git").rename(aside / f"{deps.name}-harfbuzz.git")
+
+        def submodule_elsewhere(deps: Path) -> None:
+            (deps / "SDL_ttf" / "external" / "plutovg" / ".git" / "HEAD").write_text(other, encoding="utf-8")
+
+        cases = [
+            (missing_sdl, "/SDL is not a Git checkout"),
+            (sdl_not_a_checkout, "/SDL is not a Git checkout"),
+            (sdl_elsewhere, f"/SDL is at {other}, not the pinned {sdl}"),
+            (submodule_not_checked_out, "/SDL_ttf/external/harfbuzz is not checked out"),
+            (submodule_elsewhere, f"/SDL_ttf/external/plutovg is at {other}, not the pinned "
+                                  f"{submodules['external/plutovg']}"),
+        ]
+        for number, (spoil, expected) in enumerate(cases):
+            with self.subTest(expected=expected):
+                self.deps = self.work / f"deps-{number}"
+                self._declare()
+                spoil(self.deps)
+                before = self._tree()
+                ran = self._run(fetch=False)
+                message = " ".join((ran.stdout + ran.stderr).split())
+                self.assertNotEqual(ran.returncode, 0)
+                self.assertIn(expected, message)
+                self.assertIn("NK_ANDROID_DEPS_FETCH is OFF", message)
+                self.assertEqual(set(self._git_commands()) - {"--version", "rev-parse"}, set())
+                self.assertEqual(self._tree(), before)
+
+    def test_a_fetch_checks_the_submodules_sdl_ttf_records_against_the_pins(self) -> None:
+        """A fetched SDL_ttf whose submodules are not at the commits deps.cmake lists (the list
+        drifted from the pinned SDL_ttf) stops before the stamp, so it is never reused."""
+        submodules = dict(self._pins()[2])
+        submodules["external/harfbuzz"] = "1" * 40
+        ran = self._run(fetch=True, submodule_heads=submodules)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("external/harfbuzz is at " + "1" * 40, " ".join((ran.stdout + ran.stderr).split()))
+        self.assertTrue((self.deps / "SDL.ok").is_file())
+        self.assertFalse((self.deps / "SDL_ttf.ok").exists())
+        ran = self._run()
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertTrue((self.deps / "SDL_ttf.ok").is_file())
+
+    def test_gradle_passes_the_fetch_choice_to_both_cmake_runs(self) -> None:
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('val depsFetchFlag: String = "-DNK_ANDROID_DEPS_FETCH=${if (depsFetch) "ON" else "OFF"}"', gradle)
+        self.assertIn('commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", depsFetchFlag, "-P"', gradle)
+        self.assertRegex(gradle, r'"-DNK_ANDROID_DEPS_DIR=\$depsDir",\n\s*depsFetchFlag,')
+        choice = re.search(r'(?s)val depsFetch: Boolean = when \(val value = \(findProperty\("nk\.depsFetch"\) '
+                           r'as String\?\) \?: "true"\) \{(.*?)\n\}', gradle)
+        self.assertIsNotNone(choice)
+        assert choice is not None
+        self.assertEqual(re.findall(r'"(\w+)" -> (\w+)', choice.group(1)), [("true", "true"), ("false", "false")])
+        self.assertIn("else -> throw IllegalArgumentException(", choice.group(1))
+
+    def test_the_guide_lists_each_pinned_revision_and_its_licence(self) -> None:
+        sdl, ttf, submodules = self._pins()
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        section = guide.split("### Dependency sources", 1)
+        self.assertEqual(len(section), 2, "docs/ANDROID_DEVELOPMENT.md has no Dependency sources section")
+        text = section[1].split("\n### ", 1)[0]
+        for commit in (sdl, ttf, *submodules.values()):
+            self.assertIn(f"`{commit}`", text)
+        for path in submodules:
+            self.assertIn(f"`SDL_ttf/{path}`", text)
+        for licence in ("zlib", "FreeType License", "MIT"):
+            self.assertIn(licence, text)
+        self.assertIn("-Pnk.depsFetch=false", text)
 
     def test_a_checkout_left_by_a_failed_submodule_fetch_is_fetched_again(self) -> None:
         status, _ = self._configure(submodules_fail=True)

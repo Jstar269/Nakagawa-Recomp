@@ -810,6 +810,12 @@ DISPLAY_SMOKE_DEMO_FRAMES := 1800
 DISPLAY_SMOKE_BASE0_NAME    := display-smoke-base0
 DISPLAY_SMOKE_BASE0_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_BASE0_NAME)
 DISPLAY_SMOKE_BASE0_FIXTURE := $(DISPLAY_SMOKE_BASE0_DIR)/fixture
+# The same guest built with a synthetic timing package (category timing_frame_presentation), for
+# display-smoke-timing-package (#3946). It has no title manifest and is not launchable from the
+# player. Keep the name equal to TIMING_ARTIFACT_STEM in the generator.
+DISPLAY_SMOKE_TIMING_NAME    := display-smoke-timing
+DISPLAY_SMOKE_TIMING_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_TIMING_NAME)
+DISPLAY_SMOKE_TIMING_FIXTURE := $(DISPLAY_SMOKE_TIMING_DIR)/fixture
 
 # The AOT-gap mode of the same fixture: identical guest addresses, but the
 # helper is omitted from native emission (--omit-aot) so region A reaches it

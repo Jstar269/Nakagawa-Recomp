@@ -38,7 +38,9 @@ Windows program. It doesn't include any game.
 
 - **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
-  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software.
+  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software
+  today. The project's rules now allow using your own firmware on your own computer, as PPSSPP 2.0 does; that
+  support is not built yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
   The development version (`main`) refuses those files by tag, by form and, in a disc image, by path, and since
   2026-11-19 carries no key for the tags on its refusal list, except two user-module tags that the library modules
   games ship on their own disc also carry, which it opens only for a file it reads from that disc
@@ -95,7 +97,8 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
 
 Other people's projects already build on Nakagawa: [Built with Nakagawa](#built-with-nakagawa) lists three.
 
-Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by default, with no telemetry
+Like PPSSPP, Nakagawa is free software. Nakagawa is GPL-3.0-or-later; PPSSPP's README says it was originally released
+under the GPL 2.0 (and later), and its files carry their own notices. It works offline by default, with no telemetry
 ([network use](docs/SETUP.md#network-use)).
 
 **When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save
@@ -103,12 +106,13 @@ states. Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
-**Try it without a game:** [download v0.0.4](#download) for Windows 11, extract the ZIP and start
-`bin\nakagawa_player.exe`. The library's **TEST THIS PC** row has two demos the project wrote, a rotating 3D cube
-and a small Breakout game, which need no game files.
+**Try it without a game:** start with [Your first game on Windows](docs/FIRST_GAME.md). It checks the
+[download](#download) and walks you through the two demos in the library's **TEST THIS PC** row, a rotating 3D cube
+and a small Breakout game that the project wrote and that need no game files.
 
-**To play a game you own:** drag its disc image (`.iso`, `.cso`, `.zso` or `.chd`), or the `EBOOT.PBP` of a PSN
-release, into the player window, then press **BUILD PACKAGE** and **PLAY**. A first build takes several minutes. [Download](#download) has the steps and what you need.
+**To play a game you own:** follow the same guide. It uses the tested disc, *Hot Shots Tennis: Get a Grip*
+(UCUS98701), and explains each step from adding the disc to your saves. [Download](#download) lists the file formats
+the player takes and what you need.
 
 **If you're stuck:** ask in [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help) on
 Discussions; [Getting help](#getting-help) says where each kind of question goes.
@@ -168,7 +172,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 | :--- | :--- | :--- | :--- |
 | **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
-| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs. | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. |
+| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
 
 [Why Nakagawa, when PPSSPP exists?](#why-nakagawa-when-ppsspp-exists) says when each one is the better choice.
 
@@ -190,10 +194,12 @@ your own copy of its game.
 
 [Download v0.0.4](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4), the latest release: one ZIP for
 Windows 11, 64-bit. It includes the build tools, so there is nothing else to install.
+[Your first game on Windows](docs/FIRST_GAME.md) walks through these steps one at a time, from checking the download
+and trying a demo to adding your disc and finding your saves.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
-   on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
+   on your PC, the way PPSSPP does, and for now refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
 3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
@@ -377,7 +383,8 @@ Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are tradema
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
 locally with the public game key tables PPSSPP ships; it never downloads games, and it is built to refuse PSP system
-software ([how](docs/SETUP.md#encrypted-executables)). The v0.0.3 download still carries PPSSPP's keys for the
+software ([how](docs/SETUP.md#encrypted-executables)); using your own firmware locally, as PPSSPP 2.0 does, is planned
+([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)). The v0.0.3 download still carries PPSSPP's keys for the
 flash0 firmware module tags (kernel, VSH and user-mode modules). v0.0.4, like the development version since
 2026-11-19, carries none of them except two user-module tags that games' own disc libraries also carry, which it
 opens only for a file it reads from that disc.

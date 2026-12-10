@@ -1631,6 +1631,72 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("add the disc from the player's library", completed.stderr)
         self.assertTrue((self.user_root / "experimental" / DISC_ID / "profile.json").is_file())
 
+    def _write_damaged_code_capture(self) -> Path:
+        """A capture a player run left in the title's folder (#1933) whose bytes do not parse:
+        a synthetic header with no words, no game bytes."""
+        folder = Path(nk_cli.bringup_capture_dir(self.user_root, DISC_ID))
+        folder.mkdir(parents=True)
+        damaged = folder / "code_capture_08a20000_0123456789abcdef.nkcap"
+        damaged.write_bytes(b"NKCODE01" + bytes(28))
+        return damaged
+
+    def assert_damaged_capture_reason(self, text: str, damaged: Path) -> None:
+        """The refusal names the capture and its folder and says what to do, in sentences the
+        player's "Build not started" card shows after its code (player_plain_reason)."""
+        self.assertRegex(
+            text,
+            "PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture " + re.escape(damaged.name) +
+            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent)) +
+            r", then build again\.",
+        )
+
+    def test_build_package_refuses_a_damaged_code_capture_in_its_preflight(self):
+        """BUILD PACKAGE's real stages on the synthetic disc (#4010): a damaged capture is a
+        preflight refusal naming the file, before any program file is prepared.
+
+        Failing before: the capture check ran after the extract stage, so the build stopped
+        as an "extract" FAIL, which the player shows as "Couldn't finish building" with a Try
+        again that stops the same way; the file and the remedy were only in the details.
+        """
+        damaged = self._write_damaged_code_capture()
+        progress = self.root / "logs" / f"build_{DISC_ID}_progress.jsonl"
+        log_file = self.root / "logs" / f"build_{DISC_ID}.log"
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", DISC_ID,
+             "--user-data-root", str(self.user_root), "--progress-json", str(progress),
+             "--log-file", str(log_file)],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(event["stage"], event["status"]) for event in events],
+                         [("preflight", "START"), ("preflight", "FAIL")])
+        self.assert_damaged_capture_reason(events[-1]["message"], damaged)
+        self.assert_damaged_capture_reason(completed.stderr, damaged)
+        # Refused, never skipped or removed: the file stays for the user, and nothing was built.
+        self.assertTrue(damaged.is_file())
+        self.assertFalse((self.user_root / "cache" / "packages" / DISC_ID).exists())
+        self.assertFalse((self.user_root / "packages" / DISC_ID).exists())
+
+    def test_the_players_build_session_stops_a_damaged_capture_at_preflight(self):
+        """The player's own BUILD PACKAGE session (package_builder.c) running the real CLI ends
+        at stage "preflight" with the refusal as its reason: player_app_set_build_error then
+        shows the "Build not started" card that leads with that reason, not the generic
+        "Couldn't finish building" card of a failed build (#4010)."""
+        self.skip_if_toolchain_unavailable()
+        damaged = self._write_damaged_code_capture()
+        environment = os.environ.copy()
+        environment["NK_BUILD_ROOT"] = str(self.root / "b")
+        refused = self.run_build_action(self.user_root, env=environment)
+        self.assertEqual(refused.returncode, 1, refused.stdout[-4000:])
+        self.assertIn("PACKAGE_BUILD_ROUTE stage=preflight complete=0 failed=1", refused.stdout)
+        boundary = re.search(r"^PACKAGE_BUILD_ROUTE boundary=(.*)$", refused.stdout, re.M)
+        self.assertIsNotNone(boundary, refused.stdout[-4000:])
+        assert boundary is not None
+        self.assert_damaged_capture_reason(boundary.group(1), damaged)
+        self.assertNotIn("[extract]", refused.stdout)
+        self.assertTrue(damaged.is_file())
+
     def run_prepare(self, *args: str) -> subprocess.CompletedProcess:
         """The player's --prepare (RecompLauncher's headless setup step) in self.user_root."""
         return subprocess.run(
@@ -1846,11 +1912,22 @@ class TestPlayerPackageRoute(unittest.TestCase):
         manifest = release / "source" / "assets" / "prereq_manifest.json"
         self.assertEqual(release_layout_problems(release, manifest, path_value), [])
 
+        # An installed Vulkan SDK the way the LunarG installer leaves one, named by VULKAN_SDK
+        # and VK_SDK_PATH (#4199). Its header stops any compile that includes it, so a build
+        # that reached it instead of the bundle's ucrt64 headers fails by name.
+        installed_sdk = self.root / "InstalledVulkanSDK" / "1.4.999.0"
+        (installed_sdk / "Include" / "vulkan").mkdir(parents=True)
+        (installed_sdk / "Include" / "vulkan" / "vulkan.h").write_text(
+            '#error "the build used an installed Vulkan SDK, not the bundle (#4199)"\n', encoding="ascii")
+        (installed_sdk / "Lib").mkdir()
+        (installed_sdk / "Lib" / "vulkan-1.lib").write_bytes(b"not an import library\n")
+
         session = {name.casefold() for name in WINDOWS_SESSION_VARIABLES}
         environment = {key: value for key, value in self._isolated_profile_env().items()
                        if key.casefold() in session}
         environment.update(PATH=path_value, NK_BUILD_ROOT=str(self.root / "b"),
-                           SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+                           SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                           VULKAN_SDK=str(installed_sdk), VK_SDK_PATH=str(installed_sdk))
         built = subprocess.run(
             [str(self.harness), "--build-package", str(release / "bin"), str(self.user_root), DISC_ID,
              str(self.user_root / "logs")],
@@ -1862,6 +1939,18 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(Path(route.get("bundle", "")).resolve(), prereqs.resolve(), built.stdout)
         self.assertEqual(Path(route["python"]).resolve(), (prereqs / "python" / "python.exe").resolve())
         self.assertEqual(Path(route["cli"]).resolve(), (release / "source" / "tools" / "nk_cli.py").resolve())
+        # Every quoted search path on the build's compile and link lines is the release's or
+        # the test's own, and the Vulkan ones are the bundle's.
+        build_log = (self.user_root / "logs" / f"build_{DISC_ID}.log").read_text(
+            encoding="utf-8", errors="replace")
+        search_paths = re.findall(r'-[IL]"([^"]+)"', build_log)
+        bundle_prefix = (prereqs / "msys64" / "ucrt64").resolve()
+        self.assertIn(bundle_prefix, {Path(path).resolve().parent for path in search_paths})
+        for path in search_paths:
+            resolved = Path(path).resolve()
+            self.assertTrue(resolved.is_relative_to(release.resolve())
+                            or resolved.is_relative_to(self.root.resolve()), path)
+            self.assertFalse(resolved.is_relative_to(installed_sdk.resolve()), path)
         validated = self.run_validator()
         self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
 
@@ -2065,6 +2154,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         profile_path = user_root / "experimental" / DISC_ID / "profile.json"
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
         self.assertNotIn("codegen_profile", profile["manifest"])
+        imported_profile_bytes = profile_path.read_bytes()
 
         expected_root = self.root / "expected-generic-profile"
         expected_profile_path = nk_cli.write_experimental_profile(iso_path, expected_root)
@@ -2128,6 +2218,23 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout, output[-4000:])
         self.assertEqual(launched.returncode, 0, output[-4000:])
         self.assertIn("HEADLESS_ACCEPTANCE status=PASS", launched.stdout)
+        # Android Import and play keeps this same native import profile. The
+        # shared launcher must take the build's actual layout from the checked
+        # package even when no PC build has upgraded the local profile (#4068).
+        profile_path.write_bytes(imported_profile_bytes)
+        imported_launch = self.run_launch(
+            self.sandbox / "imported-generic-perf.csv", user_data_root=user_root,
+            accept_presented_frames=FRAMES,
+        )
+        imported_output = imported_launch.stdout + imported_launch.stderr
+        self.assertEqual(imported_launch.returncode, 0, imported_output[-4000:])
+        self.assertIn("HEADLESS_ACCEPTANCE status=PASS", imported_launch.stdout)
+        self.assertNotIn("needs its data folder", imported_output)
+        self.assertEqual(profile_path.read_bytes(), imported_profile_bytes)
+        packaged_manifest = package_dir / "title-manifest.json"
+        self.assertEqual(hashlib.sha256(packaged_manifest.read_bytes()).hexdigest(),
+                         package["inputs"]["manifest"]["sha256"])
+        self.assertEqual(json.loads(packaged_manifest.read_text(encoding="utf-8")), manifest)
         self.assertEqual(tracked_status(), before)
 
     def test_sealed_disc_goes_from_iso_to_play_through_the_player(self):
@@ -3720,10 +3827,138 @@ class TestRuntimeManifest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("RUNTIME_MANIFEST_MISSING", stderr.getvalue())
 
+    def test_a_staged_file_must_have_the_bytes_of_its_required_source(self) -> None:
+        # The release job's proof that bin/SDL3.dll is the locked install's (#4120).
+        source = Path(self._temp.name) / "locked" / "SDL3.dll"
+        source.parent.mkdir()
+        staged = self.bin / "SDL3.dll"
+        contents = staged.read_bytes()
+        source.write_bytes(contents)
+        self.assertEqual(self.stager.verify_staged_identical(self.bin, "SDL3.dll", source),
+                         hashlib.sha256(contents).hexdigest())
+        flipped = contents[:-1] + bytes([contents[-1] ^ 1])
+        for label, other in (("same size", flipped), ("longer", contents + b"\0"), ("shorter", contents[:-1]),
+                             ("empty", b"")):
+            for changed, kept in ((source, staged), (staged, source)):
+                with self.subTest(difference=label, changed=changed.parent.name):
+                    changed.write_bytes(other)
+                    kept.write_bytes(contents)
+                    with self.assertRaises(self.stager.StageError) as raised:
+                        self.stager.verify_staged_identical(self.bin, "SDL3.dll", source)
+                    message = str(raised.exception)
+                    self.assertTrue(message.startswith("STAGED_FILE_MISMATCH: "), message)
+                    self.assertIn(f"{len(other)} bytes, SHA-256 {hashlib.sha256(other).hexdigest()}", message)
+                    self.assertIn(f"{len(contents)} bytes, SHA-256 {hashlib.sha256(contents).hexdigest()}", message)
+
+    def test_a_file_that_cannot_be_read_is_neither_a_match_nor_a_difference(self) -> None:
+        locked = Path(self._temp.name) / "locked"
+        locked.mkdir()
+        source = locked / "SDL3.dll"
+        source.write_bytes((self.bin / "SDL3.dll").read_bytes())
+        (locked / "folder.dll").mkdir()
+        cases = (
+            ("the staged file is absent", "absent.dll", source, "the staged file"),
+            ("the source is absent", "SDL3.dll", locked / "absent.dll", "its required source"),
+            ("the source is a folder", "SDL3.dll", locked / "folder.dll", "its required source"),
+            # Neither exists: two files that cannot be read are not two equal files.
+            ("both are absent", "absent.dll", locked / "absent.dll", "the staged file"),
+        )
+        for label, name, required, role in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(self.stager.StageError) as raised:
+                    self.stager.verify_staged_identical(self.bin, name, required)
+                message = str(raised.exception)
+                self.assertTrue(message.startswith(f"STAGED_FILE_UNREADABLE: {role} "), message)
+                self.assertNotIn("STAGED_FILE_MISMATCH", message)
+
+    def test_an_identity_requirement_names_one_file_of_the_folder_and_its_source(self) -> None:
+        parse = self.stager.parse_identical_requirement
+        self.assertEqual(parse("SDL3.dll=C:/msys64/ucrt64/bin/SDL3.dll"),
+                         ("SDL3.dll", Path("C:/msys64/ucrt64/bin/SDL3.dll")))
+        # Only the first "=" separates: a source path may hold one.
+        self.assertEqual(parse("SDL3.dll=/opt/a=b/SDL3.dll"), ("SDL3.dll", Path("/opt/a=b/SDL3.dll")))
+        for text in ("SDL3.dll", "SDL3.dll=", "SDL3.dll= ", "=source.dll", "", "../SDL3.dll=source.dll",
+                     "sub/SDL3.dll=source.dll", "..=source.dll", ".=source.dll"):
+            with self.subTest(text=text), self.assertRaises(self.stager.StageError) as raised:
+                parse(text)
+            self.assertTrue(str(raised.exception).startswith("STAGED_FILE_REQUIREMENT_INVALID: "))
+
+    def _verify_cli(self, *requirements: str, manifest_error: Exception | None = None) -> tuple[int, str, str]:
+        import contextlib
+        import io
+
+        arguments = ["--target", str(self.bin), "--verify-runtime-manifest"]
+        for requirement in requirements:
+            arguments += ["--require-identical", requirement]
+
+        def verified(target: Path) -> dict:
+            if manifest_error is not None:
+                raise manifest_error
+            return {"files": []}
+
+        with patch.object(self.stager, "verify_runtime_manifest", verified), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = self.stager.main(arguments)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_identity_requirements_fail_closed(self) -> None:
+        locked = Path(self._temp.name) / "locked"
+        locked.mkdir()
+        for name in ("SDL3.dll", "zlib1.dll"):
+            (locked / name).write_bytes((self.bin / name).read_bytes())
+        sdl = f"SDL3.dll={locked / 'SDL3.dll'}"
+        zlib = f"zlib1.dll={locked / 'zlib1.dll'}"
+        status, stdout, stderr = self._verify_cli(sdl, zlib)
+        self.assertEqual((status, stderr), (0, ""))
+        digest = hashlib.sha256((self.bin / "SDL3.dll").read_bytes()).hexdigest()
+        self.assertIn(f"SDL3.dll in {self.bin} has the bytes of {locked / 'SDL3.dll'} (SHA-256 {digest})", stdout)
+        self.assertIn(f"zlib1.dll in {self.bin} has the bytes of ", stdout)
+
+        # A manifest that does not verify stops the run before any requirement is read.
+        status, stdout, stderr = self._verify_cli(
+            sdl, manifest_error=self.stager.RuntimeManifestError("RUNTIME_FILE_CHANGED: fixture"))
+        self.assertEqual(status, 1)
+        self.assertIn("RUNTIME_FILE_CHANGED", stderr)
+        self.assertNotIn("has the bytes of", stdout)
+
+        # Every requirement is checked: a later one that fails fails the run.
+        (locked / "zlib1.dll").write_bytes(b"MZ\0\0another build")
+        for requirements in ((sdl, zlib), (zlib, sdl), (zlib,)):
+            with self.subTest(requirements=requirements):
+                status, _stdout, stderr = self._verify_cli(*requirements)
+                self.assertEqual(status, 1)
+                self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_MISMATCH: ", stderr)
+        status, _stdout, stderr = self._verify_cli(f"SDL3.dll={locked / 'absent.dll'}")
+        self.assertEqual(status, 1)
+        self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_UNREADABLE: its required source ", stderr)
+        status, _stdout, stderr = self._verify_cli("SDL3.dll=")
+        self.assertEqual(status, 1)
+        self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_REQUIREMENT_INVALID: ", stderr)
+
+    def test_cli_identity_requirement_belongs_to_manifest_verification(self) -> None:
+        import contextlib
+        import io
+
+        # Any other mode would stage or write first; the requirement must not be dropped silently.
+        for mode in ([], ["--runtime-manifest"], ["--write-runtime-manifest-only"], ["--verify-desktop-backends"]):
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised:
+                self.stager.main(["--target", str(self.bin), *mode,
+                                  "--require-identical", f"SDL3.dll={self.bin / 'SDL3.dll'}"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--require-identical is a check of --verify-runtime-manifest", stderr.getvalue())
+
     def test_release_binaries_are_staged_with_the_manifest(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "provenance-attestation.yml").read_text(encoding="utf-8")
         self.assertIn("tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest",
                       workflow)
+        # The staged SDL3.dll is compared with the locked install's by the stager, not by a cmp
+        # the job's MSYS2 packages do not provide (#4120).
+        self.assertIn(
+            '"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest \\\n'
+            '            --require-identical "SDL3.dll=$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")"\n',
+            workflow)
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         self.assertIn("tools/stage_install.py --portable-zip", preview)
         self.assertNotIn("CreateFromDirectory", preview)

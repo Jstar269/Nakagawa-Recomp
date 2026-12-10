@@ -1628,6 +1628,14 @@
       }
     },
     {
+      "path": "docs/FIRST_GAME.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/FORKING.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1897,6 +1905,14 @@
     },
     {
       "path": "docs/RELEASE_NOTES_v0.0.4.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.1.0.md",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -12621,6 +12637,17 @@
       }
     },
     {
+      "path": "tests/fixtures/psp_oracle/probe_hle_nostart_helper.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "psp-oracle-hle-nostart-helper-20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tests/fixtures/psp_oracle/probe_hle_self_stop_helper.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -20786,6 +20813,14 @@
       }
     },
     {
+      "path": "tools/test_enhancement_package_build.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_entry_frame_balance.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -21132,6 +21167,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_git_history.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
