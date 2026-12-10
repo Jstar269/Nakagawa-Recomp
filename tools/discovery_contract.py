@@ -226,6 +226,8 @@ def _contract_report(
         if start_dir is not None
         else tools_dir
     )
+    if not target_dir.is_dir():
+        raise ValueError(f"start directory is not a directory: {target_dir}")
     pattern_str = pattern or DISCOVERY_PATTERN
     active_serial = serial_only if serial_only is not None else _SERIAL_ONLY
 

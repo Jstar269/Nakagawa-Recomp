@@ -151,7 +151,7 @@ ROUTE_EXCEPTIONS = {
 PLAYER_SOURCES = (
     sorted(str(path.relative_to(ROOT).as_posix()) for path in (ROOT / "src" / "player").glob("*.c"))
     + ["src/core/nk_launch.c", "src/core/nk_disc_expand.c", "src/core/nk_disc_expand.h",
-       "src/core/nk_psp_crypto.c", "src/core/nk_iso.c"]
+       "src/core/nk_psp_crypto.c", "src/core/nk_iso.c", "src/core/nk_memstick_layout.c"]
 )
 #: Uppercase literals in those sources that are not failure codes.
 PLAYER_NOT_CODES = {
@@ -169,7 +169,7 @@ PLAYER_NOT_CODES = {
     "MOUSE_DOWN", "MOUSE_UP", "MOUSE_X1", "MOUSE_X1_DOWN", "MOUSE_X1_UP", "OPEN_FOLDER",
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
-    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET",
+    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "DISPLAY_SCALE_CHANGED",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin
     "MSYS_PATH",
     # cover art: fetch status names (nk_cover_art_status_name, used by tests only) and the cache-clear
@@ -201,6 +201,9 @@ PLAYER_NOT_CODES = {
     "ELF", "IHDR", "ZISO", "ZSO",
     # PNG chunk names of the UI test's synthetic sample badges (player_ui_test.c)
     "IDAT", "IEND",
+    # nk_memstick_layout.c: folder names, single letters, Windows device names, success codes
+    "A", "COM", "GAME", "LPT", "PSP", "SAVEDATA", "Z",
+    "BRING_IN_OK", "SAVES_CLAIMS_OK", "SAVES_LAYOUT_OK", "SAVES_OWNERSHIP_OK",
 }
 #: Environment variable names.
 PLAYER_NOT_CODE_PREFIXES = ("NK_", "SR_", "XDG_", "NAKAGAWA_", "PLAYER_UI_TEST_")

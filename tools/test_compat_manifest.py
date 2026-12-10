@@ -129,6 +129,7 @@ import codegen
 import compat_overrides
 import hle_sources
 from host_stubs import HST_SIMPLE_STUBS
+from test_git_history import offline_git, require_local_history
 
 
 LIVE_CENSUS_DOC = ROOT / "docs" / "COMPATIBILITY.md"
@@ -138,8 +139,9 @@ _CENSUS_SENTENCE = re.compile(r"runs with (\d+) title-specific compatibility pat
 def _released_notes() -> list[tuple[Path, str]] | None:
     """Each docs/RELEASE_NOTES_v<version>.md whose tag v<version> exists, or None without tags."""
     try:
-        tags = subprocess.run(["git", "-C", str(ROOT), "tag", "-l", "v*"], capture_output=True,
-                              check=True, text=True).stdout.split()
+        with offline_git():
+            tags = subprocess.run(["git", "-C", str(ROOT), "tag", "-l", "v*"], capture_output=True,
+                                  check=True, text=True).stdout.split()
     except (OSError, subprocess.CalledProcessError):
         return None
     if not tags:
@@ -164,11 +166,28 @@ def _missing_release_tags_failure() -> str | None:
 
 def _shipped_release_notes(tag: str, name: str) -> str | None:
     """docs/NAME as tag TAG shipped it, or None when TAG has no such file."""
-    try:
+    with offline_git():
+        present = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", tag],
+                                 capture_output=True, check=False)
+        if present.returncode == 1:
+            return None
+        present.check_returncode()
+        # Walk only the path to these notes: unrelated omitted trees or blobs
+        # must not skip notes whose own objects are already available locally.
+        tree = f"{tag}^{{tree}}"
+        require_local_history(ROOT, (tree,), label="release notes", recursive=False)
+        for part, kind in (("docs", b"tree"), (name, b"blob")):
+            listing = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "-z", tree, "--", part],
+                                     capture_output=True, check=True)
+            if not listing.stdout:
+                return None
+            entry = listing.stdout.split(b"\t", 1)[0].split()
+            if entry[1] != kind:
+                return None
+            tree = entry[2].decode("ascii")
+            require_local_history(ROOT, (tree,), label=f"release notes {tag}", recursive=False)
         shipped = subprocess.run(["git", "-C", str(ROOT), "show", f"{tag}:docs/{name}"],
                                  capture_output=True, check=True)
-    except (OSError, subprocess.CalledProcessError):
-        return None
     return shipped.stdout.decode("utf-8")
 
 

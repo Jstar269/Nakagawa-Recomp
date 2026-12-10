@@ -34,6 +34,9 @@
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#ifdef SR_LITE_TITLE_DISC_ID
+#include "iso.h"
+#endif
 
 #include <errno.h>
 #include <stdarg.h>
@@ -144,8 +147,10 @@ static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
                 guest_fault = SR_RAM_BASE + (uint32_t)offset;
             else if (offset < SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE)
                 guest_fault = SR_VRAM_CPU_BASE + (uint32_t)(offset - SR_GUEST_RAM_SIZE);
-            else
+            else if (offset < SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE)
                 guest_fault = SR_LITE_SCRATCH_BASE + (uint32_t)(offset - SR_GUEST_RAM_SIZE - SR_LITE_VRAM_SIZE);
+            else
+                guest_fault = (uint32_t)(offset - SR_GUEST_RAM_SIZE - SR_LITE_VRAM_SIZE - SR_LITE_SCRATCH_SIZE);
         }
 #else
         /* Same +/-64 MiB window as before, as one wraparound-safe unsigned check. */
@@ -260,18 +265,29 @@ static void lite_check_entry(uint32_t entry) {
 /* PSPSDK's build.mak writes its expand-memory request as a uint32 MEMSIZE.
  * The compact standalone loader needs only that record, even on targets with
  * no ISO or PBP reader. Never turn a malformed or ambiguous record into zero. */
-static int lite_sfo_memsize(const uint8_t *sfo, size_t bytes, uint32_t *value) {
+static int lite_sfo_memsize(const uint8_t *sfo, size_t bytes, const char *disc_id, uint32_t *value) {
     if (bytes < 20u || memcmp(sfo, "\0PSF\1\1\0\0", 8u)) return 0;
     uint32_t keys = rd32(sfo + 8), data = rd32(sfo + 12), count = rd32(sfo + 16);
     if (keys > data || data > bytes || keys < 20u || count > (keys - 20u) / 16u) return 0;
     int found = 0;
+    int disc_matches = disc_id == NULL;
     *value = 0u;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *row = sfo + 20u + 16u * i;
         uint32_t key = rd16(row);
         if (key >= data - keys || !memchr(sfo + keys + key, 0, data - keys - key)) return 0;
-        if (strcmp((const char *)sfo + keys + key, "MEMSIZE") != 0) continue;
+        const char *name = (const char *)sfo + keys + key;
         uint32_t offset = rd32(row + 12);
+        if (disc_id && strcmp(name, "DISC_ID") == 0) {
+            uint32_t length = rd32(row + 4);
+            size_t id_length = strlen(disc_id);
+            if ((rd16(row + 2) != 0x0204u && rd16(row + 2) != 0x0004u) ||
+                length < id_length || !range_within(bytes - data, offset, length) ||
+                memcmp(sfo + data + offset, disc_id, id_length) != 0 ||
+                (length > id_length && sfo[data + offset + id_length] != 0)) return 0;
+            disc_matches = 1;
+        }
+        if (strcmp(name, "MEMSIZE") != 0) continue;
         if (rd16(row + 2) != 0x0404u || rd32(row + 4) != 4u || rd32(row + 8) < 4u ||
             !range_within(bytes - data, offset, 4u)) return 0;
         uint32_t size = rd32(sfo + data + offset);
@@ -279,16 +295,43 @@ static int lite_sfo_memsize(const uint8_t *sfo, size_t bytes, uint32_t *value) {
         *value = size;
         found = 1;
     }
-    return 1;
+    return disc_matches;
+}
+
+static void lite_check_sfo_result(int valid, uint32_t memsize) {
+    if (!valid) {
+        fprintf(stderr, "LITE_METADATA_UNREADABLE: invalid PARAM.SFO memory or disc declaration\n");
+        exit(2);
+    }
+    if (memsize != 0u) {
+        fprintf(stderr, "LITE_64M_RAM_REQUIRED: PARAM.SFO MEMSIZE=%u requests extended RAM\n", memsize);
+        exit(2);
+    }
 }
 
 /* A plain ELF may have no package declaration. A flattened image has lost
- * its source metadata, so the package must carry the original PARAM.SFO. */
+ * its source metadata. Check the original PARAM.SFO in the packaged disc
+ * image or beside a standalone flat image. */
 static void lite_check_title_metadata(const char *path, int flat) {
     const char *iso = getenv("PSP_ISO");
     if (iso && *iso) {
+#ifdef SR_LITE_TITLE_DISC_ID
+        uint32_t lba, bytes;
+        if (iso_lookup("disc0:/PSP_GAME/PARAM.SFO", &lba, &bytes) != 0 || bytes < 20u || bytes > 65536u) {
+            fprintf(stderr, "LITE_METADATA_UNREADABLE: disc PARAM.SFO missing or out of bounds\n");
+            exit(2);
+        }
+        uint8_t *sfo = malloc(bytes);
+        uint32_t memsize = 0u;
+        int valid = sfo && iso_read(lba, 0, sfo, bytes) == (int)bytes &&
+                    lite_sfo_memsize(sfo, bytes, SR_LITE_TITLE_DISC_ID, &memsize);
+        free(sfo);
+        lite_check_sfo_result(valid, memsize);
+        return;
+#else
         fprintf(stderr, "LITE_DISC_METADATA_UNSUPPORTED: use the standalone program and its original PARAM.SFO\n");
         exit(2);
+#endif
     }
     const char *name = path;
     for (const char *p = path; *p; ++p) {
@@ -315,17 +358,10 @@ static void lite_check_title_metadata(const char *path, int flat) {
     uint8_t *sfo = malloc(65537u);
     size_t bytes = sfo ? fread(sfo, 1, 65537u, file) : 0u;
     uint32_t memsize = 0u;
-    int valid = sfo && !ferror(file) && bytes <= 65536u && lite_sfo_memsize(sfo, bytes, &memsize);
+    int valid = sfo && !ferror(file) && bytes <= 65536u && lite_sfo_memsize(sfo, bytes, NULL, &memsize);
     fclose(file);
     free(sfo);
-    if (!valid) {
-        fprintf(stderr, "LITE_METADATA_UNREADABLE: invalid PARAM.SFO memory declaration\n");
-        exit(2);
-    }
-    if (memsize != 0u) {
-        fprintf(stderr, "LITE_64M_RAM_REQUIRED: PARAM.SFO MEMSIZE=%u requests extended RAM\n", memsize);
-        exit(2);
-    }
+    lite_check_sfo_result(valid, memsize);
 }
 #endif
 
@@ -345,6 +381,14 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
     if ((long)size != n) { fprintf(stderr, "file too large %s\n", path); fclose(f); exit(2); }
 #ifdef SR_LITE_COMPACT_MEMORY
     if (image_base) {
+#ifdef SR_LITE_TITLE_IMAGE_BYTES
+        if (size != SR_LITE_TITLE_IMAGE_BYTES) {
+            fprintf(stderr, "LITE_TITLE_IMAGE_SIZE_MISMATCH: expected %u bytes, found %zu\n",
+                    (unsigned)SR_LITE_TITLE_IMAGE_BYTES, size);
+            fclose(f);
+            exit(2);
+        }
+#endif
         lite_check_ram_requirement(*image_base, size);
         if (size > UINT32_MAX || !sr_guest_span_writable(*image_base, (uint32_t)size)) {
             fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%zx\n", *image_base, size);

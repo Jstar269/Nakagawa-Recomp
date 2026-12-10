@@ -410,6 +410,31 @@ class ComparabilityContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flight_diff.validate_bundle(broken)
 
+    def test_timing_package_block_is_schema_valid_and_never_comparable(self):
+        # A run whose timing package is active (#3946, src/rt/recomp.h
+        # sr_timing_package_activate) carries the package's id, alone or beside the other
+        # stamps. It is an enhanced run (incomparable), never a malformed one.
+        _, candidate = self._comparable_pair()
+        longest = "a" + "-" * 63
+        for good in ({"timing": "synth.timing.60hz"}, {"timing": longest},
+                     {"ace": self.ACE_LINE, "present_upscale": "fsr1", "timing": "synth.timing.60hz"}):
+            with self.subTest(good=good):
+                timed = copy.deepcopy(candidate)
+                timed["runtime"]["enhancements"] = good
+                flight_diff.validate_bundle(timed)
+                with self.assertRaises(flight_diff.BundleIncomparable):
+                    flight_diff.diff_bundles(candidate, timed, "sequence")
+        for bad in ({"timing": ""}, {"timing": "Synth"}, {"timing": "-synth"}, {"timing": longest + "a"},
+                    {"timing": "synth timing"}, {"timing": 1}):
+            with self.subTest(bad=bad):
+                broken = copy.deepcopy(candidate)
+                broken["runtime"]["enhancements"] = bad
+                with self.assertRaises(ValueError):
+                    flight_diff.validate_bundle(broken)
+        # The recorder keeps the longest id whole: 64 characters and the terminator.
+        recorder = (ROOT / "src" / "rt" / "flight_recorder.c").read_text(encoding="utf-8")
+        self.assertRegex(recorder, r"(?m)^static char s_flight_timing\[65\];")
+
     def test_ace_line_limit_is_the_parsers_limit(self):
         # The bundle keeps any line the runtime accepts (#2050): ace_parse refuses a
         # line of ACE_SPEC_MAX characters or more, flight_recorder.c stores the line

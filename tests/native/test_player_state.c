@@ -1477,6 +1477,11 @@ static const NkPackageBuildIdentity *g_fixture_build_identity = NULL;
 static const char *g_fixture_report_extra = "";
 static const char *g_fixture_guest_module_hash;
 static const char *g_fixture_runtime_extra = "";
+/* Exact build manifest optionally carried by an experimental package. */
+static const char *g_fixture_launch_manifest = NULL;
+static const char *g_fixture_manifest_input_sha256 = NULL;
+static uint32_t g_fixture_guest_entry = 0;
+static uint32_t g_fixture_run_entry = 0;
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
 static int g_fixture_generated_code_abi_epoch = NK_AOT_GENERATED_CODE_ABI_EPOCH;
@@ -1621,6 +1626,21 @@ static void write_runtime_package_fixture_variant(
         write_file(executable);
     }
     write_file(image);
+    char manifest_hash[65];
+    snprintf(manifest_hash, sizeof(manifest_hash), "%064d", 0);
+    char manifest_artifact[192] = "";
+    if (g_fixture_launch_manifest) {
+        char manifest_path[1100];
+        snprintf(manifest_path, sizeof(manifest_path), "%s%ctitle-manifest.json",
+                 package_dir, nk_platform_path_separator());
+        write_text_file(manifest_path, g_fixture_launch_manifest);
+        fixture_sha_file(manifest_path, manifest_hash);
+        snprintf(manifest_artifact, sizeof(manifest_artifact),
+                 ",{\"path\":\"title-manifest.json\",\"sha256\":\"%s\"}", manifest_hash);
+    }
+    if (g_fixture_manifest_input_sha256) {
+        snprintf(manifest_hash, sizeof(manifest_hash), "%s", g_fixture_manifest_input_sha256);
+    }
     /* package.json must carry the digest of the bytes actually on disk: the
        validator compares it against the file ("Package executable hash is
        stale"). For the stub payload this is exactly FIXTURE_SHA256. */
@@ -1677,11 +1697,11 @@ static void write_runtime_package_fixture_variant(
         "{\"analyzer_codegen_epoch\":\"analyzer-codegen-v1\","
         "\"analyzer_sha256\":\"%s\",\"codegen_options_sha256\":\"%s\","
         "\"codegen_sha256\":\"%s\",\"executable_sha256\":\"%s\","
-        "\"generated_code_abi_epoch\":%d,\"manifest_sha256\":\"%064d\","
+        "\"generated_code_abi_epoch\":%d,\"manifest_sha256\":\"%s\","
         "\"modules_sha256\":\"%s\",\"psp_header_sha256\":null,"
         "\"runtime_abi_epoch\":%d,\"title_input_identity_sha256\":\"%s\"}",
         analyzer_sha256, codegen_options_digest, codegen_sha256, input_executable_sha256,
-        g_fixture_generated_code_abi_epoch, 0,
+        g_fixture_generated_code_abi_epoch, manifest_hash,
         modules_digest, NK_AOT_RUNTIME_ABI_EPOCH, identity_digest);
     assert(aot_components_length > 0 && (size_t)aot_components_length < sizeof(aot_components_json));
     int native_components_length = snprintf(native_components_json, sizeof(native_components_json),
@@ -1712,11 +1732,11 @@ static void write_runtime_package_fixture_variant(
         "{\"format\":\"nakagawa-build-report\",\"schema_version\":1,"
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
-        "\"input_hashes\":{\"manifest\":{\"sha256\":\"%064d\"},"
+        "\"input_hashes\":{\"manifest\":{\"sha256\":\"%s\"},"
         "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
-        title_id, (unsigned)abi_version, cache_json, 0, input_executable_sha256, input_modules,
+        title_id, (unsigned)abi_version, cache_json, manifest_hash, input_executable_sha256, input_modules,
         g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
@@ -1732,21 +1752,21 @@ static void write_runtime_package_fixture_variant(
     int package_length = snprintf(package_json, sizeof(package_json),
         "{\"format\":\"nakagawa-aot-package\",\"schema_version\":3,\"cache\":%s,"
         "\"title\":{\"id\":\"%s\",\"display_name\":\"Synthetic fixture\","
-        "\"kind\":\"retail\",\"manifest_sha256\":\"%064d\","
+        "\"kind\":\"retail\",\"manifest_sha256\":\"%s\","
         "\"protected_digest\":\"%064d\"},"
-        "\"inputs\":{\"manifest\":{\"sha256\":\"%064d\"},"
+        "\"inputs\":{\"manifest\":{\"sha256\":\"%s\"},"
         "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
         "\"title_input_identity\":%s,"
         "\"runtime\":{\"abi\":\"CpuState\",\"abi_version\":%u,"
-        "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x00000000\","
+        "\"abi_header_sha256\":\"%064d\",\"run_entry\":\"0x%08x\","
         "\"runtime_contract\":null,\"runtime_bindings\":{},"
         "\"required_runtime_bindings\":[]%s},"
         "\"executable\":{\"path\":\"%s\",\"sha256\":\"%s\","
-        "\"guest_entry\":\"0x00000000\"},\"generated_objects\":[],"
+        "\"guest_entry\":\"0x%08x\"},\"generated_objects\":[],"
         "\"required_local_assets\":[],\"build_report\":\"build-report.json\"}\n",
-        cache_json, title_id, 0, 0, 0, input_executable_sha256, input_modules, identity_json,
-        (unsigned)abi_version, 0, g_fixture_runtime_extra, executable_relative_path,
-        executable_hash);
+        cache_json, title_id, manifest_hash, 0, manifest_hash, input_executable_sha256, input_modules, identity_json,
+        (unsigned)abi_version, 0, (unsigned)g_fixture_run_entry, g_fixture_runtime_extra, executable_relative_path,
+        executable_hash, (unsigned)g_fixture_guest_entry);
     assert(package_length > 0 && (size_t)package_length < sizeof(package_json));
     char package_path[1100];
     snprintf(package_path, sizeof(package_path), "%s%cpackage.json", package_dir,
@@ -1770,9 +1790,9 @@ static void write_runtime_package_fixture_variant(
         "{\"path\":\"package.json\",\"sha256\":\"%s\"},"
         "{\"path\":\"build-report.json\",\"sha256\":\"%s\"},"
         "{\"path\":\"%s\",\"sha256\":\"%s\"},"
-        "{\"path\":\"%s\",\"sha256\":\"%s\"}]}\n",
+        "{\"path\":\"%s\",\"sha256\":\"%s\"}%s]}\n",
         cache_key_json, identity_json, package_hash, report_hash, executable_relative_path,
-        executable_hash, image_relative, image_hash);
+        executable_hash, image_relative, image_hash, manifest_artifact);
     assert(completion_length > 0 && (size_t)completion_length < sizeof(completion_json));
     char completion_path[1100];
     snprintf(completion_path, sizeof(completion_path), "%s%ccompletion-manifest.json",
@@ -3824,6 +3844,25 @@ static int player_state_package_builder_child(int argc, char **argv) {
             "\"message\":\"Synthetic rebuild failed before package promotion.\"}\n");
         return 17;
     }
+    if (mode && strcmp(mode, "android") == 0) {
+        /* A build for Android: it passes only with nk_cli.py's --target android and the APK
+           the dialog chose, so a PC build in its place fails. */
+        const char *apk = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK");
+        bool target = false, with_apk = false;
+        for (int i = 4; i + 1 < argc; i++) {
+            if (strcmp(argv[i], "--target") == 0 && strcmp(argv[i + 1], "android") == 0) {
+                target = true;
+            }
+            if (strcmp(argv[i], "--android-apk") == 0 && apk && strcmp(argv[i + 1], apk) == 0) {
+                with_apk = true;
+            }
+        }
+        if (!target || !with_apk) return 98;
+        write_text_file(progress_path,
+            "{\"stage\":\"package\",\"status\":\"PASS\","
+            "\"message\":\"Synthetic Android export written.\"}\n");
+        return 0;
+    }
     return 93;
 }
 
@@ -4887,6 +4926,153 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
 
+/* This drives the actual import, package validator, readiness and launch-session builder
+ * on the host. The arm64 header is an import fixture, not an executable device run. */
+static bool generic_import_count_other_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strcmp(name, "experimental") != 0) *(int *)ctx += 1;
+    return true;
+}
+
+static void test_android_generic_package_uses_its_build_manifest(void) {
+    const char *disc = "ULUS99998", *title = "experimental-ulus99998";
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], seed[NK_MAX_PATH], path[NK_MAX_PATH * 3];
+    char package[NK_MAX_PATH * 2], renamed[NK_MAX_PATH * 3];
+    char manifest[2048], hash[65], media[256], reason[1024], profile_id[64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(inbox, sizeof(inbox), "%s/generic-inbox", root) < (int)sizeof(inbox));
+    assert(snprintf(destination, sizeof(destination), "%s/generic-library", root) < (int)sizeof(destination));
+    assert(snprintf(iso, sizeof(iso), "%s/generic.iso", root) < (int)sizeof(iso));
+    assert(snprintf(seed, sizeof(seed), "%s/generic-library.seed", root) < (int)sizeof(seed));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Generic import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+        "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    NkGameEntry game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title);
+    snprintf(game.iso_path, sizeof(game.iso_path), "%s", iso);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    game.is_experimental = true;
+
+    static const char *const cases[] = {
+        "valid", "disc", "guest-entry", "run-entry", "load-binding", "manifest-input-digest",
+        "manifest-corrupt", "manifest-missing", "image-corrupt", "identity-missing", "title-id-before", "title-id-after"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        assert(nk_platform_remove_tree(inbox, NULL));
+        assert(nk_platform_remove_tree(destination, NULL));
+        assert(nk_platform_mkdir_p_private(destination));
+        /* The same writer main.c calls during native disc import, with its zero-layout profile. */
+        assert(nk_title_manifest_write_experimental_profile(
+            iso, true, disc, "Generic import fixture", "EBOOT.BIN", destination,
+            profile_id, sizeof(profile_id), reason, sizeof(reason)));
+        assert(strcmp(profile_id, title) == 0);
+        snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
+        char *before_profile = read_text_file(path);
+        assert(before_profile);
+        int written = snprintf(manifest, sizeof(manifest),
+            "{\"schema_version\":1,\"id\":\"%s\",\"game_name\":\"%s\","
+            "\"display_name\":\"Generic import fixture\",\"kind\":\"retail\","
+            "\"disc\":{\"id\":\"%s\",\"region\":\"NA\",\"revision_policy\":\"exact-disc-id\"},"
+            "\"executable\":{\"base\":142622720,\"entry\":142622976,\"load_address\":%u,"
+            "\"load_address_evidence\":\"provisional\",\"bss_metadata_source\":\"none\","
+            "\"extra_executable_spans\":[]},\"modules\":[],\"filesystem\":{\"data_root\":\"\","
+            "\"memory_stick_root\":\"savedata\",\"device_prefixes\":[\"disc0:\",\"ms0:\"]},"
+            "\"hle_profile\":\"generic\",\"codegen_profile\":\"none\",\"feature_requirements\":[],"
+            "\"verification_profile\":\"experimental-unverified\"}\n",
+            /* "title-id-before" and "title-id-after": a build manifest for another title on the same
+               disc, whose ID sorts before and after the library title, so a one-sided comparison
+               cannot pass either. */
+            i == 10 ? "experimental-ulus99997" : i == 11 ? "experimental-ulus99999" : title, title, i == 1 ? "ULUS99997" : disc,
+            i == 4 ? 142622724u : 142622720u);
+        assert(written > 0 && (size_t)written < sizeof(manifest));
+        g_fixture_launch_manifest = manifest;
+        g_fixture_manifest_input_sha256 = i == 5 ? FIXTURE_SHA256 : NULL;
+        g_fixture_guest_entry = i == 2 ? 142622980u : 142622976u;
+        g_fixture_run_entry = i == 3 ? 142622980u : 142622976u;
+        write_runtime_package_fixture_with_source_media(
+            inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, hash, seed, media);
+        g_fixture_launch_manifest = NULL;
+        g_fixture_manifest_input_sha256 = NULL;
+        g_fixture_guest_entry = g_fixture_run_entry = 0;
+        snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+        snprintf(path, sizeof(path), "%s/%s.exe", package, title);
+        snprintf(renamed, sizeof(renamed), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+        assert(nk_rename_utf8(path, renamed) == 0);
+        snprintf(path, sizeof(path), "%s/%s_image.bin", package, title);
+        snprintf(renamed, sizeof(renamed), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        assert(nk_rename_utf8(path, renamed) == 0);
+        snprintf(path, sizeof(path), "%s/title-manifest.json", package);
+        if (i == 6) write_text_file(path, "{}");
+        if (i == 7) assert(nk_remove_utf8(path) == 0);
+        if (i == 8) write_text_file(renamed, "changed image");
+        if (i == 9) {
+            snprintf(path, sizeof(path), "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+            assert(nk_remove_utf8(path) == 0);
+        }
+        bool imported = nk_launch_import_android_package(inbox, destination, &game, reason, sizeof(reason));
+        if (i == 0) {
+            if (!imported) fprintf(stderr, "generic import: %s\n", reason);
+            assert(imported);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+            uint64_t hashes_before_display = nk_title_manifest_source_media_hash_count();
+#endif
+            assert(nk_launch_game_data_root_status(destination, &game, NULL, 0, reason, sizeof(reason)) ==
+                   NK_LAUNCH_DATA_ROOT_NOT_REQUIRED);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+            assert(nk_title_manifest_source_media_hash_count() == hashes_before_display);
+#endif
+            NkLaunchSession *session = (NkLaunchSession *)calloc(1, sizeof(*session));
+            assert(session);
+            NkResult result = nk_launch_prepare_session(session, &game, destination);
+            if (result != NK_OK) fprintf(stderr, "generic launch preparation: %s\n", session->last_error);
+            assert(result == NK_OK);
+            assert(session->base_address == 142622720u);
+            assert(session->entry_point == 142622976u);
+            assert(session->dataroot_path[0] == '\0' && session->package_launch);
+            free(session);
+            /* Readiness is stable after reopening; neither path rewrites the user's profile. */
+            NkGameEntry reopened = game;
+            assert(nk_launch_game_data_root_status(destination, &reopened, NULL, 0, NULL, 0) ==
+                   NK_LAUNCH_DATA_ROOT_NOT_REQUIRED);
+        } else {
+            if (imported) fprintf(stderr, "generic import unexpectedly accepted %s\n", cases[i]);
+            assert(!imported && reason[0]);
+            snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
+            assert(nk_platform_path_missing(path));
+            if (i >= 10) {
+                if (!strstr(reason, "Packaged title manifest is invalid or does not match the library disc")) {
+                    fprintf(stderr, "generic import %s refusal: %s\n", cases[i], reason);
+                }
+                assert(strstr(reason, "Packaged title manifest is invalid or does not match the library disc"));
+                /* Nothing staged: the library root still holds only the local experimental profile. */
+                int other_entries = 0;
+                assert(nk_platform_list_dir(destination, generic_import_count_other_entry, &other_entries));
+                assert(other_entries == 0);
+            }
+        }
+        snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
+        char *after_profile = read_text_file(path);
+        assert(after_profile && strcmp(before_profile, after_profile) == 0);
+        free(before_profile);
+        free(after_profile);
+        printf("[PLAYER_STATE_TEST] generic package import %s PASS\n", cases[i]);
+    }
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
+
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {
         if (strcmp(app->showcase_games[i].disc_id, disc) == 0) return true;
@@ -5760,6 +5946,143 @@ static void test_build_outcome_is_shown_once_per_session(void) {
     printf("[PLAYER_STATE_TEST] build failure and cancel are shown once per session PASS\n");
 }
 
+/* #3956: a build for Android ends in the Build for Android dialog's state, never in the PC
+   build's card, error screen or package status: written gives the export's folder, a
+   refusal nk_cli.py named gives its code and words (the NDK screen for the NDK's two), and a
+   stop gives nothing built. Each ending is recorded once. */
+static void test_android_export_outcome(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    const char *rest = NULL;
+    char expected[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    assert(app != NULL);
+
+    assert(player_android_export_code("ANDROID_NDK_MISSING: no NDK here", &rest) != NULL);
+    assert(strcmp(player_android_export_code("ANDROID_NDK_MISSING: no NDK here", &rest),
+                  "ANDROID_NDK_MISSING") == 0);
+    assert(strcmp(rest, "no NDK here") == 0);
+    assert(player_android_export_code("ANDROID_APK_UNUSABLE:x", &rest) != NULL &&
+           strcmp(rest, "x") == 0);
+    /* A code only at the start, and only a whole one before its colon. */
+    assert(player_android_export_code("Build failed: ANDROID_NDK_MISSING: no", &rest) == NULL);
+    assert(strcmp(rest, "Build failed: ANDROID_NDK_MISSING: no") == 0);
+    assert(player_android_export_code("ANDROID_NDK_MISSINGX: no", NULL) == NULL);
+    assert(player_android_export_code("ANDROID_NDK_MISSING no", NULL) == NULL);
+    assert(player_android_export_code(NULL, &rest) == NULL && strcmp(rest, "") == 0);
+
+    snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", "synthetic-root");
+    snprintf(expected, sizeof(expected), "synthetic-root%cexports%candroid%cULUS99998", sep,
+             sep, sep);
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    /* Written: the export's folder, and nothing for the PC build's outcome. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
+    app->build_session.is_complete = true;
+    assert(player_app_build_session_is_android_export(app));
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+    assert(strcmp(app->android_export.folder, expected) == 0);
+    assert(strcmp(app->android_export.disc_id, "ULUS99998") == 0);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    for (int frame = 0; frame < 3; frame++) assert(!player_app_apply_android_export_outcome(app));
+
+    /* The NDK's refusal opens the NDK screen. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_boundary, sizeof(app->build_session.failure_boundary),
+             "%s", "ANDROID_NDK_UNUSABLE: the NDK's clang did not run");
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_NDK_MISSING);
+    assert(strcmp(app->android_export.failure_code, "ANDROID_NDK_UNUSABLE") == 0);
+    assert(app->android_export.folder[0] == '\0');
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+
+    /* Another refusal is a failure in its own words. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_boundary, sizeof(app->build_session.failure_boundary),
+             "%s", "ANDROID_APK_UNUSABLE: the APK has no libSDL3.so for arm64-v8a");
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_FAILED);
+    assert(strcmp(app->android_export.failure_code, "ANDROID_APK_UNUSABLE") == 0);
+    assert(strcmp(app->android_export.failure_message,
+                  "the APK has no libSDL3.so for arm64-v8a") == 0);
+
+    /* A failure with no code keeps the build's words; one with no words says it stopped. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_failed = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_FAILED);
+    assert(app->android_export.failure_code[0] == '\0');
+    assert(strcmp(app->android_export.failure_message, "The build for Android stopped.") == 0);
+
+    /* Stop build: nothing built, nothing to report. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    app->build_session.is_cancelled = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+
+    /* A PC build is not an export, and its outcome is the PC build's as before. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "PC fixture");
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_boundary, sizeof(app->build_session.failure_boundary),
+             "%s", "Synthetic compile failure.");
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    assert(!player_app_build_session_is_android_export(app));
+    assert(!player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+
+    /* Two images of one disc ID: the outcome records the image the session built, over the
+       other image's earlier export, so that image's dialog shows READY and the other's offers
+       to replace it (review of #3996, mutant B9). */
+    app->game_count = 2;
+    for (int i = 0; i < 2; ++i) {
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "%s", "ULUS99998");
+        snprintf(app->games[i].title_id, sizeof(app->games[i].title_id), "%s",
+                 "experimental-ulus99998");
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "synthetic-%d.iso", i);
+        snprintf(app->games[i].content_sha1, sizeof(app->games[i].content_sha1), "%040d", i + 1);
+    }
+    player_app_set_view(app, VIEW_LIBRARY);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    snprintf(app->android_export.disc_id, sizeof(app->android_export.disc_id), "%s", "ULUS99998");
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "%s",
+             "synthetic-0.iso");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    snprintf(app->build_session.iso_path, sizeof(app->build_session.iso_path), "%s",
+             "synthetic-1.iso");
+    app->build_session.is_complete = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+    assert(strcmp(app->android_export.iso_path, "synthetic-1.iso") == 0);
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_READY);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_android_export_replaces_other_image(app, 0));
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+
+    free(app);
+    printf("[PLAYER_STATE_TEST] a build for Android ends in its own dialog, once PASS\n");
+}
+
 /* Set when test_package_build_lifecycle skips its package rebuild steps (Android only). */
 static bool s_package_rebuild_skipped = false;
 
@@ -6358,6 +6681,117 @@ static void test_package_build_lifecycle(const char *self_executable) {
                incompatible_reason, sizeof(incompatible_reason)) ==
            NK_RUNTIME_PACKAGE_OK);
     printf("[PLAYER_STATE_TEST] synthetic package reliability 10 builds, rebuild, reuse PASS\n");
+
+    {
+        /* Build for Android through the real build session and child. The tools download a
+           build for Android began ends: that build starts, with --target android and the APK
+           chosen, not the PC's (review of #3996, mutant A9). A second Build while it builds
+           starts nothing and leaves the running export alone (mutant A6). */
+        char apk[NK_MAX_PATH];
+        bool had_android_apk = false;
+        char *saved_android_apk = capture_environment_value(
+            "NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", &had_android_apk);
+        const int apk_length = snprintf(apk, sizeof(apk), "%s%csynthetic-nakagawa.apk",
+                                        rebuild_root, sep);
+        assert(apk_length > 0 && (size_t)apk_length < sizeof(apk));
+        write_text_file(apk, "fixture\n");
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", apk);
+        memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
+        snprintf(rebuild_app->android_export.apk_path,
+                 sizeof(rebuild_app->android_export.apk_path), "%s", apk);
+        rebuild_app->last_error.error_code[0] = '\0';
+        assert(player_app_prereq_begin(rebuild_app, 0, false, true));
+        /* What the start sets when a build for Android meets missing tools; that it does is
+           checked on Windows, where the consent card exists (search "mutant A9b"). */
+        rebuild_app->android_export.resume_after_tools = true;
+        rebuild_app->active_view = VIEW_PREREQ_PROGRESS;
+        assert(player_app_prereq_resume_build(rebuild_app));
+        assert(!rebuild_app->android_export.resume_after_tools);
+        assert(rebuild_app->build_session.is_building);
+        assert(player_app_build_session_is_android_export(rebuild_app));
+        assert(strcmp(rebuild_app->build_session.android_apk_path, apk) == 0);
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(player_app_android_export_state_for(rebuild_app, 0) ==
+               PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(!player_app_android_export_blocked(rebuild_app, 0));
+        /* The dialog shows the build, so the download's card makes way for the library. */
+        assert(rebuild_app->active_view == VIEW_LIBRARY);
+
+        const uint64_t generation = rebuild_app->build_session.session_generation;
+        assert(!player_app_start_android_export(rebuild_app, 0));
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(rebuild_app->android_export.session_generation == generation);
+        assert(rebuild_app->build_session.session_generation == generation);
+        assert(rebuild_app->last_error.error_code[0] == '\0');
+
+        poll_player_package_build_to_terminal(rebuild_app);
+        /* The child passes only for a build for Android with this APK. */
+        assert(rebuild_app->build_session.is_complete && !rebuild_app->build_session.is_failed);
+        assert(!player_app_apply_build_outcome(rebuild_app));
+        assert(player_app_apply_android_export_outcome(rebuild_app));
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+        assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_READY);
+        assert(rebuild_app->active_view == VIEW_LIBRARY);
+
+        /* A second image of the same disc ID (a translation, say), built for Android: the
+           start and the outcome keep that image, so only its own dialog shows the build and
+           then the export, and the first image's offers to replace it (review of #3996,
+           mutants B8 and B10). The child refuses any other image's --iso-path. */
+        char second_iso[NK_MAX_PATH];
+        const int second_length = snprintf(second_iso, sizeof(second_iso),
+                                           "%s%csynthetic-second-image.iso", rebuild_root, sep);
+        assert(second_length > 0 && (size_t)second_length < sizeof(second_iso));
+        assert((size_t)second_length < sizeof(rebuild_app->games[1].iso_path));
+        write_player_package_preflight_iso(second_iso, "ULUS99998", "Rebuild fixture", true);
+        rebuild_app->games[1] = rebuild_app->games[0];
+        memcpy(rebuild_app->games[1].iso_path, second_iso, (size_t)second_length + 1u);
+        rebuild_app->games[1].iso_size_bytes = (uint64_t)nk_platform_get_file_size(second_iso);
+        snprintf(rebuild_app->games[0].content_sha1, sizeof(rebuild_app->games[0].content_sha1),
+                 "%s", "1111111111111111111111111111111111111111");
+        snprintf(rebuild_app->games[1].content_sha1, sizeof(rebuild_app->games[1].content_sha1),
+                 "%s", "2222222222222222222222222222222222222222");
+        rebuild_app->game_count = 2;
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", second_iso);
+        memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
+        snprintf(rebuild_app->android_export.apk_path,
+                 sizeof(rebuild_app->android_export.apk_path), "%s", apk);
+        const bool second_started = player_app_start_android_export(rebuild_app, 1);
+        if (!second_started) {
+            fprintf(stderr, "second image's build for Android refused: %s: %s\n",
+                    rebuild_app->last_error.error_code, rebuild_app->last_error.message);
+        }
+        assert(second_started);
+        assert(strcmp(rebuild_app->android_export.iso_path, second_iso) == 0);
+        assert(strcmp(rebuild_app->build_session.iso_path, second_iso) == 0);
+        assert(player_app_android_export_state_for(rebuild_app, 1) ==
+               PLAYER_ANDROID_EXPORT_BUILDING);
+        assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+        assert(!player_app_android_export_blocked(rebuild_app, 1));
+        assert(player_app_android_export_blocked(rebuild_app, 0));
+        poll_player_package_build_to_terminal(rebuild_app);
+        assert(rebuild_app->build_session.is_complete && !rebuild_app->build_session.is_failed);
+        assert(player_app_apply_android_export_outcome(rebuild_app));
+        assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+        assert(strcmp(rebuild_app->android_export.iso_path, second_iso) == 0);
+        assert(player_app_android_export_state_for(rebuild_app, 1) == PLAYER_ANDROID_EXPORT_READY);
+        assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+        assert(!player_app_android_export_replaces_other_image(rebuild_app, 1));
+        assert(player_app_android_export_replaces_other_image(rebuild_app, 0));
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", NULL);
+        rebuild_app->game_count = 1;
+        memset(&rebuild_app->games[1], 0, sizeof(rebuild_app->games[1]));
+        rebuild_app->games[0].content_sha1[0] = '\0';
+        printf("[PLAYER_STATE_TEST] a build for Android keeps its own image of a shared disc ID PASS\n");
+
+        memset(&rebuild_app->android_export, 0, sizeof(rebuild_app->android_export));
+        memset(&rebuild_app->prerequisites, 0, sizeof(rebuild_app->prerequisites));
+        restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", saved_android_apk,
+                                  had_android_apk);
+        free(saved_android_apk);
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+        printf("[PLAYER_STATE_TEST] a build for Android resumes after the tools download, once PASS\n");
+    }
 
     test_outdated_packages_rebuild(rebuild_app, user_root, install_root, source_media_json);
 
@@ -12646,6 +13080,68 @@ static void test_play_mode_settings_mapping(void) {
     free(back);
 }
 
+/* Section 10.9: legacy migration applies only to a file with no "enhanced" member.
+ *
+ * Before: a present but non-object "enhanced" took the legacy branch, so a file that
+ * also listed "enhancement_60hz_discs" silently gained a saved Ace timing request for
+ * that disc. A malformed value must keep the fresh library defaults and still honour
+ * valid "title_play" entries; a missing member still migrates, and a valid object still
+ * takes the modern path.
+ */
+static void test_play_mode_settings_malformed_enhanced(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800];
+    char json[512];
+    PlayerPlayResolved r;
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_malformed_enhanced_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+
+    static const char *const malformed[] = {"null", "[]", "5", "true", "\"authentic\""};
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+        snprintf(json, sizeof(json),
+                 "{\"schema_version\": 2, \"enhanced\": %s,"
+                 " \"enhancement_60hz_discs\": [\"TEST91001\"],"
+                 " \"title_play\": {\"TEST91002\": {\"mode\": \"enhanced\"}}}",
+                 malformed[i]);
+        write_text_file(path, json);
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
+        assert(player_settings_title_play(&app->settings, "TEST91001") == NULL);
+        player_play_resolve(&app->settings, "TEST91001", &r);
+        assert(r.chosen == PLAYER_PLAY_LIBRARY && !r.on && !r.logic_60);
+        assert(app->settings.title_play_count == 1);
+        player_play_resolve(&app->settings, "TEST91002", &r);
+        assert(r.chosen == PLAYER_PLAY_ENHANCED && r.on);
+    }
+
+    /* Control: without "enhanced" the legacy disc still gains its saved Ace request. */
+    write_text_file(path,
+        "{\"schema_version\": 2, \"enhancement_60hz_discs\": [\"TEST91001\"]}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    player_play_resolve(&app->settings, "TEST91001", &r);
+    assert(r.chosen == PLAYER_PLAY_ACE && r.on && r.logic_60);
+
+    /* Control: a valid object takes the modern path and suppresses the legacy import. */
+    write_text_file(path,
+        "{\"schema_version\": 2, \"enhanced\": {\"default\": \"authentic\"},"
+        " \"enhancement_60hz_discs\": [\"TEST91001\"]}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.title_play_count == 0);
+    player_play_resolve(&app->settings, "TEST91001", &r);
+    assert(r.chosen == PLAYER_PLAY_LIBRARY && !r.on && !r.logic_60);
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(app);
+}
+
 /* Clean pitched sound (contract 11.3.1, 11.2 item 2) at both levels: a library "sas" and a
  * title's own "sas" are read, the title's wins either way, and both survive a save and a
  * load; a file from before the play modes leaves it off. */
@@ -17058,6 +17554,93 @@ static void test_launch_title_names_one_game(void) {
     free(app);
 }
 
+/* Build for Android (#3956; review of #3996, mutant A5 and the dialog's glue): offered for a
+ * user's game on a PC and never on the Android app; the dialog's state is its own image's
+ * export, so another image with the same disc ID (one export folder per disc ID, as the app
+ * keeps one package per game) shows nothing built and says Build replaces the other's. */
+static void test_android_export_follows_its_host_and_image(void) {
+    PlayerApp *app = steam_test_app();
+    for (int i = 0; i < app->game_count; ++i) {
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "synthetic-%d.iso", i);
+    }
+    assert(!player_app_can_build_for_android_on(app, 0, NK_HOST_ANDROID));
+    assert(player_app_can_build_for_android_on(app, 0, NK_HOST_WINDOWS) &&
+           player_app_can_build_for_android_on(app, 0, NK_HOST_LINUX) &&
+           player_app_can_build_for_android_on(app, 0, NK_HOST_MACOS));
+    /* A sample or a showcase demo is not the user's game. */
+    assert(!player_app_can_build_for_android_on(app, 3, NK_HOST_WINDOWS) &&
+           !player_app_can_build_for_android_on(app, 4, NK_HOST_WINDOWS));
+    assert(player_app_can_build_for_android(app, 0) ==
+           (nk_platform_host_kind() != NK_HOST_ANDROID));
+
+    /* Nothing built yet. */
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+    assert(!player_app_android_export_blocked(app, 1));
+
+    /* The retail image's export: its own dialog shows it; the translation (same disc ID,
+       another image) shows nothing built and that Build replaces it; another game neither. */
+    snprintf(app->android_export.disc_id, sizeof(app->android_export.disc_id), "ULUS10002");
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "synthetic-1.iso");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_READY);
+    assert(player_app_android_export_state_for(app, 2) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+    assert(player_app_android_export_replaces_other_image(app, 2));
+    assert(!player_app_android_export_replaces_other_image(app, 0));
+    /* A failure is not an export to replace. */
+    app->android_export.state = PLAYER_ANDROID_EXPORT_FAILED;
+    assert(!player_app_android_export_replaces_other_image(app, 2));
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_FAILED);
+
+    /* The same from the other side: the translation's export is not the retail image's,
+       which the first card with the disc ID would claim (review of #3996, mutant B10). */
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "synthetic-2.iso");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    assert(player_app_android_export_state_for(app, 2) == PLAYER_ANDROID_EXPORT_READY);
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 2));
+    assert(player_app_android_export_replaces_other_image(app, 1));
+    snprintf(app->android_export.iso_path, sizeof(app->android_export.iso_path), "synthetic-1.iso");
+
+    /* Building: only while the build session is that export and runs. */
+    app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
+    app->build_session.session_generation = 5u;
+    app->prerequisite_session_generation = 4u;
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    app->build_session.is_building = true;
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_BUILDING);
+    assert(!player_app_android_export_blocked(app, 1));
+    assert(player_app_android_export_blocked(app, 2) && player_app_android_export_blocked(app, 0));
+    /* A PC build in the session is not the export: every game's Build waits for it. */
+    app->build_session.android_apk_path[0] = '\0';
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(player_app_android_export_blocked(app, 1));
+    app->build_session.is_building = false;
+    /* A build for Android that has stopped, its outcome not yet applied: no longer building
+       (review of #3996, mutant B1). */
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    assert(player_app_build_session_is_android_export(app));
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_blocked(app, 1) && !player_app_android_export_blocked(app, 2));
+    app->build_session.android_apk_path[0] = '\0';
+
+    /* Back from the NDK screen: it shows again only when a build needs it. */
+    app->android_export.state = PLAYER_ANDROID_EXPORT_NDK_MISSING;
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_NDK_MISSING);
+    player_app_android_export_leave_ndk(app);
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+    app->android_export.state = PLAYER_ANDROID_EXPORT_READY;
+    player_app_android_export_leave_ndk(app);
+    assert(app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Build for Android follows its host and its own image PASS\n");
+}
+
 static bool steam_test_running_yes(void) { return true; }
 static bool steam_test_running_no(void) { return false; }
 
@@ -20415,6 +20998,13 @@ int main(int argc, char **argv) {
         test_graphics_preset_twin_refusal(argc == 3 ? argv[2] : NULL);
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {
+        native_test_create_root("android-generic-import");
+        native_test_isolate_user_data_roots();
+        test_android_generic_package_uses_its_build_manifest();
+        test_android_package_import_validates_before_publish();
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--content-uri-import") == 0) {
         native_test_create_root("content-uri-import");
         native_test_isolate_user_data_roots();
@@ -20487,6 +21077,7 @@ int main(int argc, char **argv) {
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_launch_title_names_one_game();
+    test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
     test_add_to_steam_artwork_per_title();
@@ -20519,7 +21110,9 @@ int main(int argc, char **argv) {
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_package_import_validates_before_publish();
+    test_android_generic_package_uses_its_build_manifest();
     test_build_outcome_is_shown_once_per_session();
+    test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();
     test_license_folder_request();
@@ -20532,6 +21125,7 @@ int main(int argc, char **argv) {
     test_package_case_sibling_is_outside();
     test_play_mode_settings();
     test_play_mode_settings_mapping();
+    test_play_mode_settings_malformed_enhanced();
     test_title_play_full_table_makes_room();
     test_play_mode_smooth_motion();
     test_play_mode_sas_settings();
@@ -23727,6 +24321,55 @@ int main(int argc, char **argv) {
             pace = player_launcher_pace(false, false, false, true, 16u);
             assert(pace.draw && pace.wait_ms == 16u);
             assert(PLAYER_LAUNCHER_AWAY_WAIT_MS >= 250u);
+        }
+
+        /* #4027: the launcher presents a frame only when something changed, with a
+           heartbeat; an event, a new key or a first frame always presents. */
+        {
+            PlayerLauncherShown shown;
+            memset(&shown, 0, sizeof(shown));
+            /* Nothing shown yet: the first frame is presented, requested or not. */
+            assert(player_launcher_present_due(&shown, false, 7u, 0u));
+            assert(player_launcher_present_due(NULL, false, 7u, 0u));
+            player_launcher_note_presented(&shown, 7u, 1000u);
+            assert(shown.presented && shown.key == 7u && shown.at_ms == 1000u);
+            /* The same frame within the heartbeat: not presented again. */
+            assert(!player_launcher_present_due(&shown, false, 7u, 1000u));
+            assert(!player_launcher_present_due(&shown, false, 7u,
+                                                1000u + PLAYER_LAUNCHER_HEARTBEAT_MS - 1u));
+            /* An event reached the loop: presented, even with the same key. */
+            assert(player_launcher_present_due(&shown, true, 7u, 1001u));
+            /* Anything else the frame shows changed: presented. */
+            assert(player_launcher_present_due(&shown, false, 8u, 1001u));
+            /* The heartbeat. */
+            assert(player_launcher_present_due(&shown, false, 7u,
+                                               1000u + PLAYER_LAUNCHER_HEARTBEAT_MS));
+            /* A clock that went back counts as due. */
+            assert(player_launcher_present_due(&shown, false, 7u, 999u));
+            assert(PLAYER_LAUNCHER_HEARTBEAT_MS <= 1000u);
+
+            /* A launcher left alone for ten seconds, its loop waking every 50 ms
+               (player_frame_events' idle wake) with nothing changed: one present a
+               heartbeat, never one a wake. An event half-way presents that pass's frame. */
+            {
+                unsigned presents = 0u;
+                unsigned passes = 0u;
+                unsigned event_presents = 0u;
+                memset(&shown, 0, sizeof(shown));
+                for (uint64_t now = 0u; now < 10000u; now += 50u) {
+                    bool event = now == 4500u;
+                    ++passes;
+                    if (player_launcher_present_due(&shown, event, 42u, now)) {
+                        player_launcher_note_presented(&shown, 42u, now);
+                        ++presents;
+                        if (event) ++event_presents;
+                    }
+                }
+                assert(passes == 200u);
+                assert(event_presents == 1u);
+                /* t = 0, 1000, ..., 4000, the event at 4500, then 5500, ..., 9500. */
+                assert(presents == 11u);
+            }
         }
 
         /* The child requests foreground once only after the launcher handoff
@@ -27437,6 +28080,26 @@ int main(int argc, char **argv) {
         player_app_prereq_cancel(capp);
         assert(capp->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
         assert(capp->active_view == VIEW_LIBRARY);
+        /* Build for Android with the tools missing asks for the same download, and the start
+           records that the build to resume after it is the one for Android; a PC build's
+           download resumes the PC build (review of #3996, mutant A9b). */
+        memset(&capp->android_export, 0, sizeof(capp->android_export));
+        snprintf(capp->android_export.apk_path, sizeof(capp->android_export.apk_path), "%s",
+                 "synthetic-nakagawa.apk");
+        assert(!player_app_start_android_export(capp, 0));
+        assert(capp->active_view == VIEW_PREREQ_CONSENT);
+        assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+        assert(capp->android_export.resume_after_tools);
+        assert(!capp->build_session.is_building);
+        assert(capp->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+        player_app_prereq_cancel(capp);
+        assert(capp->active_view == VIEW_LIBRARY);
+        assert(player_app_start_package_build(capp, 0));
+        assert(capp->active_view == VIEW_PREREQ_CONSENT);
+        assert(!capp->android_export.resume_after_tools);
+        player_app_prereq_cancel(capp);
+        assert(capp->active_view == VIEW_LIBRARY);
+        memset(&capp->android_export, 0, sizeof(capp->android_export));
 #elif defined(__ANDROID__)
         /* No download on Android either (#306), and its Python is only the app's
            libnk_python.so (#360): the card names that folder, not a PATH search. */

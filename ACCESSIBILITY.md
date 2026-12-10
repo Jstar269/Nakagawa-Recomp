@@ -83,11 +83,12 @@ so we use its contrast and target-size values as a guide for the launcher only.
   lines, so it shows on any background. Automatic, the default, turns it on while Windows uses a contrast theme. It
   is saved as `high_contrast_focus` (`auto`, `on` or `off`).
 - **Reduce motion.** *Settings > Accessibility > Reduce motion* holds the animated background waves still and
-  turns pulses and sweeps into cuts. Automatic, the default, follows Windows' *Animation effects* setting. It is
+  turns pulses and sweeps into cuts. Automatic, the default, follows Windows' *Animation effects* setting and, on
+  Android, *Remove animations* (#4027). It is
   saved as `reduce_motion_choice` (`auto`, `on` or `off`); `reduce_motion` is still written, true only for On, for
   older players. A file from an older player keeps its On, and its Off, which was the default, becomes Automatic.
-- **Windows' settings apply at once.** The launcher reads the contrast theme and *Animation effects* every frame,
-  so a change in Windows takes effect without a restart.
+- **The system's settings apply at once.** The launcher reads Windows' contrast theme and *Animation effects*, and
+  Android's *Remove animations*, every frame, so a change there takes effect without a restart.
 - **Volume** has its own setting (*Settings > Game volume*), separate from any volume setting inside a game.
 - **Launcher music is off by default.** *Settings > Launcher music* turns on a quiet looping track in the launcher
   only, and *Settings > Music volume* sets its level apart from Game volume. Both rows are reached with the keyboard

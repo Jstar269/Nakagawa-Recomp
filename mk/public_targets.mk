@@ -46,6 +46,7 @@ PUBLIC_TARGETS := \
 	display-smoke \
 	display-smoke-run \
 	display-smoke-cheats-base0 \
+	display-smoke-timing-package \
 	display-smoke-twin-refusal \
 	display-smoke-picture-gate \
 	display-smoke-gui \
@@ -123,6 +124,7 @@ PUBLIC_TARGETS := \
 	coro-selftest \
 	coro-selftest-asm \
 	hle-dialog-render-selftest \
+	hle-dialog-render-selftest-build \
 	hle-thread-selftest \
 	aot-return-boundary-thread-selftest \
 	hle-thread-selftest-build \
@@ -283,6 +285,7 @@ HELP_DESCRIPTION_showcase-linux := build and smoke the showcase demos on this PO
 HELP_DESCRIPTION_display-smoke := build the display smoke fixture
 HELP_DESCRIPTION_display-smoke-run := run display smoke and compare its GE/present flight bundle
 HELP_DESCRIPTION_display-smoke-cheats-base0 := run the display smoke built at base 0 with a CWCheat file (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-timing-package := run the display smoke built with a timing package: on, it is refused the checkpoint and stamped (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-twin-refusal := run the display smoke's runtime with the twin asked for and its allocation refused (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-picture-gate := compare display smoke frames with an accepted reference (SKIP, PASS, FAIL)
 HELP_DESCRIPTION_display-smoke-gui := run the display smoke with its GUI
@@ -364,6 +367,7 @@ HELP_DESCRIPTION_launcher-secret-selftest := build and run the launcher's hidden
 HELP_DESCRIPTION_coro-selftest := run the coroutine selftest
 HELP_DESCRIPTION_coro-selftest-asm := run the coroutine selftest on the Android stack-switch backend (POSIX hosts)
 HELP_DESCRIPTION_hle-dialog-render-selftest := check utility dialog acknowledgement through SDL3/Vulkan and savedata
+HELP_DESCRIPTION_hle-dialog-render-selftest-build := build the utility dialog render selftest only
 HELP_DESCRIPTION_hle-thread-selftest := build and run the HLE thread selftest
 HELP_DESCRIPTION_aot-return-boundary-thread-selftest := run the real recomp/scheduler thread-boundary regression
 HELP_DESCRIPTION_hle-thread-selftest-build := build the HLE thread selftest only

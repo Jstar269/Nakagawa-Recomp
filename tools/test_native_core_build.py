@@ -261,5 +261,42 @@ class NkUiInventoryTests(unittest.TestCase):
                         self.assertTrue((ROOT / path).is_file(), f"{origin} {name} names {path}")
 
 
+class DialogRenderSelftestWiringTests(unittest.TestCase):
+    """The dialog variant's link has the object and the shared prerequisites (#3753).
+
+    A clean Windows tree linked the dialog binary before
+    build/.../gui_dialog_render_selftest.o existed. The target's dry run is the dependency
+    graph make executes, so the compile must come first and the link must name the object.
+    The dialog link also needs the plain link's prerequisites (the generated title config,
+    ge.o, the H.264 objects); without them a clean build fails compiling title_config.c.
+    """
+
+    def test_the_link_follows_the_object_compile(self) -> None:
+        commands = _dry_run("hle-dialog-render-selftest")
+        compiles = [c for c in commands if c.startswith("gcc") and " -c src/rt/gui.c " in c]
+        self.assertEqual(len(compiles), 1, "\n".join(compiles))
+        object_path = compiles[0].split(" -o ", 1)[1].split()[0]
+        links = [c for c in commands if c.startswith("gcc") and " -o " in c
+                 and f" {object_path} " in c and "hle_dialog_render_selftest" in c]
+        self.assertEqual(len(links), 1, f"no link command names {object_path}")
+        self.assertLess(
+            commands.index(compiles[0]), commands.index(links[0]),
+            "the dialog link ran before gui_dialog_render_selftest.o was compiled (#3753)",
+        )
+
+    def test_the_link_keeps_the_shared_prerequisites(self) -> None:
+        commands = _dry_run("hle-dialog-render-selftest")
+        headers = [c for c in commands
+                   if "sr_title_config.h" in c and "--output" in c and "title_config" in c]
+        self.assertEqual(len(headers), 1, "\n".join(commands))
+        links = [c for c in commands if c.startswith("gcc") and " -o " in c
+                 and "hle_dialog_render_selftest" in c]
+        self.assertEqual(len(links), 1, "\n".join(commands))
+        self.assertLess(
+            commands.index(headers[0]), commands.index(links[0]),
+            "the dialog link ran before the generic title config was generated (#3753)",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

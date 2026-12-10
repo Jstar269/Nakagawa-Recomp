@@ -4750,13 +4750,78 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         candidate = self._dispatch(candidate_sha="c" * 40)
         self.assertTrue(_actions_eval(self.guard, attest))
         self.assertFalse(_actions_eval(self.guard, candidate))
-        for job in ("showcase_prx", "candidate_binary_l2"):
+        for job in ("showcase_prx", "candidate_binary_l2", "candidate_linux_binary_l2", "candidate_linux_start"):
             with self.subTest(job=job):
                 guard = _job_if(self.blocks[job])
                 self.assertTrue(_actions_eval(guard, candidate))
                 self.assertFalse(_actions_eval(guard, attest))
                 self.assertFalse(_actions_eval(guard, self._dispatch("refs/heads/topic", candidate_sha="c" * 40)))
                 self.assertFalse(_actions_eval(guard, self._ci()))
+
+    def test_linux_candidate_builds_on_the_glibc_baseline_and_checks_before_it_attests(self) -> None:
+        """#4052, #4055: the Linux bundle is built on Ubuntu 24.04 (glibc 2.39), with an SDL3 that has its
+        desktop backends, and every check on the staged bundle runs before the attestation."""
+        job = self.blocks["candidate_linux_binary_l2"]
+        text = "\n".join(job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    needs: [showcase_prx]", job)
+        self.assertEqual(text.count("id-token: write"), 1)
+        self.assertEqual(text.count("attestations: write"), 1)
+        self.assertNotIn("ref:", [line.strip().split(" ")[0] for line in job])
+        for binding in ('"$CANDIDATE_SHA" != "$GITHUB_SHA"', '"$checked_out" != "$GITHUB_SHA"',
+                        '"$glibc" != "$NK_LINUX_GLIBC"'):
+            self.assertEqual(text.count(binding), 1, binding)
+        attest = _ci_step_index(job, "Attest the complete staged Linux bundle (SLSA Build L2)")
+        order = ["Validate the frozen candidate identity", "Check out the dispatch commit",
+                 "Confirm checkout matches the frozen candidate", "Confirm the glibc baseline of this runner",
+                 "Install the build tools and the desktop development packages",
+                 "Build the pinned SDL3 with the desktop backends",
+                 "Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+                 "Record the toolchain used for these binaries", "Build the candidate player",
+                 "Stage the binary and runtime closure", "Build the showcase demo packages into the bundle",
+                 "Check the glibc symbol versions the bundle needs"]
+        indexes = [_ci_step_index(job, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        self.assertLess(indexes[-1], attest)
+        self.assertLess(attest, _ci_step_index(job, "Upload the attested candidate Linux bundle (workflow artifact only)"))
+        for step in job:
+            # No step is conditional or allowed to fail: a skipped check would attest an unchecked bundle.
+            self.assertFalse(step.strip().startswith(("if:", "continue-on-error:")) and step.startswith("      "), step)
+        sdl3 = _step_script(_named_step(text, "Build the pinned SDL3 with the desktop backends"))
+        self.assertNotIn("SDL_UNIX_CONSOLE_BUILD", sdl3)
+        for option in ("SDL_X11", "SDL_WAYLAND", "SDL_WAYLAND_LIBDECOR", "SDL_PIPEWIRE", "SDL_PULSEAUDIO",
+                       "SDL_ALSA", "SDL_LIBUDEV", "SDL_DBUS"):
+            self.assertIn(f"-D{option}=ON", sdl3.split())
+        self.assertIn('test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"', sdl3)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for pin in ("SDL3_VERSION", "SDL3_COMMIT", "SDL3_TTF_VERSION", "SDL3_TTF_COMMIT"):
+            value = re.search(rf"(?m)^      {pin}: \"?([0-9a-f.]+)\"?$", text)
+            self.assertIsNotNone(value, pin)
+            assert value is not None
+            self.assertIn(f"{pin}={value[1]}\n", ci, f"{pin} must be the release ci.yml builds and tests")
+        stage = _step_script(_named_step(text, "Stage the binary and runtime closure"))
+        verify = "python tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest"
+        backends = "python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends"
+        self.assertLess(stage.index("python tools/stage_install.py --dest"), stage.index(verify))
+        self.assertLess(stage.index(verify), stage.index(backends))
+        self.assertIn("SDL3_STAGED_LIBRARY_MISMATCH", stage)
+        self.assertIn("SDL3_TTF_STAGED_LIBRARY_MISMATCH", stage)
+        # The headers a package build compiles against come from the same SDL3 build as the library.
+        self.assertIn("cp -r /usr/local/include/SDL3 dist/bin/include/SDL3", stage)
+        self.assertIn("test -s dist/bin/include/SDL3/SDL.h", stage)
+        self.assertIn("SDL3_STAGED_HEADER_NOT_A_FILE", stage)
+
+    def test_linux_start_check_has_no_signing_permission_and_refuses_a_system_sdl3(self) -> None:
+        job = self.blocks["candidate_linux_start"]
+        text = "\n".join(job)
+        self.assertIn("    needs: [candidate_linux_binary_l2]", job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertNotIn("id-token", text)
+        self.assertNotIn("attestations:", text)
+        self.assertNotIn("actions/checkout@", text)
+        script = _step_script(_named_step(text, "Start the player and stage a showcase disc from the bundle alone"))
+        self.assertLess(script.index("LINUX_START_CHECK_INVALID"), script.index("nakagawa_player\" --help"))
+        self.assertIn('grep -Fq "STAGING_RESULT status=PASS"', script)
 
     def test_windows_candidate_setup_leaves_sdl3_to_the_required_locked_install(self) -> None:
         job = self.blocks["candidate_binary_l2"]
@@ -4935,8 +5000,13 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         job = self.blocks["candidate_binary_l2"]
         name = "Stage the binary and runtime closure"
         self.assertLess(_ci_step_index(job, name), _ci_step_index(job, "Attest the complete staged binary bundle (SLSA Build L2)"))
+        # The runner's cmp (#4120): the MSYS2 packages the job installs hold none, so the name
+        # reaches the cmp of another program on the inherited PATH. That one maps a POSIX path
+        # such as /ucrt64/bin/SDL3.dll to a folder of its own, opens nothing, and exits 2
+        # without a word under -s. The step must decide without it.
         fixture = textwrap.dedent("""\
             printf '%s\\n' "$PATH" > nk-toolchain-path
+            cmp() { printf '%s\\n' "$*" >> foreign-cmp-calls; return 2; }
             pwsh() {
               while [[ $# -gt 1 && "$1" != -Sdl3DllPath ]]; do shift; done
               [[ "$1" == -Sdl3DllPath && "$2" == "$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")" ]] ||
@@ -4947,46 +5017,83 @@ class TrustedAttestationRouteTests(unittest.TestCase):
             }
             fixture_python() {
               [[ "$1 $2 $3" == "tools/stage_runtime_dlls.py --target dist/bin" ]] || return 99
-              case "$4 ${5-}" in
-                "--include-ui-fonts --runtime-manifest")
-                  if [[ "$TEST_DIFFERENT_DLL" == 1 ]]; then
-                    printf 'lOcked DLL' > dist/bin/SDL3.dll
-                  fi
+              case "$4" in
+                --include-ui-fonts)
+                  [[ "${5-}" == --runtime-manifest && $# -eq 5 ]] || return 99
+                  case "$TEST_STAGED" in
+                    same) ;;
+                    lost-source) rm "$MINGW_PREFIX/bin/SDL3.dll" ;;
+                    *) printf '%s' "$TEST_STAGED" > dist/bin/SDL3.dll ;;
+                  esac
                   sha256sum dist/bin/SDL3.dll > runtime-fixture.sha256
                   ;;
-                "--verify-runtime-manifest ")
-                  sha256sum --check --status runtime-fixture.sha256 || return
-                  echo "fixture runtime manifest verified" >&2
+                --verify-runtime-manifest)
+                  "$TEST_PYTHON" stage_fixture.py "$@"
                   ;;
                 *) return 99 ;;
               esac
             }
         """)
-        for different in (False, True):
-            with self.subTest(different=different), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
+        # The real stager decides; only its manifest verification, which needs real binaries
+        # and their notices, is replaced by the fixture's digest check.
+        driver = textwrap.dedent(f"""\
+            import subprocess
+            import sys
+            from unittest import mock
+
+            sys.path.insert(0, {str(ROOT / "tools")!r})
+            import stage_runtime_dlls
+
+            def verified(target):
+                subprocess.run(["sha256sum", "--check", "--status", "runtime-fixture.sha256"], check=True)
+                print("fixture runtime manifest verified", file=sys.stderr)
+                return {{"files": []}}
+
+            assert sys.argv[1] == "tools/stage_runtime_dlls.py", sys.argv
+            with mock.patch.object(stage_runtime_dlls, "verify_runtime_manifest", verified):
+                raise SystemExit(stage_runtime_dlls.main(sys.argv[2:]))
+        """)
+        contents = b"locked DLL"
+        cases = (
+            ("same", contents, ""),
+            ("lOcked DLL", b"lOcked DLL", "STAGED_FILE_MISMATCH"),
+            ("locked DLL!", b"locked DLL!", "STAGED_FILE_MISMATCH"),
+            ("locked DL", b"locked DL", "STAGED_FILE_MISMATCH"),
+            ("lost-source", contents, "STAGED_FILE_UNREADABLE"),
+        )
+        for staged_as, staged_bytes, diagnostic in cases:
+            with self.subTest(staged=staged_as), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
                 root = Path(tmp)
                 prefix = root / "ucrt64"
                 (prefix / "bin").mkdir(parents=True)
-                contents = b"locked DLL"
                 (prefix / "bin" / "SDL3.dll").write_bytes(contents)
                 (root / "build" / "production-smoke").mkdir(parents=True)
                 (root / "build" / "nakagawa_player.exe").write_bytes(b"fixture player")
                 (root / "build" / "production-smoke" / "production_smoke.exe").write_bytes(b"fixture smoke")
                 (root / "toolchain.json").write_text("{}", encoding="utf-8")
+                (root / "stage_fixture.py").write_text(driver, encoding="utf-8")
                 result = self._run_candidate_msys2_step(
-                    name, fixture, root, PYTHON="fixture_python", MINGW_PREFIX=_bash_path(prefix),
+                    name, fixture, root, PYTHON="fixture_python", TEST_PYTHON=_bash_path(sys.executable),
+                    MINGW_PREFIX=_bash_path(prefix),
                     NAKAGAWA_TOOLCHAIN_JSON=_bash_path(root / "toolchain.json"),
-                    TEST_DIFFERENT_DLL=str(int(different)),
+                    TEST_STAGED=staged_as,
                 )
-                self.assertEqual(result.returncode, int(different), result.stderr)
+                failed = bool(diagnostic)
+                self.assertEqual(result.returncode, int(failed), result.stderr)
+                # Nothing in the step asks a program outside the pinned toolchain to compare.
+                self.assertFalse((root / "foreign-cmp-calls").exists(), result.stderr)
                 diagnostics = result.stderr.splitlines()
-                self.assertEqual(len(diagnostics), 1 + different, result.stderr)
+                self.assertEqual(len(diagnostics), 1 + failed, result.stderr)
                 self.assertEqual(diagnostics[0], "fixture runtime manifest verified")
                 staged = root / "dist" / "bin" / "SDL3.dll"
-                self.assertEqual(staged.read_bytes(), b"lOcked DLL" if different else contents)
-                self.assertEqual((root / "dist" / "toolchain.json").exists(), not different)
-                if different:
-                    self.assertTrue(diagnostics[1].startswith("SDL3_STAGED_DLL_MISMATCH:"), result.stderr)
+                self.assertEqual(staged.read_bytes(), staged_bytes)
+                self.assertEqual((root / "dist" / "toolchain.json").exists(), not failed)
+                if failed:
+                    self.assertTrue(diagnostics[1].startswith(f"stage_runtime_dlls: FAIL: {diagnostic}: "), result.stderr)
+                else:
+                    # The separator is the step's Python's: a MinGW build under MSYSTEM prints "/".
+                    self.assertRegex(result.stdout, r"SDL3\.dll in dist[\\/]bin has the bytes of ")
+                    self.assertIn(f"(SHA-256 {hashlib.sha256(contents).hexdigest()})", result.stdout)
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
         for name, context in (("pull_request_target", self._target()), ("workflow_run", self._ci()),

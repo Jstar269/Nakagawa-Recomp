@@ -228,6 +228,16 @@ else ifeq ($(CASE),hle-self-stop-unload)
 CASE_ID = 167
 else ifeq ($(CASE),hle-self-stop-helper)
 CASE_ID = 172
+# 196: #3939's start, stop, unload and reload of modules with no start routine, loaded from host0
+# (cases 197-199, the helpers, linked without crt0_prx).
+else ifeq ($(CASE),hle-module-nostart)
+CASE_ID = 196
+else ifeq ($(CASE),hle-nostart-helper)
+CASE_ID = 197
+else ifeq ($(CASE),hle-stoponly-helper)
+CASE_ID = 198
+else ifeq ($(CASE),hle-nostart-lib-helper)
+CASE_ID = 199
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
@@ -341,6 +351,9 @@ else ifeq ($(CASE),at3-decode)
 CASE_ID = 111
 else ifeq ($(CASE),at3-delay-sweep)
 CASE_ID = 150
+# #3703: synthetic non-silent AT3 tracks built in RAM, swept over fact delays (probe.c).
+else ifeq ($(CASE),at3-synth-sweep)
+CASE_ID = 177
 else ifeq ($(CASE),mpeg-ycbcr)
 CASE_ID = 151
 else ifeq ($(CASE),fake-success)
@@ -484,6 +497,11 @@ $(error unsupported CASE=$(CASE); see tests/fixtures/psp_oracle/README.md for th
 endif
 
 CFLAGS = -O2 -G0 -Wall -Wextra -std=c11 -DPSP_ORACLE_CASE=$(CASE_ID)
+ifeq ($(CASE),hle-stoponly-helper)
+CFLAGS += -DNK_HELPER_WITH_STOP=1
+else ifeq ($(CASE),hle-nostart-lib-helper)
+CFLAGS += -DNK_HELPER_LIBRARY=1
+endif
 ifeq ($(CASE),dma-size-matrix-cell)
 ifeq ($(strip $(DMAC_SIZE_REQUEST)),)
 $(error CASE=dma-size-matrix-cell requires DMAC_SIZE_REQUEST=<supported size>)
@@ -689,6 +707,25 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-self-stop-helper)
 TARGET = $(BUILD_DIR)/hle_self_stop_helper
 OBJS = $(BUILD_DIR)/probe_hle_self_stop_helper.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-module-nostart)
+TARGET = $(BUILD_DIR)/hle_module_nostart
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+# The three helper PRXs that case loads from host0 (probe_hle_nostart_helper.c), each built as
+# its own CASE. -nostartfiles drops crt0_prx (and with it module_start and the main thread),
+# and -e 0xffffffff leaves the ELF with no entry point (linkfile.prx's ENTRY(module_start)
+# would name a symbol that no longer exists). Each has its own export table below.
+else ifeq ($(CASE),hle-nostart-helper)
+TARGET = $(BUILD_DIR)/hle_nostart_helper
+OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
+LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
+else ifeq ($(CASE),hle-stoponly-helper)
+TARGET = $(BUILD_DIR)/hle_stoponly_helper
+OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
+LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
+else ifeq ($(CASE),hle-nostart-lib-helper)
+TARGET = $(BUILD_DIR)/hle_nostart_lib_helper
+OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
+LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
 else ifeq ($(CASE),hle-audio-rest)
 TARGET = $(BUILD_DIR)/hle_audio_rest
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -914,7 +951,7 @@ ifneq ($(filter ge-nan vram-mirror ge-timing cpu-timing,$(CASE)),)
 LIBS := -lpspgum -lpspgu $(LIBS)
 endif
 # #1096: the AT3 decode probes link the user-mode ATRAC and utility stubs they call.
-ifneq ($(filter at3-decode at3-delay-sweep,$(CASE)),)
+ifneq ($(filter at3-decode at3-delay-sweep at3-synth-sweep,$(CASE)),)
 LIBS += -lpspatrac3 -lpsputility
 endif
 # #302: the sceMpeg probe carries its own complete sceMpeg import block (probe.c: PSPSDK's
@@ -1269,6 +1306,15 @@ endif
 ifneq ($(filter $(BUILD_DIR)/probe_module_start.o,$(OBJS)),)
 PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
 endif
+# The #3939 helpers (probe_hle_nostart_helper.c) have no module_start: each export table names
+# only what that helper defines.
+ifeq ($(CASE),hle-nostart-helper)
+PRX_EXPORTS = $(BUILD_DIR)/nostart_exports.exp
+else ifeq ($(CASE),hle-stoponly-helper)
+PRX_EXPORTS = $(BUILD_DIR)/stoponly_exports.exp
+else ifeq ($(CASE),hle-nostart-lib-helper)
+PRX_EXPORTS = $(BUILD_DIR)/nostart_lib_exports.exp
+endif
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 ifeq ($(strip $(PSPSDK)),)
@@ -1284,6 +1330,11 @@ include $(PSPSDK)/lib/build.mak
 PYTHON ?= python3
 USER_MODE_IMPORT_GATE = $(FIXTURE_DIR)../../../tools/psp_oracle/user_mode_imports.py
 FIXUP = bash -c 'out=$$(psp-fixup-imports "$$1" 2>&1); rc=$$?; test -n "$$out" && echo "$$out"; echo "$$out" | grep -q "stubs out of order" && exit 1; test $$rc -eq 0 || exit $$rc; exec "$(PYTHON)" "$(USER_MODE_IMPORT_GATE)" $(USER_MODE_IMPORT_GATE_ARGS) "$$1"' --
+# The #3939 helpers call no import, so they have no .lib.stub section for psp-fixup-imports to
+# fix up (it stops with "no .lib.stub section found"); the user-mode import gate still runs.
+ifneq ($(filter hle-nostart-helper hle-stoponly-helper hle-nostart-lib-helper,$(CASE)),)
+FIXUP = bash -c 'exec "$(PYTHON)" "$(USER_MODE_IMPORT_GATE)" $(USER_MODE_IMPORT_GATE_ARGS) "$$1"' --
+endif
 .DELETE_ON_ERROR:
 
 # Make judges staleness by file times alone, but the case selects the flags every
@@ -1317,6 +1368,21 @@ $(BUILD_DIR)/probe_exports.exp: Makefile
 	printf '%s\n' 'PSP_BEGIN_EXPORTS' 'PSP_EXPORT_START(syslib, 0, 0x8000)' \
 		'PSP_EXPORT_FUNC_HASH(module_start)' 'PSP_EXPORT_FUNC_HASH(module_stop)' \
 		'PSP_EXPORT_VAR_HASH(module_info)' 'PSP_EXPORT_END' 'PSP_END_EXPORTS' > $@
+
+$(BUILD_DIR)/nostart_exports.exp: Makefile
+	printf '%s\n' 'PSP_BEGIN_EXPORTS' 'PSP_EXPORT_START(syslib, 0, 0x8000)' \
+		'PSP_EXPORT_VAR_HASH(module_info)' 'PSP_EXPORT_END' 'PSP_END_EXPORTS' > $@
+
+$(BUILD_DIR)/stoponly_exports.exp: Makefile
+	printf '%s\n' 'PSP_BEGIN_EXPORTS' 'PSP_EXPORT_START(syslib, 0, 0x8000)' \
+		'PSP_EXPORT_FUNC_HASH(module_stop)' 'PSP_EXPORT_VAR_HASH(module_info)' 'PSP_EXPORT_END' \
+		'PSP_END_EXPORTS' > $@
+
+$(BUILD_DIR)/nostart_lib_exports.exp: Makefile
+	printf '%s\n' 'PSP_BEGIN_EXPORTS' 'PSP_EXPORT_START(syslib, 0, 0x8000)' \
+		'PSP_EXPORT_VAR_HASH(module_info)' 'PSP_EXPORT_END' \
+		'PSP_EXPORT_START(NkNoStartHelper, 0, 0x0001)' 'PSP_EXPORT_FUNC_HASH(nk_nostart_value)' \
+		'PSP_EXPORT_END' 'PSP_END_EXPORTS' > $@
 
 $(BUILD_DIR)/mutex_imports.o: mutex_imports.S
 	$(CC) $(ASFLAGS) -c $< -o $@
@@ -1360,6 +1426,9 @@ $(BUILD_DIR)/probe_insn_trace.o: probe_insn_trace.c insn_trace_fixtures.h probe_
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/probe_hle_self_stop_helper.o: probe_hle_self_stop_helper.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/probe_hle_nostart_helper.o: probe_hle_nostart_helper.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/probe_module_start.o: probe_module_start.c probe_hle_harness.h
