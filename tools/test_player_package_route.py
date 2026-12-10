@@ -802,6 +802,38 @@ class TestRouteToolchainProbe(unittest.TestCase):
         with self.assertRaisesRegex(unittest.SkipTest, "SDL3 dependency is missing"):
             self._probe("error: the SDL3 dependency is missing; install it")
 
+    def test_only_a_passing_sdl3_probe_is_kept(self) -> None:
+        """#4032: a kept pass is reused; a failed probe (a SKIP) is asked again every time."""
+        scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
+        self.addCleanup(scratch.cleanup)
+        route = TestPlayerPackageRoute("test_homebrew_finds_its_own_files_in_its_memory_stick_folder")
+        binary_dir = Path(scratch.name)
+        for name in ("nakagawa_player", "test_package_builder", "test_player_state"):
+            (binary_dir / name).write_bytes(b"built")
+        route.player, route.harness, route.validator = (
+            binary_dir / "nakagawa_player", binary_dir / "test_package_builder",
+            binary_dir / "test_player_state")
+        probes: list[int] = []
+        answer = {"code": 2}
+
+        def make(command, **_kwargs):
+            self.assertIn("sdl3-check", command, "the binaries exist, so only the probe runs")
+            probes.append(answer["code"])
+            return subprocess.CompletedProcess(
+                command, answer["code"], "", "" if answer["code"] == 0 else "the SDL3 dependency is missing")
+
+        with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
+                patch.object(TestPlayerPackageRoute, "_sdl3_probes", {}), \
+                patch("shutil.which", return_value="tool"), patch("subprocess.run", side_effect=make):
+            for _ in range(2):
+                with self.assertRaises(unittest.SkipTest):
+                    route.skip_if_toolchain_unavailable()
+            self.assertEqual(probes, [2, 2], "a failed probe was reused")
+            answer["code"] = 0
+            route.skip_if_toolchain_unavailable()
+            route.skip_if_toolchain_unavailable()
+            self.assertEqual(probes, [2, 2, 0], "a passing probe runs once for the same inputs")
+
 
 class TestReleaseLayoutRules(unittest.TestCase):
     """Each rule release_layout_problems holds a release folder to, on a synthetic bundle (#3458).
@@ -1221,23 +1253,33 @@ def build_failure_report(
     return "\n".join(parts)
 
 
-def route_make_jobs() -> int:
+def route_make_jobs(environment: Mapping[str, str] | None = None) -> int:
     """Make jobs for the class's player build: the package route's own job count (#4032).
 
     The player, validator and harness objects are independent compiles, as the package
     route's own `make compile` treats them; a serial Make spent four minutes of the
     module's time there. The count is the planner's sizing (at most its balanced cap, within
     the CPUs and the free memory), at ROUTE_MAKE_JOB_BYTES a job: these are the runtime's
-    and the player's own sources, not a title's generated units.
+    and the player's own sources, not a title's generated units. A machine that runs
+    several builds at once names each one's share of the CPUs in NK_BUILD_JOBS; a positive
+    whole number there lowers the count to it, and any other value leaves the planner's.
     """
     import title_codegen_plan
 
+    env = os.environ if environment is None else environment
     jobs, _reason = title_codegen_plan.package_build_jobs(
         cpu_count=os.process_cpu_count(),
         available_bytes=title_codegen_plan.available_physical_memory(),
         job_bytes=ROUTE_MAKE_JOB_BYTES,
     )
+    share = env.get(ROUTE_MAKE_JOBS_SHARE_ENV, "").strip()
+    if share.isdigit() and int(share) > 0:
+        return min(int(jobs), int(share))
     return int(jobs)
+
+
+#: The CPU share a machine-wide build lock gives each build it runs (a job count).
+ROUTE_MAKE_JOBS_SHARE_ENV = "NK_BUILD_JOBS"
 
 
 #: Memory allowed one compile of the player build: a runtime or player source, not a title's
@@ -1249,11 +1291,15 @@ def sdl3_probe_key(root: Path, build_root: Path, environment: Mapping[str, str])
     """What one `make sdl3-check` result may be reused for (#4032).
 
     The probe's answer comes from the Makefile and its mk/ fragments as Make parses them in
-    this environment (PATH, the SDL3 and Vulkan locations), for this BUILD_ROOT. A change to
-    any of them gives another key, so the probe runs again.
+    this environment (PATH, the SDL3 and Vulkan locations), for this BUILD_ROOT, and from the
+    discovery code they run (tools/nk_doctor_checks.py, tools/vulkan_sdk.py). A change to any
+    of them gives another key, so the probe runs again. The SDL3 and Vulkan files that
+    discovery finds on disk are not in the key: only a passing probe is kept, and every build
+    after it discovers them again itself (skip_if_toolchain_unavailable).
     """
     digest = hashlib.sha256(build_root.as_posix().encode("utf-8") + b"\0")
-    for path in [root / "Makefile", *sorted((root / "mk").glob("*.mk"))]:
+    for path in [root / "Makefile", *sorted((root / "mk").glob("*.mk")),
+                 root / "tools" / "nk_doctor_checks.py", root / "tools" / "vulkan_sdk.py"]:
         digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
         digest.update(path.read_bytes() + b"\0")
     for name, value in sorted(environment.items()):
@@ -1317,12 +1363,30 @@ class TestObjectCacheSeed(unittest.TestCase):
                                      f"a stale seed was reused after its {what} changed")
                     self.assertFalse(fetched.exists())
 
+    def test_player_build_jobs_keep_to_the_machine_s_share(self):
+        planner = "title_codegen_plan.package_build_jobs"
+        with patch(planner, return_value=(8, "")):
+            self.assertEqual(route_make_jobs({}), 8)
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "3"}), 3)
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: " 3 "}), 3)
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "12"}), 8,
+                             "a share above the planner's count does not raise it")
+            for ignored in ("", "0", "-2", "three", "2.5"):
+                with self.subTest(share=ignored):
+                    self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: ignored}), 8)
+        with patch(planner, return_value=(2, "")):
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "3"}), 2,
+                             "the planner's memory bound still holds under a larger share")
+
     def test_a_kept_sdl3_probe_is_reused_only_for_the_same_makefiles_environment_and_root(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "checkout"
             (root / "mk").mkdir(parents=True)
             (root / "Makefile").write_text("include mk/sdl3.mk\n", encoding="utf-8")
             (root / "mk" / "sdl3.mk").write_text("SDL3_DIR ?= /ucrt64\n", encoding="utf-8")
+            (root / "tools").mkdir()
+            for name in ("nk_doctor_checks.py", "vulkan_sdk.py"):
+                (root / "tools" / name).write_text("# discovery\n", encoding="utf-8")
             build_root = Path(scratch) / "build"
             environment = {"PATH": "/ucrt64/bin", "VULKAN_SDK": "/ucrt64"}
 
@@ -1342,6 +1406,9 @@ class TestObjectCacheSeed(unittest.TestCase):
             changed["a new mk fragment"] = key()
             (root / "Makefile").write_text("include mk/sdl3.mk mk/new.mk\n", encoding="utf-8")
             changed["the Makefile"] = key()
+            for name in ("nk_doctor_checks.py", "vulkan_sdk.py"):
+                (root / "tools" / name).write_text("# discovery, changed\n", encoding="utf-8")
+                changed[name] = key()
             for what, other in changed.items():
                 with self.subTest(changed=what):
                     self.assertNotEqual(other, same, f"a kept probe was reused after {what} changed")
@@ -1517,7 +1584,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
                  f"BUILD_ROOT={self.binary_dir.as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True,
             )
-            self._sdl3_probes[probe_key] = probe
+            # Only a passing probe is kept. Every build after it runs Make's own SDL3
+            # discovery again, from the files on disk, so a kept pass can never stand in
+            # for a build; a failed probe (a SKIP) is asked again, never reused.
+            if probe.returncode == 0:
+                self._sdl3_probes[probe_key] = probe
         self.skip_if_toolchain_unusable(probe)
         for binary in (self.player, self.harness, self.validator):
             if not binary.is_file():
