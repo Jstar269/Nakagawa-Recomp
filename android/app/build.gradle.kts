@@ -295,7 +295,7 @@ fun releaseSigningFrom(
         "release signing with ${localBundles.joinToString(" and ")}: an APK that bundles them is a local build " +
             "that carries the build machine's paths and is never signed for release"
     }
-    val (store, storePassword, alias, keyPassword) = named.values.map { it!! }
+    val (store, alias, storePassword, keyPassword) = named.values.map { it!! }
     val storeFile = File(store)
     require(storeFile.isAbsolute) { "the release keystore must be named by its absolute path" }
     require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath())) {

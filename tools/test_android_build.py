@@ -1284,6 +1284,13 @@ class AndroidReleaseSigningTests(unittest.TestCase):
         self.assertIn('setting(null, "NK_ANDROID_SIGNING_KEY_PASSWORD")', function)
         self.assertIn('setting("nk.signing.storeFile", "NK_ANDROID_SIGNING_STORE_FILE")', function)
         self.assertIn('setting("nk.signing.keyAlias", "NK_ANDROID_SIGNING_KEY_ALIAS")', function)
+        # The four values are taken in the order the map names them: a destructuring in another
+        # order hands the alias to the store password (Gradle's own check caught that once).
+        order = [function.index(f'"{name}" to setting(') for name in (
+            "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE", "nk.signing.keyAlias or NK_ANDROID_SIGNING_KEY_ALIAS",
+            "NK_ANDROID_SIGNING_STORE_PASSWORD", "NK_ANDROID_SIGNING_KEY_PASSWORD")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("val (store, alias, storePassword, keyPassword) = named.values.map { it!! }", function)
         # A password given as a property is refused, not ignored, so it is never silently on a
         # command line or in a properties file.
         self.assertRegex(function, r'for \(name in listOf\("nk\.signing\.storePassword", "nk\.signing\.keyPassword"\)\) \{\s*'
