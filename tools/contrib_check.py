@@ -537,6 +537,12 @@ TREE_READER_DECLARED_SCANS: dict[str, tuple[tuple[tuple[str, str, bool], ...], s
         "tree_sources() rglobs root / scope for each scope its caller passes, the default SCOPES or, "
         "for the message-box guard, src",
     ),
+    "tools.test_third_party_notices": (
+        tuple(("src", pattern, True) for pattern in
+              ("LICENSE*", "LICENCE*", "COPYING*", "License*", "MIT*", "Apache*")),
+        "_vendored_directory() globs each folder from a runtime source's up to src/rt for its licence text, "
+        "a list it takes from the build files",
+    ),
 }
 
 #: Tree readers that a ``src/`` or ``tests/native/`` change does not select locally: each heavy module
@@ -1415,6 +1421,122 @@ def _scope_maps(tree: ast.AST) -> tuple[dict[int, int], dict[int, int]]:
 _PATH_METHODS = frozenset({"joinpath", "resolve", "absolute", "expanduser", "with_name", "relative_to"})
 
 
+class _Mutation(NamedTuple):
+    """A container filled in place after it is bound: ``key`` is the container, ``elements`` the values added
+    one at a time (``append``, ``add``, ``insert``, an item assignment), ``items`` the sequences whose items are
+    added (``extend``, a slice assignment), ``pairs`` the (key, value) entries added to a mapping
+    (``setdefault``, ``update``, an item assignment) and ``opaque`` the added values whose shape is not known."""
+    key: str
+    scope: int
+    elements: list[ast.expr]
+    items: list[ast.expr]
+    pairs: list[tuple[ast.expr, ast.expr]]
+    opaque: list[ast.expr]
+
+
+def _mutations(tree: ast.AST, scope_of: Mapping[int, int]) -> list[_Mutation]:
+    """The in-place fills of a container in *tree*: ``F.append(x)``, ``F.extend(xs)``, ``D["k"] = x``,
+    ``F[:] = xs``, ``D.setdefault(k, x)``, ``D.update(...)``, and the unbound ``list.append(F, x)``."""
+    out: list[_Mutation] = []
+    for node in _walk(tree):
+        scope = scope_of.get(id(node), 0)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            target: ast.AST = node.func.value
+            args = list(node.args)
+            if isinstance(target, ast.Name) and target.id in {"list", "dict", "set", "deque"} and args:
+                target, args = args[0], args[1:]
+            key = _dotted_key(target)
+            if key is None:
+                continue
+            method = node.func.attr
+            if method in {"append", "add", "appendleft"} and args:
+                out.append(_Mutation(key, scope, [args[0]], [], [], []))
+            elif method == "insert" and len(args) >= 2:
+                out.append(_Mutation(key, scope, [args[1]], [], [], []))
+            elif method in {"extend", "extendleft"} and args:
+                out.append(_Mutation(key, scope, [], [args[0]], [], []))
+            elif method == "setdefault" and len(args) >= 2:
+                out.append(_Mutation(key, scope, [args[1]], [], [(args[0], args[1])], []))
+            elif method == "update":
+                pairs: list[tuple[ast.expr, ast.expr]] = [
+                    (ast.Constant(k.arg), k.value) for k in node.keywords if k.arg is not None]
+                opaque = [k.value for k in node.keywords if k.arg is None]
+                for arg in args:
+                    if isinstance(arg, ast.Dict) and all(k is not None for k in arg.keys):
+                        pairs += [(k, v) for k, v in zip(arg.keys, arg.values, strict=True) if k is not None]
+                    else:
+                        opaque.append(arg)
+                out.append(_Mutation(key, scope, [v for _, v in pairs], [], pairs, opaque))
+            continue
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None:
+            targets, value = [node.target], node.value
+        for target_expr in targets:
+            if not isinstance(target_expr, ast.Subscript) or value is None:
+                continue
+            key = _dotted_key(target_expr.value)
+            if key is None:
+                continue
+            if isinstance(target_expr.slice, ast.Slice):
+                out.append(_Mutation(key, scope, [], [value], [], []))
+            else:
+                out.append(_Mutation(key, scope, [value], [], [(target_expr.slice, value)], []))
+    return out
+
+
+def _share_mutations(mutations: list[_Mutation], tree: ast.AST) -> list[_Mutation]:
+    """Each in-place fill, repeated for every name that holds the same container: ``G = F`` (then ``G.append(x)``
+    fills ``F``) and a container passed to a function of the module (``fill(F)`` where ``fill`` appends to its
+    parameter)."""
+    if not mutations:
+        return mutations
+    parent: dict[str, str] = {}
+
+    def find(key: str) -> str:
+        while parent.get(key, key) != key:
+            key = parent[key]
+        return key
+
+    def union(a: str | None, b: str | None) -> None:
+        if a is not None and b is not None:
+            parent[find(a)] = find(b)
+
+    defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for node in _walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs.setdefault(node.name, []).append(node)
+    for binding in _bindings(tree):
+        if not binding.aug and isinstance(binding.value, (ast.Name, ast.Attribute)):
+            union(_dotted_key(binding.target), _dotted_key(binding.value))
+    for node in _walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        callee = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        for definition in defs.get(callee, ()):
+            params = [a.arg for a in (*definition.args.posonlyargs, *definition.args.args)]
+            if params and params[0] in {"self", "cls"} and isinstance(fn, ast.Attribute):
+                params = params[1:]
+            for arg, param in zip(node.args, params, strict=False):
+                union(_dotted_key(arg), param)
+            by_name = {a.arg for a in definition.args.kwonlyargs} | set(params)
+            for keyword in node.keywords:
+                if keyword.arg in by_name:
+                    union(_dotted_key(keyword.value), keyword.arg)
+    members: dict[str, list[str]] = {}
+    for key in {*parent, *parent.values()}:
+        members.setdefault(find(key), []).append(key)
+    shared: list[_Mutation] = []
+    for mutation in mutations:
+        shared.append(mutation)
+        shared.extend(mutation._replace(key=other)
+                      for other in members.get(find(mutation.key), ()) if other != mutation.key)
+    return shared
+
+
 class _TreeFacts:
     """What the scan of one module knows besides its folder aliases (*env*): the sequences its constants bind
     (``FOLDERS = (RT, CORE)``, annotated, ``+=``, unpacked, walrus, a class attribute), and the names that
@@ -1432,6 +1554,8 @@ class _TreeFacts:
         self.scope_of, self.outer = _scope_maps(tree)
         self.class_bound = {id(stmt) for node in _walk(tree) if isinstance(node, ast.ClassDef)
                             for stmt in node.body}
+        self.mutations = _share_mutations(_mutations(tree, self.scope_of), tree)
+        self.dict_incomplete: set[str] = set()
         self.bearing: set[tuple[int, str]] = set()
         self.constructors: set[str] = set()
         self.rebound = {key for binding in self.bindings if binding.aug
@@ -1588,6 +1712,10 @@ class _TreeFacts:
                     self.bearing.update((id(fn), a.arg) for a, default in defaults if self.derives(default, outer))
             for call in calls:
                 self._bear_parameters(call, defs, in_class)
+            for mutation in self.mutations:
+                added = [*mutation.elements, *mutation.items, *mutation.opaque]
+                if any(self.derives(value, mutation.scope) for value in added):
+                    self.bearing.update({(0, mutation.key), (mutation.scope, mutation.key)})
             if len(self.bearing) == before:
                 break
 
@@ -1657,11 +1785,11 @@ class _TreeFacts:
             return sub(node.value)
         if isinstance(node, (ast.Name, ast.Attribute)):
             key = _dotted_key(node)
-            if key in self.constants:
-                return self.constants[key]
-            if key in self.dicts:
-                return [k for d in self.dicts[key] for k in d.keys if k is not None], True
-            return None
+            if key not in self.constants and key not in self.dicts:
+                return None
+            elements, complete = self.constants.get(key or "", ([], True))
+            keys = [k for d in self.dicts.get(key or "", []) for k in d.keys if k is not None]
+            return elements + keys, complete and key not in self.dict_incomplete
         if isinstance(node, ast.Dict):
             return [k for k in node.keys if k is not None], all(k is not None for k in node.keys)
         if isinstance(node, ast.IfExp):
@@ -1699,12 +1827,13 @@ class _TreeFacts:
             if not dicts:
                 return None
             pairs = [(k, v) for d in dicts for k, v in zip(d.keys, d.values, strict=True) if k is not None]
+            whole = _dotted_key(fn.value) not in self.dict_incomplete
             if name == "keys":
-                return [k for k, _ in pairs], True
+                return [k for k, _ in pairs], whole
             if name == "values":
-                return [v for _, v in pairs], True
+                return [v for _, v in pairs], whole
             tuples: list[ast.expr] = [ast.Tuple([k, v], ast.Load()) for k, v in pairs]
-            return tuples, True
+            return tuples, whole
         if name in _SEQUENCE_WRAPPERS and first is not None:
             if name == "filter":
                 return sub(node.args[1]) if len(node.args) > 1 else None
@@ -1751,9 +1880,28 @@ class _TreeFacts:
                     elif binding.aug or self.derives(binding.whole, scope):
                         elements, _complete = constants.get(key, ([], True))
                         constants[key] = (elements, False)
-            if constants == self.constants and dicts == self.dicts:
+            incomplete: set[str] = set()
+            for mutation in self.mutations:
+                elements, complete = constants.get(mutation.key, ([], True))
+                elements = elements + mutation.elements
+                for added in mutation.items:
+                    found = self.items_of(added, mutation.scope)
+                    if found is None:
+                        complete = False
+                    else:
+                        elements, complete = elements + found[0], complete and found[1]
+                constants[mutation.key] = (elements, complete)
+                if mutation.pairs:
+                    dicts.setdefault(mutation.key, []).append(
+                        ast.Dict([k for k, _ in mutation.pairs], [v for _, v in mutation.pairs]))
+                if mutation.opaque:
+                    incomplete.add(mutation.key)
+            shape = ({k: (len(v[0]), v[1]) for k, v in constants.items()}, {k: len(v) for k, v in dicts.items()})
+            settled = shape == ({k: (len(v[0]), v[1]) for k, v in self.constants.items()},
+                                {k: len(v) for k, v in self.dicts.items()})
+            self.constants, self.dicts, self.dict_incomplete = constants, dicts, incomplete
+            if settled:
                 break
-            self.constants, self.dicts = constants, dicts
 
 
 def _bind_target(target: ast.AST, element: ast.expr, out: dict[str, ast.expr]) -> None:
@@ -1849,7 +1997,8 @@ def _scans_of(
 
 def _unfollowed_text(node: ast.AST, why: str) -> str:
     use = _glob_use(node)
-    spelled = ast.unparse(use.owner) + "." + use.attr if use is not None and use.owner is not None         else ast.unparse(node)
+    spelled = (ast.unparse(use.owner) + "." + use.attr
+               if use is not None and use.owner is not None else ast.unparse(node))
     return f"line {getattr(node, 'lineno', 0)}: {spelled} ({why})"
 
 
@@ -2118,7 +2267,10 @@ def tree_reading_modules(
     written tuple, list, set or dict, or over a module, class or instance constant bound to one (plain,
     annotated, ``+=``, unpacked, walrus, ``*``), through ``enumerate`` (a positional or keyword ``start``),
     ``zip``, ``reversed``, ``sorted``, ``list``, ``tuple``, ``set``, ``frozenset``, ``iter``, ``filter``,
-    ``itertools.chain``, a slice, ``+``, ``*``, a conditional, ``.keys()``, ``.values()`` and ``.items()``;
+    ``itertools.chain``, a slice, ``+``, ``*``, a conditional, ``.keys()``, ``.values()`` and ``.items()``; a
+    container filled in place after it is bound (``append``, ``add``, ``insert``, ``extend``, ``setdefault``,
+    ``update``, an item or slice assignment, the unbound ``list.append(F, x)``), also through an alias
+    (``G = F``) or a parameter of a function of the module (``fill(F)``);
     ``X.glob``, ``X.rglob``, either method named without a call (``map(X.glob, ...)``), ``Path.glob(X, p)``
     and ``getattr(X, "glob")``.  A glob of anything derived from such a folder that is not followed (a
     function's result, a parameter or a callback that a call hands one, ``RT.parent``, ``RT / name``,
@@ -2129,7 +2281,9 @@ def tree_reading_modules(
     Not seen, and not reported: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" /
     "rt" / "*.c"))``), a glob of the root whose pattern the module computes, a path built on the root from
     a computed name that shows no ``src/`` or ``tests/`` part (``ROOT / name``), a folder from a parameter that
-    no call in the module hands a folder, a helper loaded with ``importlib``, and a helper chain: a helper
+    no call in the module hands a folder, a container filled through a call the module does not define or
+    through an expression (``fill(list(F))``, ``setattr``, ``globals()``), a helper loaded with ``importlib``, and
+    a helper chain: a helper
     that reaches the tree through another helper module or through a method of one of its classes (only
     calls between a helper's own top-level functions are followed).  *declared* (``TREE_READER_DECLARED_SCANS`` for
     this checkout, none for another *root*) adds the scans of such a read to a module that still

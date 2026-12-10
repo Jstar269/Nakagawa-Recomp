@@ -837,6 +837,24 @@ class TestSourceFileTestSelection(unittest.TestCase):
         "import_from_package": "from tools import paths\nlist(paths.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
         "unbound_method": "list(Path.glob(RT, '*.c'))\nlist(Path.rglob(CORE, '*.c'))",
         "getattr_method": "list(getattr(RT, 'glob')('*.c'))\nlist(getattr(CORE, 'rglob')('*.c'))",
+        # a container filled in place after it is bound
+        "fill_append": "F = []\nF.append(RT)\nF.append(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_extend": "F = [RT]\nF.extend([CORE])\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_extend_constant": "F = [RT]\nG = (CORE,)\nF.extend(G)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_insert": "F = [RT]\nF.insert(0, CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_add": "F = set()\nF.add(RT)\nF.add(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_slice": "F = []\nF[:] = [RT, CORE]\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_item": "D = {}\nD['rt'] = RT\nD['core'] = CORE\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_item_list": "F = [None, None]\nF[0] = RT\nF[1] = CORE\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_setdefault": "D = {}\nD.setdefault('rt', RT)\nD.setdefault('core', CORE)\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_update": "D = {}\nD.update({'rt': RT})\nD.update(core=CORE)\nfor k, d in D.items():\n    list(d.glob('*.c'))",
+        "fill_unbound": "F = []\nlist.append(F, RT)\nlist.extend(F, [CORE])\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_attribute": ("class T:\n    def __init__(self):\n        self.F = []\n        self.F.append(RT)\n"
+                           "        self.F.append(CORE)\n    def run(self):\n        for d in self.F:\n"
+                           "            list(d.glob('*.c'))"),
+        "fill_in_function": "F = []\ndef add():\n    F.append(RT)\n    F.append(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_through_alias": "F = []\nG = F\nG.append(RT)\nG.append(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_through_parameter": "def fill(out):\n    out.append(RT)\n    out.append(CORE)\nF = []\nfill(F)\nfor d in F:\n    list(d.glob('*.c'))",
         "import_alias_then_loop": "from paths import RT as R\nfor d in (R, CORE):\n    list(d.glob('*.c'))",
     }
     _REPORTED = {
@@ -875,6 +893,12 @@ class TestSourceFileTestSelection(unittest.TestCase):
         "partial": "from functools import partial\ndef scan(d, p):\n    return list(d.glob(p))\npartial(scan, RT)",
         "constructor": ("class S:\n    def __init__(self, folder):\n        self.folder = folder\n"
                         "    def run(self):\n        return list(self.folder.glob('*.c'))\nS(RT).run()"),
+        # a container filled in place with something the guard cannot read
+        "fill_extend_computed": "def more():\n    return []\nF = [RT]\nF.extend(more())\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_update_computed": "def more():\n    return {}\nD = {'a': RT}\nD.update(more())\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_append_computed": "def pick(x):\n    return x\nF = []\nF.append(pick(RT))\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_item_computed": "def pick(x):\n    return x\nD = {}\nD['k'] = pick(RT)\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_empty_then_derived": "F = []\nF.append(RT.parent)\nfor d in F:\n    list(d.glob('*.c'))",
         # a method called without its folder, or a folder changed after it is named
         "unbound_method_mapped": "list(map(Path.glob, BOTH, ['*.c'] * 2))",
         "method_caller": "from operator import methodcaller\nlist(methodcaller('glob', '*.c')(RT))",
