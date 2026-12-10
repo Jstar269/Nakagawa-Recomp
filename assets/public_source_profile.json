@@ -2000,6 +2000,7 @@
     "tools/test_domain_mode.py",
     "tools/test_elf_bounds.py",
     "tools/test_enhancement_package.py",
+    "tools/test_enhancement_package_build.py",
     "tools/test_entry_frame_balance.py",
     "tools/test_env_registry.py",
     "tools/test_evf_c.py",
