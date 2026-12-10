@@ -340,11 +340,19 @@ ships no pack and downloads none: a pack is a folder you made yourself or got fr
 the layout PSP emulators use (a `textures.ini` and PNG files named for the textures they replace). A folder that
 holds a `textures.zip` is read from that ZIP.
 
+Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
+absence of regressions with a real game and pack have not been measured.
+
 1. Put the pack's folder anywhere on your PC.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
    `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
    it lists, and **Texture pack** turns on for that game.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
+
+Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as
+`NUL` anywhere in them are refused before the pack is read; supported extended-length drive and network-share folder paths remain usable.
+On POSIX, those device-like names remain ordinary folder names. A saved device-path choice is skipped when
+settings load, with a notice counting the skipped choices.
 
 Nakagawa reads the pack's list (the folder or ZIP and its `textures.ini`) when you choose it and again each time
 the game starts. If it cannot read that list (the folder or ZIP has gone, a file in its place is not an ordinary
@@ -396,10 +404,21 @@ with the result as a texture pack. Nakagawa ships no textures and no upscaler, a
    again the next time the game starts, and only this switch starts it: a game started from the library never dumps
    on its own, whatever your environment variables say. The row shows how many files are saved, and says why when the dump stops: the run
    wrote as much as it may, or a file could not be written (a full disk, for example). Movies, and pictures that
-   change every frame, are not saved. A file already in the folder is never replaced.
+   change every frame, are not saved. Images you enlarged or saved with another program are kept. A smaller mip
+   level the dump wrote itself can be refreshed when the game changes that level.
 3. Enlarge the PNG files with your upscaler, 2 to 6 times their size (the same on both sides), keeping each file's
    name. Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
+
+Dumping uses the texture scaler's workers and shares queue space and host memory with scaled, replacement and
+soft-shadow copies. Busy dumping can delay those images appearing as well as make the game run less smoothly;
+the game draws the original texture until its copy is ready. This contention has no measured bound for v0.1.0.
+
+At an ordinary exit, Nakagawa waits up to 10 seconds for files it handed to the workers. If they have not
+finished, the `TEX_DUMP: exit` log line's `writing=` count says how many remain, and a nearby note explains the
+timeout. **The dump can be incomplete even after an ordinary exit**, and temporary files may remain. A stop
+on another thread does not wait; a crash or forced termination cannot finish the queued writes. Allow time
+for files to finish before copying or editing the dump.
 
 The folder holds a `textures.ini` that tells Nakagawa how the files are named and which game they are for; leave
 it there. Keep the pack to
