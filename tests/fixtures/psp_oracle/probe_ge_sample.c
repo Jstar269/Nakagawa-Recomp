@@ -5656,8 +5656,9 @@ static int hle_run(void)
  * one record `<cell>` (19 words): those seven, then both, cpu, linear, other, missing,
  * unexpected, duplicate counts, the first "other" word's index and physical offset, the first
  * missing index (GX_SENTINEL when none), the window's size in bytes and the changed-outside
- * count. A row that does not finish ends the run: every later row is SKIP. A window larger than
- * the static buffer is SKIP with its size as the result.
+ * count. A row whose list is refused or does not finish ends the run: nothing more is queued and
+ * every later row is SKIP with GX_SENTINEL, except that after a cell gx-restore still compares
+ * the checksums. A window larger than the static buffer is SKIP with its size as the result.
  *
  * Safety. VRAM is touched only in this project's game context: when sceDisplayGetFrameBuf
  * reports no framebuffer scanned out (result >= 0, null address), as the ge-raster family's

@@ -22437,12 +22437,35 @@ class GeTransferMirrorHostTests(unittest.TestCase):
                     self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A5A5A5), cell)
 
     def test_an_empty_list_that_does_not_finish_skips_the_ram_control(self) -> None:
-        run = self._run(0, 0, 256, reject_enqueue=1)
-        self.assertEqual(run.records["ctl-enq-empty"][0], "FAIL")
-        self.assertEqual(run.enqueues, 1)
-        self.assertEqual(run.ok, 0)
-        for name in ("ctl-enq-ram", *self.CELLS, "gx-restore"):
-            self.assertEqual(run.records[name][:2], ("SKIP", 0xA5A5A5A5), name)
+        # Refused, or accepted with the GE still busy at the end of the wait: either way the
+        # RAM control is never queued (one enqueue in all) and every later row is SKIP.
+        for label, reject, busy, status in (("refused", 1, 0, "FAIL"), ("timeout", 0, 1, "TIMEOUT")):
+            with self.subTest(label):
+                run = self._run(0, 0, 256, reject_enqueue=reject, busy_from=busy)
+                self.assertEqual(run.records["ctl-enq-empty"][0], status)
+                self.assertEqual(run.enqueues, 1)
+                self.assertEqual(run.ok, 0)
+                for name in ("ctl-enq-ram", *self.CELLS, "gx-restore"):
+                    self.assertEqual(run.records[name][:2], ("SKIP", 0xA5A5A5A5), name)
+
+    def test_a_cell_that_does_not_finish_ends_the_run(self) -> None:
+        # Enqueue 3 is the first cell's, enqueue 8 the sixth (ctl-src-plain). A refused or
+        # timed-out cell queues nothing after it: every later cell is SKIP with 0xa5a5a5a5, and
+        # gx-restore still compares every granule and records whether the GE is idle.
+        for label, reject, busy, index, status in (("refused first", 3, 0, 0, "FAIL"),
+                                                   ("timeout first", 0, 3, 0, "TIMEOUT"),
+                                                   ("timeout sixth", 0, 8, 5, "TIMEOUT")):
+            with self.subTest(label):
+                run = self._run(0, 0, 256, reject_enqueue=reject, busy_from=busy)
+                self.assertEqual(run.enqueues, 3 + index)
+                self.assertEqual(run.ok, 0)
+                for cell in self.CELLS[:index]:
+                    self.assertEqual(run.records[cell][0], "PASS", cell)
+                self.assertEqual(run.records[self.CELLS[index]][0], status)
+                for cell in self.CELLS[index + 1:]:
+                    self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A5A5A5), cell)
+                status_restore, value, words = run.records["gx-restore"]
+                self.assertEqual((status_restore, value, words[1]), ("PASS", 0, 0 if busy else 1))
 
     def test_operator_instructions_state_the_guard_the_probe_runs(self) -> None:
         root = Path(__file__).resolve().parents[1]
