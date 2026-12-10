@@ -20,6 +20,7 @@ job already uses, which is where the POSIX half actually means something.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from pathlib import Path
@@ -272,14 +273,14 @@ class HarnessExitContractTests(unittest.TestCase):
     def test_only_a_skip_line_names_a_not_run(self) -> None:
         self.assertIsNone(_named_not_run(77, "nothing was skipped\n"))
         self.assertIsNone(_named_not_run(0, "SKIP a zero exit is not a not-run\n"))
-        reason = _named_not_run(77, "SKIP ms-stage-over-receipt: needs 403 characters\n")
+        reason = _named_not_run(77, "SKIP ms-limit-over: the test folder is already 200 characters\n")
         self.assertIsNotNone(reason)
-        self.assertIn("SKIP ms-stage-over-receipt", cast(str, reason))
+        self.assertIn("SKIP ms-limit-over", cast(str, reason))
 
     def test_a_named_not_run_is_reported_as_a_skip(self) -> None:
         with self.assertRaises(unittest.SkipTest) as caught:
-            self._finish(77, "SKIP ms-stage-over-receipt: needs 403 characters\n")
-        self.assertIn("SKIP ms-stage-over-receipt", str(caught.exception))
+            self._finish(77, "SKIP ms-limit-over: the test folder is already 200 characters\n")
+        self.assertIn("SKIP ms-limit-over", str(caught.exception))
 
     def test_a_77_without_a_named_skip_fails(self) -> None:
         with self.assertRaises(AssertionError):
@@ -301,7 +302,7 @@ class HarnessExitContractTests(unittest.TestCase):
             root = Path(tmp)
             (root / "nakagawa-leak").mkdir()
             run = subprocess.CompletedProcess(
-                ["harness"], 77, "SKIP ms-stage-over-receipt: needs 403 characters\n", ""
+                ["harness"], 77, "SKIP ms-limit-over: the test folder is already 200 characters\n", ""
             )
             # A SkipTest here would be reported as a skip, not a failure, so it is caught
             # by name: the skip must come after the leak check, not before it.
@@ -316,15 +317,23 @@ class HarnessExitContractTests(unittest.TestCase):
                 self.fail("a leaked developer-profile folder did not fail the run")
 
     def test_a_real_command_is_held_to_the_same_contract(self) -> None:
-        # Drives the one function the gate spawns a harness through. Deleting that call
-        # from _build_and_run cannot leave this green: this command is a real process.
+        # Drives the one function the gate spawns a harness through, with a real process.
+        # That _build_and_run uses it is held by the next test.
         command = [sys.executable, "-c",
-                   "print('SKIP ms-stage-over-receipt: needs 403 characters'); "
+                   "print('SKIP ms-limit-over: the test folder is already 200 characters'); "
                    "raise SystemExit(77)"]
         with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
             with self.assertRaises(unittest.SkipTest) as caught:
                 _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp))
-        self.assertIn("SKIP ms-stage-over-receipt", str(caught.exception))
+        self.assertIn("SKIP ms-limit-over", str(caught.exception))
+
+    def test_every_native_harness_is_spawned_through_the_contract(self) -> None:
+        # _build_and_run is what every native test below runs its harness through. One that
+        # spawned the harness itself would run without this contract, and a host that names a
+        # NOT_RUN would then fail there while every test above stays green.
+        body = inspect.getsource(_build_and_run)
+        self.assertIn("return _run_harness(", body)
+        self.assertNotIn("subprocess.run([str(out)]", body)
 
 
 class NativeHostBackendTests(unittest.TestCase):
