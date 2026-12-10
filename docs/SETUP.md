@@ -624,6 +624,12 @@ usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
+None of this applies to **BUILD PACKAGE** from the release ZIP. The player sets `VULKAN_SDK` to the
+bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title builds against the
+ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
+whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
+`PREREQUISITE_BUNDLE_INVALID` naming the missing file.
+
 ## 1. Install the core toolchain
 
 Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run:
