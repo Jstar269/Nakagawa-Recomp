@@ -59,7 +59,7 @@ from functools import lru_cache
 import math
 import os
 from pathlib import Path, PurePosixPath
-from typing import IO, Callable
+from typing import IO, Callable, NamedTuple
 import re
 import shutil
 import signal
@@ -763,6 +763,18 @@ def _is_checkout_root(node: ast.AST, anchors: frozenset[str]) -> bool:
     return False
 
 
+def _walk(tree: ast.AST) -> list[ast.AST]:
+    """``list(ast.walk(tree))``, kept on the tree: the scans below each walk a module several times."""
+    cached = getattr(tree, "_nk_walk", None)
+    if cached is None:
+        cached = list(ast.walk(tree))
+        try:
+            tree._nk_walk = cached  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
+    return cached  # type: ignore[no-any-return]
+
+
 def _root_anchors(tree: ast.AST) -> frozenset[str]:
     """Names a ``tools/`` module binds to the checkout's root: ``ROOT = Path(__file__).resolve().parents[1]``,
     ``ROOT = TOOLS.parent``, ``from x import ROOT``, ``REPO = ROOT``, and a parameter whose default is one
@@ -770,11 +782,11 @@ def _root_anchors(tree: ast.AST) -> frozenset[str]:
     so ``tmp / "src" / "rt"`` is not the checkout's ``src/rt`` (#3609)."""
     anchors: set[str] = set()
     tools_dirs: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.ImportFrom):
             anchors.update(alias.asname or alias.name for alias in node.names if alias.name in _ROOT_NAMES)
-    assigns = [(n.targets[0].id, n.value) for n in ast.walk(tree)
-               if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    assigns = [(b.target.id, b.value) for b in _bindings(tree)
+               if isinstance(b.target, ast.Name) and b.value is not None and not b.aug]
     for _ in range(3):
         for name, value in assigns:
             if _file_parent_depth(value) == 1:
@@ -787,7 +799,7 @@ def _root_anchors(tree: ast.AST) -> frozenset[str]:
                       and isinstance(value.args[0], ast.Name) and value.args[0].id in tools_dirs)):
                 anchors.add(name)
     names = frozenset(anchors)
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             positional = [*args.posonlyargs, *args.args]
@@ -866,8 +878,8 @@ def _resolve_path_call(
     for index, arg in enumerate(node.args):
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             parts.append(arg.value)
-        elif isinstance(arg, ast.Name) and arg.id in env:
-            parts.append(env[arg.id])
+        elif not isinstance(arg, ast.Constant) and (known := _folder_of(arg, env, anchors)) is not None:
+            parts.append(known)
         elif index == 0 and base is None and (anchors is None or _is_checkout_root(arg, anchors)):
             # Leading anchor such as ROOT or str(ROOT) in os.path.join(ROOT, "src", ...)
             continue
@@ -879,37 +891,29 @@ def _resolve_path_call(
     return _extract_source_prefix(joined)
 
 
-def _source_path_env(tree: ast.AST, anchors: frozenset[str] | None = None) -> dict[str, str]:
-    """Names a test module assigns a path under ``src/`` or ``tests/native/`` (``RT = ROOT / "src" / "rt"``);
-    *anchors* as in ``_join_path_div``.  With *anchors* an attribute is keyed apart from a plain name
-    (``_attribute_key``), and a class attribute is both."""
-    env: dict[str, str] = {}
-    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1]
-    in_class = {id(stmt) for node in ast.walk(tree) if isinstance(node, ast.ClassDef) for stmt in node.body}
-    for _ in range(2):
-        for assign in assigns:
-            target = assign.targets[0]
+def _source_path_env(
+    tree: ast.AST, anchors: frozenset[str] | None = None, seed: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Names a test module assigns a path under ``src/`` or ``tests/native/`` (``RT = ROOT / "src" / "rt"``,
+    annotated, in a chain ``A = B = RT``, unpacked ``A, B = RT, CORE``, a walrus); *anchors* as in
+    ``_join_path_div``, and *seed* the folders its imports give it (``_import_seed``).  With *anchors* an
+    attribute is keyed apart from a plain name (``_attribute_key``), and a class attribute is both."""
+    env: dict[str, str] = dict(seed or {})
+    bindings = [b for b in _bindings(tree) if b.value is not None and not b.aug]
+    in_class = {id(stmt) for node in _walk(tree) if isinstance(node, ast.ClassDef) for stmt in node.body}
+    for _ in range(3):
+        for binding in bindings:
+            target, value = binding.target, binding.value
+            assert value is not None
             keys = (
-                [target.id] + ([_attribute_key(target.id, anchors)] if id(assign) in in_class else [])
+                [target.id] + ([_attribute_key(target.id, anchors)] if id(binding.stmt) in in_class else [])
                 if isinstance(target, ast.Name)
-                else [_attribute_key(target.attr, anchors)] if isinstance(target, ast.Attribute)
-                else []
+                else [_attribute_key(target.attr, anchors)]
             )
-            if not keys:
-                continue
             resolved: str | None = None
-            if isinstance(assign.value, ast.BinOp) and isinstance(assign.value.op, ast.Div):
-                resolved = _resolve_path_div(assign.value, env, anchors)
-            elif isinstance(assign.value, ast.Call):
-                resolved = _resolve_path_call(assign.value, env, anchors)
-            elif isinstance(assign.value, ast.Constant) and isinstance(assign.value.value, str):
-                candidate = _normalise_repo_path(assign.value.value)
-                if candidate in {"src", "tests/native"} or candidate.startswith(SOURCE_TEST_ROOTS):
-                    resolved = candidate
-            elif isinstance(assign.value, ast.Name):
-                resolved = env.get(assign.value.id)
-            elif isinstance(assign.value, ast.Attribute):
-                resolved = env.get(_attribute_key(assign.value.attr, anchors))
+            if isinstance(value, (ast.BinOp, ast.Call, ast.Name, ast.Attribute)) or (
+                    isinstance(value, ast.Constant) and isinstance(value.value, str)):
+                resolved = _folder_of(value, env, anchors)
             if resolved:
                 env.update(dict.fromkeys(keys, resolved))
     return env
@@ -1256,15 +1260,22 @@ def _narrowed_classes(module_name: str, module_path: Path, text: str, scopes: di
 _Scan = tuple[str, str, bool]
 
 
-def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str]) -> str | None:
-    """The ``src/`` or ``tests/native/`` folder an expression names (see ``_scan_of``), or None."""
+def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str] | None) -> str | None:
+    """The ``src/`` or ``tests/native/`` folder an expression names (see ``_scans_of``), or None."""
     if isinstance(node, ast.Name):
         return env.get(node.id)
     if isinstance(node, ast.Attribute):
         return env.get(_attribute_key(node.attr, anchors))
+    if isinstance(node, ast.NamedExpr):
+        return _folder_of(node.value, env, anchors)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         return _resolve_path_div(node, env, anchors)
     if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and fn.attr in _SAME_FOLDER_METHODS and not node.args:
+            return _folder_of(fn.value, env, anchors)
+        if isinstance(fn, ast.Name) and fn.id == "str" and len(node.args) == 1 and not node.keywords:
+            return _folder_of(node.args[0], env, anchors)
         return _resolve_path_call(node, env, anchors)
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         candidate = _normalise_repo_path(node.value)
@@ -1273,151 +1284,756 @@ def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str]) -> s
     return None
 
 
-def _sequence_items(node: ast.AST, constants: Mapping[str, list[ast.expr]]) -> list[ast.expr] | None:
-    """The elements of a written tuple or list, or of a module constant bound to one (``FOLDERS = (RT, CORE)``)."""
-    if isinstance(node, (ast.Tuple, ast.List)):
-        return list(node.elts)
+#: ``Path`` methods that return the same folder (``RT.resolve()``).
+_SAME_FOLDER_METHODS = frozenset({"resolve", "absolute", "expanduser"})
+
+
+def _folders_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str] | None) -> list[str]:
+    """Every folder an expression can name: ``_folder_of``, or each branch of ``RT if x else CORE``,
+    ``a or b`` and a walrus."""
+    if isinstance(node, ast.IfExp):
+        return _folders_of(node.body, env, anchors) + _folders_of(node.orelse, env, anchors)
+    if isinstance(node, ast.BoolOp):
+        return [folder for value in node.values for folder in _folders_of(value, env, anchors)]
+    if isinstance(node, ast.NamedExpr):
+        return _folders_of(node.value, env, anchors)
+    folder = _folder_of(node, env, anchors)
+    return [] if folder is None else [folder]
+
+
+class _Binding(NamedTuple):
+    """One binding of a name or attribute: ``target`` takes ``value`` (None when the module computes it
+    in a way that gives no value per target, an unpacked call), ``whole`` is the whole right-hand side,
+    ``aug`` is true for ``+=`` and its kin, and ``stmt`` is the statement that binds it."""
+    target: ast.Name | ast.Attribute
+    value: ast.expr | None
+    whole: ast.expr
+    aug: bool
+    stmt: ast.AST
+
+
+def _flatten_target(
+    target: ast.AST, value: ast.expr | None, whole: ast.expr, aug: bool, stmt: ast.AST, out: list[_Binding],
+) -> None:
+    if isinstance(target, (ast.Name, ast.Attribute)):
+        out.append(_Binding(target, value, whole, aug, stmt))
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        if (isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+                and not any(isinstance(e, ast.Starred) for e in (*value.elts, *target.elts))):
+            for part, item in zip(target.elts, value.elts, strict=True):
+                _flatten_target(part, item, whole, aug, stmt, out)
+        else:
+            for part in target.elts:
+                _flatten_target(part, None, whole, aug, stmt, out)
+    elif isinstance(target, ast.Starred):
+        _flatten_target(target.value, None, whole, aug, stmt, out)
+
+
+def _bindings(tree: ast.AST) -> list[_Binding]:
+    """Every name or attribute a module binds by ``=`` (a chain ``A = B = x`` and an unpacking
+    ``A, B = x, y`` included), an annotated ``=``, an augmented ``=`` and a walrus."""
+    cached = getattr(tree, "_nk_bindings", None)
+    if cached is not None:
+        return list(cached)
+    out: list[_Binding] = []
+    for node in _walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                _flatten_target(target, node.value, node.value, False, node, out)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _flatten_target(node.target, node.value, node.value, False, node, out)
+        elif isinstance(node, ast.AugAssign):
+            _flatten_target(node.target, node.value if isinstance(node.op, ast.Add) else None,
+                            node.value, True, node, out)
+        elif isinstance(node, ast.NamedExpr):
+            _flatten_target(node.target, node.value, node.value, False, node, out)
+    try:
+        tree._nk_bindings = list(out)  # type: ignore[attr-defined]
+    except AttributeError:
+        pass
+    return out
+
+
+def _dotted_key(node: ast.AST) -> str | None:
+    """The key of a name or attribute in the sequence and taint maps: ``FOLDERS`` or ``.FOLDERS``."""
     if isinstance(node, ast.Name):
-        return constants.get(node.id)
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return "." + node.attr
     return None
 
 
-def _loop_bindings(
-    target: ast.AST, iterable: ast.AST, constants: Mapping[str, list[ast.expr]],
-) -> list[tuple[ast.expr, str]]:
-    """The (folder expression, name) pairs a ``for`` or a comprehension binds: ``for d in (RT, CORE)``,
-    ``for d in FOLDERS`` and ``for i, d in enumerate((RT, CORE))`` (#3934)."""
-    if (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
-            and iterable.func.id == "enumerate" and len(iterable.args) == 1):
-        if not (isinstance(target, ast.Tuple) and len(target.elts) == 2 and isinstance(target.elts[1], ast.Name)):
-            return []
-        items, name = _sequence_items(iterable.args[0], constants), target.elts[1].id
-    elif isinstance(target, ast.Name):
-        items, name = _sequence_items(iterable, constants), target.id
-    else:
-        return []
-    return [] if items is None else [(item, name) for item in items]
+def _target_keys(target: ast.AST) -> list[str]:
+    return [key for node in ast.walk(target) if isinstance(node, (ast.Name, ast.Attribute))
+            and (key := _dotted_key(node)) is not None]
 
 
-def _loop_scans(
-    node: ast.AST, tree: ast.Module, env: dict[str, str], anchors: frozenset[str], root: Path,
-) -> set[_Scan]:
-    """The scans of each ``for`` loop and comprehension under *node* that runs over a written or constant list
-    of folders, for each folder its name takes (``for directory in (RT, CORE): directory.rglob("*.c")``;
-    review of #3706).  A list the module computes, or a parameter, is not followed."""
-    constants = {
-        stmt.targets[0].id: list(stmt.value.elts)
-        for stmt in tree.body
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
-        and isinstance(stmt.value, (ast.Tuple, ast.List))
-    }
-    found: set[_Scan] = set()
-    for loop in ast.walk(node):
-        regions: list[tuple[ast.expr, ast.expr, Sequence[ast.AST]]]
-        if isinstance(loop, ast.For):
-            regions = [(loop.target, loop.iter, loop.body)]
+#: The calls that hand their (first or second) argument's items on unchanged, for the purpose of which folders
+#: a loop visits (an order, a type or a copy does not matter).
+_SEQUENCE_WRAPPERS = frozenset({"list", "tuple", "set", "frozenset", "sorted", "reversed", "iter", "filter"})
+
+#: One loop or comprehension generator: the loop node, its target, its iterable and its body.
+_Region = tuple[ast.AST, ast.expr, ast.expr, Sequence[ast.AST]]
+
+_Items = tuple[list[ast.expr], bool]
+
+
+def _loop_regions(tree: ast.AST) -> list[_Region]:
+    """Each ``for`` loop and comprehension generator in *tree*."""
+    regions: list[_Region] = []
+    for loop in _walk(tree):
+        if isinstance(loop, (ast.For, ast.AsyncFor)):
+            regions.append((loop, loop.target, loop.iter, loop.body))
         elif isinstance(loop, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-            regions = [(generator.target, generator.iter, [loop]) for generator in loop.generators]
+            regions.extend((loop, generator.target, generator.iter, [loop]) for generator in loop.generators)
+    return regions
+
+
+def _all_arguments(args: ast.arguments) -> list[ast.arg]:
+    return [*args.posonlyargs, *args.args, *args.kwonlyargs, *([args.vararg] if args.vararg else []),
+            *([args.kwarg] if args.kwarg else [])]
+
+
+def _scope_maps(tree: ast.AST) -> tuple[dict[int, int], dict[int, int]]:
+    """For each node, the id of the innermost function it is in (0 for the module), and for each function the
+    scope it is defined in."""
+    scope_of: dict[int, int] = {}
+    outer: dict[int, int] = {}
+    stack: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while stack:
+        node, scope = stack.pop()
+        scope_of[id(node)] = scope
+        inner = scope
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            outer[id(node)] = scope
+            inner = id(node)
+        stack.extend((child, inner) for child in ast.iter_child_nodes(node))
+    return scope_of, outer
+
+
+#: ``Path`` methods that give back the folder or a path under it.
+_PATH_METHODS = frozenset({"joinpath", "resolve", "absolute", "expanduser", "with_name", "relative_to"})
+
+
+class _TreeFacts:
+    """What the scan of one module knows besides its folder aliases (*env*): the sequences its constants bind
+    (``FOLDERS = (RT, CORE)``, annotated, ``+=``, unpacked, walrus, a class attribute), and the names that
+    hold a folder (or a sequence of them) the scan does not resolve (*bearing*, by function): a name bound to
+    an expression that derives from a folder, a loop target over one, a function that returns one, a parameter
+    a call hands one to.  A glob of a bearing name that no scan accounts for is reported by
+    ``tree_reader_unfollowed``."""
+
+    def __init__(self, tree: ast.AST, env: dict[str, str], anchors: frozenset[str],
+                 foreign: frozenset[str] = frozenset(), modules: Mapping[str, frozenset[str]] | None = None) -> None:
+        self.env, self.anchors, self.foreign = env, anchors, foreign
+        self.modules: Mapping[str, frozenset[str]] = modules or {}
+        self.bindings = _bindings(tree)
+        self.regions = _loop_regions(tree)
+        self.scope_of, self.outer = _scope_maps(tree)
+        self.class_bound = {id(stmt) for node in _walk(tree) if isinstance(node, ast.ClassDef)
+                            for stmt in node.body}
+        self.bearing: set[tuple[int, str]] = set()
+        self.constructors: set[str] = set()
+        self.rebound = {key for binding in self.bindings if binding.aug
+                        and not (isinstance(binding.stmt, ast.AugAssign) and isinstance(binding.stmt.op, ast.Add))
+                        for key in _target_keys(binding.target)}
+        self._derive_bearing(tree)
+        self.constants: dict[str, _Items] = {}
+        self.dicts: dict[str, list[ast.Dict]] = {}
+        self._derive_constants()
+
+    def scope(self, node: ast.AST) -> int:
+        return self.scope_of.get(id(node), 0)
+
+    def bears(self, key: str, scope: int) -> bool:
+        """True when *key* is a bearing name in *scope* or one it is nested in; ``.attr`` keys are global."""
+        if key.startswith("."):
+            return (0, key) in self.bearing
+        while True:
+            if (scope, key) in self.bearing:
+                return True
+            if scope == 0:
+                return False
+            scope = self.outer.get(scope, 0)
+
+    def global_bearing(self) -> frozenset[str]:
+        """The module-level names that bear a folder (for the modules that import them)."""
+        return frozenset(key for scope, key in self.bearing if scope == 0 or key.startswith("."))
+
+    def _keys_of(self, binding: _Binding) -> list[tuple[int, str]]:
+        """The (scope, key) a binding sets: its name in its scope, and for an attribute or a name bound in a
+        class body also ``.name`` (``self.name``), which is global."""
+        target = binding.target
+        if isinstance(target, ast.Attribute):
+            return [(0, "." + target.attr)]
+        keys = [(self.scope(binding.stmt), target.id)]
+        if id(binding.stmt) in self.class_bound:
+            keys.append((0, "." + target.id))
+        return keys
+
+    def derives(self, node: ast.AST, scope: int, depth: int = 0) -> bool:
+        """True when *node* is a checkout folder, a path under one, or a sequence or mapping of them, in a shape
+        the scan may not follow: the names *env* and *bearing* hold, ``RT / name``, ``RT.parent``,
+        ``Path(RT)``, ``sorted(...)`` of them, a conditional, a subscript, a call to a function that returns
+        one, a comprehension that yields one."""
+        if depth > 40:
+            return True
+        sub = self.derives
+        if isinstance(node, ast.Name):
+            return node.id in self.env or node.id in self.foreign or self.bears(node.id, scope)
+        if isinstance(node, ast.Attribute):
+            return (_attribute_key(node.attr, self.anchors) in self.env or self.bears("." + node.attr, scope)
+                    or node.attr in self.modules.get(_dotted_name(node.value) or "", ())
+                    or (node.attr == "parent" and sub(node.value, scope, depth + 1)))
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Div):
+                return (_folder_of(node, self.env, self.anchors) is not None or self._computed_source_path(node)
+                        or sub(node.left, scope, depth + 1))
+            return isinstance(node.op, (ast.Add, ast.Mult)) and (
+                sub(node.left, scope, depth + 1) or sub(node.right, scope, depth + 1))
+        if isinstance(node, ast.Call):
+            if _folder_of(node, self.env, self.anchors) is not None or self._computed_source_path(node):
+                return True
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if isinstance(fn, ast.Attribute) and (name in _PATH_METHODS or name in {"keys", "values", "items"}):
+                return sub(fn.value, scope, depth + 1)
+            if any(sub(arg, scope, depth + 1) for arg in (*node.args, *(k.value for k in node.keywords))):
+                return True
+            return self.bears(name if isinstance(fn, ast.Name) else "." + name, scope) if name else False
+        if isinstance(node, ast.Subscript):
+            return sub(node.value, scope, depth + 1)
+        if isinstance(node, ast.IfExp):
+            return sub(node.body, scope, depth + 1) or sub(node.orelse, scope, depth + 1)
+        if isinstance(node, ast.BoolOp):
+            return any(sub(value, scope, depth + 1) for value in node.values)
+        if isinstance(node, (ast.NamedExpr, ast.Starred, ast.FormattedValue)):
+            return sub(node.value, scope, depth + 1)
+        if isinstance(node, ast.JoinedStr):
+            return any(sub(part, scope, depth + 1) for part in node.values)
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return any(sub(element, scope, depth + 1) for element in node.elts)
+        if isinstance(node, ast.Dict):
+            return any(sub(part, scope, depth + 1) for part in (*node.keys, *node.values) if part is not None)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return sub(node.elt, scope, depth + 1)
+        return False
+
+    def _computed_source_path(self, node: ast.AST) -> bool:
+        """``ROOT / "src" / name``: a path under the checkout's ``src/`` or ``tests/native/`` whose last parts
+        the module computes, so no folder is known."""
+        parts: list[ast.expr] = []
+        cur: ast.AST = node
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                parts.append(cur.right)
+                cur = cur.left
+            parts.reverse()
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
+            parts, cur = list(node.args), node.func.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Path" and node.args:
+            parts, cur = list(node.args[1:]), node.args[0]
         else:
-            continue
-        for target, iterable, body in regions:
-            for folder_expr, name in _loop_bindings(target, iterable, constants):
-                folder = _folder_of(folder_expr, env, anchors)
-                if folder is None:
+            return False
+        if not _is_checkout_root(cur, self.anchors):
+            return False
+        leading: list[str] = []
+        for part in parts:
+            if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+                joined = "/".join(_normalise_repo_path(p) for p in leading if p)
+                return bool(joined) and (_extract_source_prefix(joined) is not None
+                                         or "tests/native".startswith(joined))
+            leading.append(part.value)
+        return False
+
+    def _derive_bearing(self, tree: ast.AST) -> None:
+        defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        in_class: set[int] = set()
+        for node in _walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs.setdefault(node.name, []).append(node)
+            elif isinstance(node, ast.ClassDef):
+                in_class.update(id(stmt) for stmt in node.body)
+        for node in _walk(tree):
+            if isinstance(node, ast.ClassDef):
+                # ``Scanner(RT)`` runs ``Scanner.__init__``: the class name stands for it, as a plain call.
+                defs.setdefault(node.name, []).extend(
+                    stmt for stmt in node.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and stmt.name == "__init__")
+                self.constructors.add(node.name)
+        calls = [n for n in _walk(tree) if isinstance(n, ast.Call)]
+        returned = {id(fn): [n.value for n in _walk(fn)
+                             if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and n.value is not None]
+                    for nodes in defs.values() for fn in nodes}
+        for _ in range(8):
+            before = len(self.bearing)
+            for binding in self.bindings:
+                if self.derives(binding.whole, self.scope(binding.stmt)):
+                    self.bearing.update(self._keys_of(binding))
+            for loop, target, iterable, _body in self.regions:
+                if self.derives(iterable, self.scope(loop)):
+                    scope = self.scope(loop)
+                    self.bearing.update((scope, n.id) for n in ast.walk(target) if isinstance(n, ast.Name))
+            for name, nodes in defs.items():
+                for fn in nodes:
+                    outer = self.scope(fn)
+                    if any(self.derives(value, id(fn)) for value in returned[id(fn)]):
+                        self.bearing.update({(outer, name), (0, "." + name)})
+                    args = fn.args
+                    positional = [*args.posonlyargs, *args.args]
+                    defaults = list(zip(positional[len(positional) - len(args.defaults):], args.defaults,
+                                        strict=True))
+                    defaults += [(a, d) for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+                                 if d is not None]
+                    self.bearing.update((id(fn), a.arg) for a, default in defaults if self.derives(default, outer))
+            for call in calls:
+                self._bear_parameters(call, defs, in_class)
+            if len(self.bearing) == before:
+                break
+
+    def _bear_parameters(
+        self, call: ast.Call, defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]], in_class: set[int],
+    ) -> None:
+        name = call.func.id if isinstance(call.func, ast.Name) else (
+            call.func.attr if isinstance(call.func, ast.Attribute) else None)
+        scope = self.scope(call)
+        values = [*call.args, *(k.value for k in call.keywords)]
+        if any(self.derives(v, scope) for v in values if not isinstance(v, ast.Lambda)) or (
+                isinstance(call.func, ast.Attribute) and self.derives(call.func.value, scope)):
+            # A function handed to a call that also gets a folder runs on it (``map(lambda d: ..., FOLDERS)``,
+            # ``partial(scan, RT)``).
+            for value in values:
+                if isinstance(value, ast.Lambda):
+                    self.bearing.update((scope, a.arg) for a in _all_arguments(value.args))
+                else:
+                    callee = value.id if isinstance(value, ast.Name) else (
+                        value.attr if isinstance(value, ast.Attribute) else None)
+                    for fn in defs.get(callee or "", ()):
+                        self.bearing.update((id(fn), a.arg) for a in _all_arguments(fn.args))
+        for fn in defs.get(name or "", ()):
+            params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+            if params and ((id(fn) in in_class and isinstance(call.func, ast.Attribute)) or name in self.constructors):
+                params = params[1:]
+            every = [*params, *(a.arg for a in fn.args.kwonlyargs)]
+            for index, arg in enumerate(call.args):
+                if not self.derives(arg, scope):
                     continue
-                bound = {**env, name: folder}
-                found.update(scan for stmt in body for candidate in _scan_candidates(stmt)
-                             if (scan := _scan_of(candidate, bound, anchors, root)) is not None)
-    return found
+                if isinstance(arg, ast.Starred) or index >= len(params):
+                    self.bearing.update((id(fn), p) for p in every)
+                else:
+                    self.bearing.add((id(fn), params[index]))
+            for keyword in call.keywords:
+                if self.derives(keyword.value, scope):
+                    self.bearing.update((id(fn), p) for p in (every if keyword.arg is None else [keyword.arg]))
+
+    def items_of(self, node: ast.AST, scope: int = 0, depth: int = 0) -> _Items | None:
+        """The elements iterating *node* yields, and whether that list is complete, or None for a form that
+        is not followed.  Followed: a written tuple, list or set (a ``*`` part too), a constant bound to one,
+        a dict's keys, ``.keys()``, ``.values()`` and ``.items()``, ``enumerate`` (a positional or keyword
+        ``start``), ``zip``, ``reversed``, ``sorted``, ``list``, ``tuple``, ``set``, ``frozenset``, ``iter``,
+        ``filter``, ``itertools.chain``, a slice, ``+``, ``*`` and a conditional of those, a one-generator
+        comprehension that yields its own target, and a walrus."""
+        if depth > 12:
+            return None
+
+        def sub(part: ast.AST) -> _Items | None:
+            return self.items_of(part, scope, depth + 1)
+
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            out: list[ast.expr] = []
+            complete = True
+            for element in node.elts:
+                if isinstance(element, ast.Starred):
+                    inner = sub(element.value)
+                    if inner is None:
+                        complete = False
+                    else:
+                        out += inner[0]
+                        complete = complete and inner[1]
+                else:
+                    out.append(element)
+            return out, complete
+        if isinstance(node, ast.NamedExpr):
+            return sub(node.value)
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            key = _dotted_key(node)
+            if key in self.constants:
+                return self.constants[key]
+            if key in self.dicts:
+                return [k for d in self.dicts[key] for k in d.keys if k is not None], True
+            return None
+        if isinstance(node, ast.Dict):
+            return [k for k in node.keys if k is not None], all(k is not None for k in node.keys)
+        if isinstance(node, ast.IfExp):
+            a, b = sub(node.body), sub(node.orelse)
+            return None if a is None or b is None else (a[0] + b[0], a[1] and b[1])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            a, b = sub(node.left), sub(node.right)
+            return None if a is None or b is None else (a[0] + b[0], a[1] and b[1])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            return sub(node.right if isinstance(node.left, ast.Constant) else node.left)
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            return sub(node.value)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            generator = node.generators[0] if len(node.generators) == 1 else None
+            if (generator is not None and isinstance(generator.target, ast.Name)
+                    and isinstance(node.elt, ast.Name) and node.elt.id == generator.target.id):
+                return sub(generator.iter)
+            return None
+        if isinstance(node, ast.Call):
+            return self._items_of_call(node, scope, depth)
+        return None
+
+    def _items_of_call(self, node: ast.Call, scope: int, depth: int) -> _Items | None:
+        fn = node.func
+        name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        keyword = {k.arg: k.value for k in node.keywords if k.arg is not None}
+        first = node.args[0] if node.args else keyword.get("iterable", keyword.get("seq"))
+
+        def sub(part: ast.AST) -> _Items | None:
+            return self.items_of(part, scope, depth + 1)
+
+        if isinstance(fn, ast.Attribute) and name in {"keys", "values", "items"} and not node.args:
+            dicts = ([fn.value] if isinstance(fn.value, ast.Dict)
+                     else list(self.dicts.get(_dotted_key(fn.value) or "", [])))
+            if not dicts:
+                return None
+            pairs = [(k, v) for d in dicts for k, v in zip(d.keys, d.values, strict=True) if k is not None]
+            if name == "keys":
+                return [k for k, _ in pairs], True
+            if name == "values":
+                return [v for _, v in pairs], True
+            tuples: list[ast.expr] = [ast.Tuple([k, v], ast.Load()) for k, v in pairs]
+            return tuples, True
+        if name in _SEQUENCE_WRAPPERS and first is not None:
+            if name == "filter":
+                return sub(node.args[1]) if len(node.args) > 1 else None
+            return sub(first)
+        if name == "enumerate" and first is not None:
+            inner = sub(first)
+            if inner is None:
+                return None
+            numbered: list[ast.expr] = [ast.Tuple([ast.Constant(index), element], ast.Load())
+                                        for index, element in enumerate(inner[0])]
+            return numbered, inner[1]
+        if name == "zip" and node.args:
+            parts = [sub(arg) for arg in node.args]
+            known = [part for part in parts if part is not None]
+            if not known:
+                return None
+            complete = all(part[1] for part in known) and all(
+                part is not None or not self.derives(arg, scope) for part, arg in zip(parts, node.args, strict=True))
+            length = min(len(part[0]) for part in known)
+            rows: list[ast.expr] = [ast.Tuple([part[0][i] if part is not None else ast.Constant(None) for part in parts],
+                              ast.Load()) for i in range(length)]
+            return rows, complete
+        if name == "chain" and node.args and not node.keywords:
+            chained = [sub(arg) for arg in node.args]
+            if any(part is None for part in chained):
+                return None
+            present = [part for part in chained if part is not None]
+            return [e for part in present for e in part[0]], all(part[1] for part in present)
+        return None
+
+    def _derive_constants(self) -> None:
+        for _ in range(3):
+            constants: dict[str, _Items] = {}
+            dicts: dict[str, list[ast.Dict]] = {}
+            for binding in self.bindings:
+                scope = self.scope(binding.stmt)
+                items = self.items_of(binding.value, scope) if binding.value is not None else None
+                for _scope, key in self._keys_of(binding):
+                    if isinstance(binding.value, ast.Dict) and not binding.aug:
+                        dicts.setdefault(key, []).append(binding.value)
+                    elif items is not None:
+                        elements, complete = constants.get(key, ([], True))
+                        constants[key] = (elements + items[0], complete and items[1])
+                    elif binding.aug or self.derives(binding.whole, scope):
+                        elements, _complete = constants.get(key, ([], True))
+                        constants[key] = (elements, False)
+            if constants == self.constants and dicts == self.dicts:
+                break
+            self.constants, self.dicts = constants, dicts
+
+
+def _bind_target(target: ast.AST, element: ast.expr, out: dict[str, ast.expr]) -> None:
+    """Bind the names of a loop *target* to the parts of *element*: ``i, d`` against ``(0, RT)``."""
+    if isinstance(target, ast.Name):
+        out[target.id] = element
+    elif (isinstance(target, (ast.Tuple, ast.List)) and isinstance(element, (ast.Tuple, ast.List))
+          and len(target.elts) == len(element.elts)
+          and not any(isinstance(e, ast.Starred) for e in (*target.elts, *element.elts))):
+        for part, item in zip(target.elts, element.elts, strict=True):
+            _bind_target(part, item, out)
 
 
 def _scan_candidates(node: ast.AST) -> list[ast.AST]:
     """The nodes under *node* that can list a folder: each call, and each ``glob`` or ``rglob`` attribute that
     is not called (``map(RT.glob, ...)``, ``g = RT.glob``).  A called attribute belongs to its call, so it is
     not counted twice."""
-    nodes = list(ast.walk(node))
+    nodes = _walk(node)
     called = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
     return [n for n in nodes if isinstance(n, ast.Call) or (isinstance(n, ast.Attribute) and id(n) not in called)]
 
 
-def _scan_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> _Scan | None:
-    """The checkout folder a ``glob`` or ``rglob`` *node* lists, or None.
+class _GlobUse(NamedTuple):
+    """A candidate that lists a folder: the folder expression (None when the call does not show it), the
+    method (``glob`` or ``rglob``) and its constant pattern (None when the module computes it or passes it later)."""
+    owner: ast.expr | None
+    attr: str
+    pattern: str | None
+
+
+#: The classes whose unbound ``glob`` takes the folder as its first argument (``Path.glob(RT, "*.c")``).
+_PATH_CLASSES = frozenset({"Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"})
+
+
+def _constant_string(node: ast.AST | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _glob_use(node: ast.AST) -> _GlobUse | None:
+    """What a candidate *node* lists: ``X.glob(p)``, ``X.rglob(p)``, the method named without a call
+    (``map(X.glob, ...)``), the unbound ``Path.glob(X, p)``, ``getattr(X, "glob")`` and
+    ``operator.methodcaller("glob", p)`` (whose folder is not shown)."""
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and fn.attr in {"glob", "rglob"}:
+            if isinstance(fn.value, ast.Name) and fn.value.id in _PATH_CLASSES:
+                if not node.args:
+                    return _GlobUse(None, fn.attr, None)
+                return _GlobUse(node.args[0], fn.attr, _constant_string(node.args[1]) if len(node.args) > 1 else None)
+            return _GlobUse(fn.value, fn.attr, _constant_string(node.args[0]) if node.args else None)
+        name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        if name == "getattr" and len(node.args) >= 2 and _constant_string(node.args[1]) in {"glob", "rglob"}:
+            return _GlobUse(node.args[0], str(_constant_string(node.args[1])), None)
+        if name == "methodcaller" and node.args and _constant_string(node.args[0]) in {"glob", "rglob"}:
+            return _GlobUse(None, str(_constant_string(node.args[0])), None)
+        return None
+    if isinstance(node, ast.Attribute) and node.attr in {"glob", "rglob"}:
+        if isinstance(node.value, ast.Name) and node.value.id in _PATH_CLASSES:
+            return _GlobUse(None, node.attr, None)
+        return _GlobUse(node.value, node.attr, None)
+    return None
+
+
+def _scans_of(
+    node: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path,
+) -> tuple[set[_Scan], bool]:
+    """The checkout folders a ``glob`` or ``rglob`` *node* lists, and whether its folder is known at all.
 
     The owner is a name or attribute bound to a ``src/`` or ``tests/native/`` path (``RT.glob``,
     ``self.rt.glob``), a ``/``, ``joinpath`` or ``Path(...)`` path built on the checkout's root, or the
     root itself with a constant pattern (``ROOT.glob("src/rt/*.c")``).  A pattern the module computes
     could match anything, so it is ``*``, and so is a method named without a call (``map(RT.glob, ...)``),
-    whose pattern the module passes later.  A folder the checkout does not have is left out."""
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"glob", "rglob"}):
-        method = node.func
-        first = node.args[0] if node.args else None
-        pattern = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
-    elif isinstance(node, ast.Attribute) and node.attr in {"glob", "rglob"}:
-        method, pattern = node, None
-    else:
-        return None
-    owner = method.value
-    directory = _folder_of(owner, env, anchors)
-    if directory is None and pattern is not None and _is_checkout_root(owner, anchors):
+    whose pattern the module passes later.  A folder the checkout does not have is left out of the scans
+    but is still a known folder."""
+    use = _glob_use(node)
+    if use is None or use.owner is None:
+        return set(), False
+    owner, pattern = use.owner, use.pattern
+    folders = [(folder, pattern) for folder in _folders_of(owner, env, anchors)]
+    if not folders and pattern is not None and _is_checkout_root(owner, anchors):
         # ROOT.glob("src/rt/*.c"): the pattern's leading plain folders are the directory.
         pieces = pattern.split("/")
-        folders: list[str] = []
+        leading: list[str] = []
         while len(pieces) > 1 and not any(ch in pieces[0] for ch in "*?["):
-            folders.append(pieces.pop(0))
-        joined = "/".join(folders)
+            leading.append(pieces.pop(0))
+        joined = "/".join(leading)
         if joined and _extract_source_prefix(joined) == joined:
-            directory, pattern = joined, "/".join(pieces)
-    if directory is None or not (root / directory).is_dir():
+            folders = [(joined, "/".join(pieces))]
+    scans = {(folder, "*" if remaining is None else remaining, use.attr == "rglob")
+             for folder, remaining in folders if (root / folder).is_dir()}
+    return scans, bool(folders)
+
+
+def _unfollowed_text(node: ast.AST, why: str) -> str:
+    use = _glob_use(node)
+    spelled = ast.unparse(use.owner) + "." + use.attr if use is not None and use.owner is not None         else ast.unparse(node)
+    return f"line {getattr(node, 'lineno', 0)}: {spelled} ({why})"
+
+
+def _tree_scans_and_findings(node: ast.AST, facts: _TreeFacts, root: Path) -> tuple[set[_Scan], set[str]]:
+    """Every folder scan under *node*: a glob, a glob method named without a call, and a loop over folders
+    (``for directory in (RT, CORE): directory.rglob("*.c")``; review of #3706 and #3934), for each folder
+    the loop variable takes.  With them, one finding for each glob of something derived from a folder, of a
+    name another module defines, or of the checkout's root that no scan accounts for (see
+    ``tree_reader_unfollowed``)."""
+    env, anchors = facts.env, facts.anchors
+    scans: set[_Scan] = set()
+    covered: set[int] = set()
+    candidates = [c for c in _scan_candidates(node) if _glob_use(c) is not None]
+    def rebound(candidate: ast.AST) -> bool:
+        """The folder is a name the module rebinds with ``/=``: the folder it names depends on where it is read."""
+        use = _glob_use(candidate)
+        return use is not None and use.owner is not None and any(
+            (isinstance(n, (ast.Name, ast.Attribute)) and _dotted_key(n) in facts.rebound)
+            for n in ast.walk(use.owner))
+
+    for candidate in candidates:
+        got, known = _scans_of(candidate, env, anchors, root)
+        scans |= got
+        if known and not rebound(candidate):
+            covered.add(id(candidate))
+    findings: set[str] = set()
+    inside = {id(sub) for sub in _walk(node)}
+    for loop, target, iterable, body in facts.regions:
+        if id(loop) not in inside:
+            continue
+        items = facts.items_of(iterable, facts.scope(loop))
+        if items is None:
+            continue
+        elements, complete = items
+        names = {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+        body_candidates = [c for stmt in body for c in _scan_candidates(stmt) if _glob_use(c) is not None]
+        for element in elements:
+            bound: dict[str, ast.expr] = {}
+            _bind_target(target, element, bound)
+            for name, expr in bound.items():
+                for folder in _folders_of(expr, env, anchors):
+                    scoped = {**env, name: folder}
+                    for candidate in body_candidates:
+                        got, known = _scans_of(candidate, scoped, anchors, root)
+                        scans |= got
+                        if known and not rebound(candidate):
+                            covered.add(id(candidate))
+        if not complete and any(facts.derives(element, facts.scope(loop)) for element in elements):
+            for candidate in body_candidates:
+                use = _glob_use(candidate)
+                if use is not None and use.owner is not None and any(
+                        isinstance(n, ast.Name) and n.id in names for n in ast.walk(use.owner)):
+                    findings.add(_unfollowed_text(
+                        candidate, f"a loop over {ast.unparse(iterable)} that is only partly followed"))
+    for candidate in candidates:
+        if id(candidate) in covered:
+            continue
+        use = _glob_use(candidate)
+        assert use is not None
+        if use.owner is None:
+            findings.add(_unfollowed_text(candidate, "the folder is not shown where it is listed"))
+        elif facts.derives(use.owner, facts.scope(candidate)):
+            findings.add(_unfollowed_text(
+                candidate, "its folder comes from a src/ or tests/native/ path through a shape the guard does not follow"))
+    return scans, findings
+
+
+def _tree_scans(node: ast.AST, facts: _TreeFacts, root: Path) -> set[_Scan]:
+    """Every folder scan under *node* (see ``_tree_scans_and_findings``)."""
+    return _tree_scans_and_findings(node, facts, root)[0]
+
+
+def _module_facts(tree: ast.Module, root: Path) -> _TreeFacts:
+    anchors = _root_anchors(tree)
+    seed, foreign, modules = _import_seed(tree, root)
+    env = _source_path_env(tree, anchors, seed)
+    return _TreeFacts(tree, env, anchors, foreign, modules)
+
+
+@lru_cache(maxsize=2048)
+def _local_module_info(root: Path, stem: str) -> tuple[dict[str, str], frozenset[str]] | None:
+    """A ``tools/<stem>.py`` module's names that are folders under ``src/`` or ``tests/native/``, and its
+    module-level names that hold a folder the scan does not resolve; None when there is no such module."""
+    path = root / "tools" / f"{stem}.py"
+    if not path.is_file():
         return None
-    return (directory, "*" if pattern is None else pattern, method.attr == "rglob")
+    text = path.read_text(encoding="utf-8")
+    if "src" not in text and "tests" not in text:
+        return {}, frozenset()
+    parsed = _parsed_tools_module(root, stem)
+    assert parsed is not None
+    tree = parsed[1]
+    anchors = _root_anchors(tree)
+    env = _source_path_env(tree, anchors)
+    folders = {name: folder for name, folder in env.items() if not name.startswith(".")}
+    bearing = _TreeFacts(tree, env, anchors).global_bearing() - folders.keys()
+    return folders, bearing
 
 
-def _tree_scans(
-    node: ast.AST, tree: ast.Module, env: dict[str, str], anchors: frozenset[str], root: Path,
-) -> set[_Scan]:
-    """Every folder scan under *node*: a glob, a glob method named without a call, and a loop over folders."""
-    found = {scan for candidate in _scan_candidates(node)
-             if (scan := _scan_of(candidate, env, anchors, root)) is not None}
-    return found | _loop_scans(node, tree, env, anchors, root)
+def _import_seed(
+    tree: ast.AST, root: Path,
+) -> tuple[dict[str, str], frozenset[str], dict[str, frozenset[str]]]:
+    """What a module's imports of other ``tools/`` modules give it: the folders it imports by name
+    (``from tools.x import RT``) or reads off the module (``x.RT``), the imported names the module holds
+    a folder in that the scan does not resolve, and for each name a ``tools/`` module is bound to
+    (``x``, ``tools.x``) its such names."""
+    seed: dict[str, str] = {}
+    foreign: set[str] = set()
+    modules: dict[str, frozenset[str]] = {}
+
+    def bind_module(stem: str, spelled: str) -> None:
+        info = _local_module_info(root, stem)
+        if info is not None:
+            seed.update({"." + name: folder for name, folder in info[0].items()})
+            modules[spelled] = frozenset(info[1])
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                stem = alias.name.removeprefix("tools.")
+                bind_module(stem, alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            if node.module == "tools":
+                for alias in node.names:
+                    bind_module(alias.name, alias.asname or alias.name)
+                continue
+            info = _local_module_info(root, node.module.removeprefix("tools."))
+            if info is None:
+                continue
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in info[0]:
+                    seed[local] = info[0][alias.name]
+                elif alias.name in info[1]:
+                    foreign.add(local)
+    return seed, frozenset(foreign), modules
 
 
 @lru_cache(maxsize=512)
-def _module_scanned_trees(root: Path, module_path: Path, text: str) -> frozenset[_Scan]:
+def _module_scanned_trees(root: Path, module_path: Path, text: str) -> tuple[frozenset[_Scan], tuple[str, ...]]:
     """Every ``glob`` or ``rglob`` of a ``src/`` or ``tests/native/`` folder of the checkout in *module_path*
-    (see ``_scan_of``).  A folder built on a temporary directory (``tmp / "src" / "rt"``) is not the
-    checkout's, so it is left out."""
+    (see ``_scans_of``), and the reads of one it cannot follow (``tree_reader_unfollowed``).  A folder built
+    on a temporary directory (``tmp / "src" / "rt"``) is not the checkout's, so it is left out."""
     tree = ast.parse(text, filename=str(module_path))
-    anchors = _root_anchors(tree)
-    env = _source_path_env(tree, anchors)
-    return frozenset(_tree_scans(tree, tree, env, anchors, root))
+    scans, findings = _tree_scans_and_findings(tree, _module_facts(tree, root), root)
+    return frozenset(scans), tuple(sorted(findings))
+
+
+@lru_cache(maxsize=2048)
+def _parsed_tools_module(root: Path, stem: str) -> tuple[str, ast.Module] | None:
+    """The text and tree of ``tools/<stem>.py``, or None when there is no such file."""
+    path = root / "tools" / f"{stem}.py"
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    return text, ast.parse(text, filename=str(path))
 
 
 @lru_cache(maxsize=4)
-def _helper_tree_scans(root: Path) -> dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]]]]:
+def _helper_analysis(
+    root: Path,
+) -> dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]], tuple[str, ...]]]:
     """The tools helpers (``tools/*.py`` other than tests) that glob a ``src/`` or ``tests/native/``
-    folder.  For each: the scans importing it runs, and the scans each of its top-level functions runs,
-    itself or through another of its functions (``hle_sources.unlisted_hle_files`` globs
-    ``src/rt/hle*.c``)."""
-    helpers: dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]]]] = {}
+    folder.  For each: the scans importing it runs, the scans each of its top-level functions runs, itself
+    or through another of its functions (``hle_sources.unlisted_hle_files`` globs ``src/rt/hle*.c``), and the
+    reads of a folder the scan cannot follow (``tree_reader_unfollowed``)."""
+    helpers: dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]], tuple[str, ...]]] = {}
     tools_dir = root / "tools"
     if not tools_dir.is_dir():
         return helpers
     for path in sorted(tools_dir.glob("*.py")):
         if path.name.startswith("test_") or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
-        if "glob(" not in text:
+        parsed = _parsed_tools_module(root, path.stem)
+        if parsed is None or "glob(" not in parsed[0]:
             continue
-        tree = ast.parse(text, filename=str(path))
-        anchors = _root_anchors(tree)
-        env = _source_path_env(tree, anchors)
+        tree = parsed[1]
+        facts = _module_facts(tree, root)
         functions = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         on_import = frozenset(
             scan for stmt in tree.body
             if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            for scan in _tree_scans(stmt, tree, env, anchors, root))
-        reads = {name: _tree_scans(fn, tree, env, anchors, root) for name, fn in functions.items()}
+            for scan in _tree_scans(stmt, facts, root))
+        reads = {name: _tree_scans(fn, facts, root) for name, fn in functions.items()}
         calls = {
             name: {n.func.id for n in ast.walk(fn)
                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in functions}
@@ -1432,9 +2048,17 @@ def _helper_tree_scans(root: Path) -> dict[str, tuple[frozenset[_Scan], dict[str
                         reads[name] |= reads[callee]
                         changed = True
         per_function = {name: frozenset(scans) for name, scans in reads.items() if scans}
-        if on_import or per_function:
-            helpers[path.stem] = (on_import, per_function)
+        findings = tuple(sorted(_tree_scans_and_findings(tree, facts, root)[1]))
+        if on_import or per_function or findings:
+            helpers[path.stem] = (on_import, per_function, findings)
     return helpers
+
+
+def _helper_tree_scans(root: Path) -> dict[str, tuple[frozenset[_Scan], dict[str, frozenset[_Scan]]]]:
+    """``_helper_analysis`` without the findings, for the helpers that run a scan."""
+    return {stem: (on_import, per_function)
+            for stem, (on_import, per_function, _findings) in _helper_analysis(root).items()
+            if on_import or per_function}
 
 
 def _dotted_name(node: ast.AST) -> str | None:
@@ -1488,11 +2112,26 @@ def tree_reading_modules(
     """Every ``tools/test_*.py`` module that globs a ``src/`` or ``tests/native/`` folder of the checkout,
     itself or through a tools helper, with the scans it runs (#3609).
 
-    Not seen: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" / "rt" / "*.c"))``),
-    a glob of the root whose pattern the module computes, a folder from a parameter or a computed
-    list, a helper loaded with ``importlib``, and a helper chain: a helper that reaches the tree
-    through another helper module or through a method of one of its classes (only calls between a
-    helper's own top-level functions are followed).  *declared* (``TREE_READER_DECLARED_SCANS`` for
+    Followed to their folders: a folder named by a name, an attribute or a path expression; its aliases
+    (an assignment, annotated, chained, unpacked or walrus, ``resolve()``, ``Path(...)``, ``str(...)``,
+    a ``tools/`` module's folder imported by name or read off the module); a loop or comprehension over a
+    written tuple, list, set or dict, or over a module, class or instance constant bound to one (plain,
+    annotated, ``+=``, unpacked, walrus, ``*``), through ``enumerate`` (a positional or keyword ``start``),
+    ``zip``, ``reversed``, ``sorted``, ``list``, ``tuple``, ``set``, ``frozenset``, ``iter``, ``filter``,
+    ``itertools.chain``, a slice, ``+``, ``*``, a conditional, ``.keys()``, ``.values()`` and ``.items()``;
+    ``X.glob``, ``X.rglob``, either method named without a call (``map(X.glob, ...)``), ``Path.glob(X, p)``
+    and ``getattr(X, "glob")``.  A glob of anything derived from such a folder that is not followed (a
+    function's result, a parameter or a callback that a call hands one, ``RT.parent``, ``RT / name``,
+    ``ROOT / "src" / name``, a conditional alias, a name rebound with ``/=``, a partly computed constant, a
+    name another ``tools/`` module holds one in, ``methodcaller``) is reported by ``tree_reader_unfollowed``
+    and by ``tree_reader_drift``, never passed over.
+
+    Not seen, and not reported: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" /
+    "rt" / "*.c"))``), a glob of the root whose pattern the module computes, a path built on the root from
+    a computed name that shows no ``src/`` or ``tests/`` part (``ROOT / name``), a folder from a parameter that
+    no call in the module hands a folder, a helper loaded with ``importlib``, and a helper chain: a helper
+    that reaches the tree through another helper module or through a method of one of its classes (only
+    calls between a helper's own top-level functions are followed).  *declared* (``TREE_READER_DECLARED_SCANS`` for
     this checkout, none for another *root*) adds the scans of such a read to a module that still
     globs.  This only checks ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY``
     (``tree_reader_drift``); it selects nothing."""
@@ -1502,13 +2141,65 @@ def tree_reading_modules(
     helpers = _helper_tree_scans(active_root)
     found: dict[str, frozenset[_Scan]] = {}
     for module_name, module_path, text in _test_module_texts(active_root):
-        scans = set(_module_scanned_trees(active_root, module_path, text)) if "glob" in text else set()
+        scans = set(_module_scanned_trees(active_root, module_path, text)[0]) if "glob" in text else set()
         if any(helper in text for helper in helpers):
             scans |= _helper_scans_used(ast.parse(text, filename=str(module_path)), helpers)
         if module_name in declared and "glob" in text:
             scans |= set(declared[module_name][0])
         if scans:
             found[module_name] = frozenset(scans)
+    return found
+
+
+def _helper_unfollowed(root: Path) -> dict[str, tuple[str, ...]]:
+    """The tools helpers (``tools/*.py`` other than tests) with a read of a checkout folder the scan cannot follow."""
+    return {stem: findings for stem, (_on_import, _per_function, findings) in _helper_analysis(root).items()
+            if findings}
+
+
+def _helpers_imported(tree: ast.AST, helpers: Mapping[str, object]) -> set[str]:
+    """The names of *helpers* a module imports (``import tools.x``, ``from tools import x``, ``from x import y``)."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.removeprefix("tools.") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "tools":
+                names.update(alias.name for alias in node.names)
+            else:
+                names.add(node.module.removeprefix("tools."))
+    return names & helpers.keys()
+
+
+def tree_reader_unfollowed(
+    root: Path | None = None,
+    declared: Mapping[str, tuple[tuple[_Scan, ...], str]] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Every ``tools/test_*.py`` module with a ``glob`` or ``rglob`` that ``tree_reading_modules`` cannot follow
+    to a folder, each with its findings (``line N: <owner>.glob (<why>)``), except a module in *declared*
+    (``TREE_READER_DECLARED_SCANS``), whose author has named what it reads (#3934).
+
+    A finding is a glob that no scan accounts for (``tree_reading_modules``) in one of these cases: its owner
+    derives from a ``src/`` or ``tests/native/`` folder the module names, through a shape the scan does not follow
+    (a name bound to such an expression, a loop target over one, a function that returns one, a parameter or a
+    callback a call hands one, ``RT.parent``, ``ROOT / "src" / name``, a name rebound with ``/=``, a name another
+    ``tools/`` module holds one in); the folder is not shown where it is listed (``Path.glob`` mapped over a list,
+    ``methodcaller``); or its loop is only partly followed (``FOLDERS += compute()``).  A tools helper's findings
+    count for each module that imports it."""
+    active_root = ROOT if root is None else root
+    if declared is None:
+        declared = TREE_READER_DECLARED_SCANS if root is None else {}
+    helper_findings = _helper_unfollowed(active_root)
+    found: dict[str, tuple[str, ...]] = {}
+    for module_name, module_path, text in _test_module_texts(active_root):
+        if module_name in declared:
+            continue
+        findings = list(_module_scanned_trees(active_root, module_path, text)[1]) if "glob" in text else []
+        if helper_findings and any(helper in text for helper in helper_findings):
+            for helper in sorted(_helpers_imported(ast.parse(text, filename=str(module_path)), helper_findings)):
+                findings += [f"imports tools/{helper}.py: {finding}" for finding in helper_findings[helper]]
+        if findings:
+            found[module_name] = tuple(sorted(findings))
     return found
 
 
@@ -1561,6 +2252,7 @@ def tree_reader_drift(
     if declared is None:
         declared = TREE_READER_DECLARED_SCANS if root is None else {}
     readers = tree_reading_modules(active_root, declared)
+    unfollowed = tree_reader_unfollowed(active_root, declared)
     entries = {entry for modules in table.values() for entry in modules}
     cheap = {entry for entry in entries if entry.count(".") == 1}
     problems = [f"{module} is in both TREE_READER_TESTS and TREE_READER_HOSTED_ONLY"
@@ -1575,6 +2267,10 @@ def tree_reader_drift(
             for node in ast.parse(module_path.read_text(encoding="utf-8")).body)
         if not defined:
             problems.append(f"{entry}: tools/{module_path.name} defines no class {class_name}")
+    for module, findings in sorted(unfollowed.items()):
+        problems.extend(
+            f"{module}: {finding}; the guard cannot follow this read, so write it in a shape it follows or name "
+            "what it reads in TREE_READER_DECLARED_SCANS" for finding in findings)
     for module, scans in sorted(readers.items()):
         if module in hosted_only:
             continue

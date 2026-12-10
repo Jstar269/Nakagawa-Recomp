@@ -683,7 +683,8 @@ class TestSourceFileTestSelection(unittest.TestCase):
             })
 
     def test_tree_readers_in_each_loop_alias_and_method_shape_are_found(self) -> None:
-        """Six shapes the drift guard missed (#3934): a loop over a module constant, ``enumerate``, a
+        """Shapes the drift guard missed (#3934): a loop over a module constant (annotated too), ``enumerate`` (with
+        a positional ``start`` too), a
         comprehension over a written tuple, an alias of a folder, an alias of its ``glob`` method, and
         ``glob`` passed to ``map`` without a call.  Each module lists the folders it reads, and the guard
         reports each one that no TREE_READER_TESTS key selects."""
@@ -706,6 +707,18 @@ class TestSourceFileTestSelection(unittest.TestCase):
                     for index, directory in enumerate((RT, CORE)):
                         yield from directory.glob("*.c")
                 """,
+            "test_enumerate_start": """\
+                def files():
+                    for index, directory in enumerate((RT, CORE), 1):
+                        yield from directory.glob("*.c")
+                """,
+            "test_annotated_constant": """\
+                FOLDERS: tuple[Path, ...] = (RT, CORE)
+
+                def files():
+                    for directory in FOLDERS:
+                        yield from directory.glob("*.c")
+                """,
             "test_comprehension": """\
                 FILES = [path for directory in (RT, CORE) for path in directory.glob("*.c")]
                 """,
@@ -724,6 +737,8 @@ class TestSourceFileTestSelection(unittest.TestCase):
         expected = {
             "tools.test_loop_constant": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
             "tools.test_enumerate": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_enumerate_start": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_annotated_constant": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
             "tools.test_comprehension": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
             "tools.test_alias_folder": {("src/rt", "*.c", False)},
             # A method named without its pattern lists any name, so the scan's pattern is ``*``.
@@ -742,6 +757,208 @@ class TestSourceFileTestSelection(unittest.TestCase):
             for module in expected:
                 self.assertTrue(any(problem.startswith(module + " reads") for problem in problems), module)
             self.assertEqual(contrib_check.tree_reader_drift(root, {"src/": tuple(expected)}, {}, {}), [])
+
+    #: Every shape the tree-reader guard is held to: ``followed`` reads each folder of ``BOTH`` below,
+    #: ``reported`` is one the guard cannot follow, so ``tree_reader_unfollowed`` names it, and ``ignored`` is not a
+    #: checkout read (a temporary folder, the docs).  The first line of each is a function or statement that
+    #: globs; ``BOTH`` is ``(RT, CORE)``.
+    _SHAPES_HEADER = """\
+        from pathlib import Path
+        ROOT = Path(__file__).resolve().parent.parent
+        RT = ROOT / "src" / "rt"
+        CORE = ROOT / "src" / "core"
+        BOTH = (RT, CORE)
+        """
+    _FOLLOWED = {
+        # enumerate: no start, a positional start, a keyword start, the iterable as a keyword
+        "enumerate": "for i, d in enumerate(BOTH):\n    list(d.glob('*.c'))",
+        "enumerate_pos_start": "for i, d in enumerate((RT, CORE), 1):\n    list(d.glob('*.c'))",
+        "enumerate_kw_start": "for i, d in enumerate((RT, CORE), start=1):\n    list(d.glob('*.c'))",
+        "enumerate_kw_iterable": "for i, d in enumerate(iterable=BOTH, start=2):\n    list(d.glob('*.c'))",
+        # zip, reversed, sorted, list, tuple, set, filter, chain, and wrappers of wrappers
+        "zip_first": "for d, pat in zip(BOTH, ('*.c', '*.h')):\n    list(d.glob(pat))",
+        "zip_second": "for pat, d in zip(('*.c', '*.h'), BOTH):\n    list(d.glob(pat))",
+        "zip_with_parameter": "def f(patterns):\n    for d, pat in zip(BOTH, patterns):\n        list(d.glob(pat))",
+        "zip_strict_keyword": "for d, n in zip(BOTH, (1, 2), strict=True):\n    list(d.glob('*.c'))",
+        "reversed": "for d in reversed(BOTH):\n    list(d.glob('*.c'))",
+        "sorted_keywords": "for d in sorted(BOTH, key=str, reverse=True):\n    list(d.glob('*.c'))",
+        "list_tuple_set": "for d in list(tuple(set(BOTH))):\n    list(d.glob('*.c'))",
+        "filter": "for d in filter(None, BOTH):\n    list(d.glob('*.c'))",
+        "chain": "from itertools import chain\nfor d in chain((RT,), (CORE,)):\n    list(d.glob('*.c'))",
+        "chain_attribute": "import itertools\nfor d in itertools.chain(BOTH):\n    list(d.glob('*.c'))",
+        "nested_wrappers": "for i, d in enumerate(reversed(sorted(BOTH))):\n    list(d.glob('*.c'))",
+        "slice": "for d in BOTH[::-1]:\n    list(d.glob('*.c'))",
+        "concatenation": "for d in (RT,) + (CORE,):\n    list(d.glob('*.c'))",
+        "repetition": "for d in BOTH * 2:\n    list(d.glob('*.c'))",
+        "star_in_literal": "for d in (*BOTH,):\n    list(d.glob('*.c'))",
+        "conditional_sequence": "for d in (BOTH if ROOT else (RT, CORE)):\n    list(d.glob('*.c'))",
+        "comprehension_iterable": "for d in [x for x in BOTH]:\n    list(d.glob('*.c'))",
+        "pairs": "for name, d in (('rt', RT), ('core', CORE)):\n    list(d.glob('*.c'))",
+        "dict_keys": "D = {RT: 1, CORE: 2}\nfor d in D:\n    list(d.glob('*.c'))",
+        "dict_values": "D = {'a': RT, 'b': CORE}\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "dict_items": "D = {'a': RT, 'b': CORE}\nfor k, d in D.items():\n    list(d.glob('*.c'))",
+        "set_comprehension": "X = {n for d in BOTH for n in d.glob('*.c')}",
+        "dict_comprehension": "X = {d: list(d.glob('*.c')) for d in BOTH}",
+        "generator": "X = sum(1 for d in BOTH for _ in d.glob('*.c'))",
+        # module constants: plain, annotated, augmented, unpacked, walrus, class attribute
+        "constant_annotated": "F: tuple[Path, ...] = (RT, CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_annotated_list": "F: list[Path] = [RT, CORE]\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_augmented": "F = (RT,)\nF += (CORE,)\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_augmented_list": "F = [RT]\nF += [CORE]\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_unpacked": "A, B = RT, CORE\nfor d in (A, B):\n    list(d.glob('*.c'))",
+        "constant_unpacked_sequence": "A, B = (RT, CORE)\nF = (A, B)\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_chained": "F = G = (RT, CORE)\nfor d in G:\n    list(d.glob('*.c'))",
+        "constant_of_constants": "F = (RT,)\nG = (*F, CORE)\nfor d in G:\n    list(d.glob('*.c'))",
+        "constant_walrus": "for d in (F := (RT, CORE)):\n    list(d.glob('*.c'))",
+        "constant_walrus_reused": "for d in (F := (RT, CORE)):\n    pass\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_class_attribute": ("class T:\n    F = (RT, CORE)\n    def f(self):\n"
+                                     "        for d in self.F:\n            list(d.glob('*.c'))"),
+        "constant_instance_attribute": ("class T:\n    def __init__(self):\n        self.F = (RT, CORE)\n"
+                                         "    def f(self):\n        for d in self.F:\n            list(d.glob('*.c'))"),
+        "constant_in_function": "def f():\n    F = (RT, CORE)\n    for d in F:\n        list(d.glob('*.c'))",
+        # aliases: assignment, annotated, chained, unpacked, walrus, method, root, imported
+        "alias": "d = RT\ne = CORE\nlist(d.glob('*.c'))\nlist(e.glob('*.c'))",
+        "alias_chain": "a = RT\nb = a\nc = b\nlist(c.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_annotated": "d: Path = RT\nlist(d.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_multiple_targets": "a = b = RT\nlist(b.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_unpacked": "a, b = RT, CORE\nlist(a.glob('*.c'))\nlist(b.glob('*.c'))",
+        "alias_walrus": "list((d := RT).glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_method": "g = RT.glob\nlist(g('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_resolve": "list(RT.resolve().glob('*.c'))\nlist(CORE.absolute().glob('*.c'))",
+        "alias_conditional_owner": "list((RT if ROOT else CORE).glob('*.c'))",
+        "alias_str_path": "list(Path(str(RT)).glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "root_annotated": ("R: Path = Path(__file__).resolve().parent.parent\nX = R / 'src' / 'rt'\n"
+                           "list(X.glob('*.c'))\nlist(CORE.glob('*.c'))"),
+        "root_unpacked": ("R, _ = Path(__file__).resolve().parent.parent, 0\nX = R / 'src' / 'rt'\n"
+                          "list(X.glob('*.c'))\nlist(CORE.glob('*.c'))"),
+        "import_name": "from tools.paths import RT as R\nlist(R.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "import_module": "import tools.paths\nlist(tools.paths.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "import_module_alias": "import paths as p\nlist(p.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "import_from_package": "from tools import paths\nlist(paths.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "unbound_method": "list(Path.glob(RT, '*.c'))\nlist(Path.rglob(CORE, '*.c'))",
+        "getattr_method": "list(getattr(RT, 'glob')('*.c'))\nlist(getattr(CORE, 'rglob')('*.c'))",
+        "import_alias_then_loop": "from paths import RT as R\nfor d in (R, CORE):\n    list(d.glob('*.c'))",
+    }
+    _REPORTED = {
+        # a function or a conditional the guard does not follow
+        "function_result": "def folders():\n    return BOTH\nfor d in folders():\n    list(d.glob('*.c'))",
+        "generator_function": "def folders():\n    yield RT\n    yield CORE\nfor d in folders():\n    list(d.glob('*.c'))",
+        "conditional_alias": "d = RT if ROOT else CORE\nlist(d.glob('*.c'))",
+        "parent_of_folder": "list(RT.parent.glob('*.c'))",
+        "parameter": "def scan(d):\n    return list(d.glob('*.c'))\nscan(RT)",
+        "parameter_keyword": "def scan(*, d):\n    return list(d.glob('*.c'))\nscan(d=CORE)",
+        "parameter_default": "def scan(d=RT):\n    return list(d.glob('*.c'))",
+        "method_parameter": ("class T:\n    def scan(self, d):\n        return list(d.glob('*.c'))\n"
+                             "    def run(self):\n        self.scan(RT)"),
+        "path_part_from_loop": "for n in ('rt', 'core'):\n    list((ROOT / 'src' / n).glob('*.c'))",
+        "path_part_from_call": "list(ROOT.joinpath('src', ROOT.name).glob('*.c'))",
+        "path_part_under_folder": "def f(n):\n    return list((RT / n).glob('*.c'))",
+        # a sequence the guard cannot follow
+        "map_over_folders": "for d in map(Path, BOTH):\n    list(d.glob('*.c'))",
+        "comprehension_of_paths": "for d in [x / 'sub' for x in BOTH]:\n    list(d.glob('*.c'))",
+        "constant_computed_part": ("def more():\n    return []\nF = (RT,)\nF += more()\n"
+                                   "for d in F:\n    list(d.glob('*.c'))"),
+        "constant_partly_computed": "def more():\n    return []\nF = (RT, *more())\nfor d in F:\n    list(d.glob('*.c'))",
+        "unpacked_call": "def pair(x):\n    return x, x\na, b = pair(RT)\nlist(a.glob('*.c'))",
+        "starred_target": "for first, *rest in (BOTH,):\n    list(first.glob('*.c'))",
+        "subscript_of_constant": "list(BOTH[0].parent.glob('*.c'))",
+        "zip_computed": "def f(more):\n    for d, e in zip(BOTH, more):\n        list(e.glob('*.c'))",
+        "enumerate_of_call": "def g(x):\n    return x\nfor i, d in enumerate(g(BOTH)):\n    list(d.glob('*.c'))",
+        "walrus_of_call": "def g(x):\n    return x\nfor d in (F := g(BOTH)):\n    list(d.glob('*.c'))",
+        "nested_loop_over_loop_variable": ("for a in BOTH:\n    for b in (a, a / 'sub'):\n"
+                                           "        list(b.glob('*.c'))"),
+        "attribute_of_instance": ("class T:\n    def __init__(self, x):\n        self.d = pick(RT)\n"
+                                  "    def f(self):\n        return list(self.d.glob('*.c'))"),
+        # a function that runs on a folder another call hands it
+        "lambda_callback": "list(map(lambda d: list(d.glob('*.c')), BOTH))",
+        "function_callback": "def visit(d):\n    return list(d.glob('*.c'))\nlist(map(visit, BOTH))",
+        "partial": "from functools import partial\ndef scan(d, p):\n    return list(d.glob(p))\npartial(scan, RT)",
+        "constructor": ("class S:\n    def __init__(self, folder):\n        self.folder = folder\n"
+                        "    def run(self):\n        return list(self.folder.glob('*.c'))\nS(RT).run()"),
+        # a method called without its folder, or a folder changed after it is named
+        "unbound_method_mapped": "list(map(Path.glob, BOTH, ['*.c'] * 2))",
+        "method_caller": "from operator import methodcaller\nlist(methodcaller('glob', '*.c')(RT))",
+        "rebound_with_division": "d = RT\nd /= 'sub'\nlist(d.glob('*.c'))",
+        # a name another tools module holds a folder in that the guard cannot read
+        "import_unfollowed_name": "from tools.paths import SORTED\nfor d in SORTED:\n    list(d.glob('*.c'))",
+        "import_unfollowed_attribute": "import tools.paths\nfor d in tools.paths.SORTED:\n    list(d.glob('*.c'))",
+    }
+    _IGNORED = {
+        "temporary_folder": "def f(tmp):\n    t = Path(tmp)\n    return list((t / 'src' / 'rt').glob('*.c'))",
+        "temporary_loop": "def f(tmp):\n    for n in ('rt', 'core'):\n        list((Path(tmp) / 'src' / n).glob('*.c'))",
+        "docs": "list((ROOT / 'docs').glob('*.md'))",
+        "root_pattern_without_folder": "list(ROOT.glob('*.md'))",
+        "other_folder_loop": "for d in (ROOT / 'docs', ROOT / 'tools'):\n    list(d.glob('*.md'))",
+        "path_from_a_listing": "for p in RT.glob('*.c'):\n    p.read_text()",
+        "unrelated_name_in_another_function": ("def a():\n    d = RT\n    return list(d.glob('*.c'))\n"
+                                                 "def b(d):\n    return list(d.glob('*.c'))\nb(None)"),
+        "import_not_a_folder": "from tools.paths import LABEL\nlist(Path(LABEL).glob('*.c'))\nlist(LABEL.glob('*'))",
+    }
+
+    def _shape_modules(self) -> dict[str, str]:
+        header = dedent(self._SHAPES_HEADER)
+        return {f"test_{name}.py": header + text + "\n"
+                for table in (self._FOLLOWED, self._REPORTED, self._IGNORED) for name, text in table.items()}
+
+    def _shape_root(self, tmp: str) -> Path:
+        helper = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            RT = ROOT / "src" / "rt"
+            SORTED = sorted((RT, ROOT / "src" / "core"))
+            LABEL = "label"
+            """
+        return self._fake_root(tmp, ("src/rt", "src/core"), {**self._shape_modules(), "paths.py": helper})
+
+    def test_each_tree_reader_shape_is_followed_or_reported_and_none_passes_silently(self) -> None:
+        """Every shape of a loop, a module constant and an alias the guard claims (#3934) is followed to its
+        folders or named by ``tree_reader_unfollowed``; a read of a temporary folder or of the docs is neither."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._shape_root(tmp)
+            found = contrib_check.tree_reading_modules(root, {})
+            unfollowed = contrib_check.tree_reader_unfollowed(root, {})
+            problems = contrib_check.tree_reader_drift(root, {"src/": tuple(found)}, {}, {})
+            for name, text in self._FOLLOWED.items():
+                module = f"tools.test_{name}"
+                with self.subTest(followed=name):
+                    self.assertEqual({folder for folder, _pattern, _recursive in found.get(module, ())},
+                                     {"src/rt", "src/core"}, text)
+                    self.assertNotIn(module, unfollowed)
+            for name, text in self._REPORTED.items():
+                module = f"tools.test_{name}"
+                with self.subTest(reported=name):
+                    self.assertIn(module, unfollowed, text)
+                    self.assertTrue(
+                        any(problem.startswith(module + ": line ") and "the guard cannot follow this read" in problem
+                            for problem in problems), text)
+            for name, text in self._IGNORED.items():
+                module = f"tools.test_{name}"
+                with self.subTest(ignored=name):
+                    self.assertNotIn(module, unfollowed, text)
+                    self.assertFalse(any(problem.startswith(module + ":") for problem in problems), text)
+
+    def test_a_module_that_declares_its_scans_is_not_reported_for_what_the_guard_cannot_follow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._shape_root(tmp)
+            self.assertIn("tools.test_function_result", contrib_check.tree_reader_unfollowed(root, {}))
+            declared = {"tools.test_function_result": ((("src/rt", "*.c", False),), "folders() returns both")}
+            self.assertNotIn("tools.test_function_result", contrib_check.tree_reader_unfollowed(root, declared))
+
+    def test_a_tools_helper_that_holds_a_folder_the_guard_cannot_follow_is_reported_for_its_importers(self) -> None:
+        helper = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            def folders():
+                return (ROOT / "src" / "rt", ROOT / "src" / "core")
+            def listing():
+                for d in folders():
+                    yield from d.glob("*.c")
+            """
+        user = "import helper\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "src/core"), {"helper.py": helper, "test_user.py": user,
+                                                                   "test_other.py": "import os\n"})
+            self.assertEqual(sorted(contrib_check.tree_reader_unfollowed(root, {})), ["tools.test_user"])
 
     def test_drift_names_an_unlisted_uncovered_stale_or_doubled_entry(self) -> None:
         walker = """\
