@@ -4511,7 +4511,9 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                     harnesses.append(unit)
                     self.assertEqual(unit, obj.parent / self._HARNESS)
                     self.assertEqual(unit.read_bytes(), (work / self._HARNESS).read_bytes())
-                shared_flags = command[1:-4]
+                # The compile also lists the files it read (-MD -MF), which decide the object's reuse.
+                self.assertEqual(command[-7:-5], ["-MD", "-MF"])
+                shared_flags = command[1:-7]
                 self.assertEqual(command[0], link[0])
                 build_flags = link[1:1 + len(shared_flags)]
                 self.assertEqual(len(shared_flags), len(build_flags))
