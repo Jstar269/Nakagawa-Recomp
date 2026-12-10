@@ -4645,7 +4645,11 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
                                         bool keep, bool wide, bool fits) {
     const char sep = nk_platform_path_separator();
     char root[NK_MAX_PATH], path[NK_MAX_PATH];
-    memstick_fixture_path(root, base, name);
+    /* Bring In measures the saves folder's real path (nk_platform_real_path resolves a
+       symlink, or a short 8.3 name on Windows), so the padding starts from that one (#3929). */
+    memstick_fixture_path(path, base, name);
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_platform_real_path(path, root, sizeof(root)));
     size_t used = strlen(root);
     if (used + 2u > length) {
         ++s_path_limit_legs_not_run;
@@ -4796,6 +4800,108 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
            receipts, is refused before any Bring In; there is no over leg to run here. */
         memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
     }
+}
+
+/* #3929: Bring In checks every folder of a unit, at every depth, before it writes. The unit
+   B-STAGE holds DATA.BIN, PARAM.SFO and a folder n with one short file, N.BIN, and a chain of
+   folders below n. The deepest folder's path in the unit's scratch copy,
+   <saves>/.nakagawa-migration/unit-<16>/n/.../<deepest>, is saves + 43 + the chain's length,
+   longer than its published path, so it binds. It holds no file: on POSIX a file below a
+   folder is held to the same limit and would cross first, and the test is that the folder
+   check, not a file check, refuses it. The limit is 247 characters for a new folder on
+   Windows without long paths and NK_MAX_PATH - 1, 511, elsewhere. At the limit the same
+   Bring In completes and publishes the folder; one character past it, Bring In names
+   BRING_IN_PATH_TOO_LONG and writes nothing. */
+static void memstick_bring_in_nested_at_length(const char *base, const char *name,
+                                               size_t deepest, bool fits) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], path[NK_MAX_PATH], chain[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(path, base, name);
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_platform_real_path(path, root, sizeof(root)));
+    size_t used = strlen(root) + 43u;
+    /* The chain is n, then folders of at most 200 characters; it needs n and one more. */
+    if (used + 3u > deepest) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a %lu-character "
+               "nested folder cannot be built below it (#3929). Rerun with a shorter TEMP or "
+               "TMPDIR\n", name, (unsigned long)strlen(root), (unsigned long)deepest);
+        return;
+    }
+    size_t length = 0u;
+    chain[length++] = 'n';
+    while (used + length < deepest) {
+        size_t run = deepest - used - length - 1u;
+        if (run > 200u) run = 200u;
+        /* Leave the last folder at least one character. */
+        if (deepest - used - length - 1u - run == 1u) --run;
+        chain[length++] = sep;
+        memset(chain + length, 'd', run);
+        length += run;
+    }
+    chain[length] = '\0';
+    assert(used + length == deepest);
+
+    const char *slot = "TEST00003";
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_bring_test_write(root, slot, "B-STAGE", "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-OTHER", "ANEW", "AM02");
+    char unit[NK_MAX_PATH];
+    memstick_fixture_path(unit, root, "TEST00003/PSP/SAVEDATA/B-STAGE");
+    memstick_fixture_path(folder, unit, "n");
+    assert(nk_platform_mkdir_p(folder));
+    memstick_fixture_path(path, folder, "N.BIN");
+    write_file_utf8(path, "NNNN");
+    memstick_fixture_path(folder, unit, chain);
+    assert(nk_platform_mkdir_p(folder));
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "B-STAGE") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    char published[NK_MAX_PATH];
+    int written = snprintf(published, sizeof(published), "%s%cPSP%cSAVEDATA%cB-STAGE",
+                           paths.stick, sep, sep, sep);
+    assert(written > 0 && (size_t)written < sizeof(published));
+
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, &offer);
+    if (got != (fits ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_PATH_TOO_LONG))
+        fprintf(stderr, "Bring In with a %lu-character nested folder: %s, expected %s\n",
+                (unsigned long)deepest, nk_memstick_bring_in_result_code(got),
+                fits ? "BRING_IN_COPIED" : "BRING_IN_PATH_TOO_LONG");
+    if (!fits) {
+        assert(got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(got), "BRING_IN_PATH_TOO_LONG"));
+        assert(nk_platform_path_missing(paths.kept_copies));
+        memstick_fixture_path(path, paths.migration, "bring-in");
+        assert(nk_platform_path_missing(path));
+        assert(nk_platform_path_missing(published));
+    } else {
+        assert(got == NK_MEMSTICK_COLLISION_COPIED);
+        memstick_fixture_path(folder, published, "n");
+        memstick_fixture_path(path, folder, "N.BIN");
+        assert_file_text(path, "NNNN");
+        memstick_fixture_path(path, published, chain);
+        assert(nk_platform_dir_exists(path));
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!offer.name[0]);
+    }
+    memstick_fixture_path(path, unit, "DATA.BIN");
+    assert_file_text(path, "AOLD");
+}
+
+static void test_memstick_bring_in_checks_nested_folders(const char *base) {
+    puts("[LAUNCH_TEST] Bring In checks a nested folder's own length before writing (#3929)");
+    char probe[301];
+    memset(probe, 'a', 300u);
+    probe[300] = '\0';
+    const size_t deepest = nk_platform_path_exceeds_limit(probe, true) ? 247u : NK_MAX_PATH - 1u;
+    memstick_bring_in_nested_at_length(base, "ms-nested-fit", deepest, true);
+    memstick_bring_in_nested_at_length(base, "ms-nested-over", deepest + 1u, false);
 }
 
 static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
@@ -7176,6 +7282,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_names_a_too_long_path(base);
+    test_memstick_bring_in_checks_nested_folders(base);
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
