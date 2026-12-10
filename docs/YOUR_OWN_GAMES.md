@@ -325,6 +325,14 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
+If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
+uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+an image at a later size, the note says that affected frames used normal scaling; another size may
+still work. Both reasons appear when both parts fail. Starting a new session clears these session
+notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
+preset-refusal note for that part.
+
 ## Texture packs
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa

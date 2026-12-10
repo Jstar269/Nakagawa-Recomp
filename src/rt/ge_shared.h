@@ -688,6 +688,9 @@ const uint32_t *ge_wide_canvas(uint32_t fb_addr, int *fmt);
 int       ge_twin_present_row(uint32_t fbaddr, int fmt, uint32_t stride, int y, uint32_t *out_rgba, int width);
 int       ge_twin_mode(void);
 int       ge_twin_set_mode(int mode);
+/* Called once a launch line's twin=on cannot be met because this renderer could not allocate
+ * the twin (#2150); the runtime registers its boot-event writer before any GE work. */
+void      ge_set_twin_refusal_report(void (*report)(void));
 /* GPU transform and lighting (#318): on with SR_GPU_TNL=1, or set here (-1 re-reads the
  * environment). The counts are PRIMs the backend drew and PRIMs ge.c found ineligible or the
  * backend declined, since the last reset. */

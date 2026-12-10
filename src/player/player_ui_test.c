@@ -201,8 +201,12 @@ static int player_ui_test_music_state(const char *name) {
 }
 
 /* PICK_FILE=<path>: the file the next host picker returns, and whether the script has
-   reached it. The main thread is the one that set the harness up. */
+   reached it. PICK_FILES=<path>|<path>...: the files it returns when the user picked
+   several, in that order (s_ui_test_pick then holds them one after another, each ended by
+   a NUL). The main thread is the one that set the harness up. */
+#define UI_TEST_PICK_MAX 8
 static char s_ui_test_pick[1024];
+static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
@@ -486,6 +490,28 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         /* The file the next host picker returns (player_ui_test_answer_picker). */
         if (!token[10] || strlen(token + 10) >= sizeof(s_ui_test_pick)) return -1;
         snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 10);
+        s_ui_test_pick_count = 1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    if (strncmp(token, "PICK_FILES=", 11) == 0) {
+        /* Several files from one picker, as a multi-select returns them. An empty entry or
+           more than UI_TEST_PICK_MAX of them is a script error. */
+        int count = 1;
+        if (strlen(token + 11) >= sizeof(s_ui_test_pick)) return -1;
+        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 11);
+        for (char *p = s_ui_test_pick; *p; ++p) {
+            if (*p != '|') continue;
+            *p = '\0';
+            count++;
+        }
+        if (count > UI_TEST_PICK_MAX) return -1;
+        for (const char *p = s_ui_test_pick, *end = p + strlen(token + 11); p <= end;
+             p += strlen(p) + 1u) {
+            if (!*p) return -1;
+        }
+        s_ui_test_pick_count = count;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
@@ -2179,7 +2205,13 @@ typedef struct UiTestPickCall {
 
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
-    const char *const files[2] = { s_ui_test_pick, NULL };
+    const char *files[UI_TEST_PICK_MAX + 1];
+    const char *next = s_ui_test_pick;
+    for (int i = 0; i < s_ui_test_pick_count; i++) {
+        files[i] = next;
+        next += strlen(next) + 1u;
+    }
+    files[s_ui_test_pick_count] = NULL;
     call->callback(call->userdata, files, 0);
     return 0;
 }

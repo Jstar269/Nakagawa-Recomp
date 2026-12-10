@@ -631,6 +631,9 @@ typedef struct {
     /* Blocked: the files the disc needs (#308). With files, the card offers
        Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* Not every PSP font is the user's own: a card that offers Add to library has one
+       line pointing to Settings, PSP fonts (#4031). */
+    bool fonts_hint;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -1048,6 +1051,9 @@ typedef struct {
     double display_refresh_hz;
     float logical_width;
     float logical_height;
+    /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
+       and offers Get fonts from my PSP only on a PC (#4031). */
+    NkHostKind host;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.

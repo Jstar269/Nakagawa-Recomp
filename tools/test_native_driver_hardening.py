@@ -354,6 +354,8 @@ int sr_hle_sas_set_band_limited(int on) {{ (void)on; return 0; }}
 int sr_hle_sas_set_wide_mix(int on) {{ (void)on; return 0; }}
 /* No GE in this harness: finer patches (#2053) stay at the PSP's division. */
 int ge_patch_tess_init(int factor) {{ (void)factor; return 1; }}
+/* No software renderer here, so no twin allocation for driver.c's refusal report to hear about (#2150). */
+void ge_set_twin_refusal_report(void (*report)(void)) {{ (void)report; }}
 
 static void check_all_or_nothing_on_exit(void) {{
     if (g_check_all_or_nothing) {{
