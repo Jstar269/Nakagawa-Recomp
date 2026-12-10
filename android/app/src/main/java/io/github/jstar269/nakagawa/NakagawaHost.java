@@ -76,6 +76,24 @@ final class NakagawaHost {
             if (sensor == null) return;
             super.enableSensor(sensortype, enabled);
         }
+
+        /**
+         * Keys and controller buttons reach SDL only through the focused view's key listener:
+         * this surface's, or SDL's text field's while the on-screen keyboard is open (#4030). SDL
+         * requests the focus for the surface only on a resume (SDLSurface.handleResume), and from
+         * Android 7 a window that loses the focus without stopping, as when a touch on a
+         * handheld's second screen moves the system focus there, is never paused, so its regain
+         * is no resume either. A window that gets the focus back with no view holding it gives it
+         * to the surface; a view that already holds it keeps it.
+         */
+        @Override
+        public void onWindowFocusChanged(boolean hasWindowFocus) {
+            super.onWindowFocusChanged(hasWindowFocus);
+            if (hasWindowFocus && getRootView().findFocus() == null) {
+                Log.i(TAG, "SURFACE_FOCUS_TAKEN: the window got the focus back with no view holding it");
+                requestFocus();
+            }
+        }
     }
 
     /**
