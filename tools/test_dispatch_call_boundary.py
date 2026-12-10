@@ -4893,9 +4893,11 @@ class SharedRuntimeObjectTests(unittest.TestCase):
             self.assertEqual(parsed("t.o: dir\\#x/a.h\n"), ("dir#x/a.h",))
             self.assertEqual(parsed("t.o: sp\\ ace/a.h\n"), ("sp ace/a.h",))
             self.assertEqual(parsed("t.o: d$$/a.h\n"), ("d$/a.h",))
-            self.assertEqual(parsed("t.o: a.h \\\n b.h \\\r\n c.h\n"), ("a.h", "b.h", "c.h"))
+            backslash = chr(92)   # the continuation lines are built, not spelled, so no escape reads as a path
+            self.assertEqual(parsed(f"t.o: a.h {backslash}\n b.h {backslash}\r\n c.h\n"), ("a.h", "b.h", "c.h"))
             self.assertEqual(parsed("C:/x/t.o: C:/x/a.h C:/y/b.h\n"), ("C:/x/a.h", "C:/y/b.h"))
-            self.assertEqual(parsed("t.o: C:\\dir\\a.h\n"), ("C:\\dir\\a.h",))
+            windows_name = f"C:{backslash}dir{backslash}a.h"
+            self.assertEqual(parsed(f"t.o: {windows_name}\n"), (windows_name,))
             # A backslash before a space is doubled and the space escaped (three in all); before a
             # `#` the `#` is escaped (two in all); before `$$` it stays as it is.
             self.assertEqual(parsed("t.o: a\\\\\\ b.h\n"), ("a\\ b.h",))
