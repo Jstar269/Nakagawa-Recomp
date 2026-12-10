@@ -146,6 +146,10 @@ def build_synthetic_decrypted_prx() -> bytes:
     return bytes(module)
 
 
+#: ``make sdl3-check`` results, one per build root and environment (#4167).
+_SDL3_PROBES: dict[tuple[str, tuple[tuple[str, str], ...]], subprocess.CompletedProcess] = {}
+
+
 def setUpModule() -> None:
     """The package plans build the live HLE manifest in title_codegen_plan, which reads
     hle_manifest.build_manifest by name at call time. LIVE_MEMO serves those builds (#4087)."""
@@ -772,15 +776,23 @@ class TestProductionSmokePackage(unittest.TestCase):
         and the gate states the remedy. The documented missing-toolchain
         condition is a SKIP with that remedy; every other build failure stays a
         failure of the route.
+
+        The probe runs once per build root and environment (#4167): it reads only the
+        Makefile's parse-time SDL3 check, so the class's later tests get the same result,
+        and any change to the environment (PATH, CC, SDL3_DIR) probes again.
         """
         make_name = "mingw32-make" if os.name == "nt" else "make"
-        probe = subprocess.run(
-            [make_name, "--no-print-directory", "sdl3-check",
-             f"BUILD_ROOT={self.binary_dir.as_posix()}"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
+        key = (self.binary_dir.as_posix(), tuple(sorted(os.environ.items())))
+        probe = _SDL3_PROBES.get(key)
+        if probe is None:
+            probe = subprocess.run(
+                [make_name, "--no-print-directory", "sdl3-check",
+                 f"BUILD_ROOT={self.binary_dir.as_posix()}"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            _SDL3_PROBES[key] = probe
         self.skip_if_toolchain_unusable(probe)
 
     def package_command(self, *, executable=None, output_dir=None):
@@ -1730,6 +1742,57 @@ class TestCodegenStageReuse(unittest.TestCase):
         self.assertTrue(any(name.endswith(".o") for name in reused))
         valid, reason = package_cache.validate_package_cache(output_dir)
         self.assertTrue(valid, reason)
+
+
+class TestSdl3ProbeReuse(unittest.TestCase):
+    """The package classes share one ``make sdl3-check`` result per build root and
+    environment (#4167); a changed environment or another build root probes again."""
+
+    def test_the_probe_is_kept_per_build_root_and_environment(self):
+        probes = []
+
+        def probe(command, **kwargs):
+            probes.append(list(command))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        case = TestProductionSmokePackage("test_bad_executable_is_rejected_with_a_named_reason")
+        with tempfile.TemporaryDirectory(prefix="nk-smoke-sdl3-probe-") as temporary, \
+                mock.patch.object(subprocess, "run", side_effect=probe):
+            case.binary_dir = Path(temporary) / "first"
+            case.skip_if_sdl3_toolchain_unavailable()
+            case.skip_if_sdl3_toolchain_unavailable()
+            self.assertEqual(len(probes), 1)
+            for name, value in (("PATH", "C:/elsewhere"), ("CC", "clang"),
+                                ("SDL3_DIR", "C:/other-sdl3")):
+                with self.subTest(changed=name), mock.patch.dict(os.environ, {name: value}):
+                    before = len(probes)
+                    case.skip_if_sdl3_toolchain_unavailable()
+                    self.assertEqual(len(probes), before + 1)
+            case.skip_if_sdl3_toolchain_unavailable()
+            self.assertEqual(len(probes), 4)
+            case.binary_dir = Path(temporary) / "second"
+            case.skip_if_sdl3_toolchain_unavailable()
+            self.assertEqual(len(probes), 5)
+            self.assertIn(f"BUILD_ROOT={case.binary_dir.as_posix()}", probes[-1])
+
+    def test_a_failed_probe_is_kept_as_the_same_skip(self):
+        missing = ("SDL3 dependency is missing from the compiler's toolchain: "
+                   "put the toolchain first on PATH")
+        calls = []
+
+        def probe(command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 2, "", missing + "\n")
+
+        case = TestProductionSmokePackage("test_bad_executable_is_rejected_with_a_named_reason")
+        with tempfile.TemporaryDirectory(prefix="nk-smoke-sdl3-probe-") as temporary, \
+                mock.patch.object(subprocess, "run", side_effect=probe):
+            case.binary_dir = Path(temporary) / "missing"
+            for _attempt in range(2):
+                with self.assertRaises(unittest.SkipTest) as caught:
+                    case.skip_if_sdl3_toolchain_unavailable()
+                self.assertEqual(str(caught.exception), missing)
+        self.assertEqual(len(calls), 1)
 
 
 class TestFlightSmokeProjection(unittest.TestCase):

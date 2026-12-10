@@ -3505,23 +3505,65 @@ class MachinePortabilityTests(unittest.TestCase):
     """Regression and structural tests for machine and toolchain portability."""
 
     make: ClassVar[str | None]
+    compiler_infos: ClassVar[dict[tuple[tuple[str, str], ...], subprocess.CompletedProcess]]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.make = shutil.which("mingw32-make") or shutil.which("make")
+        cls.compiler_infos = {}
+
+    def _compiler_info(self) -> subprocess.CompletedProcess:
+        """`make compiler-info` under a scratch BUILD_ROOT, run once per environment (#4167).
+
+        The Vulkan and SDL3 discovery tests read the same plain run, so they share it; a
+        test that changes the environment (PATH, CC, VULKAN_SDK, SDL3_DIR) runs its own.
+        """
+        assert self.make is not None
+        key = tuple(sorted(os.environ.items()))
+        proc = self.compiler_infos.get(key)
+        if proc is None:
+            build_root = _make_safe_fixture_dir("compiler-info")
+            self.addClassCleanup(shutil.rmtree, build_root.parent, True)
+            proc = subprocess.run(
+                [self.make, "--no-print-directory", "compiler-info",
+                 f"BUILD_ROOT={build_root.as_posix()}"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.compiler_infos[key] = proc
+        return proc
+
+    def test_the_shared_compiler_info_is_rerun_when_the_environment_changes(self) -> None:
+        runs: list[list[str]] = []
+
+        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            runs.append(list(command))
+            return subprocess.CompletedProcess(command, 0, f"run {len(runs)}\n", "")
+
+        with mock.patch.object(type(self), "make", "make"), \
+                mock.patch.object(type(self), "compiler_infos", {}), \
+                mock.patch.object(subprocess, "run", side_effect=run):
+            first = self._compiler_info()
+            self.assertIs(self._compiler_info(), first)
+            self.assertEqual(len(runs), 1)
+            for name, value in (("PATH", "C:/elsewhere"), ("CC", "clang"),
+                                ("VULKAN_SDK", "C:/OtherSDK"), ("SDL3_DIR", "C:/other-sdl3")):
+                with self.subTest(changed=name), mock.patch.dict(os.environ, {name: value}):
+                    changed = self._compiler_info()
+                    self.assertIsNot(changed, first)
+            self.assertEqual(len(runs), 5)
+            self.assertIs(self._compiler_info(), first)
+        self.assertTrue(all("compiler-info" in command for command in runs))
+        self.assertTrue(all(any(argument.startswith("BUILD_ROOT=") for argument in command)
+                            for command in runs))
 
     def test_vulkan_sdk_discovery_in_makefile_resolves_when_unset(self) -> None:
         """When VULKAN_SDK is not explicitly set, Makefile discovers it dynamically via tools/vulkan_sdk.py."""
         if not self.make:
             self.skipTest("GNU Make is required")
-        proc = subprocess.run(
-            [self.make, "--no-print-directory", "compiler-info",
-             f"BUILD_ROOT={_scratch_build_root(self, 'vulkan-info').as_posix()}"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = self._compiler_info()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("CFLAGS=", proc.stdout)
         if os.name == "nt":
@@ -3553,14 +3595,7 @@ class MachinePortabilityTests(unittest.TestCase):
         """Makefile compiler-info must discover and report SDL3_DIR, SDL3_PROVIDER, and SDL3_VERSION."""
         if not self.make:
             self.skipTest("GNU Make is required")
-        proc = subprocess.run(
-            [self.make, "--no-print-directory", "compiler-info",
-             f"BUILD_ROOT={_scratch_build_root(self, 'sdl3-info').as_posix()}"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = self._compiler_info()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("SDL3_DIR=", proc.stdout)
         self.assertIn("SDL3_PROVIDER=", proc.stdout)
@@ -4643,8 +4678,22 @@ def _bound_names(target: ast.AST) -> list[str]:
     return []
 
 
-def _assignments(scope: ast.AST) -> list[tuple[list[str], ast.AST]]:
-    """(bound names, value) for every assignment and for-loop binding in ``scope``."""
+#: The bindings of one AST node, kept for the length of one scan (#4167). The checkout scan
+#: asks for the same scope's bindings several times (each class's fixed point, then each
+#: function, then the scan itself); a tree is never changed while it is scanned.
+_Bindings = dict[ast.AST, list[tuple[list[str], ast.AST]]]
+
+
+def _assignments(scope: ast.AST, memo: _Bindings | None = None) -> list[tuple[list[str], ast.AST]]:
+    """(bound names, value) for every assignment and for-loop binding in ``scope``.
+
+    ``memo``, when given, holds the result for each scope already read in the same tree.
+    """
+    if memo is not None:
+        known = memo.get(scope)
+        if known is None:
+            known = memo[scope] = _assignments(scope)
+        return known
     bindings: list[tuple[list[str], ast.AST]] = []
     for node in ast.walk(scope):
         if isinstance(node, ast.Assign):
@@ -4834,7 +4883,8 @@ def _argv_extensions(scope: ast.AST, name: str) -> list[ast.expr]:
     return added
 
 
-def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
+def _checkout_scopes(tree: ast.Module, memo: _Bindings | None = None
+                     ) -> list[tuple[ast.AST, set[str]]]:
     """Each function and module-level statement, with the names anchored to the checkout there.
 
     A path is *checkout-anchored* when it is computed from `__file__` (the usual
@@ -4842,11 +4892,13 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
     from it (`ROOT`, `TOOLS`, `ROOT / "build"` ...), or from a local or `self`/`cls`
     attribute bound to such a value.
     """
+    if memo is None:
+        memo = {}
     module_level = [node for node in tree.body if not isinstance(
         node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     module_bindings: list[tuple[list[str], ast.AST]] = []
     for node in module_level:
-        module_bindings.extend(_assignments(node))
+        module_bindings.extend(_assignments(node, memo))
     anchored_module = _propagate(module_bindings, {"__file__"})
 
     # Attributes a class binds from anchored values in any of its methods. Each
@@ -4858,7 +4910,7 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
         while True:
             found = set(attrs)
             for method in methods:
-                found |= {name for name in _propagate(_assignments(method), anchored_module | attrs)
+                found |= {name for name in _propagate(_assignments(method, memo), anchored_module | attrs)
                           if name.startswith("@")}
             if found == attrs:
                 break
@@ -4881,7 +4933,7 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
         owner_class = owner.get(fn)
         if owner_class is not None:
             anchored |= class_attrs[owner_class]
-        scopes.append((fn, _propagate(_assignments(fn), anchored)))
+        scopes.append((fn, _propagate(_assignments(fn, memo), anchored)))
     scopes.extend((node, anchored_module) for node in module_level)
     return scopes
 
@@ -4978,10 +5030,12 @@ def _scan_for_checkout_damage(source: str, label: str) -> list[str]:
         elif all(is_anchored(e) for e in relocations):
             report(node, f"runs Make for {goals} with BUILD_ROOT inside the repository checkout")
 
+    memo: _Bindings = {}
     module_bindings = [binding for node in tree.body if not isinstance(
-        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for binding in _assignments(node)]
-    for scope, anchored in _checkout_scopes(tree):
-        subtrees = _subtree_names(module_bindings + _assignments(scope), anchored)
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for binding in _assignments(node, memo)]
+    for scope, anchored in _checkout_scopes(tree, memo):
+        subtrees = _subtree_names(module_bindings + _assignments(scope, memo), anchored)
         def is_anchored(expr: ast.AST, anchored: set[str] = anchored) -> bool:
             return _is_anchored(expr, anchored)
 
