@@ -157,23 +157,26 @@ a path, or changing a byte-identical import, read
 - **Decryption and firmware**, as PPSSPP 2.0 does. A user's own game is decrypted locally into the private per-title
   folder and stays there. Key literals live only in `src/core/nk_psp_builtin_keys.c`. Console-bound values (fuse ID,
   secure-install ID, licence files) come only from the user and are never committed.
-- **The user's own firmware** (maintainer decision 2026-12-09, #4142). The line is PPSSPP 2.0's own line, and no further.
-  For firmware the user obtains, from the user's own updater file or the update folder of a game disc the user added,
-  the project may: decrypt it locally into a private per-user firmware folder, where it stays; run its modules as guest
-  code, with the code generated from them kept in the user's private build folder like a game's; carry in public source
-  the firmware key tables of the classes PPSSPP 2.0 carries; read a dump that needs the user's own Fuse ID, which only
-  the user supplies; run custom-firmware modules the user supplies; and run the user's own XMB, PS1 games through the
-  firmware's emulator, and UMD video and music. An install, a fonts-only extraction from a disc's updater included,
-  starts from an explicit user action (**Add firmware**). Installing or extracting from a game disc automatically is a
-  separate opt-in, documented on its own, that the maintainer enables.
+- **The user's own firmware.** The line is PPSSPP 2.0's own line, and no further. For firmware the user obtains, from
+  the user's own updater file or the update folder of a game disc the user added, the project may: decrypt it locally
+  into a private per-user firmware folder, where it stays, as PPSSPP 2.0 keeps an installed firmware in a folder of its
+  own; run its modules as guest code, the firmware's own idStorage driver among them when the user's XMB starts, with
+  the code generated from them kept in the user's private build folder like a game's; carry in public source the key
+  tables of the classes PPSSPP 2.0 carries (the firmware's, and the DRM BB and DNAS keys of a game's own patches), and
+  no key PPSSPP 2.0 does not carry; read a dump that needs the user's own Fuse ID, which only the user supplies; run
+  custom-firmware modules the user supplies; and run the user's own XMB, PS1 games through the firmware's emulator, and
+  UMD video and music. An install never decrypts or runs the updater's boot-loader (IPL) entries. An install, a
+  fonts-only extraction from a disc's updater included, starts from an explicit user action (**Add firmware**).
+  Installing or extracting from a game disc automatically is a separate opt-in, documented on its own, that the
+  maintainer enables.
 - Still never: the project ships, commits, packages, uploads or sends anywhere any firmware or anything decrypted or
   generated from it, and neither the player nor any tool downloads firmware. The boot loader (IPL) is never decrypted
-  or run. NAND and idStorage are not emulated and never written. No console-unique value comes from anyone but the
-  user. The device writes of Section 3 stay forbidden.
-- As of this rule the code has no firmware route yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)
-  tracks the first one). The boundary still refuses system software before any decryption step and carries no key for
-  the kernel, VSH, updater, Media Engine or system-menu tags it refuses. A library module that the boundary reads from
-  the game disc image's `PSP_GAME/USRDIR` is the game's.
+  or run. Nothing writes a real device's NAND or idStorage; the device writes of Section 3 stay forbidden. No
+  console-unique value, an idStorage leaf such as the MAC address included, comes from anyone but the user.
+- The game route's boundary refuses system software before any decryption step and uses no key for the kernel, VSH,
+  updater, Media Engine or system-menu tags it refuses; a firmware route has its own boundary in
+  [Your own firmware](docs/SETUP.md#your-own-firmware). A library module that the boundary reads from the game disc
+  image's `PSP_GAME/USRDIR` is the game's.
 - A user's `flash0` files, plain or decrypted, stay local, never committed, packaged or uploaded.
 - Before changing the decryption boundary, its refusal list, its keys or how it establishes where a file came from, or
   adding a firmware route, read [Encrypted executables](docs/SETUP.md#encrypted-executables) and

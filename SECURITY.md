@@ -100,7 +100,7 @@ you are authorized to use.
 
 The player decrypts the encrypted executable and modules of a disc the user owns, locally, with built-in game tables
 (`src/core/nk_psp_*`, [#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). It never reads a key file, and,
-as of this writing, it is built to refuse PSP system software: it refuses those files by tag, by form and, in a disc image, by path,
+until the firmware route that #4143 tracks lands, it is built to refuse PSP system software: it refuses those files by tag, by form and, in a disc image, by path,
 before any key is read, and carries no key for the kernel, VSH, updater, Media Engine or system-menu tags on its
 refusal list ([Encrypted executables](docs/SETUP.md#encrypted-executables)). The user's own firmware, which
 `AGENTS.md` section 5 allows, will come through a separate route with its own boundary
