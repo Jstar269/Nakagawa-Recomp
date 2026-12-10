@@ -1015,8 +1015,13 @@ class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
         self.assertIn("TITLE_MANIFEST=<path>", rule)
         # The game-input-free selftests must not be dragged into that requirement.
         self.assertIn("GENERIC_TITLE_CONFIG_HEADER", makefile)
-        for target in ("hle-thread-selftest-build:", "$(PSP_ORACLE_SMOKE_EXE):"):
-            recipe = makefile.split(target, 1)[1].split("\n\n", 1)[0]
+        # The thread selftest compiles and links with HLE_THREAD_SELFTEST_CFLAGS (#4169).
+        thread_flags = makefile.split("\nHLE_THREAD_SELFTEST_CFLAGS =", 1)[1].split("\n\n", 1)[0]
+        thread_link = makefile.split("\nhle-thread-selftest-build:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(HLE_THREAD_SELFTEST_CFLAGS)", thread_link)
+        for target, recipe in (("hle-thread-selftest-build", thread_flags),
+                               ("$(PSP_ORACLE_SMOKE_EXE)",
+                                makefile.split("$(PSP_ORACLE_SMOKE_EXE):", 1)[1].split("\n\n", 1)[0])):
             self.assertIn("$(GENERIC_TITLE_CONFIG_DIR)", recipe,
                           f"{target} must build against a title-neutral configuration")
 
