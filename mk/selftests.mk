@@ -983,7 +983,15 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 		"HLE_THREAD_SELFTEST_EXTRA=$(HLE_THREAD_SELFTEST_EXTRA)" \
 		"HLE_THREAD_SELFTEST_FLAGS=$(HLE_THREAD_SELFTEST_FLAGS)"
 
-hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+# The executable is a file target, so the goals that run it in one job (hle-thread-selftest, the
+# generic hle-title-selftest-one, psp-oracle-nakagawa, a test module's cases) link it once and the
+# others run it (#4094). Make links it again when a file it compiles is newer (the sources on its
+# rule, and every header the compiler read, which the link lists in $(HLE_THREAD_SELFTEST_BIN).d), or
+# when the command line differs from the one recorded after its last link (nk_command_stale,
+# mk/build_common.mk): a variant with its own define, such as aot-return-boundary-thread-selftest,
+# never runs a binary linked without it.
+hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_BIN).recorded
+define HLE_THREAD_SELFTEST_LINK
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
@@ -993,6 +1001,29 @@ hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HE
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
+endef
+
+# An object the variant links (hle-dialog-render-selftest's) is a prerequisite, so a newer one relinks
+# the executable. Make does not treat a prerequisite that is gone and has no rule as a reason to
+# remake its target (it reports the target current), so a missing extra input is a reason of its own
+# (HLE_THREAD_SELFTEST_MISSING, below): the link runs again, and the compiler reports the missing
+# file. Only a dry run, where the parent make has not built the object yet, leaves an absent one out,
+# so its compile prints once, in the parent.
+HLE_THREAD_SELFTEST_EXTRA_OBJS = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),$(wildcard $(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA))),$(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA)))
+HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS)),$(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS))
+-include $(HLE_THREAD_SELFTEST_BIN).cmd $(HLE_THREAD_SELFTEST_BIN).d
+ifneq ($(or $(if $(HLE_THREAD_SELFTEST_RECORDED),$(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_LINK),$(HLE_THREAD_SELFTEST_BIN).d),no-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+$(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
+endif
+
+$(HLE_THREAD_SELFTEST_BIN): $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_THREAD_SELFTEST_SOURCE) $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+	$(call HLE_THREAD_SELFTEST_LINK) $(call nk_link_depflags,$@) > $@.d.tmp
+	$(call nk_replace,$@.d.tmp,$@.d)
+
+# Written only after a successful link: the command it ran, read back above on the next run.
+$(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).cmd,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_LINK))
+	$(call nk_record_command,$@,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_LINK))
 
 hle-thread-selftest: hle-thread-selftest-build
 	$(BUILD_DIR)/hle_thread_selftest.exe
@@ -1039,9 +1070,27 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
 	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
-# -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
-hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
+# The generic profile with no manifest and no output of its own named is hle-thread-selftest-build's
+# executable: the same sources and defines, and a title-config header the same tool writes with
+# the same arguments (no manifest), so its run reuses that link instead of repeating it. A thread
+# variant (another harness, an extra define or source) keeps the generic profile's own link.
+HLE_TITLE_SELFTEST_REUSES_THREAD_BIN := $(and $(filter generic,$(HLE_TITLE_CONFIG)),$(if $(strip $(HLE_TITLE_MANIFEST)),,yes),$(if $(filter-out file,$(origin HLE_TITLE_SELFTEST_DIR) $(origin HLE_TITLE_SELFTEST_HEADER) $(origin HLE_TITLE_SELFTEST_EXE)),,yes),$(filter tests/native/hle_thread_selftest.c,$(HLE_THREAD_SELFTEST_SOURCE)),$(if $(strip $(HLE_AOT_BOUNDARY_DEFINE)$(HLE_THREAD_SELFTEST_FLAGS)$(HLE_THREAD_SELFTEST_EXTRA)),,yes))
+
+ifneq ($(HLE_TITLE_SELFTEST_REUSES_THREAD_BIN),)
+hle-title-selftest-one: hle-thread-selftest-build
+	$(HLE_THREAD_SELFTEST_BIN) --title-config
+else
+hle-title-selftest-one: $(HLE_TITLE_SELFTEST_EXE).recorded
+	$(HLE_TITLE_SELFTEST_EXE) --title-config
+
+# The configured link is a file target like the thread selftest's (see there): a second run with
+# the same manifest content, sources and flags reuses it. The tool rewrites the header only when
+# its text changes, so a run with an identical manifest leaves the header, and the link, as they are.
+$(HLE_TITLE_SELFTEST_HEADER): $(TITLE_CONFIG_TOOL) tools/title_manifest.py $(strip $(HLE_TITLE_MANIFEST)) FORCE
 	"$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
+
+# -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
+define HLE_TITLE_SELFTEST_LINK
 	$(CC) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
@@ -1050,7 +1099,21 @@ hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/t
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
-	$(HLE_TITLE_SELFTEST_EXE) --title-config
+endef
+
+-include $(HLE_TITLE_SELFTEST_EXE).cmd $(HLE_TITLE_SELFTEST_EXE).d
+ifneq ($(if $(HLE_TITLE_SELFTEST_RECORDED),$(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_LINK),$(HLE_TITLE_SELFTEST_EXE).d),no-record),)
+$(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
+endif
+
+$(HLE_TITLE_SELFTEST_EXE): $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py $(HLE_TITLE_SELFTEST_HEADER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
+	$(call HLE_TITLE_SELFTEST_LINK) $(call nk_link_depflags,$@) > $@.d.tmp
+	$(call nk_replace,$@.d.tmp,$@.d)
+
+$(HLE_TITLE_SELFTEST_EXE).recorded: $(HLE_TITLE_SELFTEST_EXE)
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).cmd,HLE_TITLE_SELFTEST_RECORDED,$(HLE_TITLE_SELFTEST_LINK))
+	$(call nk_record_command,$@,HLE_TITLE_SELFTEST_LINKED,$(HLE_TITLE_SELFTEST_LINK))
+endif
 
 # Emit one scalar production-HLE comparison stream. Keep this target separate from the normal
 # selftest so a deliberate FAIL remains visible in the record without turning the build recipe

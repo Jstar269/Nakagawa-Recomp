@@ -2168,6 +2168,7 @@
     "tools/test_sdkver_c.py",
     "tools/test_sdl3_headless.py",
     "tools/test_second_title_ingest.py",
+    "tools/test_selftest_link_once.py",
     "tools/test_shader_embed.py",
     "tools/test_showcase.py",
     "tools/test_sign_release_binaries.py",
