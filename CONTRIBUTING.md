@@ -366,7 +366,10 @@ Makefile line other than an error message, a package notice or a listed third-pa
 A class on that list is left out unless a string in its code names the changed page, it subclasses a
 class that runs, or it names one; a page named only in a comment selects the module as before, but
 then only the classes not on that list run. The player package route's build class is the one on
-that list there, so a change to `README.md` or a release page no longer rebuilds the player.
+that list there, so a change to `README.md` or a release page no longer rebuilds the player. A page
+never widens what a source change may leave out: when the change also touches a file under `src/` or
+`tests/native/`, a class on the document list stays out only if the source review lets that change
+drop it too, so a page beside a player source still rebuilds the player.
 
 Every module not on the list runs whole, and so does a listed module when it names the file outside
 a class, when it defines `load_tests`, when a module-level statement names a class that runs, when a

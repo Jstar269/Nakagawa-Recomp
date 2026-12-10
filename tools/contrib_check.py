@@ -1820,8 +1820,16 @@ def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[s
     A module is narrowed only when every changed document it names is a prose document
     (``is_prose_document``) and its review lists classes under ``document_drop``
     (``_narrowed_classes`` over the names its code spells, ``_module_document_scopes``).  The
-    selection of modules itself is unchanged: the file name anywhere in the module's text."""
+    selection of modules itself is unchanged: the file name anywhere in the module's text.
+
+    A page never widens what a source change may leave out: when the change also touches a file
+    under ``SOURCE_TEST_ROOTS``, a ``document_drop`` class is left out only if the source review
+    also lets that change drop it (``_droppable_classes``).  A class that builds the player
+    compiles sources no test names, so without that review it runs."""
     active_root = ROOT if root is None else root
+    sources = {
+        path for path in (_normalise_repo_path(raw) for raw in paths) if path.startswith(SOURCE_TEST_ROOTS)
+    }
     documents = [
         path for path in (_normalise_repo_path(raw) for raw in paths)
         if ci_paths._is_docs(path) and not _is_tools_data(path)
@@ -1841,6 +1849,8 @@ def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[s
             modules[module_name] = None
             continue
         droppable = _document_droppable_classes(module_name, module_path, text)
+        if sources:
+            droppable &= _droppable_classes(module_name, module_path, text, sources)
         modules[module_name] = _narrowed_classes(
             module_name, module_path, text, _module_document_scopes(module_path, text, named), set(named),
             droppable=droppable, require_reader=False) if droppable else None

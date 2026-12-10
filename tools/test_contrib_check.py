@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator, Mapping
 import contextlib
+import dataclasses
 from contextlib import contextmanager, redirect_stdout
 import io
 import json
@@ -1255,10 +1256,20 @@ class TestDocumentClassRouting(unittest.TestCase):
             (["README.md", "tools/test_docs.py"], None),
             (["README.md", "tools/contrib_check.py"], None),
             (["README.md", "tests/fixtures/x/README.md"], None),
+            # A source no class names beside the page: Builds may compile it, and the source review
+            # does not let a source change drop Builds, so the page cannot drop it either.
+            (["README.md", "src/rt/alpha.c"], None),
+            (["AGENTS.md", "src/rt/alpha.c"], None),
         ]
         for changed, expected in table:
             with self.subTest(changed=changed):
                 self.assertEqual(self.route(changed).get("tools.test_docs", "absent"), expected)
+        # Only a class both reviews drop stays out: with a source review that drops Builds the page
+        # beside the source leaves Builds out again, while ReadsSetup, which only the document
+        # review drops, now runs.
+        source_reviewed = dataclasses.replace(self.REVIEW, drop={"Builds": (("process",), "compiles nothing")})
+        self.assertEqual(self.route(["README.md", "src/rt/alpha.c"], review=source_reviewed)["tools.test_docs"],
+                         ("Light", "ReadsReadme", "ReadsSetup", "UsesBuilds"))
 
     def test_the_document_rule_alone_never_narrows_for_a_page_outside_the_prose_set(self) -> None:
         """``_document_test_classes`` holds its own line: ``narrowing_blockers`` also stops these
@@ -1380,6 +1391,47 @@ class TestDocumentClassRouting(unittest.TestCase):
         self.assertIsNotNone(agents)
         self.assertNotIn("BuildArtifactLifecycleTests", agents)
         self.assertIn("MachinePortabilityTests", agents, "a class that reads every tracked file always runs")
+
+    def test_a_page_beside_a_source_never_drops_a_class_the_source_needs(self) -> None:
+        """Review finding on #4170: README.md with a player source left the package-route build
+        out, though the build compiles that source; the base ran the whole module for both."""
+        for source in ("src/player/player_state.c", "src/player/main.c"):
+            with self.subTest(source=source):
+                self.assertTrue((ROOT / source).is_file(), source)
+                classes = contrib_check.python_test_selection(["README.md", source])[
+                    "tools.test_player_package_route"]
+                if classes is not None:
+                    self.assertIn("TestPlayerPackageRoute", classes)
+        # A class the source review lets that change drop still stays out beside a page.
+        both = contrib_check.python_test_selection(["AGENTS.md", "src/rt/ge.c"])["tools.test_build_truth"]
+        self.assertIsNotNone(both)
+        self.assertNotIn("BuildArtifactLifecycleTests", both)
+
+    def test_every_source_folder_beside_every_prose_page(self) -> None:
+        """A page never widens what a source change may leave out: for one file in each folder
+        under SOURCE_TEST_ROOTS beside each kind of prose page, every class a narrowed module
+        leaves out is one the source review lets that file's change drop."""
+        firsts: dict[Path, Path] = {}
+        for top in contrib_check.SOURCE_TEST_ROOTS:
+            for path in sorted((ROOT / top).rglob("*")):
+                if path.is_file():
+                    firsts.setdefault(path.parent, path)
+        self.assertGreater(len(firsts), 10)
+        route = (ROOT / "tools" / "test_player_package_route.py").read_text(encoding="utf-8")
+        docs_page = "docs/" + sorted(set(re.findall(r'ROOT / "docs" / "(\w+\.md)"', route)))[0]
+        pages = (*sorted(contrib_check.PROSE_ROOT_DOCUMENTS), docs_page)
+        for source in sorted(path.relative_to(ROOT).as_posix() for path in firsts.values()):
+            for page in pages:
+                for module, classes in contrib_check.python_test_selection([page, source]).items():
+                    if classes is None or module.count(".") != 1:
+                        continue
+                    module_path = ROOT / "tools" / f"{module.rpartition('.')[2]}.py"
+                    text = module_path.read_text(encoding="utf-8")
+                    tree = ast.parse(text)
+                    every = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+                    allowed = contrib_check._droppable_classes(module, module_path, text, {source})
+                    with self.subTest(page=page, source=source, module=module):
+                        self.assertLessEqual(every - set(classes), allowed)
 
 
 def _json_strings(value: object) -> Iterator[str]:
