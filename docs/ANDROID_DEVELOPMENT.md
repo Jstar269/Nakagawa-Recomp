@@ -249,6 +249,13 @@ folders from the PC's Nakagawa data folder to the app's external
 - `packages/<disc-id>/`, including the completion manifest and the modules it lists.
 - `title-input-identities/<disc-id>/`, including `title-input-identity.json`.
 
+For a disc without a built-in title file, a new package includes `title-manifest.json` inside
+`packages/<disc-id>/`. Copy the whole package, including that file: shared package validation
+checks it against the build's manifest digest and disc identity before using its executable
+layout and data roots. The app's original experimental profile does not need to be replaced by
+hand. Rebuild older exports on the PC to include this file. This route remains Experimental;
+the host import and launch-preparation tests do not establish compatibility on a device.
+
 #### Build the package on the PC (Experimental)
 
 A disc already in the PC player's library builds for the app with:

@@ -16,7 +16,8 @@ workflow uses, and are printed.  Each local gate then checks only the files it
 can check here (ruff the changed Python, the strict compile the changed C
 sources), so a surface hosted CI builds that no local gate covers, such as a
 header-only native change, is reported ``NOT_RUN`` with that reason.  Each
-gate reports one of ``PASS``, ``FAIL``, ``SKIP`` (the tool is not installed) or
+gate reports one of ``PASS``, ``FAIL``, ``SKIP`` (the tool is not installed, or
+no test of a selected module is known to have run) or
 ``NOT_RUN`` (the change does not touch that surface).  A gate that cannot run is
 never reported as a pass.
 
@@ -622,6 +623,20 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     )
 
 
+def _changed_paths_query(*args: str) -> str:
+    """The stdout of one Git query the change list is built from; a failed query is the named stop.
+
+    An empty stdout from a failed ``git status`` would otherwise read as nothing uncommitted, and
+    contrib-check would route, and report, a change list it never read (#3658)."""
+    result = _git(*args, check=False)
+    if result.returncode != 0:
+        why = (result.stderr or "").strip() or "no diagnostic"
+        raise SystemExit(f"contrib-check: cannot list the changed paths: git {args[0]} exited "
+                         f"{result.returncode}: {why}")
+    stdout: str = result.stdout
+    return stdout
+
+
 def source_set_changes(base: str) -> list[str]:
     """The ``src/`` and ``tests/native/`` files a change adds or removes against the merge base
     with *base*, committed or not; a rename counts as both."""
@@ -653,8 +668,8 @@ def changed_paths(base: str) -> list[str]:
     # NUL-separated output: paths are never quoted or split on spaces. In
     # `status --porcelain=v1 -z` each entry is one field "XY path"; a rename or
     # copy is followed by one more field holding its source path.
-    committed = _git("diff", "--name-only", "-z", "--find-renames", merge_base, "HEAD").stdout.split("\0")
-    status = _git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False).stdout
+    committed = _changed_paths_query("diff", "--name-only", "-z", "--find-renames", merge_base, "HEAD").split("\0")
+    status = _changed_paths_query("status", "--porcelain=v1", "-z", "--untracked-files=all")
     working: list[str] = []
     entries = status.split("\0")
     index = 0
@@ -666,8 +681,9 @@ def changed_paths(base: str) -> list[str]:
         code, name = entry[:2], entry[3:]
         if code[0] in "RC":  # a rename or copy: the next entry is the source path
             index += 1
-        if "D" in code:  # deleted in the index or the worktree: nothing to check
-            continue
+        # A deletion, staged or not, still routes (documentation freshness, the deleted file's
+        # readers), as a committed one does; run() hands the gates that open each file only the
+        # files that exist (#3658).
         working.append(name)
     return sorted({path for path in committed + working if path})
 
@@ -2137,8 +2153,74 @@ def _bounded_process(command: list[str], *, timeout: int) -> subprocess.Complete
 # The ``-v`` line of a test unittest has started: ``test_name (module.Class.test_name)``.
 _UNITTEST_STARTED = re.compile(r"^(\w+) \((\w+(?:\.\w+)+)\)", re.MULTILINE)
 # unittest's summary, and the verdict line after it when every test passed.
-_UNITTEST_RAN = re.compile(r"^Ran \d+ tests? in ", re.MULTILINE)
+_UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 _UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
+# A ``-v`` result line that reports a skip, with its reason (unittest prints the reason's repr, which
+# need not be a string).  An unindented one is a test or a class or module fixture, or, under a
+# docstring, a subtest whose indented name is the line above; an indented one is a subtest.  Output
+# that a test writes to stderr can split such a line, so not every skip is found.
+_UNITTEST_SKIPPED = re.compile(r"^([ \t]*)(.*?) \.\.\. skipped (.*)$", re.MULTILINE)
+# A fixture's own header, ``setUpClass (module.Class)`` or ``setUpModule (module)``, and the line
+# unittest prints for a test that has a docstring: the name alone, the docstring and result below.
+# A class defined in a function has ``<locals>`` in its dotted name.
+_UNITTEST_DOTTED = r"[\w<>]+(?:\.[\w<>]+)*"
+_UNITTEST_FIXTURE = re.compile(
+    rf"(?:setUpModule|tearDownModule|setUpClass|tearDownClass) \({_UNITTEST_DOTTED}\)")
+_UNITTEST_NAME_ALONE = re.compile(rf"\w+ \({_UNITTEST_DOTTED}\.\w+\)")
+_UNITTEST_SKIP_COUNT = re.compile(r"skipped=(\d+)")
+
+
+def _skip_reason(shown: str) -> str:
+    quoted = len(shown) >= 2 and shown[0] == shown[-1] and shown[0] in "'\""
+    return shown[1:-1] if quoted else shown
+
+
+def _skips_a_whole_test(plain: str, skip: re.Match[str]) -> bool:
+    """Whether a skip line is a test's own, not a subtest's and not a class or module fixture's."""
+    indent, line, _reason = skip.groups()
+    if indent:
+        return False
+    end = max(skip.start() - 1, 0)
+    above = plain[plain.rfind("\n", 0, end) + 1:end]
+    # The first line of a test's docstring, under the test's name alone, whatever its words: a
+    # docstring may begin ``setUpClass (...)`` too (#3658 review).
+    if _UNITTEST_NAME_ALONE.fullmatch(above) and not _UNITTEST_FIXTURE.fullmatch(above):
+        return True
+    if _UNITTEST_FIXTURE.fullmatch(line):
+        return False
+    if _UNITTEST_STARTED.match(line):
+        return True
+    # A docstring's first line whose name above was split away, or a subtest's under its indented name.
+    return above[:1] not in (" ", "\t")
+
+
+def _wholly_skipped(plain: str, ran: re.Match[str], verdict: re.Match[str]) -> str | None:
+    """Why a passing run is SKIP rather than PASS, or ``None`` when a test certainly ran (#3658).
+
+    ``OK (skipped=N)`` alone does not say whether any test ran: a test whose subtests skip counts
+    one skip per subtest, and a skipped fixture counts one without being a test.  The run skipped
+    whole when the unindented test lines that report a skip are as many as the tests unittest ran.
+    When the skip lines read here do not add up to unittest's own count (a test's stderr split one,
+    say), the skips that could not be read might each be a whole test: unless the tests that ran
+    still outnumber every skip that could be a test, the gate cannot tell, and that is not a pass.
+    An expected failure is a test that ran, so a run that reports one is never wholly skipped (and
+    after one, unittest prints a fixture's skip with no name, which is not read here)."""
+    count = _UNITTEST_SKIP_COUNT.search(verdict.group(0))
+    if count is None or "expected failures=" in verdict.group(0):
+        return None
+    reported = int(count.group(1))
+    tests_run = int(ran.group(1))
+    found = list(_UNITTEST_SKIPPED.finditer(plain, 0, ran.start()))
+    skips = [skip.groups() for skip in found]
+    whole = sum(1 for skip in found if _skips_a_whole_test(plain, skip))
+    unread = max(reported - len(skips), 0)
+    if min(reported, whole + unread) < tests_run:
+        return None
+    if len(skips) == reported:
+        reasons = list(dict.fromkeys(_skip_reason(reason) for _indent, _line, reason in skips))
+        return "every test skipped: " + ("; ".join(reasons) or "no reason given")
+    return (f"cannot tell whether any test ran: unittest reported {reported} skip(s) in {tests_run} "
+            f"test(s), and {len(skips)} skip line(s) could be read")
 
 
 def _plain(text: str) -> str:
@@ -2184,8 +2266,13 @@ def _run_test_module(module: str, planned: float, limit: int,
     else:
         plain = _plain(result.stderr)
         summary = list(_UNITTEST_RAN.finditer(plain))
-        passed = bool(summary) and _UNITTEST_OK.search(plain, summary[-1].end()) is not None
-        if result.returncode == 0 and passed:
+        verdict = _UNITTEST_OK.search(plain, summary[-1].end()) if summary else None
+        passed = verdict is not None
+        skipped = _wholly_skipped(plain, summary[-1], verdict) if summary and verdict else None
+        if result.returncode == 0 and passed and skipped is not None:
+            # SKIP is not a pass: no test of the module is known to have run (AGENTS.md, CONTRIBUTING.md).
+            gate = Gate("python-unittest", SKIP, f"{module}: {skipped}")
+        elif result.returncode == 0 and passed:
             gate = Gate("python-unittest", PASS)
         else:
             text = (result.stdout + result.stderr).strip()
@@ -2632,8 +2719,8 @@ def main(argv: list[str] | None = None) -> int:
               "private trusted ledger (make provenance-refresh); a contributor cannot do that, and these findings are "
               "reported rather than counted as a local failure.")
     if skipped:
-        print(f"  SKIPPED because the tool is not installed: {', '.join(skipped)} -- "
-              "a skipped gate is not a pass.")
+        print(f"  SKIPPED (a skipped gate is not a pass): {', '.join(skipped)} -- "
+              "each gate's line above gives its reason.")
     if unchecked:
         print(f"  NOT CHECKED here, although the change touches it: {', '.join(unchecked)} -- "
               "hosted CI checks it; OK does not cover it.")

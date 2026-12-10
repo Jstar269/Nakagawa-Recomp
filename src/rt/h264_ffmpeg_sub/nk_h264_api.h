@@ -58,6 +58,11 @@ int nk_h264_send_eos(NkH264Decoder *dec);
 int nk_h264_receive(NkH264Decoder *dec, NkH264Picture *pic);
 
 const char *nk_h264_ident(void);
+/* What the linked subset reports about its own licence, for the licence selftest (#3916):
+ * avcodec_license(), avcodec_configuration(), and config.h's CONFIG_GPL (0 or 1). */
+const char *nk_h264_license(void);
+const char *nk_h264_configuration(void);
+int nk_h264_gpl_enabled(void);
 
 #ifdef __cplusplus
 }

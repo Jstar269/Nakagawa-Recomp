@@ -312,6 +312,22 @@ class ReleaseArtifactTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("ARTIFACT_UNREADABLE", problem)
 
+    def test_complete_toolchain_json_can_exceed_the_content_probe_size(self):
+        long_record = json.dumps({"candidate": {"commit": self.commit}, "extra": "x" * 40_000}).encode()
+        cases = (
+            (long_record, 0, None),
+            (long_record + b"!", 1, "ARTIFACT_TOOLCHAIN_INVALID"),
+            (json.dumps({"candidate": {"commit": "b" * 40}, "extra": "x" * 40_000}).encode(),
+             1, "ARTIFACT_TOOLCHAIN_COMMIT"),
+        )
+        for data, expected_status, expected_problem in cases:
+            with self.subTest(expected_problem=expected_problem):
+                files = self._reference({**self.members, "toolchain.json": data})
+                status, problem = self._audit(self._zip(files))
+                self.assertEqual(status, expected_status)
+                if expected_problem is not None:
+                    self.assertIn(expected_problem, problem)
+
 
 def _communicate_all(commands: dict[str, list[str]]) -> dict[str, subprocess.CompletedProcess]:
     """Run every command side by side and reap each child, even when a later start fails.
