@@ -26652,14 +26652,16 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
         locked = held != INVALID_HANDLE_VALUE;
 #else
         /* Root and a filesystem that ignores mode bits both leave the overlay readable after
-         * chmod 0, so the case cannot be set up there. A run-time probe decides (#3619): a lock
-         * that did not take is a SKIP with the reason named, never a pass and never a failure. */
+         * chmod 0, so the case cannot be set up there. A run-time probe decides (#3619): only a
+         * chmod that took and left the overlay readable is a SKIP, with the reason named. A
+         * chmod that fails is not that condition (the mode was never set): it fails, as the
+         * unreadable-directory fixture above does, so a setup defect cannot pass as a skip. */
         if (chmod(SYSREG_SCRATCH_FILE, 0) != 0) {
-            skipped = 1;
-            fprintf(stderr,
-                    "SKIP: the unreadable-overlay case: chmod 0 on the overlay failed (%s); the "
-                    "case did not run (#3619)\n",
-                    strerror(errno));
+            char reason[160];
+            snprintf(reason, sizeof(reason),
+                     "chmod 0 on the overlay failed (%s); the case could not be set up",
+                     strerror(errno));
+            expect(0, reason);
         } else {
             FILE *probe = fopen(SYSREG_SCRATCH_FILE, "rb");
             if (probe) {
