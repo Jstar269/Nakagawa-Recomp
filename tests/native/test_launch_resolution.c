@@ -4492,12 +4492,13 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
     assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
     nk_memstick_layout_free(&layout);
-    /* The NK_MAX_PATH - 109 leg (#3862): the receipt cannot be named at all, so the offer
-       itself reports PATH_TOO_LONG and writes nothing; no Bring In runs. This leg runs only
-       where the host limit is NK_MAX_PATH (the probe above chose it). */
+    /* The legs from NK_MAX_PATH - 109 up (#3862): the receipt (saves + 109), and further out
+       the intent (saves + 51), cannot be named at all, so the offer itself reports PATH_TOO_LONG
+       and writes nothing; no Bring In runs. These legs run only where the host limit is
+       NK_MAX_PATH (the probe above chose it). */
     NkMemstickCollisionResult offer_got =
         nk_memstick_savedata_bring_in_offer(root, slot, &offer);
-    if (!fits && !keep && length == NK_MAX_PATH - 109u) {
+    if (!fits && !keep && length + 109u >= NK_MAX_PATH) {
         if (offer_got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
             fprintf(stderr,
                     "offer with a %lu-character saves folder: %s, expected "
@@ -4619,6 +4620,10 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
            must report BRING_IN_PATH_TOO_LONG and write nothing. */
         memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
         memstick_bring_in_at_length(base, "ms-stage-over", NK_MAX_PATH - 109u, false, false,
+                                    false);
+        /* Further out, the intent (saves + 51) cannot be named either: the offer reports the
+           same code, not a damaged journal. */
+        memstick_bring_in_at_length(base, "ms-intent-over", NK_MAX_PATH - 51u, false, false,
                                     false);
     }
 }

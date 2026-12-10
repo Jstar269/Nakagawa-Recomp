@@ -3519,13 +3519,20 @@ static NkMemstickCollisionResult bring_read_record(const char *path, NkMemstickP
     return result;
 }
 
-static bool bring_directory(const NkMemstickPaths *paths, const char *slot, bool create,
-                            char out[NK_MAX_PATH]) {
-    char root[NK_MAX_PATH], folded[NK_MAX_PATH];
+/* Names <migration>/bring-in/<folded slot> without looking at it. False only when the name
+ * does not fit NK_MAX_PATH (#3862): that is a path the host cannot hold, not damage. */
+static bool bring_directory_name(const NkMemstickPaths *paths, const char *slot,
+                                 char root[NK_MAX_PATH], char out[NK_MAX_PATH]) {
+    char folded[NK_MAX_PATH];
     size_t length = strlen(slot);
     for (size_t i = 0; i <= length; ++i) folded[i] = (char)ascii_fold((unsigned char)slot[i]);
-    if (!layout_join(paths->migration, BRING_IN_JOURNAL, root) || !layout_join(root, folded, out))
-        return false;
+    return layout_join(paths->migration, BRING_IN_JOURNAL, root) && layout_join(root, folded, out);
+}
+
+static bool bring_directory(const NkMemstickPaths *paths, const char *slot, bool create,
+                            char out[NK_MAX_PATH]) {
+    char root[NK_MAX_PATH];
+    if (!bring_directory_name(paths, slot, root, out)) return false;
     if (create)
         return unit_ensure_layout_directory(paths->saves, paths->migration) &&
                unit_ensure_layout_directory(paths->migration, root) &&
@@ -3696,9 +3703,16 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
     NkMemstickLayout layout;
     NkMemstickCollisionResult result = bring_open(saves_root, &paths, &layout);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-    char directory[NK_MAX_PATH], intent[NK_MAX_PATH];
-    if (!bring_directory(&paths, slot, false, directory) ||
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH], intent[NK_MAX_PATH];
+    /* A journal folder or intent this host cannot name is a path past the limit (#3862), the
+       same cause as a receipt it cannot name; a folder that can be named but is not a plain
+       folder is damage. */
+    if (!bring_directory_name(&paths, slot, root, directory) ||
         !layout_join(directory, BRING_IN_INTENT, intent)) {
+        nk_memstick_layout_free(&layout);
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    }
+    if (!bring_directory(&paths, slot, false, directory)) {
         nk_memstick_layout_free(&layout);
         return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     }
@@ -3858,7 +3872,9 @@ static NkMemstickCollisionResult bring_publish(const NkMemstickPaths *paths,
 
 static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const char *slot,
                                              const NkMemstickPlanUnit *offer) {
-    char directory[NK_MAX_PATH], intent[NK_MAX_PATH], receipt[NK_MAX_PATH];
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH], intent[NK_MAX_PATH], receipt[NK_MAX_PATH];
+    if (!bring_directory_name(paths, slot, root, directory))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     if (!bring_directory(paths, slot, false, directory)) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     NkMemstickCollisionResult result = bring_receipt(directory, offer, true);
     if (result != NK_MEMSTICK_COLLISION_JOURNAL_MISSING) return result;
