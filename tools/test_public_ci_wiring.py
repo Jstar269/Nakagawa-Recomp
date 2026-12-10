@@ -5822,7 +5822,8 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         self.assertNotIn("--enablerepo", self.text)
 
     def test_fails_unless_the_machine_is_aarch64(self) -> None:
-        # The first command of the first step: an x86-64 machine, or an emulated run, never passes.
+        # The first command of the first step: a container that sees x86-64 never passes. An
+        # emulated AArch64 process reports aarch64 too; the runs-on label selects the native runner.
         first = next(line.strip()[len("- name: "):] for line in self.block
                      if line.strip().startswith("- name: "))
         self.assertEqual(first, self.INSTALL_STEP)
@@ -5868,7 +5869,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
                                     "### Linux arm64 canary")
         for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
-                     "no `continue-on-error`", "#3444"):
+                     "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
 

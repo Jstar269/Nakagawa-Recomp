@@ -1085,9 +1085,11 @@ CI.
   image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
   the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
   the reasons [GCC 16 canary](#gcc-16-canary) gives.
-- **The machine is checked.** The install step first requires `uname -m` to be `aarch64`, so a
-  run that landed on an x86-64 machine, or under emulation, fails instead of passing for the
-  wrong architecture.
+- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+  arm64 runner. The install step first requires `uname -m` inside the container to be
+  `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
+  architecture. The check does not prove the run is native: an AArch64 process under QEMU's
+  user-mode emulation also reports `aarch64`.
 - **Not covered yet.** The profile-zero production route (`profile-zero-e2e`) and the Python
   route tests do not run here: they need the pinned Python tool closure, which this container
   does not install. The Android title libraries are AArch64 too, but they link Bionic, not

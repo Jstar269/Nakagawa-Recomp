@@ -1964,8 +1964,9 @@ jobs:
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
     steps:
-      # The machine check comes first: a step that ran on x86-64, or under emulation, would
-      # measure nothing this job exists for.
+      # The runs-on label is what selects a native arm64 machine. The machine check comes first
+      # and fails the job if the container does not see aarch64 (an x86-64 image or machine); an
+      # AArch64 emulator reports aarch64 too, so it does not prove the run is native.
       - name: Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA repository
         timeout-minutes: 8
         run: |
