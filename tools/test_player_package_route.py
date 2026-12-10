@@ -213,6 +213,17 @@ def real_sdl3_provider_prerequisites() -> tuple[Path | None, list[str]]:
     return installed, missing
 
 
+def real_sdl3_provider_skip_reason(missing: list[str]) -> str:
+    """The SKIP reason for a host without the real-provider fixture's prerequisites.
+
+    WINDOWS_ONLY, as for the route itself (skip_if_toolchain_unavailable): the fixture is an
+    MSYS2 UCRT64 provider, which only a Windows host has. Not TOOLCHAIN_MISSING, which says a
+    test found no C compiler: hosted python_tools (Linux, gcc on PATH) fails on any such skip
+    (tools/ci_test_shards.py SKIP_REASON_PREFIXES).
+    """
+    return "WINDOWS_ONLY: the real SDL3 provider probe needs " + ", ".join(missing)
+
+
 def prebuilt_homebrew_eboot(source_dir: Path, out_dir: Path) -> Path | None:
     """The EBOOT.PBP NK_HOMEBREW_EBOOT_DIR holds for source_dir, checked, copied into out_dir.
 
@@ -923,6 +934,28 @@ class TestRouteToolchainProbe(unittest.TestCase):
             assert_proceeds(self, route.skip_if_toolchain_unavailable)
         self.assertEqual(asked, [0, 0, 2, 0])
 
+    def test_a_linux_host_with_gcc_skips_the_real_provider_as_windows_only(self) -> None:
+        """#4208: hosted python_tools (Linux, gcc on PATH) fails on a TOOLCHAIN_MISSING skip.
+
+        The real-provider fixture needs the MSYS2 UCRT64 toolchain, which no Linux host has;
+        its skip there must count as WINDOWS_ONLY in the gate's own summary, not as a
+        missing compiler.
+        """
+        import ci_test_shards
+
+        def which(name, *_args, **_kwargs):
+            return "/usr/bin/gcc" if name == "gcc" else None
+
+        with patch("shutil.which", side_effect=which):
+            installed, missing = real_sdl3_provider_prerequisites()
+        self.assertIsNone(installed)
+        self.assertIn("an MSYS2 UCRT64 gcc first on PATH", missing)
+        line = (f"{self.id()} ... skipped "
+                f"{real_sdl3_provider_skip_reason(missing)!r}")
+        summary = ci_test_shards.skip_prefix_summary(line)
+        self.assertTrue(summary.endswith(" TOOLCHAIN_MISSING=0"), summary)
+        self.assertIn("WINDOWS_ONLY=1", summary)
+
     def test_a_compiler_moved_aside_behind_the_same_path_is_noticed(self) -> None:
         """#4093 review: the real `make sdl3-check` on a copied MSYS2 UCRT64 SDL3 provider.
 
@@ -934,7 +967,7 @@ class TestRouteToolchainProbe(unittest.TestCase):
         """
         installed, missing = real_sdl3_provider_prerequisites()
         if missing:
-            self.skipTest("TOOLCHAIN_MISSING: the real SDL3 provider probe needs " + ", ".join(missing))
+            self.skipTest(real_sdl3_provider_skip_reason(missing))
         assert installed is not None
         scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
         self.addCleanup(scratch.cleanup)
