@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import fnmatch
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -1424,6 +1425,13 @@ def _scope_maps(tree: ast.AST) -> tuple[dict[int, int], dict[int, int]]:
 #: ``Path`` methods that give back the folder or a path under it.
 _PATH_METHODS = frozenset({"joinpath", "resolve", "absolute", "expanduser", "with_name", "relative_to"})
 
+#: The attributes of a path that are paths too, and the names Python gives every module.
+_PATH_ATTRIBUTES = frozenset({"parent", "parents", "with_suffix", "with_stem"})
+_BUILTIN_NAMES = frozenset(dir(builtins)) | {"__file__", "__name__"}
+
+#: The calls that read a name or an attribute by a string or list the module's constants do not show.
+_REFLECTION = frozenset({"getattr", "vars", "globals", "locals", "eval", "exec", "__import__"})
+
 #: The methods that hand back a container's contents, or a copy or a combination of them.
 _CONTAINER_METHODS = frozenset({
     "keys", "values", "items", "get", "copy", "pop", "popitem", "setdefault", "union", "intersection",
@@ -1556,6 +1564,10 @@ class _TreeFacts:
 
     def __init__(self, tree: ast.AST, env: dict[str, str], anchors: frozenset[str],
                  foreign: frozenset[str] = frozenset(), modules: Mapping[str, frozenset[str]] | None = None) -> None:
+        self.tree = tree
+        self._stores: dict[str, list[bool]] | None = None
+        self._imported: set[str] = set()
+        self._module_holders: set[str] = set()
         self.env, self.anchors, self.foreign = env, anchors, foreign
         self.modules: Mapping[str, frozenset[str]] = modules or {}
         self.bindings = _bindings(tree)
@@ -1590,6 +1602,115 @@ class _TreeFacts:
             if folder is not None:
                 seen.setdefault(key, set()).add(folder)
         return {key for key, folders in seen.items() if len(folders) > 1}
+
+    @property
+    def carries_folders(self) -> bool:
+        """The module binds, imports or passes on a ``src/`` or ``tests/native/`` folder in some form."""
+        return bool(self.env or self.foreign or any(self.modules.values()) or self.bearing)
+
+    def _store_sites(self) -> dict[str, list[bool]]:
+        """For each name (``x``) and attribute (``.x``) the module binds, one flag per binding site: True when a
+        form the guard models binds it (an assignment it follows, a loop or comprehension target, a ``with``
+        target, a parameter, a ``def`` or ``class``, an import, an ``except ... as``), False for a form it does
+        not (a ``match`` capture, an attribute as a loop target, a name that is also bound by an import)."""
+        if self._stores is not None:
+            return self._stores
+        modeled = {id(b.target) for b in self.bindings}
+        for _loop, target, iterable, _body in self.regions:
+            if not any(isinstance(n, ast.Name) and n.id in _REFLECTION for n in ast.walk(iterable)):
+                modeled.update(id(n) for n in ast.walk(target) if isinstance(n, ast.Name))
+        stores: dict[str, list[bool]] = {}
+        imported: set[str] = set()
+        declared = {id(n.target) for n in _walk(self.tree) if isinstance(n, ast.AnnAssign) and n.value is None}
+
+        def add(key: str, ok: bool) -> None:
+            stores.setdefault(key, []).append(ok)
+
+        for node in _walk(self.tree):
+            if id(node) in declared:
+                continue  # ``x: int`` declares a name without binding it
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                add(node.id, id(node) in modeled)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                add("." + node.attr, id(node) in modeled)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                add(node.name, True)
+                add("." + node.name, True)
+                if isinstance(node, ast.ClassDef):
+                    for stmt in node.body:
+                        for target in (stmt.targets if isinstance(stmt, ast.Assign) else
+                                       [stmt.target] if isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+                                       else []):
+                            if isinstance(target, ast.Name):
+                                add("." + target.id, True)
+            elif isinstance(node, ast.arg):
+                add(node.arg, True)
+            elif isinstance(node, ast.alias):
+                bound = node.asname or node.name.split(".")[0]
+                imported.add(bound)
+                add(bound, True)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                add(node.name, True)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                add(node.name, False)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                add(node.rest, False)
+        for name in imported:
+            if len(stores.get(name, ())) > 1:
+                stores[name] = [False]
+        for _loop, target, iterable, _body in self.regions:  # a loop over a name nothing binds (``import *``)
+            if any(isinstance(n, ast.Name) and n.id not in stores and n.id not in _BUILTIN_NAMES
+                   and n.id not in self.anchors for n in ast.walk(iterable)):
+                for n in ast.walk(target):
+                    if isinstance(n, ast.Name):
+                        stores.setdefault(n.id, []).append(False)
+        # ``self.nk_cli = nk_cli``: a name or attribute that only ever holds an imported module
+        holders: dict[str, bool] = {}
+        for binding in self.bindings:
+            key = _dotted_key(binding.target)
+            if key is not None:
+                is_module = (not binding.aug and isinstance(binding.value, ast.Name) and binding.value.id in imported
+                             and len(stores.get(binding.value.id, ())) == 1)
+                holders[key] = holders.get(key, True) and is_module
+        self._stores = stores
+        self._imported = imported
+        self._module_holders = {key for key, only in holders.items() if only}
+        return stores
+
+    def unknown_owner(self, owner: ast.AST) -> str | None:
+        """Why a glob of *owner* cannot be trusted to read the folders the scan names, or None: the module
+        binds one of the names or attributes in it by a form the guard does not model, or reads an attribute
+        it never binds (``p.a`` of a ``namedtuple``, ``m.value`` of an enum member), or a name nothing binds."""
+        stores = self._store_sites()
+        for node in ast.walk(owner):
+            if isinstance(node, ast.Name):
+                if node.id in _REFLECTION:
+                    return f"{node.id}() reads a name or attribute the guard cannot see"
+                if node.id in self.anchors or node.id in _BUILTIN_NAMES:
+                    continue
+                sites = stores.get(node.id)
+                if sites is None or not all(sites):
+                    return f"{node.id} is bound by a form the guard does not follow"
+            elif isinstance(node, ast.Attribute) and node.attr not in _PATH_METHODS | _PATH_ATTRIBUTES:
+                base = node.value
+                chain: ast.AST = base
+                of_module = False
+                while True:  # ``tools.paths.RT``, ``self.nk_cli.X``: an attribute of an imported module
+                    base_key = _dotted_key(chain) or ""
+                    if base_key in self._module_holders or (
+                            isinstance(chain, ast.Name) and base_key in self._imported
+                            and len(stores.get(base_key, ())) == 1):
+                        of_module = True
+                        break
+                    if not isinstance(chain, ast.Attribute):
+                        break
+                    chain = chain.value
+                if of_module:
+                    continue
+                sites = stores.get("." + node.attr)
+                if sites is None or not all(sites):
+                    return f".{node.attr} is read without a binding the guard follows"
+        return None
 
     def scope(self, node: ast.AST) -> int:
         return self.scope_of.get(id(node), 0)
@@ -1646,8 +1767,11 @@ class _TreeFacts:
             fn = node.func
             name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
             if isinstance(fn, ast.Attribute) and (name in _PATH_METHODS or name in _CONTAINER_METHODS):
-                return sub(fn.value, scope, depth + 1) or (
-                    name in _CONTAINER_METHODS and any(sub(arg, scope, depth + 1) for arg in node.args))
+                if sub(fn.value, scope, depth + 1) or (
+                        name in _CONTAINER_METHODS and any(sub(arg, scope, depth + 1) for arg in node.args)):
+                    return True
+                if name in _PATH_METHODS:
+                    return False
             if self._string_built_source_path(node):
                 return True
             if any(sub(arg, scope, depth + 1) for arg in (*node.args, *(k.value for k in node.keywords))):
@@ -1742,6 +1866,7 @@ class _TreeFacts:
                     stmt for stmt in node.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and stmt.name == "__init__")
                 self.constructors.add(node.name)
+        classes = [n for n in _walk(tree) if isinstance(n, ast.ClassDef)]
         calls = [n for n in _walk(tree) if isinstance(n, ast.Call)]
         lambdas = [n for n in _walk(tree) if isinstance(n, ast.Lambda)]
         returned = {id(fn): [n.value for n in _walk(fn)
@@ -1756,6 +1881,13 @@ class _TreeFacts:
                 if self.derives(iterable, self.scope(loop)):
                     scope = self.scope(loop)
                     self.bearing.update((scope, n.id) for n in ast.walk(target) if isinstance(n, ast.Name))
+            for cls in classes:
+                for stmt in cls.body:
+                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in {
+                            "__iter__", "__getitem__", "__next__"} and any(
+                            self.derives(n.value, id(stmt)) for n in _walk(stmt)
+                            if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and n.value is not None):
+                        self.bearing.add((self.scope(cls), cls.name))
             for name, nodes in defs.items():
                 for fn in nodes:
                     outer = self.scope(fn)
@@ -1804,7 +1936,9 @@ class _TreeFacts:
                         self.bearing.update((id(fn), a.arg) for a in _all_arguments(fn.args))
         for fn in defs.get(name or "", ()):
             params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
-            if params and ((id(fn) in in_class and isinstance(call.func, ast.Attribute)) or name in self.constructors):
+            static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.decorator_list)
+            if params and not static and (
+                    (id(fn) in in_class and isinstance(call.func, ast.Attribute)) or name in self.constructors):
                 params = params[1:]
             every = [*params, *(a.arg for a in fn.args.kwonlyargs),
                      *(a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None)]
@@ -2201,6 +2335,13 @@ def _tree_scans_and_findings(node: ast.AST, facts: _TreeFacts, root: Path) -> tu
                         isinstance(n, ast.Name) and n.id in names for n in ast.walk(use.owner)):
                     findings.add(_unfollowed_text(
                         candidate, f"a loop over {ast.unparse(iterable)} that is only partly followed"))
+    if facts.carries_folders:
+        for candidate in candidates:
+            use = _glob_use(candidate)
+            why = facts.unknown_owner(use.owner) if use is not None and use.owner is not None else None
+            if why is not None:
+                covered.discard(id(candidate))
+                findings.add(_unfollowed_text(candidate, f"{why}"))
     for candidate in candidates:
         if id(candidate) in covered:
             continue
@@ -2431,6 +2572,13 @@ def tree_reading_modules(
     ``ROOT / "src" / name``, a conditional alias, a name rebound with ``/=``, a partly computed constant, a
     name another ``tools/`` module holds one in, ``methodcaller``) is reported by ``tree_reader_unfollowed``
     and by ``tree_reader_drift``, never passed over.
+
+    The default is closed.  In a module that binds, imports or passes on a folder, a glob whose owner uses a name
+    or attribute the guard does not follow to a binding it models is reported, whatever the form: a ``match``
+    capture, an attribute as a loop target, a name that an import and an assignment both bind, an attribute nothing
+    binds (a ``namedtuple`` field, ``enum`` ``.value``, ``SimpleNamespace``, a dataclass field), a loop over a name
+    nothing binds (``import *``), ``getattr``, ``vars``, ``globals``, ``locals``, ``eval`` and ``exec``.  Only the
+    forms listed above are followed; every other form is visible by construction.
 
     Not seen, and not reported: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" /
     "rt" / "*.c"))``), a glob of the root whose pattern the module computes, a path built on the root from
