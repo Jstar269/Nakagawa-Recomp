@@ -1969,16 +1969,48 @@ def _object_command(shared_flags: list[str], depfile: Path, compiled: Path, obj:
     return [CC or "gcc", *shared_flags, "-MD", "-MF", str(depfile), "-c", str(compiled), "-o", str(obj)]
 
 
-_COMPILER_IDENTITY: dict[str, str] = {}
+#: Environment variables that change what a compiler driver reads or runs without appearing on its command
+#: line (the include and library search paths, where its own programs live, the SDK root, option overrides).
+#: Their values are part of the identity, so a build under another value never reuses an object.
+_DRIVER_ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
+                       "GCC_EXEC_PREFIX", "COMPILER_PATH", "SDKROOT", "CCC_OVERRIDE_OPTIONS")
+#: A driver file this small is a wrapper script: its bytes are read each time, because a same-size edit
+#: kept at the same modification time is visible nowhere else. A real driver is keyed on its size and time.
+_WRAPPER_BYTES = 64 * 1024
+#: (command, resolved driver, size, mtime_ns) -> (``--version`` text digest, the driver's own cc1 path):
+#: asked of the compiler again only when the file the command resolves to changes.
+_DRIVER_FACTS: dict[tuple[str, str, int, int], tuple[str, str]] = {}
 
 
 def _compiler_identity() -> str:
-    """Which compiler this run uses: where it is and what ``--version`` says, once per run."""
+    """Which compiler this run uses, derived from the live driver each time it is asked.
+
+    The command is resolved to the file it runs now (``shutil.which`` then ``realpath``, so a symlink
+    follows to its target). Its size and modification time key what ``--version`` and ``-print-prog-name=cc1``
+    said, which are asked again only when that key changes; the identity also holds the size, time and (for a
+    wrapper script, see ``_WRAPPER_BYTES``) the bytes of the driver, the size and time of the ``cc1`` it names,
+    and the values of ``_DRIVER_ENVIRONMENT``. Out of scope: what a wrapper dispatches to by its own
+    environment or by a file it reads (``--version`` is asked when the wrapper itself changes, not when
+    that changes), and a compiler installation changed in place under unchanged driver and ``cc1`` files."""
     cc = CC or "gcc"
-    if cc not in _COMPILER_IDENTITY:
-        run = subprocess.run([cc, "--version"], capture_output=True, text=True)
-        _COMPILER_IDENTITY[cc] = f"{shutil.which(cc)}|{_digest((run.stdout + run.stderr).encode('utf-8'))}"
-    return _COMPILER_IDENTITY[cc]
+    found = shutil.which(cc)
+    if found is None:
+        return f"no-compiler|{cc}"
+    driver = os.path.realpath(found)
+    stat = Path(driver).stat()
+    key = (cc, driver, stat.st_size, stat.st_mtime_ns)
+    if key not in _DRIVER_FACTS:
+        version = subprocess.run([cc, "--version"], capture_output=True, text=True)
+        prog = subprocess.run([cc, "-print-prog-name=cc1"], capture_output=True, text=True).stdout.strip()
+        _DRIVER_FACTS[key] = (_digest((version.stdout + version.stderr).encode("utf-8")), prog)
+    version_digest, prog = _DRIVER_FACTS[key]
+    own = _digest(Path(driver).read_bytes()) if stat.st_size <= _WRAPPER_BYTES else ""
+    cc1 = ""
+    if prog and Path(prog).is_file():
+        cc1_stat = Path(prog).stat()
+        cc1 = f"{os.path.realpath(prog)}:{cc1_stat.st_size}:{cc1_stat.st_mtime_ns}"
+    environment = ";".join(f"{name}={os.environ.get(name, '')}" for name in _DRIVER_ENVIRONMENT)
+    return "|".join((driver, str(stat.st_size), str(stat.st_mtime_ns), own, version_digest, cc1, environment))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -5080,6 +5112,115 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                 outputs.append(self._marker_run(second, work))
                 counts.append(len(compiles))
         return outputs, counts
+
+    _SWITCH_HARNESS = (
+        "int harness_mark(void) {\n#ifdef __clang__\n    return 20;\n#elif defined(NK_CC_MARK)\n"
+        "    return NK_CC_MARK;\n#else\n    return 10;\n#endif\n}\n"
+    )
+
+    @staticmethod
+    def _write_driver(path: Path, real: str, *flags: str) -> None:
+        """A one-line driver at *path* that runs the compiler *real* with *flags* first."""
+        line = " ".join(flags)
+        if os.name == "nt":
+            path.write_text(f'@"{real}" {line} %*\r\n', encoding="utf-8", newline="")
+        else:
+            path.write_text(f"#!/bin/sh\nexec '{real}' {line} \"$@\"\n", encoding="utf-8", newline="")
+            path.chmod(0o755)
+
+    def _switched_driver(self, second: tuple[str, ...], same_stamp: bool) -> tuple[list[str], list[int]]:
+        """One process, one ``_SharedObjects``, one driver path: compile and run a harness whose result is a
+        compiler's predefined macro, replace the driver's file by another compiler (or other flags), compile
+        and run it again: (the programs' outputs, the compiles made after each step: first, second, third)."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(self._SWITCH_HARNESS, encoding="utf-8")
+            driver = root / ("cc.cmd" if os.name == "nt" else "cc")
+            gcc = shutil.which("gcc")
+            assert gcc is not None
+            self._write_driver(driver, gcc, "-DNK_CC_MARK=1")
+            objects = _SharedObjects()
+            self.addCleanup(objects.cleanup)
+            flags = ["-O0", "-I", str(work)]
+            outputs: list[str] = []
+            counts: list[int] = []
+            with mock.patch(f"{__name__}.CC", str(driver)), mock.patch(f"{__name__}._gcc", side_effect=counting):
+                first = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(first)
+                assert first is not None
+                outputs.append(self._marker_run(first, work))
+                counts.append(len(compiles))
+                stat = driver.stat()
+                real = second[0] if second[0] != "gcc" else gcc
+                self._write_driver(driver, real, *second[1:])
+                if same_stamp:
+                    os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    self.assertEqual(driver.stat().st_size, stat.st_size, "the case needs a same-size driver")
+                else:
+                    os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+                after = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(after)
+                assert after is not None
+                outputs.append(self._marker_run(after, work))
+                counts.append(len(compiles))
+                objects.object_for(work / self._HARNESS, flags, work)
+                counts.append(len(compiles))
+        return outputs, counts
+
+    def test_a_driver_replaced_at_the_same_path_compiles_again_in_one_process(self) -> None:
+        """The compiler behind one command changes inside a run: its record no longer vouches for the object."""
+        outputs, counts = self._switched_driver(("gcc", "-DNK_CC_MARK=2"), same_stamp=False)
+        self.assertEqual(outputs, ["1", "2"])
+        self.assertEqual(counts, [1, 2, 2], "the changed driver compiled again once; an unchanged one reuses")
+
+    def test_a_driver_replaced_by_a_same_size_edit_at_the_same_time_compiles_again(self) -> None:
+        outputs, counts = self._switched_driver(("gcc", "-DNK_CC_MARK=2"), same_stamp=True)
+        self.assertEqual(outputs, ["1", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    def test_gcc_replaced_by_clang_at_the_same_path_compiles_again(self) -> None:
+        clang = shutil.which("clang")
+        if clang is None:
+            raise unittest.SkipTest("no clang on this host: the wrapper cases above cover the switch")
+        outputs, counts = self._switched_driver((clang, "-DNK_CC_MARK=1"), same_stamp=False)
+        self.assertEqual(outputs, ["1", "20"], "clang's own predefined macro must reach the object")
+        self.assertEqual(counts, [1, 2, 2])
+
+    def test_a_changed_driver_environment_compiles_again(self) -> None:
+        """CPATH and its kin change what the compiler reads without touching its command line."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(self._SWITCH_HARNESS, encoding="utf-8")
+            objects = _SharedObjects()
+            self.addCleanup(objects.cleanup)
+            flags = ["-O0", "-I", str(work)]
+            with mock.patch(f"{__name__}._gcc", side_effect=counting):
+                with mock.patch.dict(os.environ, {"CPATH": ""}):
+                    self.assertIsNotNone(objects.object_for(work / self._HARNESS, flags, work))
+                    self.assertIsNotNone(objects.object_for(work / self._HARNESS, flags, work))
+                    self.assertEqual(len(compiles), 1, "an unchanged environment reuses the object")
+                with mock.patch.dict(os.environ, {"CPATH": str(work)}):
+                    self.assertIsNotNone(objects.object_for(work / self._HARNESS, flags, work))
+                    self.assertEqual(len(compiles), 2, "another CPATH must compile again")
 
     def test_an_untouched_tree_reuses_its_object_in_a_real_compile_link_and_run(self) -> None:
         outputs, counts = self._real_case(header_changes=False)
