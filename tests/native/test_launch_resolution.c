@@ -4498,7 +4498,7 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
        NK_MAX_PATH (the probe above chose it). */
     NkMemstickCollisionResult offer_got =
         nk_memstick_savedata_bring_in_offer(root, slot, &offer);
-    if (!fits && !keep && length + 109u >= NK_MAX_PATH) {
+    if (!fits && length + 109u >= NK_MAX_PATH) {
         if (offer_got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
             fprintf(stderr,
                     "offer with a %lu-character saves folder: %s, expected "
@@ -4622,7 +4622,9 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
         memstick_bring_in_at_length(base, "ms-stage-over", NK_MAX_PATH - 109u, false, false,
                                     false);
         /* Further out, the intent (saves + 51) cannot be named either: the offer reports the
-           same code, not a damaged journal. */
+           same code, not a damaged journal. A KEEP unit's receipt is as long as a STAGE unit's,
+           so the same holds for it. */
+        memstick_bring_in_at_length(base, "ms-limit-far", NK_MAX_PATH - 90u, true, false, false);
         memstick_bring_in_at_length(base, "ms-intent-over", NK_MAX_PATH - 51u, false, false,
                                     false);
     }
