@@ -545,7 +545,8 @@ class AndroidAppContractTests(unittest.TestCase):
         """#4030: a touch on a handheld's second screen moves the system focus there, and once it
         came back the game's buttons stayed dead until the pause menu was opened. Keys reach SDL
         only through the focused view's key listener, and SDL requests the focus for its surface
-        only on a resume, which a focus loss without a stop never brings from Android 7 on. Both
+        when it creates it, on a resume and when it hides its text field, never on a window focus
+        change, and from Android 7 on a focus loss without a stop brings no resume. Both
         activities use NakagawaHost's surface (test_no_accelerometer_request_on_a_device_without_one),
         which takes the focus when its window gets the window focus back and no view holds it, and
         leaves it with a view that does (SDL's text field while the on-screen keyboard is open)."""
