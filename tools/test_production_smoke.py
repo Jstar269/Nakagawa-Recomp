@@ -5815,8 +5815,7 @@ class TestProductStatusCopy(unittest.TestCase):
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LEAD,", "ABOUT_INTRO",
             "A PSP static recompiler: your own game, recompiled to run natively. Your games "
-            "stay on this PC. Nakagawa never uploads your games or saves, and connects only "
-            "after you agree, saying first what it sends or downloads.", english,
+            "stay on this PC, and Nakagawa only goes online when you say yes.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
@@ -5840,24 +5839,24 @@ class TestProductStatusCopy(unittest.TestCase):
         # The note names the host: "this PC" on a desktop, "this device" on Android.
         self.assertEqual(
             english["WIZARD_PRIVACY_NOTE"],
-            '"Your games stay on this PC. Nakagawa never uploads your games or saves, and '
-            'connects only after you agree, saying first what it sends or downloads. It '
-            'decrypts your own disc here and refuses firmware."',
+            '"Your games stay on this PC. Nakagawa only goes online when you say yes, and it '
+            'tells you first what it will send or download. Your disc is decrypted right '
+            'here, and firmware is refused."',
         )
         self._assert_ui_copy(
             wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
-            "Your games stay on this device. Nakagawa never uploads your games or saves, "
-            "and connects only after you agree, saying first what it sends or downloads. "
-            "It decrypts your own disc here and refuses firmware.", english,
+            "Your games stay on this device. Nakagawa only goes online when you say yes, "
+            "and it tells you first what it will send or download. Your disc is decrypted "
+            "right here, and firmware is refused.", english,
         )
         # The opt-in network features upload and download more than build tools (docs/SETUP.md,
         # "Network use"), so the privacy promise names what holds in every configuration (#4089).
         for key in ("ABOUT_INTRO", "WIZARD_PRIVACY_NOTE", "WIZARD_PRIVACY_NOTE_DEVICE"):
             with self.subTest(key=key):
-                self.assertNotIn("never uploads anything", english[key])
+                self.assertNotIn("never uploads", english[key])
                 self.assertNotIn("only the build tools", english[key])
-                self.assertIn("connects only after you agree", english[key])
+                self.assertIn("only goes online when you say yes", english[key])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)
         self.assertNotIn("or create runtime packages", wizard_copy)
