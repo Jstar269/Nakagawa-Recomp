@@ -24,6 +24,9 @@
 //   nk.toolchain the --out folder of tools/android_toolchain.py: the on-device clang, lld, make and
 //               Python, their sysroot, standard library and notices (android/toolchain/PROVENANCE.md),
 //               bundled for arm64-v8a. Without it the app carries no toolchain.
+//   nk.signing.storeFile, nk.signing.keyAlias  the release keystore (an absolute path outside the
+//               repository) and its key's alias; with the passwords in the environment they sign the
+//               release APK (releaseSigning, below). Without them assembleRelease writes it unsigned.
 
 import java.io.File
 
@@ -247,6 +250,109 @@ listOf("0.1", "v0.1.0", "0.1.0-beta.1", "0.1.0+build.7", "0.1.0-rc.0", "0.1.0-rc
         }
     }
 
+// Release signing (#4004). assembleRelease writes app-release-unsigned.apk: the default, the file the
+// owner signs offline (docs/RELEASE_SIGNING.md, "Android APK") and the one two builds of a commit are
+// compared by. Gradle signs the release APK only when the builder names all four settings below from
+// outside the repository: the keystore, by its absolute path, and the key's alias as a Gradle property
+// (-P, or ~/.gradle/gradle.properties) or an environment variable; the two passwords only as
+// environment variables, so that neither is in a command line, a shell history or a properties file.
+// Some of the four without the others, a password given as a property, a keystore inside the
+// checkout or not a file, and nk.demos or nk.titles (local builds that carry the build machine's
+// paths and are never shared) stop the build, naming the settings and never printing a value.
+data class ReleaseSigning(val storeFile: File, val storePassword: String, val keyAlias: String, val keyPassword: String) {
+    override fun toString(): String = "ReleaseSigning(storeFile=$storeFile, keyAlias=<set>, passwords=<set>)"
+}
+
+/** The release signing the settings name, null for an unsigned release APK, or a refusal saying why. */
+fun releaseSigningFrom(
+    propertyOf: (String) -> String?,
+    environmentOf: (String) -> String?,
+    checkout: File,
+    localBundles: List<String>,
+    isFile: (File) -> Boolean,
+): ReleaseSigning? {
+    for (name in listOf("nk.signing.storePassword", "nk.signing.keyPassword")) {
+        require(propertyOf(name) == null) {
+            "$name is set: the release signing passwords are read only from the environment " +
+                "(NK_ANDROID_SIGNING_STORE_PASSWORD, NK_ANDROID_SIGNING_KEY_PASSWORD), never from a Gradle property"
+        }
+    }
+    fun setting(propertyName: String?, variable: String): String? =
+        (propertyName?.let(propertyOf) ?: environmentOf(variable))?.takeIf { it.isNotEmpty() }
+    val named = linkedMapOf(
+        "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE" to setting("nk.signing.storeFile", "NK_ANDROID_SIGNING_STORE_FILE"),
+        "nk.signing.keyAlias or NK_ANDROID_SIGNING_KEY_ALIAS" to setting("nk.signing.keyAlias", "NK_ANDROID_SIGNING_KEY_ALIAS"),
+        "NK_ANDROID_SIGNING_STORE_PASSWORD" to setting(null, "NK_ANDROID_SIGNING_STORE_PASSWORD"),
+        "NK_ANDROID_SIGNING_KEY_PASSWORD" to setting(null, "NK_ANDROID_SIGNING_KEY_PASSWORD"),
+    )
+    if (named.values.all { it == null }) return null
+    val missing = named.filterValues { it == null }.keys
+    require(missing.isEmpty()) {
+        "release signing is half named: ${missing.joinToString(", ")} not set. Name all four to sign the " +
+            "release APK, or none for the unsigned one"
+    }
+    require(localBundles.isEmpty()) {
+        "release signing with ${localBundles.joinToString(" and ")}: an APK that bundles them is a local build " +
+            "that carries the build machine's paths and is never signed for release"
+    }
+    val (store, storePassword, alias, keyPassword) = named.values.map { it!! }
+    val storeFile = File(store)
+    require(storeFile.isAbsolute) { "the release keystore must be named by its absolute path" }
+    require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath())) {
+        "the release keystore is inside the checkout ($checkout); keep it outside the repository"
+    }
+    require(isFile(storeFile)) { "the release keystore $storeFile is not a file" }
+    return ReleaseSigning(storeFile, storePassword, alias, keyPassword)
+}
+
+// Checked on every build, as the version scheme is. The settings each case gives, by name:
+run {
+    val outside = File(repoRoot.absoluteFile.parentFile, "nk-release-check.keystore").path
+    val all = mapOf(
+        "nk.signing.storeFile" to outside, "nk.signing.keyAlias" to "check-alias",
+        "NK_ANDROID_SIGNING_STORE_PASSWORD" to "check-store-secret", "NK_ANDROID_SIGNING_KEY_PASSWORD" to "check-key-secret",
+    )
+    fun signing(settings: Map<String, String>, bundles: List<String> = emptyList(), isFile: Boolean = true) =
+        runCatching {
+            releaseSigningFrom({ settings[it] }, { settings[it] }, repoRoot, bundles) { isFile }
+        }
+    check(signing(emptyMap()).getOrThrow() == null) { "release signing is not off when nothing names it" }
+    check(signing(all).getOrThrow() == ReleaseSigning(File(outside), "check-store-secret", "check-alias", "check-key-secret")) {
+        "release signing does not take the four settings it is given"
+    }
+    val environmentOnly = all.mapKeys { (name, _) ->
+        mapOf("nk.signing.storeFile" to "NK_ANDROID_SIGNING_STORE_FILE", "nk.signing.keyAlias" to "NK_ANDROID_SIGNING_KEY_ALIAS")[name] ?: name
+    }
+    check(signing(environmentOnly).getOrNull()?.keyAlias == "check-alias") { "release signing does not read the environment" }
+    // Refused: each setting missing in turn, a password as a property, a keystore inside the checkout,
+    // a relative path, a missing file, and a local bundle. No refusal repeats a value it was given.
+    val refusals = all.keys.map { name -> all - name } + listOf(
+        all + ("nk.signing.storePassword" to "check-store-secret"),
+        all + ("nk.signing.keyPassword" to "check-key-secret"),
+        mapOf("NK_ANDROID_SIGNING_STORE_PASSWORD" to "check-store-secret"),
+        all + ("nk.signing.storeFile" to File(repoRoot, "android/nk-release-check.keystore").path),
+        all + ("nk.signing.storeFile" to "nk-release-check.keystore"),
+    )
+    (refusals.map { signing(it) } + signing(all, isFile = false) + signing(all, bundles = listOf("nk.demos")))
+        .forEachIndexed { index, result ->
+            val message = result.exceptionOrNull()?.message
+            check(message != null) { "release signing takes settings it must refuse (case $index)" }
+            check(listOf("check-store-secret", "check-key-secret", "check-alias").none { message.contains(it) }) {
+                "a release signing refusal repeats a value it was given (case $index)"
+            }
+        }
+}
+
+val releaseSigning: ReleaseSigning? = releaseSigningFrom(
+    { name -> findProperty(name) as String? },
+    { name -> System.getenv(name) },
+    repoRoot,
+    listOfNotNull(
+        "nk.demos".takeIf { findProperty("nk.demos") != null },
+        "nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() },
+    ),
+) { it.isFile }
+
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
     require(File(dir, "toolchain-manifest.json").isFile) {
@@ -436,9 +542,23 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // Only when the builder names a release keystore (releaseSigning, above); otherwise there is no
+    // signing configuration and the release APK is unsigned.
+    signingConfigs {
+        releaseSigning?.let { signing ->
+            create("nkRelease") {
+                storeFile = signing.storeFile
+                storePassword = signing.storePassword
+                keyAlias = signing.keyAlias
+                keyPassword = signing.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
+            signingConfig = releaseSigning?.let { signingConfigs.getByName("nkRelease") }
         }
     }
 }

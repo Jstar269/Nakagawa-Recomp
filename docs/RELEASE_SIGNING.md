@@ -235,6 +235,70 @@ signatures (each timestamp is different) and in everything that describes the si
 `bin/runtime-manifest.json`, `SHA256SUMS.txt` and `signing-record.json`. Check a signed package by building the
 same inputs unsigned and comparing it with the unsigned bundle's hashes in `signing-record.json`.
 
+## Android APK
+
+The Android app is released as an APK
+([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)), signed with the owner's Android
+signing key: a third key, apart from the two minisign keys, made and kept the same way. Android reads
+the APK's signature, not minisign's: it installs only a signed APK, and it installs an update only
+when the update is signed with the certificate of the installed copy. The in-app update check does
+not apply on Android: the app has no network permission
+([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)), so an update is installed by hand or
+through a tool such as Obtainium, which reads the release's assets and checks the same certificate.
+
+**The same certificate signs every release, forever.** An APK signed with another key does not
+install over the old one: the user has to uninstall the app, and its data (the user's saves,
+settings and imported discs) does not carry over. Losing the keystore or its password therefore
+costs every user their data on the next update; keep two backups.
+
+### Make the APK key
+
+Once, on the offline machine, with `keytool` from a JDK 17 or later:
+
+```powershell
+keytool -genkeypair -v -keystore nakagawa-android.keystore -storetype PKCS12 -alias nakagawa `
+    -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=Nakagawa Recomp"
+```
+
+`keytool` asks for the keystore's password (a PKCS12 keystore uses it for the key too). Use a long
+passphrase of several random words and keep it in a password manager, apart from the file. Keep
+`nakagawa-android.keystore` on the offline machine and on two removable drives stored in different
+places, as the minisign keys are; never in the repository, CI secrets, a cloud-synced folder, email
+or chat. Then print the certificate's SHA-256 fingerprint and publish it once, in the README and the
+first release's notes, so that users and Obtainium can pin it:
+
+```powershell
+keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
+```
+
+### Sign the APK
+
+1. Build `app-release-unsigned.apk` from the release's commit by
+   [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), and copy it, and nothing
+   else, to the offline machine.
+2. Sign it there with `apksigner` from the Android SDK's build-tools, which asks for the passwords
+   and picks the signature schemes from the APK's minimum API level (29, so v2 and v3):
+
+   ```powershell
+   apksigner sign --ks <drive>:\nakagawa-android.keystore --ks-key-alias nakagawa `
+       --out nakagawa-recomp-<version>-android-arm64.apk app-release-unsigned.apk
+   apksigner verify --verbose --print-certs nakagawa-recomp-<version>-android-arm64.apk
+   ```
+
+   Expected: `Verifies`, and the published SHA-256 fingerprint as the signer's certificate digest.
+3. Write `nakagawa-recomp-<version>-android-arm64.apk.sha256` and sign it twice, as the ZIP's checksum
+   file is signed in [Sign a release](#sign-a-release), with the trusted comment
+   `nakagawa-recomp <version> android-arm64 apk checksum`. Nothing in the app reads these signatures;
+   they let a person check the download by hand.
+4. Attach the APK, its `.sha256`, `.sha256.minisig` and `.sha256.minisig2` to the release. Attach no
+   other `.apk` (a debug or showcase APK would match Obtainium's pattern too).
+
+Instead of step 2, the owner's own signing machine can let Gradle sign the release build: the four
+settings in [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk) name the keystore
+and alias, with both passwords in the environment, and Gradle writes `app-release.apk`. Hosted CI
+never signs: a keystore held as a CI secret would put the key within reach of every workflow change,
+and is the owner's decision alone.
+
 ## Tests
 
 The tests never touch the internet and never use the update-signing keys. `tests/native/test_nk_sig.c` checks

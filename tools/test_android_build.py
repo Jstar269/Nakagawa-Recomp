@@ -1241,6 +1241,119 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         self.assertEqual(application.get(f"{ANDROID_NS}allowBackup"), "false")
 
 
+class AndroidReleaseSigningTests(unittest.TestCase):
+    """The release APK (#4004): unsigned unless the builder names a keystore from outside the
+    repository, with the passwords only in the environment, and never with a local-only bundle.
+
+    Gradle runs the decision's own cases (the run { } block after releaseSigningFrom) on every build,
+    hosted CI's Android build included; these checks keep that function, its wiring and the guides in
+    step, and keep every signing setting out of the repository and CI."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    SETTINGS = {"nk.signing.storeFile", "nk.signing.keyAlias", "NK_ANDROID_SIGNING_STORE_FILE",
+                "NK_ANDROID_SIGNING_KEY_ALIAS", "NK_ANDROID_SIGNING_STORE_PASSWORD", "NK_ANDROID_SIGNING_KEY_PASSWORD"}
+
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _function(self) -> str:
+        match = re.search(r"(?ms)^fun releaseSigningFrom\(.*?^\}$", self._gradle())
+        self.assertIsNotNone(match, "build.gradle.kts has no releaseSigningFrom")
+        assert match is not None
+        return match.group(0)
+
+    def test_the_release_apk_is_signed_only_by_the_settings(self) -> None:
+        gradle = self._gradle()
+        # One signing configuration, made only when the settings name one, and the release build
+        # type's only signing comes from it: no settings, no signingConfig, an unsigned APK.
+        self.assertEqual(re.findall(r"\bsigningConfig\s*=.*", gradle),
+                         ['signingConfig = releaseSigning?.let { signingConfigs.getByName("nkRelease") }'])
+        self.assertEqual(gradle.count("create(\"nkRelease\")"), 1)
+        self.assertRegex(gradle, r"(?s)signingConfigs \{\s*releaseSigning\?\.let \{ signing ->\s*create\(\"nkRelease\"\) \{")
+        for field in ("storeFile", "storePassword", "keyAlias", "keyPassword"):
+            self.assertEqual(re.findall(rf"(?m)^\s*{field} = (.*)$", gradle), [f"signing.{field}"], field)
+        # No build type but release is touched: debug keeps the throwaway debug key.
+        self.assertNotRegex(gradle, r'getByName\("debug"\)')
+        self.assertRegex(gradle, r"(?m)^val releaseSigning: ReleaseSigning\? = releaseSigningFrom\(\n"
+                                 r"\s*\{ name -> findProperty\(name\) as String\? \},\n"
+                                 r"\s*\{ name -> System\.getenv\(name\) \},\n\s*repoRoot,")
+
+    def test_passwords_are_read_only_from_the_environment(self) -> None:
+        function = self._function()
+        self.assertIn('setting(null, "NK_ANDROID_SIGNING_STORE_PASSWORD")', function)
+        self.assertIn('setting(null, "NK_ANDROID_SIGNING_KEY_PASSWORD")', function)
+        self.assertIn('setting("nk.signing.storeFile", "NK_ANDROID_SIGNING_STORE_FILE")', function)
+        self.assertIn('setting("nk.signing.keyAlias", "NK_ANDROID_SIGNING_KEY_ALIAS")', function)
+        # A password given as a property is refused, not ignored, so it is never silently on a
+        # command line or in a properties file.
+        self.assertRegex(function, r'for \(name in listOf\("nk\.signing\.storePassword", "nk\.signing\.keyPassword"\)\) \{\s*'
+                                   r"require\(propertyOf\(name\) == null\)")
+        # The record never prints a password or the alias.
+        record = re.search(r"(?s)data class ReleaseSigning\(.*?\n\}", self._gradle())
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertIn('override fun toString(): String = "ReleaseSigning(storeFile=$storeFile, keyAlias=<set>, passwords=<set>)"',
+                      record.group(0))
+
+    def test_the_keystore_stays_outside_the_checkout_and_local_bundles_are_never_signed(self) -> None:
+        function = self._function()
+        self.assertIn("require(storeFile.isAbsolute)", function)
+        self.assertIn("require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath()))", function)
+        self.assertIn("require(isFile(storeFile))", function)
+        self.assertIn("require(localBundles.isEmpty())", function)
+        self.assertIn("require(missing.isEmpty())", function)
+        call = re.search(r"(?s)\nval releaseSigning: ReleaseSigning\? = releaseSigningFrom\((.*?)\n\) \{ it\.isFile \}", self._gradle())
+        self.assertIsNotNone(call)
+        assert call is not None
+        self.assertIn('"nk.demos".takeIf { findProperty("nk.demos") != null }', call.group(1))
+        self.assertIn('"nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() }', call.group(1))
+
+    def test_gradle_checks_every_refusal_on_every_build(self) -> None:
+        gradle = self._gradle()
+        block = re.search(r"(?s)\n// Checked on every build, as the version scheme is\..*?\nrun \{\n(.*?)\n\}\n", gradle)
+        self.assertIsNotNone(block, "the release signing self-check is gone")
+        assert block is not None
+        checks = block.group(1)
+        # Off by default, on with all four, from the environment alone.
+        self.assertIn("check(signing(emptyMap()).getOrThrow() == null)", checks)
+        self.assertIn("check(signing(all).getOrThrow() == ReleaseSigning(", checks)
+        self.assertIn("check(signing(environmentOnly).getOrNull()?.keyAlias == \"check-alias\")", checks)
+        # Each refusal: one setting missing in turn, a password as a property, a keystore inside the
+        # checkout, a relative path, a missing file and a local bundle; none repeats a secret.
+        for case in ("all.keys.map { name -> all - name }",
+                     'all + ("nk.signing.storePassword" to "check-store-secret")',
+                     'all + ("nk.signing.keyPassword" to "check-key-secret")',
+                     'all + ("nk.signing.storeFile" to File(repoRoot, "android/nk-release-check.keystore").path)',
+                     'all + ("nk.signing.storeFile" to "nk-release-check.keystore")',
+                     "signing(all, isFile = false)",
+                     'signing(all, bundles = listOf("nk.demos"))',
+                     'check(listOf("check-store-secret", "check-key-secret", "check-alias").none { message.contains(it) })'):
+            self.assertIn(case, checks)
+
+    def test_the_guides_name_the_settings_gradle_reads(self) -> None:
+        gradle_names = set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", self._gradle()))
+        refused = {"nk.signing.storePassword", "nk.signing.keyPassword"}
+        self.assertEqual(gradle_names - refused, self.SETTINGS)
+        for page in ("ANDROID_DEVELOPMENT.md", "RELEASE_SIGNING.md"):
+            text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+            named = set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", text))
+            with self.subTest(page=page):
+                self.assertLessEqual(named, gradle_names, "the guide names a setting Gradle does not read")
+            self.assertIn("app-release-unsigned.apk", text, page)
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", guide)) - refused,
+                         self.SETTINGS)
+        self.assertIn("gradle -p android assembleRelease -Pnk.abis=arm64-v8a", guide)
+
+    def test_no_workflow_holds_a_signing_setting(self) -> None:
+        """The APK signing key is the owner's and stays off CI (#4004): no workflow names a signing
+        setting, a keystore or apksigner's sign command."""
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow.name):
+                self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
+
+
 # The device scratch folder, kept out of literals: the publication audit reads a literal
 # temporary-folder path as a local path.
 SCRATCH = runner.DEVICE_SCRATCH_ROOT
