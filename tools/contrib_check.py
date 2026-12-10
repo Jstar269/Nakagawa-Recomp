@@ -976,11 +976,17 @@ class NarrowableModule:
 
     ``drop`` maps each class that may be left out, when it names no changed file, to the
     run-time reads ``_run_time_reads`` finds in it and why none of them can see a changed
-    ``src/`` or ``tests/native/`` file.  ``keep`` maps each class that always runs to why.
-    A class in neither, or one whose reads no longer match its review, always runs."""
+    ``src/`` or ``tests/native/`` file.  ``keep`` maps each class that always runs for such a
+    change to why.  A class in neither, or one whose reads no longer match its review, always runs.
+
+    ``document_drop`` is the same review for a change to prose documents only
+    (``is_prose_document``): each class that may be left out of one, when its code names no
+    changed document, with its run-time reads and why none of them can see a prose document.
+    Every class it does not list runs for a document change, and a module with none runs whole."""
 
     keep: dict[str, str]
     drop: dict[str, tuple[tuple[str, ...], str]]
+    document_drop: Mapping[str, tuple[tuple[str, ...], str]] | None = None
 
 
 #: The ``src/`` files a parse of the Makefile reads: ``CPU_STATE_ABI_HEADER``, whose bytes the
@@ -992,6 +998,62 @@ _MAKE_PROBES = (
     "starts make only in a scratch build root, for goals that compile nothing: a parse of the "
     "Makefile reads mk/, the set of src/ paths its wildcards list and MAKE_PARSE_SOURCES, never "
     "another source's content; a change that adds or removes a source runs every module whole")
+
+#: The prose pages at the top of the checkout; with ``docs/*.md`` (one level, so
+#: ``docs/cleanroom/`` and every deeper folder are not) they are the prose documents.
+PROSE_ROOT_DOCUMENTS = frozenset({"AGENTS.md", "CONTRIBUTING.md", "README.md"})
+
+
+def is_prose_document(path: str) -> bool:
+    """True for a prose document (``PROSE_ROOT_DOCUMENTS`` or ``docs/*.md``): a page people read
+    that no build step, package step or Makefile parse reads.  ``TestNarrowableModuleReviews``
+    checks that the Makefile names none of them outside an error message, and that no package
+    notice and no third-party file ``assets/third_party_components.json`` lists is one.  A
+    ``document_drop`` class can be left out only of a change to these."""
+    path = _normalise_repo_path(path)
+    return path in PROSE_ROOT_DOCUMENTS or (
+        path.startswith("docs/") and path.count("/") == 1 and path.endswith(".md"))
+
+
+#: Why the make probes of ``tools.test_build_truth``'s dropped classes read no prose document.
+_MAKE_PROBES_READ_NO_PROSE = (
+    "its make probes read the Makefile, mk/, its own scratch root and the tools they start "
+    "(prxload, build_profile), none of which opens a prose document; no Makefile prerequisite, "
+    "recipe or parse-time read names one")
+
+#: The classes of ``tools.test_build_truth`` its review lets narrowing leave out.
+_BUILD_TRUTH_DROP: dict[str, tuple[tuple[str, ...], str]] = {
+    "GuestInputTransportTests": (
+        ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
+        "builds <game>_image.bin from a synthetic ELF with tools/prxload.py and the guest-input "
+        "stamp with tools/build_profile.py, which read no source; lists only its own scratch "
+        "build folder; reads the Makefile; " + _MAKE_PROBES),
+    "BuildArtifactLifecycleTests": (
+        ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
+        "runs the clean goals and -n probes against scratch roots; lists only its own scratch "
+        "build root; reads the Makefile; " + _MAKE_PROBES),
+    "CodegenProfileTransportTests": (
+        ("process",),
+        "--eval and -n -p probes of the codegen profile; " + _MAKE_PROBES),
+    "BuildIdentityTests": (
+        ("enumerate", "imported:title_codegen_plan", "process"),
+        "--eval and -p -q probes and the identity stamp goal, which touches a file; lists only "
+        "its scratch build root; " + _MAKE_PROBES),
+    "OptimizationProfileContractTests": (
+        ("imported:build_profile", "parse", "process"),
+        "compiler-info probes, profile JSON its own scratch build wrote, build_profile on "
+        "entries and stamps only; " + _MAKE_PROBES),
+    "GpuSelftestHiddenWindowTests": (
+        ("imported:makefile_text", "process"),
+        "gpu-selftest-status with its prerequisites emptied and a synthetic child script; reads "
+        "the Makefile; " + _MAKE_PROBES),
+    "LinkerSpellingTests": (
+        ("enumerate", "process"),
+        "globs mk/*.mk only; --eval probes; " + _MAKE_PROBES),
+    "H264WrapperWarningTests": (
+        ("imported:title_codegen_plan", "process"),
+        "a -n probe of the H.264 wrapper's compile commands; " + _MAKE_PROBES),
+}
 
 #: The only test modules whose classes are narrowed; every other module runs whole when
 #: selected.  Listing a module is a review of every class in it (``NarrowableModule``);
@@ -1029,37 +1091,48 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "StrbufSafetyTests": "reads the files it names (not reviewed; under a second)",
             "PspDisplaySizeHeaderTests": "reads the files it names (not reviewed; under a second)",
         },
-        drop={
-            "GuestInputTransportTests": (
-                ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
-                "builds <game>_image.bin from a synthetic ELF with tools/prxload.py and the guest-input "
-                "stamp with tools/build_profile.py, which read no source; lists only its own scratch "
-                "build folder; reads the Makefile; " + _MAKE_PROBES),
-            "BuildArtifactLifecycleTests": (
-                ("enumerate", "imported:makefile_text", "imported:title_codegen_plan", "process"),
-                "runs the clean goals and -n probes against scratch roots; lists only its own scratch "
-                "build root; reads the Makefile; " + _MAKE_PROBES),
-            "CodegenProfileTransportTests": (
-                ("process",),
-                "--eval and -n -p probes of the codegen profile; " + _MAKE_PROBES),
-            "BuildIdentityTests": (
-                ("enumerate", "imported:title_codegen_plan", "process"),
-                "--eval and -p -q probes and the identity stamp goal, which touches a file; lists only "
-                "its scratch build root; " + _MAKE_PROBES),
-            "OptimizationProfileContractTests": (
-                ("imported:build_profile", "parse", "process"),
-                "compiler-info probes, profile JSON its own scratch build wrote, build_profile on "
-                "entries and stamps only; " + _MAKE_PROBES),
-            "GpuSelftestHiddenWindowTests": (
-                ("imported:makefile_text", "process"),
-                "gpu-selftest-status with its prerequisites emptied and a synthetic child script; reads "
-                "the Makefile; " + _MAKE_PROBES),
-            "LinkerSpellingTests": (
-                ("enumerate", "process"),
-                "globs mk/*.mk only; --eval probes; " + _MAKE_PROBES),
-            "H264WrapperWarningTests": (
-                ("imported:title_codegen_plan", "process"),
-                "a -n probe of the H.264 wrapper's compile commands; " + _MAKE_PROBES),
+        drop=_BUILD_TRUTH_DROP,
+        document_drop={
+            name: (reads, _MAKE_PROBES_READ_NO_PROSE) for name, (reads, _why) in _BUILD_TRUTH_DROP.items()
+        },
+    ),
+    # Reviewed for document changes only (#3928): the whole module took 1368-1654 s locally,
+    # almost all of it TestPlayerPackageRoute's player and package builds, and a change to
+    # README.md, AGENTS.md (named in a comment) or a docs/ release page ran it whole.  Every
+    # class runs for a source change.
+    "tools.test_player_package_route": NarrowableModule(
+        keep={
+            "TestPlayerPackageRoute": "builds the player, the package harness and a title package from "
+                                      "src/ with make",
+            "TestPackageRuntimeDependencies": "runs the package tools (not reviewed; seconds)",
+            "TestHomebrewPrebuilt": "stages homebrew fixtures (not reviewed; seconds)",
+            "TestRouteToolchainProbe": "probes the build toolchain (not reviewed; seconds)",
+            "TestReleaseLayoutRules": "parses release manifests (not reviewed; seconds)",
+            "TestBundleRuntimeDlls": "lists runtime DLL folders (not reviewed; seconds)",
+            "TestReleaseDocumentation": "reads src/player/ui/ sources and release pages by name",
+            "TestSourceMediaIdentity": "calls nk_cli (not reviewed; seconds)",
+            "TestPackageDiskSpace": "calls nk_cli (not reviewed; seconds)",
+            "TestBuildFailureDiagnosis": "fakes a failed build (not reviewed; seconds)",
+            "TestRuntimeDllStaging": "stages runtime DLLs (not reviewed; seconds)",
+            "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
+            "TestPackageBuilderPythonProbe": "compiles the package builder's Python probe (not reviewed; "
+                                             "seconds)",
+        },
+        drop={},
+        document_drop={
+            "TestPlayerPackageRoute": (
+                ("enumerate", "imported:import_fixtures", "imported:nk_cli", "imported:nk_powershell",
+                 "imported:prxload", "imported:scratch_dir", "imported:test_build_truth",
+                 "imported:test_disc_expand", "imported:test_iso_parity", "imported:test_psp_decrypt",
+                 "parse", "process"),
+                "builds the player, the package harness and the state validator with make, and builds and "
+                "runs title packages from synthetic discs through nk_cli; the build reads src/, mk/ and the "
+                "Makefile, the package step reads NOTICE.md, CREDITS.md, the third-party files "
+                "assets/third_party_components.json lists and staged PROVENANCE.md files, none a prose "
+                "document; its problem report stubs the doctor (the one tool that reads README.md and "
+                "CONTRIBUTING.md); the modules the reads detector does not follow (nk_core's package_cache, "
+                "prereq_fetcher, report_bundle and iso_inspect, the showcase fixture, the display-smoke "
+                "generator) open no prose document"),
         },
     ),
 }
@@ -1191,7 +1264,8 @@ def _droppable_classes(module_name: str, module_path: Path, text: str, targets: 
 
 
 def _narrowed_classes(module_name: str, module_path: Path, text: str, scopes: dict[str, frozenset[str]],
-                      targets: set[str]) -> tuple[str, ...] | None:
+                      targets: set[str], *, droppable: frozenset[str] | None = None,
+                      require_reader: bool = True) -> tuple[str, ...] | None:
     """The test classes of one module that must run for a change to *targets*, or ``None``
     when only the whole module is safe.
 
@@ -1203,14 +1277,20 @@ def _narrowed_classes(module_name: str, module_path: Path, text: str, scopes: di
     anything at module scope names a class that runs (a module-level helper, ``load_tests``, a
     ``del``), or when such a class is not provably a ``unittest.TestCase`` from this module's
     own bases (a mixin, or a base imported from elsewhere), since naming it alone could leave
-    tests out."""
-    droppable = _droppable_classes(module_name, module_path, text, targets)
+    tests out.
+
+    *droppable*, when given, replaces the source review's ``_droppable_classes`` (a document
+    change passes ``_document_droppable_classes``).  Without *require_reader* the module is
+    narrowed even when no class names a target (a module selected for a name in a comment): every
+    class the review does not let it drop still runs, and when none is left it runs whole."""
+    if droppable is None:
+        droppable = _droppable_classes(module_name, module_path, text, targets)
     if not droppable or "def load_tests(" in text:
         return None
     if scopes.get(MODULE_SCOPE, frozenset()) & targets:
         return None
     selected = {scope for scope, found in scopes.items() if scope != MODULE_SCOPE and found & targets}
-    if not selected:
+    if not selected and require_reader:
         return None
     tree = ast.parse(text, filename=str(module_path))
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
@@ -1243,11 +1323,48 @@ def _narrowed_classes(module_name: str, module_path: Path, text: str, scopes: di
             continue
         if any(isinstance(n, ast.Name) and n.id in selected for n in ast.walk(node)):
             return None
-    if not all(is_testcase(name) for name in selected):
+    if not selected or not all(is_testcase(name) for name in selected):
         return None
     if selected >= {name for name in classes if is_testcase(name)}:
         return None
     return tuple(sorted(selected))
+
+
+def _document_droppable_classes(module_name: str, module_path: Path, text: str) -> frozenset[str]:
+    """The classes of *module_name* its review's ``document_drop`` lets a change to prose
+    documents leave out: each one whose run-time reads are still exactly the reviewed ones.
+    Empty for a module that is not listed or has no ``document_drop``."""
+    review = NARROWABLE_MODULES.get(module_name)
+    if review is None or not review.document_drop:
+        return frozenset()
+    reads = _module_run_time_reads(module_path, text)
+    return frozenset(
+        name for name, (reviewed, _why) in review.document_drop.items()
+        if name in reads and reads[name] == frozenset(reviewed)
+    )
+
+
+@lru_cache(maxsize=512)
+def _module_document_scopes(module_path: Path, text: str, names: frozenset[str]) -> dict[str, frozenset[str]]:
+    """The document file *names* each scope of a test module names in its code, keyed as
+    ``_module_source_scopes`` keys them (a top-level class, or ``MODULE_SCOPE``).  A name counts
+    when a string or bytes literal outside a docstring names it whole (``ci_paths._names_file``);
+    a comment or docstring cannot open a file, so it does not."""
+    tree = ast.parse(text, filename=str(module_path))
+    docs = _docstring_node_ids(tree)
+    scopes: dict[str, set[str]] = {MODULE_SCOPE: set()}
+    for statement in tree.body:
+        scope = statement.name if isinstance(statement, ast.ClassDef) else MODULE_SCOPE
+        found = scopes.setdefault(scope, set())
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Constant) or id(node) in docs:
+                continue
+            value = node.value
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", errors="replace")
+            if isinstance(value, str):
+                found.update(name for name in names if ci_paths._names_file(value.replace("\\", "/"), name))
+    return {scope: frozenset(found) for scope, found in scopes.items()}
 
 
 #: One ``glob`` or ``rglob`` of a checkout folder: ``(directory, pattern, recursive)``.
@@ -1693,25 +1810,57 @@ def _doc_reader_tests_for_paths(paths: list[str], root: Path | None = None) -> s
     toward selecting.  A ``tools/`` data file and a file under ``SOURCE_TEST_ROOTS`` are left
     to the path-exact reader scans of ``_tools_data_tests_for_paths`` and
     ``_source_tests_for_paths``, whose exclusions hold for them."""
+    return set(_document_test_classes(paths, root))
+
+
+def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[str, tuple[str, ...] | None]:
+    """The modules ``_doc_reader_tests_for_paths`` selects, each with the classes that must run
+    for the change, or ``None`` for the whole module (#3928).
+
+    A module is narrowed only when every changed document it names is a prose document
+    (``is_prose_document``) and its review lists classes under ``document_drop``
+    (``_narrowed_classes`` over the names its code spells, ``_module_document_scopes``).  The
+    selection of modules itself is unchanged: the file name anywhere in the module's text."""
     active_root = ROOT if root is None else root
-    names = {
-        PurePosixPath(path).name
-        for path in (_normalise_repo_path(raw) for raw in paths)
+    documents = [
+        path for path in (_normalise_repo_path(raw) for raw in paths)
         if ci_paths._is_docs(path) and not _is_tools_data(path)
         and not path.startswith(SOURCE_TEST_ROOTS)
-    }
+    ]
+    names = {PurePosixPath(path).name for path in documents}
     if not names:
-        return set()
-    return {
-        module_name
-        for module_name, module_path, text in _test_module_texts(active_root)
-        if f"tools/{module_path.name}" not in ci_paths._DOCS_READER_EXCLUDED
-        and any(ci_paths._names_file(text, name) for name in names)
-    }
+        return {}
+    modules: dict[str, tuple[str, ...] | None] = {}
+    for module_name, module_path, text in _test_module_texts(active_root):
+        if f"tools/{module_path.name}" in ci_paths._DOCS_READER_EXCLUDED:
+            continue
+        named = frozenset(name for name in names if ci_paths._names_file(text, name))
+        if not named:
+            continue
+        if not all(is_prose_document(path) for path in documents if PurePosixPath(path).name in named):
+            modules[module_name] = None
+            continue
+        droppable = _document_droppable_classes(module_name, module_path, text)
+        modules[module_name] = _narrowed_classes(
+            module_name, module_path, text, _module_document_scopes(module_path, text, named), set(named),
+            droppable=droppable, require_reader=False) if droppable else None
+    return modules
 
 
 #: Set to ``1`` to run every selected module whole, as before class-level routing (#3928).
 WHOLE_MODULES_ENV = "CONTRIB_WHOLE_MODULES"
+
+
+def narrowing_blockers(paths: list[str]) -> list[str]:
+    """The changed paths that stop all class-level narrowing: every one that is neither under
+    ``SOURCE_TEST_ROOTS`` nor a prose document (``is_prose_document``).  A class a review drops
+    can still read such a file (the Makefile and ``mk/`` its make probes parse, a tool or test
+    helper it imports, a fixture, an asset, the test module itself or this router), so with one
+    in the change every selected module runs whole."""
+    return sorted({
+        path for path in (_normalise_repo_path(raw) for raw in paths)
+        if not path.startswith(SOURCE_TEST_ROOTS) and not is_prose_document(path)
+    })
 
 
 def python_test_selection(paths: list[str], *, source_set_changed: bool = False,
@@ -1720,21 +1869,29 @@ def python_test_selection(paths: list[str], *, source_set_changed: bool = False,
     or ``None`` to run it whole (#3928).
 
     Only a module listed in ``NARROWABLE_MODULES`` and selected by nothing but its ``src/`` or
-    ``tests/native/`` references is narrowed, and only its reviewed classes that reference no
-    changed file are left out (``_narrowed_classes``).  A module selected by any other rule (a
-    changed tool, its own test file, a data file or a document it reads, or a tree it scans,
-    ``TREE_READER_TESTS``, even for one of its classes) runs whole, as does
+    ``tests/native/`` references, the prose documents it names (``_document_test_classes``), or
+    both, is narrowed, and only its reviewed classes that reference no changed file are left out
+    (``_narrowed_classes``); with both, the classes either needs run.  A module selected by any
+    other rule (a changed tool, its own test file, a data file or a document that is not prose,
+    or a tree it scans, ``TREE_READER_TESTS``, even for one of its classes) runs whole, as does
     every module when ``CONTRIB_WHOLE_MODULES=1`` or when *source_set_changed* says a change
     adds or removes a ``src/`` or ``tests/native/`` file (``source_set_changes``), since a
     class that lists those trees would see the new set."""
-    whole = set(_python_test_modules_without_sources(paths))
+    whole = set(_python_test_modules_without_sources(paths, documents=False))
     # An entry can be one class (``tools.test_x.TestClass``, a tree reader); its module counts too.
     whole_modules = {entry if entry.count(".") == 1 else entry.rpartition(".")[0] for entry in whole}
     by_source = _source_test_classes(paths, ROOT)
-    narrow = os.environ.get(WHOLE_MODULES_ENV, "").strip() != "1" and not source_set_changed
+    by_document = _document_test_classes(paths, ROOT)
+    narrow = (os.environ.get(WHOLE_MODULES_ENV, "").strip() != "1" and not source_set_changed
+              and not narrowing_blockers(paths))
     selection: dict[str, tuple[str, ...] | None] = {module: None for module in whole}
-    for module, classes in by_source.items():
-        selection[module] = classes if narrow and module not in whole_modules else None
+    for module in by_source.keys() | by_document.keys():
+        parts = [found[module] for found in (by_source, by_document) if module in found]
+        if not narrow or module in whole_modules or any(classes is None for classes in parts):
+            selection[module] = None
+        else:
+            # Each rule's classes run: those a changed source needs and those a changed document needs.
+            selection[module] = tuple(sorted({name for classes in parts for name in classes or ()}))
     # A class whose whole module is selected already runs with it (``python_test_modules``).
     return {
         entry: classes for entry, classes in sorted(selection.items())
@@ -1758,10 +1915,11 @@ def python_test_modules(paths: list[str]) -> list[str]:
     return sorted(entry for entry in modules if entry.count(".") == 1 or entry.rpartition(".")[0] not in modules)
 
 
-def _python_test_modules_without_sources(paths: list[str]) -> list[str]:
-    """Every rule of ``python_test_modules`` but the ``src/`` and ``tests/native/`` reader scan.
-    The tree readers (``TREE_READER_TESTS``) are among them, so a module selected because it
-    scans a tree always runs whole (``python_test_selection``)."""
+def _python_test_modules_without_sources(paths: list[str], *, documents: bool = True) -> list[str]:
+    """Every rule of ``python_test_modules`` but the ``src/`` and ``tests/native/`` reader scan,
+    and without the document readers when *documents* is false (``python_test_selection`` narrows
+    those itself).  The tree readers (``TREE_READER_TESTS``) are among them, so a module selected
+    because it scans a tree always runs whole (``python_test_selection``)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
@@ -1782,7 +1940,8 @@ def _python_test_modules_without_sources(paths: list[str]) -> list[str]:
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_tree_reader_tests_for_paths(paths))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
-    modules.update(_doc_reader_tests_for_paths(paths, ROOT))
+    if documents:
+        modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)
 
 
@@ -2166,7 +2325,8 @@ def _run_test_module(module: str, planned: float, limit: int,
     With *classes* only those test classes of the module run (``python_test_selection``)."""
     command = [GATE_PYTHON, "-m", "unittest", "-v",
                *([f"{module}.{name}" for name in classes] if classes else [module])]
-    shown = f"{module} ({len(classes)} class(es): {', '.join(classes)})" if classes else module
+    shown = (f"{module} NARROWED to {len(classes)} class(es), not the whole module ({', '.join(classes)})"
+             if classes else module)
     started = time.monotonic()
     try:
         result = _bounded_process(command, timeout=limit)
@@ -2276,8 +2436,11 @@ def unit_gate(modules: list[str], classes: dict[str, tuple[str, ...]] | None = N
     runs = [run for lane in lanes for run in lane]
     failed = [run for run in runs if run.gate.status not in (PASS, NOT_RUN)]
     not_started = [run.module for run in runs if run.gate.status == NOT_RUN]
+    narrowed = sorted(module for module in (classes or {}) if module in modules and (classes or {})[module])
+    partial = (f"{len(narrowed)} module(s) ran only some classes ({', '.join(narrowed)}); "
+               "hosted CI runs every module whole") if narrowed else ""
     if not failed:
-        return Gate("python-unittest", PASS)
+        return Gate("python-unittest", PASS, partial)
     details = []
     for run in failed:
         detail = run.gate.detail
@@ -2286,6 +2449,8 @@ def unit_gate(modules: list[str], classes: dict[str, tuple[str, ...]] | None = N
         details.append(detail)
     if not_started:
         details.append(f"not started after the time limit: {', '.join(not_started)}")
+    if partial:
+        details.append(partial)
     status = FAIL if any(run.gate.status == FAIL for run in failed) else failed[0].gate.status
     output = "\n".join(run.gate.output for run in failed if run.gate.output)
     return Gate("python-unittest", status, "\n".join(details), output)
@@ -2534,8 +2699,14 @@ def run(base: str) -> list[Gate]:
         print("  test modules: " + ", ".join(modules))
     if set_changes and modules:
         print(f"  every test module runs whole: the change adds or removes {', '.join(set_changes)}")
+    blockers = narrowing_blockers(paths)
+    if blockers and any(module in NARROWABLE_MODULES for module in modules):
+        shown = ", ".join(blockers[:3]) + (f" and {len(blockers) - 3} more" if len(blockers) > 3 else "")
+        print(f"  every test module runs whole: the change also touches {shown}, which a class "
+              "narrowing would leave out could read")
     for module, classes in narrowed.items():
-        print(f"  {module}: only the classes that name a changed file or always run: {', '.join(classes)}")
+        print(f"  {module}: NARROWED locally to the classes that name a changed file or always run "
+              f"(hosted CI runs the whole module): {', '.join(classes)}")
     left = hosted_tree_readers(paths, modules)
     if left:
         print("  tree readers left to hosted CI: " + ", ".join(left))

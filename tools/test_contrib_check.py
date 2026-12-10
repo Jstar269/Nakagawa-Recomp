@@ -1165,7 +1165,12 @@ class TestClassLevelRouting(unittest.TestCase):
         self.assertEqual(failing.status, contrib_check.FAIL)
         self.assertIn("FAIL: tools.test_narrowed.Fails.test_fail", failing.detail)
         self.assertEqual(whole.status, contrib_check.FAIL)
-        self.assertIn("tools.test_narrowed (1 class(es): Passes) PASS", output.getvalue())
+        # A narrowed run never reads as the whole module's result, in its own line or the summary.
+        self.assertIn("tools.test_narrowed NARROWED to 1 class(es), not the whole module (Passes) PASS",
+                      output.getvalue())
+        self.assertIn("only some classes (tools.test_narrowed); hosted CI runs every module whole", passing.detail)
+        self.assertIn("only some classes (tools.test_narrowed)", failing.detail)
+        self.assertNotIn("only some classes", whole.detail)
 
 
 class TestNarrowableModuleReviews(unittest.TestCase):

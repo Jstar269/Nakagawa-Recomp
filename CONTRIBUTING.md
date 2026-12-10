@@ -347,25 +347,39 @@ file's `separate` groups) then run afterwards, one at a time. Parallel lanes sha
 memory, so use them only when nothing else is running.
 
 Narrowing is opt-in, module by module. A module on the list in `NARROWABLE_MODULES`
-(`tools/contrib_check.py`; today only `tools/test_build_truth.py`) records a review of each of its
-test classes. When such a module is selected only because it names a changed file under `src/` or
-`tests/native/`, a class the review lets it drop is left out unless its own body names that file, it
-subclasses a class that runs, or it names one. Every other class runs: the ones the review keeps
-(they list or compile sources at run time), any class added since the review, and any dropped class
-whose run-time reads (a directory listing, a started process, a parsed data file, a call into
-another tool) no longer match what the review recorded. `TestNarrowableModuleReviews` fails in the
-last two cases until the review is brought up to date. A class that starts make still runs when the
-change touches a file a parse of the Makefile reads (`MAKE_PARSE_SOURCES`).
+(`tools/contrib_check.py`; today `tools/test_build_truth.py` and `tools/test_player_package_route.py`)
+records a review of each of its test classes. When such a module is selected only because it names a
+changed file under `src/` or `tests/native/`, a class the review lets it drop is left out unless its
+own body names that file, it subclasses a class that runs, or it names one. Every other class runs:
+the ones the review keeps (they list or compile sources at run time), any class added since the
+review, and any dropped class whose run-time reads (a directory listing, a started process, a parsed
+data file, a call into another tool) no longer match what the review recorded.
+`TestNarrowableModuleReviews` fails in the last two cases until the review is brought up to date. A
+class that starts make still runs when the change touches a file a parse of the Makefile reads
+(`MAKE_PARSE_SOURCES`).
+
+A change to prose documents is narrowed the same way, by a separate list in the review
+(`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
+of the checkout and the pages directly in `docs/` (not `docs/cleanroom/` or any deeper folder): no
+build, package step or Makefile parse reads them, and `TestNarrowableModuleReviews` fails if a
+Makefile line other than an error message, a package notice or a listed third-party file becomes one.
+A class on that list is left out unless a string in its code names the changed page, it subclasses a
+class that runs, or it names one; a page named only in a comment selects the module as before, but
+then only the classes not on that list run. The player package route's build class is the one on
+that list there, so a change to `README.md` or a release page no longer rebuilds the player.
 
 Every module not on the list runs whole, and so does a listed module when it names the file outside
 a class, when it defines `load_tests`, when a module-level statement names a class that runs, when a
 class that runs is not plainly a `unittest.TestCase` (a mixin, or a base imported from another file),
 and when any other rule selects it (a changed tool, the test file itself, a data file or a document
-it reads, or a tree it scans: `TREE_READER_TESTS`, even when that names one of its classes). Every
-selected module runs whole when the change adds, removes or renames a file under
-`src/` or `tests/native/`, committed or not, since a class that lists those trees would see the new
-set. The narrowed classes are printed, and `CONTRIB_WHOLE_MODULES=1` runs every selected module
-whole. Hosted CI runs every module whole.
+it reads that is not a prose document, or a tree it scans: `TREE_READER_TESTS`, even when that names
+one of its classes). Every selected module runs whole when the change adds, removes or renames a file
+under `src/` or `tests/native/`, committed or not, since a class that lists those trees would see the
+new set, and when the change touches any file that is neither under those trees nor a prose
+document (the Makefile, `mk/`, a tool or test helper, a fixture, this router), since a class left out
+could read it. The narrowed classes are printed with `NARROWED`, the module's own line says it ran
+only some classes, the summary line says which modules did, and `CONTRIB_WHOLE_MODULES=1` runs every
+selected module whole. Hosted CI runs every module whole.
 
 Ruff, the strict compile, markdownlint, the documentation-freshness lint, the core-purity gate and the
 publication gates do not depend on the test modules. They run while the Python step runs, except
