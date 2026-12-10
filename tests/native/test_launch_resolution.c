@@ -7045,43 +7045,32 @@ int main(int argc, char **argv) {
     assert(nk_platform_mkdir_p(base));
     test_fixture_path_limit_is_real(base);
     /* Fixture path gate (#3859): the legs below build scratch trees under `base` and drive the
-       production move and Bring In code under saves folders there. The deepest path they make
-       is the retained file under the longest saves fixture, "memstick-bring-in-full" (23
-       characters): saves + "/Kept copies/TEST00003/Bring In/" + 64 hex characters +
-       "/PSP/SAVEDATA/A-BOTH/PARAM.SFO" (saves + 126, the #3854 retained file); the folder that
-       holds it is the same path without "/PARAM.SFO". The whole-save collision journal (70
-       characters under base) and the planner's fixture file (54 under its root) are shorter.
-       Windows holds a folder it makes in place to 12 characters less than a file, so the file
-       and its own folder are measured separately; measuring the file path as a folder would
-       skip a suite this host runs. If either form passes this host's limit, do not assert on a
-       scratch folder: name the SKIP and stop before any fixture. */
+       production move and Bring In code under saves folders there. A Bring In leg that has a
+       named SKIP of its own (memstick_bring_in_skip_leg, #3854) is not counted here: it
+       reports itself and the run ends in exit 77. What this gate predicts is the deepest path
+       of a leg that has none, and so asserts on a scratch folder where the host refuses it:
+       the completion receipt of the left-by-choice fixture, "memstick-leave-out" (19
+       characters), saves + ".nakagawa-migration/bring-in/test09999/" + 64 hex characters +
+       ".json" (saves + 109, so base + 128). The whole-save collision journal (70 characters
+       under base) and the planner's fixture file (54 under its root) are shorter, and every
+       folder here is shorter than the file in it, so the file is what a host's limit reaches
+       first. If the host refuses it, do not assert on a scratch folder: name the SKIP and stop
+       before any fixture. Counting a leg that skips itself would skip a suite this host runs. */
     {
         static const char k_deepest_suffix[] =
-            "/memstick-bring-in-full/Kept copies/TEST00003/Bring In/"
-            "0000000000000000000000000000000000000000000000000000000000000000"
-            "/PSP/SAVEDATA/A-BOTH/PARAM.SFO";
-        static const char k_deepest_leaf[] = "/PARAM.SFO";
-        char deepest[NK_MAX_PATH * 2], folder[NK_MAX_PATH * 2] = "";
-        int written = snprintf(deepest, sizeof(deepest), "%s%s", base, k_deepest_suffix);
-        const size_t leaf = sizeof(k_deepest_leaf) - 1u;
+            "/memstick-leave-out/.nakagawa-migration/bring-in/test09999/"
+            "0000000000000000000000000000000000000000000000000000000000000000.json";
+        char deepest[NK_MAX_PATH * 2];
+        const int written = snprintf(deepest, sizeof(deepest), "%s%s", base, k_deepest_suffix);
         const bool named = written > 0 && (size_t)written < sizeof(deepest) &&
-                           (size_t)written > leaf && (size_t)written < NK_MAX_PATH;
-        if (named) {
-            memcpy(folder, deepest, (size_t)written - leaf);
-            folder[(size_t)written - leaf] = '\0';
-        }
-        const bool predicted_file =
-            named && !nk_platform_path_exceeds_limit(deepest, false);
-        const bool predicted_dir =
-            named && !nk_platform_path_exceeds_limit(folder, true);
-        if (!predicted_file || !predicted_dir) {
+                           (size_t)written < NK_MAX_PATH;
+        if (!named || nk_platform_path_exceeds_limit(deepest, false)) {
             ++s_fixture_path_legs_not_run;
             printf("[LAUNCH_TEST] SKIP launch-resolution fixture legs: the deepest scratch "
-                   "path they need is the file %lu characters (%s) and its folder %lu (%s), "
-                   "and this host's file-path limit refuses one of them (#3859). Rerun with "
-                   "a shorter TEMP or TMPDIR to run them\n",
-                   (unsigned long)strlen(deepest), deepest, (unsigned long)strlen(folder),
-                   folder);
+                   "path they need is the file %lu characters (%s), and this host's file-path "
+                   "limit refuses it (#3859). Rerun with a shorter TEMP or TMPDIR to run "
+                   "them\n",
+                   (unsigned long)strlen(deepest), deepest);
             native_test_assert_real_config_untouched();
             printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
                    "NOT_RUN because their paths pass this host's file-path limit; each is "
