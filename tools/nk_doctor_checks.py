@@ -1254,81 +1254,138 @@ def linux_sdl3_gap() -> str | None:
 # What the Vulkan check of a Linux package build asks Make to run (#4053). The recipe is
 # written with the build's own variables, so the header is looked for where the compile line
 # looks ($(CC) with $(CFLAGS)) and the loader where the title's link line looks
-# (mk/housekeeping.mk: $(CC) $(CFLAGS) $(LDFLAGS) ... $(LIBS)): the system folders, an SDK
-# named by VULKAN_SDK, the folders pkg-config gives SDL3 (SDL3_LDFLAGS, part of the default
-# LDFLAGS), an LDFLAGS of the caller's, and every search folder and linker option in LIBS. No
-# folder is named here.
+# (mk/housekeeping.mk: $(CC) $(CFLAGS) $(LDFLAGS) ... $(LIBS)). No folder is named here.
 #
-# Of $(LIBS) the probe drops only the libraries that are not Vulkan's, so a missing SDL3
-# (reported on its own) is not taken for a missing loader. The words are the shell's, not
-# Make's: the recipe hands $(LIBS) to `set --` unquoted, exactly as the link line hands it to
-# the compiler, so quotes, escaped spaces and globs make the same arguments in both and a
-# quoted path with a space stays one argument (#4097). Each argument is then sorted with
-# `case`: a library is -l<name>, -l <name> (two arguments), -l:<file>, or a path ending in .so,
-# .so.<n> or .a; it is Vulkan's when the name begins vulkan or :libvulkan, or the path's file
-# name begins libvulkan. Every other argument (-L<dir>, -L <dir>, --sysroot=, -B<dir>,
-# -Wl,..., -pthread) is kept, and the kept ones go to the compiler as "$@", unchanged.
-# The header and the loader are asked on separate recipe lines, each in its own shell, so one
-# answer never depends on the other line running.
+# The loader is asked by linking an empty program with that link line's flags and its whole,
+# unchanged $(LIBS), with the linker tracing every file it opens (-Wl,--trace). Nothing reads
+# or sorts the arguments of LIBS: the shell splits them as it splits the title's link line, and
+# the linker searches them as it would there (#4097). The answer is read from what the linker
+# did, never from how an argument is spelled:
+#   - the linker could not find a Vulkan library it was asked for: the loader is missing;
+#   - the link succeeded, or a file named libvulkan* that exists is among the files it opened:
+#     the loader is found, whatever else failed (a missing SDL3 has its own check);
+#   - anything else (no status, no output, a link that failed for another reason) is no
+#     answer, and no answer is never "found": the check names the failure.
+# The header and the loader are separate recipe lines, each in its own shell.
 _VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
 _VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
-_VULKAN_PROBE_LIBRARY = "NK_VULKAN_LIBRARY"
-_VULKAN_PROBE_KEEP_VULKAN_LIBRARIES = (
-    "set -- $(LIBS); nk_n=$$#; nk_i=0; "
-    "while [ $$nk_i -lt $$nk_n ]; do nk_a=$$1; shift; nk_i=$$((nk_i + 1)); "
-    "case $$nk_a in "
-    "-l) nk_b=; if [ $$nk_i -lt $$nk_n ]; then nk_b=$$1; shift; nk_i=$$((nk_i + 1)); fi; "
-    "case $$nk_b in vulkan*|:libvulkan*) set -- \"$$@\" -l \"$$nk_b\";; esac;; "
-    "-l*) case $${nk_a#-l} in vulkan*|:libvulkan*) set -- \"$$@\" \"$$nk_a\";; esac;; "
-    "-*) set -- \"$$@\" \"$$nk_a\";; "
-    "*.so|*.so.*|*.a) case $${nk_a##*/} in libvulkan*) set -- \"$$@\" \"$$nk_a\";; esac;; "
-    "*) set -- \"$$@\" \"$$nk_a\";; "
-    "esac; done"
-)
+_VULKAN_PROBE_LINK_STATUS = "NK_VULKAN_LINK_STATUS"
+_VULKAN_PROBE_LINK_OUTPUT = "nk-vulkan-link.txt"
 _VULKAN_PROBE_RULE = (
     f"{_VULKAN_PROBE_GOAL}:\n"
     "\t-@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
     f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi\n"
-    f"\t-@{_VULKAN_PROBE_KEEP_VULKAN_LIBRARIES}; "
-    "if printf '%s\\n' 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) "
-    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none \"$$@\" >/dev/null 2>&1; "
-    f"then echo {_VULKAN_PROBE_LIBRARY}=found; else echo {_VULKAN_PROBE_LIBRARY}=missing; fi\n"
+    "\t-@printf '%s\\n' 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) "
+    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(LIBS) -Wl,--trace "
+    f">\"$(BUILD_ROOT)/{_VULKAN_PROBE_LINK_OUTPUT}\" 2>&1; echo {_VULKAN_PROBE_LINK_STATUS}=$$?\n"
 )
 # The --eval arguments, in order. Make reads them before the Makefile; the recipe is expanded
 # when it runs, with the Makefile's own values.
 _VULKAN_PROBE_EVALS = (f".PHONY: {_VULKAN_PROBE_GOAL}", _VULKAN_PROBE_RULE)
+# A library the linker reports it could not find: GNU ld and gold ("cannot find NAME", with or
+# without ": No such file or directory") and lld ("unable to find library NAME").
+_LINKER_NOT_FOUND = re.compile(
+    r"(?:cannot find|unable to find library) (.+?)(?:: No such file or directory)?$")
+
+
+class VulkanProbeUnanswered(RuntimeError):
+    """The build's Vulkan check gave no answer; the message says why."""
+
+
+def _names_vulkan_library(name: str) -> bool:
+    """Whether a library the linker could not find is Vulkan's: -lvulkan*, -l:libvulkan*, or
+    a file named libvulkan*. The linker reports one name per line, as it searched for it."""
+    if name.startswith("-l:"):
+        return name[3:].rpartition("/")[2].startswith("libvulkan")
+    if name.startswith("-l"):
+        return name[2:].startswith("vulkan")
+    return name.rpartition("/")[2].startswith("libvulkan")
+
+
+def _existing_file(text: str, root: Path) -> bool:
+    path = Path(text)
+    try:
+        return (path if path.is_absolute() else root / path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _opened_a_vulkan_library(trace: list[str], root: Path) -> bool:
+    """Whether the linker's trace names an existing file called libvulkan*. A trace line is
+    the path the linker opened; some linkers write `-lname (path)` or `(archive)member`, so
+    the parenthesised part is tried as well as the whole line."""
+    for line in trace:
+        candidates = [line]
+        for pattern in (r".* \((.+)\)", r"\((.+?)\).*"):
+            match = re.fullmatch(pattern, line)
+            if match:
+                candidates.append(match.group(1))
+        if any(candidate.rpartition("/")[2].startswith("libvulkan")
+               and _existing_file(candidate, root) for candidate in candidates):
+            return True
+    return False
 
 
 def linux_vulkan_gaps(environ: Mapping[str, str], *,
                       make_command: str | None = None) -> tuple[bool, bool]:
-    """(header found, link library found), asked of the build itself.
+    """(header found, loader library found), asked of the build itself.
 
-    Make evaluates the Makefile as the build will, in `environ`, and runs one recipe that
-    preprocesses `#include <vulkan/vulkan.h>` with the compile flags and links an empty
-    program as the title's link line does, with every flag and search folder it has and the
-    Vulkan library it names (the other libraries left out). Its build folder is a
-    temporary one, removed afterwards. With no Make or compiler, or a Makefile that Make
-    cannot evaluate, there is nothing to ask and both are reported found: the build names
-    that failure itself.
+    Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
+    one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links an
+    empty program as the title's link line does, with its whole LIBS and the linker's trace.
+    Its build folder is a temporary one, removed afterwards.
+
+    Raises VulkanProbeUnanswered, naming the cause, when there is no answer: no Make or
+    compiler, Make did not run the recipe (a Makefile it cannot evaluate, a LIBS the shell
+    cannot parse), or the link failed without the linker having found or missed a Vulkan
+    library. No answer is never read as found.
     """
     path = environ.get("PATH")
+    compiler = environ.get("CC") or "gcc"
     make = shutil.which(make_command or "make", path=path)
-    if make is None or shutil.which(environ.get("CC") or "gcc", path=path) is None:
-        return True, True
+    if make is None or shutil.which(compiler, path=path) is None:
+        raise VulkanProbeUnanswered(
+            f"the check needs {make_command or 'make'} and the C compiler {compiler}, and "
+            "this system's PATH has not both")
+    root = Path(__file__).resolve().parent.parent
     try:
         with tempfile.TemporaryDirectory(prefix="nk-vulkan-probe-") as build_root:
-            output = subprocess.run(
+            result = subprocess.run(
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=Path(__file__).resolve().parent.parent, env=dict(environ),
-                capture_output=True, text=True, check=False, timeout=120,
-            ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return True, True
-    answers = set(output.splitlines())
-    return (f"{_VULKAN_PROBE_HEADER}=missing" not in answers,
-            f"{_VULKAN_PROBE_LIBRARY}=missing" not in answers)
+                cwd=root, env=dict(environ), capture_output=True, text=True, check=False,
+                timeout=120,
+            )
+            link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT
+            trace = (link_output.read_text(encoding="utf-8", errors="replace").splitlines()
+                     if link_output.is_file() else [])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VulkanProbeUnanswered(f"Make did not finish: {exc}") from exc
+    answers = result.stdout.splitlines()
+    make_said = " ".join(result.stderr.split()[-40:]) or f"Make exited {result.returncode}"
+    if f"{_VULKAN_PROBE_HEADER}=found" in answers:
+        header = True
+    elif f"{_VULKAN_PROBE_HEADER}=missing" in answers:
+        header = False
+    else:
+        raise VulkanProbeUnanswered(f"Make did not run the header check ({make_said})")
+    status = [line.partition("=")[2] for line in answers
+              if line.startswith(f"{_VULKAN_PROBE_LINK_STATUS}=")]
+    if len(status) != 1 or not status[0].isdigit():
+        raise VulkanProbeUnanswered(f"Make did not run the link check ({make_said})")
+    not_found = [match.group(1) for line in trace
+                 if (match := _LINKER_NOT_FOUND.search(line))]
+    if any(_names_vulkan_library(name) for name in not_found):
+        return header, False
+    if status[0] == "0" or _opened_a_vulkan_library(trace, root):
+        return header, True
+    failure = ("the linker cannot find " + ", ".join(not_found) if not_found else
+               "; ".join(line.strip() for line in trace
+                         if line.strip() and not _existing_file(line.strip(), root))[-400:]
+               or f"the link exited {status[0]}")
+    raise VulkanProbeUnanswered(
+        "the build's link line fails without reaching a Vulkan library: " + failure)
 
 
 def linux_build_library_gaps(
@@ -1341,7 +1398,8 @@ def linux_build_library_gaps(
 
     A game is compiled against SDL3's and Vulkan's headers and linked with both libraries.
     Without them the build used to run for minutes and stop in the compiler with no name
-    the player could show. The message names each missing piece and what provides it.
+    the player could show. The message names each missing piece and what provides it, or,
+    when the Vulkan check could give no answer, why (a check with no answer never passes).
 
     The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
     its first act, in the environment Make will run in and with the Make it will run
@@ -1349,10 +1407,15 @@ def linux_build_library_gaps(
     reuses a finished package, is never asked.
     """
     sdl3_missing = (sdl3_gap or linux_sdl3_gap)()
-    if vulkan_gaps is not None:
-        header, library = vulkan_gaps(environ)
-    else:
-        header, library = linux_vulkan_gaps(environ, make_command=make_command)
+    unanswered: str | None = None
+    try:
+        if vulkan_gaps is not None:
+            header, library = vulkan_gaps(environ)
+        else:
+            header, library = linux_vulkan_gaps(environ, make_command=make_command)
+    except VulkanProbeUnanswered as exc:
+        header = library = True
+        unanswered = str(exc)
     missing: list[str] = []
     fixes: list[str] = []
     if sdl3_missing:
@@ -1368,12 +1431,16 @@ def linux_build_library_gaps(
         ))
         fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
                      "on Fedora).")
-    if not missing:
+    parts: list[str] = []
+    if missing:
+        parts.append("building a game needs " + " and ".join(missing) +
+                     ", which this system does not have. " + " ".join(fixes))
+    if unanswered:
+        parts.append("Whether this system has Vulkan's headers and loader library could not be "
+                     f"checked: {unanswered}.")
+    if not parts:
         return None
-    return (
-        "BUILD_LIBRARIES_MISSING: building a game needs " + " and ".join(missing) +
-        ", which this system does not have. " + " ".join(fixes)
-    )
+    return "BUILD_LIBRARIES_MISSING: " + " ".join(parts)
 
 
 _DEFAULT_SYSTEM_INCLUDE_DIRS = frozenset(("/usr/include", "/usr/local/include"))

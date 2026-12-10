@@ -815,42 +815,54 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(calls, [package])
 
     def test_the_vulkan_probe_asks_make_with_the_builds_own_flags(self) -> None:
-        """#4053: the probe names no folder. Make evaluates the Makefile in the build's
-        environment and runs the header through the compile flags and the loader through the
-        link flags, so both are found wherever the build would find them."""
+        """#4053, #4097: the probe names no folder and reads no argument of LIBS. Make
+        evaluates the Makefile in the build's environment, runs the header through the compile
+        flags and links an empty program with the title's link flags and its whole LIBS under
+        the linker's trace; the answer is what the linker did."""
         rule = nk_doctor_checks._VULKAN_PROBE_RULE
         evals = nk_doctor_checks._VULKAN_PROBE_EVALS
-        # The link is the title's (mk/housekeeping.mk): its compile and link flags, then the
-        # arguments the shell makes of LIBS, from which only the libraries that are not
-        # Vulkan's are left out.
         for variable in ("$(CC) -E -x c $(CFLAGS) -", "$(CC) $(CFLAGS) $(LDFLAGS) ",
-                         "-x c - -x none \"$$@\" ", "set -- $(LIBS);"):
+                         "-x c - -x none $(LIBS) -Wl,--trace "):
             self.assertIn(variable, rule)
         self.assertEqual(evals, (".PHONY: nk-vulkan-build-probe", rule))
         # The header and the loader are separate recipe lines, so each answer has its shell.
         self.assertEqual([line[:2] for line in rule.splitlines()[1:]], ["\t-", "\t-"])
-        for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I"):
+        for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I", "case "):
             for text in evals:
                 self.assertNotIn(folder, text)
         calls: list[tuple[list[str], dict]] = []
+        loader = Path(self.enterContext(tempfile.TemporaryDirectory())) / "lib dir" / "libvulkan.so.1"
+        loader.parent.mkdir()
+        loader.write_bytes(b"")
+        traced = loader.as_posix()  # the linker writes the path it opened, with / on Linux
 
-        def make(output: str):
+        def make(output: str, link: str | None = None):
             def run(command, **kwargs):
                 calls.append((command, kwargs))
-                self.assertTrue(Path(command[2].partition("=")[2]).is_dir(), command)
-                return subprocess.CompletedProcess(command, 0, output, "")
+                build_root = Path(command[2].partition("=")[2])
+                self.assertTrue(build_root.is_dir(), command)
+                if link is not None:
+                    (build_root / "nk-vulkan-link.txt").write_text(link, encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, output, "make: said this\n")
             return run
 
-        def probe(output: str, environ: dict[str, str], **kwargs) -> tuple[bool, bool]:
+        def probe(output: str, environ: dict[str, str], link: str | None = None,
+                  **kwargs) -> tuple[bool, bool]:
             with patch.object(nk_doctor_checks.shutil, "which",
                               side_effect=lambda name, path=None: f"{path}/{name}"), \
-                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=make(output)):
+                    patch.object(nk_doctor_checks.subprocess, "run",
+                                 side_effect=make(output, link)):
                 found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ, **kwargs)
             return found
 
+        def unanswered(output: str, link: str | None, reason: str) -> None:
+            with self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered, reason):
+                probe(output, environ, link)
+
         environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk", "CC": "clang"}
-        self.assertEqual(probe("NK_VULKAN_HEADER=missing\nNK_VULKAN_LIBRARY=found\n", environ),
-                         (False, True))
+        linked = "NK_VULKAN_LINK_STATUS=0\n"
+        failed = "NK_VULKAN_LINK_STATUS=1\n"
+        self.assertEqual(probe("NK_VULKAN_HEADER=missing\n" + linked, environ, ""), (False, True))
         command, kwargs = calls[0]
         self.assertEqual(command[:2], ["/tools/make", "--no-print-directory"])
         self.assertTrue(command[2].startswith("BUILD_ROOT="), command)
@@ -862,31 +874,62 @@ class NkCliProgressTests(unittest.TestCase):
         # the folder whose Makefile the build runs.
         self.assertEqual(kwargs["env"], environ)
         self.assertEqual(Path(kwargs["cwd"]), ROOT)
-        self.assertEqual(probe("NK_VULKAN_HEADER=found\nNK_VULKAN_LIBRARY=missing\n", environ,
-                               make_command="gmake"), (True, False))
+        self.assertEqual(probe("NK_VULKAN_HEADER=found\n" + linked, environ, "",
+                               make_command="gmake"), (True, True))
         self.assertEqual(calls[-1][0][0], "/tools/gmake")
-        self.assertEqual(probe("codegen profile: 0\nNK_VULKAN_HEADER=missing\n"
-                               "NK_VULKAN_LIBRARY=missing\n", environ), (False, False))
-        self.assertEqual(probe("NK_VULKAN_HEADER=found\nNK_VULKAN_LIBRARY=found\n", environ),
-                         (True, True))
-        # An answer is a whole line of the recipe's, not output that mentions one.
-        self.assertEqual(probe("echo NK_VULKAN_LIBRARY=missing; fi\nNK_VULKAN_HEADER=missing 2\n",
-                               environ), (True, True))
-        # Nothing to ask: Make could not evaluate the Makefile, Make or the compiler is not
-        # there, or Make did not run. The build names each of those itself.
-        self.assertEqual(probe("", environ), (True, True))
+        header = "codegen profile: 0\nNK_VULKAN_HEADER=found\n"
+        # The linker could not find a Vulkan library it was asked for, in each way it says so;
+        # that wins over a Vulkan file it did open.
+        for said in ("/usr/bin/ld: cannot find -lvulkan: No such file or directory",
+                     "ld: cannot find -l:libvulkan nk.so.1",
+                     "/usr/bin/ld: cannot find /opt/x y/libvulkan.so: No such file or directory",
+                     "ld.lld: error: unable to find library -lvulkan-1"):
+            with self.subTest(said=said):
+                self.assertEqual(probe(header + failed, environ, f"{traced}\n{said}\n"),
+                                 (True, False))
+        # The link failed for something else, and the trace shows the loader it opened.
+        for opened in (traced, f"-lvulkan ({traced})", f"({traced})member.o"):
+            with self.subTest(opened=opened):
+                self.assertEqual(probe(header + failed, environ,
+                                       f"/tmp/cc1.o\n{opened}\n"
+                                       "/usr/bin/ld: cannot find -lSDL3: No such file or directory\n"),
+                                 (True, True))
+        # No answer is never "found": the link failed and reached no Vulkan library (a file
+        # that is not there, a diagnostic that mentions one, another library missing), or the
+        # recipe printed no status, or no header answer, or an answer that is not a line.
+        unanswered(header + failed, f"{traced}.9\n"
+                   "ld: skipping incompatible libvulkan.so when searching for -lvulkan\n"
+                   "/usr/bin/ld: cannot find -lnk_other: No such file or directory\n",
+                   "link line fails without reaching a Vulkan library: the linker cannot find "
+                   "-lnk_other")
+        unanswered(header + failed, "", "the link exited 1")
+        unanswered(header, None, "did not run the link check .make: said this.")
+        unanswered("echo NK_VULKAN_LINK_STATUS=0; fi\n" + linked, "", "did not run the header check")
+        unanswered(header + "NK_VULKAN_LINK_STATUS=\n", "", "did not run the link check")
+        unanswered(header + linked + failed, "", "did not run the link check")
+        unanswered("", None, "did not run the header check")
         ran = len(calls)
         for missing in ("make", "clang"):
             with patch.object(nk_doctor_checks.shutil, "which",
                               side_effect=lambda name, path=None, missing=missing:
                               None if name == missing else f"/tools/{name}"), \
-                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=make("")):
-                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=make("")), \
+                    self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
+                                           "needs make and the C compiler clang"):
+                nk_doctor_checks.linux_vulkan_gaps(environ)
         self.assertEqual(len(calls), ran)
         for error in (OSError("no make"), subprocess.TimeoutExpired("make", 120)):
             with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/x"), \
-                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=error):
-                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=error), \
+                    self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
+                                           "Make did not finish"):
+                nk_doctor_checks.linux_vulkan_gaps(environ)
+        # The refusal says why there was no answer; it never lets the build through.
+        with patch.object(nk_doctor_checks, "linux_vulkan_gaps",
+                          side_effect=nk_doctor_checks.VulkanProbeUnanswered("why not")):
+            refusal = nk_doctor_checks.linux_build_library_gaps({}, sdl3_gap=lambda: None)
+        self.assertEqual(refusal, "BUILD_LIBRARIES_MISSING: Whether this system has Vulkan's "
+                         "headers and loader library could not be checked: why not.")
 
     def test_the_library_check_asks_the_make_the_build_will_run(self) -> None:
         import title_codegen_plan
@@ -920,6 +963,7 @@ class NkCliProgressTests(unittest.TestCase):
         have names no system carries, so every answer is this test's own folders': a loader
         that only an SDK's link folder holds is found (it used to be reported missing), and
         one that no folder of the link line holds is not."""
+        import shlex
         import shutil
 
         if shutil.which("make") is None or shutil.which(os.environ.get("CC") or "gcc") is None:
@@ -1005,6 +1049,41 @@ class NkCliProgressTests(unittest.TestCase):
             for vulkan in spellings(tmp / "no such" / "libvulkan_nk_4053.so"):
                 with self.subTest(vulkan=vulkan):
                     self.assertFalse(probe(LIBS=f"-lSDL3 {vulkan} -lm")[1])
+            # A separate -L folder below one whose name holds ".so." (#4097 review of
+            # f1a48886f): its operand is the link line's, so the absent loader after it is
+            # still missing, as with a plain name.
+            for ancestor in ("libgraphics.so.p", "simple"):
+                (tmp / ancestor / "sdk").mkdir(parents=True)
+                with self.subTest(ancestor=ancestor):
+                    self.assertFalse(probe(LIBS=f"-L \"{tmp / ancestor / 'sdk'}\" "
+                                                "-lvulkan_nk_4097_absent")[1])
+            # No answer is never "found": a LIBS the shell cannot parse, or a link that fails
+            # without reaching a Vulkan library, is named instead.
+            for libs, reason in (("-lvulkan_nk_4053 \"unterminated", "did not run the link check"),
+                                 ("-lnk_absent_only_4097", "cannot find -lnk_absent_only_4097")):
+                with self.subTest(libs=libs), self.assertRaisesRegex(
+                        nk_doctor_checks.VulkanProbeUnanswered, reason):
+                    probe(LIBS=libs, LDFLAGS=f"-L{any_folder}")
+            # A sweep of folder and file names built from the pieces that fooled spelling
+            # rules (.so, .so.N, .a, -l, -L, =, spaces, both quotes): in every spelling the shell
+            # takes, the answer is whether the loader is really in the folder the link names.
+            pieces = ("libx.so.p", "y.a", "-lz", "-L w", "k=v", "sp ace", "q'uote", 'd"q', "lib.so")
+            for index, piece in enumerate(pieces):
+                sweep_folder = tmp / "sweep" / f"{index}{piece}"
+                sweep_folder.mkdir(parents=True)
+                present = index % 2 == 0
+                if present:
+                    subprocess.run([compiler, "-shared", "-x", "c", os.devnull, "-o",
+                                    str(sweep_folder / "libvulkan_nk_4053.so")], check=True)
+                sweep_helper = sweep_folder / f"lib{piece}.so"
+                subprocess.run([compiler, "-shared", "-x", "c", os.devnull, "-o", str(sweep_helper)],
+                               check=True)
+                quoted = shlex.quote(str(sweep_folder))
+                for libs in (f"-L {quoted} -lvulkan_nk_4053 {shlex.quote(str(sweep_helper))}",
+                             f"-L{quoted} {shlex.quote(str(sweep_helper))} -lvulkan_nk_4053",
+                             shlex.quote(str(sweep_folder / "libvulkan_nk_4053.so"))):
+                    with self.subTest(sweep=libs, present=present):
+                        self.assertEqual(probe(LIBS=libs)[1], present)
             # SDL3's folders from pkg-config are on the link line (SDL3_LDFLAGS in LDFLAGS),
             # so a loader that only they hold is found.
             if shutil.which("pkg-config") is not None:
