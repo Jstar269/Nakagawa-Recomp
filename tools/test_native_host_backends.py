@@ -178,9 +178,9 @@ def _run_harness(
 ) -> str:
     """Run one harness and apply the gate's contract to it (see _finish_harness_run).
 
-    This is the only place the gate starts a native harness, so a test that drives this
-    with a real command covers the delegation _build_and_run depends on: removing it would
-    have to write a second spawn somewhere else.
+    This is the spawn step of _build_and_run, which every native test below goes through,
+    so a test that drives this with a real command covers the delegation that carries the
+    contract to the real harnesses.
     """
     run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
     return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
@@ -292,6 +292,28 @@ class HarnessExitContractTests(unittest.TestCase):
     def test_a_zero_run_with_the_marker_passes(self) -> None:
         text = self._MARKER + "\n"
         self.assertEqual(self._finish(0, text, self._MARKER), text)
+
+    def test_a_named_not_run_still_checks_the_profile_first(self) -> None:
+        # A leg the harness could not run must not hide a developer-profile leak: the
+        # profile check runs before the skip, so a leaked "nakagawa" folder fails the run
+        # instead of being skipped past.
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            root = Path(tmp)
+            (root / "nakagawa-leak").mkdir()
+            run = subprocess.CompletedProcess(
+                ["harness"], 77, "SKIP ms-stage-over-receipt: needs 403 characters\n", ""
+            )
+            # A SkipTest here would be reported as a skip, not a failure, so it is caught
+            # by name: the skip must come after the leak check, not before it.
+            try:
+                _finish_harness_run(unittest.TestCase(), run, [str(root / "harness")], {},
+                                    "harness", root)
+            except unittest.SkipTest:
+                self.fail("the skip was raised before the developer-profile check")
+            except AssertionError:
+                pass
+            else:
+                self.fail("a leaked developer-profile folder did not fail the run")
 
     def test_a_real_command_is_held_to_the_same_contract(self) -> None:
         # Drives the one function the gate spawns a harness through. Deleting that call
