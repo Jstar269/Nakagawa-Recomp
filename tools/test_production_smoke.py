@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -146,9 +147,9 @@ def build_synthetic_decrypted_prx() -> bytes:
     return bytes(module)
 
 
-#: ``make sdl3-check`` results, one per build root and environment (#4167).
-_SDL3_PROBES: dict[tuple[str, tuple[tuple[str, str], ...]], subprocess.CompletedProcess] = {}
-
+#: The object cache the package builds of this module share (#4167), created by setUpModule
+#: and removed with the module. See ``shared_object_cache``.
+_SHARED_OBJECT_CACHE: list[Path] = []
 
 def setUpModule() -> None:
     """The package plans build the live HLE manifest in title_codegen_plan, which reads
@@ -156,6 +157,35 @@ def setUpModule() -> None:
     patcher = mock.patch.object(hle_manifest, "build_manifest", LIVE_MEMO.build_manifest)
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
+    cache_root = Path(tempfile.mkdtemp(prefix="nk-smoke-objects-"))
+    unittest.addModuleCleanup(shutil.rmtree, cache_root, True)
+    unittest.addModuleCleanup(_SHARED_OBJECT_CACHE.clear)
+    _SHARED_OBJECT_CACHE[:] = [cache_root]
+
+
+def shared_object_cache() -> Any:
+    """Send the package builds made inside this context through the module's object cache.
+
+    Most package builds here exercise paths, reports and refusals, not compilation, yet
+    each compiled the same runtime objects from nothing (#4167). Inside this context
+    ``NK_OBJECT_CACHE_DIR`` names one cache for the whole module, so the package route's
+    own object reuse (``title_codegen_plan._run_compile_phase``) takes an object compiled
+    by an earlier build. The route keys each object by the compiler's identity, the exact
+    compile command and the preprocessed source (``package_cache.object_cache_key``), so
+    an object is reused only for the same compile; any changed input compiles afresh
+    (``TestSharedObjectCache``). The cache is a new temporary folder for each run of the
+    module, so nothing carries over between runs.
+
+    Builds whose subject is compilation itself stay outside it:
+    ``test_package_action_runs_production_smoke_and_emits_deterministic_contract`` builds
+    cold, and ``test_compiled_stage_packages_the_bytes_regeneration_packages`` compares
+    a cold compile against the cached one.
+    """
+    if not _SHARED_OBJECT_CACHE:
+        raise AssertionError("setUpModule did not create the shared object cache")
+    return mock.patch.dict(
+        os.environ, {package_cache.OBJECT_CACHE_DIR_ENV: str(_SHARED_OBJECT_CACHE[0])}
+    )
 
 
 class TestProductionSmoke(unittest.TestCase):
@@ -776,23 +806,15 @@ class TestProductionSmokePackage(unittest.TestCase):
         and the gate states the remedy. The documented missing-toolchain
         condition is a SKIP with that remedy; every other build failure stays a
         failure of the route.
-
-        The probe runs once per build root and environment (#4167): it reads only the
-        Makefile's parse-time SDL3 check, so the class's later tests get the same result,
-        and any change to the environment (PATH, CC, SDL3_DIR) probes again.
         """
         make_name = "mingw32-make" if os.name == "nt" else "make"
-        key = (self.binary_dir.as_posix(), tuple(sorted(os.environ.items())))
-        probe = _SDL3_PROBES.get(key)
-        if probe is None:
-            probe = subprocess.run(
-                [make_name, "--no-print-directory", "sdl3-check",
-                 f"BUILD_ROOT={self.binary_dir.as_posix()}"],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-            )
-            _SDL3_PROBES[key] = probe
+        probe = subprocess.run(
+            [make_name, "--no-print-directory", "sdl3-check",
+             f"BUILD_ROOT={self.binary_dir.as_posix()}"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
         self.skip_if_toolchain_unusable(probe)
 
     def package_command(self, *, executable=None, output_dir=None):
@@ -1068,7 +1090,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         safe_build_root = self.root / "safe_build_root"
         safe_build_root.mkdir(parents=True)
         spaced_dest = self.root / "Spaced Destination Root"
-        with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(safe_build_root)}):
+        with shared_object_cache(), mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(safe_build_root)}):
             title_codegen_plan.build_package(
                 self.manifest,
                 manifest_path=self.manifest_path,
@@ -1118,8 +1140,8 @@ class TestProductionSmokePackage(unittest.TestCase):
             sources, summary, imports, diagnostics = real_make_input_images(*args, **kwargs)
             return sources, summary, imports + scale_rows, diagnostics
 
-        with mock.patch.object(title_codegen_plan, "_make_input_images",
-                               side_effect=with_title_scale_imports):
+        with shared_object_cache(), mock.patch.object(
+                title_codegen_plan, "_make_input_images", side_effect=with_title_scale_imports):
             title_codegen_plan.build_package(
                 self.manifest,
                 manifest_path=self.manifest_path,
@@ -1151,7 +1173,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         safe_short_root = self.root / "SHORTP~1"
         safe_short_root.mkdir(parents=True)
         spaced_dest = self.root / "Spaced Destination Short"
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with shared_object_cache(), mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
             with mock.patch("title_codegen_plan._windows_short_path", return_value=safe_short_root):
                 title_codegen_plan.build_package(
@@ -1185,7 +1207,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         if short is None or title_codegen_plan._make_unsafe(short.as_posix()):
             self.skipTest("8.3 short names are unavailable on this volume")
         spaced_dest = spaced_parent / "pkg"
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with shared_object_cache(), mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
             title_codegen_plan.build_package(
                 self.manifest,
@@ -1245,7 +1267,8 @@ class TestProductionSmokePackage(unittest.TestCase):
         header_at = command.index("--psp-header") + 1
         shutil.copyfile(self.fixture_dir / "guest.psp", spaced / "guest.psp")
         command[header_at] = str(spaced / "guest.psp")
-        run = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        with shared_object_cache():
+            run = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         self.skip_if_toolchain_unusable(run)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         package = json.loads((self.build_dir / "package.json").read_bytes())
@@ -1469,6 +1492,10 @@ class TestProductionSmokePackage(unittest.TestCase):
         env = os.environ.copy()
         for name in ("RECOMP_OPT", "RECOMP_FLAGS"):
             env.pop(name, None)
+        # The module's object cache instead of the data folder's empty one (#4167); the
+        # subject here is the ISO's ELF and the report, not compilation.
+        with shared_object_cache():
+            env[package_cache.OBJECT_CACHE_DIR_ENV] = os.environ[package_cache.OBJECT_CACHE_DIR_ENV]
         ucrt_bin = Path("C:/msys64/ucrt64/bin")
         if ucrt_bin.is_dir():
             env["PATH"] = str(ucrt_bin) + os.pathsep + env.get("PATH", "")
@@ -1728,12 +1755,19 @@ class TestCodegenStageReuse(unittest.TestCase):
                 )
             }
 
-        _package, regenerated_output = self.build(output_dir)
+        # The regenerated package may take its objects from the module's object cache
+        # (#4167); the package built from the stage compiles every object itself, so the
+        # comparison below still holds a fresh compile against the regenerated bytes.
+        with shared_object_cache():
+            _package, regenerated_output = self.build(output_dir)
         self.assertNotIn("AOT_STAGE_REUSE:", regenerated_output)
         regenerated = built_bytes(output_dir)
         shutil.move(output_dir, self.root / "regenerated")
 
-        _package, reused_output = self.build(output_dir, reuse_aot_stage=stage)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(package_cache.OBJECT_CACHE_DIR_ENV, None)
+            _package, reused_output = self.build(output_dir, reuse_aot_stage=stage)
+        self.assertNotIn("OBJECT_CACHE:", reused_output)
         self.assertIn("AOT_STAGE_REUSE: ACCEPTED AOT_STAGE_ACCEPTED", reused_output)
         reused = built_bytes(output_dir)
         self.assertEqual(sorted(reused), sorted(regenerated))
@@ -1744,55 +1778,100 @@ class TestCodegenStageReuse(unittest.TestCase):
         self.assertTrue(valid, reason)
 
 
-class TestSdl3ProbeReuse(unittest.TestCase):
-    """The package classes share one ``make sdl3-check`` result per build root and
-    environment (#4167); a changed environment or another build root probes again."""
+class TestSharedObjectCache(unittest.TestCase):
+    """The objects this module's package builds share (#4167) are served only to the same
+    compile: the same compiler, command and preprocessed source, headers included. A
+    changed input finds nothing in the cache and is compiled again."""
 
-    def test_the_probe_is_kept_per_build_root_and_environment(self):
-        probes = []
+    LINE = ("gcc -O2 -DSR_SMOKE=1 -Isrc/rt -MMD -MP -MF B/rt/unit.d "
+            "-c src/rt/unit.c -o B/rt/unit.o")
+    IDENTITY = "gcc.exe:" + "a" * 64 + "\ngcc version 16.2.0 (Rev6, Built by MSYS2 project)"
 
-        def probe(command, **kwargs):
-            probes.append(list(command))
-            return subprocess.CompletedProcess(command, 0, "", "")
+    def command(self, line: str) -> Any:
+        command = package_cache.parse_compile_command(line)
+        self.assertIsNotNone(command, line)
+        return command
 
-        case = TestProductionSmokePackage("test_bad_executable_is_rejected_with_a_named_reason")
-        with tempfile.TemporaryDirectory(prefix="nk-smoke-sdl3-probe-") as temporary, \
-                mock.patch.object(subprocess, "run", side_effect=probe):
-            case.binary_dir = Path(temporary) / "first"
-            case.skip_if_sdl3_toolchain_unavailable()
-            case.skip_if_sdl3_toolchain_unavailable()
-            self.assertEqual(len(probes), 1)
-            for name, value in (("PATH", "C:/elsewhere"), ("CC", "clang"),
-                                ("SDL3_DIR", "C:/other-sdl3")):
-                with self.subTest(changed=name), mock.patch.dict(os.environ, {name: value}):
-                    before = len(probes)
-                    case.skip_if_sdl3_toolchain_unavailable()
-                    self.assertEqual(len(probes), before + 1)
-            case.skip_if_sdl3_toolchain_unavailable()
-            self.assertEqual(len(probes), 4)
-            case.binary_dir = Path(temporary) / "second"
-            case.skip_if_sdl3_toolchain_unavailable()
-            self.assertEqual(len(probes), 5)
-            self.assertIn(f"BUILD_ROOT={case.binary_dir.as_posix()}", probes[-1])
+    def key(self, line: str, *, identity: str | None = None, build_dir: str = "B",
+            preprocessed: bytes = b"int unit(void) { return 1; }\n") -> str:
+        key: str = package_cache.object_cache_key(
+            self.command(line),
+            compiler_identity_text=self.IDENTITY if identity is None else identity,
+            build_dir=build_dir,
+            preprocessed=preprocessed,
+        )
+        return key
 
-    def test_a_failed_probe_is_kept_as_the_same_skip(self):
-        missing = ("SDL3 dependency is missing from the compiler's toolchain: "
-                   "put the toolchain first on PATH")
-        calls = []
+    def test_the_shared_cache_is_the_one_the_package_route_reads(self):
+        with shared_object_cache():
+            environment = dict(os.environ)
+        cache = title_codegen_plan._object_cache_from_environment(
+            environment, package_cache.OBJECT_CACHE_DIR_ENV)
+        self.assertIsNotNone(cache)
+        self.assertEqual(cache.root, _SHARED_OBJECT_CACHE[0])
+        self.assertNotIn(package_cache.OBJECT_CACHE_DIR_ENV, environment)
 
-        def probe(command, **kwargs):
-            calls.append(command)
-            return subprocess.CompletedProcess(command, 2, "", missing + "\n")
+    def test_a_changed_input_is_never_served_the_stored_object(self):
+        cache = package_cache.ObjectCache(_SHARED_OBJECT_CACHE[0])
+        stored_key = self.key(self.LINE)
+        with tempfile.TemporaryDirectory(prefix="nk-smoke-object-key-") as temporary:
+            work = Path(temporary)
+            compiled = work / "compiled.o"
+            compiled.write_bytes(b"object compiled from the first inputs")
+            self.assertTrue(cache.store(stored_key, compiled))
 
-        case = TestProductionSmokePackage("test_bad_executable_is_rejected_with_a_named_reason")
-        with tempfile.TemporaryDirectory(prefix="nk-smoke-sdl3-probe-") as temporary, \
-                mock.patch.object(subprocess, "run", side_effect=probe):
-            case.binary_dir = Path(temporary) / "missing"
-            for _attempt in range(2):
-                with self.assertRaises(unittest.SkipTest) as caught:
-                    case.skip_if_sdl3_toolchain_unavailable()
-                self.assertEqual(str(caught.exception), missing)
-        self.assertEqual(len(calls), 1)
+            # The same compile in another package workspace is the same object.
+            same = self.key(self.LINE.replace("B/", "C/"), build_dir="C")
+            self.assertEqual(same, stored_key)
+            fetched = work / "same.o"
+            self.assertTrue(cache.fetch(same, fetched))
+            self.assertEqual(fetched.read_bytes(), compiled.read_bytes())
+
+            changed = {
+                "source or header": self.key(
+                    self.LINE, preprocessed=b"int unit(void) { return 2; }\n"),
+                "optimization flag": self.key(self.LINE.replace("-O2", "-O0")),
+                "define": self.key(self.LINE.replace("-DSR_SMOKE=1", "-DSR_SMOKE=2")),
+                "include path": self.key(self.LINE.replace("-Isrc/rt", "-Isrc/core")),
+                "source file": self.key(self.LINE.replace("src/rt/unit.c", "src/rt/other.c")),
+                "compiler version": self.key(
+                    self.LINE, identity=self.IDENTITY.replace("16.2.0", "16.3.0")),
+                "compiler binary": self.key(
+                    self.LINE, identity=self.IDENTITY.replace("a" * 64, "b" * 64)),
+                "compiler": self.key(self.LINE.replace("gcc ", "clang ", 1)),
+            }
+            for name, key in changed.items():
+                with self.subTest(changed=name):
+                    self.assertNotEqual(key, stored_key)
+                    destination = work / f"{len(name)}-{name.replace(' ', '_')}.o"
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertFalse(destination.exists())
+
+    def test_a_header_edit_changes_the_preprocessed_input_the_key_reads(self):
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required to preprocess")
+        with tempfile.TemporaryDirectory(prefix="nk-smoke-object-header-") as temporary:
+            work = Path(temporary)
+            (work / "unit.h").write_text("#define UNIT_VALUE 1\n", encoding="ascii")
+            (work / "unit.c").write_text(
+                '#include "unit.h"\nint unit(void) { return UNIT_VALUE; }\n', encoding="ascii")
+            command = self.command("gcc -O2 -c unit.c -o unit.o")
+
+            def key() -> str:
+                completed = subprocess.run(
+                    package_cache.preprocess_command(command), cwd=work,
+                    capture_output=True, check=False)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                digest: str = package_cache.object_cache_key(
+                    command, compiler_identity_text=self.IDENTITY, build_dir="",
+                    preprocessed=completed.stdout)
+                return digest
+
+            before = key()
+            self.assertEqual(key(), before)
+            (work / "unit.h").write_text("#define UNIT_VALUE 2\n", encoding="ascii")
+            self.assertNotEqual(key(), before)
 
 
 class TestFlightSmokeProjection(unittest.TestCase):

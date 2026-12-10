@@ -3505,65 +3505,23 @@ class MachinePortabilityTests(unittest.TestCase):
     """Regression and structural tests for machine and toolchain portability."""
 
     make: ClassVar[str | None]
-    compiler_infos: ClassVar[dict[tuple[tuple[str, str], ...], subprocess.CompletedProcess]]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.make = shutil.which("mingw32-make") or shutil.which("make")
-        cls.compiler_infos = {}
-
-    def _compiler_info(self) -> subprocess.CompletedProcess:
-        """`make compiler-info` under a scratch BUILD_ROOT, run once per environment (#4167).
-
-        The Vulkan and SDL3 discovery tests read the same plain run, so they share it; a
-        test that changes the environment (PATH, CC, VULKAN_SDK, SDL3_DIR) runs its own.
-        """
-        assert self.make is not None
-        key = tuple(sorted(os.environ.items()))
-        proc = self.compiler_infos.get(key)
-        if proc is None:
-            build_root = _make_safe_fixture_dir("compiler-info")
-            self.addClassCleanup(shutil.rmtree, build_root.parent, True)
-            proc = subprocess.run(
-                [self.make, "--no-print-directory", "compiler-info",
-                 f"BUILD_ROOT={build_root.as_posix()}"],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.compiler_infos[key] = proc
-        return proc
-
-    def test_the_shared_compiler_info_is_rerun_when_the_environment_changes(self) -> None:
-        runs: list[list[str]] = []
-
-        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
-            runs.append(list(command))
-            return subprocess.CompletedProcess(command, 0, f"run {len(runs)}\n", "")
-
-        with mock.patch.object(type(self), "make", "make"), \
-                mock.patch.object(type(self), "compiler_infos", {}), \
-                mock.patch.object(subprocess, "run", side_effect=run):
-            first = self._compiler_info()
-            self.assertIs(self._compiler_info(), first)
-            self.assertEqual(len(runs), 1)
-            for name, value in (("PATH", "C:/elsewhere"), ("CC", "clang"),
-                                ("VULKAN_SDK", "C:/OtherSDK"), ("SDL3_DIR", "C:/other-sdl3")):
-                with self.subTest(changed=name), mock.patch.dict(os.environ, {name: value}):
-                    changed = self._compiler_info()
-                    self.assertIsNot(changed, first)
-            self.assertEqual(len(runs), 5)
-            self.assertIs(self._compiler_info(), first)
-        self.assertTrue(all("compiler-info" in command for command in runs))
-        self.assertTrue(all(any(argument.startswith("BUILD_ROOT=") for argument in command)
-                            for command in runs))
 
     def test_vulkan_sdk_discovery_in_makefile_resolves_when_unset(self) -> None:
         """When VULKAN_SDK is not explicitly set, Makefile discovers it dynamically via tools/vulkan_sdk.py."""
         if not self.make:
             self.skipTest("GNU Make is required")
-        proc = self._compiler_info()
+        proc = subprocess.run(
+            [self.make, "--no-print-directory", "compiler-info",
+             f"BUILD_ROOT={_scratch_build_root(self, 'vulkan-info').as_posix()}"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("CFLAGS=", proc.stdout)
         if os.name == "nt":
@@ -3595,7 +3553,14 @@ class MachinePortabilityTests(unittest.TestCase):
         """Makefile compiler-info must discover and report SDL3_DIR, SDL3_PROVIDER, and SDL3_VERSION."""
         if not self.make:
             self.skipTest("GNU Make is required")
-        proc = self._compiler_info()
+        proc = subprocess.run(
+            [self.make, "--no-print-directory", "compiler-info",
+             f"BUILD_ROOT={_scratch_build_root(self, 'sdl3-info').as_posix()}"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("SDL3_DIR=", proc.stdout)
         self.assertIn("SDL3_PROVIDER=", proc.stdout)
@@ -5286,6 +5251,31 @@ class CheckoutDeletionGuardTests(unittest.TestCase):
             [7, 8, 9, 10, 15],
             "\n".join(findings),
         )
+
+    def test_each_scan_reads_its_own_source_bindings(self) -> None:
+        """The bindings kept during one scan (#4167) never answer for another source.
+
+        The two sources differ only in what `self.target` is bound to, on the same line, so
+        bindings carried over from the first scan would hide the second's deletion.
+        """
+        template = (
+            "import shutil\nimport tempfile\nfrom pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parent\n\n\n"
+            "class Case:\n"
+            "    def setUp(self):\n"
+            "        self.target = {value}\n\n"
+            "    def test_cleanup(self):\n"
+            "        target = self.target\n"
+            "        shutil.rmtree(target)\n"
+        )
+        scratch = template.format(value="Path(tempfile.mkdtemp())")
+        checkout = template.format(value="ROOT / 'build'")
+        for _round in range(2):
+            self.assertEqual(_scan_for_checkout_damage(scratch, "scratch.py"), [])
+            findings = _scan_for_checkout_damage(checkout, "checkout.py")
+            self.assertEqual(len(findings), 1, findings)
+            self.assertIn("checkout.py:13: deletes a path inside the repository checkout: target",
+                          findings[0])
 
     def test_scan_reports_each_destructive_shape(self) -> None:
         source = textwrap.dedent('''
