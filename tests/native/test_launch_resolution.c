@@ -6938,7 +6938,8 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
 }
 
 /* `length` characters of a folder path under `base`, in components of at most 50 characters,
-   so no single component passes a host's name limit. */
+   so no single component passes a host's name limit. The only caller keeps it inside
+   NATIVE_TEST_PATH_MAX - 64, so the test helpers can walk and remove what it makes. */
 static void path_padded_to(const char *base, size_t length, char *out, size_t cap) {
     const char sep = nk_platform_path_separator();
     size_t used = strlen(base);
@@ -6962,10 +6963,15 @@ static void path_padded_to(const char *base, size_t length, char *out, size_t ca
    fits nor run a leg this host cannot.
 
    The boundary is measured, not spelled: its length is MAX_PATH on Windows without the
-   long-path opt-in, PATH_MAX on POSIX, and absent where the host accepts long paths. */
+   long-path opt-in and PATH_MAX on POSIX. The physical half stays inside the range the
+   test helpers can walk: on POSIX nk_platform_mkdir_p copies the path into a 1024-byte
+   buffer and native_test_remove_tree walks one of NATIVE_TEST_PATH_MAX (1024) bytes, so a
+   host whose own limit is above that range cannot be measured by making a path at it. */
 static void test_fixture_path_limit_is_real(const char *base) {
+    const size_t reach = NATIVE_TEST_PATH_MAX - 64u;
     char path[8200 + 16];
-    size_t low = strlen(base) + 2u, high = 8200u;
+    size_t low = strlen(base) + 2u, high = reach;
+    assert(high > low);
     path_padded_to(base, low, path, sizeof(path));
     if (nk_platform_path_exceeds_limit(path, true)) {
         /* The scratch root is already at the limit: the gate below names the SKIP for the
@@ -6976,11 +6982,15 @@ static void test_fixture_path_limit_is_real(const char *base) {
     }
     path_padded_to(base, high, path, sizeof(path));
     if (!nk_platform_path_exceeds_limit(path, true)) {
-        /* No limit applies here (a Windows long-path opt-in): the host can really make one. */
+        /* The host's limit is past the longest path this check may make. Make that one, so a
+           predicate that refuses a length the host really takes is still caught, and say
+           which length was not measured. */
         assert(nk_platform_mkdir_p(path));
         assert(native_test_remove_tree(path));
         printf("[LAUNCH_TEST] READY the path-limit check: this host accepts a %lu-character "
-               "folder path, and makes it (#3859)\n", (unsigned long)high);
+               "folder path past the longest this check may make, and makes it; its own limit "
+               "is longer than the fixture helpers can walk (#3859)\n",
+               (unsigned long)high);
         return;
     }
     while (low + 1u < high) {
