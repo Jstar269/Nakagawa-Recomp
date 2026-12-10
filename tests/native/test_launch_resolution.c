@@ -4601,6 +4601,14 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
         /* The deepest file is the longest in UTF-16 units, not in UTF-8 bytes. */
         memstick_bring_in_at_length(base, "ms-wide-fit", 146u, false, true, true);
         memstick_bring_in_at_length(base, "ms-wide-over", 147u, false, true, false);
+        /* The offer's receipt-name boundary (#3862) needs a 403-character saves folder: a
+           receipt of 512 characters, which not even NK_MAX_PATH holds. This host's limit stops
+           long before it, so the leg cannot run here and its absence is named, not passed. */
+        printf("[LAUNCH_TEST] SKIP ms-stage-over-receipt: the offer's receipt-name boundary needs "
+               "a saves folder of %lu characters, past this host's file-path limit, so the "
+               "#3862 leg is NOT_RUN here; a host whose limit is NK_MAX_PATH runs it\n",
+               (unsigned long)(NK_MAX_PATH - 109u));
+        ++s_path_limit_legs_not_run;
     } else {
         /* Every path here is held to NK_MAX_PATH, 511 characters. */
         memstick_bring_in_at_length(base, "ms-limit-fit", NK_MAX_PATH - 127u, true, false, true);

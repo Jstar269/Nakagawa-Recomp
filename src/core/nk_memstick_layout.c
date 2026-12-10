@@ -3869,10 +3869,12 @@ static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const
         return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
     result = bring_check_lengths(paths, directory, &current);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-    if (!bring_directory(paths, slot, true, directory) ||
-        !layout_join(directory, BRING_IN_INTENT, intent) ||
+    /* A folder the host cannot make is an I/O failure; a name it cannot hold is not (#3862).
+     * layout_join and bring_receipt_path fail only on the length of the name they build. */
+    if (!bring_directory(paths, slot, true, directory)) return NK_MEMSTICK_COLLISION_IO;
+    if (!layout_join(directory, BRING_IN_INTENT, intent) ||
         !bring_receipt_path(directory, &current, receipt))
-        return NK_MEMSTICK_COLLISION_IO;
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     LayoutText record = bring_record(&current);
     result = move_write(directory, intent, &record, true);
     if (result == NK_MEMSTICK_COLLISION_COPIED) result = bring_publish(paths, &current);
