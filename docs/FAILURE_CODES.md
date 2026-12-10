@@ -138,13 +138,44 @@ The **Where** column of each table names the places a code can appear:
 | `ISO_UNSUPPORTED_TITLE` | staging | No catalogued title profile matches the disc's ID. |
 | `PLAYER_NOT_FOUND` | staging | The native player, which stages the files, was not found. |
 | `PLAYER_START_FAILED` | staging | The native player could not be started to stage the files. |
-| `PREPARATION_BUSY` | staging | Another preparation is already promoting files for this title. Try again when it finishes. |
+| `PREPARATION_BUSY` | staging | Another preparation holds this title's lock while recovering, staging or promoting files. Try again when it finishes. |
 | `PREPARATION_CANCELLED` | staging | Staging was cancelled. |
 | `PREPARATION_FAILED` | staging | Staging failed; the message says why. |
 | `PREPARATION_OUTPUT_INVALID` | staging | Staging finished but its output failed the check. |
+| `PREPARATION_RECOVERY_REQUIRED` | staging | A preparation was interrupted or could not finish its cleanup, and it will not guess: the message names an ambiguous retired folder, a linked or unexpected entry inside the games folder, or the filesystem operation that failed, and says where the previous install is. Keep the named folders and resolve the problem before preparing again. |
 | `RELOCATABLE_ELF_LOAD_BINDING_REQUIRED` | report | The executable is relocatable and needs a load address binding. |
 | `RUNTIME_HLE_REGISTRY_UNAVAILABLE` | report, route | The runtime's list of built-in system functions could not be read; the installation may be incomplete. |
 | `TITLE_PROFILE_MISSING` | player | No catalogued title manifest matches the library entry's title ID. |
+
+If the Python preparation of a raw disc stops unexpectedly, run the same `prepare`
+command again. Before creating new files, it takes the title's lock and restores
+the previous install when exactly one retired folder remains and the installed
+folder is missing. It then removes this title's abandoned staging folders. The
+lock stays held through recovery, staging and promotion, so another preparation
+returns `PREPARATION_BUSY` while those files are in use.
+
+A retired folder can hold your previous install, so it is deleted only while the
+title's folder passes the same output check that a new install passes before it
+is moved into place. Otherwise the retired folder is kept, progress names it, and
+it goes once a new, checked install is in place. Progress names each folder that
+is restored, kept or removed.
+
+`PREPARATION_RECOVERY_REQUIRED` names the entries and leaves them in place when:
+
+- there are several retired folders and no install;
+- an entry inside the games folder that belongs to this title is a link, a
+  junction or not a directory;
+- a folder cannot be restored or removed. A removal failure after the new install
+  was moved into place says that the new install is in place;
+- the new files could not be moved into place and the previous install could not
+  be moved back. The message names the retired folder that holds it.
+
+Keep those folders until you have chosen which install to restore or resolved the
+reported filesystem error. The games folder itself may be a symbolic link or a
+junction, for a library kept on another drive: preparation resolves it once and
+works in the folder it names. A disc image marked read-only keeps that attribute;
+on Windows the staged link to it is removed without changing it. Archive discs use
+the native player's separate staging transaction.
 
 ## analyze
 

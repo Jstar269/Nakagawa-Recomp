@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -1986,6 +1987,61 @@ class PackageCacheTests(unittest.TestCase):
                 nk_cli._try_lock_file(contender)
                 nk_cli._unlock_file(contender)
 
+    def test_a_lock_folder_is_accepted_under_a_root_spelled_through_a_link(self) -> None:
+        # A root may be given unresolved (a short 8.3 TEMP, or a link); the lock folder resolves to the
+        # real path, so the containment check must resolve the root too or it refuses a folder inside it.
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            handle = nk_cli._open_user_lock_file(link, "build-package-ABCD12345.lock", "Build lock")
+            handle.close()
+            self.assertTrue((real / "locks" / "build-package-ABCD12345.lock").is_file())
+
+    def test_a_child_that_escapes_the_root_through_dotdot_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            inside = nk_cli._require_child(root, root / "locks", "Build lock folder")
+            self.assertEqual(inside, (root / "locks").resolve())
+            with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                        "Build lock folder escaped the per-user data directory"):
+                nk_cli._require_child(root, root / "locks" / ".." / ".." / "elsewhere",
+                                      "Build lock folder")
+
+    def test_a_sibling_folder_of_the_root_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            sibling = Path(tmp) / "root-sibling"
+            root.mkdir()
+            sibling.mkdir()
+            for child in (sibling, sibling / "locks", Path(tmp)):
+                with self.subTest(child=child.name):
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                                "Build lock folder escaped the per-user data directory"):
+                        nk_cli._require_child(root, child, "Build lock folder")
+
+    def test_a_link_inside_the_root_that_points_outside_it_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            link = root / "locks"
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            for child in (link, link / "build.lock"):
+                with self.subTest(child=child.name):
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                                "Build lock folder escaped the per-user data directory"):
+                        nk_cli._require_child(root, child, "Build lock folder")
+
     def test_second_build_of_a_title_is_refused_while_one_runs(self) -> None:
         import argparse
         import contextlib
@@ -2123,6 +2179,42 @@ class PackageCacheTests(unittest.TestCase):
             _aot_gap_report(cache, 0), encoding="utf-8"
         )
         return package_dir, key, cache
+
+    def test_experimental_package_stages_its_exact_build_manifest(self) -> None:
+        """The production package stage carries the planner input through cleanup and hashing;
+        the fixture supplies compiled artifacts, so this needs no Android SDK or device."""
+        manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
+        manifest["id"] = self.identity["manifest"]["id"]
+        manifest["game_name"] = "synthetic"
+        manifest_path = self.root / "manifest.json"
+        manifest_bytes = (nk_cli.title_manifest.canonical_json(manifest) + "\n").encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+        self.inputs["manifest"]["sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        for experimental in (False, True):
+            with self.subTest(experimental=experimental):
+                package_dir, key, _cache = self._runtime_v3_package(f"manifest-{experimental}")
+                state = types.SimpleNamespace(
+                    actual_hash=self.inputs["executable"]["sha256"], build_dir=package_dir,
+                    cache_key=key, entry={"title_id": manifest["id"], "is_experimental": experimental},
+                    manifest=manifest, manifest_cache_path=manifest_path, module_dir=None,
+                    reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
+                    args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
+                )
+                nk_cli._package_validate(state)
+                packaged = package_dir / "title-manifest.json"
+                self.assertEqual(packaged.exists(), experimental)
+                if experimental:
+                    self.assertEqual(packaged.read_bytes(), manifest_bytes)
+                    completion = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+                    artifact = next(item for item in completion["artifacts"]
+                                    if item["path"] == "title-manifest.json")
+                    self.assertEqual(artifact["sha256"], self.inputs["manifest"]["sha256"])
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+                self.assertTrue(valid, reason)
+        # A file changed after the planner hashed it must not get a fresh completion record.
+        manifest_path.write_bytes(manifest_bytes + b" ")
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "manifest differs from the build input"):
+            nk_cli._package_validate(state)
 
     def _write_build_outputs(self, package_dir: Path) -> None:
         for name, text in {

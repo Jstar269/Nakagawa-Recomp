@@ -48,6 +48,7 @@ import provenance_attest_verify as verifier  # noqa: E402
 import provenance_ledger  # noqa: E402
 import provenance_refresh  # noqa: E402
 import test_provenance_ledger  # noqa: E402
+from test_git_history import offline_git, require_local_history  # noqa: E402
 import public_export  # noqa: E402
 from publication_policy import load_policy  # noqa: E402
 
@@ -5717,29 +5718,25 @@ class RealHistoryParityTests(unittest.TestCase):
         "generated_from_public_source": "derived-data",
     }
 
+    def setUp(self) -> None:
+        self.enterContext(offline_git())
+
     @staticmethod
     def _git_blob(revision: str, path: str) -> bytes:
-        return subprocess.run(
-            ["git", "show", f"{revision}:{path}"],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-        ).stdout
+        with offline_git():
+            return cast(bytes, run_git(
+                ["show", f"{revision}:{path}"], cwd=ROOT,
+                check=True, capture_output=True,
+            ).stdout)
 
     def _require_history(self) -> None:
-        for revision in (self.BASE, self.CANDIDATE):
-            present = subprocess.run(
-                ["git", "cat-file", "-e", f"{revision}^{{commit}}"],
-                cwd=ROOT,
-                capture_output=True,
-            )
-            if present.returncode == 0:
-                continue
-            # Hosted CI fetches both commits (ci.yml, python_tools), so a missing one there
-            # is a broken fetch and must not turn this parity check into a silent skip.
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                self.fail(f"real-history commit missing from the hosted checkout: {revision}")
-            self.skipTest(f"real-history commit unavailable in this checkout: {revision}")
+        # Both verifier modes read every blob, and the ancestry between these
+        # commits. Merely finding the commits is insufficient in a partial clone.
+        # Hosted CI explicitly fetches this history; absence there remains FAIL.
+        require_local_history(
+            ROOT, (self.BASE, self.CANDIDATE), label="real-history provenance parity",
+            ranges=(f"{self.BASE}..{self.CANDIDATE}",),
+        )
 
     def test_hosted_ci_fails_instead_of_skipping_without_the_history(self) -> None:
         probe = RealHistoryParityTests("test_real_history_modes_agree_on_recordless_changed_test_fatal")

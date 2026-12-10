@@ -417,9 +417,11 @@ def _user_data_root(value: Path | None, what: str = "Package outputs") -> Path:
 
 
 def _require_child(root: Path, child: Path, label: str) -> Path:
+    # The child resolves to its long spelling; resolve the root the same way, or a root given as a
+    # short (8.3) or linked path is never a parent of the child it holds.
     resolved = child.resolve(strict=False)
     try:
-        resolved.relative_to(root)
+        resolved.relative_to(root.resolve(strict=False))
     except ValueError as exc:
         raise PackageBuildError(f"{label} escaped the per-user data directory.") from exc
     return resolved
@@ -4518,6 +4520,15 @@ def _package_validate(st):
         raise PackageBuildError(f"Generated package metadata is unreadable before cleanup: {exc}") from exc
     if not isinstance(package_json, dict):
         raise PackageBuildError("Generated package metadata is not an object.")
+    if entry.get("is_experimental"):
+        # The device may still hold the native import's zero-layout profile.
+        # Carry the exact manifest the planner hashed, including its load binding,
+        # so the shared launcher can use the build's validated title snapshot.
+        launch_manifest = build_dir / "title-manifest.json"
+        shutil.copyfile(st.manifest_cache_path, launch_manifest)
+        if package_cache.sha256_file(launch_manifest) != \
+                package_json.get("inputs", {}).get("manifest", {}).get("sha256"):
+            raise PackageBuildError("Packaged title manifest differs from the build input.")
     if package_json.get("schema_version") == 3:
         # Schema 3 is the runtime-only package. Any other schema (an older planner's
         # schema 2 output) keeps its build outputs and the generated objects it
