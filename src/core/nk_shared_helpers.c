@@ -250,8 +250,8 @@ bool nk_shared_path_is_device(const char *path) {
         start[1] == ':') {
         start += 2;
     }
-    /* Every component is checked, not only the last (#3631): "C:\games\NUL\disc.iso" is
-       refused as well as "C:\games\NUL". Win32 opens a device only for a reserved last
+    /* Every component is checked, not only the last (#3631): "C:\path\NUL\disc.iso" is
+       refused as well as "C:\path\NUL". Win32 opens a device only for a reserved last
        component, but a folder of that name cannot be made through Win32 paths, so a path
        through one is refused by name rather than sent to an open. What is walked: after a
        drive letter and ':' (also after \\?\), and every component of a UNC or \\?\UNC\ path,
