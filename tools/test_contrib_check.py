@@ -17,6 +17,7 @@ from collections.abc import Iterator, Mapping
 import contextlib
 import dataclasses
 from contextlib import contextmanager, redirect_stdout
+import copy
 import io
 import json
 import math
@@ -488,6 +489,96 @@ def _derive_source_test_pairs(root: Path) -> dict[str, set[str]]:
     return pairs
 
 
+_RESPELLINGS = ("alias", "loop", "parameter", "unpack", "walrus", "attribute")
+
+
+def _respell_glob_owner(source: str, how: str) -> str:
+    """*source* with the owner of each glob statement bound one step earlier: ``how`` is ``alias`` (``_o = owner``),
+    ``loop`` (``for _o in [owner]``), ``parameter`` (a function the owner is passed to), ``unpack``
+    (``_o, _p = owner, owner``), ``walrus`` (``if (_o := owner)``) or ``attribute`` (a class attribute)."""
+    compound = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
+                ast.AsyncFunctionDef, ast.ClassDef, ast.Match)
+    counter = [0]
+
+    class Replace(ast.NodeTransformer):
+        def __init__(self, name: ast.expr) -> None:
+            self.name = name
+            self.owner: ast.expr | None = None
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if self.owner is None and isinstance(node.func, ast.Attribute) and node.func.attr in {"glob", "rglob"}:
+                self.owner = node.func.value
+                node.func.value = self.name
+                return node
+            return self.generic_visit(node)
+
+    def globs(node: ast.AST) -> bool:
+        return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in {"glob", "rglob"}
+                   for n in ast.walk(node))
+
+    def rewrite(body: list[ast.stmt]) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        for stmt in body:
+            if isinstance(stmt, compound):
+                for field in ("body", "orelse", "finalbody"):
+                    if isinstance(getattr(stmt, field, None), list):
+                        setattr(stmt, field, rewrite(getattr(stmt, field)))
+                if isinstance(stmt, ast.Try):
+                    for handler in stmt.handlers:
+                        handler.body = rewrite(handler.body)
+                if isinstance(stmt, ast.Match):
+                    for case in stmt.cases:
+                        case.body = rewrite(case.body)
+                out.append(stmt)
+                continue
+            if not globs(stmt):
+                out.append(stmt)
+                continue
+            counter[0] += 1
+            n = counter[0]
+            name = f"_o{n}"
+            replacer = Replace(ast.Name(id=name, ctx=ast.Load()))
+            changed = replacer.visit(copy.deepcopy(stmt))
+            owner = replacer.owner
+            assert owner is not None
+            store = ast.Name(id=name, ctx=ast.Store())
+            if how == "alias":
+                out += [ast.Assign(targets=[store], value=owner, lineno=0), changed]
+            elif how == "loop":
+                out.append(ast.For(target=store, iter=ast.List(elts=[owner], ctx=ast.Load()), body=[changed],
+                                   orelse=[], lineno=0))
+            elif how == "parameter":
+                arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=name)], kwonlyargs=[], kw_defaults=[],
+                                          defaults=[])
+                out += [ast.FunctionDef(name=f"_f{n}", args=arguments, body=[changed], decorator_list=[],
+                                        returns=None, type_params=[], lineno=0),
+                        ast.Expr(value=ast.Call(func=ast.Name(id=f"_f{n}", ctx=ast.Load()), args=[owner],
+                                                keywords=[]))]
+            elif how == "unpack":
+                other = ast.Name(id=f"_p{n}", ctx=ast.Store())
+                out += [ast.Assign(targets=[ast.Tuple(elts=[store, other], ctx=ast.Store())],
+                                   value=ast.Tuple(elts=[owner, copy.deepcopy(owner)], ctx=ast.Load()), lineno=0),
+                        changed]
+            elif how == "walrus":
+                out.append(ast.If(test=ast.NamedExpr(target=store, value=owner), body=[changed], orelse=[]))
+            elif how == "attribute":
+                holder = f"_H{n}"
+                out.append(ast.ClassDef(name=holder, bases=[], keywords=[], decorator_list=[], type_params=[],
+                                        body=[ast.Assign(targets=[ast.Name(id=f"v{n}", ctx=ast.Store())],
+                                                         value=owner, lineno=0)]))
+                changed = Replace(ast.Attribute(value=ast.Name(id=holder, ctx=ast.Load()), attr=f"v{n}",
+                                                ctx=ast.Load())).visit(copy.deepcopy(stmt))
+                out.append(changed)
+            else:
+                raise ValueError(how)
+        return out
+
+    tree = ast.parse(source)
+    tree.body = rewrite(tree.body)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree) + "\n"
+
+
 class TestSourceFileTestSelection(unittest.TestCase):
     """Changing a ``tests/native/`` or ``src/`` file must select the Python tests that exercise it."""
 
@@ -756,6 +847,1397 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 "tools.test_by_name": frozenset({hle}),
                 "tools.test_by_import": frozenset({selftests}),
             })
+
+    def test_tree_readers_in_each_loop_alias_and_method_shape_are_found(self) -> None:
+        """Shapes the drift guard missed (#3934): a loop over a module constant (annotated too), ``enumerate`` (with
+        a positional ``start`` too), a
+        comprehension over a written tuple, an alias of a folder, an alias of its ``glob`` method, and
+        ``glob`` passed to ``map`` without a call.  Each module lists the folders it reads, and the guard
+        reports each one that no TREE_READER_TESTS key selects."""
+        header = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            RT = ROOT / "src" / "rt"
+            CORE = ROOT / "src" / "core"
+            """
+        shapes = {
+            "test_loop_constant": """\
+                FOLDERS = (RT, CORE)
+
+                def files():
+                    for directory in FOLDERS:
+                        yield from directory.glob("*.c")
+                """,
+            "test_enumerate": """\
+                def files():
+                    for index, directory in enumerate((RT, CORE)):
+                        yield from directory.glob("*.c")
+                """,
+            "test_enumerate_start": """\
+                def files():
+                    for index, directory in enumerate((RT, CORE), 1):
+                        yield from directory.glob("*.c")
+                """,
+            "test_annotated_constant": """\
+                FOLDERS: tuple[Path, ...] = (RT, CORE)
+
+                def files():
+                    for directory in FOLDERS:
+                        yield from directory.glob("*.c")
+                """,
+            "test_comprehension": """\
+                FILES = [path for directory in (RT, CORE) for path in directory.glob("*.c")]
+                """,
+            "test_alias_folder": """\
+                folder = RT
+                FILES = sorted(folder.glob("*.c"))
+                """,
+            "test_alias_method": """\
+                listing = RT.glob
+                FILES = sorted(listing("*.c"))
+                """,
+            "test_map": """\
+                FILES = list(map(RT.glob, ["*.c"]))
+                """,
+        }
+        expected = {
+            "tools.test_loop_constant": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_enumerate": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_enumerate_start": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_annotated_constant": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_comprehension": {("src/rt", "*.c", False), ("src/core", "*.c", False)},
+            "tools.test_alias_folder": {("src/rt", "*.c", False)},
+            # A method named without its pattern lists any name, so the scan's pattern is ``*``.
+            "tools.test_alias_method": {("src/rt", "*", False)},
+            "tools.test_map": {("src/rt", "*", False)},
+        }
+        modules = {f"{name}.py": dedent(header) + dedent(text) for name, text in shapes.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "src/core"), modules)
+            found = contrib_check.tree_reading_modules(root, {})
+            for module, scans in expected.items():
+                with self.subTest(module=module):
+                    self.assertEqual(found.get(module), frozenset(scans))
+            # Unlisted, the guard reports every reader; a key that selects each folder clears them all.
+            problems = contrib_check.tree_reader_drift(root, {}, {}, {})
+            for module in expected:
+                self.assertTrue(any(problem.startswith(module + " reads") for problem in problems), module)
+            self.assertEqual(contrib_check.tree_reader_drift(root, {"src/": tuple(expected)}, {}, {}), [])
+
+    #: Every shape the tree-reader guard is held to: ``followed`` reads each folder of ``BOTH`` below,
+    #: ``reported`` is one the guard cannot follow, so ``tree_reader_unfollowed`` names it, and ``ignored`` is not a
+    #: checkout read (a temporary folder, the docs).  The first line of each is a function or statement that
+    #: globs; ``BOTH`` is ``(RT, CORE)``.
+    _SHAPES_HEADER = """\
+        from pathlib import Path
+        ROOT = Path(__file__).resolve().parent.parent
+        RT = ROOT / "src" / "rt"
+        CORE = ROOT / "src" / "core"
+        BOTH = (RT, CORE)
+        """
+    _FOLLOWED = {
+        # enumerate: no start, a positional start, a keyword start, the iterable as a keyword
+        "enumerate": "for i, d in enumerate(BOTH):\n    list(d.glob('*.c'))",
+        "enumerate_pos_start": "for i, d in enumerate((RT, CORE), 1):\n    list(d.glob('*.c'))",
+        "enumerate_kw_start": "for i, d in enumerate((RT, CORE), start=1):\n    list(d.glob('*.c'))",
+        "enumerate_kw_iterable": "for i, d in enumerate(iterable=BOTH, start=2):\n    list(d.glob('*.c'))",
+        # zip, reversed, sorted, list, tuple, set, filter, chain, and wrappers of wrappers
+        "zip_first": "for d, pat in zip(BOTH, ('*.c', '*.h')):\n    list(d.glob(pat))",
+        "zip_second": "for pat, d in zip(('*.c', '*.h'), BOTH):\n    list(d.glob(pat))",
+        "zip_with_parameter": "def f(patterns):\n    for d, pat in zip(BOTH, patterns):\n        list(d.glob(pat))",
+        "zip_strict_keyword": "for d, n in zip(BOTH, (1, 2), strict=True):\n    list(d.glob('*.c'))",
+        "reversed": "for d in reversed(BOTH):\n    list(d.glob('*.c'))",
+        "sorted_keywords": "for d in sorted(BOTH, key=str, reverse=True):\n    list(d.glob('*.c'))",
+        "list_tuple_set": "for d in list(tuple(set(BOTH))):\n    list(d.glob('*.c'))",
+        "filter": "for d in filter(None, BOTH):\n    list(d.glob('*.c'))",
+        "chain": "from itertools import chain\nfor d in chain((RT,), (CORE,)):\n    list(d.glob('*.c'))",
+        "chain_attribute": "import itertools\nfor d in itertools.chain(BOTH):\n    list(d.glob('*.c'))",
+        "nested_wrappers": "for i, d in enumerate(reversed(sorted(BOTH))):\n    list(d.glob('*.c'))",
+        "slice": "for d in BOTH[::-1]:\n    list(d.glob('*.c'))",
+        "concatenation": "for d in (RT,) + (CORE,):\n    list(d.glob('*.c'))",
+        "repetition": "for d in BOTH * 2:\n    list(d.glob('*.c'))",
+        "star_in_literal": "for d in (*BOTH,):\n    list(d.glob('*.c'))",
+        "conditional_sequence": "for d in (BOTH if ROOT else (RT, CORE)):\n    list(d.glob('*.c'))",
+        "comprehension_iterable": "for d in [x for x in BOTH]:\n    list(d.glob('*.c'))",
+        "pairs": "for name, d in (('rt', RT), ('core', CORE)):\n    list(d.glob('*.c'))",
+        "dict_keys": "D = {RT: 1, CORE: 2}\nfor d in D:\n    list(d.glob('*.c'))",
+        "dict_values": "D = {'a': RT, 'b': CORE}\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "dict_items": "D = {'a': RT, 'b': CORE}\nfor k, d in D.items():\n    list(d.glob('*.c'))",
+        "set_comprehension": "X = {n for d in BOTH for n in d.glob('*.c')}",
+        "dict_comprehension": "X = {d: list(d.glob('*.c')) for d in BOTH}",
+        "generator": "X = sum(1 for d in BOTH for _ in d.glob('*.c'))",
+        # module constants: plain, annotated, augmented, unpacked, walrus, class attribute
+        "constant_annotated": "F: tuple[Path, ...] = (RT, CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_annotated_list": "F: list[Path] = [RT, CORE]\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_augmented": "F = (RT,)\nF += (CORE,)\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_augmented_list": "F = [RT]\nF += [CORE]\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_unpacked": "A, B = RT, CORE\nfor d in (A, B):\n    list(d.glob('*.c'))",
+        "constant_unpacked_sequence": "A, B = (RT, CORE)\nF = (A, B)\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_chained": "F = G = (RT, CORE)\nfor d in G:\n    list(d.glob('*.c'))",
+        "constant_of_constants": "F = (RT,)\nG = (*F, CORE)\nfor d in G:\n    list(d.glob('*.c'))",
+        "constant_walrus": "for d in (F := (RT, CORE)):\n    list(d.glob('*.c'))",
+        "constant_walrus_reused": "for d in (F := (RT, CORE)):\n    pass\nfor d in F:\n    list(d.glob('*.c'))",
+        "constant_class_attribute": ("class T:\n    F = (RT, CORE)\n    def f(self):\n"
+                                     "        for d in self.F:\n            list(d.glob('*.c'))"),
+        "constant_instance_attribute": ("class T:\n    def __init__(self):\n        self.F = (RT, CORE)\n"
+                                         "    def f(self):\n        for d in self.F:\n            list(d.glob('*.c'))"),
+        "constant_in_function": "def f():\n    F = (RT, CORE)\n    for d in F:\n        list(d.glob('*.c'))",
+        # aliases: assignment, annotated, chained, unpacked, walrus, method, root, imported
+        "alias": "d = RT\ne = CORE\nlist(d.glob('*.c'))\nlist(e.glob('*.c'))",
+        "alias_chain": "a = RT\nb = a\nc = b\nlist(c.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_annotated": "d: Path = RT\nlist(d.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_multiple_targets": "a = b = RT\nlist(b.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_unpacked": "a, b = RT, CORE\nlist(a.glob('*.c'))\nlist(b.glob('*.c'))",
+        "alias_walrus": "list((d := RT).glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_method": "g = RT.glob\nlist(g('*.c'))\nlist(CORE.glob('*.c'))",
+        "alias_resolve": "list(RT.resolve().glob('*.c'))\nlist(CORE.absolute().glob('*.c'))",
+        "alias_conditional_owner": "list((RT if ROOT else CORE).glob('*.c'))",
+        "alias_str_path": "list(Path(str(RT)).glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "root_annotated": ("R: Path = Path(__file__).resolve().parent.parent\nX = R / 'src' / 'rt'\n"
+                           "list(X.glob('*.c'))\nlist(CORE.glob('*.c'))"),
+        "root_unpacked": ("R, _ = Path(__file__).resolve().parent.parent, 0\nX = R / 'src' / 'rt'\n"
+                          "list(X.glob('*.c'))\nlist(CORE.glob('*.c'))"),
+        "import_name": "from tools.paths import RT as R\nlist(R.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "import_module": "import tools.paths\nlist(tools.paths.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "import_module_alias": "import paths as p\nlist(p.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "import_from_package": "from tools import paths\nlist(paths.RT.glob('*.c'))\nlist(CORE.glob('*.c'))",
+        "unbound_method": "list(Path.glob(RT, '*.c'))\nlist(Path.rglob(CORE, '*.c'))",
+        "getattr_method": "list(getattr(RT, 'glob')('*.c'))\nlist(getattr(CORE, 'rglob')('*.c'))",
+        # a container filled in place after it is bound
+        "fill_append": "F = []\nF.append(RT)\nF.append(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_extend": "F = [RT]\nF.extend([CORE])\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_extend_constant": "F = [RT]\nG = (CORE,)\nF.extend(G)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_insert": "F = [RT]\nF.insert(0, CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_add": "F = set()\nF.add(RT)\nF.add(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_slice": "F = []\nF[:] = [RT, CORE]\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_item": "D = {}\nD['rt'] = RT\nD['core'] = CORE\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_item_list": "F = [None, None]\nF[0] = RT\nF[1] = CORE\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_setdefault": "D = {}\nD.setdefault('rt', RT)\nD.setdefault('core', CORE)\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_update": "D = {}\nD.update({'rt': RT})\nD.update(core=CORE)\nfor k, d in D.items():\n    list(d.glob('*.c'))",
+        "fill_unbound": "F = []\nlist.append(F, RT)\nlist.extend(F, [CORE])\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_attribute": ("class T:\n    def __init__(self):\n        self.F = []\n        self.F.append(RT)\n"
+                           "        self.F.append(CORE)\n    def run(self):\n        for d in self.F:\n"
+                           "            list(d.glob('*.c'))"),
+        "fill_in_function": "F = []\ndef add():\n    F.append(RT)\n    F.append(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_through_alias": "F = []\nG = F\nG.append(RT)\nG.append(CORE)\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_through_parameter": "def fill(out):\n    out.append(RT)\n    out.append(CORE)\nF = []\nfill(F)\nfor d in F:\n    list(d.glob('*.c'))",
+        "import_alias_then_loop": "from paths import RT as R\nfor d in (R, CORE):\n    list(d.glob('*.c'))",
+        # operators and calls that build a container, a comprehension, an unpacking, a rebinding (#3934)
+        "u_set_or_lit": ("S = {RT} | {CORE}\n"
+                          "for d in S:\n"
+                          "    list(d.glob('*.c'))"),
+        "u_set_or_names": ("A = {RT}\n"
+                            "B = {CORE}\n"
+                            "S = A | B\n"
+                            "for d in S:\n"
+                            "    list(d.glob('*.c'))"),
+        "u_set_xor": ("S = {RT} ^ {CORE}\n"
+                       "for d in S:\n"
+                       "    list(d.glob('*.c'))"),
+        "u_set_inter_upd": ("S = {RT, CORE}\n"
+                             "S.intersection_update({CORE})\n"
+                             "for d in S:\n"
+                             "    list(d.glob('*.c'))"),
+        "u_set_diff_upd": ("S = {RT, CORE}\n"
+                            "S.difference_update({RT})\n"
+                            "for d in S:\n"
+                            "    list(d.glob('*.c'))"),
+        "u_set_symdiff_upd": ("S = {RT}\n"
+                               "S.symmetric_difference_update({CORE})\n"
+                               "for d in S:\n"
+                               "    list(d.glob('*.c'))"),
+        "d_or_lit": ("D = {'a': RT} | {'b': CORE}\n"
+                      "for d in D.values():\n"
+                      "    list(d.glob('*.c'))"),
+        "d_or_names": ("A = {'a': RT}\n"
+                        "B = {'b': CORE}\n"
+                        "D = A | B\n"
+                        "for d in D.values():\n"
+                        "    list(d.glob('*.c'))"),
+        "d_or_right_self": ("D = {'a': RT}\n"
+                             "D = {'b': CORE} | D\n"
+                             "for d in D.values():\n"
+                             "    list(d.glob('*.c'))"),
+        "d_or_items": ("A = {'a': RT}\n"
+                        "B = {'b': CORE}\n"
+                        "D = A | B\n"
+                        "for k, d in D.items():\n"
+                        "    list(d.glob('*.c'))"),
+        "d_or_keys_names": ("A = {RT: 1}\n"
+                             "B = {CORE: 2}\n"
+                             "D = A | B\n"
+                             "for d in D:\n"
+                             "    list(d.glob('*.c'))"),
+        "d_star": ("A = {'a': RT}\n"
+                    "D = {**A, 'b': CORE}\n"
+                    "for d in D.values():\n"
+                    "    list(d.glob('*.c'))"),
+        "d_star_only": ("A = {'a': RT}\n"
+                         "B = {'b': CORE}\n"
+                         "D = {**A, **B}\n"
+                         "for d in D.values():\n"
+                         "    list(d.glob('*.c'))"),
+        "d_call_kw": ("D = dict(a=RT, b=CORE)\n"
+                       "for d in D.values():\n"
+                       "    list(d.glob('*.c'))"),
+        "d_call_base_kw": ("A = {'a': RT}\n"
+                            "D = dict(A, b=CORE)\n"
+                            "for d in D.values():\n"
+                            "    list(d.glob('*.c'))"),
+        "d_call_copy": ("A = {'a': RT, 'b': CORE}\n"
+                         "D = dict(A)\n"
+                         "for d in D.values():\n"
+                         "    list(d.glob('*.c'))"),
+        "d_copy": ("A = {'a': RT, 'b': CORE}\n"
+                    "D = A.copy()\n"
+                    "for d in D.values():\n"
+                    "    list(d.glob('*.c'))"),
+        "d_update_union": ("D = {'a': RT}\n"
+                            "D.update({'b': CORE})\n"
+                            "for d in D.values():\n"
+                            "    list(d.glob('*.c'))"),
+        "l_comp_plain": ("L = [d for d in (RT, CORE)]\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_comp_if": ("L = [d for d in (RT, CORE) if d]\n"
+                       "for d in L:\n"
+                       "    list(d.glob('*.c'))"),
+        "l_set_comp": ("L = {d for d in (RT, CORE)}\n"
+                        "for d in L:\n"
+                        "    list(d.glob('*.c'))"),
+        "l_gen": ("L = (d for d in (RT, CORE))\n"
+                   "for d in L:\n"
+                   "    list(d.glob('*.c'))"),
+        "l_list_call": ("L = list((RT, CORE))\n"
+                         "for d in L:\n"
+                         "    list(d.glob('*.c'))"),
+        "l_tuple_call": ("L = tuple([RT, CORE])\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_set_call": ("L = set((RT, CORE))\n"
+                        "for d in L:\n"
+                        "    list(d.glob('*.c'))"),
+        "l_frozenset": ("L = frozenset((RT, CORE))\n"
+                         "for d in L:\n"
+                         "    list(d.glob('*.c'))"),
+        "l_sorted_key": ("L = sorted((RT, CORE), key=str)\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_filter": ("L = list(filter(None, (RT, CORE)))\n"
+                      "for d in L:\n"
+                      "    list(d.glob('*.c'))"),
+        "l_star": ("L = [*(RT,), CORE]\n"
+                    "for d in L:\n"
+                    "    list(d.glob('*.c'))"),
+        "l_star_names": ("A = [RT]\n"
+                          "B = [CORE]\n"
+                          "L = [*A, *B]\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_plus": ("L = [RT] + [CORE]\n"
+                    "for d in L:\n"
+                    "    list(d.glob('*.c'))"),
+        "l_plus_names": ("A = [RT]\n"
+                          "B = [CORE]\n"
+                          "L = A + B\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_times": ("L = [RT, CORE] * 2\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_rtimes": ("L = 2 * [RT, CORE]\n"
+                      "for d in L:\n"
+                      "    list(d.glob('*.c'))"),
+        "l_iadd": ("L = [RT]\n"
+                    "L += [CORE]\n"
+                    "for d in L:\n"
+                    "    list(d.glob('*.c'))"),
+        "l_ifexp": ("import sys\n"
+                     "L = [RT] if sys.argv else [CORE]\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_walrus": ("(L := [RT, CORE])\n"
+                      "for d in L:\n"
+                      "    list(d.glob('*.c'))"),
+        "l_unpack_plain": ("a, b = RT, CORE\n"
+                            "for d in (a, b):\n"
+                            "    list(d.glob('*.c'))"),
+        "l_unpack_names": ("a, b = (RT, CORE)\n"
+                            "for d in [a, b]:\n"
+                            "    list(d.glob('*.c'))"),
+        "l_slice": ("L = (RT, CORE)[:1] + (CORE,)\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_reverse_call": ("L = [RT, CORE]\n"
+                            "L.reverse()\n"
+                            "for d in L:\n"
+                            "    list(d.glob('*.c'))"),
+        "l_pop": ("L = [RT, CORE]\n"
+                   "L.pop()\n"
+                   "for d in L:\n"
+                   "    list(d.glob('*.c'))"),
+        "l_extend_union": ("L = [RT]\n"
+                            "L.extend([CORE] + [])\n"
+                            "for d in L:\n"
+                            "    list(d.glob('*.c'))"),
+        "l_insert": ("L = [RT]\n"
+                      "L.insert(0, CORE)\n"
+                      "for d in L:\n"
+                      "    list(d.glob('*.c'))"),
+        "l_slice_assign": ("L = [RT]\n"
+                            "L[1:] = [CORE]\n"
+                            "for d in L:\n"
+                            "    list(d.glob('*.c'))"),
+        "l_item_assign": ("L = [RT, RT]\n"
+                           "L[1] = CORE\n"
+                           "for d in L:\n"
+                           "    list(d.glob('*.c'))"),
+        "l_del": ("L = [RT, CORE, CORE]\n"
+                   "del L[0]\n"
+                   "for d in L:\n"
+                   "    list(d.glob('*.c'))"),
+        "l_extend_name": ("A = [CORE]\n"
+                           "L = [RT]\n"
+                           "L.extend(A)\n"
+                           "for d in L:\n"
+                           "    list(d.glob('*.c'))"),
+        "l_iadd_name": ("A = [CORE]\n"
+                         "L = [RT]\n"
+                         "L += A\n"
+                         "for d in L:\n"
+                         "    list(d.glob('*.c'))"),
+        "l_iadd_tuple": ("L = (RT,)\n"
+                          "L += (CORE,)\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "d_update_kw": ("D = {'a': RT}\n"
+                         "D.update(b=CORE)\n"
+                         "for d in D.values():\n"
+                         "    list(d.glob('*.c'))"),
+        "d_setitem_attr": ("class C:\n"
+                            "    D = {'a': RT}\n"
+                            "C.D['b'] = CORE\n"
+                            "for d in C.D.values():\n"
+                            "    list(d.glob('*.c'))"),
+        "d_items_unpack": ("D = {'a': RT, 'b': CORE}\n"
+                            "for k, d in sorted(D.items()):\n"
+                            "    list(d.glob('*.c'))"),
+        "d_view_wrap": ("D = {'a': RT, 'b': CORE}\n"
+                         "for d in list(D.values()):\n"
+                         "    list(d.glob('*.c'))"),
+        "l_nested_tuple": ("T = ((RT, 1), (CORE, 2))\n"
+                            "for d, n in T:\n"
+                            "    list(d.glob('*.c'))"),
+        "l_classattr_tuple": ("class C:\n"
+                               "    DIRS = (RT, CORE)\n"
+                               "    def run(self):\n"
+                               "        for d in self.DIRS:\n"
+                               "            list(d.glob('*.c'))"),
+        "l_classattr_cls": ("class C:\n"
+                             "    DIRS = (RT, CORE)\n"
+                             "    @classmethod\n"
+                             "    def run(cls):\n"
+                             "        for d in cls.DIRS:\n"
+                             "            list(d.glob('*.c'))"),
+        "l_slots_init": ("class C:\n"
+                          "    def __init__(self):\n"
+                          "        self.dirs = [RT, CORE]\n"
+                          "    def run(self):\n"
+                          "        for d in self.dirs:\n"
+                          "            list(d.glob('*.c'))"),
+        "l_ann_assign": ("L: list[Path] = [RT, CORE]\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_ann_noval_then": ("L: list[Path]\n"
+                              "L = [RT, CORE]\n"
+                              "for d in L:\n"
+                              "    list(d.glob('*.c'))"),
+        "l_global_stmt": ("L = [RT]\n"
+                           "def f():\n"
+                           "    global L\n"
+                           "    L = [RT, CORE]\n"
+                           "f()\n"
+                           "for d in L:\n"
+                           "    list(d.glob('*.c'))"),
+        "l_match": ("x = 1\n"
+                     "match x:\n"
+                     "    case 1:\n"
+                     "        L = [RT, CORE]\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_except_as": ("L = [RT]\n"
+                         "for d in (*L, CORE):\n"
+                         "    list(d.glob('*.c'))"),
+        "l_comp_in_call": "print([list(d.glob('*.c')) for d in (RT, CORE)])",
+        "l_comp_nested_glob": "x = [[p for p in d.glob('*.c')] for d in (RT, CORE)]",
+        "l_genexp_arg": "n = sum(len(list(d.glob('*.c'))) for d in (RT, CORE))",
+        "l_zip_strict": ("for d, n in zip((RT, CORE), 'ab', strict=True):\n"
+                          "    list(d.glob('*.c'))"),
+        "l_enumerate_start_kw": ("for i, d in enumerate((RT, CORE), start=2):\n"
+                                  "    list(d.glob('*.c'))"),
+        "l_reversed_sorted": ("for d in reversed(sorted((RT, CORE))):\n"
+                               "    list(d.glob('*.c'))"),
+        "l_set_literal_loop": ("for d in {RT, CORE}:\n"
+                                "    list(d.glob('*.c'))"),
+        "l_dict_literal_loop": ("for d in {RT: 1, CORE: 2}:\n"
+                                 "    list(d.glob('*.c'))"),
+        "l_tuple_unpack_loop": ("for (d,) in ((RT,), (CORE,)):\n"
+                                 "    list(d.glob('*.c'))"),
+        "l_async": ("async def f():\n"
+                     "    for d in (RT, CORE):\n"
+                     "        list(d.glob('*.c'))"),
+    }
+    _REPORTED = {
+        # a function or a conditional the guard does not follow
+        "function_result": "def folders():\n    return BOTH\nfor d in folders():\n    list(d.glob('*.c'))",
+        "generator_function": "def folders():\n    yield RT\n    yield CORE\nfor d in folders():\n    list(d.glob('*.c'))",
+        "conditional_alias": "d = RT if ROOT else CORE\nlist(d.glob('*.c'))",
+        "parent_of_folder": "list(RT.parent.glob('*.c'))",
+        "parameter": "def scan(d):\n    return list(d.glob('*.c'))\nscan(RT)",
+        "parameter_keyword": "def scan(*, d):\n    return list(d.glob('*.c'))\nscan(d=CORE)",
+        "parameter_default": "def scan(d=RT):\n    return list(d.glob('*.c'))",
+        "method_parameter": ("class T:\n    def scan(self, d):\n        return list(d.glob('*.c'))\n"
+                             "    def run(self):\n        self.scan(RT)"),
+        "path_part_from_loop": "for n in ('rt', 'core'):\n    list((ROOT / 'src' / n).glob('*.c'))",
+        "path_part_from_call": "list(ROOT.joinpath('src', ROOT.name).glob('*.c'))",
+        "path_part_under_folder": "def f(n):\n    return list((RT / n).glob('*.c'))",
+        # a sequence the guard cannot follow
+        "map_over_folders": "for d in map(Path, BOTH):\n    list(d.glob('*.c'))",
+        "comprehension_of_paths": "for d in [x / 'sub' for x in BOTH]:\n    list(d.glob('*.c'))",
+        "constant_computed_part": ("def more():\n    return []\nF = (RT,)\nF += more()\n"
+                                   "for d in F:\n    list(d.glob('*.c'))"),
+        "constant_partly_computed": "def more():\n    return []\nF = (RT, *more())\nfor d in F:\n    list(d.glob('*.c'))",
+        "unpacked_call": "def pair(x):\n    return x, x\na, b = pair(RT)\nlist(a.glob('*.c'))",
+        "starred_target": "for first, *rest in (BOTH,):\n    list(first.glob('*.c'))",
+        "subscript_of_constant": "list(BOTH[0].parent.glob('*.c'))",
+        "zip_computed": "def f(more):\n    for d, e in zip(BOTH, more):\n        list(e.glob('*.c'))",
+        "enumerate_of_call": "def g(x):\n    return x\nfor i, d in enumerate(g(BOTH)):\n    list(d.glob('*.c'))",
+        "walrus_of_call": "def g(x):\n    return x\nfor d in (F := g(BOTH)):\n    list(d.glob('*.c'))",
+        "nested_loop_over_loop_variable": ("for a in BOTH:\n    for b in (a, a / 'sub'):\n"
+                                           "        list(b.glob('*.c'))"),
+        "attribute_of_instance": ("class T:\n    def __init__(self, x):\n        self.d = pick(RT)\n"
+                                  "    def f(self):\n        return list(self.d.glob('*.c'))"),
+        # a function that runs on a folder another call hands it
+        "lambda_callback": "list(map(lambda d: list(d.glob('*.c')), BOTH))",
+        "function_callback": "def visit(d):\n    return list(d.glob('*.c'))\nlist(map(visit, BOTH))",
+        "partial": "from functools import partial\ndef scan(d, p):\n    return list(d.glob(p))\npartial(scan, RT)",
+        "constructor": ("class S:\n    def __init__(self, folder):\n        self.folder = folder\n"
+                        "    def run(self):\n        return list(self.folder.glob('*.c'))\nS(RT).run()"),
+        # a container filled in place with something the guard cannot read
+        "fill_extend_computed": "def more():\n    return []\nF = [RT]\nF.extend(more())\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_update_computed": "def more():\n    return {}\nD = {'a': RT}\nD.update(more())\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_append_computed": "def pick(x):\n    return x\nF = []\nF.append(pick(RT))\nfor d in F:\n    list(d.glob('*.c'))",
+        "fill_item_computed": "def pick(x):\n    return x\nD = {}\nD['k'] = pick(RT)\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "fill_empty_then_derived": "F = []\nF.append(RT.parent)\nfor d in F:\n    list(d.glob('*.c'))",
+        # a fill whose value is a parameter, a mapping grown by an operator
+        "fill_value_from_parameter": ("F = [RT]\ndef add(x):\n    F.append(x)\nadd(CORE)\n"
+                                      "for d in F:\n    list(d.glob('*.c'))"),
+        "fill_value_from_method": ("class T:\n    def __init__(self):\n        self.F = [RT]\n"
+                                   "    def add(self, x):\n        self.F.append(x)\n"
+                                   "    def run(self):\n        self.add(CORE)\n        for d in self.F:\n"
+                                   "            list(d.glob('*.c'))"),
+        "fill_item_from_parameter": ("D = {'a': RT}\ndef put(k, v):\n    D[k] = v\nput('b', CORE)\n"
+                                     "for d in D.values():\n    list(d.glob('*.c'))"),
+        "dict_union_assignment": "D = {'a': RT}\nD |= {'b': CORE}\nfor d in D.values():\n    list(d.glob('*.c'))",
+        "dict_union_keys": "D = {RT: 1}\nD |= {CORE: 2}\nfor d in D.keys():\n    list(d.glob('*.c'))",
+        "set_union_assignment": "S = {RT}\nS |= {CORE}\nfor d in S:\n    list(d.glob('*.c'))",
+        # a method called without its folder, or a folder changed after it is named
+        "unbound_method_mapped": "list(map(Path.glob, BOTH, ['*.c'] * 2))",
+        "method_caller": "from operator import methodcaller\nlist(methodcaller('glob', '*.c')(RT))",
+        "rebound_with_division": "d = RT\nd /= 'sub'\nlist(d.glob('*.c'))",
+        # a name another tools module holds a folder in that the guard cannot read
+        "import_unfollowed_name": "from tools.paths import SORTED\nfor d in SORTED:\n    list(d.glob('*.c'))",
+        "import_unfollowed_attribute": "import tools.paths\nfor d in tools.paths.SORTED:\n    list(d.glob('*.c'))",
+        # a loop that takes a parameter, an operator or a call the guard follows only in part, a path built from text
+        "u_set_sub": ("S = {RT, CORE} - {RT}\n"
+                       "for d in S:\n"
+                       "    list(d.glob('*.c'))"),
+        "u_set_and": ("S = {RT, CORE} & {CORE}\n"
+                       "for d in S:\n"
+                       "    list(d.glob('*.c'))"),
+        "u_set_or_right_self": ("S = {RT}\n"
+                                 "S = {CORE} | S\n"
+                                 "for d in S:\n"
+                                 "    list(d.glob('*.c'))"),
+        "u_set_xor_aug": ("S = {RT}\n"
+                           "S ^= {CORE}\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "u_set_and_aug": ("S = {RT, CORE}\n"
+                           "S &= {CORE}\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "u_set_sub_aug": ("S = {RT, CORE}\n"
+                           "S -= {RT}\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "u_set_union_m": ("S = {RT}.union({CORE})\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "u_set_union_names": ("A = {RT}\n"
+                               "B = {CORE}\n"
+                               "S = A.union(B)\n"
+                               "for d in S:\n"
+                               "    list(d.glob('*.c'))"),
+        "u_set_inter_m": ("S = {RT, CORE}.intersection({CORE})\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "u_set_diff_m": ("S = {RT, CORE}.difference({RT})\n"
+                          "for d in S:\n"
+                          "    list(d.glob('*.c'))"),
+        "u_set_symdiff_m": ("S = {RT}.symmetric_difference({CORE})\n"
+                             "for d in S:\n"
+                             "    list(d.glob('*.c'))"),
+        "u_set_copy": ("S = {RT, CORE}.copy()\n"
+                        "for d in S:\n"
+                        "    list(d.glob('*.c'))"),
+        "u_set_copy_name": ("A = {RT, CORE}\n"
+                             "S = A.copy()\n"
+                             "for d in S:\n"
+                             "    list(d.glob('*.c'))"),
+        "d_call_pairs": ("D = dict([('a', RT), ('b', CORE)])\n"
+                          "for d in D.values():\n"
+                          "    list(d.glob('*.c'))"),
+        "d_fromkeys": ("D = dict.fromkeys((RT, CORE))\n"
+                        "for d in D:\n"
+                        "    list(d.glob('*.c'))"),
+        "d_comp_keys": ("D = {d: 1 for d in (RT, CORE)}\n"
+                         "for d in D:\n"
+                         "    list(d.glob('*.c'))"),
+        "d_comp_values": ("D = {n: d for n, d in (('a', RT), ('b', CORE))}\n"
+                           "for d in D.values():\n"
+                           "    list(d.glob('*.c'))"),
+        "d_comp_derived": ("D = {n: RT / n for n in ('a', 'b')}\n"
+                            "for d in D.values():\n"
+                            "    list(d.glob('*.c'))"),
+        "d_mappingproxy": ("import types\n"
+                            "A = {'a': RT, 'b': CORE}\n"
+                            "D = types.MappingProxyType(A)\n"
+                            "for d in D.values():\n"
+                            "    list(d.glob('*.c'))"),
+        "d_dict_zip": ("D = dict(zip('ab', (RT, CORE)))\n"
+                        "for d in D.values():\n"
+                        "    list(d.glob('*.c'))"),
+        "d_subscript_get": ("D = {'a': RT, 'b': CORE}\n"
+                             "X = D['a']\n"
+                             "for d in (X,):\n"
+                             "    list(d.glob('*.c'))"),
+        "d_get": ("D = {'a': RT, 'b': CORE}\n"
+                   "X = D.get('a')\n"
+                   "for d in (X,):\n"
+                   "    list(d.glob('*.c'))"),
+        "l_comp_expr": ("L = [d / 'x' for d in (RT, CORE)]\n"
+                         "for d in L:\n"
+                         "    list(d.glob('*.c'))"),
+        "l_comp_two": ("G = ((RT,), (CORE,))\n"
+                        "L = [d for g in G for d in g]\n"
+                        "for d in L:\n"
+                        "    list(d.glob('*.c'))"),
+        "l_comp_nested_lit": ("L = [d for g in ((RT,), (CORE,)) for d in g]\n"
+                               "for d in L:\n"
+                               "    list(d.glob('*.c'))"),
+        "l_map": ("L = list(map(lambda d: d, (RT, CORE)))\n"
+                   "for d in L:\n"
+                   "    list(d.glob('*.c'))"),
+        "l_map_ident": ("L = map(Path, (RT, CORE))\n"
+                         "for d in L:\n"
+                         "    list(d.glob('*.c'))"),
+        "l_rplus": ("L = [RT]\n"
+                     "L = [CORE] + L\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_imul": ("L = [RT, CORE]\n"
+                    "L *= 2\n"
+                    "for d in L:\n"
+                    "    list(d.glob('*.c'))"),
+        "l_boolop": ("import sys\n"
+                      "L = [RT] or [CORE]\n"
+                      "for d in L:\n"
+                      "    list(d.glob('*.c'))"),
+        "l_unpack_star": ("a, *rest = (RT, CORE)\n"
+                           "for d in (a, *rest):\n"
+                           "    list(d.glob('*.c'))"),
+        "l_unpack_swap": ("a, b = RT, CORE\n"
+                           "a, b = b, a\n"
+                           "for d in (a, b):\n"
+                           "    list(d.glob('*.c'))"),
+        "l_index": ("L = (RT, CORE)\n"
+                     "X = L[1]\n"
+                     "for d in (X,):\n"
+                     "    list(d.glob('*.c'))"),
+        "l_index_loop": ("L = (RT, CORE)\n"
+                          "for d in (L[0], L[1]):\n"
+                          "    list(d.glob('*.c'))"),
+        "l_chain_from": ("import itertools\n"
+                          "L = itertools.chain.from_iterable([(RT,), (CORE,)])\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_chain_star": ("import itertools\n"
+                          "G = [(RT,), (CORE,)]\n"
+                          "L = itertools.chain(*G)\n"
+                          "for d in L:\n"
+                          "    list(d.glob('*.c'))"),
+        "l_islice": ("import itertools\n"
+                      "L = itertools.islice((RT, CORE), 2)\n"
+                      "for d in L:\n"
+                      "    list(d.glob('*.c'))"),
+        "l_cycle": ("import itertools\n"
+                     "L = itertools.cycle((RT, CORE))\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_product": ("import itertools\n"
+                       "L = itertools.product((RT, CORE), ('a',))\n"
+                       "for d in (p[0] for p in L):\n"
+                       "    list(d.glob('*.c'))"),
+        "l_sum": ("G = [[RT], [CORE]]\n"
+                   "L = sum(G, [])\n"
+                   "for d in L:\n"
+                   "    list(d.glob('*.c'))"),
+        "l_deque": ("import collections\n"
+                     "L = collections.deque((RT, CORE))\n"
+                     "for d in L:\n"
+                     "    list(d.glob('*.c'))"),
+        "l_next": ("X = next(iter((RT, CORE)))\n"
+                    "for d in (X,):\n"
+                    "    list(d.glob('*.c'))"),
+        "l_max": ("X = max(RT, CORE)\n"
+                   "for d in (X,):\n"
+                   "    list(d.glob('*.c'))"),
+        "l_lambda": ("f = lambda: RT\n"
+                      "X = f()\n"
+                      "for d in (X,):\n"
+                      "    list(d.glob('*.c'))"),
+        "l_loop_var_after": ("for d in (RT, CORE):\n"
+                              "    pass\n"
+                              "for d in (d,):\n"
+                              "    list(d.glob('*.c'))"),
+        "l_functools_reduce": ("import functools\n"
+                                "L = functools.reduce(lambda a, b: a + b, [[RT], [CORE]])\n"
+                                "for d in L:\n"
+                                "    list(d.glob('*.c'))"),
+        "p_fstring": ("n = 'rt'\n"
+                       "X = Path(f'src/{n}')\n"
+                       "for d in (X,):\n"
+                       "    list(d.glob('*.c'))"),
+        "p_fstring_root": ("n = 'rt'\n"
+                            "X = Path(f'{ROOT}/src/{n}')\n"
+                            "for d in (X,):\n"
+                            "    list(d.glob('*.c'))"),
+        "p_osjoin_computed": ("import os\n"
+                               "n = 'rt'\n"
+                               "X = Path(os.path.join(ROOT, 'src', n))\n"
+                               "for d in (X,):\n"
+                               "    list(d.glob('*.c'))"),
+        "p_str_concat": ("X = Path(str(ROOT) + '/src/rt')\n"
+                          "for d in (X,):\n"
+                          "    list(d.glob('*.c'))"),
+        "p_str_format": ("X = Path('{}/src/rt'.format(ROOT))\n"
+                          "for d in (X,):\n"
+                          "    list(d.glob('*.c'))"),
+        "p_join_str": ("X = Path('/'.join([str(ROOT), 'src', 'rt']))\n"
+                        "for d in (X,):\n"
+                        "    list(d.glob('*.c'))"),
+        "p_percent": ("X = Path('%s/src/rt' % ROOT)\n"
+                       "for d in (X,):\n"
+                       "    list(d.glob('*.c'))"),
+        "p_with_name": ("X = (RT / 'x').with_name('rt')\n"
+                         "for d in (X,):\n"
+                         "    list(d.glob('*.c'))"),
+        "p_parent_div": ("X = CORE.parent / 'rt'\n"
+                          "for d in (X,):\n"
+                          "    list(d.glob('*.c'))"),
+        "p_relative": ("X = Path('src') / 'rt'\n"
+                        "for d in (X,):\n"
+                        "    list(d.glob('*.c'))"),
+        "p_rel_computed": ("n = 'rt'\n"
+                            "X = Path('src') / n\n"
+                            "for d in (X,):\n"
+                            "    list(d.glob('*.c'))"),
+        "r_branch": ("import sys\n"
+                      "X = RT\n"
+                      "if sys.argv:\n"
+                      "    X = CORE\n"
+                      "list(X.glob('*.c'))"),
+        "r_ifexp": ("import sys\n"
+                     "X = RT if sys.argv else CORE\n"
+                     "list(X.glob('*.c'))"),
+        "r_two_stmts": ("X = RT\n"
+                         "X = CORE\n"
+                         "list(X.glob('*.c'))"),
+        "r_swap": ("a, b = RT, CORE\n"
+                    "a, b = b, a\n"
+                    "for d in (a, b):\n"
+                    "    list(d.glob('*.c'))"),
+        "r_func": ("def f(c):\n"
+                    "    X = RT\n"
+                    "    if c:\n"
+                    "        X = CORE\n"
+                    "    return list(X.glob('*.c'))"),
+        "r_try": ("try:\n"
+                   "    X = RT\n"
+                   "except Exception:\n"
+                   "    X = CORE\n"
+                   "list(X.glob('*.c'))"),
+        "r_for_else": ("for X in (RT, CORE):\n"
+                        "    pass\n"
+                        "list(X.glob('*.c'))"),
+        "r_with": ("X = RT\n"
+                    "for _ in range(2):\n"
+                    "    list(X.glob('*.c'))\n"
+                    "    X = CORE"),
+        "r_alias_chain": ("A = RT\n"
+                           "B = A\n"
+                           "A = CORE\n"
+                           "list(B.glob('*.c'))\n"
+                           "list(A.glob('*.c'))"),
+        "s_update_list": ("S = {RT}\n"
+                           "S.update([CORE])\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "s_update_name": ("A = [CORE]\n"
+                           "S = {RT}\n"
+                           "S.update(A)\n"
+                           "for d in S:\n"
+                           "    list(d.glob('*.c'))"),
+        "s_ior_name": ("A = {CORE}\n"
+                        "S = {RT}\n"
+                        "S |= A\n"
+                        "for d in S:\n"
+                        "    list(d.glob('*.c'))"),
+        "s_ior_call": ("S = {RT}\n"
+                        "S |= set((CORE,))\n"
+                        "for d in S:\n"
+                        "    list(d.glob('*.c'))"),
+        "d_ior_name": ("A = {'b': CORE}\n"
+                        "D = {'a': RT}\n"
+                        "D |= A\n"
+                        "for d in D.values():\n"
+                        "    list(d.glob('*.c'))"),
+        "d_update_name": ("A = {'b': CORE}\n"
+                           "D = {'a': RT}\n"
+                           "D.update(A)\n"
+                           "for d in D.values():\n"
+                           "    list(d.glob('*.c'))"),
+        "d_nested": ("D = {'x': {'a': RT}}\n"
+                      "D['x']['b'] = CORE\n"
+                      "for d in D['x'].values():\n"
+                      "    list(d.glob('*.c'))"),
+        "d_nested_lit": ("D = {'x': (RT, CORE)}\n"
+                          "for d in D['x']:\n"
+                          "    list(d.glob('*.c'))"),
+        "d_list_values": ("D = {'a': [RT], 'b': [CORE]}\n"
+                           "for g in D.values():\n"
+                           "    for d in g:\n"
+                           "        list(d.glob('*.c'))"),
+        "l_star_arg_call": ("def scan(*ds):\n"
+                             "    for d in ds:\n"
+                             "        list(d.glob('*.c'))\n"
+                             "scan(RT, CORE)"),
+        "l_kw_arg_call": ("def scan(**ds):\n"
+                           "    for d in ds.values():\n"
+                           "        list(d.glob('*.c'))\n"
+                           "scan(a=RT, b=CORE)"),
+        "l_defaults": ("def scan(ds=(RT, CORE)):\n"
+                        "    for d in ds:\n"
+                        "        list(d.glob('*.c'))\n"
+                        "scan()"),
+        "l_cond_fn": ("import sys\n"
+                       "def pick():\n"
+                       "    return [RT] if sys.argv else [CORE]\n"
+                       "for d in pick():\n"
+                       "    list(d.glob('*.c'))"),
+        "l_generator_fn": ("def dirs():\n"
+                            "    yield RT\n"
+                            "    yield CORE\n"
+                            "for d in dirs():\n"
+                            "    list(d.glob('*.c'))"),
+        "l_property": ("class C:\n"
+                        "    @property\n"
+                        "    def dirs(self):\n"
+                        "        return (RT, CORE)\n"
+                        "    def run(self):\n"
+                        "        for d in self.dirs:\n"
+                        "            list(d.glob('*.c'))"),
+        "l_with_as": ("import contextlib\n"
+                       "with contextlib.nullcontext([RT, CORE]) as L:\n"
+                       "    for d in L:\n"
+                       "        list(d.glob('*.c'))"),
+        "l_lambda_default": ("scan = lambda ds=(RT, CORE): [list(d.glob('*.c')) for d in ds]\n"
+                              "scan()"),
+        "l_map_lambda": "list(map(lambda d: list(d.glob('*.c')), (RT, CORE)))",
+        "l_map_method": "list(map(lambda d: d.glob('*.c'), [RT, CORE]))",
+        "l_starmap": ("import itertools\n"
+                       "list(itertools.starmap(lambda d, p: d.glob(p), [(RT, '*.c'), (CORE, '*.c')]))"),
+        "l_partial": ("import functools\n"
+                       "scan = functools.partial(lambda d, p: d.glob(p), RT)\n"
+                       "scan('*.c')"),
+        "l_while_pop": ("L = [RT, CORE]\n"
+                         "while L:\n"
+                         "    d = L.pop()\n"
+                         "    list(d.glob('*.c'))"),
+        "l_pop_index": ("L = [RT, CORE]\n"
+                         "d = L.pop(0)\n"
+                         "list(d.glob('*.c'))\n"
+                         "e = L[0]\n"
+                         "list(e.glob('*.c'))"),
+        "l_subscript_loop": ("L = [RT, CORE]\n"
+                              "for i in range(2):\n"
+                              "    list(L[i].glob('*.c'))"),
+        "l_subscript_neg": ("L = [RT, CORE]\n"
+                             "list(L[-1].glob('*.c'))\n"
+                             "list(L[0].glob('*.c'))"),
+        "l_dict_subscript": ("D = {'a': RT, 'b': CORE}\n"
+                              "for k in 'ab':\n"
+                              "    list(D[k].glob('*.c'))"),
+        "l_dict_get_call": ("D = {'a': RT, 'b': CORE}\n"
+                             "list(D.get('a').glob('*.c'))\n"
+                             "list(D['b'].glob('*.c'))"),
+        "loop_literal_with_parameter": ("def scan(x):\n"
+                                         "    for d in (RT, x):\n"
+                                         "        list(d.glob('*.c'))\n"
+                                         "scan(CORE)"),
+        "loop_list_with_parameter": ("def scan(x):\n"
+                                      "    F = [RT, x]\n"
+                                      "    for d in F:\n"
+                                      "        list(d.glob('*.c'))\n"
+                                      "scan(CORE)"),
+        "d_union_with_unknown_operand": ("A = {\"a\": RT, \"b\": CORE}\nD = A | other()\n"
+                                         "for d in D.values():\n    list(d.glob('*.c'))"),
+        "set_union_with_unknown_operand": ("S = {RT, CORE}\nS = S | set(other())\n"
+                                           "for d in S:\n    list(d.glob('*.c'))"),
+    }
+    _IGNORED = {
+        "temporary_folder": "def f(tmp):\n    t = Path(tmp)\n    return list((t / 'src' / 'rt').glob('*.c'))",
+        "temporary_loop": "def f(tmp):\n    for n in ('rt', 'core'):\n        list((Path(tmp) / 'src' / n).glob('*.c'))",
+        "docs": "list((ROOT / 'docs').glob('*.md'))",
+        "root_pattern_without_folder": "list(ROOT.glob('*.md'))",
+        "other_folder_loop": "for d in (ROOT / 'docs', ROOT / 'tools'):\n    list(d.glob('*.md'))",
+        "path_from_a_listing": "for p in RT.glob('*.c'):\n    p.read_text()",
+        "unrelated_name_in_another_function": ("def a():\n    d = RT\n    return list(d.glob('*.c'))\n"
+                                                 "def b(d):\n    return list(d.glob('*.c'))\nb(None)"),
+        "import_not_a_folder": "from tools.paths import LABEL\nlist(Path(LABEL).glob('*.c'))\nlist(LABEL.glob('*'))",
+        "string_set_and_dict_unions": ("S = {\"a\"} | {\"b\"}\nD = {\"k\": \"v\"} | {\"j\": \"w\"}\n"
+                                       "for n in S:\n    list((ROOT / 'docs').glob(n))"),
+        "source_file_literal_not_a_folder": ("p = Path(\"src/rt/a.c\")\nlist((ROOT / 'docs').glob(str(p)))"),
+        "same_name_in_two_functions_for_temporary_folders": (
+            "def a(tmp):\n    d = Path(tmp) / 'x'\n    return list(d.glob('*'))\n"
+            "def b(tmp):\n    d = Path(tmp) / 'y'\n    return list(d.glob('*'))"),
+        "clean_attribute_set_in_setup": ("import tempfile\nclass T:\n    def setUp(self):\n        self.tmp = Path(tempfile.mkdtemp())\n    def run(self):\n        return list(self.tmp.glob('*'))"),
+        "attribute_of_an_imported_module": ("import os\nlist(Path(os.environ['X']).glob('*'))\nimport tools.paths\nlist(Path(tools.paths.LABEL).glob('*'))"),
+        "module_held_in_an_attribute": ("import tools.paths as P\nclass T:\n    def setUp(self):\n        self.p = P\n    def run(self):\n        return list(Path(self.p.LABEL).glob('*'))"),
+        "declared_field_and_parameter": ("class C:\n    out: Path\n    def scan(self, out: Path):\n        return list(out.glob('*'))\nC().scan(Path('x'))"),
+    }
+
+    #: Binding forms the guard does not model; none may pass silently: each is followed to both folders or named.
+    _UNKNOWN_BINDING_SHAPES = {
+        "k_static_class_call": ("class T:\n"
+                                "    @staticmethod\n"
+                                "    def scan(d):\n"
+                                "        return list(d.glob('*.c'))\n"
+                                "T.scan(RT)\n"
+                                "T.scan(CORE)"),
+        "k_static_self_call": ("class T:\n"
+                               "    @staticmethod\n"
+                               "    def scan(d):\n"
+                               "        return list(d.glob('*.c'))\n"
+                               "    def run(self):\n"
+                               "        self.scan(RT)\n"
+                               "        self.scan(CORE)"),
+        "k_import_alias_two_bindings": ("try:\n"
+                                        "    from paths import RT as R\n"
+                                        "except ImportError:\n"
+                                        "    R = CORE\n"
+                                        "list(R.glob('*.c'))"),
+        "k_match_tuple_param": ("def scan(pair):\n"
+                                "    match pair:\n"
+                                "        case (a, b):\n"
+                                "            list(a.glob('*.c'))\n"
+                                "            list(b.glob('*.c'))\n"
+                                "scan((RT, CORE))"),
+        "k_match_star_param": ("def scan(pair):\n"
+                               "    match pair:\n"
+                               "        case [d, *rest]:\n"
+                               "            list(d.glob('*.c'))\n"
+                               "            for e in rest:\n"
+                               "                list(e.glob('*.c'))\n"
+                               "scan((RT, CORE))"),
+        "k_match_mapping_param": ("def scan(m):\n"
+                                  "    match m:\n"
+                                  "        case {'d': d}:\n"
+                                  "            list(d.glob('*.c'))\n"
+                                  "scan({'d': RT})\n"
+                                  "scan({'d': CORE})"),
+        "k_match_as_param": ("def scan(x):\n"
+                             "    match x:\n"
+                             "        case _ as d:\n"
+                             "            list(d.glob('*.c'))\n"
+                             "scan(RT)\n"
+                             "scan(CORE)"),
+        "k_match_constant": ("F = (RT, CORE)\n"
+                             "match F:\n"
+                             "    case (a, b):\n"
+                             "        list(a.glob('*.c'))\n"
+                             "        list(b.glob('*.c'))"),
+        "k_enum_iter": ("import enum\n"
+                        "class Dirs(enum.Enum):\n"
+                        "    A = RT\n"
+                        "    B = CORE\n"
+                        "for m in Dirs:\n"
+                        "    list(m.value.glob('*.c'))"),
+        "k_enum_member": ("import enum\n"
+                          "class Dirs(enum.Enum):\n"
+                          "    A = RT\n"
+                          "    B = CORE\n"
+                          "list(Dirs.A.value.glob('*.c'))\n"
+                          "list(Dirs.B.value.glob('*.c'))"),
+        "k_namedtuple": ("import collections\n"
+                         "P = collections.namedtuple('P', 'a b')\n"
+                         "p = P(RT, CORE)\n"
+                         "list(p.a.glob('*.c'))\n"
+                         "list(p.b.glob('*.c'))"),
+        "k_simplenamespace": ("import types\n"
+                              "n = types.SimpleNamespace(a=RT, b=CORE)\n"
+                              "list(n.a.glob('*.c'))\n"
+                              "list(n.b.glob('*.c'))"),
+        "k_dataclass": ("import dataclasses\n"
+                        "@dataclasses.dataclass\n"
+                        "class P:\n"
+                        "    a: object\n"
+                        "    b: object\n"
+                        "p = P(RT, CORE)\n"
+                        "list(p.a.glob('*.c'))\n"
+                        "list(p.b.glob('*.c'))"),
+        "k_iter_class": ("class Dirs:\n"
+                         "    def __iter__(self):\n"
+                         "        return iter((RT, CORE))\n"
+                         "for d in Dirs():\n"
+                         "    list(d.glob('*.c'))"),
+        "k_iter_class_yield": ("class Dirs:\n"
+                               "    def __iter__(self):\n"
+                               "        yield RT\n"
+                               "        yield CORE\n"
+                               "for d in Dirs():\n"
+                               "    list(d.glob('*.c'))"),
+        "k_attr_loop_target": ("class T:\n"
+                               "    pass\n"
+                               "t = T()\n"
+                               "for t.d in (RT, CORE):\n"
+                               "    list(t.d.glob('*.c'))"),
+        "k_setdefault_append": ("D = {}\n"
+                                "D.setdefault('k', [RT]).append(CORE)\n"
+                                "for d in D['k']:\n"
+                                "    list(d.glob('*.c'))"),
+        "k_vars_values": ("class C:\n"
+                          "    A = RT\n"
+                          "    B = CORE\n"
+                          "for d in vars(C).values():\n"
+                          "    if hasattr(d, 'glob'):\n"
+                          "        list(d.glob('*.c'))"),
+        "k_getattr_computed": ("class C:\n"
+                               "    A = RT\n"
+                               "    B = CORE\n"
+                               "for n in 'AB':\n"
+                               "    list(getattr(C, n).glob('*.c'))"),
+        "k_globals_loop": ("A = RT\n"
+                           "B = CORE\n"
+                           "for n in 'AB':\n"
+                           "    list(globals()[n].glob('*.c'))"),
+        "k_exec_alias": ("class T:\n"
+                         "    pass\n"
+                         "t = T()\n"
+                         "setattr(t, 'd', RT)\n"
+                         "list(t.d.glob('*.c'))"),
+        "k_star_import_glob": ("from tools.nowhere import *\n"
+                               "list(DIRS.glob('*.c'))"),
+        "k_star_import_loop": ("from tools.nowhere import *\n"
+                               "for d in DIRS:\n"
+                               "    list(d.glob('*.c'))"),
+        "k_slots_property_setter": ("class T:\n"
+                                    "    @property\n"
+                                    "    def d(self):\n"
+                                    "        return self._d\n"
+                                    "    @d.setter\n"
+                                    "    def d(self, v):\n"
+                                    "        self._d = v\n"
+                                    "t = T()\n"
+                                    "t.d = RT\n"
+                                    "list(t.d.glob('*.c'))\n"
+                                    "t.d = CORE\n"
+                                    "list(t.d.glob('*.c'))"),
+        "k_getattr_default": ("class T:\n"
+                              "    pass\n"
+                              "t = T()\n"
+                              "t.a = RT\n"
+                              "t.b = CORE\n"
+                              "for n in ('a', 'b'):\n"
+                              "    list(getattr(t, n).glob('*.c'))"),
+        "k_dict_lookup_attr": ("t = type('T', (), {'a': RT, 'b': CORE})\n"
+                               "list(t.a.glob('*.c'))\n"
+                               "list(t.b.glob('*.c'))"),
+        "k_type_call_fields": ("import typing\n"
+                               "P = typing.NamedTuple('P', [('a', object), ('b', object)])\n"
+                               "p = P(RT, CORE)\n"
+                               "list(p.a.glob('*.c'))\n"
+                               "list(p.b.glob('*.c'))"),
+        "k_class_property_returns_dir": ("class T:\n"
+                                         "    @property\n"
+                                         "    def d(self):\n"
+                                         "        return RT\n"
+                                         "    @property\n"
+                                         "    def e(self):\n"
+                                         "        return CORE\n"
+                                         "t = T()\n"
+                                         "list(t.d.glob('*.c'))\n"
+                                         "list(t.e.glob('*.c'))"),
+        "k_call_result_method": ("class T:\n"
+                                 "    def get(self):\n"
+                                 "        return RT\n"
+                                 "list(T().get().glob('*.c'))\n"
+                                 "list(CORE.glob('*.c'))"),
+        "k_del_and_rebind": ("X = RT\n"
+                             "del X\n"
+                             "X = CORE\n"
+                             "list(X.glob('*.c'))\n"
+                             "list(RT.glob('*.c'))"),
+        "k_except_as_path": ("try:\n"
+                             "    pass\n"
+                             "except OSError as X:\n"
+                             "    list(X.glob('*.c'))\n"
+                             "list(RT.glob('*.c'))\n"
+                             "list(CORE.glob('*.c'))"),
+        "k_global_stmt_rebind": ("X = RT\n"
+                                 "def f():\n"
+                                 "    global X\n"
+                                 "    X = CORE\n"
+                                 "f()\n"
+                                 "list(X.glob('*.c'))"),
+        "k_nonlocal_rebind": ("def outer():\n"
+                              "    X = RT\n"
+                              "    def inner():\n"
+                              "        nonlocal X\n"
+                              "        X = CORE\n"
+                              "    inner()\n"
+                              "    return list(X.glob('*.c'))"),
+        "k_type_param": ("def scan[T](d: T):\n"
+                         "    return list(d.glob('*.c'))\n"
+                         "scan(RT)\n"
+                         "scan(CORE)"),
+        "k_async_for_target": ("async def f(gen):\n"
+                               "    async for d in gen:\n"
+                               "        list(d.glob('*.c'))\n"
+                               "async def agen():\n"
+                               "    yield RT\n"
+                               "    yield CORE\n"
+                               "async def g():\n"
+                               "    await f(agen())"),
+        "k_walrus_in_match": ("F = (RT, CORE)\n"
+                              "if (d := F[0]):\n"
+                              "    list(d.glob('*.c'))\n"
+                              "list(CORE.glob('*.c'))"),
+        "k_dunder_getitem": ("class Dirs:\n"
+                             "    def __getitem__(self, i):\n"
+                             "        return (RT, CORE)[i]\n"
+                             "for d in Dirs():\n"
+                             "    list(d.glob('*.c'))"),
+    }
+
+    #: One step from the glob (review of #4146, round 7): the alias, loop literal or attribute the reviewer
+    #: re-spelled each family with.  Each is followed to both folders or named, never silent.
+    _ONE_STEP_SHAPES = {
+        "one_match_sequence": ("def scan(pair):\n"
+                               "    match pair:\n"
+                               "        case [a, b]:\n"
+                               "            for d in (a, b):\n"
+                               "                list(d.glob('*.c'))\n"
+                               "scan((RT, CORE))"),
+        "one_match_module_const": ("F = (RT, CORE)\n"
+                                   "match F:\n"
+                                   "    case (a, b):\n"
+                                   "        for d in (a, b):\n"
+                                   "            list(d.glob('*.c'))"),
+        "one_try_import_alias": ("try:\n"
+                                 "    from paths import RT as R\n"
+                                 "except ImportError:\n"
+                                 "    R = CORE\n"
+                                 "X = R\n"
+                                 "list(X.glob('*.c'))"),
+        "one_setdefault_list_append": ("D = {}\n"
+                                       "D.setdefault('k', []).append(RT)\n"
+                                       "D.setdefault('k', []).append(CORE)\n"
+                                       "for d in D['k']:\n"
+                                       "    list(d.glob('*.c'))"),
+        "one_match_loop_literal": ("def scan(pair):\n"
+                                   "    match pair:\n"
+                                   "        case (a, b):\n"
+                                   "            for d in (a, b):\n"
+                                   "                list(d.glob('*.c'))\n"
+                                   "scan((RT, CORE))"),
+        "one_match_list_then_loop": ("def scan(pair):\n"
+                                     "    match pair:\n"
+                                     "        case (a, b):\n"
+                                     "            L = [a, b]\n"
+                                     "            for d in L:\n"
+                                     "                list(d.glob('*.c'))\n"
+                                     "scan((RT, CORE))"),
+        "one_match_alias": ("def scan(pair):\n"
+                            "    match pair:\n"
+                            "        case (a, b):\n"
+                            "            d = a\n"
+                            "            list(d.glob('*.c'))\n"
+                            "scan((RT, CORE))"),
+        "one_import_loop_literal": ("try:\n"
+                                    "    from paths import RT as R\n"
+                                    "except ImportError:\n"
+                                    "    R = CORE\n"
+                                    "for d in (R,):\n"
+                                    "    list(d.glob('*.c'))"),
+        "one_import_alias": ("try:\n"
+                             "    from paths import RT as R\n"
+                             "except ImportError:\n"
+                             "    R = CORE\n"
+                             "X = R\n"
+                             "list(X.glob('*.c'))"),
+        "one_enum_loop_literal": ("import enum\n"
+                                  "class Dirs(enum.Enum):\n"
+                                  "    A = RT\n"
+                                  "    B = CORE\n"
+                                  "for d in (Dirs.A.value, Dirs.B.value):\n"
+                                  "    list(d.glob('*.c'))"),
+        "one_enum_alias": ("import enum\n"
+                           "class Dirs(enum.Enum):\n"
+                           "    A = RT\n"
+                           "    B = CORE\n"
+                           "X = Dirs.A.value\n"
+                           "list(X.glob('*.c'))"),
+        "one_namedtuple_loop_literal": ("import collections\n"
+                                        "P = collections.namedtuple('P', 'a b')\n"
+                                        "p = P(RT, CORE)\n"
+                                        "for d in (p.a, p.b):\n"
+                                        "    list(d.glob('*.c'))"),
+        "one_namedtuple_alias": ("import collections\n"
+                                 "P = collections.namedtuple('P', 'a b')\n"
+                                 "p = P(RT, CORE)\n"
+                                 "X = p.a\n"
+                                 "list(X.glob('*.c'))"),
+        "one_simplenamespace_loop_literal": ("import types\n"
+                                             "NS = types.SimpleNamespace(a=RT, b=CORE)\n"
+                                             "for d in [NS.a, NS.b]:\n"
+                                             "    list(d.glob('*.c'))"),
+        "one_dataclass_loop_literal": ("import dataclasses\n"
+                                       "@dataclasses.dataclass\n"
+                                       "class P:\n"
+                                       "    a: object\n"
+                                       "    b: object\n"
+                                       "p = P(RT, CORE)\n"
+                                       "for d in (p.a, p.b):\n"
+                                       "    list(d.glob('*.c'))"),
+        "one_getattr_alias": ("class C:\n"
+                              "    a = RT\n"
+                              "    b = CORE\n"
+                              "for n in ('a', 'b'):\n"
+                              "    X = getattr(C, n)\n"
+                              "    list(X.glob('*.c'))"),
+        "one_vars_list_loop": ("class C:\n"
+                               "    a = RT\n"
+                               "    b = CORE\n"
+                               "L = list(vars(C).values())\n"
+                               "for d in L:\n"
+                               "    list(d.glob('*.c'))"),
+        "one_attribute_target_alias": ("import types\n"
+                                       "t = types.SimpleNamespace()\n"
+                                       "for t.d in (RT, CORE):\n"
+                                       "    X = t.d\n"
+                                       "    list(X.glob('*.c'))"),
+        "one_setdefault_subscript_loop": ("D = {}\n"
+                                          "D.setdefault('k', []).append(RT)\n"
+                                          "D.setdefault('k', []).append(CORE)\n"
+                                          "for d in D['k']:\n"
+                                          "    list(d.glob('*.c'))"),
+        "one_setdefault_list_then_loop": ("D = {}\n"
+                                          "D.setdefault('k', []).append(RT)\n"
+                                          "D.setdefault('k', []).append(CORE)\n"
+                                          "L = D['k']\n"
+                                          "for d in L:\n"
+                                          "    list(d.glob('*.c'))"),
+        "one_return_of_a_match_capture": ("def pick(pair):\n"
+                                          "    match pair:\n"
+                                          "        case (a, b):\n"
+                                          "            return a\n"
+                                          "X = pick((RT, CORE))\n"
+                                          "list(X.glob('*.c'))"),
+        "one_method_return_of_a_match_capture": ("class P:\n"
+                                                 "    def pick(self, pair):\n"
+                                                 "        match pair:\n"
+                                                 "            case (a, b):\n"
+                                                 "                return a\n"
+                                                 "X = P().pick((RT, CORE))\n"
+                                                 "list(X.glob('*.c'))"),
+        "one_reflection_alias": ("class C:\n"
+                                 "    a = RT\n"
+                                 "    b = CORE\n"
+                                 "g = getattr\n"
+                                 "for n in ('a', 'b'):\n"
+                                 "    X = g(C, n)\n"
+                                 "    list(X.glob('*.c'))"),
+        "one_return_of_a_capture_of_a_constant": ("PAIR = (RT, CORE)\n"
+                                                  "def pick():\n"
+                                                  "    match PAIR:\n"
+                                                  "        case (a, b):\n"
+                                                  "            return a\n"
+                                                  "X = pick()\n"
+                                                  "list(X.glob('*.c'))"),
+        "one_method_return_of_a_capture_of_a_constant": ("PAIR = (RT, CORE)\n"
+                                                         "class P:\n"
+                                                         "    def pick(self):\n"
+                                                         "        match PAIR:\n"
+                                                         "            case (a, b):\n"
+                                                         "                return a\n"
+                                                         "X = P().pick()\n"
+                                                         "list(X.glob('*.c'))"),
+        "one_reflection_alias_of_an_instance": ("class C:\n"
+                                                "    pass\n"
+                                                "c = C()\n"
+                                                "c.a = RT\n"
+                                                "c.b = CORE\n"
+                                                "g = getattr\n"
+                                                "for n in ('a', 'b'):\n"
+                                                "    X = g(c, n)\n"
+                                                "    list(X.glob('*.c'))"),
+        "one_holder_module_and_namespace": ("import types\n"
+                                            "import paths\n"
+                                            "class H:\n"
+                                            "    def first(self):\n"
+                                            "        self.m = paths\n"
+                                            "    def second(self):\n"
+                                            "        self.m = types.SimpleNamespace(D=CORE)\n"
+                                            "    def read(self):\n"
+                                            "        list(self.m.D.glob('*.c'))"),
+    }
+
+    def _shape_modules(self) -> dict[str, str]:
+        header = dedent(self._SHAPES_HEADER)
+        return {f"test_{name}.py": header + text + "\n"
+                for table in (self._FOLLOWED, self._REPORTED, self._IGNORED) for name, text in table.items()}
+
+    def _shape_root(self, tmp: str) -> Path:
+        helper = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            RT = ROOT / "src" / "rt"
+            SORTED = sorted((RT, ROOT / "src" / "core"))
+            LABEL = "label"
+            """
+        return self._fake_root(tmp, ("src/rt", "src/core"), {**self._shape_modules(), "paths.py": helper})
+
+    def test_each_tree_reader_shape_is_followed_or_reported_and_none_passes_silently(self) -> None:
+        """Every shape of a loop, a module constant and an alias the guard claims (#3934) is followed to its
+        folders or named by ``tree_reader_unfollowed``; a read of a temporary folder or of the docs is neither."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._shape_root(tmp)
+            found = contrib_check.tree_reading_modules(root, {})
+            unfollowed = contrib_check.tree_reader_unfollowed(root, {})
+            problems = contrib_check.tree_reader_drift(root, {"src/": tuple(found)}, {}, {})
+            for name, text in self._FOLLOWED.items():
+                module = f"tools.test_{name}"
+                with self.subTest(followed=name):
+                    self.assertEqual({folder for folder, _pattern, _recursive in found.get(module, ())},
+                                     {"src/rt", "src/core"}, text)
+                    self.assertNotIn(module, unfollowed)
+            for name, text in self._REPORTED.items():
+                module = f"tools.test_{name}"
+                with self.subTest(reported=name):
+                    self.assertIn(module, unfollowed, text)
+                    self.assertTrue(
+                        any(problem.startswith(module + ": line ") and "the guard cannot follow this read" in problem
+                            for problem in problems), text)
+            for name, text in self._IGNORED.items():
+                module = f"tools.test_{name}"
+                with self.subTest(ignored=name):
+                    self.assertNotIn(module, unfollowed, text)
+                    self.assertFalse(any(problem.startswith(module + ":") for problem in problems), text)
+
+    def test_a_binding_form_the_guard_does_not_model_is_never_silently_unfollowed(self) -> None:
+        """The fail-closed default (review of #4146, round 5): a glob whose owner is bound by a form the guard
+        does not model, or read through an attribute nothing binds, is named by ``tree_reader_unfollowed``."""
+        header = dedent(self._SHAPES_HEADER)
+        shapes = {**self._UNKNOWN_BINDING_SHAPES, **self._ONE_STEP_SHAPES}
+        modules = {f"test_{name}.py": header + text + "\n" for name, text in shapes.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "src/core"), modules)
+            found = contrib_check.tree_reading_modules(root, {})
+            unfollowed = contrib_check.tree_reader_unfollowed(root, {})
+            for name, text in shapes.items():
+                module = f"tools.test_{name}"
+                with self.subTest(shape=name):
+                    followed = {folder for folder, _pattern, _recursive in found.get(module, ())}
+                    self.assertTrue(module in unfollowed or followed == {"src/rt", "src/core"}, text)
+
+    #: Rows whose glob owner is not the folder (``Path.glob(RT, ...)`` reads the folder from an argument), so an
+    #: alias of the owner is an alias of ``Path``, not of a folder.
+    _NOT_AN_OWNER = frozenset({"unbound_method"})
+
+    def test_a_one_step_respelling_of_a_followed_row_is_followed_or_named_never_silent(self) -> None:
+        """The invariant (review of #4146, round 7): a glob is followed only when every step behind its owner is
+        a form the guard models, so an alias, a loop over a literal list, a parameter, a tuple-unpack, a walrus
+        or an attribute hop in front of a followed glob keeps its folders or is named, and never passes."""
+        header = dedent(self._SHAPES_HEADER)
+        modules: dict[str, str] = {}
+        for name, text in {**self._FOLLOWED, **self._UNKNOWN_BINDING_SHAPES, **self._ONE_STEP_SHAPES}.items():
+            if name in self._NOT_AN_OWNER:
+                continue
+            for how in _RESPELLINGS:
+                modules[f"test_{name}__{how}.py"] = _respell_glob_owner(header + text + "\n", how)
+        self.assertGreater(len(modules), 600)
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = ('from pathlib import Path\n'
+                      'ROOT = Path(__file__).resolve().parent.parent\n'
+                      'RT = ROOT / "src" / "rt"\n'
+                      'SORTED = sorted((RT, ROOT / "src" / "core"))\n'
+                      'LABEL = "label"\n')
+            root = self._fake_root(tmp, ("src/rt", "src/core"), {**modules, "paths.py": helper})
+            found = contrib_check.tree_reading_modules(root, {})
+            unfollowed = contrib_check.tree_reader_unfollowed(root, {})
+            for filename, text in modules.items():
+                module = "tools." + filename[:-3]
+                with self.subTest(shape=module):
+                    followed = {folder for folder, _pattern, _recursive in found.get(module, ())}
+                    self.assertTrue(module in unfollowed or followed == {"src/rt", "src/core"}, text)
+
+    def test_an_expression_form_the_guard_does_not_list_is_never_trusted(self) -> None:
+        """The resolver's fallthrough (review of #4146, round 7): an expression node type it does not list is
+        reported by name, so a form added to the language or missed in the list can never pass as fine."""
+        class Unlisted(ast.expr):
+            _fields = ()
+
+        facts = contrib_check._module_facts(ast.parse("RT = 1\n"), Path.cwd())
+        reason, _keys = facts._expression_facts(ast.List(elts=[Unlisted()], ctx=ast.Load()))
+        self.assertIsNotNone(reason)
+        self.assertIn("Unlisted", reason or "")
+        reason, keys = facts._expression_facts(ast.List(elts=[ast.Constant(value=1)], ctx=ast.Load()))
+        self.assertEqual((reason, keys), (None, set()))
+
+    def test_a_module_that_declares_its_scans_is_not_reported_for_what_the_guard_cannot_follow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._shape_root(tmp)
+            self.assertIn("tools.test_function_result", contrib_check.tree_reader_unfollowed(root, {}))
+            declared = {"tools.test_function_result": ((("src/rt", "*.c", False),), "folders() returns both")}
+            self.assertNotIn("tools.test_function_result", contrib_check.tree_reader_unfollowed(root, declared))
+
+    def test_a_tools_helper_that_holds_a_folder_the_guard_cannot_follow_is_reported_for_its_importers(self) -> None:
+        helper = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            def folders():
+                return (ROOT / "src" / "rt", ROOT / "src" / "core")
+            def listing():
+                for d in folders():
+                    yield from d.glob("*.c")
+            """
+        user = "import helper\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "src/core"), {"helper.py": helper, "test_user.py": user,
+                                                                   "test_other.py": "import os\n"})
+            self.assertEqual(sorted(contrib_check.tree_reader_unfollowed(root, {})), ["tools.test_user"])
 
     def test_drift_names_an_unlisted_uncovered_stale_or_doubled_entry(self) -> None:
         walker = """\
