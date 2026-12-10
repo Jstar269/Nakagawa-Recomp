@@ -1225,6 +1225,105 @@ static void sdl3vk_apply_window_mode(void) {
     }
 }
 
+/* The game window's display cutout in its pixels (#4038), which the next present keeps the picture
+ * clear of. Read on each input poll, on the thread's own stack, because Android may move it (a
+ * turn from one landscape to the other) without changing the window's size. The reader is a
+ * variable only so the selftest can stand in for Android; nothing else changes it. */
+static Sdl3VkInsets s_cutout;
+#ifdef SDL_PLATFORM_ANDROID
+#include <jni.h>
+
+/* NakagawaHost.Surface.sCutoutInsets: the display cutout's safe insets in the game window, in its
+ * pixels, as Android last gave them to the window (WindowInsets.getDisplayCutout), 16 bits each,
+ * left, top, right and bottom from the low bits up, in one long so a read never mixes two sets.
+ * SDL's own safe area is not used: SDL 3.4 adds the system gesture areas to the cutout, which stay
+ * set in immersive mode, and reports it from Android 11 only. A class or field that cannot be
+ * found is reported once, and the picture then fills the window as before. */
+static Sdl3VkInsets sdl3vk_android_cutout(void) {
+    static jclass s_class;
+    static jfieldID s_field;
+    static int s_unavailable;
+    const Sdl3VkInsets none = { 0, 0, 0, 0 };
+    if (s_unavailable) return none;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return none;
+    if (!s_field) {
+        /* The app's classes come from the activity's class loader; JNI's FindClass on a thread
+         * Java did not start sees only the system's. */
+        jclass found = NULL;
+        jobject activity = (jobject)SDL_GetAndroidActivity();
+        if (activity) {
+            jclass activity_class = (*env)->GetObjectClass(env, activity);
+            jmethodID get_loader = (*env)->GetMethodID(env, activity_class, "getClassLoader",
+                                                       "()Ljava/lang/ClassLoader;");
+            jobject loader = get_loader ? (*env)->CallObjectMethod(env, activity, get_loader) : NULL;
+            if (loader && !(*env)->ExceptionCheck(env)) {
+                jclass loader_class = (*env)->GetObjectClass(env, loader);
+                jmethodID load_class = (*env)->GetMethodID(env, loader_class, "loadClass",
+                                                           "(Ljava/lang/String;)Ljava/lang/Class;");
+                jstring name = (*env)->NewStringUTF(env, "io.github.jstar269.nakagawa.NakagawaHost$Surface");
+                if (load_class && name)
+                    found = (jclass)(*env)->CallObjectMethod(env, loader, load_class, name);
+                if (name) (*env)->DeleteLocalRef(env, name);
+                (*env)->DeleteLocalRef(env, loader_class);
+            }
+            if (loader) (*env)->DeleteLocalRef(env, loader);
+            (*env)->DeleteLocalRef(env, activity_class);
+            (*env)->DeleteLocalRef(env, activity);
+        }
+        jfieldID field = NULL;
+        if (found && !(*env)->ExceptionCheck(env))
+            field = (*env)->GetStaticFieldID(env, found, "sCutoutInsets", "J");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            field = NULL;
+        }
+        if (field) s_class = (jclass)(*env)->NewGlobalRef(env, found);
+        if (found) (*env)->DeleteLocalRef(env, found);
+        if (!field || !s_class) {
+            fprintf(stderr, "sdl3vk: the display cutout cannot be read (NakagawaHost.Surface."
+                            "sCutoutInsets not found); the picture may lie under it\n");
+            s_unavailable = 1;
+            return none;
+        }
+        s_field = field;
+    }
+    const uint64_t packed = (uint64_t)(*env)->GetStaticLongField(env, s_class, s_field);
+    const Sdl3VkInsets in = { (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),
+                              (int)((packed >> 32) & 0xFFFFu), (int)((packed >> 48) & 0xFFFFu) };
+    return in;
+}
+static Sdl3VkInsets (*s_read_cutout)(void) = sdl3vk_android_cutout;
+#else
+static Sdl3VkInsets (*s_read_cutout)(void) = NULL;
+#endif
+
+static void sdl3vk_refresh_cutout(void) {
+    if (s_read_cutout) s_cutout = s_read_cutout();
+}
+
+Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
+    Sdl3VkInsets in = s_cutout;
+    int ww = 0, wh = 0;
+    /* The swapchain's extent is the window's pixel size on Android; should they differ, the
+     * strips scale with it, rounded up so they still cover the cutout. */
+    if (s_win && SDL_GetWindowSizeInPixels(s_win, &ww, &wh) && ww > 0 && wh > 0 && dw > 0 &&
+        dh > 0 && (ww != dw || wh != dh)) {
+        in.left = (int)(((long long)in.left * dw + ww - 1) / ww);
+        in.right = (int)(((long long)in.right * dw + ww - 1) / ww);
+        in.top = (int)(((long long)in.top * dh + wh - 1) / wh);
+        in.bottom = (int)(((long long)in.bottom * dh + wh - 1) / wh);
+    }
+    return in;
+}
+
+/* Where the window's picture goes in a dw x dh swapchain image: the present scaling's fit, clear
+ * of a display cutout (#4038). */
+static Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
+    return sdl3vk_present_plan_inset(s_scaling, srcw, srch, dw, dh, sdl3vk_present_inset(dw, dh),
+                                     (int)s_max_image_dim);
+}
+
 /* The game window, created centred on the launcher's display so it never appears on
  * another one first. */
 static SDL_Window *sdl3vk_create_window(const char *title) {
@@ -2102,6 +2201,7 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
         /* Device bookkeeping and quit are the window's own, claimed or not. */
@@ -2864,6 +2964,23 @@ int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh) {
     return plan->x != 0 || plan->y != 0 || plan->w != dw || plan->h != dh;
 }
 
+Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw, int dh,
+                                            Sdl3VkInsets inset, int max_dim) {
+    int l = inset.left > 0 ? inset.left : 0, t = inset.top > 0 ? inset.top : 0;
+    int r = inset.right > 0 ? inset.right : 0, b = inset.bottom > 0 ? inset.bottom : 0;
+    if ((long long)l + r >= dw || (long long)t + b >= dh) l = t = r = b = 0;
+    Sdl3VkPresentPlan p = sdl3vk_present_plan(mode, srcw, srch, dw - l - r, dh - t - b, max_dim);
+    if (p.w <= 0 || p.h <= 0) return p;
+    /* Centred in the whole image, as without a cutout, unless that puts it over a strip. */
+    p.x = (dw - p.w) / 2;
+    if (p.x < l) p.x = l;
+    else if (p.x + p.w > dw - r) p.x = dw - r - p.w;
+    p.y = (dh - p.h) / 2;
+    if (p.y < t) p.y = t;
+    else if (p.y + p.h > dh - b) p.y = dh - b - p.h;
+    return p;
+}
+
 int sdl3vk_wants_fullscreen(const char *value, int android) {
     if (android) return 1;
     return value && value[0] && atoi(value) != 0;
@@ -3462,10 +3579,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
         if (!show) { why = "nothing to show"; goto fail_acquired; }
 
-        /* fb image -> swapchain, aspect-correct letterbox blit. */
+        /* fb image -> swapchain, aspect-correct letterbox blit, clear of a display cutout. */
         int dw = (int)s_swap_ext.width, dh = (int)s_swap_ext.height;
-        Sdl3VkPresentPlan plan = sdl3vk_present_plan(s_scaling, showw, showh, dw, dh,
-                                                     (int)s_max_image_dim);
+        Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);
         barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);

@@ -103,6 +103,56 @@ static int sdl3vk_window_mode_selftest(void) {
     return ok;
 }
 
+/* ---- the display cutout (#4038): the insets Android reports for the game window reach the
+ * window present's placement (sdl3vk_window_plan), with a stand-in for the Android reader. A
+ * 1920x1080 phone with an 80-pixel camera hole at one short edge: a picture that fills the width
+ * without it (Sharp, or a Fill picture) is fitted beside it instead; Integer's 1440x816 already
+ * clears it and stays centred; no cutout places the picture exactly as before. */
+static Sdl3VkInsets s_cutout_test_value;
+static Sdl3VkInsets cutout_test_read(void) { return s_cutout_test_value; }
+
+static int sdl3vk_cutout_selftest(void) {
+    static const struct {
+        Sdl3VkInsets cutout;
+        int mode, srcw, x, y, w, h;
+    } cases[] = {
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_SHARP, 480, 80, 19, 1840, 1042 },
+        { { 0, 0, 80, 0 }, SDL3VK_SCALING_SHARP, 480, 0, 19, 1840, 1042 },
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_BILINEAR, 632, 80, 144, 1840, 791 },
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_INTEGER, 480, 240, 132, 1440, 816 },
+        { { 0, 0, 0, 0 }, SDL3VK_SCALING_SHARP, 480, 7, 0, 1905, 1080 },
+        { { 0, 0, 0, 0 }, SDL3VK_SCALING_BILINEAR, 632, 0, 127, 1920, 826 },
+    };
+    SDL_Window *const saved_win = s_win;
+    Sdl3VkInsets (*const saved_read)(void) = s_read_cutout;
+    const Sdl3VkInsets saved_cutout = s_cutout;
+    const int saved_scaling = s_scaling;
+    int ok = 1;
+    s_win = NULL;   /* no window: the insets are already in the image's pixels */
+    s_read_cutout = cutout_test_read;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        s_cutout_test_value = cases[i].cutout;
+        sdl3vk_refresh_cutout();
+        s_scaling = cases[i].mode;
+        const Sdl3VkPresentPlan p = sdl3vk_window_plan(cases[i].srcw, 272, 1920, 1080);
+        const Sdl3VkInsets c = cases[i].cutout;
+        if (p.x != cases[i].x || p.y != cases[i].y || p.w != cases[i].w || p.h != cases[i].h ||
+            p.x < c.left || p.x + p.w > 1920 - c.right) {
+            fprintf(stderr, "cutout_selftest: %dx272 mode %d in 1920x1080 with cutout L%d R%d: "
+                            "picture at %d,%d %dx%d, want %d,%d %dx%d\n",
+                    cases[i].srcw, cases[i].mode, c.left, c.right, p.x, p.y, p.w, p.h,
+                    cases[i].x, cases[i].y, cases[i].w, cases[i].h);
+            ok = 0;
+        }
+    }
+    s_scaling = saved_scaling;
+    s_read_cutout = saved_read;
+    s_cutout = saved_cutout;
+    s_win = saved_win;
+    if (ok) printf("cutout_selftest: OK\n");
+    return ok;
+}
+
 static void profile_test_setenv(const char *name, const char *value) {
 #ifdef _WIN32
     if (value && value[0]) {
@@ -3558,6 +3608,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- the game window's mode (#4001); no Vulkan needed --------------------------- */
     if (!sdl3vk_window_mode_selftest()) {
         fprintf(stderr, "gpu capture selftest: window mode selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the display cutout (#4038); no Vulkan needed ------------------------------- */
+    if (!sdl3vk_cutout_selftest()) {
+        fprintf(stderr, "gpu capture selftest: cutout selftest failed\n");
         return 1;
     }
 

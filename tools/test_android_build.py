@@ -725,6 +725,31 @@ class AndroidAppContractTests(unittest.TestCase):
                       "    JNIEnv *env, jclass cls) {\n    (void)cls;\n    (void)android_import_environment(env);",
                       posix)
 
+    def test_the_cutout_insets_reach_the_presenter_by_name_and_order(self) -> None:
+        """#4038: the title window covers the display cutout, so the presenter keeps the picture
+        clear of it from the insets NakagawaHost.Surface records. Nothing but these strings joins
+        the two halves: a renamed field or a changed bit order puts the picture back under the
+        cutout with no error but a line in the log."""
+        java = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("static final class Surface extends SDLSurface {", java)
+        self.assertIn("static volatile long sCutoutInsets;", java)
+        self.assertIn("return field(left) | field(top) << 16 | field(right) << 32 | field(bottom) << 48;",
+                      java)
+        self.assertIn("cutout.getSafeInsetLeft(),\n                    cutout.getSafeInsetTop(), "
+                      "cutout.getSafeInsetRight(), cutout.getSafeInsetBottom())", java)
+        reader = sdl3vk[sdl3vk.index("static Sdl3VkInsets sdl3vk_android_cutout(void) {"):]
+        reader = reader[:reader.index("\n}\n")]
+        self.assertIn('"io.github.jstar269.nakagawa.NakagawaHost$Surface"', reader)
+        self.assertIn('GetStaticFieldID(env, found, "sCutoutInsets", "J")', reader)
+        self.assertIn("{ (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),\n"
+                      "                              (int)((packed >> 32) & 0xFFFFu), "
+                      "(int)((packed >> 48) & 0xFFFFu) }", reader)
+        # Sdl3VkInsets lists left, top, right, bottom, the order the reader fills it in.
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.h").read_text(encoding="utf-8")
+        self.assertIn("typedef struct {\n    int left, top, right, bottom;\n} Sdl3VkInsets;", header)
+
     def test_reduce_motion_follows_remove_animations(self) -> None:
         """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
         The setting puts the animator duration scale at 0, which ValueAnimator.areAnimatorsEnabled

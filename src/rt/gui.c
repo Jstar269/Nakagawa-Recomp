@@ -2939,7 +2939,8 @@ static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
         if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
             ok = 0;
         } else {
-            Sdl3VkPresentPlan plan = sdl3vk_present_plan(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h, INT32_MAX);
+            Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
+                                                               sdl3vk_present_inset(w, h), INT32_MAX);
             if (plan.w > 0 && plan.h > 0) {
                 SDL_FRect dst = { (float)plan.x, (float)plan.y, (float)plan.w, (float)plan.h };
                 SDL_SetTextureScaleMode(tex, plan.nearest ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);

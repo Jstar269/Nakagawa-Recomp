@@ -12,7 +12,10 @@ import android.os.Build;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.DisplayCutout;
 import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowInsets;
 import android.window.OnBackInvokedDispatcher;
 
 import org.libsdl.app.SDLActivity;
@@ -64,10 +67,40 @@ final class NakagawaHost {
      * accelerometer on every resume (SDLSurface.handleResume); on a device with none, such as a
      * headset's panel, Android logs "sensor or listener is null" each time. With no sensor there
      * is nothing to listen to, so the request is not made; with one, SDL's own runs unchanged.
+     *
+     * <p>It also keeps the display cutout's insets in this window for a title's presenter
+     * (#4038), which keeps the game's picture clear of them (sdl3vk_android_cutout in
+     * src/rt/gpu_sdl3vk/sdl3vk.c reads {@link #sCutoutInsets}). SDL's safe area adds the system
+     * gesture areas, which stay set while the bars are hidden, so it would shrink the picture on
+     * a display with no cutout.
      */
     static final class Surface extends SDLSurface {
+        /**
+         * The cutout's safe insets in pixels, 16 bits each, left, top, right and bottom from the
+         * low bits up; 0 with no cutout. One long, so the runtime's thread never reads half of
+         * a change.
+         */
+        static volatile long sCutoutInsets;
+
         Surface(Context context) {
             super(context);
+        }
+
+        @Override
+        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+            DisplayCutout cutout = insets.getDisplayCutout();
+            sCutoutInsets = cutout == null ? 0 : packInsets(cutout.getSafeInsetLeft(),
+                    cutout.getSafeInsetTop(), cutout.getSafeInsetRight(), cutout.getSafeInsetBottom());
+            return super.onApplyWindowInsets(v, insets);
+        }
+
+        /** Four insets as {@link #sCutoutInsets} holds them, each clamped to 0..65535. */
+        static long packInsets(int left, int top, int right, int bottom) {
+            return field(left) | field(top) << 16 | field(right) << 32 | field(bottom) << 48;
+        }
+
+        private static long field(int value) {
+            return Math.max(0, Math.min(value, 0xFFFF));
         }
 
         @Override
