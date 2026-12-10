@@ -1073,6 +1073,15 @@ bundle's bytes are unchanged. `tools/flight_diff.py` refuses to compare any bund
 `tools/boot_gate.py` refuses an Enhanced or Ace run's log, the acceptance checkpoint refuses both
 (`reason=ace_mode`), and the launcher never starts either for it.
 
+A run whose timing package is on (`SR_EXPERIMENTAL_60HZ=1` with a `timing_frame_presentation` package built in) runs
+rewritten game logic whatever its `SR_ACE` line says, so the generated startup stamps it as well, before the package's
+data is applied (#3946): a `phase=timing_active package=<id>` boot event, `"timing": "<id>"` in the bundle's
+`runtime.enhancements`, and the run's timing switch (`g_timing_package_on`, `src/rt/ace.h`). `tools/boot_gate.py`
+refuses that event and a `phase=timing_package mode=timing` record alike (`timing-package-run`), and the acceptance
+checkpoint refuses the run (`reason=timing_package`). A timing build launched with the switch off records nothing of
+this and stays eligible. `display-smoke-timing-package` (part of `display-smoke-run`) checks the checkpoint's refusal
+and the bundle on the full runtime, with a synthetic package switched on and off and no window.
+
 ### 10.5. Per-Title Choice and Precedence
 
 The library's default is Authentic or Enhanced. Ace is never a library default: it depends on a package only some titles
