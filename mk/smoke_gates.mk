@@ -113,8 +113,9 @@ display-smoke-run: display-smoke
 # main included, with a C guest in place of the recompiled one (generate.py twin-refusal-title), and
 # runs it as the player starts a title whose Ace line asks for the twin, with the software
 # renderer's twin allocation refused: the event file must hold the allocation_failed refusal that
-# only driver.c's registration (ge_set_twin_refusal_report) writes. The guest's link wraps calloc,
-# as gpu-coherence-selftest's does; Apple's ld64 has no --wrap, so there it prints a named SKIP.
+# only driver.c's registration (ge_set_twin_refusal_report) writes. The guest's link wraps calloc
+# with gpu-coherence-selftest's conditional option (GPU_COHERENCE_WRAP_CALLOC_LDFLAGS); Apple's ld64
+# has no --wrap, so there it prints a named SKIP.
 # display-smoke-run ends with it, so hosted CI runs it wherever it runs the display smoke.
 DISPLAY_SMOKE_TWIN_TITLE = $(DISPLAY_SMOKE_DIR)/twin-refusal-title
 DISPLAY_SMOKE_TITLE_ARGS = GAME_NAME=$(DISPLAY_SMOKE_NAME) GAME_ELF=$(DISPLAY_SMOKE_PRX) \
@@ -135,7 +136,7 @@ endif
 # Only display-smoke-twin-refusal-run calls it, with the display-smoke title's arguments, so the
 # runtime objects are the ones display-smoke built and nothing is compiled again.
 display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
-	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -Wl,--wrap=calloc -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
 		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category

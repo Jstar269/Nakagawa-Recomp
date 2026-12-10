@@ -2576,7 +2576,9 @@ class TestPresenterContract(unittest.TestCase):
                      "DISPLAY_SMOKE_TWIN_REFUSAL status=SKIP"):
             self.assertIn(part, run)
         link = makefile.split("\ndisplay-smoke-twin-refusal-link:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("-Wl,--wrap=calloc", link)
+        # The wrap is the conditional option gpu-coherence-selftest links with (no --wrap on a Mac).
+        self.assertIn("$(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS)", link)
+        self.assertNotIn("--wrap", link)
         self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
         self.assertNotIn("filter-out", link)
         # The arguments are display-smoke's own, so its runtime objects are reused, not rebuilt.
