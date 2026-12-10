@@ -1256,36 +1256,57 @@ def linux_sdl3_gap() -> str | None:
 # looks ($(CC) with $(CFLAGS)) and the loader where the title's link line looks
 # (mk/housekeeping.mk: $(CC) $(CFLAGS) $(LDFLAGS) ... $(LIBS)). No folder is named here.
 #
-# The loader is asked by linking an empty program with that link line's flags and its whole,
-# unchanged $(LIBS), with the linker tracing every file it opens (-Wl,--trace). Nothing reads
-# or sorts the arguments of LIBS: the shell splits them as it splits the title's link line, and
-# the linker searches them as it would there (#4097). The answer is read from what the linker
-# did, never from how an argument is spelled:
-#   - the linker could not find a Vulkan library it was asked for: the loader is missing;
-#   - the link succeeded, or a file named libvulkan* that exists is among the files it opened:
-#     the loader is found, whatever else failed (a missing SDL3 has its own check);
-#   - anything else (no status, no output, a link that failed for another reason) is no
-#     answer, and no answer is never "found": the check names the failure.
+# The loader is asked by linking a program that calls the loader's entry point,
+# vkGetInstanceProcAddr (declared here, so this half needs no Vulkan header), with that link
+# line's flags and its whole, unchanged $(LIBS), and with the linker reporting every file that
+# references or defines that symbol (-Wl,--trace-symbol). Nothing reads or sorts the arguments
+# of LIBS: the shell splits them as it splits the title's link line and the linker searches
+# them as it would there (#4097). The answer is what the linker reported, never how an
+# argument is spelled, and never the link's exit status alone, which flags such as
+# -Wl,--unresolved-symbols=ignore-all, --warn-unresolved-symbols or -z undefs make zero with no
+# loader at all:
+#   - missing: the linker could not find a Vulkan library it was asked for, or it referenced
+#     the entry point and found no definition (an "undefined reference", or a link whose flags
+#     let it succeed without one);
+#   - found: a file the link reads defines the entry point, whether a shared or a static
+#     loader, and whatever else failed (a missing SDL3 has its own check). The question is
+#     whether the title's link resolves the loader, so a library of the link's own that defines
+#     it counts too: the title links to that definition the same way;
+#   - anything else (no status, no reference reported, a link that stopped before resolving
+#     symbols) is no answer, and no answer is never "found": the check names the failure.
 # The header and the loader are separate recipe lines, each in its own shell.
 _VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
 _VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
 _VULKAN_PROBE_LINK_STATUS = "NK_VULKAN_LINK_STATUS"
 _VULKAN_PROBE_LINK_OUTPUT = "nk-vulkan-link.txt"
+_VULKAN_LOADER_SYMBOL = "vkGetInstanceProcAddr"
+_VULKAN_PROBE_PROGRAM = (
+    f"extern void *{_VULKAN_LOADER_SYMBOL}(void *, const char *); "
+    f"int main(void) {{ return {_VULKAN_LOADER_SYMBOL}((void *)0, \"\") != (void *)0; }}"
+)
 _VULKAN_PROBE_RULE = (
     f"{_VULKAN_PROBE_GOAL}:\n"
     "\t-@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
     f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi\n"
-    "\t-@printf '%s\\n' 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) "
-    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(LIBS) -Wl,--trace "
+    f"\t-@printf '%s\\n' '{_VULKAN_PROBE_PROGRAM}' | $(CC) $(CFLAGS) $(LDFLAGS) "
+    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(LIBS) "
+    f"-Wl,--trace-symbol={_VULKAN_LOADER_SYMBOL} "
     f">\"$(BUILD_ROOT)/{_VULKAN_PROBE_LINK_OUTPUT}\" 2>&1; echo {_VULKAN_PROBE_LINK_STATUS}=$$?\n"
 )
 # The --eval arguments, in order. Make reads them before the Makefile; the recipe is expanded
 # when it runs, with the Makefile's own values.
 _VULKAN_PROBE_EVALS = (f".PHONY: {_VULKAN_PROBE_GOAL}", _VULKAN_PROBE_RULE)
-# A library the linker reports it could not find: GNU ld and gold ("cannot find NAME", with or
-# without ": No such file or directory") and lld ("unable to find library NAME").
+# What the linkers print (GNU ld, gold, lld): a library they could not find ("cannot find
+# NAME", with or without ": No such file or directory"; "unable to find library NAME"), and,
+# for --trace-symbol, "FILE: reference to SYMBOL" and "FILE: [shared |lazy ]definition of
+# SYMBOL", and an unresolved reference ("undefined reference to `SYMBOL'", "undefined symbol:
+# SYMBOL").
 _LINKER_NOT_FOUND = re.compile(
     r"(?:cannot find|unable to find library) (.+?)(?:: No such file or directory)?$")
+_LOADER_REFERENCE = re.compile(rf": reference to {_VULKAN_LOADER_SYMBOL}$")
+_LOADER_DEFINITION = re.compile(rf": (?:shared |lazy )?definition of {_VULKAN_LOADER_SYMBOL}$")
+_LOADER_UNDEFINED = re.compile(
+    rf"undefined (?:reference to [`']{_VULKAN_LOADER_SYMBOL}'|symbol: {_VULKAN_LOADER_SYMBOL}$)")
 
 
 class VulkanProbeUnanswered(RuntimeError):
@@ -1302,43 +1323,20 @@ def _names_vulkan_library(name: str) -> bool:
     return name.rpartition("/")[2].startswith("libvulkan")
 
 
-def _existing_file(text: str, root: Path) -> bool:
-    path = Path(text)
-    try:
-        return (path if path.is_absolute() else root / path).is_file()
-    except (OSError, ValueError):
-        return False
-
-
-def _opened_a_vulkan_library(trace: list[str], root: Path) -> bool:
-    """Whether the linker's trace names an existing file called libvulkan*. A trace line is
-    the path the linker opened; some linkers write `-lname (path)` or `(archive)member`, so
-    the parenthesised part is tried as well as the whole line."""
-    for line in trace:
-        candidates = [line]
-        for pattern in (r".* \((.+)\)", r"\((.+?)\).*"):
-            match = re.fullmatch(pattern, line)
-            if match:
-                candidates.append(match.group(1))
-        if any(candidate.rpartition("/")[2].startswith("libvulkan")
-               and _existing_file(candidate, root) for candidate in candidates):
-            return True
-    return False
-
-
 def linux_vulkan_gaps(environ: Mapping[str, str], *,
                       make_command: str | None = None) -> tuple[bool, bool]:
     """(header found, loader library found), asked of the build itself.
 
     Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
-    one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links an
-    empty program as the title's link line does, with its whole LIBS and the linker's trace.
-    Its build folder is a temporary one, removed afterwards.
+    one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links a
+    program that calls vkGetInstanceProcAddr as the title's link line does, with its whole
+    LIBS, and the linker reports who references and who defines that symbol. Its build folder
+    is a temporary one, removed afterwards.
 
     Raises VulkanProbeUnanswered, naming the cause, when there is no answer: no Make or
     compiler, Make did not run the recipe (a Makefile it cannot evaluate, a LIBS the shell
-    cannot parse), or the link failed without the linker having found or missed a Vulkan
-    library. No answer is never read as found.
+    cannot parse), or a link that reported neither a definition nor an unresolved reference
+    of the entry point. No answer is never read as found.
     """
     path = environ.get("PATH")
     compiler = environ.get("CC") or "gcc"
@@ -1358,8 +1356,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                 timeout=120,
             )
             link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT
-            trace = (link_output.read_text(encoding="utf-8", errors="replace").splitlines()
-                     if link_output.is_file() else [])
+            linker = (link_output.read_text(encoding="utf-8", errors="replace").splitlines()
+                      if link_output.is_file() else [])
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise VulkanProbeUnanswered(f"Make did not finish: {exc}") from exc
     answers = result.stdout.splitlines()
@@ -1374,18 +1372,19 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
               if line.startswith(f"{_VULKAN_PROBE_LINK_STATUS}=")]
     if len(status) != 1 or not status[0].isdigit():
         raise VulkanProbeUnanswered(f"Make did not run the link check ({make_said})")
-    not_found = [match.group(1) for line in trace
+    not_found = [match.group(1) for line in linker
                  if (match := _LINKER_NOT_FOUND.search(line))]
     if any(_names_vulkan_library(name) for name in not_found):
         return header, False
-    if status[0] == "0" or _opened_a_vulkan_library(trace, root):
-        return header, True
-    failure = ("the linker cannot find " + ", ".join(not_found) if not_found else
-               "; ".join(line.strip() for line in trace
-                         if line.strip() and not _existing_file(line.strip(), root))[-400:]
-               or f"the link exited {status[0]}")
+    if any(_LOADER_REFERENCE.search(line) for line in linker):
+        if any(_LOADER_DEFINITION.search(line) for line in linker):
+            return header, True
+        if status[0] == "0" or any(_LOADER_UNDEFINED.search(line) for line in linker):
+            return header, False
+    failure = "; ".join(line.strip() for line in linker if line.strip())[-400:]
     raise VulkanProbeUnanswered(
-        "the build's link line fails without reaching a Vulkan library: " + failure)
+        f"the build's link line (exit {status[0]}) reported neither a definition nor an "
+        f"unresolved reference of {_VULKAN_LOADER_SYMBOL}" + (f": {failure}" if failure else ""))
 
 
 def linux_build_library_gaps(
