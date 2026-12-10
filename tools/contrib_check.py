@@ -1353,6 +1353,10 @@ def _bindings(tree: ast.AST) -> list[_Binding]:
                             node.value, True, node, out)
         elif isinstance(node, ast.NamedExpr):
             _flatten_target(node.target, node.value, node.value, False, node, out)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _flatten_target(item.optional_vars, None, item.context_expr, False, node, out)
     try:
         tree._nk_bindings = list(out)  # type: ignore[attr-defined]
     except AttributeError:
@@ -1420,6 +1424,11 @@ def _scope_maps(tree: ast.AST) -> tuple[dict[int, int], dict[int, int]]:
 #: ``Path`` methods that give back the folder or a path under it.
 _PATH_METHODS = frozenset({"joinpath", "resolve", "absolute", "expanduser", "with_name", "relative_to"})
 
+#: The methods that hand back a container's contents, or a copy or a combination of them.
+_CONTAINER_METHODS = frozenset({
+    "keys", "values", "items", "get", "copy", "pop", "popitem", "setdefault", "union", "intersection",
+    "difference", "symmetric_difference"})
+
 
 class _Mutation(NamedTuple):
     """A container filled in place after it is bound: ``key`` is the container, ``elements`` the values added
@@ -1453,7 +1462,7 @@ def _mutations(tree: ast.AST, scope_of: Mapping[int, int]) -> list[_Mutation]:
                 out.append(_Mutation(key, scope, [args[0]], [], [], []))
             elif method == "insert" and len(args) >= 2:
                 out.append(_Mutation(key, scope, [args[1]], [], [], []))
-            elif method in {"extend", "extendleft"} and args:
+            elif method in {"extend", "extendleft", "symmetric_difference_update"} and args:
                 out.append(_Mutation(key, scope, [], [args[0]], [], []))
             elif method == "setdefault" and len(args) >= 2:
                 out.append(_Mutation(key, scope, [args[1]], [], [(args[0], args[1])], []))
@@ -1556,15 +1565,31 @@ class _TreeFacts:
                             for stmt in node.body}
         self.mutations = _share_mutations(_mutations(tree, self.scope_of), tree)
         self.dict_incomplete: set[str] = set()
+        self._live: tuple[dict[str, list[ast.Dict]], set[str]] = ({}, set())
         self.bearing: set[tuple[int, str]] = set()
         self.constructors: set[str] = set()
         self.rebound = {key for binding in self.bindings if binding.aug
                         and not (isinstance(binding.stmt, ast.AugAssign) and isinstance(binding.stmt.op, ast.Add))
                         for key in _target_keys(binding.target)}
         self._derive_bearing(tree)
+        self.rebound |= self._names_bound_to_different_folders()
         self.constants: dict[str, _Items] = {}
         self.dicts: dict[str, list[ast.Dict]] = {}
         self._derive_constants()
+
+    def _names_bound_to_different_folders(self) -> set[str]:
+        """A name the module binds to two folders (``X = RT`` in one branch and ``X = CORE`` in another): which
+        one a glob of it reads depends on where it runs."""
+        seen: dict[str, set[str | None]] = {}
+        for binding in self.bindings:
+            key = _dotted_key(binding.target)
+            if key is None or binding.aug or binding.value is None:
+                continue
+            folder = (_folder_of(binding.value, self.env, self.anchors)
+                      if isinstance(binding.value, (ast.BinOp, ast.Call, ast.Name, ast.Attribute)) else None)
+            if folder is not None:
+                seen.setdefault(key, set()).add(folder)
+        return {key for key, folders in seen.items() if len(folders) > 1}
 
     def scope(self, node: ast.AST) -> int:
         return self.scope_of.get(id(node), 0)
@@ -1620,8 +1645,11 @@ class _TreeFacts:
                 return True
             fn = node.func
             name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if isinstance(fn, ast.Attribute) and (name in _PATH_METHODS or name in {"keys", "values", "items"}):
-                return sub(fn.value, scope, depth + 1)
+            if isinstance(fn, ast.Attribute) and (name in _PATH_METHODS or name in _CONTAINER_METHODS):
+                return sub(fn.value, scope, depth + 1) or (
+                    name in _CONTAINER_METHODS and any(sub(arg, scope, depth + 1) for arg in node.args))
+            if self._string_built_source_path(node):
+                return True
             if any(sub(arg, scope, depth + 1) for arg in (*node.args, *(k.value for k in node.keywords))):
                 return True
             return self.bears(name if isinstance(fn, ast.Name) else "." + name, scope) if name else False
@@ -1641,7 +1669,36 @@ class _TreeFacts:
             return any(sub(part, scope, depth + 1) for part in (*node.keys, *node.values) if part is not None)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             return sub(node.elt, scope, depth + 1)
+        if isinstance(node, ast.DictComp):
+            return any(sub(part, scope, depth + 1) for part in (node.key, node.value) if part is not None)
+        if isinstance(node, ast.Lambda):
+            return sub(node.body, scope, depth + 1)
         return False
+
+    def _string_built_source_path(self, node: ast.Call) -> bool:
+        """``Path(f"src/{name}")``, ``Path(str(ROOT) + "/src/rt")``, ``Path("{}/src/rt".format(ROOT))``,
+        ``Path("%s/src/rt" % ROOT)``, ``Path("/".join([str(ROOT), "src", name]))`` and ``os.path.join(ROOT,
+        "src", name)``: a path made from text that shows ``src/`` or ``tests/native``, either relative or under
+        the checkout root, whose folder the scan cannot name."""
+        fn = node.func
+        name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        if name not in {"Path", "PurePath", "join"} or not node.args:
+            return False
+        texts: list[str] = []
+        rooted = computed = False
+        for part in (n for arg in node.args for n in ast.walk(arg)):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                texts.append(part.value)
+            elif isinstance(part, (ast.Name, ast.Attribute)):
+                computed = True
+                rooted = rooted or _is_checkout_root(part, self.anchors)
+        if not computed:
+            return False
+        text = "/".join(t.strip("/") for t in texts if t).replace("\\", "/")
+        if not any(text == head or text.startswith(head + "/") or "/" + head + "/" in "/" + text + "/"
+                   for head in ("src", "tests/native")):
+            return False
+        return rooted or text.startswith(("src/", "tests/native")) or text in {"src", "tests/native"}
 
     def _computed_source_path(self, node: ast.AST) -> bool:
         """``ROOT / "src" / name``: a path under the checkout's ``src/`` or ``tests/native/`` whose last parts
@@ -1686,6 +1743,7 @@ class _TreeFacts:
                     and stmt.name == "__init__")
                 self.constructors.add(node.name)
         calls = [n for n in _walk(tree) if isinstance(n, ast.Call)]
+        lambdas = [n for n in _walk(tree) if isinstance(n, ast.Lambda)]
         returned = {id(fn): [n.value for n in _walk(fn)
                              if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and n.value is not None]
                     for nodes in defs.values() for fn in nodes}
@@ -1710,6 +1768,12 @@ class _TreeFacts:
                     defaults += [(a, d) for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True)
                                  if d is not None]
                     self.bearing.update((id(fn), a.arg) for a, default in defaults if self.derives(default, outer))
+            for lam in lambdas:
+                lam_scope = self.scope(lam)
+                self.bearing.update((lam_scope, a.arg) for a, default in zip(
+                    [*lam.args.posonlyargs, *lam.args.args][len(lam.args.posonlyargs) + len(lam.args.args)
+                                                              - len(lam.args.defaults):], lam.args.defaults,
+                    strict=True) if self.derives(default, lam_scope))
             for call in calls:
                 self._bear_parameters(call, defs, in_class)
             for mutation in self.mutations:
@@ -1742,7 +1806,8 @@ class _TreeFacts:
             params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
             if params and ((id(fn) in in_class and isinstance(call.func, ast.Attribute)) or name in self.constructors):
                 params = params[1:]
-            every = [*params, *(a.arg for a in fn.args.kwonlyargs)]
+            every = [*params, *(a.arg for a in fn.args.kwonlyargs),
+                     *(a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None)]
             for index, arg in enumerate(call.args):
                 if not self.derives(arg, scope):
                     continue
@@ -1752,14 +1817,15 @@ class _TreeFacts:
                     self.bearing.add((id(fn), params[index]))
             for keyword in call.keywords:
                 if self.derives(keyword.value, scope):
-                    self.bearing.update((id(fn), p) for p in (every if keyword.arg is None else [keyword.arg]))
+                    named = [keyword.arg] if keyword.arg in every else ([fn.args.kwarg.arg] if fn.args.kwarg else [])
+                    self.bearing.update((id(fn), p) for p in (every if keyword.arg is None else named))
 
     def items_of(self, node: ast.AST, scope: int = 0, depth: int = 0) -> _Items | None:
         """The elements iterating *node* yields, and whether that list is complete, or None for a form that
         is not followed.  Followed: a written tuple, list or set (a ``*`` part too), a constant bound to one,
         a dict's keys, ``.keys()``, ``.values()`` and ``.items()``, ``enumerate`` (a positional or keyword
         ``start``), ``zip``, ``reversed``, ``sorted``, ``list``, ``tuple``, ``set``, ``frozenset``, ``iter``,
-        ``filter``, ``itertools.chain``, a slice, ``+``, ``*`` and a conditional of those, a one-generator
+        ``filter``, ``itertools.chain``, a slice, ``+``, ``*``, ``|``, ``^`` (``&`` and ``-`` in part) and a conditional of those, a one-generator
         comprehension that yields its own target, and a walrus."""
         if depth > 12:
             return None
@@ -1798,6 +1864,15 @@ class _TreeFacts:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             a, b = sub(node.left), sub(node.right)
             return None if a is None or b is None else (a[0] + b[0], a[1] and b[1])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitOr, ast.BitXor)):
+            a, b = sub(node.left), sub(node.right)
+            if a is None and b is None:
+                return None
+            both = a is not None and b is not None
+            return (a[0] if a else []) + (b[0] if b else []), both and a[1] and b[1]  # type: ignore[index]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.Sub)):
+            a = sub(node.left)
+            return None if a is None else (a[0], False)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             return sub(node.right if isinstance(node.left, ast.Constant) else node.left)
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
@@ -1865,30 +1940,82 @@ class _TreeFacts:
             return [e for part in present for e in part[0]], all(part[1] for part in present)
         return None
 
-    @staticmethod
-    def _unites_itself(binding: _Binding, key: str) -> bool:
-        """``D = D | {...}``: a mapping or set grown by a union the scan does not follow."""
-        whole = binding.whole
-        return (isinstance(whole, ast.BinOp) and isinstance(whole.op, ast.BitOr)
-                and _dotted_key(whole.left) == key)
+    def _dicts_of(self, node: ast.AST | None, scope: int, depth: int = 0) -> tuple[list[ast.Dict], bool] | None:
+        """The written mappings a mapping expression is made of, and whether that is all of it, or None for a
+        form that is not followed: a written dict (its ``**`` parts too), a constant bound to one, ``A | B``
+        (``A & B``, ``A - B`` and ``A ^ B`` are partly followed), ``A.copy()``, ``dict(A, k=v)``."""
+        if depth > 12 or node is None:
+            return None
+        if isinstance(node, ast.Dict):
+            found: list[ast.Dict] = [node]
+            whole = True
+            for key, value in zip(node.keys, node.values, strict=True):
+                if key is None:
+                    inner = self._dicts_of(value, scope, depth + 1)
+                    if inner is None:
+                        whole = False
+                    else:
+                        found += inner[0]
+                        whole = whole and inner[1]
+            return found, whole
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            name = _dotted_key(node) or ""
+            for held, unfinished in (self._live, (self.dicts, self.dict_incomplete)):
+                if name in held:
+                    return list(held[name]), name not in unfinished
+            return None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitOr, ast.BitXor, ast.BitAnd, ast.Sub)):
+            left = self._dicts_of(node.left, scope, depth + 1)
+            right = self._dicts_of(node.right, scope, depth + 1)
+            if left is None or right is None:
+                known = left if left is not None else (right if isinstance(node.op, (ast.BitOr, ast.BitXor)) else None)
+                return None if known is None else (known[0], False)
+            if isinstance(node.op, ast.BitOr):
+                return left[0] + right[0], left[1] and right[1]
+            if isinstance(node.op, ast.BitXor):
+                return left[0] + right[0], False
+            return left[0], False
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "copy" and not node.args and not node.keywords:
+                return self._dicts_of(fn.value, scope, depth + 1)
+            if isinstance(fn, ast.Name) and fn.id == "dict" and not any(k.arg is None for k in node.keywords):
+                found = []
+                whole = True
+                for arg in node.args:
+                    inner = self._dicts_of(arg, scope, depth + 1)
+                    if inner is None:
+                        return None
+                    found += inner[0]
+                    whole = whole and inner[1]
+                if node.keywords:
+                    found.append(ast.Dict([ast.Constant(k.arg) for k in node.keywords],
+                                          [k.value for k in node.keywords]))
+                return found, whole
+        return None
 
     def _derive_constants(self) -> None:
-        for _ in range(3):
+        for _ in range(5):
             constants: dict[str, _Items] = {}
             dicts: dict[str, list[ast.Dict]] = {}
+            incomplete: set[str] = set()
+            self._live = (dicts, incomplete)
             for binding in self.bindings:
                 scope = self.scope(binding.stmt)
                 items = self.items_of(binding.value, scope) if binding.value is not None else None
+                parts = None if binding.aug else self._dicts_of(binding.value, scope)
                 for _scope, key in self._keys_of(binding):
-                    if isinstance(binding.value, ast.Dict) and not binding.aug:
-                        dicts.setdefault(key, []).append(binding.value)
+                    if parts is not None:
+                        held = dicts.setdefault(key, [])
+                        held += [d for d in parts[0] if all(d is not other for other in held)]
+                        if not parts[1]:
+                            incomplete.add(key)
                     elif items is not None:
                         elements, complete = constants.get(key, ([], True))
                         constants[key] = (elements + items[0], complete and items[1])
-                    elif binding.aug or self.derives(binding.whole, scope) or self._unites_itself(binding, key):
+                    elif binding.aug or self.derives(binding.whole, scope):
                         elements, _complete = constants.get(key, ([], True))
                         constants[key] = (elements, False)
-            incomplete: set[str] = set()
             for mutation in self.mutations:
                 elements, complete = constants.get(mutation.key, ([], True))
                 elements = elements + mutation.elements
@@ -1907,9 +2034,10 @@ class _TreeFacts:
                         ast.Dict([k for k, _ in mutation.pairs], [v for _, v in mutation.pairs]))
                 if mutation.opaque:
                     incomplete.add(mutation.key)
-            shape = ({k: (len(v[0]), v[1]) for k, v in constants.items()}, {k: len(v) for k, v in dicts.items()})
+            shape = ({k: (len(v[0]), v[1]) for k, v in constants.items()}, {k: len(v) for k, v in dicts.items()},
+                     incomplete)
             settled = shape == ({k: (len(v[0]), v[1]) for k, v in self.constants.items()},
-                                {k: len(v) for k, v in self.dicts.items()})
+                                {k: len(v) for k, v in self.dicts.items()}, self.dict_incomplete)
             self.constants, self.dicts, self.dict_incomplete = constants, dicts, incomplete
             if settled:
                 break
@@ -2046,14 +2174,20 @@ def _tree_scans_and_findings(node: ast.AST, facts: _TreeFacts, root: Path) -> tu
         elements, complete = items
         names = {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
         body_candidates = [c for stmt in body for c in _scan_candidates(stmt) if _glob_use(c) is not None]
+        if not body_candidates:
+            continue
         unresolved = False
         for element in elements:
             bound: dict[str, ast.expr] = {}
             _bind_target(target, element, bound)
             for name, expr in bound.items():
-                if facts.derives(expr, facts.scope(loop)) and not _folders_of(expr, env, anchors):
+                named = _folders_of(expr, env, anchors)
+                if not isinstance(expr, (ast.Constant, ast.Tuple, ast.List, ast.Set, ast.Dict)) and (
+                        (not named and facts.derives(expr, facts.scope(loop))) or (
+                            facts.rebound and any(isinstance(n, (ast.Name, ast.Attribute))
+                                                  and _dotted_key(n) in facts.rebound for n in ast.walk(expr)))):
                     unresolved = True  # a folder the loop takes that the scan cannot name (a parameter's value)
-                for folder in _folders_of(expr, env, anchors):
+                for folder in named:
                     scoped = {**env, name: folder}
                     for candidate in body_candidates:
                         got, known = _scans_of(candidate, scoped, anchors, root)
@@ -2284,9 +2418,13 @@ def tree_reading_modules(
     ``itertools.chain``, a slice, ``+``, ``*``, a conditional, ``.keys()``, ``.values()`` and ``.items()``; a
     container filled in place after it is bound (``append``, ``add``, ``insert``, ``extend``, ``setdefault``,
     ``update``, an item or slice assignment, the unbound ``list.append(F, x)``), also through an alias
-    (``G = F``) or a parameter of a function of the module (``fill(F)``); a mapping or set grown with ``|=``
-    or ``D = D | {...}`` and a fill whose value is a parameter that a call hands a folder
-    (``def add(x): F.append(x)``) are reported as only partly followed;
+    (``G = F``) or a parameter of a function of the module (``fill(F)``); sets and dicts combined with ``|``
+    (also ``^``, a ``**`` part, ``.copy()`` and ``dict(A, k=v)``), where both operands are written or named
+    constants; a mapping or set cut with ``&`` or ``-``, grown with ``|=``, ``^=`` or ``D = D | other()``, or filled
+    with a parameter that a call hands a folder (``def add(x): F.append(x)``), a name bound to two different
+    folders, a ``*args`` or ``**kwargs`` parameter a call hands a folder, a lambda default, a ``with ... as``
+    target and a path built from text that shows ``src/`` or ``tests/native`` (``Path(f"src/{name}")``,
+    ``Path(str(ROOT) + "/src/rt")``) are reported as only partly followed or unfollowed;
     ``X.glob``, ``X.rglob``, either method named without a call (``map(X.glob, ...)``), ``Path.glob(X, p)``
     and ``getattr(X, "glob")``.  A glob of anything derived from such a folder that is not followed (a
     function's result, a parameter or a callback that a call hands one, ``RT.parent``, ``RT / name``,
