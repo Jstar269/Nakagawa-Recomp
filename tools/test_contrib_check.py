@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 from textwrap import dedent
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -1341,6 +1342,126 @@ class TestOtherGatesOverlapThePythonStep(unittest.TestCase):
         self.assertIn(f"the other gates run after the Python step: {editor} edit(s) tracked files", text)
         self.assertIn("unit-end publication-start", text)
         self.assertGreaterEqual(elapsed, 2.0)
+
+
+class TestFixedGatesRunInABoundedPool(unittest.TestCase):
+    """#3928: the fixed gates run in parallel with one another, never more at once than the bound
+    (``DEFAULT_HEAVY_JOBS`` less the Python step's lanes, or ``CONTRIB_GATE_JOBS``), and the summary
+    lists every gate once, in a fixed order, whatever order they finish in."""
+
+    ORDER = ["ruff", "python-unittest", "strict-c-compile", "markdownlint", "documentation-freshness",
+             "core-purity", "publication-policy", "publication-safety"]
+
+    def run_gates(self, modules: list[str], *, env: dict[str, str] | None = None,
+                  statuses: dict[str, str] | None = None) -> tuple[list[contrib_check.Gate], str, int, int]:
+        """Run ``run`` with every gate replaced by one that sleeps (the later in the summary, the
+        shorter, so they finish in reverse order).  Returns the gates, the output, and the most
+        fixed gates and the most jobs of any kind seen running at once."""
+        statuses = statuses or {}
+        lock = threading.Lock()
+        running = {"gates": 0, "all": 0}
+        peaks = {"gates": 0, "all": 0}
+
+        def enter(kind: str) -> None:
+            with lock:
+                running["all"] += 1
+                peaks["all"] = max(peaks["all"], running["all"])
+                if kind == "gate":
+                    running["gates"] += 1
+                    peaks["gates"] = max(peaks["gates"], running["gates"])
+
+        def leave(kind: str) -> None:
+            with lock:
+                running["all"] -= 1
+                if kind == "gate":
+                    running["gates"] -= 1
+
+        def fake(*names: str, seconds: float):
+            def gate(*_args: object, **_kwargs: object):
+                enter("gate")
+                time.sleep(seconds)
+                leave("gate")
+                made = [contrib_check.Gate(name, statuses.get(name, contrib_check.PASS)) for name in names]
+                return tuple(made) if len(made) > 1 else made[0]
+            return gate
+
+        def unit(_selected: list[str], classes: object = None) -> contrib_check.Gate:
+            enter("unit")
+            time.sleep(1.0)
+            leave("unit")
+            return contrib_check.Gate("python-unittest", statuses.get("python-unittest", contrib_check.PASS))
+
+        selection = {module: None for module in modules}
+        output = io.StringIO()
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in (contrib_check.GATE_JOBS_ENV, contrib_check.UNIT_JOBS_ENV)}
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(contrib_check, "changed_paths", return_value=["tools/demo.py"]), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
+                mock.patch.object(contrib_check, "python_test_selection", return_value=selection), \
+                mock.patch.object(contrib_check, "ruff_gate", side_effect=fake("ruff", seconds=0.6)), \
+                mock.patch.object(contrib_check, "unit_gate", side_effect=unit), \
+                mock.patch.object(contrib_check, "c_gate", side_effect=fake("strict-c-compile", seconds=0.5)), \
+                mock.patch.object(contrib_check, "markdown_gate", side_effect=fake("markdownlint", seconds=0.4)), \
+                mock.patch.object(contrib_check, "docs_gate",
+                                  side_effect=fake("documentation-freshness", seconds=0.3)), \
+                mock.patch.object(contrib_check, "purity_gate", side_effect=fake("core-purity", seconds=0.2)), \
+                mock.patch.object(contrib_check, "publication_gate",
+                                  side_effect=fake("publication-policy", "publication-safety", seconds=0.1)), \
+                redirect_stdout(output):
+            gates = contrib_check.run("origin/main")
+        return gates, output.getvalue(), peaks["gates"], peaks["all"]
+
+    def test_without_test_modules_three_gates_run_at_once(self) -> None:
+        gates, text, gate_peak, _ = self.run_gates([])
+        self.assertEqual([gate.name for gate in gates], self.ORDER)
+        self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
+        self.assertIn("the fixed gates run at most 3 at once", text)
+
+    def test_beside_the_python_step_the_bound_counts_its_lane(self) -> None:
+        gates, text, gate_peak, all_peak = self.run_gates(["tools.test_ci_paths"])
+        self.assertEqual([gate.name for gate in gates], self.ORDER)
+        self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS - 1, text)
+        self.assertEqual(all_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
+        self.assertIn("the other gates run alongside the Python step, at most 2 at once", text)
+        # Two parallel test lanes leave room for one gate.
+        _gates, text, gate_peak, all_peak = self.run_gates(
+            ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
+        self.assertIn("at most 1 at once", text)
+        self.assertEqual(gate_peak, 1, text)
+
+    def test_the_environment_sets_the_bound(self) -> None:
+        for raw, expected in (("1", 1), ("6", 6)):
+            with self.subTest(raw=raw):
+                gates, text, gate_peak, _ = self.run_gates([], env={contrib_check.GATE_JOBS_ENV: raw})
+                self.assertEqual([gate.name for gate in gates], self.ORDER)
+                self.assertEqual(gate_peak, expected, text)
+        for raw in ("0", "-2", "two"):
+            with self.subTest(raw=raw):
+                gates, _text, gate_peak, _ = self.run_gates([], env={contrib_check.GATE_JOBS_ENV: raw})
+                self.assertEqual([(gate.name, gate.status) for gate in gates], [("gate-jobs", contrib_check.FAIL)])
+                self.assertIn(contrib_check.GATE_JOBS_ENV, gates[0].detail)
+                self.assertEqual(gate_peak, 0, "no gate runs with a bad bound")
+
+    def test_a_failure_in_any_parallel_gate_fails_the_run_once(self) -> None:
+        for failing in self.ORDER:
+            with self.subTest(failing=failing):
+                gates, _text, _peak, _ = self.run_gates(["tools.test_ci_paths"],
+                                                        statuses={failing: contrib_check.FAIL})
+                self.assertEqual([gate.name for gate in gates], self.ORDER, "each gate reports exactly once")
+                self.assertEqual([gate.name for gate in gates if gate.status == contrib_check.FAIL], [failing])
+                with mock.patch.object(contrib_check, "run", return_value=gates), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(contrib_check.main([]), 1)
+                self.assertIn(f"contrib-check: FAIL ({failing})", out.getvalue())
+
+    def test_an_error_in_a_gate_reaches_the_caller(self) -> None:
+        def broken() -> list[contrib_check.Gate]:
+            raise RuntimeError("gate crashed")
+
+        background = contrib_check._Background([lambda: [contrib_check.Gate("a", contrib_check.PASS)], broken], 2)
+        with self.assertRaisesRegex(RuntimeError, "gate crashed"):
+            background.result()
+        self.assertEqual(contrib_check._Background([], 3).result(), [])
 
 
 class TestGateStatusVocabulary(unittest.TestCase):

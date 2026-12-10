@@ -367,10 +367,13 @@ selected module runs whole when the change adds, removes or renames a file under
 set. The narrowed classes are printed, and `CONTRIB_WHOLE_MODULES=1` runs every selected module
 whole. Hosted CI runs every module whole.
 
-The strict compile, markdownlint, the documentation-freshness lint, the core-purity gate and the
+Ruff, the strict compile, markdownlint, the documentation-freshness lint, the core-purity gate and the
 publication gates do not depend on the test modules. They run while the Python step runs, except
 when a selected module edits tracked files (a `separate` group), since the publication audit reads
-the tracked tree; then they run after it.
+the tracked tree; then they run after it. They also run in parallel with one another, but a run
+starts at most three heavy jobs at once by default: beside one lane of test modules, two of these
+gates; with no test module, three. Set `CONTRIB_GATE_JOBS` to choose how many of them run at once.
+However they finish, the summary lists each gate once, in the same order.
 
 What the Python step does not stop or catch:
 

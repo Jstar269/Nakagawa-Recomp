@@ -38,7 +38,10 @@ planned from the measured weights (``plan_unit_batches``).  A module on the revi
 ``tests/native/`` file, leaves out the classes its review lets it drop that do not
 name it (``python_test_selection``; ``CONTRIB_WHOLE_MODULES=1`` runs it whole),
 and the gates that do not depend on the test modules run alongside them unless a
-selected module edits tracked files.
+selected module edits tracked files.  Those gates also run in parallel with one
+another, at most ``DEFAULT_HEAVY_JOBS`` heavy jobs at once with the test lanes
+counted (``CONTRIB_GATE_JOBS`` sets the gates' own count), and are reported in a
+fixed order.
 The publication audit's provenance self-consistency leg compares the working
 tree against the checked-in ledger, which only a maintainer holding the private
 trusted ledger can regenerate.  Those findings are therefore reported as
@@ -2536,51 +2539,109 @@ def run(base: str) -> list[Gate]:
     left = hosted_tree_readers(paths, modules)
     if left:
         print("  tree readers left to hosted CI: " + ", ".join(left))
-    gates = [ruff_gate(python_paths)]
-
-    def other_gates() -> list[Gate]:
-        return [c_gate(paths), markdown_gate(present), docs_gate(paths), purity_gate(paths),
-                *publication_gate()]
-
+    # The fixed gates, each its own job, in the order the summary reports them (ruff first, then
+    # the Python step, then the rest), whatever order they finish in.
+    fixed: list[Callable[[], list[Gate]]] = [
+        lambda: [ruff_gate(python_paths)],
+        lambda: [c_gate(paths)],
+        lambda: [markdown_gate(present)],
+        lambda: [docs_gate(paths)],
+        lambda: [purity_gate(paths)],
+        lambda: list(publication_gate()),
+    ]
     apart = _modules_that_edit_tracked_files(modules)
-    if not modules or apart is None or apart:
+    alongside = bool(modules) and apart is not None and not apart
+    try:
+        workers = _gate_jobs(_unit_lanes(modules) if alongside else 0)
+    except ValueError as exc:
+        return [Gate("gate-jobs", FAIL, str(exc))]
+    if not alongside:
         if modules:
             why = ("the test weights could not be read" if apart is None
                    else f"{', '.join(apart)} edit(s) tracked files")
-            print(f"  the other gates run after the Python step: {why}")
-        gates.append(unit_gate(modules, classes=narrowed))
-        gates.extend(other_gates())
-        return gates
-    print("  the other gates run alongside the Python step")
-    others = _Background(other_gates)
-    gates.append(unit_gate(modules, classes=narrowed))
-    gates.extend(others.result())
-    return gates
+            print(f"  the other gates run after the Python step: {why}; at most {workers} at once")
+        else:
+            print(f"  the fixed gates run at most {workers} at once")
+        unit = unit_gate(modules, classes=narrowed)
+        rest = _Background(fixed, workers).result()
+        return [rest[0], unit, *rest[1:]]
+    print(f"  the other gates run alongside the Python step, at most {workers} at once")
+    others = _Background(fixed, workers)
+    unit = unit_gate(modules, classes=narrowed)
+    rest = others.result()
+    return [rest[0], unit, *rest[1:]]
+
+
+#: Environment variable that sets how many fixed gates (ruff, the strict compile, markdownlint,
+#: the documentation lint, the core-purity gate and the publication gates) run at once.
+GATE_JOBS_ENV = "CONTRIB_GATE_JOBS"
+#: The most heavy jobs a run starts at once by default: the Python step's lanes and the fixed
+#: gates together.  The workstation shares its cores with other builds, so this stays small.
+DEFAULT_HEAVY_JOBS = 3
+
+
+def _unit_lanes(modules: list[str]) -> int:
+    """The most test-module processes the Python step runs at once (``CONTRIB_TEST_JOBS``)."""
+    try:
+        return max(1, min(_unit_jobs(), len(modules)))
+    except ValueError:
+        return 1  # the Python step reports the bad value itself
+
+
+def _gate_jobs(busy: int) -> int:
+    """How many fixed gates run at once beside *busy* test-module processes: ``CONTRIB_GATE_JOBS``
+    when set, else what is left of ``DEFAULT_HEAVY_JOBS``, and never fewer than one."""
+    raw = os.environ.get(GATE_JOBS_ENV, "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError:
+            jobs = 0
+        if jobs < 1:
+            raise ValueError(f"{GATE_JOBS_ENV} must be a positive integer, got {raw!r}")
+        return jobs
+    return max(1, DEFAULT_HEAVY_JOBS - busy)
 
 
 class _Background:
-    """Run *work* in a daemon thread, so an interrupt of the main thread is not held up by it."""
+    """Run each of *works* in daemon threads, at most *workers* at once, so an interrupt of the
+    main thread is not held up by them.  ``result`` returns their gates in the order of *works*,
+    whatever order they finished in."""
 
-    def __init__(self, work: Callable[[], list[Gate]]) -> None:
-        self._work = work
-        self._value: list[Gate] = []
-        self._error: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, name="contrib-check-gates", daemon=True)
-        self._thread.start()
+    def __init__(self, works: list[Callable[[], list[Gate]]], workers: int = 1) -> None:
+        self._works = works
+        self._values: list[list[Gate]] = [[] for _ in works]
+        self._errors: list[BaseException | None] = [None for _ in works]
+        self._next = 0
+        self._lock = threading.Lock()
+        self._threads = [
+            threading.Thread(target=self._drain, name=f"contrib-check-gates-{index}", daemon=True)
+            for index in range(max(1, min(workers, len(works))) if works else 0)
+        ]
+        for thread in self._threads:
+            thread.start()
 
-    def _run(self) -> None:
-        try:
-            self._value = self._work()
-        except BaseException as error:  # noqa: BLE001 -- handed to the main thread as raised
-            self._error = error
+    def _drain(self) -> None:
+        while True:
+            with self._lock:
+                index = self._next
+                if index >= len(self._works):
+                    return
+                self._next += 1
+            try:
+                self._values[index] = self._works[index]()
+            except BaseException as error:  # noqa: BLE001 -- handed to the main thread as raised
+                self._errors[index] = error
 
     def result(self) -> list[Gate]:
         # Wake every half second so Ctrl+C reaches the main thread on Windows too.
-        while self._thread.is_alive():
-            self._thread.join(0.5)
-        if self._error is not None:
-            raise self._error
-        return self._value
+        for thread in self._threads:
+            while thread.is_alive():
+                thread.join(0.5)
+        for error in self._errors:
+            if error is not None:
+                raise error
+        return [gate for value in self._values for gate in value]
 
 
 def _modules_that_edit_tracked_files(modules: list[str]) -> list[str] | None:
