@@ -158,6 +158,13 @@ typedef struct {
        fan translation of it), and nk_cli.py then builds only the one named.
        Empty builds the disc ID's only image. */
     char iso_path[NK_MAX_PATH];
+    /* Set by the caller before package_builder_start: the Nakagawa Android app (its APK)
+       a build for Android links (#3956, Experimental). Non-empty builds the stock package
+       for that app (--target android --android-apk), which nk_cli.py writes to
+       <user data>/exports/android/<disc_id>/ and never over the PC's own package; such a
+       build takes no enhancement package and logs to build_<disc_id>_android.log. Empty
+       builds the package for this PC. */
+    char android_apk_path[NK_MAX_PATH];
     /* Set by the caller before package_builder_start: the verified release bundle
        (#1285) whose msys64/ucrt64/bin leads the build child's PATH. Empty selects
        <user data root>/prerequisites, the per-user download. */

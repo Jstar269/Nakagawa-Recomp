@@ -632,6 +632,31 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertRegex(self.cmake_text, rf"add_test\(NAME \S+ COMMAND {target}\b",
                              f"CMakeLists.txt runs no {target}")
 
+    def test_package_builder_test_definitions_parity(self) -> None:
+        """test_package_builder gets the same compile definitions from both builds (#3924).
+
+        NK_PLAYER_UI_REGRESSION_TEST compiles the switch that keeps find_python_pass off the
+        host's own interpreters. Without it the CMake binary found a host CPython 3.15 and its
+        store-stub probe case failed, while the Makefile binary passed. Each build names its
+        own scratch directory, so only SR_SELFTEST_BUILD_ROOT's value may differ.
+        """
+        recipe = re.search(r"^define PACKAGE_BUILDER_TEST_BIN_CMD\n(.*?)^endef",
+                           (ROOT / "mk/native_ui_tests.mk").read_text(encoding="utf-8"),
+                           re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(recipe, "mk/native_ui_tests.mk has no PACKAGE_BUILDER_TEST_BIN_CMD")
+        assert recipe is not None
+        make_defs = dict(re.findall(r"(?<!\S)-D([A-Za-z_]\w*)(?:=(\S+))?", recipe.group(1)))
+        block = re.search(r"^target_compile_definitions\(test_package_builder PRIVATE\n(.*?)^\)",
+                          self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(block, "CMakeLists.txt gives test_package_builder no compile definitions")
+        assert block is not None
+        cmake_defs = dict(re.findall(r"^\s*([A-Za-z_]\w*)(?:=(\S+))?\s*$", block.group(1), re.MULTILINE))
+        self.assertIn("NK_PLAYER_UI_REGRESSION_TEST", make_defs)
+        self.assertEqual(set(cmake_defs), set(make_defs))
+        for name in set(make_defs) - {"SR_SELFTEST_BUILD_ROOT"}:
+            with self.subTest(name=name):
+                self.assertEqual(cmake_defs[name], make_defs[name])
+
     def test_public_pgf_backend_and_test_sources(self) -> None:
         """Public Make builds and both test systems compile the same reader test."""
         self.assertIn("PGF_BACKEND_SRC := src/rt/pgf_public.c", self.makefile_text)
@@ -1347,6 +1372,69 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
                 self.assertIn(f"and not in {self.TU} alone", done.stderr)
                 self.assertEqual(calls, [])
                 self.assertFalse(Path(objdir).exists())
+
+
+class SdlBootstrapWarningScopeTests(unittest.TestCase):
+    """NK_BOOTSTRAP_SDL3 builds SDL3 with SDL's own warnings, not the project's -Werror (#3614).
+
+    Runs CMakeLists.txt's own warning block and SDL3 bootstrap block in a scratch project, with
+    FETCHCONTENT_SOURCE_DIR_SDL3 pointing at a stand-in SDL source, so nothing is downloaded.
+    The stand-in, and a project target declared after the bootstrap, each compile a signed and
+    unsigned comparison: GCC 13 refused SDL's own k_rem_pio2.c for the same -Wsign-compare.
+    """
+
+    WARNING = "int nk_compare(int a, unsigned b) { return a < b; }\n"
+
+    @staticmethod
+    def _block(cmake_text: str, opener: str, indent: str) -> str:
+        start = cmake_text.index(opener)
+        end = cmake_text.index(f"\n{indent}endif()", start) + len(f"\n{indent}endif()")
+        return cmake_text[start:end]
+
+    def _harness(self, root: Path) -> Path:
+        cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        warnings = self._block(cmake_text, "if(MSVC)\n", "")
+        bootstrap = self._block(cmake_text, "    if(NOT SDL3_FOUND AND NK_BOOTSTRAP_SDL3)", "    ")
+        self.assertIn("-Werror", warnings)
+        self.assertIn("FetchContent_MakeAvailable(SDL3)", bootstrap)
+        sdl = root / "sdl"
+        sdl.mkdir()
+        (sdl / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(SDL3 LANGUAGES C)\n"
+            "add_library(sdl_stand_in STATIC k_rem_pio2.c)\n", encoding="utf-8")
+        (sdl / "k_rem_pio2.c").write_text(self.WARNING, encoding="utf-8")
+        project = root / "project"
+        project.mkdir()
+        (project / "after.c").write_text(self.WARNING, encoding="utf-8")
+        (project / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(nk_bootstrap_harness LANGUAGES C)\n"
+            f"{warnings}\noption(NK_BOOTSTRAP_SDL3 \"\" ON)\n{bootstrap}\n"
+            "add_library(nk_after STATIC after.c)\n", encoding="utf-8")
+        build = root / "build"
+        configured = subprocess.run(
+            ["cmake", "-S", str(project), "-B", str(build), "-DNK_BOOTSTRAP_SDL3=ON",
+             f"-DFETCHCONTENT_SOURCE_DIR_SDL3={sdl}", "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"],
+            capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+        return build
+
+    def _build(self, build: Path, target: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["cmake", "--build", str(build), "--target", target],
+                              capture_output=True, text=True, timeout=300, check=False)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in warning is the GCC and Clang -Wsign-compare one")
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is not installed")
+    def test_the_bootstrapped_sdl_builds_without_the_projects_werror(self):
+        with tempfile.TemporaryDirectory(prefix="nk-sdl-bootstrap-") as temporary:
+            build = self._harness(Path(temporary))
+            sdl = self._build(build, "sdl_stand_in")
+            self.assertEqual(sdl.returncode, 0,
+                             "the project's -Werror reached the bootstrapped SDL3:\n"
+                             + sdl.stdout + sdl.stderr)
+            # The project's own targets declared after the bootstrap still build with -Werror.
+            after = self._build(build, "nk_after")
+            self.assertNotEqual(after.returncode, 0, after.stdout + after.stderr)
+            self.assertIn("sign-compare", after.stdout + after.stderr)
 
 
 if __name__ == "__main__":

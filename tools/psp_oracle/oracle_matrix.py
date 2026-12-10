@@ -62,7 +62,12 @@ except ImportError:  # direct ``python tools/psp_oracle/oracle_matrix.py`` invoc
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFLIGHT_CASE = "transport-write"
-COMPANION_CASES = {"hle-self-stop-unload": "hle-self-stop-helper"}
+# Helper PRXs a case loads from host0 beside itself: each is built, staged, hashed and verified
+# with the case.
+COMPANION_CASES: dict[str, tuple[str, ...]] = {
+    "hle-self-stop-unload": ("hle-self-stop-helper",),
+    "hle-module-nostart": ("hle-nostart-helper", "hle-stoponly-helper", "hle-nostart-lib-helper"),
+}
 MAX_CASES = 64
 MAX_CASE_TIMEOUT_SECONDS = 3600
 MAX_CONTAINED_FAILURES = 4
@@ -296,9 +301,7 @@ def load_plan(path: Path, *, repo_root: Path = ROOT) -> MatrixPlan:
     staged_owners: dict[str, str] = {}
     staged_case_ids = [PREFLIGHT_CASE, *(case.case_id for case in cases)]
     for case in cases:
-        companion = COMPANION_CASES.get(case.case_id)
-        if companion is not None:
-            staged_case_ids.append(companion)
+        staged_case_ids.extend(COMPANION_CASES.get(case.case_id, ()))
     for case_id in dict.fromkeys(staged_case_ids):
         staged_name = MatrixCase(case_id, 0.0).staged_name
         owner = staged_owners.get(staged_name)
@@ -784,8 +787,8 @@ class MatrixRunner:
         plan_case_ids = {case.case_id for case in plan.cases}
         companion_ids = list(dict.fromkeys(
             companion for case in plan.cases
-            if (companion := COMPANION_CASES.get(case.case_id)) is not None
-            and companion not in plan_case_ids
+            for companion in COMPANION_CASES.get(case.case_id, ())
+            if companion not in plan_case_ids
         ))
         to_build = [MatrixCase(PREFLIGHT_CASE, 0.0)] + [
             case for case in plan.cases if case.prebuilt is None
@@ -1042,9 +1045,7 @@ class MatrixRunner:
                 terminal = CONTAINED_BUDGET_EXHAUSTED
                 break
             required_names = [PREFLIGHT_CASE, case.case_id]
-            companion = COMPANION_CASES.get(case.case_id)
-            if companion is not None:
-                required_names.append(companion)
+            required_names.extend(COMPANION_CASES.get(case.case_id, ()))
             try:
                 case_staged: dict[str, str] = {}
                 for name in dict.fromkeys(required_names):

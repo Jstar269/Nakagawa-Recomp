@@ -589,13 +589,17 @@ class AndroidAppContractTests(unittest.TestCase):
         source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
         disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
         font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("content_import_start(app, selected_path, false);", disc_route)
-        self.assertIn("content_import_start(app, path, true);", font_route)
+        self.assertIn("content_import_start(app, selected_path, NULL);", disc_route)
+        # A font pick hands the worker every picked document (#4031).
+        self.assertIn("content_import_start(app, NULL, pick);", font_route)
         starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
         worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
         self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
+        document = source.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
         self.assertIn("player_host_import_content_uri(", worker)
-        self.assertEqual(source.count("player_host_import_content_uri("), 1)
+        self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
+        self.assertIn("player_host_import_content_uri(", document)
+        self.assertEqual(source.count("player_host_import_content_uri("), 2)
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
@@ -610,7 +614,19 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
         self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
-        self.assertIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # The font picker's whole list is queued, not its first path alone (#4031).
+        self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
+        self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # A document imported after its check is held to what the check found: the second
+        # copy may carry other bytes or another name.
+        consume = main.split("static bool content_import_font(", 1)[1].split("\n}", 1)[0]
+        self.assertIn(
+            "    if (job->font_checked) {\n"
+            "        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,",
+            consume,
+        )
+        document = main.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("    job->font_checked = checked;\n", document)
 
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'
@@ -1637,6 +1653,35 @@ class AndroidPackageExportTests(unittest.TestCase):
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
         self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
+
+    def test_the_player_knows_every_refusal_and_names_the_pinned_ndk(self) -> None:
+        # The player's Build for Android dialog reads the code a refusal starts with: its
+        # table is exactly the ANDROID_* codes nk_cli.py refuses an export with, and its NDK
+        # screen names the version discovery accepts.
+        cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
+        refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
+        refusals.discard("ANDROID_EXPORT_ENV")
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        self.assertEqual(set(re.findall(r'"(ANDROID_[A-Z0-9_]+)"', table.group(1))), refusals)
+        text = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        for name in ("NK_UI_EN_REMOVE_ANDROID_NDK_NOTE", "NK_UI_EN_REMOVE_ANDROID_NDK_STEPS"):
+            line = re.search(rf"#define {name} (.*)", text)
+            self.assertIsNotNone(line, name)
+            assert line is not None
+            self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
+        # The result card sends the export to the folder the app's launcher imports from.
+        launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                    "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn('getExternalFilesDir("package-import")', launcher)
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
+        assert steps is not None
+        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,

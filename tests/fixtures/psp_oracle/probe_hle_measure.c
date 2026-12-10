@@ -19,6 +19,8 @@
 // imports no InitStart call, and hle-utility-dialogs (PSP-HLE-UTILITY-DIALOG-001), which opens
 // the savedata, gamedata install, netconf and game sharing dialogs in game context and never
 // answers them (cases 189-191 open one of them each and wait for a person to dismiss it), and
+// hle-module-nostart (PSP-HLE-MODULE-NOSTART-001, case 196: start, stop, unload and reload of
+// helper modules with no start routine, cases 197-199), and
 // hle-nickname-limit (PSP-HLE-NICKNAME-001, case 164), which reads the owner_name
 // key's type and size and the system-parameter string's length refusals and records no value bytes,
 // and hle-io-trunc (PSP-HLE-IO-TRUNC-001, case 105), which records what PSP_O_TRUNC shows on a
@@ -93,12 +95,13 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_STD_HANDLES 156
 #define HLE_CASE_AUDIO_REST 159
 #define HLE_CASE_SELF_STOP 167
+#define HLE_CASE_MODULE_NOSTART 196
 #define HLE_CASE_UTILITY_DIALOGS 161
 #define HLE_CASE_UTILITY_NETCONF_SHARING 166
 #define HLE_CASE_UTILITY_ATTENDED_NETCONF 189
 #define HLE_CASE_UTILITY_ATTENDED_SHARING 190
 #define HLE_CASE_UTILITY_ATTENDED_GAMEDATA 191
-#define HLE_CASE_ADHOCCTL_SWITCH 198
+#define HLE_CASE_ADHOCCTL_SWITCH 204
 #define HLE_CASE_IO_SEEK 162
 #define HLE_CASE_IO_SEEK_EDGES 186
 #define HLE_CASE_NICKNAME_LIMIT 164
@@ -183,6 +186,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-self-stop-unload"
 #define HLE_TEST_ID "PSP-HLE-SELFSTOP-001"
 #define HLE_LOG "host0:/hle_self_stop_unload_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MODULE_NOSTART
+#define HLE_CAMPAIGN_ID "hle-module-nostart"
+#define HLE_TEST_ID "PSP-HLE-MODULE-NOSTART-001"
+#define HLE_LOG "host0:/hle_module_nostart_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST
 #define HLE_CAMPAIGN_ID "hle-audio-rest"
 #define HLE_TEST_ID "PSP-HLE-AUDIO-REST-001"
@@ -3539,6 +3546,471 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_SELF_STOP */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MODULE_NOSTART
+
+/* #3939: the module manager's lifecycle for modules that declare no start routine. Three
+   helper PRXs (probe_hle_nostart_helper.c), each linked without crt0_prx and with no ELF entry,
+   are loaded from host0 beside this probe:
+   - hle_nostart_helper.prx (case 197): no module_start, no module_stop; exports only
+     module_info.
+   - hle_nostart_lib_helper.prx (case 199): the same plus one user library export, as a plain
+     library module on a game disc has.
+   - hle_stoponly_helper.prx (case 198): a module_stop and no start routine. Its module_stop
+     writes a marker, the argument size and a call count into s_ns_stop_words; every
+     sceKernelStopModule here passes a 4-byte argument block holding that buffer's address.
+   No helper has a thread, so nothing here waits on one.
+
+   Every cell loads its own instance (the first three share one) and records raw return
+   values; a status word is preset to HLE_SENTINEL, so a status the call did not write reads
+   0xa5a5a5a5. Each instance is tracked until an unload succeeds, and nostart-cleanup stops and
+   unloads whatever is left, so the probe leaves the module list as it found it. The text
+   address is sceKernelQueryModuleInfo's text_addr; "id-by-addr" is
+   sceKernelGetModuleIdByAddress of that address. Cells, in the order run:
+
+   nostart-load-query          load, query (rc, entry_addr, gp, text_addr, text_size, data,
+                               bss, attribute, nsegment), id-by-addr after the load
+   nostart-start               start rc, status, id-by-addr after the start
+   nostart-unload-started      unload right after the start: rc, id-by-addr after, query rc
+   nostart-unload-started-stop only if that unload was refused: stop rc, status, unload rc,
+                               id-by-addr (else every word is the sentinel)
+   nostart-stop-unload         fresh: load, start rc, status, stop rc, status, unload rc,
+                               id-by-addr
+   nostart-stop-loaded         fresh: stop before any start (rc, status), then unload rc,
+                               id-by-addr
+   nostart-start-twice         fresh: start rc, status, a second start rc, status, then stop
+                               rc, unload rc
+   nostart-reload-loaded       load A; load B of the same path while A is loaded and not
+                               started; unload B, unload A
+   nostart-reload-started      load A, start A; load B while A is started; start, stop and
+                               unload B if it loaded; stop and unload A
+   nostart-reload-after-unload load A, unload A; load C, start, stop, unload C; load D,
+                               unload D (are the UIDs and text addresses reused?)
+   nostart-lib-load-start      the library helper: load, query, start rc, status
+   nostart-lib-reload-started  a second load of it while the first is started; unload it
+   nostart-lib-unload-started  unload the started first instance (rc), then stop and unload
+                               if refused
+   stoponly-load-query         the stop-only helper: load, query
+   stoponly-unload-started     start rc, status, unload rc with no stop, the stop marker
+                               words, id-by-addr
+   stoponly-unload-started-stop only if that unload was refused: stop rc, status, marker
+                               words, unload rc
+   stoponly-stop-unload        fresh: start, stop rc, status, marker words, unload rc,
+                               id-by-addr
+   nostart-cleanup             instances left before the cleanup, then per instance (up to
+                               four) stop rc and unload rc */
+
+#define NS_PATH "host0:/hle_nostart_helper.prx"
+#define NS_LIB_PATH "host0:/hle_nostart_lib_helper.prx"
+#define NS_STOP_PATH "host0:/hle_stoponly_helper.prx"
+#define NS_MAX_LIVE 12u
+#define NS_WORDS 16u
+
+static SceUID s_ns_live[NS_MAX_LIVE];
+static uint32_t s_ns_stop_words[4] __attribute__((aligned(64)));
+static SceKernelModuleInfo s_ns_info __attribute__((aligned(16)));
+
+static void ns_track(SceUID uid)
+{
+    if (uid < 0) {
+        return;
+    }
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        if (s_ns_live[i] < 0) {
+            s_ns_live[i] = uid;
+            return;
+        }
+    }
+}
+
+static SceUID ns_load(const char *path, const char *step)
+{
+    hle_step(step);
+    const SceUID uid = sceKernelLoadModule(path, 0, NULL);
+    ns_track(uid);
+    return uid;
+}
+
+static uint32_t ns_unload(SceUID uid)
+{
+    const int rc = sceKernelUnloadModule(uid);
+    if (rc >= 0) {
+        for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+            if (s_ns_live[i] == uid) {
+                s_ns_live[i] = -1;
+            }
+        }
+    }
+    return (uint32_t)rc;
+}
+
+static uint32_t ns_start(SceUID uid, uint32_t *status_out)
+{
+    int status = (int)HLE_SENTINEL;
+    const int rc = sceKernelStartModule(uid, 0, NULL, &status, NULL);
+    *status_out = (uint32_t)status;
+    return (uint32_t)rc;
+}
+
+static uint32_t ns_stop(SceUID uid, uint32_t *status_out)
+{
+    int status = (int)HLE_SENTINEL;
+    uint32_t arg = (uint32_t)(uintptr_t)s_ns_stop_words;
+    const int rc = sceKernelStopModule(uid, sizeof(arg), &arg, &status, NULL);
+    *status_out = (uint32_t)status;
+    return (uint32_t)rc;
+}
+
+/* sceKernelQueryModuleInfo into s_ns_info; returns its rc. */
+static uint32_t ns_query(SceUID uid)
+{
+    memset(&s_ns_info, 0xA5, sizeof(s_ns_info));
+    s_ns_info.size = sizeof(s_ns_info);
+    return (uint32_t)sceKernelQueryModuleInfo(uid, &s_ns_info);
+}
+
+static uint32_t ns_text(SceUID uid)
+{
+    if (uid < 0 || (int)ns_query(uid) < 0) {
+        return HLE_SENTINEL;
+    }
+    return s_ns_info.text_addr;
+}
+
+static uint32_t ns_id_by_addr(uint32_t address)
+{
+    if (address == HLE_SENTINEL) {
+        return HLE_SENTINEL;
+    }
+    return (uint32_t)sceKernelGetModuleIdByAddress((const void *)(uintptr_t)address);
+}
+
+static void ns_fill(uint32_t *out)
+{
+    for (unsigned i = 0; i < NS_WORDS; i++) {
+        out[i] = HLE_SENTINEL;
+    }
+}
+
+static void ns_marker_reset(void)
+{
+    s_ns_stop_words[0] = HLE_SENTINEL;
+    s_ns_stop_words[1] = HLE_SENTINEL;
+    s_ns_stop_words[2] = 0;
+    s_ns_stop_words[3] = HLE_SENTINEL;
+}
+
+/* Load and query one instance: out[0] load, out[1] query rc, out[2..9] the info fields,
+   out[10] id-by-addr of the text address. Returns the text address (or the sentinel). */
+static uint32_t ns_load_query(const char *path, const char *step, SceUID *uid, uint32_t *out)
+{
+    *uid = ns_load(path, step);
+    out[0] = (uint32_t)*uid;
+    if (*uid < 0) {
+        return HLE_SENTINEL;
+    }
+    out[1] = ns_query(*uid);
+    if ((int)out[1] < 0) {
+        return HLE_SENTINEL;
+    }
+    out[2] = s_ns_info.entry_addr;
+    out[3] = s_ns_info.gp_value;
+    out[4] = s_ns_info.text_addr;
+    out[5] = s_ns_info.text_size;
+    out[6] = s_ns_info.data_size;
+    out[7] = s_ns_info.bss_size;
+    out[8] = s_ns_info.attribute;
+    out[9] = (uint32_t)(uint8_t)s_ns_info.nsegment;
+    out[10] = ns_id_by_addr(s_ns_info.text_addr);
+    return s_ns_info.text_addr;
+}
+
+static void ns_plain_cells(void)
+{
+    uint32_t out[NS_WORDS];
+    uint32_t status;
+
+    /* The first instance: load, start, unload with no stop. */
+    SceUID first;
+    ns_fill(out);
+    const uint32_t text = ns_load_query(NS_PATH, "nostart-load", &first, out);
+    hle_record("nostart-load-query", "PASS", out[0], out, 11);
+    if (first < 0) {
+        return;
+    }
+
+    ns_fill(out);
+    hle_step("nostart-start");
+    out[0] = ns_start(first, &status);
+    out[1] = status;
+    out[2] = ns_id_by_addr(text);
+    hle_record("nostart-start", "PASS", out[0], out, 3);
+
+    ns_fill(out);
+    hle_step("nostart-unload-started");
+    out[0] = ns_unload(first);
+    out[1] = ns_id_by_addr(text);
+    out[2] = ns_query(first);
+    hle_record("nostart-unload-started", "PASS", out[0], out, 3);
+
+    /* Whether that unload was refused is read from the live list (an unload that succeeds
+       untracks the instance). */
+    ns_fill(out);
+    int still_loaded = 0;
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        if (s_ns_live[i] == first) {
+            still_loaded = 1;
+        }
+    }
+    if (still_loaded) {
+        hle_step("nostart-unload-started-stop");
+        out[0] = ns_stop(first, &status);
+        out[1] = status;
+        out[2] = ns_unload(first);
+        out[3] = ns_id_by_addr(text);
+    }
+    hle_record("nostart-unload-started-stop", "PASS", out[0], out, 4);
+
+    /* Start, stop, then unload, on a fresh instance. */
+    SceUID uid;
+    ns_fill(out);
+    uid = ns_load(NS_PATH, "nostart-stop-unload");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        const uint32_t t = ns_text(uid);
+        out[1] = ns_start(uid, &status);
+        out[2] = status;
+        out[3] = ns_stop(uid, &status);
+        out[4] = status;
+        out[5] = ns_unload(uid);
+        out[6] = ns_id_by_addr(t);
+    }
+    hle_record("nostart-stop-unload", "PASS", out[3], out, 7);
+
+    /* A stop before any start, then an unload of the never-started instance. */
+    ns_fill(out);
+    uid = ns_load(NS_PATH, "nostart-stop-loaded");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        const uint32_t t = ns_text(uid);
+        out[1] = ns_stop(uid, &status);
+        out[2] = status;
+        out[3] = ns_unload(uid);
+        out[4] = ns_id_by_addr(t);
+    }
+    hle_record("nostart-stop-loaded", "PASS", out[1], out, 5);
+
+    /* A second start of a started instance. */
+    ns_fill(out);
+    uid = ns_load(NS_PATH, "nostart-start-twice");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        out[1] = ns_start(uid, &status);
+        out[2] = status;
+        out[3] = ns_start(uid, &status);
+        out[4] = status;
+        out[5] = ns_stop(uid, &status);
+        out[6] = ns_unload(uid);
+    }
+    hle_record("nostart-start-twice", "PASS", out[3], out, 7);
+
+    /* A second load of the same path while the first is loaded and not started. */
+    ns_fill(out);
+    SceUID a = ns_load(NS_PATH, "nostart-reload-loaded");
+    out[0] = (uint32_t)a;
+    if (a >= 0) {
+        out[2] = ns_text(a);
+        const SceUID b = ns_load(NS_PATH, "nostart-reload-loaded-second");
+        out[1] = (uint32_t)b;
+        if (b >= 0) {
+            out[3] = ns_text(b);
+            out[4] = ns_unload(b);
+        }
+        out[5] = ns_unload(a);
+    }
+    hle_record("nostart-reload-loaded", "PASS", out[1], out, 6);
+
+    /* A second load while the first is started. */
+    ns_fill(out);
+    a = ns_load(NS_PATH, "nostart-reload-started");
+    out[0] = (uint32_t)a;
+    if (a >= 0) {
+        out[2] = ns_text(a);
+        out[3] = ns_start(a, &status);
+        const SceUID b = ns_load(NS_PATH, "nostart-reload-started-second");
+        out[1] = (uint32_t)b;
+        if (b >= 0) {
+            out[4] = ns_text(b);
+            out[5] = ns_start(b, &status);
+            out[6] = ns_stop(b, &status);
+            out[7] = ns_unload(b);
+        }
+        out[8] = ns_stop(a, &status);
+        out[9] = ns_unload(a);
+    }
+    hle_record("nostart-reload-started", "PASS", out[1], out, 10);
+
+    /* Loads after an unload: are the UID and the text address reused? */
+    ns_fill(out);
+    a = ns_load(NS_PATH, "nostart-reload-after-unload");
+    out[0] = (uint32_t)a;
+    if (a >= 0) {
+        out[1] = ns_text(a);
+        out[2] = ns_unload(a);
+        const SceUID c = ns_load(NS_PATH, "nostart-reload-after-unload-c");
+        out[3] = (uint32_t)c;
+        if (c >= 0) {
+            out[4] = ns_text(c);
+            out[5] = ns_start(c, &status);
+            out[6] = ns_stop(c, &status);
+            out[7] = ns_unload(c);
+            const SceUID d = ns_load(NS_PATH, "nostart-reload-after-unload-d");
+            out[8] = (uint32_t)d;
+            if (d >= 0) {
+                out[9] = ns_text(d);
+                out[10] = ns_unload(d);
+            }
+        }
+    }
+    hle_record("nostart-reload-after-unload", "PASS", out[3], out, 11);
+}
+
+static void ns_library_cells(void)
+{
+    uint32_t out[NS_WORDS];
+    uint32_t status;
+    SceUID first;
+
+    ns_fill(out);
+    const uint32_t text = ns_load_query(NS_LIB_PATH, "nostart-lib-load", &first, out);
+    if (first >= 0) {
+        out[11] = ns_start(first, &status);
+        out[12] = status;
+        out[13] = ns_id_by_addr(text);
+    }
+    hle_record("nostart-lib-load-start", "PASS", out[11], out, 14);
+    if (first < 0) {
+        return;
+    }
+
+    ns_fill(out);
+    const SceUID b = ns_load(NS_LIB_PATH, "nostart-lib-reload-started");
+    out[0] = (uint32_t)b;
+    if (b >= 0) {
+        out[1] = ns_text(b);
+        out[2] = ns_unload(b);
+    }
+    hle_record("nostart-lib-reload-started", "PASS", out[0], out, 3);
+
+    ns_fill(out);
+    hle_step("nostart-lib-unload-started");
+    out[0] = ns_unload(first);
+    out[1] = ns_id_by_addr(text);
+    if ((int)out[0] < 0) {
+        out[2] = ns_stop(first, &status);
+        out[3] = status;
+        out[4] = ns_unload(first);
+        out[5] = ns_id_by_addr(text);
+    }
+    hle_record("nostart-lib-unload-started", "PASS", out[0], out, 6);
+}
+
+static void ns_stop_only_cells(void)
+{
+    uint32_t out[NS_WORDS];
+    uint32_t status;
+    SceUID first;
+
+    ns_fill(out);
+    const uint32_t text = ns_load_query(NS_STOP_PATH, "stoponly-load", &first, out);
+    hle_record("stoponly-load-query", "PASS", out[0], out, 11);
+    if (first < 0) {
+        return;
+    }
+
+    ns_fill(out);
+    ns_marker_reset();
+    hle_step("stoponly-unload-started");
+    out[0] = ns_start(first, &status);
+    out[1] = status;
+    out[2] = ns_unload(first);
+    out[3] = s_ns_stop_words[0];
+    out[4] = s_ns_stop_words[1];
+    out[5] = s_ns_stop_words[2];
+    out[6] = ns_id_by_addr(text);
+    const int refused = (int)out[2] < 0;
+    hle_record("stoponly-unload-started", "PASS", out[2], out, 7);
+
+    ns_fill(out);
+    if (refused) {
+        ns_marker_reset();
+        hle_step("stoponly-unload-started-stop");
+        out[0] = ns_stop(first, &status);
+        out[1] = status;
+        out[2] = s_ns_stop_words[0];
+        out[3] = s_ns_stop_words[1];
+        out[4] = s_ns_stop_words[2];
+        out[5] = ns_unload(first);
+        out[6] = ns_id_by_addr(text);
+    }
+    hle_record("stoponly-unload-started-stop", "PASS", out[0], out, 7);
+
+    ns_fill(out);
+    ns_marker_reset();
+    const SceUID uid = ns_load(NS_STOP_PATH, "stoponly-stop-unload");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        const uint32_t t = ns_text(uid);
+        out[1] = ns_start(uid, &status);
+        out[2] = ns_stop(uid, &status);
+        out[3] = status;
+        out[4] = s_ns_stop_words[0];
+        out[5] = s_ns_stop_words[1];
+        out[6] = s_ns_stop_words[2];
+        out[7] = ns_unload(uid);
+        out[8] = ns_id_by_addr(t);
+    }
+    hle_record("stoponly-stop-unload", "PASS", out[2], out, 9);
+}
+
+static int hle_run(void)
+{
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        s_ns_live[i] = -1;
+    }
+    ns_marker_reset();
+    ns_plain_cells();
+    ns_library_cells();
+    ns_stop_only_cells();
+
+    /* Leave the module list as found: stop and unload every instance still loaded. */
+    uint32_t out[NS_WORDS];
+    ns_fill(out);
+    uint32_t left = 0;
+    uint32_t slot = 1;
+    hle_step("nostart-cleanup");
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        const SceUID uid = s_ns_live[i];
+        if (uid < 0) {
+            continue;
+        }
+        left++;
+        uint32_t status;
+        const uint32_t stop_rc = ns_stop(uid, &status);
+        const uint32_t unload_rc = ns_unload(uid);
+        if (slot + 1u < 9u) {
+            out[slot] = stop_rc;
+            out[slot + 1u] = unload_rc;
+            slot += 2u;
+        }
+    }
+    out[0] = left;
+    hle_record("nostart-cleanup", "PASS", left, out, 9);
+    return 1;
+}
+
+#endif /* HLE_CASE_MODULE_NOSTART */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST

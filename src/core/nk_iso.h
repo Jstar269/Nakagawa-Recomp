@@ -309,7 +309,9 @@ typedef bool (*NkIsoProgressCallback)(const char *relative_path,
  * earlier member's file. A member that aliases an existing host file, has
  * bytes outside ASCII in its name, or matches an adjacent XB archive's
  * "<archive>.d" output folder (nk_xb_is_archive_name) is refused by name
- * with NK_ERROR_INVALID_ISO. */
+ * with NK_ERROR_INVALID_ISO. So is a top-level staged entry, a member under
+ * the "." root or a root's first component, that is stored as EBOOT.BIN or
+ * EXTRACTED, setup's own folder ([STAGE_RESERVED_NAME]). */
 NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                              const char *const *loose_content_roots,
                              size_t loose_content_root_count,

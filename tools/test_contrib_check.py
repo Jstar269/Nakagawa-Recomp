@@ -15,17 +15,20 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator, Mapping
 import contextlib
+import dataclasses
 from contextlib import contextmanager, redirect_stdout
 import io
+import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import subprocess
 import sys
 import tempfile
 from textwrap import dedent
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -146,6 +149,78 @@ class TestRouting(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 contrib_check.changed_paths("unrelated")
         self.assertIn("no common ancestor", str(raised.exception))
+
+    @staticmethod
+    def _git_answers(**answers: _Completed):
+        """A ``_git`` stand-in that answers each Git subcommand from *answers*."""
+        def fake(*args: str, check: bool = True) -> _Completed:
+            return answers[args[0].replace("-", "_")]
+        return fake
+
+    def test_a_failed_git_query_is_the_named_stop_not_an_empty_change(self) -> None:
+        """Failing-before (#3658): `git status` failing with empty stdout read as nothing uncommitted,
+        so contrib-check reported zero changed paths and ended clean; a failed `git diff` was read the
+        same way (and with the real check=True surfaced as a traceback)."""
+        merge_base = _Completed(0, "a" * 40 + "\n")
+        for query, answers, diagnostic in (
+            ("git status", {"merge_base": merge_base, "diff": _Completed(0),
+                            "status": _Completed(128, "", "fatal: cannot read index\n")},
+             "fatal: cannot read index"),
+            ("git diff", {"merge_base": merge_base,
+                          "diff": _Completed(128, "", "fatal: cannot read tree\n"),
+                          "status": _Completed(0)},
+             "fatal: cannot read tree"),
+        ):
+            with self.subTest(query=query):
+                output = io.StringIO()
+                with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(**answers)), \
+                        mock.patch.object(contrib_check.ci_paths, "classify") as classify, \
+                        redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+                    contrib_check.main(["--base", "origin/main"])
+                message = str(raised.exception.code)
+                self.assertIn(f"contrib-check: cannot list the changed paths: {query}", message)
+                self.assertIn(diagnostic, message)
+                self.assertIn("exited 128", message)
+                classify.assert_not_called()   # stopped before routing
+                self.assertNotIn("changed path(s)", output.getvalue())
+        # A successful empty diff and status still report zero paths.
+        with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                merge_base=merge_base, diff=_Completed(0), status=_Completed(0))):
+            self.assertEqual(contrib_check.changed_paths("origin/main"), [])
+
+    def test_an_uncommitted_deletion_still_routes(self) -> None:
+        """Failing-before (#3658): an unstaged (` D`) or staged (`D `) deletion was dropped from the
+        changed paths, so the documentation check and the deleted page's reader tests did not run; a
+        committed deletion was already kept."""
+        merge_base = _Completed(0, "a" * 40 + "\n")
+        for code in (" D", "D ", "AD"):
+            with self.subTest(code=code):
+                with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                        merge_base=merge_base, diff=_Completed(0),
+                        status=_Completed(0, f"{code} docs/guide.md\0 M tools/a.py\0"))):
+                    self.assertEqual(contrib_check.changed_paths("origin/main"),
+                                     ["docs/guide.md", "tools/a.py"])
+        # A rename still names its new path once; its source field is not read as a status entry.
+        with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                merge_base=merge_base, diff=_Completed(0),
+                status=_Completed(0, "R  docs/new.md\0docs/old.md\0"))):
+            self.assertEqual(contrib_check.changed_paths("origin/main"), ["docs/new.md"])
+        # Routing gets the deleted page; markdownlint, which opens each file, gets only what exists.
+        page = "docs/" + "no_such_deleted_page.md"   # split: no test module names it (#3361)
+        gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        with mock.patch.object(contrib_check, "_git", side_effect=self._git_answers(
+                merge_base=merge_base, diff=_Completed(0), status=_Completed(0, f" D {page}\0"))), \
+                mock.patch.object(contrib_check, "unit_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "markdown_gate", return_value=gate) as markdown, \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "docs_gate", return_value=gate) as docs, \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", return_value=(gate, gate)), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
+                mock.patch("sys.stdout"):
+            contrib_check.run("origin/main")
+        markdown.assert_called_once_with([])
+        docs.assert_called_once_with([page])
 
     def test_a_tools_data_file_selects_the_test_modules_that_name_it(self) -> None:
         """Failing-before: hosted CI routes a changed tools/*.json, *.toml or tools/README.md to
@@ -1164,7 +1239,283 @@ class TestClassLevelRouting(unittest.TestCase):
         self.assertEqual(failing.status, contrib_check.FAIL)
         self.assertIn("FAIL: tools.test_narrowed.Fails.test_fail", failing.detail)
         self.assertEqual(whole.status, contrib_check.FAIL)
-        self.assertIn("tools.test_narrowed (1 class(es): Passes) PASS", output.getvalue())
+        # A narrowed run never reads as the whole module's result, in its own line or the summary.
+        self.assertIn("tools.test_narrowed NARROWED to 1 class(es), not the whole module (Passes) PASS",
+                      output.getvalue())
+        self.assertIn("only some classes (tools.test_narrowed); hosted CI runs every module whole", passing.detail)
+        self.assertIn("only some classes (tools.test_narrowed)", failing.detail)
+        self.assertNotIn("only some classes", whole.detail)
+
+
+class TestDocumentClassRouting(unittest.TestCase):
+    """#3928: a module selected only for naming a changed prose document runs the classes whose
+    code names it and every class its review does not let a document change drop; anything less
+    certain runs it whole.  Each row is a changed-path set and the exact selection."""
+
+    BODY = """
+        import subprocess
+
+        class ReadsReadme(unittest.TestCase):
+            def test_it(self):
+                (ROOT / "README.md").read_text()
+
+        class ReadsSetup(unittest.TestCase):
+            PAGE = "docs/SETUP.md"
+
+        class Builds(unittest.TestCase):
+            def test_it(self):
+                # Mentions AGENTS.md and README.md in a comment only.
+                subprocess.run(["make", "player"])
+
+        class Light(unittest.TestCase):
+            pass
+
+        class UsesBuilds(unittest.TestCase):
+            def test_it(self):
+                Builds("test_it")
+    """
+
+    REVIEW = contrib_check.NarrowableModule(
+        keep={"Light": "always", "UsesBuilds": "always", "ReadsReadme": "x", "ReadsSetup": "x", "Builds": "x"},
+        drop={},
+        document_drop={
+            "ReadsReadme": ((), "reads README.md by name"),
+            "ReadsSetup": ((), "names docs/SETUP.md"),
+            "Builds": (("process",), "its build reads no prose document"),
+        },
+    )
+
+    def route(self, changed: list[str], *, body: str | None = None,
+              review: contrib_check.NarrowableModule | None = REVIEW, source_set_changed: bool = False,
+              env: dict[str, str] | None = None) -> dict[str, tuple[str, ...] | None]:
+        reviews = {} if review is None else {"tools.test_docs": review}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "src" / "rt" / "alpha.c").write_text("int x;\n", encoding="utf-8")
+            (root / "tools").mkdir()
+            (root / "tools" / "test_docs.py").write_text(
+                TestClassLevelRouting.PREAMBLE + dedent(self.BODY if body is None else body), encoding="utf-8")
+            clean = {key: value for key, value in os.environ.items() if key != contrib_check.WHOLE_MODULES_ENV}
+            with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                    mock.patch.object(contrib_check, "ROOT", root), \
+                    mock.patch.object(contrib_check, "NARROWABLE_MODULES", reviews), \
+                    mock.patch.object(contrib_check, "TREE_READER_TESTS", {}):
+                selection: dict[str, tuple[str, ...] | None] = contrib_check.python_test_selection(
+                    changed, source_set_changed=source_set_changed)
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules(changed),
+                                 "class-level routing must select exactly the modules module routing selects")
+                return selection
+
+    def test_the_routing_table(self) -> None:
+        light = ("Light", "UsesBuilds")
+        table: list[tuple[list[str], tuple[str, ...] | None]] = [
+            # A prose page a class names: that class and every class the review keeps.
+            (["README.md"], ("Light", "ReadsReadme", "UsesBuilds")),
+            (["docs/SETUP.md"], ("Light", "ReadsSetup", "UsesBuilds")),
+            (["README.md", "docs/SETUP.md"], ("Light", "ReadsReadme", "ReadsSetup", "UsesBuilds")),
+            # Named only in a comment: no class reads it by name, so only the kept classes run.
+            (["AGENTS.md"], light),
+            # The same file name outside the prose set (an asset's README, a deeper docs folder).
+            (["assets/README.md"], None),
+            (["docs/cleanroom/README.md"], None),
+            (["README.md", "assets/README.md"], None),
+            # Anything a dropped class could read beside the page: the Makefile, mk/, a tool or
+            # helper, the test module itself, the router, a fixture.
+            (["README.md", "Makefile"], None),
+            (["README.md", "mk/pipeline.mk"], None),
+            (["README.md", "tools/scratch_dir.py"], None),
+            (["README.md", "tools/test_docs.py"], None),
+            (["README.md", "tools/contrib_check.py"], None),
+            (["README.md", "tests/fixtures/x/README.md"], None),
+            # A source no class names beside the page: Builds may compile it, and the source review
+            # does not let a source change drop Builds, so the page cannot drop it either.
+            (["README.md", "src/rt/alpha.c"], None),
+            (["AGENTS.md", "src/rt/alpha.c"], None),
+        ]
+        for changed, expected in table:
+            with self.subTest(changed=changed):
+                self.assertEqual(self.route(changed).get("tools.test_docs", "absent"), expected)
+        # Only a class both reviews drop stays out: with a source review that drops Builds the page
+        # beside the source leaves Builds out again, while ReadsSetup, which only the document
+        # review drops, now runs.
+        source_reviewed = dataclasses.replace(self.REVIEW, drop={"Builds": (("process",), "compiles nothing")})
+        self.assertEqual(self.route(["README.md", "src/rt/alpha.c"], review=source_reviewed)["tools.test_docs"],
+                         ("Light", "ReadsReadme", "ReadsSetup", "UsesBuilds"))
+
+    def test_the_document_rule_alone_never_narrows_for_a_page_outside_the_prose_set(self) -> None:
+        """``_document_test_classes`` holds its own line: ``narrowing_blockers`` also stops these
+        changes, and neither check may lean on the other."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools" / "test_docs.py").write_text(
+                TestClassLevelRouting.PREAMBLE + dedent(self.BODY), encoding="utf-8")
+            with mock.patch.object(contrib_check, "NARROWABLE_MODULES", {"tools.test_docs": self.REVIEW}):
+                for changed, expected in (
+                    (["README.md"], ("Light", "ReadsReadme", "UsesBuilds")),
+                    (["assets/README.md"], None),
+                    (["README.md", "docs/cleanroom/README.md"], None),
+                ):
+                    with self.subTest(changed=changed):
+                        self.assertEqual(contrib_check._document_test_classes(changed, root),
+                                         {"tools.test_docs": expected})
+
+    def test_uncertain_document_routes_run_whole(self) -> None:
+        cases = {
+            "not on the list": dict(review=None),
+            "a review with no document_drop": dict(
+                review=contrib_check.NarrowableModule(keep={"Light": "x"}, drop={"Builds": (("process",), "x")})),
+            "the whole-module switch": dict(env={contrib_check.WHOLE_MODULES_ENV: "1"}),
+            "a source added or removed": dict(source_set_changed=True),
+            "a module-scope literal names it": dict(body=dedent(self.BODY) + '\nPAGE = "README.md"\n'),
+            "load_tests": dict(body=dedent(self.BODY) + "\ndef load_tests(loader, tests, pattern):\n    return tests\n"),
+        }
+        for label, options in cases.items():
+            with self.subTest(label):
+                self.assertIsNone(self.route(["README.md"], **options)["tools.test_docs"])
+
+    def test_a_dropped_class_whose_reads_changed_runs(self) -> None:
+        review = contrib_check.NarrowableModule(
+            keep={}, drop={},
+            document_drop={**self.REVIEW.document_drop, "Builds": ((), "reviewed before it started make")})
+        self.assertEqual(self.route(["AGENTS.md"], review=review)["tools.test_docs"],
+                         ("Builds", "Light", "UsesBuilds"))
+
+    def test_a_class_that_names_a_dropped_reader_runs_with_it(self) -> None:
+        body = self.BODY + """
+        class ChecksReadme(ReadsReadme):
+            pass
+        """
+        review = contrib_check.NarrowableModule(
+            keep={}, drop={}, document_drop={**self.REVIEW.document_drop, "ChecksReadme": ((), "x")})
+        self.assertEqual(self.route(["README.md"], body=body, review=review)["tools.test_docs"],
+                         ("ChecksReadme", "Light", "ReadsReadme", "UsesBuilds"))
+
+    def test_a_source_and_a_document_change_run_the_classes_either_needs(self) -> None:
+        body = self.BODY + """
+        class ReadsAlpha(unittest.TestCase):
+            SOURCE = "src/rt/alpha.c"
+        """
+        review = contrib_check.NarrowableModule(
+            keep={"Light": "x", "UsesBuilds": "x", "Builds": "x", "ReadsReadme": "x", "ReadsSetup": "x"},
+            drop={"ReadsAlpha": ((), "names its file"), "ReadsReadme": ((), "x"), "ReadsSetup": ((), "x")},
+            document_drop={**self.REVIEW.document_drop, "ReadsAlpha": ((), "x")})
+        self.assertEqual(self.route(["src/rt/alpha.c"], body=body, review=review)["tools.test_docs"],
+                         ("Builds", "Light", "ReadsAlpha", "UsesBuilds"))
+        self.assertEqual(self.route(["README.md"], body=body, review=review)["tools.test_docs"],
+                         ("Light", "ReadsReadme", "UsesBuilds"))
+        self.assertEqual(self.route(["src/rt/alpha.c", "README.md"], body=body, review=review)["tools.test_docs"],
+                         ("Builds", "Light", "ReadsAlpha", "ReadsReadme", "UsesBuilds"))
+
+    def test_a_source_change_beside_a_build_input_runs_whole(self) -> None:
+        """The #3930 source narrowing had the same gap: a dropped class that starts make was left
+        out of a change to the Makefile or to a helper it imports when a source changed too."""
+        for extra in ("Makefile", "mk/pipeline.mk", "tools/makefile_text.py", "tools/title_codegen_plan.py"):
+            with self.subTest(extra=extra):
+                selection = contrib_check.python_test_selection(["src/rt/ge.c", extra])
+                self.assertIsNone(selection["tools.test_build_truth"])
+        self.assertIsNotNone(contrib_check.python_test_selection(["src/rt/ge.c"])["tools.test_build_truth"])
+
+    def test_prose_documents(self) -> None:
+        # Spelled through the constant and synthetic names: a document named in this module selects
+        # it for every change to that document (_doc_reader_tests_for_paths).
+        for path in (*sorted(contrib_check.PROSE_ROOT_DOCUMENTS), "docs/SETUP.md", "docs/README.md",
+                     "docs/ANY_PAGE.md"):
+            with self.subTest(path=path):
+                self.assertTrue(contrib_check.is_prose_document(path))
+        for path in ("docs/cleanroom/ANY_SPEC.md", "docs/decisions/README.md", "assets/README.md",
+                     "ANY_NOTICE.md", "third_party/stb/PROVENANCE.md", "docs/images/a.png",
+                     "docs/x.txt", "src/rt/README.md", "Makefile"):
+            with self.subTest(path=path):
+                self.assertFalse(contrib_check.is_prose_document(path))
+
+    def test_real_document_changes(self) -> None:
+        """In the repository: a prose page leaves the package-route build out, keeps every class
+        that names the page, and never narrows for a page outside the prose set."""
+        route = "tools.test_player_package_route"
+        path = ROOT / "tools" / "test_player_package_route.py"
+        text = path.read_text(encoding="utf-8")
+        # The release pages the route module itself reads, found in its text, so this module names
+        # no page of its own (a page named here would select this module for every edit to it).
+        pages = sorted(set(re.findall(r'ROOT / "docs" / "(\w+\.md)"', text)))
+        self.assertGreaterEqual(len(pages), 2, "the route module no longer reads release pages by name")
+        for changed in (*(f"docs/{page}" for page in pages), "README.md", "AGENTS.md"):
+            with self.subTest(changed=changed):
+                selection = contrib_check.python_test_selection([changed])
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules([changed]))
+                classes = selection[route]
+                self.assertIsNotNone(classes)
+                self.assertNotIn("TestPlayerPackageRoute", classes)
+                scopes = contrib_check._module_document_scopes(path, text, frozenset({PurePosixPath(changed).name}))
+                readers = {scope for scope, found in scopes.items() if found}
+                self.assertNotIn(contrib_check.MODULE_SCOPE, readers)
+                self.assertLessEqual(readers, set(classes), f"a class that names {changed} was dropped")
+                for module, narrowed in selection.items():
+                    if narrowed is not None:
+                        self.assertIn(module, contrib_check.NARROWABLE_MODULES)
+        self.assertIn("TestReleaseDocumentation", contrib_check.python_test_selection(["README.md"])[route])
+        for changed in ("assets/README.md", "third_party/stb/PROVENANCE.md", "src/player/ui/scr_library.c",
+                        "tools/test_player_package_route.py"):
+            with self.subTest(changed=changed):
+                self.assertIsNone(contrib_check.python_test_selection([changed])[route])
+        agents = contrib_check.python_test_selection(["AGENTS.md"])["tools.test_build_truth"]
+        self.assertIsNotNone(agents)
+        self.assertNotIn("BuildArtifactLifecycleTests", agents)
+        self.assertIn("MachinePortabilityTests", agents, "a class that reads every tracked file always runs")
+
+    def test_a_page_beside_a_source_never_drops_a_class_the_source_needs(self) -> None:
+        """Review finding on #4170: README.md with a player source left the package-route build
+        out, though the build compiles that source; the base ran the whole module for both."""
+        for source in ("src/player/player_state.c", "src/player/main.c"):
+            with self.subTest(source=source):
+                self.assertTrue((ROOT / source).is_file(), source)
+                classes = contrib_check.python_test_selection(["README.md", source])[
+                    "tools.test_player_package_route"]
+                if classes is not None:
+                    self.assertIn("TestPlayerPackageRoute", classes)
+        # A class the source review lets that change drop still stays out beside a page.
+        both = contrib_check.python_test_selection(["AGENTS.md", "src/rt/ge.c"])["tools.test_build_truth"]
+        self.assertIsNotNone(both)
+        self.assertNotIn("BuildArtifactLifecycleTests", both)
+
+    def test_every_source_folder_beside_every_prose_page(self) -> None:
+        """A page never widens what a source change may leave out: for one file in each folder
+        under SOURCE_TEST_ROOTS beside each kind of prose page, every class a narrowed module
+        leaves out is one the source review lets that file's change drop."""
+        firsts: dict[Path, Path] = {}
+        for top in contrib_check.SOURCE_TEST_ROOTS:
+            for path in sorted((ROOT / top).rglob("*")):
+                if path.is_file():
+                    firsts.setdefault(path.parent, path)
+        self.assertGreater(len(firsts), 10)
+        route = (ROOT / "tools" / "test_player_package_route.py").read_text(encoding="utf-8")
+        docs_page = "docs/" + sorted(set(re.findall(r'ROOT / "docs" / "(\w+\.md)"', route)))[0]
+        pages = (*sorted(contrib_check.PROSE_ROOT_DOCUMENTS), docs_page)
+        for source in sorted(path.relative_to(ROOT).as_posix() for path in firsts.values()):
+            for page in pages:
+                for module, classes in contrib_check.python_test_selection([page, source]).items():
+                    if classes is None or module.count(".") != 1:
+                        continue
+                    module_path = ROOT / "tools" / f"{module.rpartition('.')[2]}.py"
+                    text = module_path.read_text(encoding="utf-8")
+                    tree = ast.parse(text)
+                    every = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+                    allowed = contrib_check._droppable_classes(module, module_path, text, {source})
+                    with self.subTest(page=page, source=source, module=module):
+                        self.assertLessEqual(every - set(classes), allowed)
+
+
+def _json_strings(value: object) -> Iterator[str]:
+    """Every string anywhere in a parsed JSON document."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_strings(item)
 
 
 class TestNarrowableModuleReviews(unittest.TestCase):
@@ -1187,16 +1538,39 @@ class TestNarrowableModuleReviews(unittest.TestCase):
                                  f"{module}: review each new class (NARROWABLE_MODULES) and drop removed ones")
                 for name, why in (*review.keep.items(), *((n, w) for n, (_r, w) in review.drop.items())):
                     self.assertTrue(why.strip(), f"{module}.{name} has no recorded reason")
+                for name, (_reads, why) in (review.document_drop or {}).items():
+                    self.assertIn(name, classes, f"{module}: document_drop names a class the module lacks")
+                    self.assertTrue(why.strip(), f"{module}.{name} has no recorded reason for documents")
 
     def test_a_dropped_class_reads_only_what_its_review_recorded(self) -> None:
         for module, review in contrib_check.NARROWABLE_MODULES.items():
             path = ROOT / (module.replace(".", "/") + ".py")
             reads = contrib_check._module_run_time_reads(path, path.read_text(encoding="utf-8"))
-            for name, (recorded, _why) in review.drop.items():
+            for name, (recorded, _why) in (*review.drop.items(), *(review.document_drop or {}).items()):
                 with self.subTest(module=module, cls=name):
                     self.assertEqual(reads.get(name), frozenset(recorded),
                                      f"{module}.{name}: its run-time reads changed; review it again "
                                      "or move it to keep")
+
+    def test_no_build_or_package_input_is_a_prose_document(self) -> None:
+        """The ``document_drop`` reviews rest on this: no Makefile line other than an error, warning
+        or info message names a prose document, and neither does a package notice or a third-party
+        file the component inventory lists (``tools/package_notices.py`` stages those)."""
+        named: list[str] = []
+        for makefile in (ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))):
+            for line in makefile.read_text(encoding="utf-8").splitlines():
+                if line.lstrip().startswith("#") or re.search(r"\$\((?:error|warning|info) ", line):
+                    continue
+                named += [token for token in re.findall(r"[\w./-]+\.md\b", line)
+                          if contrib_check.is_prose_document(token)]
+        self.assertEqual(named, [], "a make input is a prose document; review document_drop again")
+        import package_notices
+        inventory = json.loads((ROOT / package_notices.COMPONENTS_IDENTITY).read_text(encoding="utf-8"))
+        files = [value for value in _json_strings(inventory) if value.endswith(".md")]
+        self.assertTrue(files or inventory, "the component inventory could not be read")
+        for path in (*package_notices.PROJECT_NOTICE_FILES, *files):
+            with self.subTest(path=path):
+                self.assertFalse(contrib_check.is_prose_document(path), f"{path} is staged into packages")
 
     def test_the_make_parse_reads_only_the_recorded_sources(self) -> None:
         """Every ``src/`` or ``tests/native/`` file a parse-time ``$(shell ...)`` or ``$(file <...)``
@@ -1341,6 +1715,126 @@ class TestOtherGatesOverlapThePythonStep(unittest.TestCase):
         self.assertIn(f"the other gates run after the Python step: {editor} edit(s) tracked files", text)
         self.assertIn("unit-end publication-start", text)
         self.assertGreaterEqual(elapsed, 2.0)
+
+
+class TestFixedGatesRunInABoundedPool(unittest.TestCase):
+    """#3928: the fixed gates run in parallel with one another, never more at once than the bound
+    (``DEFAULT_HEAVY_JOBS`` less the Python step's lanes, or ``CONTRIB_GATE_JOBS``), and the summary
+    lists every gate once, in a fixed order, whatever order they finish in."""
+
+    ORDER = ["ruff", "python-unittest", "strict-c-compile", "markdownlint", "documentation-freshness",
+             "core-purity", "publication-policy", "publication-safety"]
+
+    def run_gates(self, modules: list[str], *, env: dict[str, str] | None = None,
+                  statuses: dict[str, str] | None = None) -> tuple[list[contrib_check.Gate], str, int, int]:
+        """Run ``run`` with every gate replaced by one that sleeps (the later in the summary, the
+        shorter, so they finish in reverse order).  Returns the gates, the output, and the most
+        fixed gates and the most jobs of any kind seen running at once."""
+        statuses = statuses or {}
+        lock = threading.Lock()
+        running = {"gates": 0, "all": 0}
+        peaks = {"gates": 0, "all": 0}
+
+        def enter(kind: str) -> None:
+            with lock:
+                running["all"] += 1
+                peaks["all"] = max(peaks["all"], running["all"])
+                if kind == "gate":
+                    running["gates"] += 1
+                    peaks["gates"] = max(peaks["gates"], running["gates"])
+
+        def leave(kind: str) -> None:
+            with lock:
+                running["all"] -= 1
+                if kind == "gate":
+                    running["gates"] -= 1
+
+        def fake(*names: str, seconds: float):
+            def gate(*_args: object, **_kwargs: object):
+                enter("gate")
+                time.sleep(seconds)
+                leave("gate")
+                made = [contrib_check.Gate(name, statuses.get(name, contrib_check.PASS)) for name in names]
+                return tuple(made) if len(made) > 1 else made[0]
+            return gate
+
+        def unit(_selected: list[str], classes: object = None) -> contrib_check.Gate:
+            enter("unit")
+            time.sleep(1.0)
+            leave("unit")
+            return contrib_check.Gate("python-unittest", statuses.get("python-unittest", contrib_check.PASS))
+
+        selection = {module: None for module in modules}
+        output = io.StringIO()
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in (contrib_check.GATE_JOBS_ENV, contrib_check.UNIT_JOBS_ENV)}
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(contrib_check, "changed_paths", return_value=["tools/demo.py"]), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
+                mock.patch.object(contrib_check, "python_test_selection", return_value=selection), \
+                mock.patch.object(contrib_check, "ruff_gate", side_effect=fake("ruff", seconds=0.6)), \
+                mock.patch.object(contrib_check, "unit_gate", side_effect=unit), \
+                mock.patch.object(contrib_check, "c_gate", side_effect=fake("strict-c-compile", seconds=0.5)), \
+                mock.patch.object(contrib_check, "markdown_gate", side_effect=fake("markdownlint", seconds=0.4)), \
+                mock.patch.object(contrib_check, "docs_gate",
+                                  side_effect=fake("documentation-freshness", seconds=0.3)), \
+                mock.patch.object(contrib_check, "purity_gate", side_effect=fake("core-purity", seconds=0.2)), \
+                mock.patch.object(contrib_check, "publication_gate",
+                                  side_effect=fake("publication-policy", "publication-safety", seconds=0.1)), \
+                redirect_stdout(output):
+            gates = contrib_check.run("origin/main")
+        return gates, output.getvalue(), peaks["gates"], peaks["all"]
+
+    def test_without_test_modules_three_gates_run_at_once(self) -> None:
+        gates, text, gate_peak, _ = self.run_gates([])
+        self.assertEqual([gate.name for gate in gates], self.ORDER)
+        self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
+        self.assertIn("the fixed gates run at most 3 at once", text)
+
+    def test_beside_the_python_step_the_bound_counts_its_lane(self) -> None:
+        gates, text, gate_peak, all_peak = self.run_gates(["tools.test_ci_paths"])
+        self.assertEqual([gate.name for gate in gates], self.ORDER)
+        self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS - 1, text)
+        self.assertEqual(all_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
+        self.assertIn("the other gates run alongside the Python step, at most 2 at once", text)
+        # Two parallel test lanes leave room for one gate.
+        _gates, text, gate_peak, all_peak = self.run_gates(
+            ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
+        self.assertIn("at most 1 at once", text)
+        self.assertEqual(gate_peak, 1, text)
+
+    def test_the_environment_sets_the_bound(self) -> None:
+        for raw, expected in (("1", 1), ("6", 6)):
+            with self.subTest(raw=raw):
+                gates, text, gate_peak, _ = self.run_gates([], env={contrib_check.GATE_JOBS_ENV: raw})
+                self.assertEqual([gate.name for gate in gates], self.ORDER)
+                self.assertEqual(gate_peak, expected, text)
+        for raw in ("0", "-2", "two"):
+            with self.subTest(raw=raw):
+                gates, _text, gate_peak, _ = self.run_gates([], env={contrib_check.GATE_JOBS_ENV: raw})
+                self.assertEqual([(gate.name, gate.status) for gate in gates], [("gate-jobs", contrib_check.FAIL)])
+                self.assertIn(contrib_check.GATE_JOBS_ENV, gates[0].detail)
+                self.assertEqual(gate_peak, 0, "no gate runs with a bad bound")
+
+    def test_a_failure_in_any_parallel_gate_fails_the_run_once(self) -> None:
+        for failing in self.ORDER:
+            with self.subTest(failing=failing):
+                gates, _text, _peak, _ = self.run_gates(["tools.test_ci_paths"],
+                                                        statuses={failing: contrib_check.FAIL})
+                self.assertEqual([gate.name for gate in gates], self.ORDER, "each gate reports exactly once")
+                self.assertEqual([gate.name for gate in gates if gate.status == contrib_check.FAIL], [failing])
+                with mock.patch.object(contrib_check, "run", return_value=gates), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(contrib_check.main([]), 1)
+                self.assertIn(f"contrib-check: FAIL ({failing})", out.getvalue())
+
+    def test_an_error_in_a_gate_reaches_the_caller(self) -> None:
+        def broken() -> list[contrib_check.Gate]:
+            raise RuntimeError("gate crashed")
+
+        background = contrib_check._Background([lambda: [contrib_check.Gate("a", contrib_check.PASS)], broken], 2)
+        with self.assertRaisesRegex(RuntimeError, "gate crashed"):
+            background.result()
+        self.assertEqual(contrib_check._Background([], 3).result(), [])
 
 
 class TestGateStatusVocabulary(unittest.TestCase):
@@ -1533,6 +2027,320 @@ class TestUnittestFailureReporting(unittest.TestCase):
             output,
         )
         self.assertIn("contrib-check: OK", output)
+
+    def test_a_module_whose_every_test_skips_is_skip_not_pass(self) -> None:
+        """Failing-before (#3658): unittest ends a wholly skipped module with `OK (skipped=N)`, and
+        the gate read that as PASS and dropped the reason."""
+        for name, source, reason in (
+            ("test_reporting_skipped_class", """
+                import unittest
+
+
+                @unittest.skip("synthetic class unavailable")
+                class Skipped(unittest.TestCase):
+                    def test_one(self):
+                        pass
+
+                    def test_two(self):
+                        \"\"\"A docstring moves the result to its own line.\"\"\"
+            """, "synthetic class unavailable"),
+            ("test_reporting_skipped_module", """
+                import unittest
+
+
+                def setUpModule():
+                    raise unittest.SkipTest("synthetic module unavailable")
+
+
+                class Never(unittest.TestCase):
+                    def test_one(self):
+                        pass
+            """, "synthetic module unavailable"),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                lines = [line for line in output.splitlines() if line.split()[1:2] == ["python-unittest"]]
+                self.assertEqual(len(lines), 1, output)
+                self.assertTrue(lines[0].startswith("  SKIP           python-unittest -- "), output)
+                self.assertIn(f"tools.{name}: every test skipped: {reason}", lines[0])
+                self.assertIn(f"unittest: tools.{name} SKIP", output)
+                # The summary names it as it names a gate whose tool is missing: not a pass.
+                self.assertIn("  SKIPPED (a skipped gate is not a pass): python-unittest", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_module_that_runs_tests_passes_with_some_skipped(self) -> None:
+        status, output = self.invoke({
+            "test_reporting_partly_skipped": """
+                import unittest
+
+
+                @unittest.skip("synthetic class unavailable")
+                class Skipped(unittest.TestCase):
+                    def test_one(self):
+                        pass
+
+
+                class Running(unittest.TestCase):
+                    def test_runs(self):
+                        pass
+
+                    def test_subtests(self):
+                        for value in (1, 2):
+                            with self.subTest(value=value):
+                                if value == 2:
+                                    self.skipTest("synthetic subtest unavailable")
+            """,
+        })
+        self.assertEqual(status, 0, output)
+        self.assertIn("  PASS           python-unittest", output)
+        self.assertIn("contrib-check: OK", output)
+
+    def test_a_skip_count_the_gate_cannot_read_is_not_a_pass(self) -> None:
+        """#3658 review: output on stderr splits a test's `-v` skip line, and a reason that is not a
+        string has no quotes.  When the skips read here do not account for unittest's own count and
+        could cover every test, the gate cannot tell whether one ran, so it must not say PASS."""
+        noisy = """
+                import subprocess
+                import sys
+                import unittest
+
+
+                class Noisy(unittest.TestCase):
+                    {extra}
+                    def test_noisy(self):
+                        {noise}
+                        self.skipTest("synthetic noisy skip")
+            """
+        for name, source, detail in (
+            ("test_reporting_noisy_skip",
+             noisy.format(extra="", noise='sys.stderr.write("noise\\n")'),
+             "cannot tell whether any test ran: unittest reported 1 skip(s) in 1 test(s), "
+             "and 0 skip line(s) could be read"),
+            ("test_reporting_child_noise_skip",
+             noisy.format(extra="", noise='subprocess.run([sys.executable, "-c", '
+                                          '"import sys; sys.stderr.write(\'child\\\\n\')"])'),
+             "cannot tell whether any test ran"),
+            ("test_reporting_mixed_noise_skip",
+             noisy.format(extra='@unittest.skip("synthetic decorator skip")\n'
+                                '                    def test_quiet(self):\n'
+                                '                        pass\n',
+                          noise='sys.stderr.write("noise\\n")'),
+             "unittest reported 2 skip(s) in 2 test(s), and 1 skip line(s) could be read"),
+            ("test_reporting_int_reason_skip", """
+                import unittest
+
+
+                class Odd(unittest.TestCase):
+                    @unittest.skipIf(True, 42)
+                    def test_odd(self):
+                        pass
+            """, "every test skipped: 42"),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                lines = [line for line in output.splitlines() if line.split()[1:2] == ["python-unittest"]]
+                self.assertEqual(len(lines), 1, output)
+                self.assertTrue(lines[0].startswith("  SKIP           python-unittest -- "), output)
+                self.assertIn(f"tools.{name}: ", lines[0])
+                self.assertIn(detail, lines[0])
+                self.assertIn("  SKIPPED (a skipped gate is not a pass): python-unittest", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_skip_that_leaves_a_test_running_is_a_pass(self) -> None:
+        """#3658 review: one test that runs is enough for PASS, however close the skips come.  Each
+        module has exactly one test that runs, beside a skipped test, a skipped tearDownClass (also
+        of a class defined in a function, whose name holds `<locals>`, fourth review round) or a
+        skipped subtest, so counting any of those as a whole test, or allowing one test too few,
+        turns it into SKIP."""
+        for name, source in (
+            ("test_reporting_one_of_two_skipped", """
+                import unittest
+
+
+                class Half(unittest.TestCase):
+                    def test_runs(self):
+                        pass
+
+                    @unittest.skip("synthetic decorator skip")
+                    def test_skipped(self):
+                        pass
+            """),
+            ("test_reporting_teardown_skipped", """
+                import unittest
+
+
+                class Torn(unittest.TestCase):
+                    @classmethod
+                    def tearDownClass(cls):
+                        raise unittest.SkipTest("synthetic teardown skip")
+
+                    def test_runs(self):
+                        pass
+            """),
+            ("test_reporting_local_class_teardown_skipped", """
+                import unittest
+
+
+                def make():
+                    class Local(unittest.TestCase):
+                        @classmethod
+                        def tearDownClass(cls):
+                            raise unittest.SkipTest("synthetic teardown skip")
+
+                        def test_runs(self):
+                            pass
+
+                    return Local
+
+
+                Exported = make()
+            """),
+            ("test_reporting_one_subtest_skipped", """
+                import unittest
+
+
+                class Partly(unittest.TestCase):
+                    def test_subtests(self):
+                        for value in (1, 2):
+                            with self.subTest(value=value):
+                                if value == 2:
+                                    self.skipTest("synthetic subtest skip")
+            """),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                self.assertIn("  PASS           python-unittest", output)
+                self.assertIn("contrib-check: OK", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_skip_line_that_is_not_a_test_s_own_leaves_a_pass(self) -> None:
+        """Failing-before (#3658 review, second round): two modules whose one test ran were SKIP.
+        Under a docstring unittest prints a subtest's result on an unindented line, below the
+        subtest's indented name, and that line was counted as a skipped test (`every test skipped`).
+        After an expected failure unittest prints a fixture's skip with no name at all, so the line
+        was not read (`cannot tell`), although an expected failure is itself a test that ran."""
+        for name, source in (
+            ("test_reporting_docstring_subtest_skipped", """
+                import unittest
+
+
+                class Partly(unittest.TestCase):
+                    def test_subtests(self):
+                        \"\"\"A docstring moves each subtest's result to a line of its own.\"\"\"
+                        for value in (1, 2):
+                            with self.subTest(value=value):
+                                if value == 2:
+                                    self.skipTest("synthetic subtest skip")
+            """),
+            ("test_reporting_expected_failure_then_class_skip", """
+                import unittest
+
+
+                class A(unittest.TestCase):
+                    @unittest.expectedFailure
+                    def test_fails_as_expected(self):
+                        self.fail("synthetic expected failure")
+
+
+                class B(unittest.TestCase):
+                    @classmethod
+                    def setUpClass(cls):
+                        raise unittest.SkipTest("synthetic class skip")
+
+                    def test_never_starts(self):
+                        pass
+            """),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                self.assertIn(f"  unittest: tools.{name} PASS in ", output)
+                self.assertIn("  PASS           python-unittest", output)
+                self.assertNotIn("SKIPPED", output)
+                self.assertIn("contrib-check: OK", output)
+                self.assertEqual(status, 0, output)
+
+    def test_a_skipped_test_is_counted_wherever_its_result_line_stands(self) -> None:
+        """The other side of the test above: a test skipped whole is still counted when its result
+        is on the docstring's line, also when that docstring begins like a fixture's header (#3658
+        review, third round), when the line above its own is indented (a warning's second line,
+        say), and when its class's tearDownClass then raises SkipTest too."""
+        for name, source, detail in (
+            ("test_reporting_skipped_below_indented_stderr", """
+                import sys
+                import unittest
+
+
+                class Warned(unittest.TestCase):
+                    @classmethod
+                    def setUpClass(cls):
+                        sys.stderr.write("synthetic.py:1: UserWarning: synthetic\\n  warnings.warn('synthetic')\\n")
+                        sys.stderr.flush()
+
+                    def test_skipped(self):
+                        self.skipTest("synthetic body skip")
+            """, "every test skipped: synthetic body skip"),
+            ("test_reporting_docstring_test_skipped", """
+                import unittest
+
+
+                class Whole(unittest.TestCase):
+                    def test_skipped(self):
+                        \"\"\"A docstring moves the test's result to a line of its own.\"\"\"
+                        self.skipTest("synthetic body skip")
+            """, "every test skipped: synthetic body skip"),
+            ("test_reporting_fixture_like_docstring_skipped", """
+                import unittest
+
+
+                class Described(unittest.TestCase):
+                    @unittest.skip("optional fixture unavailable")
+                    def test_skipped(self):
+                        \"\"\"setUpClass (when an optional fixture is unavailable).\"\"\"
+            """, "every test skipped: optional fixture unavailable"),
+            ("test_reporting_fixture_header_docstring_skipped", """
+                import unittest
+
+
+                class Described(unittest.TestCase):
+                    @unittest.skip("optional fixture unavailable")
+                    def test_skipped(self):
+                        \"\"\"setUpClass (synthetic.Fixture)\"\"\"
+            """, "every test skipped: optional fixture unavailable"),
+            ("test_reporting_local_fixture_header_docstring_skipped", """
+                import unittest
+
+
+                def make():
+                    class Local(unittest.TestCase):
+                        @unittest.skip("optional fixture unavailable")
+                        def test_skipped(self):
+                            \"\"\"setUpClass (synthetic.Fixture)\"\"\"
+
+                    return Local
+
+
+                Exported = make()
+            """, "every test skipped: optional fixture unavailable"),
+            ("test_reporting_skipped_test_and_teardown", """
+                import unittest
+
+
+                class Torn(unittest.TestCase):
+                    @classmethod
+                    def tearDownClass(cls):
+                        raise unittest.SkipTest("synthetic teardown skip")
+
+                    def test_skipped(self):
+                        self.skipTest("synthetic body skip")
+            """, "every test skipped: synthetic body skip; synthetic teardown skip"),
+        ):
+            with self.subTest(name=name):
+                status, output = self.invoke({name: source})
+                lines = [line for line in output.splitlines() if line.split()[1:2] == ["python-unittest"]]
+                self.assertEqual(len(lines), 1, output)
+                self.assertEqual(lines[0], f"  SKIP           python-unittest -- tools.{name}: {detail}", output)
+                self.assertIn("  SKIPPED (a skipped gate is not a pass): python-unittest", output)
+                self.assertEqual(status, 0, output)
 
     @staticmethod
     @contextmanager
