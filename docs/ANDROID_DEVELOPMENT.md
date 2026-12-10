@@ -56,7 +56,8 @@ below are the ones this was built and tested with.
   from #3683 on the buildscript and Android lint classpaths.
 - A JDK 17 or later (Android Studio's bundled JBR works).
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
-  `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`).
+  `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`), or
+  checks there when they are declared ([Dependency sources](#dependency-sources)).
 - GNU Make and Python, which generate the project's replacement PSP fonts the APK carries
   ([Storage](#storage)): the ones the desktop build uses ([`SETUP.md`](SETUP.md)).
 - For the showcase demos: PSPDEV, or prebuilt demo PRXs, as for the desktop showcase
@@ -195,6 +196,54 @@ gradle -p android --write-verification-metadata sha256 assembleDebug -Pnk.abis=a
 Generation adds to an existing file, so the second host adds only what it alone resolves. Review
 the diff: every changed entry should belong to a dependency the change moved. Never commit a
 `lenient` or `off` verification mode, or a `trusted-artifacts` rule.
+
+### Dependency sources
+
+The app's native libraries build two upstream projects from source, at fixed commits
+(`android/app/deps.cmake`). `libSDL3.so` is SDL3; `libSDL3_ttf.so` is SDL3_ttf with four
+libraries it vendors as Git submodules, all compiled in (`SDLTTF_VENDORED`, with HarfBuzz and
+plutosvg on). The APK carries the licence texts of SDL3_ttf and the four
+(`assets/licenses/`); SDL3's zlib licence asks for no notice in a binary.
+
+| Source | Folder under `nk.depsDir` | Repository | Commit | Version | Licence |
+| --- | --- | --- | --- | --- | --- |
+| SDL3 | `SDL` | `https://github.com/libsdl-org/SDL.git` | `4efb4a0d95e8187a77f2574d197e6843e483c5bf` | 3.4.22, tag `release-3.4.22` | zlib |
+| SDL3_ttf | `SDL_ttf` | `https://github.com/libsdl-org/SDL_ttf.git` | `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b` | 3.2.2, tag `release-3.2.2` | zlib |
+| FreeType | `SDL_ttf/external/freetype` | `https://github.com/libsdl-org/freetype.git` | `9973564cfa63763a3e4ac67c09147899539b1e07` | 2.13.2, branch `VER-2-13-2-SDL` | FreeType License (FTL), chosen of its FTL or GPL-2.0 dual licence |
+| HarfBuzz | `SDL_ttf/external/harfbuzz` | `https://github.com/libsdl-org/harfbuzz.git` | `564bf9818a18709776856533829c0c04950773d6` | 8.5.0, on branch `8.5.0-SDL` | MIT ("Old MIT") |
+| plutosvg | `SDL_ttf/external/plutosvg` | `https://github.com/libsdl-org/plutosvg.git` | `2983eb6919feea272d793bc386384e3f5b97b03c` | 0.0.6, branch `v0.0.6-SDL` | MIT |
+| plutovg | `SDL_ttf/external/plutovg` | `https://github.com/libsdl-org/plutovg.git` | `3e6f922f453da1c9e7d1d7f66cac1d9724a18b47` | 0.0.12, tag `v0.0.12` | MIT |
+
+SDL3 and SDL3_ttf are their release tags, the commits hosted CI builds for Linux. The four
+submodule commits are the ones SDL3_ttf's tag records; the libsdl-org forks carry them on the
+branches named (the HarfBuzz commit is not that branch's tip), and only plutovg's is also a tag.
+The nested submodules of FreeType (`subprojects/dlg`) and plutosvg (`plutovg`) are not used.
+
+By default (`nk.depsFetch` unset or `true`) Gradle fetches the sources with Git into `nk.depsDir`
+before the build and reuses them after: no network once the fetch has completed. A fetch checks
+SDL3_ttf's submodules against the commits above, so the table and the build cannot drift apart.
+
+**A build from declared sources** fetches nothing. Put the six checkouts in a folder of your
+choice beforehand, by any route (a distribution's source libraries, a mirror, an archive of these
+clones), each a Git checkout at its commit, then name that folder and turn the fetch off:
+
+```bash
+deps=<folder>
+git clone https://github.com/libsdl-org/SDL.git "$deps/SDL"
+git -C "$deps/SDL" checkout --detach 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+git clone https://github.com/libsdl-org/SDL_ttf.git "$deps/SDL_ttf"
+git -C "$deps/SDL_ttf" checkout --detach a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b
+git -C "$deps/SDL_ttf" submodule update --init
+gradle -p android assembleRelease -Pnk.abis=arm64-v8a "-Pnk.depsDir=$deps" -Pnk.depsFetch=false
+```
+
+Each submodule folder may also be a separate clone of its repository at its commit, placed at
+that path. With `nk.depsFetch=false` Gradle and CMake only read: they run `git rev-parse` in each
+of the six folders and stop at the first that is missing, is not a Git checkout of its own, or is
+at another commit, naming the folder and both commits. They never fetch, delete or write anything
+there, not even the lock and stamp files of a fetch. A folder without Git history (a plain copy)
+is refused, because its commit cannot be checked. Any other value of `nk.depsFetch` stops the
+build.
 
 ### Android Studio's native model
 

@@ -21,6 +21,9 @@
 //   Without either the app has the launcher only.
 //   nk.abis     comma-separated ABIs, default arm64-v8a,x86_64.
 //   nk.depsDir  where the pinned SDL3 and SDL3_ttf sources live, default <repo>/build/android-deps.
+//   nk.depsFetch false: the sources in nk.depsDir are declared by the builder (a distribution's
+//               build): never fetched, deleted or written, only checked offline against the pinned
+//               commits (deps.cmake). Default true: fetched once, then reused.
 //   nk.toolchain the --out folder of tools/android_toolchain.py: the on-device clang, lld, make and
 //               Python, their sysroot, standard library and notices (android/toolchain/PROVENANCE.md),
 //               bundled for arm64-v8a. Without it the app carries no toolchain.
@@ -34,6 +37,12 @@ plugins {
 val repoRoot: File = rootDir.parentFile
 val depsDir: String = File((findProperty("nk.depsDir") as String?) ?: File(repoRoot, "build/android-deps").path)
     .invariantSeparatorsPath
+val depsFetch: Boolean = when (val value = (findProperty("nk.depsFetch") as String?) ?: "true") {
+    "true" -> true
+    "false" -> false
+    else -> throw IllegalArgumentException("nk.depsFetch is '$value', not true or false")
+}
+val depsFetchFlag: String = "-DNK_ANDROID_DEPS_FETCH=${if (depsFetch) "ON" else "OFF"}"
 val abis: List<String> = ((findProperty("nk.abis") as String?) ?: "arm64-v8a,x86_64")
     .split(",").map { it.trim() }.filter { it.isNotEmpty() }
 /** A package's package.json, or a refusal naming the property, the package and the reason. */
@@ -258,8 +267,8 @@ val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it)
 // SDL's android-project Java classes are compiled from the pinned checkout, so it must exist
 // before Java compiles; the native build reuses the same checkout.
 val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
-    description = "Fetches the pinned SDL3 and SDL3_ttf sources"
-    commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", "-P", File(projectDir, "deps.cmake").path)
+    description = "Fetches the pinned SDL3 and SDL3_ttf sources, or checks the declared ones (nk.depsFetch=false)"
+    commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", depsFetchFlag, "-P", File(projectDir, "deps.cmake").path)
 }
 
 // The runtime's VFPU lookup tables. A Sync skips a missing source without an error, and a title
@@ -319,12 +328,15 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
         include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })
         into("app/font")
     }
-    // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK ships their
-    // licence texts, the same texts the pinned checkout holds. The fonts' own OFL texts sit beside them.
+    // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), plutosvg and plutovg
+    // (MIT); the APK ships their licence texts, the same texts the pinned checkout holds. The fonts'
+    // own OFL texts sit beside them.
     from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
     from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }
     from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }
     from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
+    from(File(depsDir, "SDL_ttf/external/plutosvg/LICENSE")) { into("app/assets/licenses"); rename { "plutosvg-LICENSE" } }
+    from(File(depsDir, "SDL_ttf/external/plutovg/LICENSE")) { into("app/assets/licenses"); rename { "plutovg-LICENSE" } }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these
@@ -379,6 +391,7 @@ android {
             cmake {
                 arguments += listOf(
                     "-DNK_ANDROID_DEPS_DIR=$depsDir",
+                    depsFetchFlag,
                     "-DNK_ANDROID_TITLES=$nativeTitleEntries",
                     // SDL3's HID layer and HarfBuzz are C++; each library links the static
                     // runtime, and no C++ type crosses a library boundary.
