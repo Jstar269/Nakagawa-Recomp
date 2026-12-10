@@ -1016,6 +1016,24 @@ bool nk_platform_get_app_data_dir(char *out_path, size_t max_len) {
     return nk_platform_get_path(NK_PATH_DATA, out_path, max_len);
 }
 
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    if (!out_path || max_len == 0) return false;
+    out_path[0] = '\0';
+#if defined(__ANDROID__)
+    /* NakagawaHost.prepare sets it in the launcher's and the title's process alike. */
+    const char *app_dir = getenv("NK_ANDROID_APP_DIR");
+    if (!app_dir || !app_dir[0]) return false;
+    int written = snprintf(out_path, max_len, "%s", app_dir);
+    if (written <= 0 || (size_t)written >= max_len) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 const char *nk_platform_android_package_inbox(void) {
 #if defined(__ANDROID__) && defined(__aarch64__)
     const char *path = getenv("NK_ANDROID_PACKAGE_INBOX");
@@ -1742,6 +1760,9 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
 static JavaVM *s_android_vm;
 static jclass s_android_launcher_class;
 static jmethodID s_android_start_title;
+/* android.animation.ValueAnimator and its areAnimatorsEnabled (nk_platform_prefers_reduced_motion). */
+static jclass s_android_animator_class;
+static jmethodID s_android_animators_enabled;
 static unsigned s_android_launch_serial;
 
 /* The player's libmain.so is loaded by System.loadLibrary from app code, so FindClass here sees
@@ -1834,6 +1855,19 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     s_android_vm = vm;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) return JNI_VERSION_1_6;
     (void)android_import_environment(env);
+    jclass animator = (*env)->FindClass(env, "android/animation/ValueAnimator");
+    jmethodID enabled = animator
+        ? (*env)->GetStaticMethodID(env, animator, "areAnimatorsEnabled", "()Z") : NULL;
+    if (enabled) {
+        s_android_animator_class = (jclass)(*env)->NewGlobalRef(env, animator);
+        s_android_animators_enabled = enabled;
+    } else {
+        (*env)->ExceptionClear(env);
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
+                            "NK_REDUCED_MOTION_UNREAD: ValueAnimator.areAnimatorsEnabled not found; "
+                            "Reduce motion \"Automatic\" does not follow Remove animations");
+    }
+    if (animator) (*env)->DeleteLocalRef(env, animator);
     jclass cls = (*env)->FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity");
     if (!cls) {
         (*env)->ExceptionClear(env);
@@ -2324,9 +2358,30 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now) {
     return true;
 }
 
+#if defined(__ANDROID__)
+/* "Remove animations" (Settings > Accessibility) sets the system's animator duration scale to 0,
+   and this process's ValueAnimator follows that setting as it changes: areAnimatorsEnabled is
+   false while it is 0 (API 26; the app's minimum is 29). Called on a thread Java knows (the
+   player's loop runs on SDL's); any other thread, or a call that throws, reads false. */
+bool nk_platform_prefers_reduced_motion(void) {
+    JNIEnv *env = NULL;
+    if (!s_android_vm || !s_android_animator_class ||
+        (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) {
+        return false;
+    }
+    jboolean enabled = (*env)->CallStaticBooleanMethod(env, s_android_animator_class,
+                                                       s_android_animators_enabled);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    return !enabled;
+}
+#else
 bool nk_platform_prefers_reduced_motion(void) {
     return false;
 }
+#endif
 
 bool nk_platform_high_contrast(void) {
     return false;

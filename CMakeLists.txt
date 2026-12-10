@@ -682,6 +682,13 @@ target_include_directories(test_package_builder PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
 target_link_libraries(test_package_builder PRIVATE nakagawa_core)
+# The same definitions as the Makefile's PACKAGE_BUILDER_TEST_BIN_CMD: the regression switch
+# keeps find_python_pass off the host's own interpreters (#3924).
+target_compile_definitions(test_package_builder PRIVATE
+    NK_PLAYER_UI_REGRESSION_TEST
+    PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
+    SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
+)
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 endif()
@@ -691,54 +698,85 @@ add_test(NAME package_builder_test COMMAND test_package_builder)
 set_tests_properties(package_builder_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Update signatures: nk_minisign_verify (src/core/nk_sig.c) on the vendored
-# Monocypher Ed25519 and BLAKE2b code (third_party/monocypher/, imported unchanged).
-add_library(nk_update_sig STATIC
+# Monocypher Ed25519 and BLAKE2b code (third_party/monocypher/, imported unchanged),
+# and nk_minisign2_verify, the post-quantum SLH-DSA-SHA2-128s check of minisign 2.
+set(NK_UPDATE_SIG_SOURCES
     src/core/nk_sig.c
     third_party/monocypher/monocypher.c
     third_party/monocypher/monocypher-ed25519.c
 )
+add_library(nk_update_sig STATIC ${NK_UPDATE_SIG_SOURCES})
 target_include_directories(nk_update_sig PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
 )
+# The tests' copy also carries the TEST-ONLY SLH-DSA signer (NK_SIG_TEST_SIGNER) that
+# regenerates NIST's vectors and signs their synthetic releases; the player never links it.
+add_library(nk_update_sig_test STATIC ${NK_UPDATE_SIG_SOURCES})
+target_include_directories(nk_update_sig_test PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
+)
+target_compile_definitions(nk_update_sig_test PUBLIC NK_SIG_TEST_SIGNER)
 
-# The update-signing public key (docs/RELEASE_SIGNING.md), as the Makefile reads it:
-# when assets/update_signing_key.pub is there, its base64 line becomes
-# NK_UPDATE_SIGNING_KEY for the player and the update check's test; when it is not,
-# the build carries no key and the player never downloads an update. A file that is
-# there but is not a minisign public key stops the configure step.
-set(NK_UPDATE_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/update_signing_key.pub")
-set(NK_UPDATE_KEY_DEFINITIONS "")
-if(EXISTS "${NK_UPDATE_KEY_FILE}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NK_UPDATE_KEY_FILE}")
-    file(STRINGS "${NK_UPDATE_KEY_FILE}" NK_UPDATE_KEY_LINES)
-    list(FILTER NK_UPDATE_KEY_LINES EXCLUDE REGEX "^[ \t\r]*$")
-    list(LENGTH NK_UPDATE_KEY_LINES NK_UPDATE_KEY_LINE_COUNT)
-    set(NK_UPDATE_KEY_LINE "")
-    if(NK_UPDATE_KEY_LINE_COUNT EQUAL 1 OR NK_UPDATE_KEY_LINE_COUNT EQUAL 2)
-        list(GET NK_UPDATE_KEY_LINES -1 NK_UPDATE_KEY_LINE)
-        string(STRIP "${NK_UPDATE_KEY_LINE}" NK_UPDATE_KEY_LINE)
-        if(NK_UPDATE_KEY_LINE_COUNT EQUAL 2)
-            list(GET NK_UPDATE_KEY_LINES 0 NK_UPDATE_KEY_COMMENT)
-            if(NOT NK_UPDATE_KEY_COMMENT MATCHES "^untrusted comment: ")
-                set(NK_UPDATE_KEY_LINE "")
+# The update-signing public keys (docs/RELEASE_SIGNING.md), as the Makefile reads them:
+# when assets/update_signing_key.pub (Ed25519, "RW...") and
+# assets/update_signing_key_pq.pub (minisign 2 SLH-DSA, "U0...") are there, their base64
+# lines become NK_UPDATE_SIGNING_KEY and NK_UPDATE_SIGNING_KEY_PQ for the player and the
+# update check's test; when neither is, the build carries no key and the player never
+# downloads an update. Only one of the two, or a file that is not a minisign public key
+# of its kind, stops the configure step.
+function(nk_read_update_key file prefix out_var)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+    file(STRINGS "${file}" key_lines)
+    list(FILTER key_lines EXCLUDE REGEX "^[ \t\r]*$")
+    list(LENGTH key_lines key_line_count)
+    set(key_line "")
+    if(key_line_count EQUAL 1 OR key_line_count EQUAL 2)
+        list(GET key_lines -1 key_line)
+        string(STRIP "${key_line}" key_line)
+        if(key_line_count EQUAL 2)
+            list(GET key_lines 0 key_comment)
+            string(STRIP "${key_comment}" key_comment)
+            if(NOT key_comment MATCHES "^untrusted comment: ")
+                set(key_line "")
             endif()
         endif()
     endif()
-    # "Ed", an 8-byte key ID and a 32-byte key: 56 base64 characters starting "RW".
-    if(NOT NK_UPDATE_KEY_LINE MATCHES "^RW[A-Za-z0-9+/]+$")
-        set(NK_UPDATE_KEY_LINE "")
+    # Two kind letters, an 8-byte key ID and a 32-byte key: 42 bytes, so 56 base64
+    # characters with no padding, all of which decode. The prefix is the first three
+    # characters: two fixed by the kind letters, and a class for the third, whose high
+    # four bits finish the second letter. So this is the same check as the Makefile's
+    # base64 decode and kind compare.
+    if(NOT key_line MATCHES "^${prefix}[A-Za-z0-9+/]+$")
+        set(key_line "")
     endif()
-    string(LENGTH "${NK_UPDATE_KEY_LINE}" NK_UPDATE_KEY_LENGTH)
-    if(NOT NK_UPDATE_KEY_LENGTH EQUAL 56)
+    string(LENGTH "${key_line}" key_length)
+    if(NOT key_length EQUAL 56)
         message(FATAL_ERROR
-            "${NK_UPDATE_KEY_FILE} is not a minisign public key; see docs/RELEASE_SIGNING.md")
+            "${file} is not a minisign public key of its kind; see docs/RELEASE_SIGNING.md")
     endif()
-    set(NK_UPDATE_KEY_DEFINITIONS "NK_UPDATE_SIGNING_KEY=\"${NK_UPDATE_KEY_LINE}\"")
+    set(${out_var} "${key_line}" PARENT_SCOPE)
+endfunction()
+set(NK_UPDATE_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/update_signing_key.pub")
+set(NK_UPDATE_KEY_PQ_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/update_signing_key_pq.pub")
+set(NK_UPDATE_KEY_DEFINITIONS "")
+if(EXISTS "${NK_UPDATE_KEY_FILE}" OR EXISTS "${NK_UPDATE_KEY_PQ_FILE}")
+    if(NOT EXISTS "${NK_UPDATE_KEY_FILE}" OR NOT EXISTS "${NK_UPDATE_KEY_PQ_FILE}")
+        message(FATAL_ERROR
+            "the update-signing keys ${NK_UPDATE_KEY_FILE} and ${NK_UPDATE_KEY_PQ_FILE} are "
+            "committed together or not at all; see docs/RELEASE_SIGNING.md")
+    endif()
+    # "Ed" encodes as "RW" then one of Q-T; "SL" as "U0" then one of w-z.
+    nk_read_update_key("${NK_UPDATE_KEY_FILE}" "RW[Q-T]" NK_UPDATE_KEY_LINE)
+    nk_read_update_key("${NK_UPDATE_KEY_PQ_FILE}" "U0[w-z]" NK_UPDATE_KEY_PQ_LINE)
+    set(NK_UPDATE_KEY_DEFINITIONS
+        "NK_UPDATE_SIGNING_KEY=\"${NK_UPDATE_KEY_LINE}\""
+        "NK_UPDATE_SIGNING_KEY_PQ=\"${NK_UPDATE_KEY_PQ_LINE}\"")
 endif()
 
 add_executable(test_nk_sig tests/native/test_nk_sig.c)
-target_link_libraries(test_nk_sig PRIVATE nk_update_sig)
+target_link_libraries(test_nk_sig PRIVATE nk_update_sig_test)
 add_test(NAME nk_sig_test COMMAND test_nk_sig)
 
 # Check for updates on a fake transport and the recorded Releases API answer; it
@@ -753,7 +791,7 @@ target_include_directories(test_update_check PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
-target_link_libraries(test_update_check PRIVATE nakagawa_core nk_update_sig)
+target_link_libraries(test_update_check PRIVATE nakagawa_core nk_update_sig_test)
 if(NK_UPDATE_KEY_DEFINITIONS)
     target_compile_definitions(test_update_check PRIVATE ${NK_UPDATE_KEY_DEFINITIONS})
 endif()
@@ -949,7 +987,13 @@ if(BUILD_PLAYER)
         )
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        # SDL builds with its own warning settings (#3614). A subdirectory starts with this
+        # directory's compile options, so the -Werror (or /WX) set above for the project's own
+        # targets would reach SDL's sources; they come back for the targets declared below.
+        get_directory_property(NK_PROJECT_COMPILE_OPTIONS COMPILE_OPTIONS)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
         FetchContent_MakeAvailable(SDL3)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${NK_PROJECT_COMPILE_OPTIONS}")
     endif()
 
     # rcheevos' rc_client runs in the launcher/player process. The runtime child receives only

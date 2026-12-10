@@ -1611,6 +1611,89 @@ One console is one data point; see §11. Nothing here closes issue #70
     word of `0x3c`, the attribute (0, then `0x4000`), index 0 then 1, block size `0x100`, 4 blocks, 3 free and 0
     waiting threads, and leaves the word after its 60 bytes untouched. Every free and delete returns 0, and the
     total and the largest free size end where they began.
+- **PSP-3000 single-case run of `partition-place` (2026-12-08)**: one PSP-3000, system software 6.61, through
+  PSPLink, XMB context, one launch on boot 303. `partition-place` (case 200,
+  `tests/fixtures/psp_oracle/probe_kernel_semantics.c`) at `d40719a76`: 20 records (19 rows and the done record),
+  all PASS, and the console's exception print was clean. #3908: where `sceKernelAllocPartitionMemory` places each
+  block type in the user partition (2), and what the aligned types do with their alignment. The raw host0 log
+  stays in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-08) |
+  | --- | --- | --- | --- |
+  | `PSP-KERNEL-PARTITION-001` | the 19 rows of the table below and `partition-place-done` (boot 303) | any other partition, context or memory state; which block a PSP picks when free ranges are fragmented other than as below | MEASURED: 20 records, all PASS |
+
+  PSP-3000 6.61 measurement (partition 2), by row in stream order:
+
+  | Row | Cell | PSP result |
+  | --- | --- | --- |
+  | `pp-free-start` | free sizes before any block | `sceKernelMaxFreeMemSize` `0x1632300`, `sceKernelTotalFreeMemSize` `0x16bd900` |
+  | `pp-low-pair` | Low, two `0x100` blocks | `0x0a0ef000`, then `0x0a0ef100` (bottom-up, packed) |
+  | `pp-high-pair` | High, two `0x100` blocks | `0x0b7eed00`, then `0x0b7eec00` (top-down, packed); the free top is `0x0b7eee00` |
+  | `pp-high-sizes` | High `0x101`, then High `0x1`, with the pair held | `0x0b7eea00` (a `0x200` slot), then `0x0b7ee900` |
+  | `pp-high-sizes` | alone after every free: High `0x1000`, then High `0x10` | `0x0b7ede00`, then `0x0b7eed00` |
+  | `pp-high-addr-arg` | High and Low `0x100` with a fifth argument of `0x1000` | each at the address it has without it: the argument is ignored |
+  | `pp-low-aligned-10`, `pp-low-aligned-40`, `pp-low-aligned-100`, `pp-low-aligned-1000` | LowAligned `0x1000` (lowest free address `0x0a0ef000`) | `0x0a0ef000` (that address is already 4 KiB aligned, so these rows do not discriminate) |
+  | `pp-low-aligned-10000` | LowAligned `0x1000`, alignment `0x10000` | `0x0a0f0000`: the lowest free address rounded up |
+  | `pp-high-aligned-10`, `pp-high-aligned-40`, `pp-high-aligned-100` | HighAligned `0x1000` and `0x1100` (free top `0x0b7eee00`) | `0x0b7ede00` and `0x0b7edd00` |
+  | `pp-high-aligned-1000` | HighAligned, alignment `0x1000` | `0x0b7ed000` for both sizes |
+  | `pp-high-aligned-10000` | HighAligned, alignment `0x10000` | `0x0b7e0000`: (top - size) rounded down to the alignment |
+  | `pp-low-aligned-gap` | Low `0x100` while a LowAligned `0x10000` block at `0x0a0f0000` is held | `0x0a0ef000`: the gap below it is used |
+  | `pp-high-aligned-gap` | High `0x100` while a HighAligned block at `0x0b7e0000` is held | `0x0b7eed00` |
+  | `pp-align-invalid` | LowAligned and HighAligned, alignment `0`, `3` or `0x60` | `0x800200e4` (both types) |
+  | `pp-align-invalid` | LowAligned and HighAligned, alignment `0x1000000` | accepted |
+  | `pp-free-end` | free sizes after every free | the same as `pp-free-start` |
+  | `partition-place-done` | the done record | PASS |
+
+  The rule for High: the address is the end of the highest free range that holds the block minus the size
+  rounded up to 256 bytes.
+
+  The runtime (`src/rt/hle_kernel_memory.c`, `h_AllocPartitionMemory`) placed High blocks bottom-up and ignored
+  the alignment of types 3 and 4, accepting any; it now follows the rules above, and
+  `tests/native/hle_thread_selftest.c` (`test_psp_measured_partition_place_20261208`) replays them relative to its
+  own partition's top and lowest free address.
+
+  Three rules the runtime follows are inferred, not measured, and this run is no evidence for them:
+  - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
+    lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
+  - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
+    block, and HighAligned takes the highest free range that holds the aligned block, passing over one that
+    holds it only unaligned. The run had one free range. Where the block lies inside the range it takes is
+    the measured rule above.
+  - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
+
+  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
+- **PSP-3000 single-case run of `ge-transfer-mirror` (2026-12-09 UTC)**: one PSP-3000, system software 6.61,
+  through PSPLink, game context (`pspver` `0x06060110`, "6.6.1", as that context prints it), one launch on boot 314.
+  `ge-transfer-mirror` (case 201, `tests/fixtures/psp_oracle/probe_ge_sample.c`) at `beabf427d`: 14 records (13
+  rows and the done record), all PASS, and the console's exception print was clean. #3578: where a GE block
+  transfer reads and writes when its rectangle runs through the `0x04200000` or `0x04600000` VRAM view or crosses
+  `0x04200000` or `0x04400000`. The raw host0 log stays in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-09) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-XFER-MIRROR-001` | the 13 rows of the table below and `ge-transfer-mirror-done` (boot 314) | 16-bit transfers, non-zero positions, other strides and shapes, the XMB context | MEASURED: 14 records, all PSP-visible counts as below |
+
+  PSP-3000 6.61 measurement, by row in stream order. "CPU place" is the physical VRAM byte a CPU access to the
+  word's guest address uses (`PSP-VRAM-MIRROR-001`); in the plain views it is also the linear place.
+
+  | Row | Cell | PSP result |
+  | --- | --- | --- |
+  | `ctl-enq-empty` | a list of FINISH and END only | queued, idle in 56 µs |
+  | `ctl-enq-ram` | 64x4 RAM to RAM | 256 of 256 words copied |
+  | `ctl-dst-plain`, `ctl-src-plain` | 64x4 at `0x04100000`, to and from VRAM | 256 of 256 words at the CPU place |
+  | `dst-in-0420`, `src-in-0420` | 64x4 at stride 128 from `0x04201fc0` | 256 of 256 words at the CPU place (offset `^ 0x2040`), none at the linear place |
+  | `dst-in-0460`, `src-in-0460` | 64x4 at stride 128 from `0x04601fc0` | 256 of 256 words at the CPU place, none at the linear place |
+  | `dst-cross-0420`, `src-cross-0420` | 128x17 at stride 128 from `0x041fdf00` | the `0x840` plain words in place and the `0x40` words past `0x04200000` at offset `^ 0x2040`; nothing wrapped to `0x04000000` |
+  | `dst-cross-0440`, `src-cross-0440` | 128x17 at stride 128 from `0x043fdf00` | the `0x840` words in the `0x04200000` view at its CPU place and the `0x40` words past `0x04400000` in place |
+  | `gx-restore` | every 256-byte VRAM granule against its checksum before the first write | 0 differ; the GE idle |
+  | `ge-transfer-mirror-done` | the done record | PASS |
+
+  No cell found a missing, unexpected or duplicated word, or a changed granule outside its window. The runtime's
+  `ge_block_transfer` copies such a rectangle row by row at the CPU place of each byte (#3474), which this run
+  measures for the GE; `test_ge_block_transfer_vram_mirror` in `tests/native/hle_thread_selftest.c` asserts it.
+  The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
+  those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
+  `0xb2` to `0xb5` belong.
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -2095,6 +2178,41 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
 
+- **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
+  (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
+  launch on its own boot (boot 302) at `ef9efd3df`, 18 records and the done record, all PASS, teardown PASS, no
+  exception report. Case 196 is in `tests/fixtures/psp_oracle/probe_hle_measure.c` and loads three helper PRXs
+  built from `tests/fixtures/psp_oracle/probe_hle_nostart_helper.c` without crt0 and with no ELF entry: case 197
+  (no `module_start`, no `module_stop`; exports only `module_info`), case 198 (only a `module_stop`, which writes a
+  marker and returns 0) and case 199 (as case 197 plus one library export). The raw envelope and host0 log stay in
+  the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-08) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-NOSTART-001` | `nostart-load-query`, `nostart-start`, `nostart-unload-started`, `nostart-unload-started-stop`, `nostart-stop-unload`, `nostart-stop-loaded`, `nostart-start-twice`, `nostart-reload-loaded`, `nostart-reload-started`, `nostart-reload-after-unload`, `nostart-lib-load-start`, `nostart-lib-reload-started`, `nostart-lib-unload-started`, `stoponly-load-query`, `stoponly-unload-started`, `stoponly-unload-started-stop`, `stoponly-stop-unload`, `nostart-cleanup` (boot 302) | the game context, a helper with a `module_start`, a `module_stop` that returns nonzero | MEASURED (`hle-module-nostart`) |
+
+  `hle-module-nostart` (#3939): every status word is preset to a sentinel, so a status the call did not write
+  shows.
+
+  | Cell | PSP result |
+  | --- | --- |
+  | load the start-less helper | a UID; `sceKernelQueryModuleInfo` gave `entry_addr` `0xffffffff`, text address `0x0a0ef800`, `nsegment` 1; `sceKernelGetModuleIdByAddress` answered right after the load |
+  | `sceKernelStartModule` (no `module_start`) | returned the UID; status written 0 |
+  | `sceKernelUnloadModule` right after the start | `0x80020138` (NOT_REMOVABLE); the module stayed, its query returned 0 |
+  | `sceKernelStopModule` of the started start-less module | 0; status not written (no `module_stop`) |
+  | `sceKernelUnloadModule` after the stop | returned the UID; `sceKernelGetModuleIdByAddress` afterwards `0x8002012e` |
+  | `sceKernelStopModule` before any start | `0x80020134`; status not written |
+  | `sceKernelUnloadModule` of a never-started module | returned the UID |
+  | a second `sceKernelStartModule` | `0x80020001`; status not written |
+  | a second `sceKernelLoadModule` of the same path while the first is loaded or started | succeeded: a new UID, its image at the first one's text address + `0x200` |
+  | `sceKernelLoadModule` after an unload | a new UID; text address `0x0a0ef800` reused; a UID value can recur later (`0x05512761` was seen twice) |
+  | the library helper | as the start-less helper; its second load succeeded with the library export declared twice |
+  | stop-only helper: unload while started | `0x80020138`; `module_stop` not run |
+  | stop-only helper: `sceKernelStopModule` | 0, status 0, `module_stop` ran once with argument size 4; the unload after it returned the UID |
+
+  So a module with no `module_start` starts, cannot be unloaded until it is stopped, and stops with 0 whether or
+  not it has a `module_stop`; a second start of it is refused.
+
 - **PSP-3000 single-case run of `hle-self-stop-unload` (2026-11-08)**: system software 6.6.0 as reported by
   `pspver`, operator-declared model PSP-3000, XMB context, one launch on its own boot (boot 165) at `935f225d`,
   harness verdict ok, 6 records, all PASS, no exception, no hang. Case 167 is in
@@ -2108,7 +2226,9 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   `hle-self-stop-unload` (#341): the helper module's own thread calls `sceKernelSelfStopUnloadModule`; the probe's
   thread never does. Three forms, each loaded and started fresh: `(0, 0, NULL)`, `(1, 0, NULL)` and `(0, 4, argp)`
-  with an argp past the 64 MB of RAM (run last). All three behaved the same: the call did not return to its caller
+  with an argp past the 64 MB of RAM (run last). In each, `sceKernelStartModule` returned the UID
+  `sceKernelLoadModule` had returned for the helper (`out1` equal to `out0`), and the helper's `module_start` status
+  was 0 (`out2`). All three behaved the same: the call did not return to its caller
   and the module was unloaded. The helper's thread reached the call and never resumed after it, its `module_stop`
   ran exactly once, and `sceKernelGetModuleIdByAddress` on the helper's code afterwards answered `0x8002012e` (the
   module is gone). Because that answer was below zero, the probe did not call `sceKernelStopModule` or
@@ -4251,6 +4371,8 @@ not expected PSP values.
 | `io-seek-eof` | `PSP-IO-EOF-001` | `MEASURED` (2026-11-02, `f484ef58`, boot 100; single launch, not in the campaign queue) | #1380: Memory Stick opens of a missing file without `PSP_O_CREAT`, seeks before the start from each whence and through `sceIoLseek32`, a write after a seek past the end (sizes, position, tail) and a read past the end, in a probe-owned directory; the gap bytes stay private |
 | `io-umd-eof` | `PSP-IO-EOF-002` | `MEASURED` (2026-11-04, `999f3ce3`, boot 116; single launch, not in the campaign queue) | #1380: read-only, a game disc in the drive: seeks past the end and before the start of two `disc0:` files and of the raw device `umd0:` through `sceIoLseek` and `sceIoLseek32`, each with the position after it, reads across and at the end (count, bytes changed, position), and the UMD state before and after; sizes, the last sector's number and the bytes read stay private |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | `MEASURED` (2026-11-17 UTC, PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible; built as case 141; single launch, not in the campaign queue) | #2640: cells the runtime stops at by name or answers from an emulator, with no device, dialog, GE or radio call and no handler installed: `sceRtcCheckValid` for a day of 0 or past the month's length; `sceRtcGetDayOfWeek` for a month of 0 or 13 to 24, a year of 0 or 10000 and a day past 1000000; `sceRtcGetTime_t` before 1970, past 32 bits and with one field out of range; `sceRtcTickAddYears` from a tick past year 9999; `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes; and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, each address recorded only as a difference from a block the probe allocated; the first TLS row records whether the free memory was one run ([how to read the TLS rows](#reading-the-safe-scalar-tls-rows)). 49 records. See the [2026-11-17 `safe-scalar` bullet](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
+| `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |
@@ -4273,6 +4395,7 @@ not expected PSP values.
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
+| `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
 | `hle-utility-dialogs` | `PSP-HLE-UTILITY-DIALOG-001` | `NOT_RUN` (captured twice, PSP-3000, game context, 2026-11-12 boots 204 and 206; not acceptance-eligible) | Built #1386 dialog timing and wrong-state cells; no hardware result is claimed. A netconf dialog (boot 204) and a gamedata install dialog (boot 206) stayed RUNNING to the poll cap and the console then needed a power cycle: [captures](#psp-hle-utility-dialog-001-captures-2026-11-12). |
 | `hle-utility-netconf-sharing` | `PSP-HLE-UTILITY-DIALOG-002` | `CAPTURED` (2026-11-13 UTC, PSP-3000, boot 211, game context, `e8b9b0cd5`; game sharing stayed RUNNING to the poll cap, the netconf cells did not run, and the console needed a power cycle; not acceptance-eligible) | See [PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). Built #1386 game sharing and netconf dialog cells (case 166), game sharing first and netconf last, with no savedata and no gamedata install dialog; no hardware result is claimed. POWER RISK, owner present, one launch per boot: case 161's netconf dialog stuck RUNNING on boot 204 ([captures](#psp-hle-utility-dialog-001-captures-2026-11-12)), so netconf-timing is expected to stick here too and the console to need a power cycle either way (on boot 204 it followed a net teardown that completed; case 166 tears down as case 161 does). Game context, WLAN switch on; the game sharing dialog is expected to use the PSP's ad hoc radio, and nothing is sent to an access point or any server. |
 | `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |

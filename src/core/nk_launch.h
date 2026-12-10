@@ -334,6 +334,15 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     size_t reason_size
 );
 
+/* The root whose NK_FONT_PROJECT_SUBDIR ("font") folder holds the project's replacement fonts,
+ * the folder a launch names as SR_FONTDIR and the player's font status reads (#4012):
+ * `asset_root` when <asset_root>/font is a folder, else `bundled_root` when <bundled_root>/font
+ * is one. `bundled_root` is the app's bundled-files folder (nk_platform_get_bundled_files_dir:
+ * Android unpacks the APK's project fonts to <app files>/font), or NULL where there is none.
+ * False, with out_root empty, when neither holds the folder or the root does not fit. */
+bool nk_launch_project_font_root(const char *asset_root, const char *bundled_root,
+                                 char *out_root, size_t out_size);
+
 /* Stable metadata key for the player's per-title package status cache. False, with
    out_identity emptied, when the entry's iso_path has no terminator within its field or
    names a Windows device: nothing reads that path (nk_launch_validate_runtime_package

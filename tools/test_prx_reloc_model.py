@@ -300,11 +300,12 @@ class ModelRefusals(PrxTestBase):
     def test_fixed_address_module_with_relocations_is_refused_at_base_zero(self):
         # Base 0 lays an ET_EXEC out at its own p_vaddr, as the link-address base
         # does; prxload must refuse its relocation records there too instead of
-        # adding the segment address to words that already hold it.
-        data, offs, memsz = basic_seg_with_words([0x08804100], vaddr=0x08804000)
+        # adding the segment address to words that already hold it. The segment
+        # sits at SEG0 so the flat image from base 0 stays a few KiB.
+        data, offs, memsz = basic_seg_with_words([SEG0 + 0x100], vaddr=SEG0)
         for source in ("program header", "section"):
-            module = Module(e_type=2, e_entry=0x08804000)
-            module.add_seg(0x08804000, data, memsz)
+            module = Module(e_type=2, e_entry=SEG0)
+            module.add_seg(SEG0, data, memsz)
             if source == "section":
                 module.add_section(".rel.text", PT_REL_A, 0, reloc_a(offs[0], 2))
             else:
@@ -317,7 +318,42 @@ class ModelRefusals(PrxTestBase):
                 prx = prxload.Prx(blob, 0)
                 with self.assertRaisesRegex(ValueError, "fixed-address"):
                     prx.relocate()
-                self.assertEqual(prx.r32(0x08804000 + offs[0]), 0x08804100)
+                self.assertEqual(prx.r32(SEG0 + offs[0]), SEG0 + 0x100)
+
+    def test_fixed_address_module_with_format_b_records_is_refused(self):
+        # A packed (0x700000A1) relocation program header on a fixed-address
+        # module is refused like a type-A one, at base 0 and at the link base.
+        data, offs, memsz = basic_seg_with_words([0x3C000010], vaddr=SEG0)
+        f, t, sw = 3, 2, 1
+        cmds = b_cmd(SET32, 0, 0, 0, f, t, sw) + struct.pack("<I", offs[0])
+        cmds += b_cmd(REL00, 0, 1, 0, f, t, sw)
+        module = Module(e_type=2, e_entry=SEG0)
+        module.add_seg(SEG0, data, memsz)
+        module.add_reloc(PT_REL_B, b_stream(f, t, B_FLAGS, [1], cmds))
+        blob = module.build()
+        with self.assertRaisesRegex(model.RelocationModelError, "fixed-address"):
+            model.model_relocations(blob)
+        for base in (0, SEG0):
+            with self.subTest(base=hex(base)):
+                prx = prxload.Prx(blob, base)
+                with self.assertRaisesRegex(ValueError, "fixed-address"):
+                    prx.relocate()
+                self.assertEqual(prx.r32(SEG0 + offs[0]), 0x3C000010)
+
+    def test_fixed_address_module_with_empty_relocation_section_is_accepted(self):
+        # Retail fixed-address executables keep empty .rel.* sections. An empty
+        # 0x700000A0 section is no relocation record, so prxload accepts the
+        # module at base 0 and at the link base and applies nothing.
+        data, offs, memsz = basic_seg_with_words([SEG0 + 0x100], vaddr=SEG0)
+        module = Module(e_type=2, e_entry=SEG0)
+        module.add_seg(SEG0, data, memsz)
+        module.add_section(".rel.text", PT_REL_A, 0, b"")
+        blob = module.build()
+        for base in (0, SEG0):
+            with self.subTest(base=hex(base)):
+                prx = prxload.Prx(blob, base)
+                self.assertEqual(prx.relocate(), 0)
+                self.assertEqual(prx.r32(SEG0 + offs[0]), SEG0 + 0x100)
 
     def test_segment_larger_than_the_flat_image_bound_is_refused(self):
         # A forged PT_LOAD whose memsz fits the 32-bit address space but not the

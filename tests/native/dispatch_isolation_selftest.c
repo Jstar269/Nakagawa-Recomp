@@ -37,6 +37,12 @@
  * is expected; the exit code is the result.
  */
 
+#include <stdint.h>
+/* recomp.c's lookup-cache seam: test_lookup_cache_entry_survives_aba replays the review's ABA
+ * interleaving between one reader's loads (#3986). */
+static void lookup_cache_read_step(int step, uint32_t addr);
+#define SR_LOOKUP_CACHE_READ_STEP(step, addr) lookup_cache_read_step((step), (addr))
+
 #include "sr_coro.h"
 #include "recomp.c"   /* white-box: the real dispatch() and its hook tables */
 #include "title_config.h"   /* this harness names its build's configuration; recomp.c reads none */
@@ -51,9 +57,11 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 #include <string.h>
 #ifdef _WIN32
 #include <io.h>
+#include <process.h>
 #include <windows.h>
 #include <wchar.h>
 #else
+#include <pthread.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,26 +71,28 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
+atomic_int_least32_t sr_preempt_due;
 
 /* A test may name a current guest thread; the dispatch core must never stop it on its own. */
 static uint32_t g_current_uid = 0u;
@@ -686,6 +696,164 @@ static void test_runtime_module_non_code_is_named(void) {
     CHECK(!sr_module_code_non_code(MODULE_BASE_LOW + MODULE_GAP_OFF + 4u, NULL, NULL),
           "a reset drops the non-code records with the modules");
     sr_module_code_reset();
+}
+
+/* #3986: sr_lookup answers a repeated target from its cache, and every table change that can
+ * take a found body away or replace it retires the cached answer. Each lookup below repeats
+ * one the cache already holds. MUTANT: drop sr_code_tables_changed() in sr_module_code_bind
+ * -- the static body is still returned over the bound module. In sr_module_code_unbind, or in
+ * sr_module_code_reset -- the unbound module's body is returned. In sr_exec_span_reset -- a
+ * body is returned with no span owning it. In sr_register -- the replaced body is returned. */
+static void module_static_body_2(CpuState *s) { g_body_hits++; s->r[2] = 0x5bu; s->pc = s->r[31]; }
+
+static void test_lookup_cache_follows_every_table_change(void) {
+    SrModuleBindDetail detail;
+    const uint32_t at = MODULE_BASE_LOW + MODULE_STATIC_OFF;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    sr_module_code_register(&k_module_a);
+    own_synthetic_aot_word(at);
+    sr_register(at, module_static_body);
+    CHECK(sr_lookup(at) == module_static_body && sr_lookup(at) == module_static_body,
+          "an unbound range's static body is found, and found again");
+    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_LOW, &detail) == SR_MODULE_BIND_OK,
+          "module A binds (address 0x%08x)", detail.address);
+    CHECK(sr_lookup(at) == module_a_second && sr_lookup(at) == module_a_second,
+          "a module bound over a cached static body takes its range at once");
+    sr_module_code_unbind(&k_module_a);
+    CHECK(sr_lookup(at) == module_static_body, "an unbound module's cached body is retired");
+    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_LOW, &detail) == SR_MODULE_BIND_OK &&
+              sr_lookup(at) == module_a_second,
+          "module A binds again");
+    sr_module_code_reset();
+    CHECK(sr_lookup(at) == module_static_body, "a module reset retires the bound module's body");
+    sr_exec_span_reset();
+    CHECK(sr_lookup(at) == NULL, "a span reset retires a body no span owns any more");
+    own_synthetic_aot_word(at);
+    CHECK(sr_lookup(at) == module_static_body, "the span registered again owns the body again");
+    sr_register(at, module_static_body_2);
+    CHECK(sr_lookup(at) == module_static_body_2, "a re-registration replaces the cached body");
+    sr_register(at, module_static_body);
+    sr_module_code_reset();
+}
+
+/* #3986 review: X and Y share one lookup-cache entry. A reader for X matches the entry; before
+ * it loads the body, a lookup of Y claims the entry and publishes Y's body; before the reader
+ * checks again, a lookup of X publishes X's. A key checked before and after reads as X's both
+ * times, so that protocol handed the reader Y's body for X. The entry's sequence has moved on,
+ * so the reader must fall back to the tables. MUTANT: drop the reader's second sequence check,
+ * or compare it with the address instead of the sequence -- Y's body is returned for X. */
+#define LOOKUP_SHARED_X 0x08b00000u
+#define LOOKUP_SHARED_Y (LOOKUP_SHARED_X + 4u * SR_LOOKUP_CACHE_SIZE)
+static void lookup_shared_x(CpuState *s) { s->r[2] = 0x58u; s->pc = s->r[31]; }
+static void lookup_shared_y(CpuState *s) { s->r[2] = 0x59u; s->pc = s->r[31]; }
+static int s_lookup_aba_armed;
+static int s_lookup_aba_steps;
+
+static void lookup_cache_read_step(int step, uint32_t addr) {
+    if (!s_lookup_aba_armed || addr != LOOKUP_SHARED_X) return;
+    s_lookup_aba_steps++;
+    if (step == 1) {
+        (void)sr_lookup(LOOKUP_SHARED_Y);   /* a miss: claims the entry, publishes Y's body */
+    } else {
+        s_lookup_aba_armed = 0;
+        (void)sr_lookup(LOOKUP_SHARED_X);   /* a miss: publishes X's body again */
+    }
+}
+
+static void lookup_shared_pair_register(void) {
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    own_synthetic_aot_word(LOOKUP_SHARED_X);
+    own_synthetic_aot_word(LOOKUP_SHARED_Y);
+    sr_register(LOOKUP_SHARED_X, lookup_shared_x);
+    sr_register(LOOKUP_SHARED_Y, lookup_shared_y);
+}
+
+static void test_lookup_cache_entry_survives_aba(void) {
+    lookup_shared_pair_register();
+    CHECK(&s_lookup_cache[(LOOKUP_SHARED_X >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)] ==
+              &s_lookup_cache[(LOOKUP_SHARED_Y >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)],
+          "the two addresses share one cache entry");
+    CHECK(sr_lookup(LOOKUP_SHARED_X) == lookup_shared_x, "X is found and cached");
+    s_lookup_aba_steps = 0;
+    s_lookup_aba_armed = 1;
+    RecompFn got = sr_lookup(LOOKUP_SHARED_X);
+    s_lookup_aba_armed = 0;
+    CHECK(s_lookup_aba_steps == 2, "the reader reached both of its loads (%d)", s_lookup_aba_steps);
+    CHECK(got == lookup_shared_x, "a reader whose entry changed hands twice returned %s",
+          got == lookup_shared_y ? "Y's body for X" : "another body");
+    CHECK(sr_lookup(LOOKUP_SHARED_X) == lookup_shared_x &&
+              sr_lookup(LOOKUP_SHARED_Y) == lookup_shared_y,
+          "both addresses still find their own bodies");
+    sr_exec_span_reset();
+}
+
+/* The same race between threads, as the review measured it (#3986): readers look up X and Y in
+ * turn, so their misses keep claiming the shared entry, and every answer must be the address's
+ * own body. Before the sequence lock, three readers got the other address's body 43 to 1115
+ * times in about 22 million lookups; the tables alone, 0. */
+#define LOOKUP_RACE_READERS 3
+static atomic_int s_lookup_race_go;
+static atomic_uint_fast64_t s_lookup_race_wrong;
+static uint32_t s_lookup_race_rounds;
+
+#ifdef _WIN32
+static unsigned __stdcall lookup_race_reader(void *arg)
+#else
+static void *lookup_race_reader(void *arg)
+#endif
+{
+    (void)arg;
+    while (!atomic_load_explicit(&s_lookup_race_go, memory_order_acquire)) {}
+    uint64_t wrong = 0;
+    for (uint32_t i = 0; i < s_lookup_race_rounds; i++) {
+        wrong += sr_lookup(LOOKUP_SHARED_X) != lookup_shared_x;
+        wrong += sr_lookup(LOOKUP_SHARED_Y) != lookup_shared_y;
+    }
+    atomic_fetch_add_explicit(&s_lookup_race_wrong, wrong, memory_order_relaxed);
+    return 0;
+}
+
+static uint64_t lookup_race_run(uint32_t rounds) {
+    lookup_shared_pair_register();
+    s_lookup_race_rounds = rounds;
+    atomic_store(&s_lookup_race_go, 0);
+    atomic_store(&s_lookup_race_wrong, 0u);
+    int started = 0;
+#ifdef _WIN32
+    HANDLE threads[LOOKUP_RACE_READERS];
+    for (int i = 0; i < LOOKUP_RACE_READERS; i++) {
+        threads[i] = (HANDLE)_beginthreadex(NULL, 0, lookup_race_reader, NULL, 0, NULL);
+        if (threads[i]) started++;
+    }
+#else
+    pthread_t threads[LOOKUP_RACE_READERS];
+    for (int i = 0; i < LOOKUP_RACE_READERS; i++)
+        if (pthread_create(&threads[started], NULL, lookup_race_reader, NULL) == 0) started++;
+#endif
+    CHECK(started == LOOKUP_RACE_READERS, "started %d of %d lookup readers", started,
+          LOOKUP_RACE_READERS);
+    atomic_store_explicit(&s_lookup_race_go, 1, memory_order_release);
+#ifdef _WIN32
+    for (int i = 0; i < LOOKUP_RACE_READERS; i++) {
+        if (!threads[i]) continue;
+        WaitForSingleObject(threads[i], INFINITE);
+        CloseHandle(threads[i]);
+    }
+#else
+    for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+#endif
+    sr_exec_span_reset();
+    return (uint64_t)atomic_load(&s_lookup_race_wrong);
+}
+
+static void test_lookup_cache_concurrent_readers(void) {
+    const uint32_t rounds = 200000u;
+    const uint64_t wrong = lookup_race_run(rounds);
+    CHECK(wrong == 0u, "%llu of %llu concurrent lookups returned another address's body",
+          (unsigned long long)wrong,
+          (unsigned long long)rounds * 2u * LOOKUP_RACE_READERS);
 }
 
 static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
@@ -2463,7 +2631,7 @@ static void test_mem_watch_reports_overlapping_stores(void) {
     g_sr_mem_watches[0].start = MEM_WATCH_ADDR + 2u;
     g_sr_mem_watches[0].end = MEM_WATCH_ADDR + 4u;
     g_sr_mem_watches[0].label = "overlap";
-    g_sr_mem_watch_count = 1;
+    sr_set_mem_watch_count(1);
     g_sr_mem_watch_context_pc = MEM_WATCH_PC;
     g_sr_mem_watch_context_limit = 16u;
     g_sr_mem_watch_context_count = 0u;
@@ -2478,7 +2646,7 @@ static void test_mem_watch_reports_overlapping_stores(void) {
     MEM_W8_PC(MEM_WATCH_ADDR + 4u, 0x99u, MEM_WATCH_PC);         /* byte +4: beside */
     const unsigned after_beside = g_sr_mem_watch_context_count;
 
-    g_sr_mem_watch_count = 0;
+    sr_set_mem_watch_count(0);
     g_sr_mem_watch_context_pc = 0u;
     g_sr_mem_watch_context_limit = 0u;
     g_sr_mem_watch_context_count = 0u;
@@ -3062,6 +3230,14 @@ int main(int argc, char **argv) {
 #endif
     atomic_store(&sr_timeslice, 0);
 
+    /* `--lookup-race ROUNDS`: the concurrent-reader race alone, longer, with its count. */
+    if (argc == 3 && strcmp(argv[1], "--lookup-race") == 0) {
+        const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 0);
+        const uint64_t wrong = lookup_race_run(rounds);
+        printf("lookup race: %llu wrong of %llu lookups\n", (unsigned long long)wrong,
+               (unsigned long long)rounds * 2u * LOOKUP_RACE_READERS);
+        return wrong == 0u && g_failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--unregistered-dispatch-child") == 0) {
         CpuState s = reject_state();
         sr_exec_span_reset();
@@ -3138,6 +3314,9 @@ int main(int argc, char **argv) {
     test_retired_bindings_are_inert();
     test_call_boundary_keeps_callee_register_writes();
     test_historical_call_target_fails_at_named_boundary();
+    test_lookup_cache_follows_every_table_change();
+    test_lookup_cache_entry_survives_aba();
+    test_lookup_cache_concurrent_readers();
     test_runtime_module_binding_is_the_authority_for_its_range();
     test_runtime_module_non_code_is_named();
     test_runtime_module_spans_are_searched();

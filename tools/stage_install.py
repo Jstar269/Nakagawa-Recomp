@@ -9,8 +9,11 @@ The install uses the release layout the player already searches
 
     <dest>/bin/nakagawa_player.exe   the built player, its runtime DLL closure,
                                      licence notices and UI fonts (on Linux the
-                                     player is ``bin/nakagawa_player``, with no
-                                     DLL closure: the system libraries apply)
+                                     player is ``bin/nakagawa_player``, beside
+                                     ``libSDL3.so.0``, ``libSDL3_ttf.so.0`` and
+                                     their non-host closure, which its ``$ORIGIN``
+                                     run path finds; the C library, the GCC
+                                     runtime and the Vulkan loader stay the host's)
     <dest>/source/                   the committed source tree (``git archive``),
                                      which carries tools/nk_cli.py, the Makefile
                                      and assets/prereq_manifest.json, so BUILD
@@ -41,6 +44,20 @@ shows in its application menu) and a 256 px icon under ``$XDG_DATA_HOME``
 own: the portable ZIP writes no shortcut, so a Start-menu entry needs this tool,
 for example ``python tools/stage_install.py --dest <folder> --start-menu-shortcut``.
 
+On Linux, ``--add-desktop-entry --dest <folder>`` writes the same entry for an install
+that already exists and stages nothing (#4054): an unpacked release archive has no Git
+checkout to stage from, so this is its step, run from the archive's own ``source/tools``.
+``--remove-desktop-entry --dest <folder>`` removes the entry and icon that start that
+folder's player. A restage whose player has another file name than the one this install's
+recorded entry starts is refused unless a shortcut flag rewrites the entry (#3921).
+
+The entry and its icon are written whole, as a new file that takes the name, and never
+through a symbolic link: a link at either name or at a folder between the data folder and
+it is refused (``INSTALL_DESKTOP_ENTRY_LINK``), and so is an existing entry this tool did
+not write (``INSTALL_DESKTOP_ENTRY_NOT_OURS``). A percent sign in the install folder or
+the player's file name is refused (``INSTALL_DESKTOP_ENTRY_PERCENT``): GNOME drops such
+an entry.
+
 ``--uninstall --dest <folder>`` removes what this tool wrote and nothing else (#2003,
 #324): ``bin/``, ``source/``, the icon, the marker, any half-finished ``.old`` or
 ``.staging-*`` copy, and the shortcuts and desktop entries the marker records. It never
@@ -54,9 +71,13 @@ not have written is skipped, so an edited marker cannot make it delete another f
 exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
 folder with no marker is refused. ``--dry-run`` lists what would go.
 
-The Windows install's ``bin/`` also carries ``runtime-manifest.json``
+The install's ``bin/`` also carries ``runtime-manifest.json``
 (``tools/stage_runtime_dlls.py``): the size, SHA-256 and imports of the player
-and every DLL beside it, the identity contract the portable ZIP shares.
+and every DLL (on Linux, every shared library) beside it, the identity contract
+the portable ZIP shares. On Linux the libraries resolve from the
+``SDL3_SO``/``SDL3_TTF_SO`` overrides or the build's pkg-config ``libdir`` and the
+usual library folders; a library that resolves to no file, has no licence record
+or is not the release its record describes fails the staging by name.
 
 ``--portable-zip`` writes the release's portable ZIP from an already staged
 folder (``docs/PREVIEW_RELEASE.md``) so the same commit and inputs give the same
@@ -93,12 +114,14 @@ from datetime import datetime, timezone
 import gzip
 import io
 import json
+import contextlib
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import re
 import subprocess
 import sys
+import tempfile
 import tarfile
 import time
 from typing import Callable, NamedTuple, NoReturn
@@ -113,6 +136,7 @@ import build_profile  # noqa: E402
 import make_app_icon  # noqa: E402
 from nk_core.package_cache import sha256_file  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
+import package_notices  # noqa: E402
 import publish_audit  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
 
@@ -411,18 +435,16 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
             runtime_stage = "STAGED"
         else:
-            # No DLL closure (the system loader resolves shared libraries), but the player
-            # still needs its UI fonts, the launcher music and the Redump list beside it,
-            # as `make player` stages them on every host.
+            # The ELF closure (#306): libSDL3.so.0 and libSDL3_ttf.so.0 beside the player,
+            # whose run path is $ORIGIN, so the install starts on a machine without SDL3.
+            # The UI fonts, the launcher music and the Redump list go with them, the
+            # licence notices and the runtime manifest last.
             try:
-                staged = [
-                    *stage_runtime_dlls.stage_ui_font_assets(bin_dir, repo_root=repo),
-                    *stage_runtime_dlls.stage_launcher_music(bin_dir, repo_root=repo),
-                    *stage_runtime_dlls.stage_redump_list(bin_dir, repo_root=repo),
-                ]
-            except stage_runtime_dlls.StageError as exc:
+                staged = stage_runtime_dlls.stage_linux_runtime_libraries(
+                    bin_dir, include_ui_fonts=True, repo_root=repo, runtime_manifest=True)
+            except (stage_runtime_dlls.StageError, package_notices.PackageRouteError) as exc:
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
-            runtime_stage = "SKIPPED_NOT_PE"
+            runtime_stage = "STAGED"
         commit = export_source(repo, stage / "source", commit)
         (stage / "nakagawa.ico").write_bytes(app_icon())
         record = {
@@ -492,11 +514,30 @@ def _exec_quote(value: str) -> str:
     return '"' + escaped.replace("%", "%%") + '"'
 
 
-def check_desktop_entry_values(**values: str) -> None:
-    """Refuse a value the desktop entry would have to hold with a line break in it.
+def _entry_string(value: str) -> str:
+    """Escape one value of type ``string`` as the Desktop Entry spec requires (#3925).
 
-    Each entry key is one line, and the Exec quoting does not escape a line break, so such a
-    value would end the key early and leave a broken entry behind a successful install.
+    A reader turns ``\\\\`` into a backslash and ``\\s``, ``\\t`` into a space and a tab, and
+    drops the spaces around a value. So a backslash is doubled (in ``Exec`` on top of the
+    doubling :func:`_exec_quote` did for the command line: the two rules are separate layers),
+    a tab is written ``\\t``, and a space at either end ``\\s``. Line breaks and other control
+    characters never reach here (:func:`check_desktop_entry_values`).
+    """
+    escaped = value.replace("\\", "\\\\").replace("\t", "\\t")
+    if escaped.startswith(" "):
+        escaped = "\\s" + escaped[1:]
+    if escaped.endswith(" "):
+        escaped = escaped[:-1] + "\\s"
+    return escaped
+
+
+def check_desktop_entry_values(**values: str) -> None:
+    """Refuse a value the desktop entry cannot hold: a line break or another control character.
+
+    Each entry key is one line, and no escape survives in ``Exec`` for a line break, so such a
+    value would end the key early and leave a broken entry behind a successful install. The
+    spec gives no escape for the other control characters (a tab has one), and a desktop that
+    reads one in ``Exec`` or ``TryExec`` does not start the player.
     """
     for name, value in values.items():
         if "\n" in value or "\r" in value:
@@ -504,6 +545,67 @@ def check_desktop_entry_values(**values: str) -> None:
                 f"INSTALL_DESKTOP_ENTRY_LINE_BREAK: the {name} {value!r} contains a line break, "
                 "which a desktop entry cannot hold; choose a name without one"
             )
+        if any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in value):
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_CONTROL_CHARACTER: the {name} {value!r} contains a control "
+                "character, which a desktop entry cannot hold; choose a name without one"
+            )
+
+
+def check_desktop_entry_command(**values: str) -> None:
+    """Refuse a percent sign in the path of the player.
+
+    The specification writes one as ``%%`` in ``Exec``, and this tool did. GLib 2.80 (Ubuntu
+    24.04) looks the program up before it reads ``%%`` back, finds no such file and drops the
+    whole entry, so the install would report success and the desktop would show nothing. A
+    percent sign in the player's own arguments is a field code and is the caller's to write.
+    """
+    for name, value in values.items():
+        if "%" in value:
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_PERCENT: the {name} {value!r} contains a percent sign, and "
+                "GNOME does not start a desktop entry whose program path has one; move the install "
+                "to a folder without one"
+            )
+
+
+def _refuse_entry_links(base: Path, target: Path) -> None:
+    """Refuse a symbolic link at ``target`` or at any folder between ``base`` and it.
+
+    The entry and the icon are written under the user's data folder. A link at either file,
+    or at a folder on the way to it, would send the write (or the removal) to a file of
+    another program somewhere else. ``base`` itself is the user's to place where they like.
+    """
+    current = target
+    while current != base and current != current.parent:
+        if current.is_symlink():
+            raise InstallError(
+                f"INSTALL_DESKTOP_ENTRY_LINK: {current} is a symbolic link, so writing "
+                f"{target} could change a file somewhere else; nothing was written. Remove the "
+                "link, or keep the entry you have"
+            )
+        current = current.parent
+
+
+def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
+    """Write ``target`` whole or not at all, never through a link.
+
+    The bytes go to a new file in the same folder, which then takes the target's name:
+    a reader sees the old file or the new one, and a link that appears at the name in
+    between is replaced as a name, not followed.
+    """
+    _refuse_entry_links(base, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        os.chmod(name, 0o644)
+        os.replace(name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
 
 
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
@@ -516,25 +618,167 @@ def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
     player = dest / "bin" / player_name
     check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
                                   "player arguments": arguments, "data folder": str(data)})
+    check_desktop_entry_command(**{"install folder": str(dest), "player name": player_name})
+    # Both refusals before either write, so a refused icon leaves no new entry behind.
+    _refuse_entry_links(data, entry)
+    _refuse_entry_links(data, icon)
+    command = _exec_quote(str(player)) + (f" {arguments.strip()}" if arguments.strip() else "")
     lines = [
         "[Desktop Entry]",
         "Type=Application",
-        f"Name={APP_NAME}",
-        f"Comment={APP_NAME} player",
-        f"Exec={_exec_quote(str(player))} {arguments}".rstrip(),
-        f"TryExec={player}",
-        f"Path={dest / 'bin'}",
-        f"Icon={icon}",
-        f"StartupWMClass={APP_DESKTOP_ID}",
+        f"Name={_entry_string(APP_NAME)}",
+        f"Comment={_entry_string(APP_NAME + ' player')}",
+        f"Exec={_entry_string(command)}",
+        f"TryExec={_entry_string(str(player))}",
+        f"Path={_entry_string(str(dest / 'bin'))}",
+        f"Icon={_entry_string(str(icon))}",
+        f"StartupWMClass={_entry_string(APP_DESKTOP_ID)}",
         "Terminal=false",
         "Categories=Game;",
         "",
     ]
-    icon.parent.mkdir(parents=True, exist_ok=True)
-    icon.write_bytes(make_app_icon.png_image(app_icon(), 256))
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    entry.write_bytes("\n".join(lines).encode("utf-8"))
+    _write_entry_file(data, icon, make_app_icon.png_image(app_icon(), 256))
+    _write_entry_file(data, entry, "\n".join(lines).encode("utf-8"))
     return [entry, icon]
+
+
+def _entry_string_value(raw: str) -> str:
+    r"""Read back one desktop entry value of type string: ``\\`` is a backslash, ``\s`` a space,
+    ``\t`` a tab; the spaces around the value are not part of it."""
+    raw = raw.strip(" ")
+    out, index = [], 0
+    while index < len(raw):
+        char = raw[index]
+        if char == "\\" and index + 1 < len(raw) and raw[index + 1] in "\\st":
+            index += 1
+            char = {"\\": "\\", "s": " ", "t": "\t"}[raw[index]]
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def desktop_entry_player(entry: Path) -> Path | None:
+    """The player file a written entry starts (its ``TryExec``), or None when it names none."""
+    try:
+        lines = entry.read_text(encoding="utf-8").split("\n")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in lines:
+        if line.startswith("TryExec="):
+            value = _entry_string_value(line.removeprefix("TryExec="))
+            return Path(value) if value else None
+    return None
+
+
+def desktop_entry_paths() -> tuple[Path, Path]:
+    """Where the per-user application entry and its icon live."""
+    data = xdg_data_home()
+    return (data / "applications" / DESKTOP_ENTRY_NAME,
+            data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME)
+
+
+def add_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
+                      player_name: str = "nakagawa_player") -> list[Path]:
+    """Write the application entry for an install that already exists; return its two paths (#4054).
+
+    ``dest`` is a folder that holds ``bin/<player_name>``: an unpacked release archive, or an
+    install staged earlier. Nothing is staged and Git is not used, so this works from the
+    archive's own ``source/tools``. The entry of another copy whose player still exists is
+    never taken over (``INSTALL_DESKTOP_ENTRY_OTHER_COPY``); one whose player is gone, as
+    after the folder was moved, is replaced. An install with a marker records the entry, so
+    ``--uninstall`` removes it.
+    """
+    dest = dest.resolve()
+    player = dest / "bin" / player_name
+    if not player.is_file():
+        raise InstallError(
+            f"INSTALL_PLAYER_MISSING: {player} was not found; --dest names the folder that "
+            "holds bin/, such as the unpacked release archive"
+        )
+    entry, icon = desktop_entry_paths()
+    data = xdg_data_home()
+    _refuse_entry_links(data, entry)
+    _refuse_entry_links(data, icon)
+    current = desktop_entry_player(entry)
+    if current is None and entry.exists():
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} exists and names no player this tool can "
+            "read (every entry it writes has a TryExec line), so it was not written by this "
+            "tool; nothing was changed. Move that file away first"
+        )
+    if current is not None and current != player and current.is_file():
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
+            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
+            "as --dest)"
+        )
+    paths = write_desktop_entry(dest, arguments, player_name)
+    if (dest / MARKER).is_file():
+        record_integration(dest, paths)
+    return paths
+
+
+def remove_desktop_entry(dest: Path) -> list[Path]:
+    """Remove the application entry and icon that start ``dest``'s player; return what was removed.
+
+    No entry is nothing to do. An entry that starts a player outside ``dest/bin`` belongs to
+    another copy and is refused (``INSTALL_DESKTOP_ENTRY_NOT_THIS_COPY``). An install with a
+    marker forgets the two paths.
+    """
+    dest = dest.resolve()
+    entry, icon = desktop_entry_paths()
+    if not entry.is_file() and not entry.is_symlink():
+        return []
+    data = xdg_data_home()
+    for path in (entry, icon):
+        # A link at a folder on the way would remove a file somewhere else. A link at the
+        # name itself is only ever unlinked, which leaves its target alone.
+        _refuse_entry_links(data, path.parent)
+    current = desktop_entry_player(entry)
+    if current is None or current.parent != dest / "bin":
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_NOT_THIS_COPY: {entry} starts "
+            f"{current if current is not None else 'no player this tool can read'}, not a player in "
+            f"{dest / 'bin'}; nothing was removed"
+        )
+    removed = []
+    for path in (entry, icon):
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+            removed.append(path)
+    marker = dest / MARKER
+    if marker.is_file():
+        try:
+            record = json.loads(marker.read_text(encoding="utf-8"))
+        except ValueError:
+            record = None
+        if isinstance(record, dict) and isinstance(record.get("integration"), list):
+            gone = {str(entry), str(icon)}
+            record["integration"] = [item for item in record["integration"] if str(item) not in gone]
+            _write_marker(dest, record)
+    return removed
+
+
+def check_recorded_desktop_entry(dest: Path, player_name: str) -> None:
+    """Refuse a restage that would leave this install's own entry starting a removed file (#3921).
+
+    Staging replaces ``bin/``. When the install recorded a desktop entry and the new player has
+    another file name, the entry would keep an ``Exec`` and ``TryExec`` of a file that is gone
+    while the install reports success. ``INSTALL_DESKTOP_ENTRY_STALE`` says to pass the shortcut
+    flag, which rewrites the entry for the new name.
+    """
+    dest = dest.resolve()
+    entry, _icon = desktop_entry_paths()
+    if str(entry) not in _recorded_integration(dest) or not entry.is_file():
+        return
+    current = desktop_entry_player(entry)
+    player = dest / "bin" / player_name
+    if current is not None and current.parent == dest / "bin" and current != player:
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_STALE: this install's desktop entry {entry} starts {current}, "
+            f"and staging {player_name} would remove that file; run the same command with "
+            "--desktop-shortcut so the entry is rewritten"
+        )
 
 
 #: PowerShell writes redirected output in the console's OEM code page, which neither Python's
@@ -1193,7 +1437,7 @@ def check_release_assets(names) -> list[str]:
 
     One ``nakagawa-recomp-<version>-windows-x64.zip`` and optionally one
     ``nakagawa-recomp-<version>-linux-x64.tar.gz``, each with its ``.sha256`` (and optionally that
-    file's ``.minisig``); the prerequisite source archive with its
+    file's ``.minisig`` and post-quantum ``.minisig2``); the prerequisite source archive with its
     ``.sha256``; optionally the platform's installer ``nakagawa-recomp-<version>-windows-x64-setup.exe``
     with its ``.sha256`` (and optionally ``.minisig``), only beside that platform's ZIP; one version
     throughout; and nothing else a launcher's name filter would keep as a second candidate.
@@ -1219,7 +1463,7 @@ def check_release_assets(names) -> list[str]:
         if matched:
             versions.add(matched[1])
             continue
-        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz))\.sha256(\.minisig)?", name)
+        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz))\.sha256(\.minisig2?)?", name)
         if checked and any(pattern.fullmatch(checked[1]) for pattern in
                            (_PLAYER_ZIP, _PLAYER_TAR, _SOURCE_ZIP, _SETUP_EXE)):
             # A signature signs the checksum file, so it needs the checksum and the archive both.
@@ -1517,6 +1761,13 @@ def main(argv=None) -> int:
                         help="write the Windows shortcut at this exact .lnk path instead")
     parser.add_argument("--arguments", default=DEFAULT_ARGUMENTS,
                         help="player arguments in the shortcut (default: none)")
+    parser.add_argument("--add-desktop-entry", action="store_true",
+                        help=f"Linux: stage nothing; write the '{DESKTOP_ENTRY_NAME}' entry for the install "
+                             "that is already in --dest, such as an unpacked release archive (--player "
+                             "gives the player's file name, --arguments its arguments)")
+    parser.add_argument("--remove-desktop-entry", action="store_true",
+                        help=f"Linux: stage nothing; remove the '{DESKTOP_ENTRY_NAME}' entry and icon that "
+                             "start the player in --dest")
     parser.add_argument("--uninstall", action="store_true",
                         help="remove the install in --dest and the shortcuts and desktop entries "
                              "it recorded; never the per-user data folders")
@@ -1534,6 +1785,29 @@ def main(argv=None) -> int:
         parser.error("release reference options go with --portable-zip or --portable-tar")
     if args.dry_run and not args.uninstall:
         parser.error("--dry-run goes with --uninstall")
+    if args.add_desktop_entry or args.remove_desktop_entry:
+        flag = "--add-desktop-entry" if args.add_desktop_entry else "--remove-desktop-entry"
+        if (args.add_desktop_entry and args.remove_desktop_entry) or args.dest is None or args.uninstall \
+                or archive is not None or args.zip_stage is not None or args.check_assets is not None \
+                or args.desktop_shortcut or args.start_menu_shortcut or args.shortcut is not None:
+            parser.error(f"{flag} needs --dest and stages nothing: it goes with no other mode or shortcut flag")
+        try:
+            if IS_WINDOWS:
+                raise InstallError(f"INSTALL_DESKTOP_ENTRY_UNSUPPORTED: {flag} writes a Linux desktop "
+                                   "entry; on Windows use --desktop-shortcut or --start-menu-shortcut")
+            if args.add_desktop_entry:
+                entry, _icon = add_desktop_entry(args.dest, args.arguments, args.player.name)
+                print(f"stage_install: desktop entry {entry}")
+            else:
+                removed = remove_desktop_entry(args.dest)
+                for path in removed:
+                    print(f"stage_install: removed {path}")
+                if not removed:
+                    print("stage_install: no desktop entry to remove")
+        except InstallError as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.uninstall:
         if args.dest is None or archive is not None or args.zip_stage is not None:
             parser.error("--uninstall needs --dest and cannot be combined with --portable-zip or --portable-tar")
@@ -1613,6 +1887,8 @@ def main(argv=None) -> int:
                                           # The staged name, which follows a link.
                                           "player name": args.player.resolve().name,
                                           "player arguments": args.arguments})
+        else:
+            check_recorded_desktop_entry(args.dest, args.player.resolve().name)
         record = stage_install(
             args.dest, args.player, revision=args.revision,
             allow_player_source_mismatch=args.allow_player_source_mismatch,

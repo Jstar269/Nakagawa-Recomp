@@ -1115,7 +1115,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
-            /* Add to Steam (#2152), which opens its own dialog; Report a
+            /* Add to Steam (#2152) and Build for Android (#3956), which open their own
+               dialogs; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
                built, so it asks first. A larger text size wraps the row. Add to Steam
@@ -1123,7 +1124,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                where its dialog could only say it is unavailable. */
             bool can_report = title->disc_id != NULL && title->disc_id[0] != '\0';
             bool offer_steam = title->can_add_to_steam && nk_steam_host_supported(model->host);
-            if (can_report || title->can_remove || offer_steam) {
+            if (can_report || title->can_remove || offer_steam || title->can_build_for_android) {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
                 NkUiFlowRow flow;
@@ -1133,6 +1134,16 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u)) {
                             result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
+                    if (title->can_build_for_android) {
+                        /* Build for Android (#3956), which opens its own dialog. */
+                        nk_ui_flow_item(ui, &flow,
+                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID,
+                                         NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u)) {
+                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }

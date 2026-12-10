@@ -233,6 +233,18 @@ weaken artifact checking: every retained file is still covered by the manifest
 and hashed by the player. V2 packages continue to be checked with their original
 manifest and generated-object rules.
 
+Packages built for an experimental title also retain `title-manifest.json`, the exact manifest
+bytes the planner used. Its SHA-256 must equal `inputs.manifest.sha256`, and it is included in
+the completion manifest. The native package validator checks its title and disc identity,
+schema, executable load binding, and agreement with the package's guest entry and run entry.
+The data-root display probe reads only bounded package and manifest metadata; launch preparation
+and the pre-spawn gate still perform full source-media and artifact validation.
+Shared readiness and launch read this manifest, so an imported package can launch
+even when the importing app still holds its initial zero-layout experimental profile. That
+local profile is left unchanged. Catalogued titles still launch from the catalogue; packages
+without this artifact retain the existing local-profile route. An old Android export for an
+uncatalogued disc needs a fresh PC build to carry the manifest.
+
 The cache key includes the canonical `title_input_identity` digest. The same
 record is stored under `<user data>/title-input-identities/<DISC_ID>/` and the
 completion marker. Native package validation compares the package against that
@@ -353,6 +365,23 @@ following key components:
 | Runtime ABI epoch | compatibility decision | required |
 | Compiler identity (driver, version, `cc1`/`as`/`ld` content hashes) and target triple | not required | required |
 | Runtime source/header digest (section 7) and output-affecting compile/link flags | not required | required |
+| SHA-256 of the APK's `libSDL3.so` an Android package links (`sdl3_library_sha256`) | not required | Android only |
+
+`sdl3_library_sha256` (#3967) is the SHA-256 of `ANDROID_SDL3_LIBDIR/libSDL3.so`, the library
+an Android title library links (`package_cache.android_sdl3_library_sha256`). Both package
+routes (`nk_cli._current_package_cache_key` and `title_codegen_plan._cache_key_for_build`)
+add it to the native components for a build whose target is `android`, and a build for
+Android with no such library stops by name before it compiles. A host build never adds it,
+so a host key keeps its components and both digests unchanged. A second Android export of
+one disc for an APK whose `libSDL3.so` differs is `native-recompile` (reason
+`native:sdl3_library_sha256`): the generated C is reused and the library relinked. An
+Android package built before the component names no library, so the build tools relink it
+the same way, and the native validator (`package_validate_cache` in
+`src/core/nk_title_manifest.c`, which the player's package check and the app's package
+import both run) refuses it. The validator requires the component, as a SHA-256, when
+`compiler_target` is an Android triple (last field `android` and an optional API level, as
+the NDK Clang reports `aarch64-unknown-linux-android29`), and refuses it for any other
+target.
 
 The current package-layer epochs are `analyzer-codegen-v1`,
 `GENERATED_CODE_ABI_EPOCH = 3`, and `RUNTIME_ABI_EPOCH = 2`. The generated-code
@@ -381,8 +410,8 @@ The cache decision has three levels:
 * `reuse`: the complete AOT and native key matches. No AOT generation or native
   compilation is run.
 * `native-recompile`: generated C is reusable, but a compiler, target, runtime
-  source, flag, or explicitly compatible runtime ABI change requires native
-  objects to be rebuilt and relinked.
+  source, flag, Android `libSDL3.so`, or explicitly compatible runtime ABI change
+  requires native objects to be rebuilt and relinked.
 * `aot-regenerate`: executable bytes, manifest/bindings, analyzer/codegen
 semantics, codegen options, title-input identity, or an incompatible generated/runtime ABI requires
   fresh AOT output.
@@ -824,7 +853,7 @@ existing contract in effect. The earliest removal is in a later release.
 
 Maintainers check the notice at release review. The player and the readers
 enforce the option parsing and file checks described in this section. The
-v0.1.0 release notes will link to this policy when drafted
+draft [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#player-stability-policy) summarize this policy
 ([#2745](https://github.com/Jstar269/nakagawa-recomp/issues/2745)).
 
 ### The remaining contracts in detail
@@ -853,7 +882,7 @@ each row says whether it falls back or is created.
 | Texture pack folder or ZIP with `textures.ini` (`src/rt/texrepl.c:1013-1017`; `src/rt/texrepl.h:34-43`) | `[options] version` 1; a higher number is read anyway with a diagnostic (`src/rt/texrepl.c:1013-1017`) | Older/newer: no migration; the option is informational. A folder with no `textures.ini` is allowed and images are matched by hash (`src/rt/texrepl.h:9-16`) | No pack selected: no replacement, the game draws its own textures | A malformed or unreadable pack is refused whole, with a message and nothing loaded (`src/rt/texrepl.h:34-39`); one bad image is skipped and its texture is drawn as the game draws it (`:40-43`) | No backup; the pack is user-owned. `textures.ini` is capped at 4 MiB and an image at 64 MiB (`src/rt/texrepl.h:65`) |
 | `<saves>/Memory Stick/` (the shared PSP Memory Stick) with its layout record `<saves>/nakagawa-saves.json`, and the old `<saves>/<DISC_ID>/` folders (the stick root of a launch, step 5b of `nk_launch_prepare_session_with_declarations`, `src/core/nk_launch.c`; the move, `nk_memstick_open_shared` and `nk_memstick_prepare_shared` in `src/core/nk_memstick_layout.c`) | Layout record schema 1 (`NK_MEMSTICK_LAYOUT_SCHEMA_VERSION`); the PSP defines the stick's contents, not Nakagawa | Older: the per-game folders of v0.0.1 to v0.0.3 are copied by the first move and never changed or deleted, so an older player still reads them as they were; a later change in one reaches the stick only through Bring In. Newer record: `SAVES_LAYOUT_NEWER`, no game starts and nothing in `<saves>` changes. A package rebuild or player update does not touch the stick (section 6; section 8) | No record: the first package launch with no `SR_MEMSTICK` runs the first move under the stick lock, `<saves>/.nakagawa-stick.lock`, and starts the game once the stick is ready. Other launches keep their own roots, with `<saves>/<DISC_ID>/` the last candidate | A record that cannot be read is `SAVES_LAYOUT_IO`, one that is not a valid record is `SAVES_LAYOUT_DAMAGED`; neither is replaced, and no game starts on the stick. A move that cannot finish stops the start with `SAVES_NOT_MOVED` and its `MIGRATION_*` reason; a stick another game holds is `STICK_IN_USE`. An explicit `SR_MEMSTICK` wins, and one that is not writable is refused, with no fallback to the real save folder. Before any folder or probe file is made, every candidate that is the top folder of a drive, share or mounted volume is refused by name (`MEMSTICK_ROOT_REFUSED` in the log), the shared stick included, and so is an explicit `SR_MEMSTICK` on a removable, network or unknown Windows drive (#3739; `nk_launch_memstick_root_verdict`). Where the game cannot hold the stick's lock once its launcher ends (Android, `nk_platform_title_holds_launch_lock`), a package launch keeps `<saves>/<DISC_ID>/` and logs `SHARED_STICK_DEFERRED` | The move copies and never moves: its frozen plan and progress log live in `<saves>/.nakagawa-migration/`, each group is committed whole, so a cancel or a crash resumes at the next start, and the finished stick is promoted by rename. A differing copy of a save goes to `<saves>/Kept copies/`. The old folders are the backup of the saves from before the move |
 | The per-user folder layout (`src/core/nk_data_migrate.h:13-22`) | None on disk. The choice is made once per process and nothing is recorded | The rule is fixed, not a file version: an older install uses its old layout exactly as before #324; otherwise the new `Nakagawa` layout | Missing old layout and missing new: the new layout. An empty or dangling old folder counts as existing | Both exist: the old layout is used and the player shows one notice naming both; nothing is moved, copied, merged or deleted | No backup; a user who wants the new folder moves the old folders away (`src/core/nk_data_migrate.h:9-11`) |
-| Release asset set (`docs/PREVIEW_RELEASE.md:494-534`; `--check-assets`, `tools/stage_install.py:960-1010`, `:1239`) | SemVer `<version>` in every name; one version across the set | The updater parses a tag as SemVer, accepts an optional leading `v` and ignores build metadata; pre-releases count and drafts or invalid tags are skipped (`src/player/update_check.h:66-77`, `:116-118`) | A missing player ZIP is `ASSET_PLAYER_MISSING`; a missing checksum is `ASSET_CHECKSUM_MISSING`; `--check-assets` exits 1 with the named problem (`docs/PREVIEW_RELEASE.md:522-529`) | A second archive for a platform, a mixed version, an orphan, an installer without its ZIP, or a name a filter drops is refused with its own `ASSET_*` name (`docs/PREVIEW_RELEASE.md:522-529`; `tools/stage_install.py:994-1002`) | No backup: a published asset is never replaced or edited; a changed file is a new version (`docs/PREVIEW_RELEASE.md:518-520`). Signing is scoped to the in-player Windows ZIP download, not the whole asset set: `src/player/update_check.c:379-416` looks only for `<zip>.sha256` and `<zip>.sha256.minisig`, and `docs/RELEASE_SIGNING.md:12-14` defines one signature over that checksum file; the ZIP itself is not signed. Missing key, missing signature, unknown key or invalid signature are `UPDATE_NO_SIGNING_KEY`, `UPDATE_SIGNATURE_MISSING`, `UPDATE_SIGNATURE_UNKNOWN_KEY`, `UPDATE_SIGNATURE_INVALID` (`src/player/update_check.h:139-150`; `src/player/update_check.c:557-590`; `src/core/nk_sig.c:143`, `nk_minisign_verify`). `--check-assets` checks names and versions only (`tools/stage_install.py:957-1010`) and verifies no signature; the installer, source archive and other assets are outside the in-player check. |
+| Release asset set (`docs/PREVIEW_RELEASE.md:494-534`; `--check-assets`, `tools/stage_install.py:960-1010`, `:1239`) | SemVer `<version>` in every name; one version across the set | The updater parses a tag as SemVer, accepts an optional leading `v` and ignores build metadata; pre-releases count and drafts or invalid tags are skipped (`src/player/update_check.h:66-77`, `:116-118`) | A missing player ZIP is `ASSET_PLAYER_MISSING`; a missing checksum is `ASSET_CHECKSUM_MISSING`; `--check-assets` exits 1 with the named problem (`docs/PREVIEW_RELEASE.md:522-529`) | A second archive for a platform, a mixed version, an orphan, an installer without its ZIP, or a name a filter drops is refused with its own `ASSET_*` name (`docs/PREVIEW_RELEASE.md:522-529`; `tools/stage_install.py:994-1002`) | No backup: a published asset is never replaced or edited; a changed file is a new version (`docs/PREVIEW_RELEASE.md:518-520`). Signing is scoped to the in-player Windows ZIP download, not the whole asset set: `read_assets` in `src/player/update_check.c` looks only for `<zip>.sha256`, `<zip>.sha256.minisig` and `<zip>.sha256.minisig2`, and `docs/RELEASE_SIGNING.md` ("What is signed and what the player checks") defines two signatures over that checksum file, Ed25519 and post-quantum SLH-DSA, both required; the ZIP itself is not signed. Missing keys, a missing signature, unknown key or invalid signature are `UPDATE_NO_SIGNING_KEY`, `UPDATE_SIGNATURE_MISSING`, `UPDATE_SIGNATURE_UNKNOWN_KEY`, `UPDATE_SIGNATURE_INVALID` (`src/player/update_check.h`; `nk_update_expected_sha256` in `src/player/update_check.c`; `nk_minisign_verify` and `nk_minisign2_verify` in `src/core/nk_sig.c`). `--check-assets` checks names and versions only (`tools/stage_install.py:957-1010`) and verifies no signature; the installer, source archive and other assets are outside the in-player check. |
 
 **Save states are not a stable format.** A save state (`src/rt/nkstate.h`;
 [issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)), and the `CpuState` ABI it holds, is

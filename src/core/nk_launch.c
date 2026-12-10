@@ -772,6 +772,31 @@ static const char *launch_effective_root(const char *root, char *buffer, size_t 
     return ".";
 }
 
+/* True, with `root` copied to out_root, when <root>/font is a folder. */
+static bool launch_project_font_root_at(const char *root, char *out_root, size_t out_size) {
+    char font_dir[NK_MAX_PATH * 2];
+    if (!root || !root[0]) return false;
+    int written = snprintf(font_dir, sizeof(font_dir), "%s%c%s", root,
+                           nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
+    if (written <= 0 || (size_t)written >= sizeof(font_dir) || !nk_platform_dir_exists(font_dir)) {
+        return false;
+    }
+    written = snprintf(out_root, out_size, "%s", root);
+    return written > 0 && (size_t)written < out_size;
+}
+
+bool nk_launch_project_font_root(const char *asset_root, const char *bundled_root,
+                                 char *out_root, size_t out_size) {
+    if (!out_root || out_size == 0) return false;
+    out_root[0] = '\0';
+    if (launch_project_font_root_at(asset_root, out_root, out_size) ||
+        launch_project_font_root_at(bundled_root, out_root, out_size)) {
+        return true;
+    }
+    out_root[0] = '\0';
+    return false;
+}
+
 static NkLaunchDataRootStatus launch_resolve_data_root(
     const NkGameEntry *game,
     const NkTitleEntry *entry,
@@ -853,9 +878,17 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     bool selected = false;
     if (game->is_experimental) {
         char profile_hash[65];
-        selected = nk_title_manifest_read_experimental_profile(
-            root, game->disc_id, game->title_id, game->selected_executable,
-            &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        /* This answers only whether a declared data root is present. Full
+         * source/artifact validation stays in prepare and the pre-spawn gate;
+         * a library display must not hash every game to ask about its folder. */
+        selected = nk_title_manifest_read_package_title_for_display(
+            root, game->disc_id, game->enhancement_package_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, &snapshot, identity_error, sizeof(identity_error));
+        if (!selected) {
+            selected = nk_title_manifest_read_experimental_profile(
+                root, game->disc_id, game->title_id, game->selected_executable,
+                &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        }
     } else {
         selected = launch_select_entry(game, &snapshot, identity_error,
                                        sizeof(identity_error));
@@ -1638,10 +1671,15 @@ NkResult nk_launch_prepare_session_with_declarations(
     NkTitleEntrySnapshot title_snapshot = {0};
     if (game->is_experimental) {
         char profile_hash[65];
-        if (!nk_title_manifest_read_experimental_profile(
+        bool selected = package_info.launch_manifest_path[0]
+            ? nk_title_manifest_read_package_title(
+                &package_info, game->disc_id, game->title_id, &title_snapshot,
+                identity_error, sizeof(identity_error))
+            : nk_title_manifest_read_experimental_profile(
                 root, game->disc_id, game->title_id, game->selected_executable,
                 &title_snapshot, profile_hash, identity_error,
-                sizeof(identity_error))) {
+                sizeof(identity_error));
+        if (!selected) {
             nk_title_catalog_snapshot_release(&title_snapshot);
             snprintf(session->last_error, sizeof(session->last_error), "%s",
                      identity_error[0] ? identity_error : "Experimental profile is invalid.");
@@ -1786,14 +1824,25 @@ NkResult nk_launch_prepare_session_with_declarations(
         return NK_ERROR_FILE_NOT_FOUND;
     }
 
-    /* 5. Resolve the project font directory, <asset_root>/font. The user-imported cache is not
+    /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
+       <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
+       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
     {
+        char bundled_root[NK_MAX_PATH];
+        char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
-        int fw = snprintf(cand_font, sizeof(cand_font), "%s%cfont", asset_root, sep);
-        if (fw > 0 && (size_t)fw < sizeof(cand_font) && nk_platform_dir_exists(cand_font)) {
+        int fw = -1;
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+            bundled_root[0] = '\0';
+        }
+        if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
+            fw = snprintf(cand_font, sizeof(cand_font), "%s%c%s", font_root, sep,
+                          NK_FONT_PROJECT_SUBDIR);
+        }
+        if (fw > 0 && (size_t)fw < sizeof(cand_font)) {
             char absolute_font[NK_MAX_PATH];
             if (nk_platform_absolute_path(cand_font, absolute_font, sizeof(absolute_font))) {
                 safe_copy_path(session->font_dir, sizeof(session->font_dir), absolute_font);
@@ -2695,7 +2744,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     if (session->iso_path[0]) {
         NkPbpHomebrewView view = nk_pbp_homebrew_find_view(session->iso_path, homebrew_folder,
                                                            sizeof(homebrew_folder));
-        char problem[512] = "";
+        /* Room for the seed's longest sentence: a path of up to 400 characters, then the
+         * reason. The reason is the part the player needs, so it is never cut. */
+        char problem[1024] = "";
         if (view == NK_PBP_HB_VIEW_MISSING) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program in %.300s has no copy of its Memory Stick folder "
@@ -2724,7 +2775,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                                            session->memstick_root, problem, sizeof(problem))) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program's folder could not be put on its Memory Stick: "
-                     "%.400s", problem);
+                     "%s", problem);
             return NK_ERROR_IO;
         }
     }

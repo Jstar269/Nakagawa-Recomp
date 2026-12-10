@@ -325,6 +325,14 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
+If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
+uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+an image at a later size, the note says that affected frames used normal scaling; another size may
+still work. Both reasons appear when both parts fail. Starting a new session clears these session
+notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
+preset-refusal note for that part.
+
 ## Texture packs
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
@@ -495,10 +503,10 @@ any command with `--help` for its exact options. The runtime's environment switc
   - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
     but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.
   - `build-package` returns `0` when the package is ready. An invalid disc ID or a refused title lock
-    returns `2`. AOT staging or compile failures can also return `2`. The CLI reports some planner failures,
-    including unsupported build paths and missing private backends, as compile failures with exit status `1`.
-    Use the diagnostic or the `--progress-json` failure event to distinguish causes. Every other refusal before
-    or during the build, such as a missing library entry or a failed preflight, also returns `1`.
+    returns `2`. AOT staging or compile failures can also return `2`. When the build planner refuses the build,
+    the command keeps the planner's exit status: an unsupported build path (`PACKAGE_UNSUPPORTED_PATH`) returns
+    `2`. Use the diagnostic or the `--progress-json` failure event to distinguish causes. Every other refusal
+    before or during the build, such as a missing library entry or a failed preflight, returns `1`.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 

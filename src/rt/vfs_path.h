@@ -269,6 +269,16 @@ static inline const char *sr_ms0_root(void) {
                 SR_MS0_ROOT_WIDE_MAX - 1);
     return "<SR_MEMSTICK unusable>";
 }
+#elif defined(__3DS__)
+/* The title layout is a host build input. A launch environment cannot
+ * move a title's stick into a different directory or a different archive. */
+static inline const char *sr_ms0_root(void) {
+#ifdef SR_LITE_TITLE_DISC_ID
+    return "sdmc:/3ds/nakagawa-lite/" SR_LITE_TITLE_DISC_ID "/ms0";
+#else
+    return "sdmc:/3ds/nakagawa-lite/gu-cube/ms0";
+#endif
+}
 #else
 static inline const char *sr_ms0_root(void) {
     const char *r = getenv("SR_MEMSTICK");

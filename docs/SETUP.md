@@ -1804,7 +1804,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
-| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD PACKAGE consent card | That consent card, per build |
+| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD PACKAGE consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default) | That button, and that switch |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
@@ -1941,14 +1941,14 @@ The update check asks GitHub's public Releases API which versions of
 `Jstar269/nakagawa-recomp` exist, and nothing else. The request is anonymous: it names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
-first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its signature,
-`.sha256.minisig` (two small files from the same hosts), and checks the signature with the project's
-update-signing public key, which is built into the player
+first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
+`.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
+both signatures with the project's two update-signing public keys, which are built into the player
 ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
-one; on any mismatch the file is deleted. A release with no signature, a signature that doesn't match,
-or a build with no signing key gets no download from the player: the Updates page offers the release
+one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
+match, or a build without both signing keys gets no download from the player: the Updates page offers the release
 page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.

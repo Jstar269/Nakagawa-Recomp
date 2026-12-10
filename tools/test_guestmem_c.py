@@ -83,6 +83,10 @@ class TestCompactGuestmemSelftestC(TestGuestmemSelftestC):
         self.assertIn("LITE_GUEST_ADDRESS_OUT_OF_RANGE addr=0x0a000000", result.stderr)
 
 
+class TestCompactFlatImageGuestmemSelftestC(TestGuestmemSelftestC):
+    compile_flags = ("-DSR_LITE_COMPACT_MEMORY", "-DSR_LITE_FLAT_IMAGE_BYTES=0x15000")
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestCompactGuestmemRuntimeC(unittest.TestCase):
     @classmethod

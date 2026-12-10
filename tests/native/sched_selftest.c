@@ -90,21 +90,22 @@ uint32_t g_sr_debug = 0;
 int g_prof_enabled;   /* SR_YIELD in the flight equivalence body */
 void sr_profile_block(uint32_t target_pc) { (void)target_pc; }
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
-int g_sr_heap_watch = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
+int g_sr_heap_watch_storage = 0;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
@@ -1194,7 +1195,7 @@ enum {
     PT_DUE_AT_YIELD = 10u,
     PT_YIELDS = 3u * TIMESLICE
 };
-static int g_pt_waiter_priority, g_pt_by_count;
+static int g_pt_waiter_priority, g_pt_by_count, g_pt_raced;
 static unsigned g_pt_yield, g_pt_waiter_ran_at, g_pt_done;
 static uint64_t g_pt_waiter_armed_ns;
 
@@ -1213,6 +1214,11 @@ static void preempt_timer_body(CpuState *s) {
             set_host_us(PT_START_US + PT_DELAY_US + 1u);   /* the delay has run out */
             /* by_count: the slice reaches its count before the timer thread wakes */
             if (!g_pt_by_count) sched_preempt_timer_check(host_now_ns());
+            /* raced: the runtime thread's own count, loaded before the timer's store of 1,
+             * lands after it and overwrites it (#3983) */
+            if (g_pt_raced)
+                atomic_store_explicit(&sr_timeslice, TIMESLICE - (int32_t)g_pt_yield - 1,
+                                      memory_order_relaxed);
         }
         SR_YIELD(s, PT_YIELD_PC);
     }
@@ -1221,7 +1227,7 @@ static void preempt_timer_body(CpuState *s) {
 
 static int preempt_timer_stop(void) { return (int)g_pt_done; }
 
-static unsigned preempt_timer_run(int waiter_priority, int by_count) {
+static unsigned preempt_timer_run(int waiter_priority, int by_count, int raced) {
     reset_sched();
     begin_clock_fixture(1, PT_START_US);
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_MANUAL;
@@ -1229,6 +1235,7 @@ static unsigned preempt_timer_run(int waiter_priority, int by_count) {
     s_preempt_timer_published = UINT64_MAX;
     g_pt_waiter_priority = waiter_priority;
     g_pt_by_count = by_count;
+    g_pt_raced = raced;
     g_pt_yield = 0;
     g_pt_waiter_ran_at = UINT32_MAX;
     g_pt_waiter_armed_ns = 0u;
@@ -2164,10 +2171,28 @@ static void test_deadlock_records_the_boot_event(void) {
     remove(path);
 }
 
+/* #3983: a yield point enters sr_yield at the count the locked decrement entered it at (its old
+ * value <= 1), and while the timer's flag is raised, whatever the count. MUTANT: return
+ * left < 0 -- the third tick of a slice of 3 does not end it. */
+static void test_slice_tick_ends_the_slice_at_its_count(void) {
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    atomic_store_explicit(&sr_timeslice, 3, memory_order_relaxed);
+    const int t1 = sr_slice_tick(), t2 = sr_slice_tick(), t3 = sr_slice_tick();
+    expect(!t1 && !t2 && t3 && atomic_load_explicit(&sr_timeslice, memory_order_relaxed) == 0,
+           "a slice of 3 ends at its third yield point and leaves the count at 0");
+    atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+    atomic_store_explicit(&sr_preempt_due, 1, memory_order_relaxed);
+    const int due = sr_slice_tick();
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    expect(due && atomic_load_explicit(&sr_timeslice, memory_order_relaxed) == TIMESLICE - 1 &&
+               !sr_slice_tick(),
+           "the timer's raised flag ends the slice at once, and only while it is raised");
+}
+
 static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
-    expect(preempt_timer_run(16, 0) == PT_DUE_AT_YIELD,
+    expect(preempt_timer_run(16, 0, 0) == PT_DUE_AT_YIELD,
            "a stronger thread whose delay ran out runs at the weak thread's next yield point");
-    const unsigned equal = preempt_timer_run(32, 0);
+    const unsigned equal = preempt_timer_run(32, 0, 0);
     expect(equal != UINT32_MAX && equal > PT_DUE_AT_YIELD,
            "an equal-priority waiter whose delay ran out does not take the CPU early");
     /* The weak thread's slice ends by its count before the timer fires, and the stronger
@@ -2175,10 +2200,15 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
      * spent with the slice and must not stay armed to end the new thread's slices.
      * MUTANT: drop the s_preempt_timer_spent test in sched_preempt_timer_publish -- the switch
      * into the waiter publishes nothing and the timer still holds the weak thread's deadline. */
-    const unsigned by_count = preempt_timer_run(16, 1);
+    const unsigned by_count = preempt_timer_run(16, 1, 0);
     expect(by_count != UINT32_MAX && by_count > PT_DUE_AT_YIELD &&
                g_pt_waiter_armed_ns == UINT64_MAX,
            "a slice that ends by its count leaves no stale deadline for the next thread");
+    /* #3983: the yield point counts with a plain load and store, so a count racing the timer
+     * can overwrite its store of 1; the sr_preempt_due it raises with it still ends the slice.
+     * MUTANT: drop the sr_preempt_due test in sr_slice_tick -- the waiter runs a slice late. */
+    expect(preempt_timer_run(16, 0, 1) == PT_DUE_AT_YIELD,
+           "a timer edge whose slice store a racing count overwrote still reaches the next yield point");
 }
 
 /* #1296: the paced scheduler's thread and the preemption timer's thread each ask for high host
@@ -7620,6 +7650,7 @@ int main(int argc, char **argv) {
     test_current_becomes_nonrunnable();
     test_timed_wait_promotion();
     test_determinism();
+    test_slice_tick_ends_the_slice_at_its_count();
     test_preempt_timer_hands_cpu_to_stronger_due_thread();
     test_preempt_point_hands_cpu_over_inside_an_hle_call();
     test_entry_return_is_thread_exit();

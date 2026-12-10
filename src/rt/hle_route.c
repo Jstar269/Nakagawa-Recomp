@@ -1641,6 +1641,11 @@ void sr_ctrl_sample(void) {
      * sample at the request boundary; the first post-resume sample owns that
      * guest-time input transition. */
     if (sr_replay_pad_skip(sched_pause_pending())) return; /* SR_RECORD/SR_REPLAY: replay_checkpoint.h */
+#ifdef __3DS__
+    /* Host-time GUI pumps may bracket a virtual VBlank differently across
+     * builds. Latch one fresh pad poll at the virtual edge instead. */
+    if (sched_clock_deterministic()) nk_lite_poll_pad();
+#endif
     /* The left stick. In analog mode the live stick is the window's pad (a test build's stand-in
      * replaces it), and a route step that holds the stick replaces both for the samples it holds
      * it, then hands the stick back. A route takes the stick outright rather than mixing with it,
@@ -2128,6 +2133,23 @@ void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     s_enh_vblank_mark = s_vcount;
     s_enh_slow_seconds = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
+}
+
+/* The run's boot events go through the shared writer, as driver.c's do, so the player's
+ * SR_BOOT_EVENT_FILE side channel sees them too. */
+static void hle_route_boot_event(const char *format, ...) {
+    uint64_t timestamp_ns = sr_perf_now_ns();
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
+    va_end(args);
+}
+
+void sr_timing_package_activate(const char *package_id) {
+    const char *id = package_id && package_id[0] ? package_id : "unknown";
+    g_timing_package_on = 1;
+    sr_flight_set_timing_package(id);
+    hle_route_boot_event("BOOT_EVENT phase=timing_active package=%s", id);
 }
 
 int sr_enhancement_logic_slowed(unsigned *rate) {

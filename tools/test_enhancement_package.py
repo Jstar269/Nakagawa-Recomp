@@ -497,6 +497,39 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         with self.assertRaisesRegex(EnhancementPackageError, r"^published_package:.*Experimental status"):
             validate_package(dict(package, published_package=1))
 
+    def test_publication_audit_skips_an_experimental_package_in_the_folder(self) -> None:
+        """An Experimental package is not site data, so the no-game-bytes check skips it (#3944).
+
+        Failing before: check_enhancement_packages ran published_package_findings on every file in
+        assets/enhancements/ and refused the Experimental lane's declared addresses. A file that
+        also claims the published form is still refused, and the folder's name rule still applies.
+        """
+        import publish_audit
+
+        def encode(data: Any) -> tuple[bytes, None]:
+            return json.dumps(data, indent=2).encode("utf-8") + b"\n", None
+
+        package = self._experimental_package()
+        good = "assets/enhancements/ulus99999-ace.json"
+        self.assertEqual(publish_audit.check_enhancement_packages({good: encode(package)}), [])
+        cases = {
+            "published form": ({good: encode(dict(package, published_package=1))},
+                               "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            # The field's presence claims the published form, as the validator reads it.
+            "published form, null": ({good: encode(dict(package, published_package=None))},
+                                     "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            "file name": ({"assets/enhancements/ace.json": encode(package)}, "ENHANCEMENT_PACKAGE_NAME"),
+            "status left out": ({good: encode({k: v for k, v in package.items() if k != "status"})},
+                                "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            # Only the exact status is exempt: no prefix, case or padding of it.
+            **{f"status {status!r}": ({good: encode(dict(package, status=status))},
+                                      "ENHANCEMENT_PACKAGE_GAME_BYTES")
+               for status in ("experimental-v2", "Experimental", "experimental ", "published")},
+        }
+        for label, (content, code) in cases.items():
+            with self.subTest(label):
+                self.assertIn(code, [f.code for f in publish_audit.check_enhancement_packages(content)])
+
     def test_experimental_reason_is_required(self) -> None:
         package = self._experimental_package()
         del package["experimental_reason"]
@@ -1259,6 +1292,7 @@ class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
                 'void sr_exec_span_reset(void) {}\n'
                 'int sr_exec_span_register(uint32_t start, uint32_t end) { return end > start; }\n'
                 'void sr_enhancement_register_updates(const volatile uint32_t *counter) { (void)counter; }\n'
+                'void sr_timing_package_activate(const char *package_id) { (void)package_id; }\n'
                 'int main(void) { sr_register_all(); return 0; }\n',
                 encoding="ascii",
             )
@@ -1416,6 +1450,74 @@ class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
                     ambiguous = root / "ambiguous.events"
                     ambiguous.write_text(text, encoding="utf-8")
                     self.assertEqual(enhancement_package.inspect_timing_run(ambiguous), {"status": "unavailable"})
+
+    def test_generated_startup_activates_the_timing_package_before_its_data(self) -> None:
+        """#3946: the switch, not the launch line or a recorded identity, tells the runtime."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            elf_path = root / "fixture.elf"
+            elf = _write_synthetic_mips_elf(elf_path, self.words, self.entry)
+            package, symbols = self._make_package_and_symbols(elf)
+            package_path = root / "timing.json"
+            package_path.write_text(json.dumps(package), encoding="utf-8")
+            package_path.with_suffix(".symbols.json").write_text(json.dumps(symbols), encoding="utf-8")
+            authentic_dir, timed_dir = root / "authentic", root / "timed"
+            authentic_dir.mkdir()
+            timed_dir.mkdir()
+            rc, log, authentic = self._run_codegen(elf_path, authentic_dir / "out.c")
+            self.assertEqual(rc, 0, log)
+            self.assertNotIn(b"sr_timing_package_activate", authentic["out.c"])
+            # No --record-timing-identity: the build records no identity, and the runtime still
+            # has to learn that the rewritten logic is on.
+            rc, log, timed = self._run_codegen(
+                elf_path, timed_dir / "out.c", [f"--enhancement-package={package_path}"])
+            self.assertEqual(rc, 0, log)
+            main = timed["out.c"].decode("utf-8")
+            self.assertNotIn("nk_shared_timing_run_observed", main)
+            registration = main[main.index("void sr_register_all(void) {"):]
+            activate = f'    if (nk_enhancement_on()) sr_timing_package_activate("{package["id"]}");'
+            apply_data = "    if (nk_enhancement_on()) nk_enhancement_apply_data();"
+            self.assertEqual(registration.count(activate), 1)
+            self.assertLess(registration.index(activate), registration.index(apply_data))
+            if GCC is None:
+                self.skipTest("TOOLCHAIN_MISSING: needs a host compiler to run generated startup")
+            harness = root / "startup.c"
+            harness.write_text(
+                '#include <stdio.h>\n#include "recomp.h"\n'
+                'void sr_register_all(void);\n'
+                'void sr_register_chunk_0(void) {}\n'
+                'void sr_guest_symbols_register(const SrGuestSymbol *table, uint32_t count) '
+                '{ (void)table; (void)count; }\n'
+                'void sr_exec_span_reset(void) {}\n'
+                'int sr_exec_span_register(uint32_t start, uint32_t end) { return end > start; }\n'
+                'void sr_enhancement_register_updates(const volatile uint32_t *counter) '
+                '{ (void)counter; printf("data\\n"); }\n'
+                'void sr_timing_package_activate(const char *package_id) '
+                '{ printf("activate %s\\n", package_id); }\n'
+                'int main(void) { sr_register_all(); return 0; }\n',
+                encoding="ascii",
+            )
+            main_obj = timed_dir / "out.o"
+            compiled = _run([
+                GCC, "-std=c11", "-D_GNU_SOURCE", "-I", str(timed_dir), "-I", str(ROOT / "src/rt"),
+                "-c", "-o", str(main_obj), str(timed_dir / "out.c"),
+            ], capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            exe = root / "startup.exe"
+            linked = _run([
+                GCC, "-std=c11", "-D_GNU_SOURCE", "-I", str(ROOT / "src/rt"), "-I", str(ROOT / "src/core"),
+                "-o", str(exe), str(harness), str(main_obj),
+            ], capture_output=True, text=True)
+            self.assertEqual(linked.returncode, 0, linked.stderr)
+            for setting, expected in ((None, ""), ("0", ""), ("01", ""),
+                                      ("1", f"activate {package['id']}\ndata\n")):
+                with self.subTest(setting=setting):
+                    env = dict(os.environ)
+                    env.pop("SR_EXPERIMENTAL_60HZ", None)
+                    if setting is not None:
+                        env["SR_EXPERIMENTAL_60HZ"] = setting
+                    run = _run([str(exe)], env=env, check=True, capture_output=True, text=True)
+                    self.assertEqual(run.stdout, expected)
 
     def test_authentic_mode_output_and_transforms_and_fail_closed_digest(self) -> None:
         """Verify authentic output stays untouched, all 6 transforms apply when enabled, and 1 wrong digest fails closed."""
@@ -5286,6 +5388,20 @@ class TestClipXWiden(unittest.TestCase):
             self.assertLess(call, widened.index("sr_enhancement_widen_clip_x(s->r["))
             # It is not the 60 Hz toggle: no gate, no logic-update counter.
             self.assertNotIn("nk_enhancement_gate_30hz()) {", widened)
+
+    def test_a_code_hook_package_does_not_activate_a_timing_package(self) -> None:
+        """#3946 review: only a timing package rewrites game logic, so only it tells the runtime a
+        timing package is active. A code-hook package goes through the same package branch of the
+        generated startup and must not emit the activation."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            self._build(tmp, None, "authentic")
+            rc, out, widened = self._build(tmp, self._package(self.elf_bytes), "widened")
+            self.assertEqual(rc, 0, out)
+            registration = widened[widened.index("void sr_register_all(void) {"):]
+            self.assertIn("    if (nk_enhancement_on()) nk_enhancement_apply_data();", registration,
+                          "the code-hook build did not reach the package branch of the startup")
+            self.assertNotIn("sr_timing_package_activate", widened)
 
     @staticmethod
     def _call_to(target: int, text: str) -> str:
@@ -10800,6 +10916,86 @@ class TestFormatVersion2(unittest.TestCase):
                 with self.subTest(label, form=form):
                     with self.assertRaisesRegex(EnhancementPackageError, r"^schema_version: version_2_not_built: "):
                         call(pkg)
+
+
+class TestPackageRefusalStatus(unittest.TestCase):
+    """The planner's status-2 refusals reach the caller instead of a generic 1."""
+
+    def setUp(self) -> None:
+        import nk_cli
+
+        self.nk_cli = nk_cli
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _refusal(self, output: str) -> Any:
+        """Run the package compile step with a planner that refused at status 2."""
+        from types import SimpleNamespace
+
+        st = SimpleNamespace(
+            aot_stage_dir=None,
+            args=SimpleNamespace(no_shared_libraries=True, target="windows"),
+            build_environment={},
+            command=["planner"],
+            log_command=lambda _command: None,
+            reporter=self.nk_cli._BuildProgressReporter(None),
+            reuse_source=None,
+            reuse_cache_stage=False,
+            stage_observer=None,
+            user_root=Path(self._tmp.name),
+        )
+        completed = subprocess.CompletedProcess(["planner"], 2, stdout=output, stderr="")
+        with mock.patch.object(self.nk_cli.subprocess, "run", return_value=completed):
+            with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+                self.nk_cli._package_compile(st)
+        return caught.exception
+
+    def test_a_refused_path_keeps_the_planners_status(self) -> None:
+        exc = self._refusal("PACKAGE_UNSUPPORTED_PATH: C:/a b\n")
+        self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_a_missing_private_backend_keeps_the_planners_status(self) -> None:
+        exc = self._refusal("PUBLIC_SAFE=0 requires the private PGF and PGD backends\n")
+        self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_the_build_wrapper_returns_the_refusal_status(self) -> None:
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(
+            disc_id="ULUS99999",
+            register_local_compatibility_record=False,
+            user_data_root=Path(self._tmp.name),
+            target="windows",
+            aot_stage_dir=None,
+        )
+
+        for refusal, expected in (
+            (self.nk_cli.PackageBuildError("refused", status=2), 2),
+            (self.nk_cli.PackageBuildError("refused"), 1),
+        ):
+            with self.subTest(expected=expected):
+                reporter = self.nk_cli._BuildProgressReporter(None)
+                with mock.patch.object(self.nk_cli, "_run_package_stages", side_effect=refusal):
+                    self.assertEqual(self.nk_cli._build_package(args, None, reporter), expected)
+
+    def test_the_command_entry_point_returns_the_refusal_status(self) -> None:
+        """The status survives the CLI wrapper, not only _build_package."""
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(
+            disc_id="ULUS99999",
+            user_data_root=Path(self._tmp.name),
+            target="windows",
+            aot_stage_dir=None,
+            build_speed=None,
+            progress_json=None,
+            log_file=None,
+            register_local_compatibility_record=False,
+        )
+        with mock.patch.object(
+                self.nk_cli, "_run_package_stages",
+                side_effect=self.nk_cli.PackageBuildError("refused", status=2)):
+            self.assertEqual(self.nk_cli.cmd_build_package(args), 2)
 
 
 if __name__ == "__main__":

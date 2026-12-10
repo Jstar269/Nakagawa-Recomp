@@ -1141,6 +1141,32 @@ def compiler_target(
     return _compiler_query(executable, "-dumpmachine", env) or f"{selected}:unavailable"
 
 
+def android_sdl3_library_sha256(
+    environment: Mapping[str, str] | None = None,
+    *,
+    target: str,
+) -> str | None:
+    """The SHA-256 of the libSDL3.so an Android package links, else None (#3967).
+
+    ``target`` is the package target (``host`` or ``android``, title_codegen_plan's
+    ``PACKAGE_TARGETS``). An Android title library links the libSDL3.so of the APK that
+    loads it, from ``ANDROID_SDL3_LIBDIR`` (the Makefile's variable), so a package built for
+    another APK's SDL3 must not be reused. A host build links no such library: None, and its
+    key is unchanged.
+    """
+    if target != "android":
+        return None
+    env = os.environ if environment is None else environment
+    folder = env.get("ANDROID_SDL3_LIBDIR") or ""
+    library = Path(folder) / "libSDL3.so" if folder else None
+    if library is None or not library.is_file():
+        raise PackageCacheError(
+            "an Android package build needs ANDROID_SDL3_LIBDIR naming the folder that holds "
+            f"the APK's libSDL3.so (got {folder!r})"
+        )
+    return sha256_file(library)
+
+
 # What a package build compiles with when its caller sets no optimization (#1296, #1730).
 # The Makefile's -O0 default is for ad-hoc and selftest builds; a package is what a player runs.
 # The runtime is project code and builds at -O2. Generated guest code builds at one measured
@@ -1444,6 +1470,17 @@ def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
+def code_capture_options(codegen_user_args: str) -> dict[str, int]:
+    """``code_captures``: how many ``--code-capture`` options a build's codegen arguments carry.
+
+    Each names one recorded code capture the build translates (#1933, #4010). The options are
+    part of the package's cache metadata, so build-report.json says how many captures the
+    package was built with. Named only when there is one, so a build without captures keeps
+    its codegen options and cache key byte for byte."""
+    count = sum(1 for token in codegen_user_args.split() if token.startswith("--code-capture="))
+    return {"code_captures": count} if count else {}
+
+
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
     """Select the same map as the Make recipe and its final codegen arguments."""
     value = _package_make_variable(environment, "SYMBOL_MAP").strip()
@@ -1590,7 +1627,11 @@ def build_cache_key(
     analyzer_codegen_epoch: str = ANALYZER_CODEGEN_SEMANTICS_EPOCH,
     generated_code_abi_epoch: int = GENERATED_CODE_ABI_EPOCH,
     runtime_abi_epoch: int = RUNTIME_ABI_EPOCH,
+    sdl3_library_sha256: str | None = None,
 ) -> PackageCacheKey:
+    """The package cache key. ``sdl3_library_sha256`` is given for an Android build only
+    (:func:`android_sdl3_library_sha256`): it adds that native component, and without it
+    the components and both digests are exactly those of a key from before it (#3967)."""
     if not isinstance(input_hashes, Mapping):
         raise PackageCacheError("package input hashes must be an object")
     executable_sha256 = _input_sha(input_hashes.get("executable"), "executable")
@@ -1634,6 +1675,10 @@ def build_cache_key(
         "link_flags": link_flags,
         "runtime_abi_epoch": int(runtime_abi_epoch),
     }
+    if sdl3_library_sha256 is not None:
+        if not isinstance(sdl3_library_sha256, str) or not _is_cache_digest(sdl3_library_sha256):
+            raise PackageCacheError("cache key sdl3_library_sha256 is not a SHA-256 hex digest")
+        native_components["sdl3_library_sha256"] = sdl3_library_sha256
     return {
         "schema_version": CACHE_SCHEMA_VERSION,
         "aot": {
@@ -1749,9 +1794,11 @@ def compare_cache_keys(
     if previous_native.get("generated_code_digest") != current_native.get("generated_code_digest"):
         native_reusable = False
         reasons.append("native:generated_code_digest")
+    # sdl3_library_sha256 is present in an Android key only (#3967). An Android key from
+    # before it has none (None here), so its package is relinked, never trusted.
     for component in (
         "compiler_identity", "compiler_target", "runtime_source_digest", "compile_flags",
-        "link_flags", "runtime_abi_epoch",
+        "link_flags", "runtime_abi_epoch", "sdl3_library_sha256",
     ):
         if previous_native.get(component) != current_native.get(component):
             native_reusable = False

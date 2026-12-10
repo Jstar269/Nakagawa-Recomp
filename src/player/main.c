@@ -309,6 +309,16 @@ typedef struct {
     WizardStep wizard_step;
     unsigned flow_serial;
     char *uri;
+    /* A font pick (#4031): every picked document, checked and imported in turn into
+       font_result. font_document is the result of the document being copied now, font_check
+       whether that copy is only checked, font_checked the outcome of its earlier check (NULL
+       when it had none), and font_step of font_steps which copy it is. */
+    PlayerFontPick *fonts;
+    NkFontImportResult *font_document;
+    bool font_check;
+    const NkFontFileOutcome *font_checked;
+    int font_step;
+    int font_steps;
     PlayerStageImportLease *lease;
     char library_path[NK_MAX_PATH];
     char data_root[NK_MAX_PATH];
@@ -331,6 +341,10 @@ static void content_import_progress(void *ctx, uint64_t copied, int64_t expected
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     if (expected > 0) {
         int percent = copied >= (uint64_t)expected ? 100 : (int)(copied * 100 / (uint64_t)expected);
+        /* A font pick's progress is over all of its copies. */
+        if (job->font && job->font_steps > 1) {
+            percent = (job->font_step * 100 + percent) / job->font_steps;
+        }
         SDL_SetAtomicInt(&job->percent, percent);
     }
 }
@@ -339,20 +353,27 @@ static bool content_import_font(void *ctx, const char *path, const char *name,
                                 char *error, size_t error_size) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
     (void)path;
+    if (job->font_check) {
+        return nk_font_check_named_file(job->dir, name, job->font_document, error, error_size);
+    }
+    if (job->font_checked) {
+        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,
+                                           job->font_document, error, error_size);
+    }
     return nk_font_import_named_file(job->data_root, job->dir, name,
-                                    &job->font_result, error, error_size);
+                                    job->font_document, error, error_size);
 }
 
 static void content_import_release(PlayerContentImport *job) {
     if (!player_stage_finish_import(job->lease, false)) {
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: The abandoned copy needs recovery.\n");
     }
+    player_font_pick_free(job->fonts);
     free(job->uri);
     free(job);
 }
 
-static int SDLCALL content_import_worker(void *ctx) {
-    PlayerContentImport *job = (PlayerContentImport *)ctx;
+static PlayerStageImportOptions content_import_options(PlayerContentImport *job) {
     PlayerStageImportOptions options = {
         .max_bytes = job->font ? 64ULL * 1024 * 1024 : 2ULL * 1024 * 1024 * 1024,
         .keep_digest = !job->font,
@@ -363,9 +384,40 @@ static int SDLCALL content_import_worker(void *ctx) {
         .consume = job->font ? content_import_font : NULL,
         .callback_ctx = job,
     };
-    job->ok = player_host_import_content_uri(job->uri, job->dir, job->font, options,
-                                            job->path, sizeof(job->path), NULL,
-                                            job->error, sizeof(job->error));
+    return options;
+}
+
+/* One document of a font pick (player_font_import_documents), copied into the font inbox
+   and checked or imported from there by content_import_font. */
+static bool content_import_font_document(void *ctx, int step, int steps, const char *uri,
+                                         bool check_only, const NkFontFileOutcome *checked,
+                                         NkFontImportResult *one,
+                                         char *name, size_t name_size,
+                                         char *error, size_t error_size) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    char path[NK_MAX_PATH];
+    job->font_document = one;
+    job->font_check = check_only;
+    job->font_checked = checked;
+    job->font_step = step;
+    job->font_steps = steps;
+    return player_host_import_content_uri(uri, job->dir, true, content_import_options(job),
+                                          path, sizeof(path), NULL, name, name_size,
+                                          error, error_size);
+}
+
+static int SDLCALL content_import_worker(void *ctx) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    if (job->font) {
+        job->ok = player_font_import_documents(job->fonts, content_import_font_document,
+                                               content_import_cancelled, job, &job->font_result,
+                                               job->error, sizeof(job->error));
+    } else {
+        job->ok = player_host_import_content_uri(job->uri, job->dir, false,
+                                                content_import_options(job), job->path,
+                                                sizeof(job->path), NULL, NULL, 0, job->error,
+                                                sizeof(job->error));
+    }
     if (!SDL_CompareAndSwapAtomicInt(&job->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {
         content_import_release(job);
     }
@@ -380,12 +432,16 @@ static void content_import_refused(PlayerApp *app, bool font, const char *error)
     }
 }
 
-static void content_import_start(PlayerApp *app, const char *uri, bool font) {
+/* A disc image's document (uri), or a font pick's documents (fonts, owned from here on). */
+static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick *fonts) {
+    bool font = fonts != NULL;
     PlayerContentImport *job = (PlayerContentImport *)calloc(1, sizeof(*job));
     if (!job) {
+        player_font_pick_free(fonts);
         content_import_refused(app, font, "Out of memory while starting the import.");
         return;
     }
+    job->fonts = fonts;
     char sep = nk_platform_path_separator();
     int n = -1;
     if (nk_platform_get_app_data_dir(job->data_root, sizeof(job->data_root))) {
@@ -393,18 +449,20 @@ static void content_import_start(PlayerApp *app, const char *uri, bool font) {
                  : snprintf(job->dir, sizeof(job->dir), "%s%cimports", job->data_root, sep);
     }
     if (n <= 0 || (size_t)n >= sizeof(job->dir)) {
-        free(job);
+        content_import_release(job);
         content_import_refused(app, font, "Nakagawa could not locate its imports folder.");
         return;
     }
-    size_t uri_size = strlen(uri) + 1u;
-    job->uri = (char *)malloc(uri_size);
-    if (!job->uri) {
-        free(job);
-        content_import_refused(app, font, "Out of memory while retaining the picked document.");
-        return;
+    if (!font) {
+        size_t uri_size = strlen(uri) + 1u;
+        job->uri = (char *)malloc(uri_size);
+        if (!job->uri) {
+            content_import_release(job);
+            content_import_refused(app, font, "Out of memory while retaining the picked document.");
+            return;
+        }
+        memcpy(job->uri, uri, uri_size);
     }
-    memcpy(job->uri, uri, uri_size);
     snprintf(job->library_path, sizeof(job->library_path), "%s", app->library.library_path);
     job->font = font;
     job->origin = app->active_view;
@@ -461,7 +519,7 @@ static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
     player_app_finish_content_import(app, false);
     if (player_stage_is_content_uri(selected_path)) {
-        content_import_start(app, selected_path, false);
+        content_import_start(app, selected_path, NULL);
         return;
     }
     player_inspect_picked_file(app, selected_path);
@@ -584,37 +642,43 @@ static void trigger_file_picker(SDL_Window *window, PlayerApp *app) {
                             on_file_dialog_callback, app);
 }
 
-/* On a desktop a picked PGF identifies the folder; a provider pick is a
- * single document and is imported as such. */
+/* On a desktop a picked PGF identifies the folder; a provider pick is a set
+ * of documents, every one of which is imported (#4031). The whole list is
+ * queued, as one PlayerFontPick. */
 static void on_font_files_dialog_callback(void *userdata, const char *const *filelist, int filter) {
     (void)userdata;
     (void)filter;
     if (!filelist) {
         fprintf(stderr, "[PLAYER] The font picker could not open: %s\n", SDL_GetError());
     } else if (filelist[0]) {
-        player_queue_picked_path(&s_font_pick, filelist[0]);
+        PlayerFontPick *pick = player_font_pick_from_list(filelist);
+        void *old = SDL_SetAtomicPointer(&s_font_pick, pick ? (void *)pick
+                                                            : (void *)&s_pick_allocation_failed);
+        if (old != &s_pick_allocation_failed) player_font_pick_free((PlayerFontPick *)old);
     }
 }
 
 static void player_take_font_pick(PlayerApp *app) {
     if (s_content_import) return;
-    char *path = (char *)SDL_SetAtomicPointer(&s_font_pick, NULL);
-    if (!path) return;
-    if (path == &s_pick_allocation_failed) {
-        content_import_refused(app, true, "Out of memory retaining the picked font.");
+    void *taken = SDL_SetAtomicPointer(&s_font_pick, NULL);
+    if (!taken) return;
+    if (taken == &s_pick_allocation_failed) {
+        content_import_refused(app, true, "Out of memory retaining the picked fonts.");
         return;
     }
+    PlayerFontPick *pick = (PlayerFontPick *)taken;
     char folder[NK_MAX_PATH];
-    if (player_stage_is_content_uri(path)) {
-        content_import_start(app, path, true);
-    } else if (player_path_parent_folder(path, folder, sizeof(folder))) {
+    if (player_stage_is_content_uri(pick->paths[0])) {
+        content_import_start(app, NULL, pick);
+        return;
+    } else if (player_path_parent_folder(pick->paths[0], folder, sizeof(folder))) {
         player_ui_test_report_pick_taken("fonts");
         player_app_remember_picker_folder(app, folder, true);
         (void)player_app_fonts_import_folder(app, folder);
     } else {
         content_import_refused(app, true, "The picked font file's folder could not be read.");
     }
-    free(path);
+    player_font_pick_free(pick);
 }
 
 static void trigger_font_folder_picker(SDL_Window *window, PlayerApp *app) {
@@ -689,6 +753,38 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
             app, "TEXTURE_PACK_PICKER_FAILED", "Texture pack not used",
             "The folder you picked is too deep in other folders for Nakagawa to read, so no "
             "texture pack was chosen. Move it somewhere shorter and choose it from there.",
+            "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    }
+}
+
+/* Build for Android > Choose APK (#3956): one file, through the same hand-off. */
+static PlayerFolderPick s_apk_pick;
+
+static void trigger_apk_picker(SDL_Window *window, PlayerApp *app) {
+    trigger_folder_picker(PLAYER_HOST_PICK_APK, &s_apk_pick, window, app);
+}
+
+static void player_take_apk_pick(PlayerApp *app) {
+    int state = SDL_GetAtomicInt(&s_apk_pick.state);
+    if (state == 0) return;
+    SDL_SetAtomicInt(&s_apk_pick.state, 0);
+    if (state == 1) {
+        (void)snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path), "%s",
+                       s_apk_pick.path);
+        app->android_export.apk_pick_ready = true;
+    } else if (state == 3) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", s_apk_pick.error);
+        player_app_set_error_with_details(
+            app, "ANDROID_APK_PICKER_FAILED", "The file picker didn't open",
+            "Nakagawa couldn't show a file picker, so no APK was chosen. Try again; if it "
+            "keeps happening, copy the details and report it.",
+            s_apk_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                    : app->active_view);
+    } else if (state == 4) {
+        player_app_set_error(
+            app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
+            "The APK you picked is too deep in other folders for Nakagawa to read. Move it "
+            "somewhere shorter, such as your Desktop, and choose it from there.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
@@ -1510,8 +1606,8 @@ typedef struct {
     PackageHttpOpen transport;   /* NULL: the native one */
     void *transport_context;
     NkUpdateRelease release;
-    NkMinisignKey signing_key;
-    bool has_signing_key;        /* false: the download fails closed, asking nothing */
+    NkUpdateSigningKeys signing_keys;
+    bool has_signing_keys;       /* false: the download fails closed, asking nothing */
     char downloads_dir[NK_MAX_PATH];
     char zip_path[NK_MAX_PATH];
     char install_dir[NK_MAX_PATH];
@@ -1524,16 +1620,16 @@ typedef struct {
 static PlayerUpdateJob *s_update_job;
 
 
-/* The key update signatures are checked with: the one built into this player
-   (update_check.h). The regression build takes a TEST-ONLY key from
-   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub when the test wrote one, so its
-   synthetic releases can be signed (player_ui_test.c); without that file it
-   uses the built-in key too. */
-static bool player_update_signing_key(NkMinisignKey *out) {
-    bool test_key_handled = false;
-    bool test_key_ok = player_ui_test_update_signing_key(out, &test_key_handled);
-    if (test_key_handled) return test_key_ok;
-    return nk_update_builtin_signing_key(out);
+/* The two keys update signatures are checked with: the ones built into this player
+   (update_check.h). The regression build takes TEST-ONLY keys from
+   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub and update_signing_key_pq.pub when
+   the test wrote them, so its synthetic releases can be signed (player_ui_test.c);
+   without those files it uses the built-in keys too. */
+static bool player_update_signing_keys(NkUpdateSigningKeys *out) {
+    bool test_keys_handled = false;
+    bool test_keys_ok = player_ui_test_update_signing_keys(out, &test_keys_handled);
+    if (test_keys_handled) return test_keys_ok;
+    return nk_update_builtin_signing_keys(out);
 }
 
 static bool player_update_progress(void *context, uint64_t received, uint64_t expected) {
@@ -1552,7 +1648,7 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
-                                         job->has_signing_key ? &job->signing_key : NULL,
+                                         job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
                                          job->zip_path, sizeof(job->zip_path), &job->error);
             break;
@@ -1601,7 +1697,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->kind = kind;
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
-    job->has_signing_key = player_update_signing_key(&job->signing_key);
+    job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
     snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
@@ -1640,7 +1736,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     app->update.notice = false;
     if (kind == PLAYER_UPDATE_JOB_CHECK) {
         memset(&app->update.check, 0, sizeof(app->update.check));
-        app->update.can_verify = job->has_signing_key;
+        app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
         app->update.install_dir[0] = '\0';
     }
@@ -8393,6 +8489,9 @@ static void player_frame_events(PlayerRun *run) {
     bool event_available = SDL_WaitEventTimeout(
         &event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
     if (event_available) {
+        /* Input, a window or device change, or a worker's result: this pass's frame is
+           presented even if its draw list is the same (player_launcher_present_due). */
+        player_ui_nk_request_present(run->next_ui);
         do {
             /* A pad arriving or leaving updates the player's state first: the
                launcher also takes these events for its prompts, and a consumed
@@ -8532,6 +8631,16 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_save_folder_pick(app);
+    if (app->android_export.request_apk_picker) {
+        if (!player_ui_test_active(&run->ui_test)) {
+            app->android_export.request_apk_picker = false;
+            trigger_apk_picker(run->window, app);
+        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_apk_pick)) {
+            /* The UI test's PICK_FILE answers it, through the same hand-off. */
+            app->android_export.request_apk_picker = false;
+        }
+    }
+    player_take_apk_pick(app);
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_texpack_folder_picker = false;
@@ -8688,7 +8797,11 @@ static void player_frame_requests(PlayerRun *run) {
        build counts as done only once its child has exited cleanly. A finished
        tools download leaves the session complete too; that is the prerequisite
        card's, not a package build's. */
-    if (app->build_session.is_complete && !app->build_session.is_building &&
+    if (player_app_build_session_is_android_export(app)) {
+        /* A build for Android (#3956): its package is the export, never this PC's, so there
+           is no package check and no Play; the dialog shows where it is, once per session. */
+        (void)player_app_apply_android_export_outcome(app);
+    } else if (app->build_session.is_complete && !app->build_session.is_building &&
         !app->build_session.is_failed && !run->build_check_pending &&
         !build_check_session_already_handled &&
         !player_app_build_session_is_prerequisite_fetch(app)) {
@@ -8854,12 +8967,16 @@ static void player_frame_game_session(PlayerRun *run) {
 }
 
 /* Draws the frame, then takes the requests the draw made. A launcher no one can see draws
-   nothing (player_run_pace, #3740); the requests an event made are still taken. */
+   nothing (player_run_pace, #3740); the requests an event made are still taken. A frame that
+   shows what the window already shows is laid out but not presented (#4027); the first one
+   after a pass that drew nothing is. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
     player_ui_test_begin_frame(&run->ui_test);
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
+    else
+        player_ui_nk_request_present(run->next_ui);
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */

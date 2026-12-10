@@ -4647,6 +4647,19 @@ static bool package_cache_text(const JsonNode *node) {
     return node && node->type == JSON_STRING;
 }
 
+/* An Android target triple, as the NDK Clang reports it (-dumpmachine:
+ * "aarch64-unknown-linux-android29"): its last field is "android" and an optional API
+ * level. "<CC>:unavailable", the key's name for a compiler that was not found, is not. */
+static bool package_target_is_android(const char *target) {
+    const char *field = strrchr(target, '-');
+    field = field ? field + 1 : target;
+    if (strncmp(field, "android", 7) != 0) return false;
+    for (field += 7; *field; field++) {
+        if (*field < '0' || *field > '9') return false;
+    }
+    return true;
+}
+
 static bool package_validate_cache(const JsonNode *package,
                                    const char *input_executable_hash,
                                    char *error, size_t error_size) {
@@ -4666,6 +4679,13 @@ static bool package_validate_cache(const JsonNode *package,
     static const char * const native_component_keys[] = {
         "generated_code_digest", "compiler_identity", "compiler_target",
         "runtime_source_digest", "compile_flags", "link_flags", "runtime_abi_epoch", NULL
+    };
+    /* sdl3_library_sha256, the libSDL3.so an Android package links (#3967), is checked
+       against the target below. */
+    static const char * const native_component_allowed[] = {
+        "generated_code_digest", "compiler_identity", "compiler_target",
+        "runtime_source_digest", "compile_flags", "link_flags", "runtime_abi_epoch",
+        "sdl3_library_sha256", NULL
     };
     static const char * const compatibility_keys[] = {
         "current_epoch", "generated_code_reusable", NULL
@@ -4692,7 +4712,8 @@ static bool package_validate_cache(const JsonNode *package,
         !package_check_object(components, "$.cache.key.aot.components", aot_component_keys,
                               aot_component_keys, error, error_size) ||
         !package_check_object(native_components, "$.cache.key.native.components",
-                              native_component_keys, native_component_keys, error, error_size)) return false;
+                              native_component_allowed, native_component_keys, error,
+                              error_size)) return false;
     if (!package_string(obj_get(cache, "format"), &value) ||
         strcmp(value, "nakagawa-aot-cache") != 0 ||
         !package_number(obj_get(cache, "schema_version"), NK_AOT_CACHE_SCHEMA_VERSION) ||
@@ -4762,6 +4783,26 @@ static bool package_validate_cache(const JsonNode *package,
         !package_cache_text(obj_get(native_components, "link_flags")) ||
         !package_number(obj_get(native_components, "runtime_abi_epoch"), NK_AOT_RUNTIME_ABI_EPOCH)) {
         snprintf(error, error_size, "package cache native key is invalid or incompatible");
+        return false;
+    }
+    /* An Android package links the libSDL3.so of the APK it was built for, and its key names
+       that library. One without it predates the component and may link another SDL3. */
+    const JsonNode *sdl3_library = obj_get(native_components, "sdl3_library_sha256");
+    const char *compiler_target = obj_get(native_components, "compiler_target")->u.str_val;
+    const bool android = compiler_target && package_target_is_android(compiler_target);
+    if (sdl3_library && !package_sha256(sdl3_library, NULL)) {
+        snprintf(error, error_size,
+                 "package cache native key sdl3_library_sha256 is not a SHA-256; rebuild the package from the current inputs.");
+        return false;
+    }
+    if (android && !sdl3_library) {
+        snprintf(error, error_size,
+                 "package cache native key for an Android target names no sdl3_library_sha256 (the libSDL3.so it links); rebuild the package from the current inputs.");
+        return false;
+    }
+    if (!android && sdl3_library) {
+        snprintf(error, error_size,
+                 "package cache native key names sdl3_library_sha256 for a target that is not Android; rebuild the package from the current inputs.");
         return false;
     }
     return true;
@@ -5469,6 +5510,95 @@ static bool nk_title_manifest_read_experimental_profile_impl(
     return valid;
 }
 
+bool nk_title_manifest_read_package_title(
+    const NkRuntimePackageInfo *package, const char *disc_id, const char *title_id,
+    NkTitleEntrySnapshot *out_title, char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], digest[65];
+    char *text = NULL;
+    size_t length = 0;
+    if (!package || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package->launch_manifest_path[0] ||
+        !package_read_json(package->launch_manifest_path, NK_MANIFEST_MAX_BYTES,
+                           NULL, &text, &length, error_buf, error_buf_len)) return false;
+    package_hash_bytes(text, length, digest);
+    if (strcmp(digest, package->launch_manifest_sha256) != 0) {
+        free(text);
+        if (error_buf && error_buf_len) snprintf(error_buf, error_buf_len,
+            "Packaged title manifest differs from the build input.");
+        return false;
+    }
+    OverlayStorageSlot *validated = (OverlayStorageSlot *)calloc(1, sizeof(*validated));
+    bool matches = false;
+    if (validated) {
+        nk_title_catalog_lock();
+        bool parsed = nk_manifest_validate_buffer_locked(
+            text, length, false, validated, error_buf, error_buf_len);
+        const NkTitleEntry *title = &validated->entry;
+        matches = parsed && title->id && strcmp(title->id, title_id) == 0 &&
+            title->primary_disc_id && strcmp(title->primary_disc_id, normalized) == 0 &&
+            nk_title_catalog_snapshot_copy_locked(title, out_title);
+        nk_title_catalog_unlock();
+    }
+    free(validated);
+    free(text);
+    if (!matches && error_buf && error_buf_len && !error_buf[0]) {
+        snprintf(error_buf, error_buf_len,
+            "Packaged title manifest is invalid or does not match the library disc.");
+    }
+    return matches;
+}
+
+static bool package_entry_matches(const JsonNode *node, uint32_t address) {
+    char expected[11];
+    const char *actual = NULL;
+    snprintf(expected, sizeof(expected), "0x%08x", (unsigned)address);
+    return package_string(node, &actual) && strcmp(actual, expected) == 0;
+}
+
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], relative[NK_MAX_PATH], root[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2], *text = NULL;
+    size_t length = 0;
+    if (!user_data_root || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package_variant_relative(normalized, enhancement_package_id, relative, sizeof(relative)) ||
+        !package_join_path(root, sizeof(root), user_data_root, relative) ||
+        !package_path_is_within(user_data_root, root) ||
+        !package_direct_file(root, "package.json", path, sizeof(path)) ||
+        !package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error_buf, error_buf_len)) return false;
+    JsonNode *package = json_parse(text, length, error_buf, error_buf_len);
+    free(text);
+    if (!package) return false;
+    const char *exe_relative = NULL, *exe_hash = NULL, *input_exe_hash = NULL;
+    NkRuntimePackageInfo info = {0};
+    bool valid = package_validate_contract(package, title_id, player_abi_version,
+                    &exe_relative, &exe_hash, &input_exe_hash, error_buf, error_buf_len) &&
+        package_direct_file(root, "title-manifest.json", info.launch_manifest_path,
+                            sizeof(info.launch_manifest_path));
+    if (valid) {
+        snprintf(info.launch_manifest_sha256, sizeof(info.launch_manifest_sha256), "%s",
+                 obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+        valid = nk_title_manifest_read_package_title(
+            &info, normalized, title_id, out_title, error_buf, error_buf_len) &&
+            package_entry_matches(obj_get(obj_get(package, "executable"), "guest_entry"),
+                                   out_title->entry.executable_entry) &&
+            package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                   out_title->entry.run_entry);
+    }
+    json_free(package);
+    if (!valid) nk_title_catalog_snapshot_release(out_title);
+    return valid;
+}
+
 bool nk_title_manifest_read_experimental_profile(
     const char *user_data_root, const char *disc_id, const char *title_id,
     const char *selected_executable, NkTitleEntrySnapshot *out_title,
@@ -6110,14 +6240,41 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (is_experimental) {
         char profile_hash[65];
         char profile_error[320] = "";
-        if (!nk_title_manifest_read_experimental_profile(
+        char manifest_path[NK_MAX_PATH * 2];
+        bool has_manifest = package_join_path(manifest_path, sizeof(manifest_path),
+                                               package_root, "title-manifest.json") &&
+                            !nk_platform_path_missing(manifest_path);
+        if (has_manifest) {
+            NkTitleEntrySnapshot snapshot = {0};
+            bool valid = package_direct_file(package_root, "title-manifest.json",
+                                               resolved_info.launch_manifest_path,
+                                               sizeof(resolved_info.launch_manifest_path));
+            snprintf(resolved_info.launch_manifest_sha256,
+                     sizeof(resolved_info.launch_manifest_sha256), "%s",
+                     obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+            valid = valid && nk_title_manifest_read_package_title(
+                &resolved_info, normalized, title_id, &snapshot,
+                profile_error, sizeof(profile_error));
+            valid = valid && package_entry_matches(
+                        obj_get(obj_get(package, "executable"), "guest_entry"),
+                        snapshot.entry.executable_entry) &&
+                    package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                          snapshot.entry.run_entry);
+            nk_title_catalog_snapshot_release(&snapshot);
+            if (!valid) {
+                package_rebuild_reason(reason, reason_size, profile_error[0] ? profile_error :
+                    "Packaged title manifest is missing or its launch entries differ from the package.");
+                json_free(package);
+                return NK_RUNTIME_PACKAGE_STALE;
+            }
+        } else if (!nk_title_manifest_read_experimental_profile(
                 user_data_root, normalized, title_id, selected_executable,
                 NULL, profile_hash, profile_error, sizeof(profile_error))) {
             package_rebuild_reason(reason, reason_size, profile_error);
             json_free(package);
             return NK_RUNTIME_PACKAGE_STALE;
         }
-        if (strcmp(input_exe_hash, profile_hash) != 0) {
+        if (!has_manifest && strcmp(input_exe_hash, profile_hash) != 0) {
             package_rebuild_reason(reason, reason_size,
                 "Package executable input hash is stale for the experimental profile.");
             json_free(package);
