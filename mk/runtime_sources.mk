@@ -164,6 +164,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/msgdialog_overlay.c \
               src/rt/dialog_ui.c \
               src/rt/driver.c \
+              src/rt/experimental_package.c \
               src/rt/gpu_sdl3vk/sdl3vk.c \
               src/rt/gpu_sdl3vk/ge_gpu.c \
               src/rt/gpu_sdl3vk/tex_scale.c \

@@ -248,6 +248,9 @@ typedef struct {
     char enhancement_package_id[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* NkGameEntry.enhancement_hook_only: no timing package in the build. */
     bool enhancement_hook_only;
+    /* The Experimental package declaration the build carries, when it has one. The runtime
+       loads it only for an Ace launch, and only the declaration the build was made with. */
+    char experimental_package_path[NK_MAX_PATH];
     bool package_launch;
     /* The final validation's completion digest and runtime source record (#2998),
        saved after a package child starts. Empty until a package has spawned. */

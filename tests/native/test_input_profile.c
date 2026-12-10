@@ -3323,6 +3323,59 @@ static void test_mouse_aim(void) {
     }
     assert(refused == 10);
 
+    /* The Experimental package's switches: off by default, written only once one is on (so
+     * a profile that never turned one on keeps its bytes), and range-checked when read. */
+    assert(!def.aim.menu && !def.aim.reduce_recoil && !def.aim.disable_lock_on);
+    assert(def.aim.recoil_reduction == NK_AIM_RECOIL_REDUCTION_DEFAULT && def.aim.projection_fov == 0);
+    {
+        const char *aim_open = strstr(saved, "\"aim\": {");
+        const char *aim_close = aim_open ? strchr(aim_open, '}') : NULL;
+        assert(aim_open != NULL && aim_close != NULL);
+        static const char *const kExperimental[] = {
+            "\"menu\"", "\"reduce_recoil\"", "\"recoil_reduction\"", "\"disable_lock_on\"",
+            "\"projection_fov\"",
+        };
+        for (size_t i = 0; i < sizeof(kExperimental) / sizeof(kExperimental[0]); i++) {
+            const char *at = strstr(aim_open, kExperimental[i]);
+            assert(at == NULL || at > aim_close);
+        }
+    }
+    {
+        NkInputProfile switches = profile;
+        switches.aim.menu = true;
+        switches.aim.reduce_recoil = true;
+        switches.aim.recoil_reduction = 60;
+        switches.aim.disable_lock_on = true;
+        switches.aim.projection_fov = NK_AIM_PROJECTION_FOV_MAX;
+        assert(nk_input_profile_save(&switches, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_load(&parsed, path, diag, sizeof(diag)) == NK_OK);
+        assert(memcmp(&parsed.aim, &switches.aim, sizeof(switches.aim)) == 0);
+        remove(path);
+        static const char *const kBad[] = {
+            "\"projection_fov\": 84", "\"projection_fov\": 121", "\"projection_fov\": 1",
+            "\"recoil_reduction\": 101", "\"menu\": 1", "\"weapon_select\": true",
+        };
+        static const char *const kBadWhy[] = {
+            "projection_fov", "projection_fov", "projection_fov", "recoil_reduction", "menu",
+            "weapon_select",
+        };
+        for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+            const char *at = strstr(saved, "\"smoothing\": 40");
+            assert(at != NULL);
+            snprintf(text, sizeof(text), "%.*s%s,\n \"smoothing\": 40%s", (int)(at - saved), saved,
+                     kBad[i], at + strlen("\"smoothing\": 40"));
+            assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
+                   NK_OK);
+            assert(strstr(diag, kBadWhy[i]) != NULL);
+            assert(!parsed.aim.mouse && parsed.aim.projection_fov == 0);
+        }
+        const char *at = strstr(saved, "\"smoothing\": 40");
+        snprintf(text, sizeof(text), "%.*s\"projection_fov\": 0,\n \"smoothing\": 40%s",
+                 (int)(at - saved), saved, at + strlen("\"smoothing\": 40"));
+        assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
+        assert(parsed.aim.projection_fov == 0 && parsed.aim.smoothing == 40);
+    }
+
     /* A schema 4 file cannot carry aim (an older build would ignore it), and one with no
      * aim loads with aiming off. */
     {

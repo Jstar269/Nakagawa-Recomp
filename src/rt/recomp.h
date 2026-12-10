@@ -1569,6 +1569,15 @@ typedef struct SrGuestSymbol {
     const char *name;
 } SrGuestSymbol;
 void sr_guest_symbols_register(const SrGuestSymbol *table, uint32_t count);
+/* A package-named host_value site's verified load result. The driver dispatches
+ * only while the Ace package is loaded; an unknown handler returns value. */
+uint32_t sr_driver_host_value(const char *handler, uint32_t address,
+                              uint32_t value, uint32_t object);
+/* Called by the generated startup of a build codegen made with an Experimental package
+ * (docs/ENHANCEMENT_CONTRACT.md section 5.2): the SHA-256 of the executable it translated
+ * and of the declaration file the package carries. The runtime loads no other declaration. */
+void sr_experimental_package_expect(const char *executable_sha256,
+                                    const char *declaration_sha256);
 /* The registered symbol naming pc, or NULL. */
 const SrGuestSymbol *sr_guest_symbol_at(uint32_t pc);
 /* "name" or "name+0x<offset>" for pc in buf, or "" when no symbol names it. */

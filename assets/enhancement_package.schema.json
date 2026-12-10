@@ -93,6 +93,59 @@
           },
           "description": "Full write declarations for guest addresses written each frame from host input. A write declaration appears once across both lists."
         },
+        "guest_symbols": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{8}$"
+          },
+          "description": "Experimental only: symbolic names for addresses already declared in guest_addresses or frame_input_writes. The runtime uses the names; shared runtime code holds no title address. A direct guest field must itself be a declared access of its width and direction, and an indirect field's symbol a declared 4-byte read."
+        },
+        "guest_fields": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["base", "offset", "width", "access", "purpose", "indirect"],
+            "properties": {
+              "base": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+                "description": "A guest_symbols name whose value is the object this field is in."
+              },
+              "indirect": {
+                "type": "boolean",
+                "description": "True when the symbol holds a pointer to the object; false when it is the object itself."
+              },
+              "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+              "width": { "type": "integer", "enum": [1, 2, 4] },
+              "access": { "enum": ["read", "write"] },
+              "purpose": {
+                "type": "string",
+                "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*(?![\\s\\S])"
+              }
+            }
+          },
+          "description": "Experimental only: symbolic fields at fixed offsets from a guest object named in guest_symbols."
+        },
+        "guest_values": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "description": "Experimental only: symbolic unsigned 32-bit values the declared accesses compare with or write."
+        },
         "version": {
           "type": "string",
           "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
@@ -257,7 +310,8 @@
                   "gate_30hz_phase",
                   "velocity_source_x_kappa",
                   "launch_from_rest_60hz",
-                  "value_reference"
+                  "value_reference",
+                  "host_value"
                 ],
                 "description": "Declarative site transform class: a frame-rate rescale, or (clip_x_widen, category guest_memory_code_hook only) a widening of the title's own visibility test (contract section 10.8). value_reference rewrites nothing: the site pins a stock float that other sites reference (contract section 9.2)."
               },
@@ -300,6 +354,16 @@
                   ]
                 },
                 "description": "argument_x2 only: the argument registers the site doubles at the function entry."
+              },
+              "handler": {
+                "type": "string",
+                "enum": ["aim_lock", "shot_spread"],
+                "description": "host_value only: the package-named runtime handler that replaces the verified load's value."
+              },
+              "context_register": {
+                "type": "string",
+                "enum": ["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"],
+                "description": "host_value only: a register whose value identifies the guest object."
               },
               "operand": {
                 "type": "string",
@@ -864,7 +928,10 @@
             "properties": {
               "experimental_reason": false,
               "guest_addresses": false,
-              "frame_input_writes": false
+              "frame_input_writes": false,
+              "guest_symbols": false,
+              "guest_fields": false,
+              "guest_values": false
             }
           }
         },
@@ -872,7 +939,8 @@
           "if": {
             "anyOf": [
               { "required": ["guest_addresses"] },
-              { "required": ["frame_input_writes"] }
+              { "required": ["frame_input_writes"] },
+              { "required": ["guest_fields"] }
             ]
           },
           "then": {

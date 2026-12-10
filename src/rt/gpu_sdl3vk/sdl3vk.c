@@ -1955,6 +1955,64 @@ static bool aim_relative_mode_default(bool want) {
     return call.done;
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
+static Sdl3VkMouseLookTarget s_native_mouse_target;
+static Sdl3VkMouseLookApply s_native_mouse_apply;
+static float s_native_pending_x, s_native_pending_y;
+static uint64_t s_native_aim_last_ns;
+
+typedef struct {
+    int scancode;
+    uint32_t menu_button;
+    uint32_t held_button;
+} Sdl3VkMenuKey;
+
+static Sdl3VkMenuKey s_menu_keys[2];
+static Sdl3VkMenuKeysEnabled s_menu_keys_enabled;
+
+void sdl3vk_set_menu_keys(int back_scancode, int confirm_scancode,
+                          Sdl3VkMenuKeysEnabled enabled) {
+    s_menu_keys[0] = (Sdl3VkMenuKey){ back_scancode, NK_PSP_BTN_CIRCLE_BIT, 0 };
+    s_menu_keys[1] = (Sdl3VkMenuKey){ confirm_scancode, NK_PSP_BTN_CROSS_BIT, 0 };
+    s_menu_keys_enabled = enabled;
+}
+
+static Sdl3VkMenuKey *menu_key(SDL_Scancode scancode) {
+    if (!s_native_mouse_target || (int)scancode <= 0 || (int)scancode >= NK_HOST_KEY_MOUSE_FIRST)
+        return NULL;
+    if (!s_menu_keys_enabled || !s_menu_keys_enabled()) return NULL;
+    for (size_t i = 0; i < sizeof s_menu_keys / sizeof s_menu_keys[0]; ++i)
+        if (s_menu_keys[i].scancode == (int)scancode) return &s_menu_keys[i];
+    return NULL;
+}
+
+static uint32_t contextual_key_down(SDL_Scancode scancode) {
+    Sdl3VkMenuKey *key = menu_key(scancode);
+    if (key) {
+        key->held_button = !padscript_active() && !s_native_mouse_target() ? key->menu_button : 0;
+        if (key->held_button) return key->held_button;
+    }
+    return keyboard_button(scancode);
+}
+
+static uint32_t contextual_held_buttons(bool *keys) {
+    uint32_t buttons = 0;
+    for (size_t i = 0; i < sizeof s_menu_keys / sizeof s_menu_keys[0]; ++i) {
+        Sdl3VkMenuKey *key = &s_menu_keys[i];
+        if (!key->held_button) continue;
+        if (!keys[key->scancode]) {
+            key->held_button = 0;
+            continue;
+        }
+        keys[key->scancode] = false;
+        buttons |= key->held_button;
+    }
+    return buttons;
+}
+
+void sdl3vk_set_mouse_look_handler(Sdl3VkMouseLookTarget target, Sdl3VkMouseLookApply apply) {
+    s_native_mouse_target = target;
+    s_native_mouse_apply = apply;
+}
 static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
 static float    s_aim_rem_x, s_aim_rem_y;         /* scaled fractions kept for the next poll */
 
@@ -1976,6 +2034,8 @@ static void aim_reset(void) {
     s_mouse_fx = s_mouse_fy = 0.0f;
     s_aim_rem_x = s_aim_rem_y = 0.0f;
     s_aim_last_ns = 0;
+    s_native_pending_x = s_native_pending_y = 0.0f;
+    s_native_aim_last_ns = 0;
     nk_aim_state_reset(&s_aim_state);
 }
 
@@ -2007,6 +2067,46 @@ static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
     const float scale = (float)AIM_REFERENCE_POLL_NS / (float)dt;
     return nk_aim_apply(cfg, &s_aim_state, aim_take_counts(&s_mouse_fx, &s_aim_rem_x, scale),
                         aim_take_counts(&s_mouse_fy, &s_aim_rem_y, scale), lx, ly);
+}
+
+static uint32_t native_mouse_target(void) {
+    if (!s_native_mouse_target || !g_ace_on || !s_win || s_window_hidden ||
+        s_claim_sink || s_text_claim || s_app_background || s_pause_request ||
+        !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS) ||
+        getenv("SR_RECORD") || getenv("SR_REPLAY")) return 0;
+    return s_native_mouse_target();
+}
+
+static void native_mouse_poll(const NkAimConfig *cfg) {
+    const uint32_t target = native_mouse_target();
+    const bool was_captured = s_mouse_captured;
+    aim_set_capture(target != 0);
+    if (!target || !s_mouse_captured || !was_captured) {
+        aim_reset();
+        return;
+    }
+    const uint64_t now = s_aim_clock_ns();
+    const uint64_t elapsed = s_native_aim_last_ns && now >= s_native_aim_last_ns ?
+                             now - s_native_aim_last_ns : AIM_REFERENCE_POLL_NS;
+    s_native_aim_last_ns = now;
+    if (elapsed > AIM_STALL_NS) {
+        aim_reset();
+        return;
+    }
+    const float share = cfg->smoothing ?
+        1.0f - powf(cfg->smoothing / 100.0f, (float)elapsed / AIM_REFERENCE_POLL_NS) : 1.0f;
+    s_native_pending_x += s_mouse_fx;
+    s_native_pending_y += s_mouse_fy;
+    s_mouse_fx = s_mouse_fy = 0.0f;
+    const float x = fabsf(s_native_pending_x) < 0.01f ?
+                    s_native_pending_x : s_native_pending_x * share;
+    const float y = fabsf(s_native_pending_y) < 0.01f ?
+                    s_native_pending_y : s_native_pending_y * share;
+    s_native_pending_x -= x;
+    s_native_pending_y -= y;
+    if (s_native_mouse_apply)
+        (void)s_native_mouse_apply(target, x, y, cfg->sensitivity, cfg->invert_x,
+                                   cfg->invert_y, 0);
 }
 
 static void pause_request_latch(int request) {
@@ -2162,6 +2262,14 @@ static void poll_input_on_this_stack(void *arg) {
         }
         /* While the overlay has the input every event is its own; nothing reaches the game. */
         if (s_claim_sink) {
+            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
+                const Sdl3VkMenuKey *key = menu_key(ev.key.scancode);
+                if (key) {
+                    const bool back = key->menu_button == NK_PSP_BTN_CIRCLE_BIT;
+                    ev.key.key = back ? SDLK_ESCAPE : SDLK_RETURN;
+                    ev.key.scancode = back ? SDL_SCANCODE_ESCAPE : SDL_SCANCODE_RETURN;
+                }
+            }
             s_claim_sink(&ev, s_claim_user);
             continue;
         }
@@ -2188,7 +2296,7 @@ static void poll_input_on_this_stack(void *arg) {
             /* While the keyboard is claimed its keys go to the keyboard only: a keyboard Enter that
              * confirms the field must not leave a START pulse behind for the title to see. */
             if (!ev.key.repeat && !s_text_claim) {
-                s_button_pulse |= keyboard_button(ev.key.scancode);
+                s_button_pulse |= contextual_key_down(ev.key.scancode);
                 /* Pressed anew after the keyboard closed: the game's own key again. */
                 if ((int)ev.key.scancode >= 0 && (int)ev.key.scancode < NK_HOST_KEY_MOUSE_FIRST)
                     s_text_keys[ev.key.scancode] = false;
@@ -2207,6 +2315,8 @@ static void poll_input_on_this_stack(void *arg) {
             /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
              * the aim: a stick finger would take the nub from the touch stick. */
             if (s_touch_routed && ev.motion.which == SDL_TOUCH_MOUSEID) break;
+            if (s_native_mouse_target && (ev.motion.which == SDL_TOUCH_MOUSEID ||
+                                          ev.motion.which == SDL_PEN_MOUSEID)) break;
             s_mouse_fx += ev.motion.xrel;
             s_mouse_fy += ev.motion.yrel;
             break;
@@ -2258,6 +2368,7 @@ static void poll_input_on_this_stack(void *arg) {
         if (s_text_keys[i]) keys[i] = false;
     }
     uint32_t b = sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
+    b |= contextual_held_buttons(keys);
     /* Tab held is fast forward (ace.h), unless the profile binds Tab to a PSP button or the
      * on-screen keyboard has the keys. */
     ace_ff_hold(!s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
@@ -2296,12 +2407,16 @@ static void poll_input_on_this_stack(void *arg) {
      * or while the overlay has the input. */
     {
         const NkInputProfile *aim_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
-        const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink;
-        aim_set_capture(aim_on);
-        if (aim_on) {
-            (void)aim_poll(&aim_prof->aim, &lx, &ly);
+        if (s_native_mouse_target && g_ace_on && aim_prof && aim_prof->aim.mouse) {
+            native_mouse_poll(&aim_prof->aim);
         } else {
-            aim_reset();
+            const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink;
+            aim_set_capture(aim_on);
+            if (aim_on) {
+                (void)aim_poll(&aim_prof->aim, &lx, &ly);
+            } else {
+                aim_reset();
+            }
         }
     }
     /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick

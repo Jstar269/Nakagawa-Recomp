@@ -2272,6 +2272,39 @@ def package_image_name(executable_name: str) -> str:
     return f"{Path(executable_name).stem}_image.bin"
 
 
+def _normalize_package_roles(
+    enhancement_package_path: Path | None, code_hook_package_path: Path | None
+) -> tuple[Path | None, Path | None]:
+    """A code-hook package on its own is the build's one package (contract section 9.9)."""
+    if enhancement_package_path is None and code_hook_package_path is not None:
+        return code_hook_package_path, None
+    return enhancement_package_path, code_hook_package_path
+
+
+EXPERIMENTAL_DECLARATION_NAME = "experimental-package.json"
+
+
+def _record_experimental_declaration(
+    package: dict[str, Any], workspace: Path, enhancement_package_path: Path | None
+) -> None:
+    """Put an Experimental package's declaration beside package.json and name it there.
+
+    The file holds exactly the bytes whose SHA-256 codegen compiled into the generated startup
+    (``sr_experimental_package_expect``), so the runtime loads this declaration and no other.
+    A build without an Experimental package records nothing (contract section 5.2).
+    """
+    if enhancement_package_path is None:
+        return
+    import enhancement_package
+
+    declaration = enhancement_package.load_and_validate_package(enhancement_package_path)
+    if declaration.get("status") != "experimental":
+        return
+    (workspace / EXPERIMENTAL_DECLARATION_NAME).write_bytes(
+        enhancement_package.experimental_declaration_bytes(declaration))
+    package["experimental_package"] = EXPERIMENTAL_DECLARATION_NAME
+
+
 def build_package(
     manifest: dict[str, Any],
     *,
@@ -2329,12 +2362,9 @@ def build_package(
             f"the environment names an enhancement package ({ambient}); unset it and pass "
             "--enhancement-package instead",
         )
-    if code_hook_package_path is not None and enhancement_package_path is None:
-        raise PackageRouteError(
-            "PACKAGE_INVALID_ENHANCEMENT",
-            "a code-hook package is applied beside an enhancement package; on its own it is the "
-            "--enhancement-package",
-        )
+    enhancement_package_path, code_hook_package_path = _normalize_package_roles(
+        enhancement_package_path, code_hook_package_path
+    )
     try:
         normalized = title_manifest.validate_manifest(manifest)
     except ValueError as exc:
@@ -2934,6 +2964,7 @@ def build_package(
             "build_report": "build-report.json",
         }
         build_workspace.mkdir(parents=True, exist_ok=True)
+        _record_experimental_declaration(package, build_workspace, enhancement_package_path)
         from package_notices import generate_package_notices
         # Notices live beside package.json (THIRD_PARTY_NOTICES/, RELINK.md); the local input
         # identity is package metadata and remains in the user's data root.

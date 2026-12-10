@@ -466,6 +466,26 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         r = rw["reg"]
         enh = (f"{{ float _nk_keep = s->f[{r}]; s->f[{r}] *= {rw['factor']!r}f; "
                f"{stock_line.strip()} s->f[{r}] = _nk_keep; }}")
+    elif kind == "host_value":
+        if "base" not in rw or "offset" not in rw:
+            raise ValueError("a host_value site has no guest address")
+        # The stock load is part of the guest program. The handler sees the value it actually
+        # loaded, so a site that is not active still gets the game's value, with lb/lh's sign
+        # extension intact. The address and the context object are read before the load: the
+        # load may overwrite the register either of them comes from.
+        loaded = stock_line.strip()
+        if not loaded:
+            raise ValueError("a host_value site has no stock load")
+        context = f"s->r[{rw['context']}]" if "context" in rw else "0u"
+        target = f"s->fi[{rw['rt']}]" if rw.get("float") else f"s->r[{rw['rt']}]"
+        # Not under nk_enhancement_on(): that is the timing package's switch, and a code-hook
+        # package built alone always runs with it off (section 9.9). The handler is the gate:
+        # it returns the loaded value unless the package is loaded, the run is an Ace launch
+        # and the item's own switch is on.
+        return (f"    {{ uint32_t _nk_hv_address = s->r[{rw['base']}] + {rw['offset']}; "
+                f"uint32_t _nk_hv_object = {context}; {loaded} "
+                f"{target} = sr_driver_host_value({c_string(rw['handler'])}, _nk_hv_address, "
+                f"{target}, _nk_hv_object); }}")
     else:
         raise ValueError(f"unknown enhancement rewrite kind {kind!r}")
     if "requires" in rw:
@@ -7481,6 +7501,11 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             declaration_digest = enhancement_package.compute_package_digest(pkg_validated)
             declaration_disc_id = pkg_validated.get("disc_id")
             elf_sha256 = hashlib.sha256(elf.data).hexdigest()
+            # An Experimental package's declaration travels with the build; the generated startup
+            # records its digest and this executable's, and the runtime loads no other.
+            experimental_declaration_sha256 = (
+                hashlib.sha256(enhancement_package.experimental_declaration_bytes(pkg_validated))
+                .hexdigest() if pkg_validated.get("status") == "experimental" else None)
             # Instruction words as codegen reads them, and initialised data as the loader
             # places it (enhancement_package.elf_readers).
             _read_words, _read_loaded_data = enhancement_package.elf_readers(elf)
@@ -7557,6 +7582,8 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 "game_version": pkg_validated.get("game_version"),
                 "timing": pkg_validated["category"] == "timing_frame_presentation",
                 "symbol_map_sha256": map_digest,
+                "executable_sha256": elf_sha256,
+                "experimental_declaration_sha256": experimental_declaration_sha256,
                 "sites_count": len(ENHANCEMENT_SITES),
                 "data_sites_count": len(ENHANCEMENT_DATA_PATCHES),
                 "data_files_count": len(ENHANCEMENT_DATA_FILES),
@@ -7857,6 +7884,11 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         'executable span(s)\\n");'
     )
     if ENHANCEMENT_PKG_META is not None:
+        if ENHANCEMENT_PKG_META["experimental_declaration_sha256"]:
+            main_out.append(
+                "    sr_experimental_package_expect("
+                f"{c_string(ENHANCEMENT_PKG_META['executable_sha256'])}, "
+                f"{c_string(ENHANCEMENT_PKG_META['experimental_declaration_sha256'])});")
         if ENHANCEMENT_PKG_META["timing"]:
             # The runtime learns that the rewritten logic is on (#3946), before any of it is applied,
             # whatever the launch line says and whether or not the timing identity is recorded:

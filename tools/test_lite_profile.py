@@ -41,6 +41,7 @@ FIXED = {
     "SR_ACE_LOAD_AUTO": "0",
     "SR_ACE_REPORT": "",
     "SR_EXPERIMENTAL_60HZ": "0",
+    "SR_EXPERIMENTAL_PACKAGE": "",
     "SR_PRESENT_UPSCALE": "off",
     "SR_MOVIE_UPSCALE": "off",
     "SR_GPU_GE": "1",

@@ -1645,6 +1645,9 @@ NkResult nk_launch_prepare_session_with_declarations(
                  package_info.executable_path);
         snprintf(session->image_path, sizeof(session->image_path), "%s",
                  package_info.image_path);
+        snprintf(session->experimental_package_path,
+                 sizeof(session->experimental_package_path), "%s",
+                 package_info.experimental_package_path);
     } else if (game->enhancement_package_id[0]) {
         /* The user chose the enhanced build: it launches or the launch fails.
            Neither the authentic package nor a developer layout stands in. */
@@ -2660,6 +2663,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_disc_id[NK_MAX_DISC_ID_LEN + 16];
     char env_ace[sizeof(session->config.ace_spec) + 8];
     char env_ace_report[NK_MAX_PATH + 16];
+    char env_experimental_package[NK_MAX_PATH + 40];
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
     char env_launcher_display[96];
@@ -3027,6 +3031,11 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_disc_id;
     snprintf(env_ui_root, sizeof(env_ui_root), "SR_UI_ROOT=%s", session->ui_root);
     envp[env_count++] = env_ui_root;
+    snprintf(env_experimental_package, sizeof(env_experimental_package),
+             "SR_EXPERIMENTAL_PACKAGE=%s",
+             session->enhancement_package_id[0]
+                 ? session->experimental_package_path : "");
+    envp[env_count++] = env_experimental_package;
 
     /* The user's own disc title (PARAM.SFO TITLE) for the window caption and the pause overlay; the
      * runtime sanitises it (sr_window_title_sanitize in src/rt/recomp.h). Always exported so an inherited value cannot

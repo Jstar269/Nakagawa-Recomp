@@ -687,6 +687,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_ACE_LOAD_AUTO", "0"},
     {"SR_ACE_REPORT", ""},
     {"SR_EXPERIMENTAL_60HZ", "0"},     /* no 60 FPS game logic package (9.4) */
+    {"SR_EXPERIMENTAL_PACKAGE", ""},   /* no Experimental guest-access package (5.2) */
     {"SR_PRESENT_UPSCALE", "off"},     /* no presentation upscaler (10.1) */
     {"SR_MOVIE_UPSCALE", "off"},
     {"SR_GPU_GE", "1"},                /* the GPU GE, which every launch asks for (gui.c) */

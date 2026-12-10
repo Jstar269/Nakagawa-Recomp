@@ -162,6 +162,7 @@ PUBLIC_TARGETS := \
 	atrac3p-selftest \
 	atrac3p-bridge-selftest \
 	ge-texture-ref-selftest \
+	ge-projection-override-selftest \
 	fbcap-selftest \
 	videorec-selftest \
 	osk-text-entry-selftest \
@@ -405,6 +406,7 @@ HELP_DESCRIPTION_vfpu-interp-selftest := run the VFPU interpreter selftest
 HELP_DESCRIPTION_atrac3p-selftest := run the ATRAC3+ decoder selftest
 HELP_DESCRIPTION_atrac3p-bridge-selftest := run the ATRAC3+ HLE bridge selftest
 HELP_DESCRIPTION_ge-texture-ref-selftest := run the GE texture sampling reference selftest
+HELP_DESCRIPTION_ge-projection-override-selftest := run the Experimental package projection-override selftest (pure C)
 HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selftest
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest

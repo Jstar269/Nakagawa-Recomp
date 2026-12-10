@@ -209,6 +209,17 @@ ge-texture-ref-selftest:
 
 native-core-tests: ge-texture-ref-selftest fbcap-selftest
 
+# ge-projection-override-selftest - the Experimental package's projection override
+# (nk_experimental_projection_widen, src/rt/experimental_package.c) changes only the
+# horizontal x row of a perspective matrix, and only within its field-of-view range.
+ge-projection-override-selftest:
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Isrc/rt -Isrc/core \
+		-o $(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT) \
+		tests/native/ge_projection_override_selftest.c src/rt/experimental_package.c \
+		src/core/nk_json.c src/core/nk_shared_helpers.c src/rt/vfpu_tables.c -lm
+	$(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT)
+native-core-tests: ge-projection-override-selftest
+
 # fbcap-selftest — the presenter-neutral frame capture service (src/rt/fbcap.c, issue #57)
 # driven through its public API with synthetic frames: exact P6 header, size, channel order
 # and pixels for host-served and read-back captures (one frame publishes identical bytes

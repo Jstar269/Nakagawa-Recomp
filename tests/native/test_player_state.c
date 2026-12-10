@@ -1603,6 +1603,8 @@ static const NkPackageBuildIdentity *g_fixture_build_identity = NULL;
 static const char *g_fixture_report_extra = "";
 static const char *g_fixture_guest_module_hash;
 static const char *g_fixture_runtime_extra = "";
+/* Extra package.json root members, such as a build's "experimental_package". */
+static const char *g_fixture_package_extra = "";
 /* Exact build manifest optionally carried by an experimental package. */
 static const char *g_fixture_launch_manifest = NULL;
 static const char *g_fixture_manifest_input_sha256 = NULL;
@@ -1889,10 +1891,10 @@ static void write_runtime_package_fixture_variant(
         "\"required_runtime_bindings\":[]%s},"
         "\"executable\":{\"path\":\"%s\",\"sha256\":\"%s\","
         "\"guest_entry\":\"0x%08x\"},\"generated_objects\":[],"
-        "\"required_local_assets\":[],\"build_report\":\"build-report.json\"}\n",
+        "\"required_local_assets\":[],\"build_report\":\"build-report.json\"%s}\n",
         cache_json, title_id, manifest_hash, 0, manifest_hash, input_executable_sha256, input_modules, identity_json,
         (unsigned)abi_version, 0, (unsigned)g_fixture_run_entry, g_fixture_runtime_extra, executable_relative_path,
-        executable_hash, (unsigned)g_fixture_guest_entry);
+        executable_hash, (unsigned)g_fixture_guest_entry, g_fixture_package_extra);
     assert(package_length > 0 && (size_t)package_length < sizeof(package_json));
     char package_path[1100];
     snprintf(package_path, sizeof(package_path), "%s%cpackage.json", package_dir,
@@ -3941,9 +3943,15 @@ static int player_state_package_builder_child(int argc, char **argv) {
             bool want_hook_only = hook_only && strcmp(hook_only, "1") == 0;
             bool want_cull = want_hook_only || strchr(enhancement_id, '+') != NULL;
             if (logic_60 == want_hook_only || cull != want_cull) return 97;
+            /* A build of a code-hook package alone carries its declaration (contract 5.2):
+               package.json names it; the timing builds name none. */
+            if (want_hook_only) {
+                g_fixture_package_extra = ",\"experimental_package\":\"experimental-package.json\"";
+            }
             write_runtime_package_fixture_for_ace(
                 user_root, disc_id, title_id, executable,
                 source_media && source_media[0] ? source_media : NULL, enhancement_id, want_hook_only);
+            g_fixture_package_extra = "";
         } else if (source_media && source_media[0]) {
             write_runtime_package_fixture_with_source_media(
                 user_root, disc_id, title_id, SR_CPUSTATE_ABI_VERSION,
@@ -6623,6 +6631,20 @@ static void test_package_build_lifecycle(const char *self_executable) {
                 snprintf(expected_folder, sizeof(expected_folder), "%c%s-enhanced-%s", sep,
                          rebuild_app->games[0].disc_id, culls[c].variant);
                 assert(strstr(cull_info.package_root, expected_folder) != NULL);
+                /* The member resolves inside the package's own root, and only when present:
+                   a package without it is not refused as missing a required field. */
+                if (culls[c].hook_only) {
+                    char carried[NK_MAX_PATH + 64];
+                    snprintf(carried, sizeof(carried), "%s%cexperimental-package.json",
+                             cull_info.package_root, sep);
+                    if (strcmp(cull_info.experimental_package_path, carried) != 0) {
+                        fprintf(stderr, "experimental package path [%s], expected [%s]\n",
+                                cull_info.experimental_package_path, carried);
+                    }
+                    assert(strcmp(cull_info.experimental_package_path, carried) == 0);
+                } else {
+                    assert(cull_info.experimental_package_path[0] == '\0');
+                }
             }
             nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_HOOK_ONLY", NULL);
             rebuild_app->games[0].enhancement_hook_only = false;

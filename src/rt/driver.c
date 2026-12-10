@@ -34,6 +34,11 @@
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#include "experimental_package.h"
+
+#ifdef SR_SDL3VK
+#include "gpu_sdl3vk/sdl3vk.h"
+#endif
 #ifdef SR_LITE_TITLE_DISC_ID
 #include "iso.h"
 #endif
@@ -66,6 +71,132 @@ static void driver_peak_stats_to_ace(void) {
         ace_feature_unavailable(ACE_FEATURE_PEAK, "did not run: no host audio output opened");
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
+
+/* The build's Experimental package (docs/ENHANCEMENT_CONTRACT.md section 5.2), recorded by the
+   generated startup when codegen applied one: the executable codegen translated and the
+   declaration it was made with. A build without one records nothing, and nothing loads. */
+static char s_experimental_executable_sha256[65];
+static char s_experimental_declaration_sha256[65];
+
+void sr_experimental_package_expect(const char *executable_sha256,
+                                    const char *declaration_sha256) {
+    snprintf(s_experimental_executable_sha256, sizeof s_experimental_executable_sha256, "%s",
+             executable_sha256 ? executable_sha256 : "");
+    snprintf(s_experimental_declaration_sha256, sizeof s_experimental_declaration_sha256, "%s",
+             declaration_sha256 ? declaration_sha256 : "");
+}
+
+#ifdef SR_SDL3VK
+static NkExperimentalPackage s_experimental_package;
+static bool s_experimental_ready;
+
+static bool experimental_readable(void *user, uint32_t address, uint32_t width) {
+    (void)user;
+    return sr_guest_span_readable(address, width);
+}
+
+static bool experimental_writable(void *user, uint32_t address, uint32_t width) {
+    (void)user;
+    return sr_guest_span_writable(address, width);
+}
+
+static uint32_t experimental_read(void *user, uint32_t address, uint32_t width) {
+    (void)user;
+    return width == 1u ? MEM_R8(address) : width == 2u ? MEM_R16(address) : MEM_R32(address);
+}
+
+static void experimental_write(void *user, uint32_t address, uint32_t width, uint32_t value) {
+    (void)user;
+    if (width == 1u) MEM_W8(address, value);
+    else if (width == 2u) MEM_W16(address, value);
+    else MEM_W32(address, value);
+}
+
+static const NkExperimentalGuestIo s_experimental_io = {
+    experimental_readable, experimental_writable, experimental_read, experimental_write, NULL
+};
+
+static bool experimental_ace_run(void) {
+    return g_ace_on && ace_effective()->tier == ACE_TIER_ACE;
+}
+
+static uint32_t experimental_camera(void) {
+    if (!s_experimental_ready || !experimental_ace_run()) return 0;
+    return nk_experimental_package_camera(&s_experimental_package, &s_experimental_io);
+}
+
+static bool experimental_mouse_apply(uint32_t camera, float x, float y, int sensitivity,
+                                     bool invert_x, bool invert_y, unsigned fov) {
+    (void)fov;
+    if (!s_experimental_ready || !experimental_ace_run()) return false;
+    return nk_experimental_package_mouse_look(&s_experimental_package, &s_experimental_io,
+                                              camera, x, y, sensitivity, invert_x, invert_y);
+}
+
+static bool experimental_menu_keys(void) {
+    return s_experimental_ready && experimental_ace_run() &&
+           nk_experimental_package_capability(&s_experimental_package, "menu_shortcuts") &&
+           sdl3vk_get_input_profile()->aim.menu;
+}
+
+uint32_t sr_driver_host_value(const char *handler, uint32_t address, uint32_t value,
+                              uint32_t object) {
+    (void)address;
+    if (!s_experimental_ready) return value;
+    const NkAimConfig *cfg = &sdl3vk_get_input_profile()->aim;
+    const NkExperimentalSwitches switches = {
+        .ace = experimental_ace_run(),
+        .disable_lock_on = cfg->disable_lock_on,
+        .reduce_recoil = cfg->reduce_recoil,
+        .recoil_reduction = cfg->recoil_reduction,
+    };
+    return nk_experimental_package_host_value(&s_experimental_package, handler, value, object,
+                                              &switches, &s_experimental_io);
+}
+
+static void experimental_projection(float proj[16]) {
+    const unsigned fov = sdl3vk_get_input_profile()->aim.projection_fov;
+    if (!fov || !s_experimental_ready ||
+        !nk_experimental_package_capability(&s_experimental_package, "projection_fov") ||
+        !experimental_camera())
+        return;
+    nk_experimental_projection_widen(proj, fov);
+}
+
+static void driver_load_experimental_package(void) {
+    const char *path = getenv("SR_EXPERIMENTAL_PACKAGE");
+    /* The package is an Ace-tier item: an inherited environment never opts an Authentic or
+       Enhanced run in, and only the declaration this build was made with loads. */
+    s_experimental_ready = nk_experimental_package_load(
+        path, s_experimental_executable_sha256, s_experimental_declaration_sha256,
+        experimental_ace_run(), &s_experimental_package);
+    if (!s_experimental_ready) {
+        if (path && path[0])
+            fprintf(stderr, "Experimental package: not loaded: %s\n", s_experimental_package.why);
+        return;
+    }
+    fprintf(stderr, "Experimental package: loaded for executable %s\n",
+            s_experimental_package.digest);
+    ge_set_projection_override(experimental_projection);
+    sdl3vk_set_mouse_look_handler(experimental_camera, experimental_mouse_apply);
+    char back_name[2], confirm_name[2];
+    if (nk_experimental_package_menu_key_names(&s_experimental_package, back_name, confirm_name)) {
+        /* The package names letters; the window compares host keys. */
+        const int back = nk_host_key_from_name(back_name);
+        const int confirm = nk_host_key_from_name(confirm_name);
+        if (back != NK_HOST_KEY_NONE && confirm != NK_HOST_KEY_NONE)
+            sdl3vk_set_menu_keys(back, confirm, experimental_menu_keys);
+    }
+}
+#else
+uint32_t sr_driver_host_value(const char *handler, uint32_t address, uint32_t value,
+                              uint32_t object) {
+    (void)handler;
+    (void)address;
+    (void)object;
+    return value;
+}
+#endif
 
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
@@ -859,7 +990,8 @@ int main(int argc, char **argv) {
         out = argv[6];
 #ifndef SR_LITE_COMPACT_MEMORY
         if (len > 0xFFFFFFFFu || !sr_guest_span_writable(base, (uint32_t)len)) {
-            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%zx\n", base, (size_t)len);
+            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%llx\n",
+                    base, (unsigned long long)len);
             free(img);
             exit(2);
         }
@@ -906,6 +1038,9 @@ have_image:;
 
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
+#ifdef SR_SDL3VK
+    driver_load_experimental_package();
+#endif
     fprintf(stderr, "sr_register_all() returned\n");
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal

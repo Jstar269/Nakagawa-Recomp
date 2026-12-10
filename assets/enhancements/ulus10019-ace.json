@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "id": "coded-arms.input.ace",
+  "display_name": "Coded Arms native input and camera (Experimental)",
+  "version": "0.1.0",
+  "category": "guest_memory_code_hook",
+  "target_title_id": "experimental-ulus10019",
+  "game_version": "1.01",
+  "executable_sha256": "3b26c528d9c5171afa3bbf3a8508cc84bd97b4891cd944c8f72a21f02e80ec9e",
+  "status": "experimental",
+  "experimental_reason": "Native aiming writes the guest camera from host input before the symbolic code-hook transform lane can express it.",
+  "capabilities": [
+    "native_aiming",
+    "menu_shortcuts",
+    "projection_fov",
+    "host_value"
+  ],
+  "hooks": [
+    {
+      "symbol": "coded_arms_camera",
+      "type": "notify"
+    }
+  ],
+  "guest_symbols": {
+    "camera_state": "0x09bf0b88",
+    "camera_pointer": "0x09bc9074",
+    "gameplay_state": "0x08f0d908",
+    "zoom": "0x08a8add0"
+  },
+  "guest_fields": {
+    "gameplay_state_value": { "base": "gameplay_state", "offset": 0, "width": 2, "access": "read", "purpose": "Read the gameplay state", "indirect": false },
+    "camera_state_value": { "base": "camera_state", "offset": 0, "width": 4, "access": "read", "purpose": "Read the camera mode", "indirect": false },
+    "zoom_value": { "base": "zoom", "offset": 0, "width": 4, "access": "read", "purpose": "Read the current camera zoom", "indirect": false },
+    "camera_pointer_value": { "base": "camera_pointer", "offset": 0, "width": 4, "access": "read", "purpose": "Read the active camera pointer", "indirect": false },
+    "camera_marker": { "base": "camera_pointer", "offset": 108, "width": 4, "access": "read", "purpose": "Check the active camera object", "indirect": true },
+    "camera_tag": { "base": "camera_pointer", "offset": 192, "width": 4, "access": "read", "purpose": "Check the active camera object type", "indirect": true },
+    "camera_yaw": { "base": "camera_pointer", "offset": 1308, "width": 4, "access": "read", "purpose": "Read the camera yaw", "indirect": true },
+    "camera_yaw_write": { "base": "camera_pointer", "offset": 1308, "width": 4, "access": "write", "purpose": "Set the camera yaw from the mouse", "indirect": true },
+    "camera_pitch": { "base": "camera_pointer", "offset": 1316, "width": 4, "access": "read", "purpose": "Read the camera pitch", "indirect": true },
+    "camera_pitch_write": { "base": "camera_pointer", "offset": 1316, "width": 4, "access": "write", "purpose": "Set the camera pitch from the mouse", "indirect": true }
+  },
+  "guest_values": {
+    "camera_marker_value": 4294967295,
+    "camera_mode_excluded": 16,
+    "camera_tag_value": 145093532,
+    "gameplay_active": 16672,
+    "gameplay_menu": 16256,
+    "menu_confirm_key": 101,
+    "menu_back_key": 113
+  },
+  "sites": [
+    {
+      "id": "aim_lock_read",
+      "function": "coded_arms_aim_reads_lock_on",
+      "insn_offset": 0,
+      "stock_digest": "4f9bb9cdb25d2a99aff624c972e9351cfc0de8c16dd66eb3c29bebbb4e62bce7",
+      "transform": "host_value",
+      "handler": "aim_lock"
+    },
+    {
+      "id": "aim_lock_read_second",
+      "function": "coded_arms_aim_reads_lock_on_second",
+      "insn_offset": 0,
+      "stock_digest": "6c539a2d07af355328b455508be5a317048b55f5545b69101570ac76d142fdf9",
+      "transform": "host_value",
+      "handler": "aim_lock"
+    },
+    {
+      "id": "shot_spread_read",
+      "function": "coded_arms_shot_spread",
+      "insn_offset": 0,
+      "stock_digest": "9dfdd0e8a01d4302225aae3cb9b305dec32e3dd30a161bf74ef661c49cb6e58e",
+      "transform": "host_value",
+      "handler": "shot_spread",
+      "context_register": "s3"
+    }
+  ],
+  "guest_addresses": [
+    {
+      "address": "0x09bc9074",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the active camera pointer"
+    },
+    {
+      "address": "0x08a8add0",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the current camera zoom"
+    },
+    {
+      "address": "0x08f0d908",
+      "width": 2,
+      "access": "read",
+      "purpose": "Read the gameplay state"
+    },
+    {
+      "address": "0x09bf0b88",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the camera mode state"
+    }
+  ]
+}

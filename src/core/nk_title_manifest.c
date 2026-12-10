@@ -2973,16 +2973,32 @@ bool nk_title_manifest_enhancement_declaration_path(
     if (!nk_manifest_normalize_disc_id(disc_id, disc_key)) return false;
     for (size_t i = 0; disc_key[i]; i++) disc_key[i] = (char)nk_ascii_lower(disc_key[i]);
     char leaf[24];
-    snprintf(leaf, sizeof(leaf), "%s-%s.json", disc_key, code_hook ? "cull" : "60hz");
+    snprintf(leaf, sizeof(leaf), "%s-%s.json", disc_key, code_hook ? "ace" : "60hz");
     char user_folder[NK_MAX_PATH];
     if (package_join_path(user_folder, sizeof(user_folder), user_root, "enhancements") &&
         package_join_path(out, out_size, user_folder, leaf) &&
         nk_platform_file_exists(out)) {
         return true;
     }
+    if (code_hook) {
+        snprintf(leaf, sizeof(leaf), "%s-cull.json", disc_key);
+        if (package_join_path(user_folder, sizeof(user_folder), user_root, "enhancements") &&
+            package_join_path(out, out_size, user_folder, leaf) &&
+            nk_platform_file_exists(out)) {
+            return true;
+        }
+    }
     if (package_join_path(out, out_size, shipped_root, leaf) && nk_platform_file_exists(out)) {
         if (out_shipped) *out_shipped = true;
         return true;
+    }
+    if (code_hook) {
+        snprintf(leaf, sizeof(leaf), "%s-cull.json", disc_key);
+        if (package_join_path(out, out_size, shipped_root, leaf) &&
+            nk_platform_file_exists(out)) {
+            if (out_shipped) *out_shipped = true;
+            return true;
+        }
     }
     out[0] = '\0';
     return false;
@@ -4818,6 +4834,12 @@ static bool package_validate_contract(const JsonNode *package,
     static const char * const root_keys[] = {
         "format", "schema_version", "title", "inputs", "title_input_identity",
         "runtime", "executable", "cache", "generated_objects",
+        "required_local_assets", "build_report", "experimental_package", NULL
+    };
+    /* experimental_package is present only in a build made with an Experimental package. */
+    static const char * const root_required[] = {
+        "format", "schema_version", "title", "inputs", "title_input_identity",
+        "runtime", "executable", "cache", "generated_objects",
         "required_local_assets", "build_report", NULL
     };
     static const char * const title_keys[] = {
@@ -4848,7 +4870,7 @@ static bool package_validate_contract(const JsonNode *package,
                              error_size)) {
         return false;
     }
-    if (!package_check_object(package, "$", root_keys, root_keys, error, error_size)) return false;
+    if (!package_check_object(package, "$", root_keys, root_required, error, error_size)) return false;
     const JsonNode *package_schema = obj_get(package, "schema_version");
     bool package_v2 = package_number(package_schema, 2);
     bool package_v3 = package_number(package_schema, 3);
@@ -6345,11 +6367,27 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         return NK_RUNTIME_PACKAGE_STALE;
     }
     json_free(report);
+    /* The Experimental package declaration a build carries (contract section 5.2): a path
+       inside the package, read while the package document is still held. */
+    char experimental_package[NK_MAX_PATH] = "";
+    const JsonNode *experimental = obj_get(package, "experimental_package");
+    if (experimental) {
+        const char *relative = NULL;
+        if (!package_string(experimental, &relative) || !is_valid_artifact_path(relative) ||
+            !package_join_path(experimental_package, sizeof(experimental_package),
+                               package_root, relative)) {
+            package_rebuild_reason(reason, reason_size,
+                                   "Package experimental_package is not a path inside the package.");
+            json_free(package);
+            return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
+        }
+    }
     json_free(package);
 
     bool cacheable = strlen(package_root) < sizeof(resolved_info.package_root) &&
                      strlen(resolved_executable) < sizeof(resolved_info.executable_path) &&
-                     strlen(resolved_image) < sizeof(resolved_info.image_path);
+                     strlen(resolved_image) < sizeof(resolved_info.image_path) &&
+                     strlen(experimental_package) < sizeof(resolved_info.experimental_package_path);
     if (out_info && !cacheable) {
         /* A rebuild writes the same paths again, so the card names what fixes it. */
         if (reason && reason_size) {
@@ -6364,6 +6402,8 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         memcpy(resolved_info.executable_path, resolved_executable,
                strlen(resolved_executable) + 1);
         memcpy(resolved_info.image_path, resolved_image, strlen(resolved_image) + 1);
+        memcpy(resolved_info.experimental_package_path, experimental_package,
+               strlen(experimental_package) + 1);
         if (!is_experimental) {
             /* The publication point. A catalog clear/reload landing here must
                not be absorbed into the entry: the digest below is the one that

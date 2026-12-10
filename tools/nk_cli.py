@@ -3499,25 +3499,32 @@ def _select_code_hook_package(
     """The code-hook package a build applies (docs/ENHANCEMENT_CONTRACT.md section 9.9), or None.
 
     One is applied only when the command names it: `--code-hook-package`, or `--ace-cull` with
-    `<user data>/enhancements/<disc id, lowercase>-cull.json`, else a published one this source
-    tree ships under the same name. It must be a `guest_memory_code_hook` package for this
+    `<user data>/enhancements/<disc id, lowercase>-ace.json`, else a published one this source
+    tree ships under the same name. `<disc id>-cull.json` remains the fallback for builds that
+    already use the older name. It must be a `guest_memory_code_hook` package for this
     title and executable, checked as `_select_enhancement_package` checks its package.
     """
     package_path = code_hook_package
     shipped = False
     if ace_cull and package_path is None:
-        leaf = f"{disc_id.lower()}-cull.json"
-        candidate = user_root / "enhancements" / leaf
-        shipped_candidate = (SHIPPED_ENHANCEMENTS if shipped_enhancements is None
-                             else shipped_enhancements) / leaf
-        if candidate.is_file():
-            package_path = candidate
-        elif shipped_candidate.is_file():
-            package_path, shipped = shipped_candidate, True
+        shipped_root = (SHIPPED_ENHANCEMENTS if shipped_enhancements is None
+                        else shipped_enhancements)
+        for kind in ("ace", "cull"):
+            candidate = user_root / "enhancements" / f"{disc_id.lower()}-{kind}.json"
+            shipped_candidate = shipped_root / f"{disc_id.lower()}-{kind}.json"
+            if candidate.is_file():
+                package_path = candidate
+                break
+            if shipped_candidate.is_file():
+                package_path, shipped = shipped_candidate, True
+                break
         else:
             raise PackageBuildError(
-                f"--ace-cull requires a culling package at {candidate} "
-                f"(or a published one at {shipped_candidate}) or an explicit "
+                f"--ace-cull requires an Ace package at "
+                f"{user_root / 'enhancements' / (disc_id.lower() + '-ace.json')} "
+                f"(or a culling package at "
+                f"{user_root / 'enhancements' / (disc_id.lower() + '-cull.json')}) "
+                "or an explicit "
                 "--code-hook-package <path>."
             )
     if package_path is None:
@@ -3535,8 +3542,16 @@ def _select_code_hook_package(
             "not 'guest_memory_code_hook'."
         )
     if not package.get("sites"):
-        raise PackageBuildError(f"Code-hook package rejected: {package_path} has no sites.")
-    if shipped and not enhancement_package_module.is_published_package(package):
+        if not (package.get("status") == "experimental"
+                and package.get("category") == "guest_memory_code_hook"
+                and package.get("hooks")
+                and (package.get("guest_addresses") or package.get("frame_input_writes"))):
+            raise PackageBuildError(
+                f"Code-hook package rejected: {package_path} has no sites and is not an "
+                "Experimental guest-access package."
+            )
+    if (shipped and package.get("status") != "experimental"
+            and not enhancement_package_module.is_published_package(package)):
         raise PackageBuildError(
             f"Code-hook package rejected: {package_path} is shipped with the source tree but is "
             "not in the published form (docs/ENHANCEMENT_CONTRACT.md section 5.1)."

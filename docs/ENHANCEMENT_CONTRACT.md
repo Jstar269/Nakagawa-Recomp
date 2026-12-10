@@ -274,6 +274,21 @@ while they are brought into scope. The native aiming work tracks the first inten
   access compares with or writes, such as the guest pointer value a declared read is compared against
   (maintainer decision of 2026-12-07 on [#3534](https://github.com/Jstar269/nakagawa-recomp/pull/3534), which
   defines the field). Each value is declared in the package beside the access that uses it.
+- **Symbolic guest data.** A `guest_memory_code_hook` package may name what the runtime reads and writes, so
+  shared runtime code holds no title address. `guest_symbols` names addresses already declared in
+  `guest_addresses` or `frame_input_writes`. `guest_fields` names a field at an `offset` from a symbol, with
+  its `width`, `access`, `purpose` and `indirect`. A direct field (`indirect: false`) must itself be a
+  declared access of that address, width and direction. An indirect field (`indirect: true`) is at its offset
+  from the object the symbol points to: the symbol must be a declared 4-byte read, the runtime reads the
+  pointer at each access, and the field must lie wholly in the RAM range above and be mapped. `guest_values`
+  names the declared guest values the accesses compare with. Both `tools/enhancement_package.py` and the
+  runtime reader (`src/rt/experimental_package.c`) refuse a field the access list does not back, and the
+  runtime reaches guest memory only through a declared access or field.
+- **Which declaration loads.** When codegen builds with an Experimental package, the generated startup
+  records the SHA-256 of the executable it translated and of the declaration the package build carries
+  (`sr_experimental_package_expect`). The runtime loads `SR_EXPERIMENTAL_PACKAGE` only in an Ace launch, only
+  when the file's SHA-256 is the recorded one, and only when its `executable_sha256` is the recorded
+  executable. A build made without the package records nothing and loads nothing.
 - **What it never carries.** Executable bytes (instruction words, patched machine code or a copied table),
   game assets, keys, `stock_values` and host code stay out of every package, Experimental or not. The hard
   limits of [`AGENTS.md`](../AGENTS.md#hard-limits) are unchanged.
@@ -281,8 +296,11 @@ while they are brought into scope. The native aiming work tracks the first inten
   sections 2.3 and 6. The package must satisfy the normal category and site rules before the author removes
   `status`, `experimental_reason` and the Experimental memory fields.
 
-The standalone validator accepts Experimental declarations. The current build and player paths refuse them.
-The 60 FPS and culling controls are unavailable when their discovery paths find an Experimental declaration. The
+The standalone validator accepts Experimental declarations. `build-package` accepts an Experimental
+`guest_memory_code_hook` package as the build's one package (section 9.9), named on the command line or found
+as `<disc id>-ace.json`. The player offers no control for one
+yet: its 60 FPS and culling controls are unavailable when their discovery paths find an Experimental
+declaration. The
 published site-data format in section 5.1 continues to use symbolic sites. A follow-up can apply declared
 per-frame writes in `sr_vblank_tick()` in `src/rt/hle_display.c`, after the frame's host input is latched by
 `sr_ctrl_sample()`. It must check mode, opt-in, executable and declared access before touching memory.
@@ -783,6 +801,31 @@ declares.
   side-by-side check that passes by the tool's rules, with more events than one; any route past the start of
   the first story level, through create mode, or to an emitter, a jetpack or a burning object; disc version
   1.00, which the package refuses.
+
+#### 9.10.3. *Coded Arms* (ULUS10019): `coded-arms.input.ace`
+
+- **Status.** Experimental: not released. The package version shipped is package 0.1.0. It is opt-in, off
+  by default, and applies only to the exact USA 1.01 executable in section 5.2. Authentic launches
+  never load its declaration.
+- **What it covers.** The keyboard and mouse profile supplies PSP input; the Experimental package
+  carries the title's camera, zoom and gameplay-state addresses as symbolic guest data (section 5.2). Each
+  item has its own switch in the input profile's `aim` object, off by default: native mouse look (`mouse`),
+  the package's menu keys (`menu`), recoil reduction (`reduce_recoil`, `recoil_reduction`), Lock On off
+  (`disable_lock_on`) and a wider field of view (`projection_fov`, 85 to 120 degrees, 0 is off). The
+  field-of-view override changes only the projection copy the GE draws with, so the title's own lens,
+  culling and animation placement stay stock. Recoil reduction and Lock On off are `host_value` sites:
+  the game's own load runs, and the handler replaces its value only in an Ace launch with the item's
+  switch on.
+- **Measured.** Synthetic checks only: the projection override's selftest, the package validator, the
+  runtime reader with a synthetic guest memory (load gating, declared accesses, indirect-field bounds,
+  every handler returning the game's value outside an Ace launch or with its switch off), and the
+  generated `host_value` site and startup. Nothing is measured with the game yet.
+- **Limits.** The addresses and camera-object layout are specific to USA 1.01. The package cannot apply
+  to another revision or to a modified executable. Native aiming writes the two declared camera fields
+  from host input; guest physics and collision are not written. Weapon selection by wheel and number keys
+  is not part of the package: it has no runtime consumer yet.
+- **Not run.** A clean-host input and camera route; a private before-and-after evidence run; PSP
+  hardware; and the full library sweep.
 
 ### 9.11. Format Version 2: Any Stock Rate (Format Only)
 
