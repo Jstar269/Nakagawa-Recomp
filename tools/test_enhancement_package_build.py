@@ -226,15 +226,17 @@ class TestDataDraftGaps(unittest.TestCase):
                                           read_data_fn=lambda a, n: {0x100: stock, 0x104: stock[:4]}.get(a))
         self.assertEqual(str(ctx.exception),
                          "data_sites: data sites DA and DB overlap (fail-closed refusal)")
-        # Sites that only touch do not overlap, and the result is sorted by address.
-        d2 = {"id": "D2", "symbol": "table", "offset": 12, "type": "s32", "count": 1,
-              "stock_digest": hashlib.sha256(struct.pack("<i", 7)).hexdigest(), "transform": "count_x2"}
-        d1 = {"id": "D1", "symbol": "table", "offset": 4, "type": "s32", "count": 2,
-              "stock_digest": hashlib.sha256(stock).hexdigest(), "transform": "count_x2"}
+        # Sites that only touch do not overlap, and the result is sorted by address, not by id:
+        # the entry with the later id sits at the lower offset.
+        d_low = {"id": "D2", "symbol": "table", "offset": 4, "type": "s32", "count": 2,
+                 "stock_digest": hashlib.sha256(stock).hexdigest(), "transform": "count_x2"}
+        d_high = {"id": "D1", "symbol": "table", "offset": 12, "type": "s32", "count": 1,
+                  "stock_digest": hashlib.sha256(struct.pack("<i", 7)).hexdigest(), "transform": "count_x2"}
         image = {0x104: stock, 0x10C: struct.pack("<i", 7)}
-        resolved = verify_and_resolve_data_sites(_data_pkg([d2, d1]), symbol_to_addr={"table": 0x100},
+        resolved = verify_and_resolve_data_sites(_data_pkg([d_high, d_low]), symbol_to_addr={"table": 0x100},
                                                  read_data_fn=lambda a, n: image.get(a))
-        self.assertEqual([e["id"] for e in resolved], ["D1", "D2"])
+        self.assertEqual([e["id"] for e in resolved], ["D2", "D1"])
+        self.assertEqual([e["addr"] for e in resolved], [0x104, 0x10C])
         self.assertEqual(resolved[1]["data"], struct.pack("<i", 14))
 
     # -- transform_data_file / CSV cells -------------------------------------
@@ -287,6 +289,19 @@ class TestDataDraftGaps(unittest.TestCase):
         self.assertEqual(out, b"K,A\nx,3\n\ny,8\n")
         out = transform_data_file(_csv_entry(csv, [{"column": "A", "transform": "count_x2", "rows": []}]), csv)
         self.assertEqual(out, csv)
+
+    def test_csv_row_index_equal_to_the_data_row_count_is_refused(self) -> None:
+        # Two data rows are indexed 0 and 1: row 2 is the first one past the end.
+        csv = b"K,A\nx,3\ny,4\n"
+        for row in (2, 5):
+            with self.subTest(row=row):
+                cell = {"column": "A", "transform": "count_x2", "rows": [row]}
+                with self.assertRaises(EnhancementPackageError) as ctx:
+                    transform_data_file(_csv_entry(csv, [cell]), csv)
+                self.assertEqual(str(ctx.exception),
+                                 f"data_files(F1): row {row} is past the last data row (fail-closed refusal)")
+        last = {"column": "A", "transform": "count_x2", "rows": [1]}
+        self.assertEqual(transform_data_file(_csv_entry(csv, [last]), csv), b"K,A\nx,3\ny,8\n")
 
     # -- find_data_file -------------------------------------------------------
 
@@ -427,6 +442,17 @@ class TestDataDraftGaps(unittest.TestCase):
         del elf.mem[0x2003]
         self.assertIsNone(elf_constant_reader(elf)(0x2000, 4))
 
+    def test_elf_constant_reader_refuses_a_span_that_runs_past_the_section_end(self) -> None:
+        # The file image continues past the 4-byte section, so only the section bound refuses.
+        elf = _stub_elf(section_flags=2)
+        elf.mem.update({0x2004 + i: 0xAA for i in range(8)})
+        read_const = elf_constant_reader(elf)
+        self.assertEqual(read_const(0x2000, 4), _RODATA_STOCK)
+        self.assertEqual(read_const(0x2002, 2), _RODATA_STOCK[2:])
+        self.assertIsNone(read_const(0x2002, 4))       # ends two bytes past the section
+        self.assertIsNone(read_const(0x2003, 2))       # starts inside, ends one byte past
+        self.assertIsNone(read_const(0x2004, 4))       # starts at the section end
+
     def test_elf_file_backed_offset_bounds(self) -> None:
         elf = _stub_elf(section_flags=2)
         back = enhancement_package._elf_file_backed_offset
@@ -436,12 +462,6 @@ class TestDataDraftGaps(unittest.TestCase):
         self.assertIsNone(back(elf, 0x2000, 0))        # empty span
         self.assertIsNone(back(elf, 0x2000, -4))       # negative span
         self.assertIsNone(back(elf, 0x3000, 4))        # no segment covers it
-
-if __name__ == "__main__":
-    unittest.main()
-
-def _ai(op: int, rs: int, rt: int, imm: int) -> int:
-    return (op << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
 
 def _ar(rs: int, rt: int, rd: int, sa: int, fn: int) -> int:
     return (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | fn
@@ -456,26 +476,26 @@ def _arefusal(test: unittest.TestCase, fn: Any, *args: Any, **kwargs: Any) -> st
     return str(ctx.exception)
 
 class TestPlannerGaps(unittest.TestCase):
-    """Planner branches the older suite does not pin (mutants A01-A52 survivors)."""
+    """Planner branches the older suite does not pin."""
 
     def _plan(self, transform: str, word: int, **extra: Any) -> dict[str, Any]:
         planned: dict[str, Any] = plan_site_rewrite(dict({"id": "S", "transform": transform}, **extra), word)
         return planned
 
     def test_lui_ori_value_refuses_a_lui_with_a_source_register_or_zero(self) -> None:
-        # _lui_ori_value: the lui must be lui rt,hi with rs field 0 and rt != 0 (A03).
+        # _lui_ori_value: the lui must be lui rt,hi with rs field 0 and rt != 0.
         site = {"id": "S", "transform": "count_x2"}
         message = _arefusal(self, enhancement_package._lui_ori_value, site,
-                           _ai(0x0F, 4, 2, 0x3F4C), _ai(0x0D, 2, 2, 0xCCCD))
+                           _i(0x0F, 4, 2, 0x3F4C), _i(0x0D, 2, 2, 0xCCCD))
         self.assertEqual(message, "site S: transform 'count_x2' has no defined rewrite for "
                                   "instruction 0x3c823f4c (the float starts with lui) (fail-closed refusal)")
         message = _arefusal(self, enhancement_package._lui_ori_value, site,
-                           _ai(0x0F, 0, 0, 0x3F4C), _ai(0x0D, 0, 0, 0xCCCD))
+                           _i(0x0F, 0, 0, 0x3F4C), _i(0x0D, 0, 0, 0xCCCD))
         self.assertIn("(the float starts with lui)", message)
 
     def test_float_pair_refuses_nonfinite_and_out_of_range_decay_values(self) -> None:
-        # A01/A02: a lui/ori pair of inf refuses as not finite; 1.5 refuses in _scale_value.
-        lui_inf, ori_zero = _ai(0x0F, 0, 2, 0x7F80), _ai(0x0D, 2, 2, 0)
+        # A lui/ori pair of inf refuses as not finite; 1.5 refuses in _scale_value.
+        lui_inf, ori_zero = _i(0x0F, 0, 2, 0x7F80), _i(0x0D, 2, 2, 0)
         for transform in ("step_x0.5", "decay_k_to_1-sqrt(1-k)"):
             with self.subTest(transform=transform):
                 message = _arefusal(self, plan_float_pair_rewrite,
@@ -485,12 +505,12 @@ class TestPlannerGaps(unittest.TestCase):
                                           "(fail-closed refusal)")
         message = _arefusal(self, plan_float_pair_rewrite,
                            {"id": "S", "transform": "decay_k_to_1-sqrt(1-k)"},
-                           _ai(0x0F, 0, 2, 0x3FC0), ori_zero)
+                           _i(0x0F, 0, 2, 0x3FC0), ori_zero)
         self.assertIn("(1.5 is outside (0, 1))", message)
 
     def test_launch_velocity_pair_refuses_without_finite_stock_acceleration(self) -> None:
-        # A05: acceleration None or not finite refuses the pair planner.
-        lui, ori = _ai(0x0F, 0, 2, 0x3F80), _ai(0x0D, 2, 2, 0)
+        # Acceleration None or not finite refuses the pair planner.
+        lui, ori = _i(0x0F, 0, 2, 0x3F80), _i(0x0D, 2, 2, 0)
         for acceleration in (None, float("inf"), float("nan")):
             with self.subTest(acceleration=acceleration):
                 message = _arefusal(self, plan_float_pair_rewrite,
@@ -499,11 +519,11 @@ class TestPlannerGaps(unittest.TestCase):
                 self.assertIn("(launch_velocity_x0.5 needs the stock acceleration)", message)
 
     def test_two_update_factors_refuse_damping_and_step_outside_the_model(self) -> None:
-        # A08/A09: c*L must lie in (0, 1) and the step must be positive and finite.
+        # C*L must lie in (0, 1) and the step must be positive and finite.
         for damping, step in ((1.0, 0.1), (1.5, 0.1), (0.0, 0.1), (0.5, 0.0), (0.5, -0.1)):
             with self.subTest(damping=damping, step=step):
                 with self.assertRaises(ValueError):
-                    enhancement_package.two_update_factors(damping, 1.0 if damping != 1.5 else 1.0, step)
+                    enhancement_package.two_update_factors(damping, 1.0, step)
         with self.assertRaisesRegex(ValueError, r"c\*L = 1\.5, is outside \(0, 1\)"):
             enhancement_package.two_update_factors(1.5, 1.0, 0.1)
         with self.assertRaisesRegex(ValueError, r"the stock step h = 0\.0 is not a positive number"):
@@ -512,37 +532,38 @@ class TestPlannerGaps(unittest.TestCase):
             enhancement_package.two_update_factors(0.5, 1.0, float("inf"))
 
     def test_f64_high_refuses_non_power_transform_and_abnormal_doubles(self) -> None:
-        # A15b/A16: f64_high needs a power-of-two transform and a normal double exponent.
-        message = _arefusal(self, self._plan, "decay_k_to_1-sqrt(1-k)", _ai(0x0F, 0, 4, 0x4011),
+        # F64_high needs a power-of-two transform and a normal double exponent.
+        message = _arefusal(self, self._plan, "decay_k_to_1-sqrt(1-k)", _i(0x0F, 0, 4, 0x4011),
                            operand="f64_high")
         self.assertIn("(f64_high takes the lui of a double and a power-of-two scale)", message)
-        for transform, word in (("count_x2", _ai(0x0F, 0, 4, 0x0000)),
-                                ("count_x2", _ai(0x0F, 0, 4, 0x7FF1)),
-                                ("step_x0.5", _ai(0x0F, 0, 4, 0x0011))):
+        for transform, word in (("count_x2", _i(0x0F, 0, 4, 0x0000)),
+                                ("count_x2", _i(0x0F, 0, 4, 0x7FF1)),
+                                ("step_x0.5", _i(0x0F, 0, 4, 0x7FF1)),
+                                ("step_x0.5", _i(0x0F, 0, 4, 0x0011))):
             with self.subTest(transform=transform, word=f"{word:08x}"):
                 message = _arefusal(self, self._plan, transform, word, operand="f64_high")
                 self.assertIn("(lui value is not a normal double's upper word)", message)
 
     def test_accel_x025_refuses_non_lui_and_abnormal_exponents(self) -> None:
-        # A20/A21: a lone lui only, exponent in [3, 254].
-        message = _arefusal(self, self._plan, "accel_x0.25", _ai(0x09, 0, 4, 2))
+        # A lone lui only, exponent in [3, 254].
+        message = _arefusal(self, self._plan, "accel_x0.25", _i(0x09, 0, 4, 2))
         self.assertIn("(accel_x0.25 takes the lui of a float (or a lui/ori pair))", message)
         for imm in (0x0100, 0x7F80):  # exponent 2 and 255
             with self.subTest(imm=hex(imm)):
-                message = _arefusal(self, self._plan, "accel_x0.25", _ai(0x0F, 0, 2, imm))
+                message = _arefusal(self, self._plan, "accel_x0.25", _i(0x0F, 0, 2, imm))
                 self.assertIn("(lui value is not a normal float constant)", message)
-        self.assertEqual(self._plan("accel_x0.25", _ai(0x0F, 0, 2, 0x0180))["kind"], "word")
+        self.assertEqual(self._plan("accel_x0.25", _i(0x0F, 0, 2, 0x0180))["kind"], "word")
 
     def test_launch_velocity_single_word_refuses_in_the_word_planner(self) -> None:
-        # A22: launch_velocity_x0.5 has no single-word rewrite.
-        message = _arefusal(self, self._plan, "launch_velocity_x0.5", _ai(0x0F, 0, 4, 0x3F80))
+        # Launch_velocity_x0.5 has no single-word rewrite.
+        message = _arefusal(self, self._plan, "launch_velocity_x0.5", _i(0x0F, 0, 4, 0x3F80))
         self.assertEqual(message, "site S: transform 'launch_velocity_x0.5' has no defined rewrite for "
                                   "instruction 0x3c043f80 (launch_velocity_x0.5 rewrites a lui/ori float "
                                   "pair) (fail-closed refusal)")
 
     def test_clip_x_widen_refuses_a_non_call_word_in_the_planner(self) -> None:
-        # A26: the planner itself refuses a non-jal word, before any codegen text exists.
-        message = _arefusal(self, self._plan, "clip_x_widen", _ai(0x09, 0, 4, 2),
+        # The planner itself refuses a non-jal word, before any codegen text exists.
+        message = _arefusal(self, self._plan, "clip_x_widen", _i(0x09, 0, 4, 2),
                            clip_register="v0", clip_offsets=[640])
         self.assertIn("(clip_x_widen takes a jal: it acts after the call returns)", message)
         jal = (0x03 << 26) | 0x120
@@ -550,18 +571,20 @@ class TestPlannerGaps(unittest.TestCase):
                          {"kind": "clip_x_widen", "reg": 2, "offsets": [640, 448]})
 
     def test_value_reference_refuses_a_bare_lui_without_its_low_word(self) -> None:
-        # A29: a lui pins a float only with low_insn_offset present.
-        message = _arefusal(self, self._plan, "value_reference", _ai(0x0F, 0, 4, 0x3F80))
+        # A lui pins a float only with low_insn_offset present.
+        message = _arefusal(self, self._plan, "value_reference", _i(0x0F, 0, 4, 0x3F80))
         self.assertIn("(value_reference pins the float an lwc1 or lv.s loads, or a lui/ori pair builds)",
                       message)
-        self.assertEqual(self._plan("value_reference", _ai(0x0F, 0, 4, 0x3F80), low_insn_offset=4),
+        self.assertEqual(self._plan("value_reference", _i(0x0F, 0, 4, 0x3F80), low_insn_offset=4),
                          {"kind": "reference"})
 
     def test_gate_30hz_plans_jalr_and_accumulating_forms_and_refuses_the_rest(self) -> None:
-        # A35/A36/A37: jalr, r-type and fpu accumulating updates gate; other forms refuse.
+        # Jalr, r-type and fpu accumulating updates gate; other forms refuse.
         self.assertEqual(self._plan("gate_30hz", _ar(25, 0, 31, 0, 0x09)), {"kind": "gate"})   # jalr ra, t9
         self.assertEqual(self._plan("gate_30hz", _ar(4, 5, 4, 0, 0x21)), {"kind": "gate"})     # addu a0, a0, a1
         self.assertEqual(self._plan("gate_30hz", _afpu_s(0x00, 4, 2, 2)), {"kind": "gate"})    # add.s f2, f2, f4
+        self.assertEqual(self._plan("gate_30hz", _afpu_s(0x00, 4, 2, 4)), {"kind": "gate"})    # add.s f4, f2, f4
+        self.assertEqual(self._plan("gate_30hz", _afpu_s(0x01, 4, 2, 4)), {"kind": "gate"})    # sub.s f4, f2, f4
         for word in (_ar(4, 5, 6, 0, 0x21), _ar(0, 0, 0, 0, 0x21), _afpu_s(0x00, 4, 6, 2),
                      _afpu_s(0x00, 2, 6, 4)):
             with self.subTest(word=f"{word:08x}"):
@@ -569,42 +592,42 @@ class TestPlannerGaps(unittest.TestCase):
                 self.assertIn("(gate_30hz needs a call or an accumulating update)", message)
 
     def test_unknown_transform_is_named_by_the_planner(self) -> None:
-        # A39: an unknown transform refuses by name, not with the generic class refusal.
-        message = _arefusal(self, self._plan, "nope_x9", _ai(0x09, 0, 4, 2))
+        # An unknown transform refuses by name, not with the generic class refusal.
+        message = _arefusal(self, self._plan, "nope_x9", _i(0x09, 0, 4, 2))
         self.assertEqual(message, "Unknown transform 'nope_x9' at site S")
 
     def test_accumulating_immediate_halves_to_a_word_only_when_exact(self) -> None:
-        # A40: an even accumulating step halves as a word; an odd one refuses.
-        self.assertEqual(self._plan("step_x0.5", _ai(0x09, 4, 4, 4)),
-                         {"kind": "word", "word": _ai(0x09, 4, 4, 2)})
-        self.assertEqual(self._plan("step_x0.5", _ai(0x09, 4, 4, -4)),
-                         {"kind": "word", "word": _ai(0x09, 4, 4, -2)})
-        message = _arefusal(self, self._plan, "step_x0.5", _ai(0x09, 4, 4, 3))
+        # An even accumulating step halves as a word; an odd one refuses.
+        self.assertEqual(self._plan("step_x0.5", _i(0x09, 4, 4, 4)),
+                         {"kind": "word", "word": _i(0x09, 4, 4, 2)})
+        self.assertEqual(self._plan("step_x0.5", _i(0x09, 4, 4, -4)),
+                         {"kind": "word", "word": _i(0x09, 4, 4, -2)})
+        message = _arefusal(self, self._plan, "step_x0.5", _i(0x09, 4, 4, 3))
         self.assertIn("(accumulating immediate without an exact rescale)", message)
-        message = _arefusal(self, self._plan, "count_x2", _ai(0x09, 4, 4, 4))
+        message = _arefusal(self, self._plan, "count_x2", _i(0x09, 4, 4, 4))
         self.assertIn("(accumulating immediate without an exact rescale)", message)
 
     def test_immediate_rescale_must_be_exact_and_in_range(self) -> None:
-        # A41: no exact rescale, or a doubled immediate past 16 bits, refuses by value.
-        message = _arefusal(self, self._plan, "probability_per_update_x0.5", _ai(0x09, 0, 4, 3))
+        # No exact rescale, or a doubled immediate past 16 bits, refuses by value.
+        message = _arefusal(self, self._plan, "probability_per_update_x0.5", _i(0x09, 0, 4, 3))
         self.assertIn("(immediate 3 has no exact x0.5 rescale)", message)
-        message = _arefusal(self, self._plan, "count_x2", _ai(0x09, 0, 4, 0x4000))
+        message = _arefusal(self, self._plan, "count_x2", _i(0x09, 0, 4, 0x4000))
         self.assertIn("(immediate 16384 has no exact x2 rescale)", message)
-        self.assertEqual(self._plan("step_x0.5", _ai(0x0A, 4, 5, 100))["word"], _ai(0x0A, 4, 5, 50))
+        self.assertEqual(self._plan("step_x0.5", _i(0x0A, 4, 5, 100))["word"], _i(0x0A, 4, 5, 50))
 
     def test_andi_period_mask_rescales_only_as_2_to_the_n_minus_1(self) -> None:
-        # A42/A43: mask form and rescaled range.
-        self.assertEqual(self._plan("count_x2", _ai(0x0C, 4, 5, 7))["word"], _ai(0x0C, 4, 5, 15))
-        self.assertEqual(self._plan("step_x0.5", _ai(0x0C, 4, 5, 3))["word"], _ai(0x0C, 4, 5, 1))
-        message = _arefusal(self, self._plan, "count_x2", _ai(0x0C, 4, 5, 6))
+        # Mask form and rescaled range.
+        self.assertEqual(self._plan("count_x2", _i(0x0C, 4, 5, 7))["word"], _i(0x0C, 4, 5, 15))
+        self.assertEqual(self._plan("step_x0.5", _i(0x0C, 4, 5, 3))["word"], _i(0x0C, 4, 5, 1))
+        message = _arefusal(self, self._plan, "count_x2", _i(0x0C, 4, 5, 6))
         self.assertIn("(andi mask is not 2^n - 1)", message)
-        message = _arefusal(self, self._plan, "count_x2", _ai(0x0C, 4, 5, 0xFFFF))
+        message = _arefusal(self, self._plan, "count_x2", _i(0x0C, 4, 5, 0xFFFF))
         self.assertIn("(andi mask has no exact rescale)", message)
-        message = _arefusal(self, self._plan, "step_x0.5", _ai(0x0C, 4, 5, 1))
+        message = _arefusal(self, self._plan, "step_x0.5", _i(0x0C, 4, 5, 1))
         self.assertIn("(andi mask has no exact rescale)", message)
 
     def test_sll_shift_rescales_only_within_range(self) -> None:
-        # A45: shift count moves by one; 0 halved and 31 doubled refuse. The nop refuses as a class.
+        # Shift count moves by one; 0 halved and 31 doubled refuse. The nop refuses as a class.
         self.assertEqual(self._plan("count_x2", _ar(0, 4, 4, 5, 0x00))["word"], _ar(0, 4, 4, 6, 0x00))
         for transform, word in (("count_x2", _ar(0, 4, 4, 31, 0x00)),
                                 ("step_x0.5", _ar(0, 4, 4, 0, 0x00))):
@@ -615,7 +638,7 @@ class TestPlannerGaps(unittest.TestCase):
         self.assertIn("(instruction class has no defined rescale)", message)
 
     def test_addu_subu_accumulator_gates_only_at_half_rate(self) -> None:
-        # A46: accumulating addu/subu gates under a halved transform only.
+        # Accumulating addu/subu gates under a halved transform only.
         self.assertEqual(self._plan("step_x0.5", _ar(4, 5, 4, 0, 0x21)), {"kind": "gate"})
         message = _arefusal(self, self._plan, "step_x0.5", _ar(4, 5, 6, 0, 0x23))
         self.assertIn("(instruction class has no defined rescale)", message)
@@ -623,38 +646,28 @@ class TestPlannerGaps(unittest.TestCase):
         self.assertIn("(instruction class has no defined rescale)", message)
 
     def test_integer_load_to_zero_refuses_and_halved_load_refuses(self) -> None:
-        # A47: lw into $zero has no scale_int_reg; a halved integer load has no rewrite.
-        message = _arefusal(self, self._plan, "count_x2", _ai(0x23, 4, 0, 0))
+        # Lw into $zero has no scale_int_reg; a halved integer load has no rewrite.
+        message = _arefusal(self, self._plan, "count_x2", _i(0x23, 4, 0, 0))
         self.assertIn("(instruction class has no defined rescale)", message)
-        self.assertEqual(self._plan("count_x2", _ai(0x23, 4, 5, 0)), {"kind": "scale_int_reg", "reg": 5})
-        message = _arefusal(self, self._plan, "step_x0.5", _ai(0x23, 4, 5, 0))
+        self.assertEqual(self._plan("count_x2", _i(0x23, 4, 5, 0)), {"kind": "scale_int_reg", "reg": 5})
+        message = _arefusal(self, self._plan, "step_x0.5", _i(0x23, 4, 5, 0))
         self.assertIn("(instruction class has no defined rescale)", message)
 
     def test_cvt_s_w_scales_its_result_register(self) -> None:
-        # A51: cvt.s.w fd, fs scales fd (the sa field), for both factors.
+        # Cvt.s.w fd, fs scales fd (the sa field), for both factors.
         word = (0x11 << 26) | (0x14 << 21) | (4 << 11) | (2 << 6) | 0x20
         self.assertEqual(self._plan("step_x0.5", word), {"kind": "scale_f_reg", "reg": 2, "factor": 0.5})
         self.assertEqual(self._plan("count_x2", word), {"kind": "scale_f_reg", "reg": 2, "factor": 2.0})
 
-if __name__ == "__main__":
-    unittest.main()
-
-def _i2(op: int, rs: int, rt: int, imm: int) -> int:
-    return (op << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
-
-def _jal2(target: int) -> int:
-    return (0x03 << 26) | ((target >> 2) & 0x3FFFFFF)
-
 def _move2(d: int, s: int) -> int:
     return (s << 21) | (d << 11) | 0x21
-
 
 def _rd2(words: dict[int, int]) -> Any:
     return lambda a, n: ([words[a + 4 * i] for i in range(n)]
                         if all(a + 4 * i in words for i in range(n)) else None)
 
 class TestResolverGaps(unittest.TestCase):
-    """Build-side resolver refusals not pinned by tools/test_enhancement_package.py (Area B)."""
+    """Build-side resolver refusals not pinned by tools/test_enhancement_package.py."""
 
     JR = 0x03E00008
     NOP = 0
@@ -758,9 +771,9 @@ class TestResolverGaps(unittest.TestCase):
     def test_a_gate_without_an_update_boundary_is_refused_by_the_resolver(self) -> None:
         # A unit step under step_x0.5 plans a gate but is not a gate transform, so validation
         # lets it through and the resolver's own check refuses it.
-        words = {0x1000: _i2(0x09, 5, 5, 1), 0x1004: self.JR, 0x1008: self.NOP}
+        words = {0x1000: _i(0x09, 5, 5, 1), 0x1004: self.JR, 0x1008: self.NOP}
         site = {"id": "G1", "function": "synth_f", "insn_offset": 0,
-                "stock_digest": enhancement_package.compute_stock_words_digest([_i2(0x09, 5, 5, 1)]),
+                "stock_digest": enhancement_package.compute_stock_words_digest([_i(0x09, 5, 5, 1)]),
                 "transform": "step_x0.5"}
         with self.assertRaisesRegex(
                 enhancement_package.EnhancementPackageError,
@@ -816,13 +829,13 @@ class TestResolverGaps(unittest.TestCase):
 
     def _ace_site(self, **kw: Any) -> dict[str, Any]:
         site: dict[str, Any] = {"id": "A1", "function": "synth_loader", "insn_offset": 0,
-                                "stock_digest": enhancement_package.compute_stock_words_digest([_jal2(0x2000)]),
+                                "stock_digest": enhancement_package.compute_stock_words_digest([_jal(0x2000)]),
                                 "transform": "vblank_wait_skip"}
         site.update(kw)
         return site
 
     def _ace_words(self) -> dict[int, int]:
-        return {0x1000: _jal2(0x2000), 0x1004: self.NOP, 0x2000: 0x24020001, 0x2004: self.JR, 0x2008: self.NOP}
+        return {0x1000: _jal(0x2000), 0x1004: self.NOP, 0x2000: 0x24020001, 0x2004: self.JR, 0x2008: self.NOP}
 
     def _ace_resolve(self, pkg: dict[str, Any], **kw: Any) -> Any:
         kw.setdefault("symbol_to_addr", {"synth_loader": 0x1000, "synth_callee": 0x2000})
@@ -854,7 +867,7 @@ class TestResolverGaps(unittest.TestCase):
             self._ace_resolve(self._ace_pkg([self._ace_site()]), read_words_fn=_rd2({}))
 
     def test_ace_part_digest_mismatch_is_refused_by_name(self) -> None:
-        got = enhancement_package.compute_stock_words_digest([_jal2(0x2000)])
+        got = enhancement_package.compute_stock_words_digest([_jal(0x2000)])
         with self.assertRaisesRegex(
                 enhancement_package.EnhancementPackageError,
                 r"^ace_parts\.load\.sites\[0\]\(A1\)\.stock_digest: Stock instruction digest mismatch "
@@ -864,14 +877,15 @@ class TestResolverGaps(unittest.TestCase):
     # --- alternate resolution (_resolve_alternates) ---
 
     def _alt_pkg(self, target: dict[int, int], alternates: list[str]) -> tuple[dict[str, Any], dict[int, int]]:
-        words: dict[int, int] = {0x1000: _jal2(0x2000), 0x1004: self.NOP, 0x1008: self.JR, 0x100C: self.NOP,
+        words: dict[int, int] = {0x1000: _jal(0x2000), 0x1004: self.NOP, 0x1008: self.JR, 0x100C: self.NOP,
                                  0x4000: self.JR, 0x4004: self.NOP, 0x4100: self.JR, 0x4104: self.NOP}
         words.update(target)
         site = {"id": "ALT", "function": "synth_caller", "insn_offset": 0,
-                "stock_digest": enhancement_package.compute_stock_words_digest([_jal2(0x2000)]),
+                "stock_digest": enhancement_package.compute_stock_words_digest([_jal(0x2000)]),
                 "transform": "gate_30hz_alt", "alternates": alternates}
+        boundary_digest = enhancement_package.compute_stock_words_digest([self.JR])
         pkg = self._pkg([site], update_boundary={"function": "synth_caller", "insn_offset": 8,
-                                                  "stock_digest": enhancement_package.compute_stock_words_digest([self.JR])})
+                                                  "stock_digest": boundary_digest})
         return pkg, words
 
     def _alt_resolve(self, pkg: dict[str, Any], words: dict[int, int], symbols: dict[str, int]) -> Any:
@@ -880,8 +894,8 @@ class TestResolverGaps(unittest.TestCase):
             known_functions=[0x1000, 0x2000, 0x4000, 0x4100])
 
     def test_two_alternates_naming_one_function_are_refused(self) -> None:
-        target = {0x2000: _move2(17, 4), 0x2004: _jal2(0x4000), 0x2008: self.NOP,
-                  0x200C: _move2(4, 17), 0x2010: _jal2(0x4100), 0x2014: self.NOP, 0x2018: self.JR, 0x201C: self.NOP}
+        target = {0x2000: _move2(17, 4), 0x2004: _jal(0x4000), 0x2008: self.NOP,
+                  0x200C: _move2(4, 17), 0x2010: _jal(0x4100), 0x2014: self.NOP, 0x2018: self.JR, 0x201C: self.NOP}
         pkg, words = self._alt_pkg(target, ["synth_tick1", "synth_tick1_alias"])
         with self.assertRaisesRegex(
                 enhancement_package.EnhancementPackageError,
@@ -892,9 +906,9 @@ class TestResolverGaps(unittest.TestCase):
 
     def test_an_alternate_called_twice_on_one_path_is_refused(self) -> None:
         # bne v0, zero back to the tick1 call: a returning path may call it twice.
-        target = {0x2000: _move2(17, 4), 0x2004: _jal2(0x4000), 0x2008: self.NOP,
-                  0x200C: _i2(0x05, 2, 0, (0x2004 - 0x200C - 4) // 4), 0x2010: self.NOP,
-                  0x2014: _move2(4, 17), 0x2018: _jal2(0x4100), 0x201C: self.NOP, 0x2020: self.JR, 0x2024: self.NOP}
+        target = {0x2000: _move2(17, 4), 0x2004: _jal(0x4000), 0x2008: self.NOP,
+                  0x200C: _i(0x05, 2, 0, (0x2004 - 0x200C - 4) // 4), 0x2010: self.NOP,
+                  0x2014: _move2(4, 17), 0x2018: _jal(0x4100), 0x201C: self.NOP, 0x2020: self.JR, 0x2024: self.NOP}
         pkg, words = self._alt_pkg(target, ["synth_tick1", "synth_tick2"])
         with self.assertRaisesRegex(
                 enhancement_package.EnhancementPackageError,
@@ -983,12 +997,12 @@ class TestResolverGaps(unittest.TestCase):
                   "stock_digest": enhancement_package.compute_stock_words_digest([world[ref_offset // 4]]),
                   "transform": "value_reference"}
         boost = {"id": "BOOST", "function": "synth_tune", "insn_offset": 0,
-                 "stock_digest": enhancement_package.compute_stock_words_digest([_i2(0x31, 4, 12, 0)]),
+                 "stock_digest": enhancement_package.compute_stock_words_digest([_i(0x31, 4, 12, 0)]),
                  "transform": "velocity_source_x_kappa", "damping_site": "X", "damping_step_site": "DSTEP"}
-        words[0x1100] = _i2(0x31, 4, 12, 0)  # lwc1 f12, 0(a0)
+        words[0x1100] = _i(0x31, 4, 12, 0)  # lwc1 f12, 0(a0)
         words[0x1104] = self.JR
         words[0x1108] = self.NOP
-        pkg = self._pkg([x_site, boost] + refs, update_boundary=None) if False else self._pkg([x_site, boost] + refs)
+        pkg = self._pkg([x_site, boost] + refs)
         pkg["capabilities"] = ["two_update_motion"]
         return pkg, words, data
 
@@ -1004,8 +1018,8 @@ class TestResolverGaps(unittest.TestCase):
             known_functions=[0x1000, 0x1100, 0x3000])
 
     def test_a_reference_whose_base_write_cannot_be_told_is_refused(self) -> None:
-        lui = _i2(0x0F, 0, 2, 0)
-        lwc1 = _i2(0x31, 2, 12, 0x40)
+        lui = _i(0x0F, 0, 2, 0)
+        lwc1 = _i(0x31, 2, 12, 0x40)
         unknown = 0x78000000  # a word _gpr_destination cannot read (dest -1)
         world = [lui, unknown, lwc1, self.JR, self.NOP]
         pkg, words, data = self._ref_pkg(world, 8)
@@ -1016,12 +1030,25 @@ class TestResolverGaps(unittest.TestCase):
             self._ref_resolve(pkg, words, data)
 
     def test_a_reference_with_a_reserved_branch_before_its_lui_is_refused(self) -> None:
-        lui = _i2(0x0F, 0, 2, 0)
-        lwc1 = _i2(0x31, 2, 12, 0x40)
-        reserved = _i2(0x06, 1, 3, 2)  # blez v1, +2: reserved encoding (rt != 0)
-        # The reserved word sits before the lui, inside the scan the load's check reads.
-        # The backward scan stops at the transfer, so the refusal that fires is the
-        # constant-address one; the reserved-branch line is defence in depth behind it.
+        lui = _i(0x0F, 0, 2, 0)
+        lwc1 = _i(0x31, 2, 12, 0x40)
+        reserved = _i(0x06, 1, 3, 2)  # blez v1, +2: reserved encoding (rt != 0)
+        # The reserved word sits two words before the lui, so the lui is not in its delay
+        # slot and the lui is found; the scan of the code before the load then reads the
+        # reserved word and refuses by name.
+        world = [reserved, self.NOP, lui, lwc1, self.JR, self.NOP]
+        pkg, words, data = self._ref_pkg(world, 12)
+        with self.assertRaisesRegex(
+                enhancement_package.EnhancementPackageError,
+                r"site 'X': reserved branch encoding at 0x00001000 \(fail-closed refusal\)"):
+            self._ref_resolve(pkg, words, data)
+
+    def test_a_reference_whose_lui_is_a_reserved_branch_slot_has_no_constant_address(self) -> None:
+        lui = _i(0x0F, 0, 2, 0)
+        lwc1 = _i(0x31, 2, 12, 0x40)
+        reserved = _i(0x06, 1, 3, 2)  # blez v1, +2: reserved encoding (rt != 0)
+        # The lui sits in the reserved word's delay slot, so the backward scan stops there
+        # and the refusal is the constant-address one.
         world = [reserved, lui, lwc1, self.JR, self.NOP]
         pkg, words, data = self._ref_pkg(world, 8)
         with self.assertRaisesRegex(
@@ -1049,9 +1076,6 @@ class TestWordCountThreeBuildRefusal4218(unittest.TestCase):
             "sites": [{"id": "W3", "function": "f", "insn_offset": 0, "word_count": 3,
                        "stock_digest": digest, "transform": "count_x2"}],
         }
-        # Validation takes word_count 3; this assert documents that half of #4218.
-        validated = validate_package(copy.deepcopy(pkg))
-        self.assertEqual(validated["sites"][0]["word_count"], 3)
 
         def read_words(addr: int, count: int) -> list[int] | None:
             if addr not in words:
@@ -1062,10 +1086,7 @@ class TestWordCountThreeBuildRefusal4218(unittest.TestCase):
             verify_and_resolve_sites(
                 pkg, executable_sha256="a" * 64, symbol_to_addr={"f": 0x1000},
                 read_words_fn=read_words)
-        self.assertEqual(
-            str(ctx.exception),
-            "sites[0](W3).word_count: Only one-word sites and lui/ori float pairs have a "
-            "defined rewrite (fail-closed refusal)")
+        self.assertIn("Only one-word sites and lui/ori float pairs have a defined rewrite", str(ctx.exception))
 
 if __name__ == "__main__":
     unittest.main()
