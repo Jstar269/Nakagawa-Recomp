@@ -1397,8 +1397,9 @@ static void check_bounds_cases(const char *base) {
           "large PARAM.SFO fixture");
     setenv("SR_MEMSTICK", root, 1);
     uint32_t sfo_n = 0;
-    uint8_t *sfo = sfo_read(slot, &sfo_n);
-    CHECK(sfo == NULL, "a PARAM.SFO larger than 4 GiB must be refused, not read as %u bytes",
+    uint8_t *sfo = NULL;
+    CHECK(sfo_read(slot, &sfo, &sfo_n) == 1 && sfo == NULL,
+          "a PARAM.SFO larger than 4 GiB must be refused, not read as %u bytes",
           (unsigned)sfo_n);
     free(sfo);
 #else
@@ -1879,7 +1880,7 @@ class TestSavedataSecurityShape(unittest.TestCase):
                      ("static int sd_content", "/* Create `name` exclusively"),
                      ("static int host_read_file", "/* One regular file's size"),
                      ("static int host_file_stat", "/* A whole regular file read"),
-                     ("static int host_read_exact", "static int cmp_names"))
+                     ("static int host_read_whole", "static int cmp_names"))
 
     def test_posix_storage_uses_the_contained_descriptor_open(self):
         text = SAVEDATA_C.read_text(encoding="utf-8")
