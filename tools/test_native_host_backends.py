@@ -197,7 +197,8 @@ def _named_not_run(returncode: int, stdout: str) -> str | None:
     """
     if returncode != 77:
         return None
-    named = [line.strip() for line in stdout.splitlines() if line.startswith("SKIP ")]
+    named = [line.strip() for line in stdout.splitlines()
+             if line.startswith("SKIP ") and line[len("SKIP "):].strip()]
     return " ".join(named[:2]) if named else None
 
 
@@ -286,6 +287,15 @@ class HarnessExitContractTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self._finish(77, "the harness stopped without naming a leg\n")
 
+    def test_a_skip_line_with_no_reason_names_nothing(self) -> None:
+        # A SKIP line must name its leg or reason: the prefix alone, however many spaces
+        # follow it, is a bare 77.
+        for text in ("SKIP \n", "SKIP    \n", "SKIP \t\n", "before\nSKIP  \nafter\n"):
+            with self.subTest(text=text):
+                self.assertIsNone(_named_not_run(77, text))
+                with self.assertRaises(AssertionError):
+                    self._finish(77, text)
+
     def test_a_zero_run_without_the_marker_fails(self) -> None:
         with self.assertRaises(AssertionError):
             self._finish(0, "[LAUNCH_TEST] every subtest ran\n", self._MARKER)
@@ -326,6 +336,26 @@ class HarnessExitContractTests(unittest.TestCase):
             with self.assertRaises(unittest.SkipTest) as caught:
                 _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp))
         self.assertIn("SKIP ms-limit-over", str(caught.exception))
+
+    def test_a_failed_extra_run_fails_even_after_a_named_skip(self) -> None:
+        # The first run names a leg it could not run and exits 77; the extra mode of the
+        # same binary then exits 17. The skip must not stand for that failure.
+        script = ("import sys\n"
+                  "if '--extra' in sys.argv:\n"
+                  "    raise SystemExit(17)\n"
+                  "print('SKIP ms-limit-over: the test folder is already 200 characters')\n"
+                  "raise SystemExit(77)\n")
+        command = [sys.executable, "-c", script]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            try:
+                _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp),
+                             (("--extra",),))
+            except unittest.SkipTest:
+                self.fail("a failed extra run was reported as a skip")
+            except AssertionError as error:
+                self.assertIn("17", str(error))
+            else:
+                self.fail("a failed extra run did not fail the gate")
 
     def test_every_native_harness_is_spawned_through_the_contract(self) -> None:
         # _build_and_run is what every native test below runs its harness through. One that
