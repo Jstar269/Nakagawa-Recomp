@@ -147,7 +147,7 @@ readelf -h place_game_here/EBOOT.elf | grep "Entry point"
 2. Check the ImageBase and the entry function address
 
 **From PPSSPP source:**
-Some games have their base/entry in `Core/Load/PSPELF.cpp` or game-specific config files.
+PPSSPP 2.0 reads the ELF entry and relocates the image in `Core/ELF/ElfReader.cpp` (`Core/Load/PSPELF.cpp` no longer exists). A search of its `Core/Compatibility.cpp` and `assets/compat.ini` found no base or entry overrides.
 
 ## Step 4: Check for extra PRXs
 

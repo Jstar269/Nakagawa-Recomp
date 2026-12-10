@@ -95,7 +95,8 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
 
 Other people's projects already build on Nakagawa: [Built with Nakagawa](#built-with-nakagawa) lists three.
 
-Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by default, with no telemetry
+Like PPSSPP, Nakagawa is free software: Nakagawa is GPL-3.0-or-later, while PPSSPP's README says GPL 2.0 (and later) and its
+files carry their own notices. It works offline by default, with no telemetry
 ([network use](docs/SETUP.md#network-use)).
 
 **When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save

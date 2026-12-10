@@ -337,7 +337,7 @@ replacement by an LLE path that makes the component unnecessary ·
   handlers as separate records. Validate decoding with the synthetic tone fixture; claim
   hardware-equivalent sceMp3 timing only after a PSP result.
 - **G19 texture replacement → evidence, not rewrite.** The hash and lookup must match PPSSPP's bit
-  for bit, because pack file names depend on them, so the derived code stays labelled `derived-translated`
+  for bit (as of PPSSPP 2.0 the hashes and names are unchanged, but its pack parsing changed: #4137), because pack file names depend on them, so the derived code stays labelled `derived-translated`
   with its upstream notice. Validate with the selftest's PPSSPP hash vectors and synthetic packs.
 - **G20 FSR 3 host and passes → evidence, not rewrite.** The C host is a translation of AMD's MIT
   C++, kept labelled `derived-translated` with AMD's notice; the passes themselves stay byte-identical

@@ -465,8 +465,8 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
-real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
+**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files. PPSSPP reads unencrypted saves, but no
+save-exchange check has been run for each title, and they are not in the form a real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
 card, keep a backup of your PSP's saves on your PC.
 
 ## Wine and Proton
@@ -1082,7 +1082,7 @@ with no options it opens the launcher window and your usual library.
 
 ### System fonts
 
-Firmware follows PPSSPP's model when PPSSPP has none installed (as of PPSSPP 2.0, PPSSPP can also run a firmware its user installs, and then runs sceFont, sceMpeg and some other libraries as the firmware's own code). The operating system is HLE, the modules a game ships on its disc may run as LLE, and Nakagawa ships no firmware and is built to refuse it. A library module on the game's disc is the game's, even when system software has one of the same name and tag; the player takes it only from the disc image ([Encrypted executables](#encrypted-executables)). It ships open replacement fonts. Authentic in-game typography needs the PSP's own system fonts in Sony's PlayStation Glyph Format (`.pgf`): you may copy those plain files from your own console's `flash0:/font/` into a local folder that Nakagawa reads. They stay on your PC. The project never bundles, commits, packages or uploads them, and the font import reads them as plain files, decrypting nothing.
+Firmware follows PPSSPP's model. The operating system is HLE, the modules a game ships on its disc may run as LLE, and Nakagawa ships no firmware and is built to refuse it. A library module on the game's disc is the game's, even when system software has one of the same name and tag; the player takes it only from the disc image ([Encrypted executables](#encrypted-executables)). It ships open replacement fonts. Authentic in-game typography needs the PSP's own system fonts in Sony's PlayStation Glyph Format (`.pgf`): you may copy those plain files from your own console's `flash0:/font/` into a local folder that Nakagawa reads. They stay on your PC. The project never bundles, commits, packages or uploads them, and the font import reads them as plain files, decrypting nothing.
 
 > [!NOTE]
 > Do not confuse system fonts with `libfont.prx`. `libfont.prx` (located under `place_game_here/EXTRACTED/decrypted/libfont.prx` or `<user data>/titles/<DISC_ID>/decrypted/libfont.prx`) is a game-supplied guest middleware PRX executable module implementing the `sceFont` API; it does not contain the actual font glyph outlines. Typography requires the separate `.pgf` font files.
@@ -1537,8 +1537,9 @@ condition was then tested on the earlier state, one frame's difference.
 
 PPSSPP applies a cheat file on a timer instead, every 77 ms of emulated time unless you change its
 refresh interval, about 13 times a second. A code that sets a value behaves the same at either
-rate. A code that changes a value every time it runs (the `0x3` add and subtract forms, a `0x7`
-XOR) changes it about 4.6 times as often here as in PPSSPP at that default, so a cheat tuned to
+rate, though its timing against the game can differ. A code that changes a value every time it runs (the
+`0x3` add and subtract forms, a `0x7` XOR) changes it about 4.6 times as often here as in PPSSPP at that
+default (PPSSPP 2.0 keeps 77 ms), when the two otherwise run the same schedule, so a cheat tuned to
 PPSSPP's timer counts faster here. There is no setting for the rate.
 
 A cheat applies whole on a VBLANK or not at all: when a pointer it follows leads outside user
