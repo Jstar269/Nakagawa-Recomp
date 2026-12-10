@@ -393,9 +393,10 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
 
     def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
-        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK
-        carries their licence texts from the same pinned checkout it builds them from, beside the
-        project UI fonts and their own OFL texts."""
+        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), and plutosvg and
+        plutovg (MIT, SDLTTF_PLUTOSVG is on by default with the vendored libraries); the APK carries
+        their licence texts from the same pinned checkout it builds them from, beside the project UI
+        fonts and their own OFL texts."""
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
         self.assertIsNotNone(stage)
@@ -407,10 +408,16 @@ class AndroidAppContractTests(unittest.TestCase):
         for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
                              ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
                              ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
-                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING")):
+                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING"),
+                             ("SDL_ttf/external/plutosvg/LICENSE", "plutosvg-LICENSE"),
+                             ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE")):
             self.assertIn(f'from(File(depsDir, "{source}"))', body)
             self.assertIn(f'rename {{ "{name}" }}', body)
-        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 4)
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 6)
+        # Every submodule deps.cmake pins is one the APK names the licence of.
+        deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+        for path in re.findall(r'"(external/[a-z]+)=[0-9a-f]{40}"', deps):
+            self.assertIn(f'from(File(depsDir, "SDL_ttf/{path}/', body, path)
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -2505,6 +2512,12 @@ elif command == "checkout":
 elif command == "submodule":
     if os.environ.get("NK_TEST_SUBMODULE_FAIL"):
         sys.exit(1)
+    # Each <path>=<commit> the superproject records, checked out as its own .git/HEAD.
+    for entry in filter(None, os.environ.get("NK_TEST_SUBMODULE_HEADS", "").split(";")):
+        path, commit = entry.split("=")
+        os.makedirs(os.path.join(folder, path, ".git"), exist_ok=True)
+        with open(os.path.join(folder, path, ".git", "HEAD"), "w", encoding="utf-8") as out:
+            out.write(commit)
 elif command == "rev-parse":
     try:
         with open(os.path.join(folder, ".git", "HEAD"), encoding="utf-8") as src:
@@ -2655,18 +2668,163 @@ class AndroidPinnedDependencyTests(unittest.TestCase):
         self.log = self.work / "git.log"
         self.deps = self.work / "deps"
 
-    def _configure(self, *, submodules_fail: bool) -> tuple[int, list[str]]:
+    def _pins(self) -> tuple[str, str, dict[str, str]]:
+        deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+        sdl = re.search(r"set\(NK_SDL3_COMMIT ([0-9a-f]{40})\)", deps)
+        ttf = re.search(r"set\(NK_SDL3_TTF_COMMIT ([0-9a-f]{40})\)", deps)
+        assert sdl is not None and ttf is not None
+        submodules = dict(re.findall(r'"(external/[a-z]+)=([0-9a-f]{40})"', deps))
+        self.assertEqual(sorted(submodules), ["external/freetype", "external/harfbuzz", "external/plutosvg",
+                                              "external/plutovg"])
+        return sdl.group(1), ttf.group(1), submodules
+
+    def _run(self, *, fetch: bool | None = None, submodules_fail: bool = False,
+             submodule_heads: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         self.log.write_text("", encoding="utf-8")
         env = dict(os.environ, NK_TEST_GIT_LOG=str(self.log))
         env.pop("NK_TEST_SUBMODULE_FAIL", None)
         if submodules_fail:
             env["NK_TEST_SUBMODULE_FAIL"] = "1"
-        ran = subprocess.run([cast_str(self.cmake), f"-DNK_ANDROID_DEPS_DIR={self.deps.as_posix()}",
-                              f"-DGIT_EXECUTABLE={self.git.as_posix()}", "-P",
-                              str(ANDROID / "app" / "deps.cmake")],
-                             env=env, capture_output=True, text=True, timeout=300, check=False)
+        heads = self._pins()[2] if submodule_heads is None else submodule_heads
+        env["NK_TEST_SUBMODULE_HEADS"] = ";".join(f"{path}={commit}" for path, commit in heads.items())
+        command = [cast_str(self.cmake), f"-DNK_ANDROID_DEPS_DIR={self.deps.as_posix()}",
+                   f"-DGIT_EXECUTABLE={self.git.as_posix()}"]
+        if fetch is not None:
+            command.append(f"-DNK_ANDROID_DEPS_FETCH={'ON' if fetch else 'OFF'}")
+        return subprocess.run(command + ["-P", str(ANDROID / "app" / "deps.cmake")],
+                              env=env, capture_output=True, text=True, timeout=300, check=False)
+
+    def _git_commands(self) -> list[str]:
+        """Each git command the run gave, without its -c options and its -C folder."""
+        commands = []
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            words = line.split()
+            while words[:1] in (["-c"], ["-C"]):
+                words = words[2:]
+            commands.append(words[0] if words else "")
+        return commands
+
+    def _configure(self, *, submodules_fail: bool) -> tuple[int, list[str]]:
+        ran = self._run(submodules_fail=submodules_fail)
         fetches = [line for line in self.log.read_text(encoding="utf-8").splitlines() if " fetch " in line]
         return ran.returncode, fetches
+
+    @staticmethod
+    def _checkout(folder: Path, commit: str) -> None:
+        """A checkout as the fake git reads one: <folder>/.git/HEAD, and a source file beside it."""
+        (folder / ".git").mkdir(parents=True, exist_ok=True)
+        (folder / ".git" / "HEAD").write_text(commit, encoding="utf-8")
+        (folder / "CMakeLists.txt").write_text("# declared source\n", encoding="utf-8")
+
+    def _declare(self) -> None:
+        sdl, ttf, submodules = self._pins()
+        self._checkout(self.deps / "SDL", sdl)
+        self._checkout(self.deps / "SDL_ttf", ttf)
+        for path, commit in submodules.items():
+            self._checkout(self.deps / "SDL_ttf" / path, commit)
+
+    def _tree(self) -> dict[str, str]:
+        return {path.relative_to(self.deps).as_posix(): path.read_text(encoding="utf-8")
+                for path in sorted(self.deps.rglob("*")) if path.is_file()}
+
+    def test_declared_sources_are_used_offline_and_left_as_they_are(self) -> None:
+        """nk.depsFetch=false (#4005): a builder's own checkouts at the pins, with no stamp of a
+        fetch beside them, are used as they are: git only reads (rev-parse), and nothing in the
+        folder is written, not even the fetch's lock or stamp."""
+        self._declare()
+        before = self._tree()
+        ran = self._run(fetch=False)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        commands = self._git_commands()
+        self.assertTrue(commands)
+        self.assertEqual(set(commands) - {"--version"}, {"rev-parse"}, commands)
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(sorted(p.name for p in self.deps.iterdir()), ["SDL", "SDL_ttf"])
+
+    def test_a_declared_source_off_its_pin_stops_the_build_and_is_kept(self) -> None:
+        """Each problem is named, nothing is fetched, and the builder's folders keep every file
+        (a folder put aside is moved out of the dependency folder, never deleted)."""
+        sdl, _, submodules = self._pins()
+        other = "0" * 40
+        aside = self.work / "aside"
+        aside.mkdir()
+
+        def missing_sdl(deps: Path) -> None:
+            (deps / "SDL").rename(aside / f"{deps.name}-SDL")
+
+        def sdl_not_a_checkout(deps: Path) -> None:
+            (deps / "SDL" / ".git").rename(aside / f"{deps.name}-SDL.git")
+
+        def sdl_elsewhere(deps: Path) -> None:
+            (deps / "SDL" / ".git" / "HEAD").write_text(other, encoding="utf-8")
+
+        def submodule_not_checked_out(deps: Path) -> None:
+            (deps / "SDL_ttf" / "external" / "harfbuzz" / ".git").rename(aside / f"{deps.name}-harfbuzz.git")
+
+        def submodule_elsewhere(deps: Path) -> None:
+            (deps / "SDL_ttf" / "external" / "plutovg" / ".git" / "HEAD").write_text(other, encoding="utf-8")
+
+        cases = [
+            (missing_sdl, "/SDL is not a Git checkout"),
+            (sdl_not_a_checkout, "/SDL is not a Git checkout"),
+            (sdl_elsewhere, f"/SDL is at {other}, not the pinned {sdl}"),
+            (submodule_not_checked_out, "/SDL_ttf/external/harfbuzz is not checked out"),
+            (submodule_elsewhere, f"/SDL_ttf/external/plutovg is at {other}, not the pinned "
+                                  f"{submodules['external/plutovg']}"),
+        ]
+        for number, (spoil, expected) in enumerate(cases):
+            with self.subTest(expected=expected):
+                self.deps = self.work / f"deps-{number}"
+                self._declare()
+                spoil(self.deps)
+                before = self._tree()
+                ran = self._run(fetch=False)
+                message = " ".join((ran.stdout + ran.stderr).split())
+                self.assertNotEqual(ran.returncode, 0)
+                self.assertIn(expected, message)
+                self.assertIn("NK_ANDROID_DEPS_FETCH is OFF", message)
+                self.assertEqual(set(self._git_commands()) - {"--version", "rev-parse"}, set())
+                self.assertEqual(self._tree(), before)
+
+    def test_a_fetch_checks_the_submodules_sdl_ttf_records_against_the_pins(self) -> None:
+        """A fetched SDL_ttf whose submodules are not at the commits deps.cmake lists (the list
+        drifted from the pinned SDL_ttf) stops before the stamp, so it is never reused."""
+        submodules = dict(self._pins()[2])
+        submodules["external/harfbuzz"] = "1" * 40
+        ran = self._run(fetch=True, submodule_heads=submodules)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("external/harfbuzz is at " + "1" * 40, " ".join((ran.stdout + ran.stderr).split()))
+        self.assertTrue((self.deps / "SDL.ok").is_file())
+        self.assertFalse((self.deps / "SDL_ttf.ok").exists())
+        ran = self._run()
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertTrue((self.deps / "SDL_ttf.ok").is_file())
+
+    def test_gradle_passes_the_fetch_choice_to_both_cmake_runs(self) -> None:
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('val depsFetchFlag: String = "-DNK_ANDROID_DEPS_FETCH=${if (depsFetch) "ON" else "OFF"}"', gradle)
+        self.assertIn('commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", depsFetchFlag, "-P"', gradle)
+        self.assertRegex(gradle, r'"-DNK_ANDROID_DEPS_DIR=\$depsDir",\n\s*depsFetchFlag,')
+        choice = re.search(r'(?s)val depsFetch: Boolean = when \(val value = \(findProperty\("nk\.depsFetch"\) '
+                           r'as String\?\) \?: "true"\) \{(.*?)\n\}', gradle)
+        self.assertIsNotNone(choice)
+        assert choice is not None
+        self.assertEqual(re.findall(r'"(\w+)" -> (\w+)', choice.group(1)), [("true", "true"), ("false", "false")])
+        self.assertIn("else -> throw IllegalArgumentException(", choice.group(1))
+
+    def test_the_guide_lists_each_pinned_revision_and_its_licence(self) -> None:
+        sdl, ttf, submodules = self._pins()
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        section = guide.split("### Dependency sources", 1)
+        self.assertEqual(len(section), 2, "docs/ANDROID_DEVELOPMENT.md has no Dependency sources section")
+        text = section[1].split("\n### ", 1)[0]
+        for commit in (sdl, ttf, *submodules.values()):
+            self.assertIn(f"`{commit}`", text)
+        for path in submodules:
+            self.assertIn(f"`SDL_ttf/{path}`", text)
+        for licence in ("zlib", "FreeType License", "MIT"):
+            self.assertIn(licence, text)
+        self.assertIn("-Pnk.depsFetch=false", text)
 
     def test_a_checkout_left_by_a_failed_submodule_fetch_is_fetched_again(self) -> None:
         status, _ = self._configure(submodules_fail=True)
