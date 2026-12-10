@@ -6937,6 +6937,76 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     remove_folder_link(folder_link);
 }
 
+/* `length` characters of a folder path under `base`, in components of at most 50 characters,
+   so no single component passes a host's name limit. */
+static void path_padded_to(const char *base, size_t length, char *out, size_t cap) {
+    const char sep = nk_platform_path_separator();
+    size_t used = strlen(base);
+    assert(cap > length + 1u && length > used + 1u);
+    memcpy(out, base, used);
+    while (length - used > 61u) {
+        out[used++] = sep;
+        memset(out + used, 'p', 50u);
+        used += 50u;
+    }
+    out[used++] = sep;
+    memset(out + used, 'q', length - used);
+    out[length] = '\0';
+}
+
+/* #3859: the fixture gate below asks nk_platform_path_exceeds_limit whether the deepest
+   scratch path it predicts can be made. Pin that answer to the host itself: the longest
+   folder path the predicate accepts is one the host really makes, and the first one it
+   refuses is one the host really refuses. A predicate with an off-by-one boundary, or one
+   that always answers the same way, fails here, so the gate can neither skip a leg that
+   fits nor run a leg this host cannot.
+
+   The boundary is measured, not spelled: its length is MAX_PATH on Windows without the
+   long-path opt-in, PATH_MAX on POSIX, and absent where the host accepts long paths. */
+static void test_fixture_path_limit_is_real(const char *base) {
+    char path[8200 + 16];
+    size_t low = strlen(base) + 2u, high = 8200u;
+    path_padded_to(base, low, path, sizeof(path));
+    if (nk_platform_path_exceeds_limit(path, true)) {
+        /* The scratch root is already at the limit: the gate below names the SKIP for the
+           whole suite, so there is nothing to measure here. */
+        printf("[LAUNCH_TEST] SKIP the path-limit boundary: the scratch root %s is already at "
+               "this host's limit (#3859)\n", base);
+        return;
+    }
+    path_padded_to(base, high, path, sizeof(path));
+    if (!nk_platform_path_exceeds_limit(path, true)) {
+        /* No limit applies here (a Windows long-path opt-in): the host can really make one. */
+        assert(nk_platform_mkdir_p(path));
+        assert(native_test_remove_tree(path));
+        printf("[LAUNCH_TEST] READY the path-limit check: this host accepts a %lu-character "
+               "folder path, and makes it (#3859)\n", (unsigned long)high);
+        return;
+    }
+    while (low + 1u < high) {
+        const size_t mid = low + (high - low) / 2u;
+        path_padded_to(base, mid, path, sizeof(path));
+        if (nk_platform_path_exceeds_limit(path, true)) high = mid;
+        else low = mid;
+    }
+    path_padded_to(base, low, path, sizeof(path));
+    if (nk_platform_path_exceeds_limit(path, true) || !nk_platform_mkdir_p(path)) {
+        fprintf(stderr, "the path limit at %lu characters: the predicate or the host refused "
+                "the last path it accepts\n", (unsigned long)low);
+        assert(0);
+    }
+    assert(native_test_remove_tree(path));
+    path_padded_to(base, high, path, sizeof(path));
+    if (!nk_platform_path_exceeds_limit(path, true) || nk_platform_mkdir_p(path)) {
+        fprintf(stderr, "the path limit at %lu characters: the predicate or the host accepted "
+                "the first path it refuses\n", (unsigned long)high);
+        assert(0);
+    }
+    printf("[LAUNCH_TEST] READY the path-limit check: %lu characters is the longest folder "
+           "path this host makes, and %lu the first it refuses (#3859)\n",
+           (unsigned long)low, (unsigned long)high);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -6962,34 +7032,46 @@ int main(int argc, char **argv) {
     char sep = nk_platform_path_separator();
     char base[600];
     snprintf(base, sizeof(base), "%s%claunch_resolution_tests", cache_dir, sep);
+    assert(nk_platform_mkdir_p(base));
+    test_fixture_path_limit_is_real(base);
     /* Fixture path gate (#3859): the legs below build scratch trees under `base` and drive the
-       production move and Bring In code under saves folders there; the deepest documented path
-       they make is a retained copy under the longest saves fixture,
-       "memstick-bring-in-full" (22 characters): saves + "/Kept copies/TEST00003/Bring In/" +
-       64 hex characters + "/PSP/SAVEDATA/A-BOTH/PARAM.SFO" (saves + 126, the #3854 retained
-       file). The whole-save collision journal (70 characters under base) and the planner's
-       fixture file (54 under its root) are shorter. A folder the code makes in place on
-       Windows sits 12 characters above its deepest file, so the gate also predicts the
-       directory form of the deepest path. If either form passes this host's limit, do not
-       assert on a scratch folder: name the SKIP and stop before any fixture. */
+       production move and Bring In code under saves folders there. The deepest path they make
+       is the retained file under the longest saves fixture, "memstick-bring-in-full" (23
+       characters): saves + "/Kept copies/TEST00003/Bring In/" + 64 hex characters +
+       "/PSP/SAVEDATA/A-BOTH/PARAM.SFO" (saves + 126, the #3854 retained file); the folder that
+       holds it is the same path without "/PARAM.SFO". The whole-save collision journal (70
+       characters under base) and the planner's fixture file (54 under its root) are shorter.
+       Windows holds a folder it makes in place to 12 characters less than a file, so the file
+       and its own folder are measured separately; measuring the file path as a folder would
+       skip a suite this host runs. If either form passes this host's limit, do not assert on a
+       scratch folder: name the SKIP and stop before any fixture. */
     {
         static const char k_deepest_suffix[] =
             "/memstick-bring-in-full/Kept copies/TEST00003/Bring In/"
             "0000000000000000000000000000000000000000000000000000000000000000"
             "/PSP/SAVEDATA/A-BOTH/PARAM.SFO";
-        char deepest[NK_MAX_PATH * 2];
+        static const char k_deepest_leaf[] = "/PARAM.SFO";
+        char deepest[NK_MAX_PATH * 2], folder[NK_MAX_PATH * 2] = "";
         int written = snprintf(deepest, sizeof(deepest), "%s%s", base, k_deepest_suffix);
-        bool predicted_file = written > 0 && (size_t)written < sizeof(deepest) &&
-                              strlen(deepest) < NK_MAX_PATH &&
-                              !nk_platform_path_exceeds_limit(deepest, false);
-        bool predicted_dir = predicted_file &&
-                               !nk_platform_path_exceeds_limit(deepest, true);
-        if (!predicted_dir) {
+        const size_t leaf = sizeof(k_deepest_leaf) - 1u;
+        const bool named = written > 0 && (size_t)written < sizeof(deepest) &&
+                           (size_t)written > leaf && (size_t)written < NK_MAX_PATH;
+        if (named) {
+            memcpy(folder, deepest, (size_t)written - leaf);
+            folder[(size_t)written - leaf] = '\0';
+        }
+        const bool predicted_file =
+            named && !nk_platform_path_exceeds_limit(deepest, false);
+        const bool predicted_dir =
+            named && !nk_platform_path_exceeds_limit(folder, true);
+        if (!predicted_file || !predicted_dir) {
             ++s_fixture_path_legs_not_run;
             printf("[LAUNCH_TEST] SKIP launch-resolution fixture legs: the deepest scratch "
-                   "path they need is %lu characters (%s), past this host's file-path limit "
-                   "(#3859). Rerun with a shorter TEMP or TMPDIR to run them\n",
-                   (unsigned long)strlen(deepest), deepest);
+                   "path they need is the file %lu characters (%s) and its folder %lu (%s), "
+                   "and this host's file-path limit refuses one of them (#3859). Rerun with "
+                   "a shorter TEMP or TMPDIR to run them\n",
+                   (unsigned long)strlen(deepest), deepest, (unsigned long)strlen(folder),
+                   folder);
             native_test_assert_real_config_untouched();
             printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
                    "NOT_RUN because their paths pass this host's file-path limit; each is "
@@ -6998,7 +7080,6 @@ int main(int argc, char **argv) {
             return 77;
         }
     }
-    assert(nk_platform_mkdir_p(base));
     test_homebrew_folder_named_as_picked(base);
     test_project_font_root(base, sep);
     test_memstick_layout(base, sep);
