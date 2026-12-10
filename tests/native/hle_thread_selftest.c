@@ -561,21 +561,22 @@ static uint8_t *g_mem_base;
 
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count;
-int g_sr_heap_watch;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
+int g_sr_heap_watch_storage;
 int g_sr_metadata_watch;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
@@ -3779,8 +3780,9 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_nostart_code, &nostart_base),
                "runtime placement: a module without a start routine loads");
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
         rt_capture_begin();
-        uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+        uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, RT_STATUS_ADDR);
         out = rt_capture_end();
         /* The start answers with the module's UID, as the PSP does (PSP-HLE-SELFSTOP-001):
          * Persona 3 Portable starts a start-less library and takes an answer of 0 or less as a
@@ -3791,6 +3793,27 @@ static void test_runtime_placed_modules(void) {
                    sr_hle_test_started_export(RT_EXPORT_NID) == nostart_base + RT_QUERY,
                "runtime placement: a start-less module starts by linking its exports, running nothing, "
                "and the start answers with its UID");
+        /* The start writes status 0 (PSP-HLE-MODULE-NOSTART-001 nostart-start, PSP-3000 6.61).
+         * MUTANT: leave the status word unwritten -- the preset 0xFFFFFFFF stays and this fails. */
+        expect(MEM_R32(RT_STATUS_ADDR) == 0u,
+               "runtime placement: the start of a start-less module writes status 0");
+        /* PSP-HLE-MODULE-NOSTART-001 (PSP-3000 6.61): a second start of a start-less module is
+         * SCE_KERNEL_ERROR_ERROR, and an unload while it is started is NOT_REMOVABLE and leaves
+         * it loaded, its module_stop not run.
+         * MUTANT: answer the second start with ALREADY_STARTED -- the first check fails.
+         * MUTANT: refuse the started unload with ALREADY_LOADED -- the second check fails. */
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, RT_STATUS_ADDR) == 0x80020001u &&
+                   s_rt_start_calls == starts,
+               "runtime placement: a second start of a start-less module is SCE_KERNEL_ERROR_ERROR");
+        /* MUTANT: write status 0 on the refused second start -- the preset changes and this
+         * fails (nostart-start-twice measured no write). */
+        expect(MEM_R32(RT_STATUS_ADDR) == 0xFFFFFFFFu,
+               "runtime placement: a refused second start of a start-less module writes no status");
+        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0x80020138u &&
+                   s_rt_stop_calls == stops &&
+                   sr_module_code_is_bound(&s_rt_nostart_code, NULL),
+               "runtime placement: a started start-less module is not removable and stays loaded");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -4600,6 +4623,68 @@ static void test_enhancement_logic_speed(void) {
     expect(!sr_enhancement_logic_slowed(NULL),
            "logic speed: a second without updates restarts the count instead of adding to it");
     sr_enhancement_register_updates(NULL);
+}
+
+/* A timing package's activation (#3946) is what evidence policy reads. Before it, the bundle has
+ * no enhancements block; sr_timing_package_activate, which the generated startup calls when
+ * SR_EXPERIMENTAL_60HZ=1 turns a timing package on, sets the switch the acceptance checkpoint
+ * (gui.c) refuses on, writes the timing_active boot event tools/boot_gate.py refuses on and stamps
+ * the bundle's runtime.enhancements with the package's id. */
+static int timing_selftest_read(const char *path, char *text, size_t cap) {
+    FILE *file = fopen(path, "rb");
+    size_t got = file ? fread(text, 1u, cap - 1u, file) : 0u;
+    if (file) fclose(file);
+    text[got] = '\0';
+    return got > 0u;
+}
+
+static void test_timing_package_activation(void) {
+    const char *output = HLE_BUILD_ROOT "/timing_package_flight_selftest.json";
+    const char *events_path = HLE_BUILD_ROOT "/timing_package_events_selftest.txt";
+    static char text[16384];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    remove(output);
+    remove(events_path);
+    g_timing_package_on = 0;
+    sr_flight_set_timing_package(NULL);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) && strstr(text, "\"enhancements\"") == NULL,
+           "timing package: before activation the bundle carries no enhancements block");
+    remove(output);
+    sr_flight_test_disable();
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
+    sr_timing_package_activate("synth.timing.60hz");
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
+    expect(timing_selftest_read(events_path, text, sizeof(text)) &&
+               strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,
+           "timing package: activation writes the timing_active boot event");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: the bundle's runtime block names the active package");
+    remove(output);
+    /* Ace with a timing package is the launcher's usual enhanced pair: both names, one block,
+     * with the separator between them that keeps the bundle valid JSON (#3946 review). */
+    sr_flight_set_enhancements("v1;hz=60");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"ace\": \"v1;hz=60\", "
+                            "\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: beside Ace, the bundle names both, separated");
+    sr_flight_set_enhancements(NULL);
+    remove(output);
+    remove(events_path);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    sr_flight_set_timing_package(NULL);
+    g_timing_package_on = 0;
 }
 
 /* Save states (#2146): while a load replays, nothing is proven until the state's checkpoint
@@ -7040,6 +7125,7 @@ static void test_fd_namespace(void) {
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();
+    test_timing_package_activation();
 
     /* Fill every ordinary slot to cover the upper bound and prove std slots can
      * never be reached by allocation, even when the table is exhausted. */
@@ -42585,6 +42671,81 @@ static void test_ge_unset_callback_refuses_out_of_range_ids(void) {
     (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
 }
 
+/* With all 16 callback ids set, sceGeSetCallback answers 0x80000022 (SCE_ERROR_OUT_OF_MEMORY)
+ * and registers nothing (uofw f7b06231 src/kd/ge/ge.c sceGeSetCallback, UNMEASURED; #3605): the
+ * 16 registered callbacks keep their functions, and the next free id goes to the next
+ * registration. */
+uint32_t sr_hle_test_ge_callback_signal_func(uint32_t cbid);
+static void test_ge_set_callback_full_table_refuses(void) {
+    CpuState cpu;
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* The table outlives sr_hle_init (only LoadExec clears it), so start from 16 free ids. */
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = i;
+        (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    }
+    const uint32_t cb_struct = 0x08920000u;
+    uint32_t ids[16];
+    for (uint32_t i = 0; i < 16u; i++) {
+        MEM_W32(cb_struct + 0u, 0x08810000u + i * 0x10u);
+        MEM_W32(cb_struct + 4u, i);
+        MEM_W32(cb_struct + 8u, 0u);
+        MEM_W32(cb_struct + 12u, 0u);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = cb_struct;
+        ids[i] = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+        snprintf(msg, sizeof msg, "registration %u of 16 returns id %u, got 0x%08x", i, i, ids[i]);
+        expect(ids[i] == i, msg);
+    }
+
+    MEM_W32(cb_struct + 0u, 0x088F0000u);
+    MEM_W32(cb_struct + 4u, 0xA5A5A5A5u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing, "full GE callback table: capture the refusal's diagnostic");
+    const uint32_t rc = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    char output[1024] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
+    snprintf(msg, sizeof msg,
+             "a 17th sceGeSetCallback is refused with 0x80000022 (uofw), got 0x%08x", rc);
+    expect(rc == 0x80000022u, msg);
+    /* The refusal is modelled, not PSP-measured, so it is said where the user sees it (#3605). */
+    if (capturing)
+        expect(strstr(output, "HLE: modelled, not PSP-measured: sceGeSetCallback with all 16 "
+                              "callback ids set answers 0x80000022") != NULL,
+               "the full-table refusal names itself as modelled on stderr");
+
+    unsigned kept = 0;
+    for (uint32_t i = 0; i < 16u; i++)
+        kept += sr_hle_test_ge_callback_signal_func(i) == 0x08810000u + i * 0x10u;
+    snprintf(msg, sizeof msg, "the refused registration leaves all 16 callbacks as set, %u kept", kept);
+    expect(kept == 16u, msg);
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 9u;
+    expect(sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK) == 0u, "sceGeUnsetCallback(9) frees id 9");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    expect(sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK) == 9u,
+           "after one unset, the next sceGeSetCallback takes the freed id 9");
+    expect(sr_hle_test_ge_callback_signal_func(9u) == 0x088F0000u,
+           "the freed id holds the new registration's signal function");
+
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = i;
+        (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    }
+}
+
 static void test_ge_guest_sentinel(void) {
     CpuState cpu;
     reset_fixture();
@@ -47533,7 +47694,8 @@ static const GeGpuHooks s_mirror_xfer_hooks = {
  * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
  * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
  * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
- * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+ * what scalar loads there read. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's transfers doing both
+ * on a PSP-3000, 32-bit, RAM to VRAM and VRAM to RAM. */
 static void test_ge_block_transfer_vram_mirror(void) {
     const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
     reset_fixture();
@@ -47773,20 +47935,31 @@ static void test_inline_stores_match_full_bodies(void) {
     }
     expect(stores_ok, "inline stores land where the full loads read through every view");
     int gating_ok = sr_store_plain();
-    g_sr_store_context_pc = 0x08801000u;
+    sr_set_store_context_pc(0x08801000u);
     gating_ok &= !sr_store_plain();
-    g_sr_store_context_pc = 0u;
-    g_sr_last_writer_enabled = 1;
+    sr_set_store_context_pc(0u);
+    sr_set_last_writer_enabled(1);
     gating_ok &= !sr_store_plain();
-    g_sr_last_writer_enabled = 0;
-    g_sr_mem_watch_count = 1;
+    sr_set_last_writer_enabled(0);
+    sr_set_mem_watch_count(1);
     gating_ok &= !sr_store_plain();
-    g_sr_mem_watch_count = 0;
-    g_sr_heap_watch = 1;
+    sr_set_mem_watch_count(0);
+    sr_set_heap_watch(1);
     gating_ok &= !sr_store_plain();
-    g_sr_heap_watch = 0;
+    sr_set_heap_watch(0);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    gating_ok &= !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
     gating_ok &= sr_store_plain();
     expect(gating_ok, "each armed store instrument sends stores to the full body");
+    /* One instrument disarming leaves the others armed (#3978): each owns only its bit. */
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
+    int shared_ok = !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
+    shared_ok &= sr_store_plain();
+    expect(shared_ok, "a store instrument that disarms leaves another one armed");
 }
 
 static void test_bulk_guest_span_atomicity(void) {
@@ -67712,8 +67885,9 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     ret = sr_syscall(&cpu, 0x2e0911aau);
-    expect(ret == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: unload still-running module returns SCE_ERROR_MODULE_ALREADY_LOADED");
+    expect(ret == 0x80020138u,
+           "gate on: unload of a started module returns NOT_REMOVABLE (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001's start-less cells; hardware-unmeasured with a module_start)");
 
     /* Stop the module */
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
@@ -67822,8 +67996,9 @@ static void test_real_module_start_lifecycle(void) {
            "gate on: missing module_stop is not reported as executed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_no_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: a module that could not stop cannot be unloaded");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
+           "gate on: a module that could not stop cannot be unloaded (NOT_REMOVABLE, inferred "
+           "from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     /* Clean up */
     hle_test_setenv("SR_REAL_MODULE_START", "0");
@@ -67853,12 +68028,22 @@ static void test_prx_stop_entry_boundaries(void) {
            "no-stop: translated module_start returns success");
     expect(s_synth_start_calls == 1u,
            "no-stop: translated module_start ran");
+    /* PSP-HLE-MODULE-NOSTART-001 measured this stop (0, no status write) for a module with no
+     * module_start either; this module has a module_start, so the answer here is inferred from
+     * that measurement and hardware-unmeasured.
+     * MUTANT: write a status on the no-entry stop -- the preset changes and the third check
+     * fails. */
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0,
-           "no-stop: undeclared module_stop succeeds without a guest call");
+           "no-stop: undeclared module_stop succeeds without a guest call (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
     expect(s_synth_stop_calls == 0u,
            "no-stop: module_stop is not called when no entry was declared");
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xdeadbeefu,
+           "no-stop: a stop with no module_stop entry writes no status");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
     expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
@@ -67882,8 +68067,9 @@ static void test_prx_stop_entry_boundaries(void) {
            "untranslated-stop: untranslated module_stop is not called");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_untranslated_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "untranslated-stop: module remains started after stop refusal");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
+           "untranslated-stop: module remains started after stop refusal (NOT_REMOVABLE, "
+           "inferred from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
@@ -80473,6 +80659,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
     test_ge_unset_callback_refuses_out_of_range_ids();
+    test_ge_set_callback_full_table_refuses();
     test_hle_hot_log_switches_are_cached();
     test_ge_consumed_list_ignores_late_stall_address();
     test_ge_stall_alias_across_call_return();

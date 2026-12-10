@@ -249,6 +249,13 @@ folders from the PC's Nakagawa data folder to the app's external
 - `packages/<disc-id>/`, including the completion manifest and the modules it lists.
 - `title-input-identities/<disc-id>/`, including `title-input-identity.json`.
 
+For a disc without a built-in title file, a new package includes `title-manifest.json` inside
+`packages/<disc-id>/`. Copy the whole package, including that file: shared package validation
+checks it against the build's manifest digest and disc identity before using its executable
+layout and data roots. The app's original experimental profile does not need to be replaced by
+hand. Rebuild older exports on the PC to include this file. This route remains Experimental;
+the host import and launch-preparation tests do not establish compatibility on a device.
+
 #### Build the package on the PC (Experimental)
 
 A disc already in the PC player's library builds for the app with:
@@ -261,6 +268,20 @@ The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folde
 the two folders above and nothing else: copy both into `files/package-import/`. The PC's own
 package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
+
+The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
+a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the
+dialog, never in the PC build's card or the PC package's status, and logs to
+`logs/build_<disc-id>_android.log`. When it is written, a card gives the export's folder, how to
+copy it to the phone and **Open folder**. A missing or unusable NDK opens one screen that names
+the NDK version and how to install it, with **Check again**; any other refusal shows its words
+and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
+tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
+until you choose **Download**, and the build for Android starts when the tools are installed.
+Two images with one disc ID (a retail disc and its translation) share the export folder, as the
+app keeps one package per disc ID: the one built last is there. Until the player closes, the
+other image's dialog says that building it replaces that export; the player does not remember
+the export after a restart, so then Build replaces the folder without that note.
 
 - **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
@@ -617,9 +638,24 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 The system document picker can supply a display name independently of its document ID. The
 launcher uses that name and checks the provider's declared length when one is available,
 including for a non-seekable stream. The disc wizard and the library's **Add Disc** action show
-the same copy and local write-check progress. A picked PGF is passed to the font cache as one
-file. If another font change holds the cache, the operation reports that it is busy and can be
-retried.
+the same copy and local write-check progress.
+
+**Choose font files** takes several documents in one pick, at most 64; a larger pick is refused
+whole, by its count, before anything is copied. Each picked PGF is copied to the launcher's own
+folder and passed to the font cache as one file. A pick of several documents is checked before
+any of them is imported: documents that name the same font (two `ltn0.pgf`, or two files for
+the same generic slot) are all left out, as a folder holding them is, and the others are then
+imported. The import copies each document again, and a document is imported only as what its
+check found: one whose second copy names another slot or Latin index, by its bytes or by its
+name, or names no slot, or is refused by the reader, is not imported and says that it changed.
+Such a document is a failure, never left out, and the message is a warning. The message counts the fonts imported and names
+each document that should have been imported and was not, with its reason, by the provider's
+display name when the provider gave one. A font the reader refuses, such as a truncated file,
+is such a failure whatever its name. A font the reader accepts that is not one of the eighteen
+game fonts, and a PSP's `arib.pgf`, are named as left out and are not failures. If another font
+change holds the cache, the operation
+reports that it is busy and can be retried. On a device this pick is not yet measured: the
+checks are host tests of the same code.
 
 A picked disc stays pending until the library saves the title. Refusing the disc or leaving
 the setup disc flow clears the pending copy. Startup and the next disc import recover an

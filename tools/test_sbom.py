@@ -1131,6 +1131,41 @@ class TestToolchainPolicyVerification(unittest.TestCase):
                 (sdk / "Include" / "vulkan" / "vulkan_core.h").write_text(text, encoding="utf-8")
                 self.assertEqual(record_toolchain._detect_vulkan_version(sdk), expected)
 
+    def test_a_posix_host_records_its_system_vulkan_headers(self):
+        """#4052: Linux has no SDK folder (Include/vulkan/vulkan.h, Lib/vulkan-1.lib); its headers sit
+        under a prefix such as /usr, which the Linux candidate job passes as --vulkan-sdk."""
+        header = (
+            "#define VK_HEADER_VERSION 275\n"
+            "#define VK_HEADER_VERSION_COMPLETE VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix, empty = Path(tmp) / "usr", Path(tmp) / "empty"
+            (prefix / "include" / "vulkan").mkdir(parents=True)
+            (prefix / "include" / "vulkan" / "vulkan_core.h").write_text(header, encoding="utf-8")
+            empty.mkdir()
+            find = record_toolchain.system_vulkan_prefix
+            self.assertEqual(find(prefix, windows=False), prefix)
+            self.assertEqual(find(None, windows=False, prefixes=(empty, prefix)), prefix)
+            self.assertIsNone(find(empty, windows=False, prefixes=(prefix,)))
+            self.assertIsNone(find(None, windows=False, prefixes=(empty,)))
+            self.assertIsNone(find(prefix, windows=True))
+
+            dummy_candidate = {"commit": "0" * 40, "working_tree_clean": True,
+                               "manifest_version": "1.0.0", "manifest_sha256": "0" * 64}
+            tool = Path(tmp) / "tool"
+            tool.write_text("tool", encoding="utf-8")
+            provider = mock.Mock(version="3.4.22", provider="pkg_config", root_dir=prefix,
+                                 import_lib=tool, runtime_dll=None)
+            refusal = vulkan_sdk.VulkanSdkError("Explicit -vulkan-sdk path is not usable")
+            with mock.patch.object(record_toolchain, "_candidate_identity", return_value=dummy_candidate),                  mock.patch.object(record_toolchain, "_find_toolchain_binary", return_value=tool),                  mock.patch.object(nk_doctor_checks, "discover_sdl3_provider", return_value=provider),                  mock.patch.object(vulkan_sdk, "discover_vulkan_sdk", side_effect=refusal),                  mock.patch.object(record_toolchain.nk_doctor_core, "_run_version", return_value=(0, "13.3.0")):
+                with mock.patch.object(record_toolchain, "system_vulkan_prefix", return_value=prefix) as system:
+                    recorded = record_toolchain.record_observed_toolchain(msys_path=tmp, vulkan_sdk_path=prefix)
+                system.assert_called_once_with(prefix)
+                self.assertEqual(recorded["vulkan_sdk"], {"version": "1.3.275", "path": str(prefix)})
+                # Where no system prefix answers (Windows always), the SDK refusal stands.
+                with mock.patch.object(record_toolchain, "system_vulkan_prefix", return_value=None),                      self.assertRaises(vulkan_sdk.VulkanSdkError):
+                    record_toolchain.record_observed_toolchain(msys_path=tmp, vulkan_sdk_path=prefix)
+
     def test_record_toolchain_rejects_ambiguous_path_binary(self):
         dummy_candidate = {
             "commit": "0" * 40,

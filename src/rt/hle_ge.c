@@ -137,7 +137,7 @@ static void ge_enqueue_trace_result(CpuState *s, const char *op,
 #define GE_ERROR_INVALID_LIST_ID 0x80000100u /* sceGeListSync(qid, 1) on a list a sceGeBreak(1) reset removed; PSP-GE-CONTROL-001, PSP-measured 2026-10-15 (eligible re-run, probe c642039a) */
 #define GE_ERROR_LIST_BUSY 0x80000021u /* sceGeListDeQueue on a stalled list; PSP-GE-CONTROL-001, PSP-measured 2026-10-15 (eligible re-run, probe c642039a). On a completed list too: PSP-GE-SYNC-001 ge-list-sync-completed-poll, captured */
 #define GE_ERROR_INVALID_MODE 0x80000107u /* sceGeListSync(qid, 2), sceGeDrawSync(2) and sceGeDrawSync(-1); PSP-GE-SYNC-001 ge-sync-invalid-mode, captured 2026-10-31 */
-#define GE_ERROR_OUT_OF_MEMORY 0x80000022u /* sceGeListEnQueue with all 64 lists in use; uofw src/kd/ge/ge.c _sceGeListEnQueue, UNMEASURED */
+#define GE_ERROR_OUT_OF_MEMORY 0x80000022u /* sceGeListEnQueue with all 64 lists in use, sceGeSetCallback with all 16 callbacks set; uofw src/kd/ge/ge.c _sceGeListEnQueue and sceGeSetCallback, UNMEASURED */
 #define GE_ERROR_INVALID_CALLBACK_ID 0x80000100u /* sceGeUnsetCallback with an id outside the 16-entry table; uofw src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED */
 
 /* Park the calling thread until the next GE list transition. Returns 1 to re-read the
@@ -988,6 +988,15 @@ static uint32_t h_GeListDeQueue(CpuState *s) {
 }
 
 static uint32_t h_GeEdramGetAddr(CpuState *s) { (void)s; return 0x04000000; }
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-build-only read of a callback slot: its signal function, or 0 when the slot is free. */
+uint32_t sr_hle_test_ge_callback_signal_func(uint32_t cbid) { return ge_list_signal_func(cbid); }
+#endif
+
+/* sceGeSetCallback(info): the lowest free id of the 16-entry table. With all 16 set, it returns
+ * 0x80000022 and leaves the table as it was (uofw f7b06231 src/kd/ge/ge.c sceGeSetCallback,
+ * UNMEASURED). Modelled, not PSP-measured: said once per run, and on each refusal under the GE log. */
 static uint32_t h_GeSetCallback(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeSetCallback");
     uint32_t info = A0;
@@ -1007,7 +1016,14 @@ static uint32_t h_GeSetCallback(CpuState *s) {
             return i;
         }
     }
-    return 0xffffffffu;
+    static int s_ge_cb_full_reported;
+    if (!s_ge_cb_full_reported || ge_log_on()) {
+        s_ge_cb_full_reported = 1;
+        fprintf(stderr, "HLE: modelled, not PSP-measured: sceGeSetCallback with all 16 callback ids "
+                        "set answers 0x%08x and registers nothing (uofw sceGeSetCallback)\n",
+                GE_ERROR_OUT_OF_MEMORY);
+    }
+    return GE_ERROR_OUT_OF_MEMORY;
 }
 
 void hle_register_ge_handlers(void) {

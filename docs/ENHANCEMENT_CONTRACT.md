@@ -240,7 +240,7 @@ It holds no game bytes: no instruction words, data, tables, strings or values co
 
 **Why this is publishable.** It is the same practice as decompilation projects that publish symbol maps (function names and addresses for one ROM checksum) and emulator patch and cheat databases that publish addresses and their own replacement values for a named game ID. In each case the game comes only from the user's own copy, and the published file is useless without it.
 
-**Where they live.** Published packages are separate data files in `assets/enhancements/`, one per disc and package, and pass the publication audit's no-game-bytes check before they enter the public tree. That check sees only the file. It refuses any property outside the format, and any string holding an address, an instruction-word-shaped or long hex run, a base64-like run or an escaped byte. It cannot tell a keyed digest from 32 raw bytes, and no pattern check can stop free text encoded on purpose; those are its stated limits. The export command holds the executable and computes every digest from it, so it is what makes each digest a digest, and review covers the text.
+**Where they live.** Published packages are separate data files in `assets/enhancements/`, one per disc and package, and pass the publication audit's no-game-bytes check before they enter the public tree. That check sees only the file. It refuses any property outside the format, and any string holding an address, an instruction-word-shaped or long hex run, a base64-like run or an escaped byte. It cannot tell a keyed digest from 32 raw bytes, and no pattern check can stop free text encoded on purpose; those are its stated limits. The export command holds the executable and computes every digest from it, so it is what makes each digest a digest, and review covers the text. The check skips a file there whose top-level `status` is `"experimental"`, because an Experimental package (section 5.2) is not site data; it still refuses such a file that also declares `published_package`, and the folder's file-name rule still applies (maintainer decision of 2026-12-07 on [#3534](https://github.com/Jstar269/nakagawa-recomp/pull/3534)). Review and the standalone validator judge what an Experimental package holds.
 
 **How a player gets one.** The source tree, which every release carries beside the player, ships these files, so a published package needs no copying. The player and `build-package --experimental-60hz` look for `<user data>/enhancements/<disc_id>-60hz.json` first and, only when that file does not exist, for the same name in `assets/enhancements/` (section 9.4). A file in the user's data folder always comes first, even one that cannot be used, so a package author can try a new declaration; build-package refuses a shipped file that is not in the published form.
 
@@ -269,8 +269,14 @@ while they are brought into scope. The native aiming work tracks the first inten
 - **Opt-in and evidence.** Experimental packages start off. Wherever the player offers an enable control,
   show **Experimental** and the reason beside it. These packages cannot apply in Authentic mode, in a
   hardware-oracle run or in a correctness run. Results with them enabled cannot support a compatibility
-  claim. Experimental packages forbid game bytes, including `stock_values`, as well as patched machine code
-  and host code.
+  claim.
+- **Declared guest values.** An Experimental package may carry a game-derived guest value that a declared
+  access compares with or writes, such as the guest pointer value a declared read is compared against
+  (maintainer decision of 2026-12-07 on [#3534](https://github.com/Jstar269/nakagawa-recomp/pull/3534), which
+  defines the field). Each value is declared in the package beside the access that uses it.
+- **What it never carries.** Executable bytes (instruction words, patched machine code or a copied table),
+  game assets, keys, `stock_values` and host code stay out of every package, Experimental or not. The hard
+  limits of [`AGENTS.md`](../AGENTS.md#hard-limits) are unchanged.
 - **Graduation.** Replace every raw access with a symbolic site and verify its stock-word digest under
   sections 2.3 and 6. The package must satisfy the normal category and site rules before the author removes
   `status`, `experimental_reason` and the Experimental memory fields.
@@ -1072,6 +1078,15 @@ and its flight recorder bundle carries `runtime.enhancements` (`assets/flight_re
 bundle's bytes are unchanged. `tools/flight_diff.py` refuses to compare any bundle that carries the block,
 `tools/boot_gate.py` refuses an Enhanced or Ace run's log, the acceptance checkpoint refuses both
 (`reason=ace_mode`), and the launcher never starts either for it.
+
+A run whose timing package is on (`SR_EXPERIMENTAL_60HZ=1` with a `timing_frame_presentation` package built in) runs
+rewritten game logic whatever its `SR_ACE` line says, so the generated startup stamps it as well, before the package's
+data is applied (#3946): a `phase=timing_active package=<id>` boot event, `"timing": "<id>"` in the bundle's
+`runtime.enhancements`, and the run's timing switch (`g_timing_package_on`, `src/rt/ace.h`). `tools/boot_gate.py`
+refuses that event and a `phase=timing_package mode=timing` record alike (`timing-package-run`), and the acceptance
+checkpoint refuses the run (`reason=timing_package`). A timing build launched with the switch off records nothing of
+this and stays eligible. `display-smoke-timing-package` (part of `display-smoke-run`) checks the checkpoint's refusal
+and the bundle on the full runtime, with a synthetic package switched on and off and no window.
 
 ### 10.5. Per-Title Choice and Precedence
 
