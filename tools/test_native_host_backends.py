@@ -106,6 +106,7 @@ def _build_and_run(
     exe_stem: str,
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -164,31 +165,62 @@ def _build_and_run(
     })
     run = subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True, text=True,
                          timeout=300)
-    # A harness that could not run one leg on this host names that leg and exits 77. That is
-    # NOT_RUN, not a pass and not a failure: the run is reported as a skip with the harness's
-    # own reason at the end of this function, after the profile check still runs below.
-    not_run = run.returncode == 77 and any(
-        line.startswith("SKIP ") for line in run.stdout.splitlines())
-    if not not_run:
+    return _finish_harness_run(test_case, run, out, env, test_source, profile, extra_runs,
+                               passed_marker)
+
+
+def _named_not_run(returncode: int, stdout: str) -> str | None:
+    """The harness's own NOT_RUN reason, or None.
+
+    A harness that could not run one leg on this host names that leg with a "SKIP " line
+    and exits 77. A bare 77 names nothing and is a failure, so this cannot be used to hide
+    one: the reason text must come from the harness itself.
+    """
+    if returncode != 77:
+        return None
+    named = [line.strip() for line in stdout.splitlines() if line.startswith("SKIP ")]
+    return " ".join(named[:2]) if named else None
+
+
+def _finish_harness_run(
+    test_case: unittest.TestCase,
+    run: subprocess.CompletedProcess[str],
+    binary: Path,
+    env: dict[str, str],
+    label: str,
+    profile: Path,
+    extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
+) -> str:
+    """The gate's contract for one harness run. Returns its stdout.
+
+    A named NOT_RUN (see _named_not_run) is reported as a unittest skip carrying the
+    harness's reason, after the extra modes and the developer-profile check still run, so
+    a red run never stands for a missing leg and a green one never does either. A bare
+    non-zero exit fails, and a 0 run must print `passed_marker` when one is given.
+    """
+    reason = _named_not_run(run.returncode, run.stdout)
+    if reason is None:
         test_case.assertEqual(
             run.returncode, 0,
-            f"{test_source} failed:\n{run.stdout}\n{run.stderr}",
+            f"{label} failed:\n{run.stdout}\n{run.stderr}",
         )
+        if passed_marker is not None:
+            test_case.assertIn(passed_marker, run.stdout)
     # Other command-line modes of the same binary run against the same profile.
     for args in extra_runs:
-        mode = subprocess.run([str(out), *args], cwd=ROOT, env=env, capture_output=True,
+        mode = subprocess.run([str(binary), *args], cwd=ROOT, env=env, capture_output=True,
                               text=True, timeout=300)
         test_case.assertEqual(
             mode.returncode, 0,
-            f"{test_source} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
+            f"{label} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
         )
     leaked = sorted(str(path.relative_to(profile)) for path in profile.rglob("*")
                     if "nakagawa" in path.name.lower())
     test_case.assertEqual(
-        leaked, [], f"{test_source} wrote into the developer's profile before isolating it")
-    if not_run:
-        named = [line.strip() for line in run.stdout.splitlines() if line.startswith("SKIP ")]
-        test_case.skipTest(" ".join(named[:2]))
+        leaked, [], f"{label} wrote into the developer's profile before isolating it")
+    if reason is not None:
+        test_case.skipTest(reason)
     return cast(str, run.stdout)
 
 
@@ -198,6 +230,51 @@ def _function_body(source: str, head: str) -> str:
         raise AssertionError(f"expected exactly one definition: {head}")
     start = source.index(head)
     return source[start:source.index("\n}\n", start) + 3]
+
+
+class HarnessExitContractTests(unittest.TestCase):
+    """The gate's contract for one native harness run (#3862).
+
+    A harness that names a leg it could not run prints "SKIP ..." and exits 77; the gate
+    reports that as a skip carrying the reason. A bare 77 fails, and a 0 run must print
+    the passed marker its test names. Each outcome is asserted here against a fake run,
+    so deleting any half of the handling breaks a test on every host.
+    """
+
+    _MARKER = "ALL LAUNCH RESOLUTION TESTS PASSED"
+
+    def _finish(self, returncode: int, stdout: str, marker: str | None = None) -> str:
+        proxy = unittest.TestCase()
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            root = Path(tmp)
+            run = subprocess.CompletedProcess(["harness"], returncode, stdout, "")
+            return _finish_harness_run(
+                proxy, run, root / "harness", {}, "harness", root, (), marker
+            )
+
+    def test_only_a_skip_line_names_a_not_run(self) -> None:
+        self.assertIsNone(_named_not_run(77, "nothing was skipped\n"))
+        self.assertIsNone(_named_not_run(0, "SKIP a zero exit is not a not-run\n"))
+        reason = _named_not_run(77, "SKIP ms-stage-over-receipt: needs 403 characters\n")
+        self.assertIsNotNone(reason)
+        self.assertIn("SKIP ms-stage-over-receipt", cast(str, reason))
+
+    def test_a_named_not_run_is_reported_as_a_skip(self) -> None:
+        with self.assertRaises(unittest.SkipTest) as caught:
+            self._finish(77, "SKIP ms-stage-over-receipt: needs 403 characters\n")
+        self.assertIn("SKIP ms-stage-over-receipt", str(caught.exception))
+
+    def test_a_77_without_a_named_skip_fails(self) -> None:
+        with self.assertRaises(AssertionError):
+            self._finish(77, "the harness stopped without naming a leg\n")
+
+    def test_a_zero_run_without_the_marker_fails(self) -> None:
+        with self.assertRaises(AssertionError):
+            self._finish(0, "[LAUNCH_TEST] every subtest ran\n", self._MARKER)
+
+    def test_a_zero_run_with_the_marker_passes(self) -> None:
+        text = self._MARKER + "\n"
+        self.assertEqual(self._finish(0, text, self._MARKER), text)
 
 
 class NativeHostBackendTests(unittest.TestCase):
@@ -281,7 +358,8 @@ class NativeHostBackendTests(unittest.TestCase):
     def test_launch_resolution(self) -> None:
         """Sibling image discovery and writable save routing, on this host."""
         stdout = _build_and_run(
-            self, "tests/native/test_launch_resolution.c", "test_launch_resolution"
+            self, "tests/native/test_launch_resolution.c", "test_launch_resolution",
+            passed_marker="ALL LAUNCH RESOLUTION TESTS PASSED",
         )
         self.assertIn("ALL LAUNCH RESOLUTION TESTS PASSED", stdout)
 
