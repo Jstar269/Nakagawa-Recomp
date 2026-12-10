@@ -277,7 +277,8 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
    [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), and copy it, and nothing
    else, to the offline machine.
 2. Sign it there with `apksigner` from the Android SDK's build-tools, which asks for the passwords
-   and picks the signature schemes from the APK's minimum API level (29, so v2 and v3):
+   and picks the signature schemes from the APK's minimum API level. For API 29, build-tools
+   37.0.0's `apksigner` writes a v3 signature alone, which every device the app installs on reads:
 
    ```powershell
    apksigner sign --ks <drive>:\nakagawa-android.keystore --ks-key-alias nakagawa `
@@ -295,7 +296,9 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
 
 Instead of step 2, the owner's own signing machine can let Gradle sign the release build: the four
 settings in [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk) name the keystore
-and alias, with both passwords in the environment, and Gradle writes `app-release.apk`. Hosted CI
+and alias, with both passwords in the environment, and Gradle writes `app-release.apk`, signed with
+the v2 scheme. Either route's APK updates the other's, because Android compares the certificate, not
+the scheme. Hosted CI
 never signs: a keystore held as a CI secret would put the key within reach of every workflow change,
 and is the owner's decision alone.
 
