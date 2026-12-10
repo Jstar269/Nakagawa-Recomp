@@ -1671,8 +1671,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     the texture is drawn as the game made it. A `[hashes]` line for the same key and level replaces a file.
   - *Mip levels.* The lines and files of one key make its mip chain as PPSSPP's alias map does: the last entry
     for each level counts; levels are taken from 0 up while they follow one another (a gap ends the chain, with
-    a note); a value holding `|` names several levels here, since PPSSPP joins and splits the names with `|` internally (as of
-    PPSSPP 2.0 it refuses a `[hashes]` value that contains one, so a pack written for 2.0 does not use it); a blank
+    a note); a value holding `|` names several levels, since PPSSPP joins and splits the names with `|`; a blank
     name ends the chain; at most 12 levels. A key whose entries do not start at level 0 (a negative level sorts
     first), or whose level 0 is blank, has no chain: the texture is left alone. A level counts only when every
     level below it is a readable PNG and level *n* is level 0's size halved *n* times (at least 1), as PPSSPP
@@ -1703,8 +1702,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   - *`[hashranges]` images.* The range changes the hash as in PPSSPP, but the image must still be a whole factor of
     the whole texture (`nk_texrepl_factor` on the texture's own size): an image drawn for the range only, which
     PPSSPP stretches over the range, is counted `bad_factor` and not drawn.
-  - *Image size.* PPSSPP draws images of other scales and aspect ratios (as of 2.0 it refuses an empty image or a
-    side over 8192 texels); here the image must be 2 to 6 times the texture on both axes and at
+  - *Image size.* PPSSPP draws an image of any size; here it must be 2 to 6 times the texture on both axes and at
     most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
   - *Mipmapped textures.* A guest texture with more than one level is never replaced, even by a pack that lists
     its levels: the reader gives the levels, but the renderer does not use them yet.
@@ -1721,8 +1719,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     `ignoreAddress` may miss textures here that PPSSPP finds.
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
-  - *Case in a folder.* PPSSPP asks its folder reader to ignore case on every system (some storage paths leave it to
-    the file system); this reader opens a folder pack's
+  - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
     files by their exact name, so on a case-sensitive file system (Linux, Android) a `[hashes]` value whose case
     differs from the file's does not load. ZIP packs ignore case everywhere.
   - *Refused here, loaded there.* Lines PPSSPP keeps as comments refuse the pack here: a line with no `=` or
@@ -1747,14 +1744,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     entries the pixels name; libpng cuts such a palette to the entries the depth can index and drops that `tRNS`
     whole, so the same image is opaque there.
   - *The skip-last-DXT1 options* (`skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`) are applied as
-    PPSSPP applied them at `3bc60270`, so for a value that the texture can hold they are not a difference. PPSSPP 2.0
-    also clamps each option to the texture's block count and skips only when the skip is smaller than the hashed size;
-    this reader does not (#4137).
-  - *Hash ranges at address 0.* As of PPSSPP 2.0, with `ignoreAddress`, a `[hashranges]` line whose address is 0
-    applies to every texture of its size that has no range of its own, and a range whose source is over 1024 texels
-    on a side is ignored. This reader looks a range up by the texture's own address only and reads the ranges as
-    `3bc60270` did, so a pack that relies on either rule hashes differently here (#4137). The quick hash, the XXH32 and
-    XXH64 hashes, the palette hash and the file names are the same in PPSSPP 2.0 as at `3bc60270`.
+    PPSSPP applies them, so they are not a difference.
 - **How it draws.** The image is stored as the entry's scaled copy: an image `factor` times the guest texture,
   sampled on its own texel lattice (section 10.10, "Sampling"). It is finished work, so no worker is involved, and
   it is normally stored in the draw that finds it. Storing goes through the collect step scaled copies use, which

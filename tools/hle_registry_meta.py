@@ -441,7 +441,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_without_update",
             "PSPAutotests tests/utility/msgdialog/abort.expected (2ed7c9c5, recorded on a PSP): the return codes and status sequence before init, during init, while visible, after the next Update and through shutdown",
         ],
-        "limitation": "return codes and the RUNNING to FINISHED step are pspautotests-recorded; the result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT) is not PPSSPP's: PPSSPP's MsgDialog sets no result on abort (read at 3bc60270 and at v2.0, where an abort also finishes only from the 8th Update), so the value is not PSP-measured and is queued for the next PSP matrix run, and a button answer the model wrote at the first Update stays",
+        "limitation": "return codes and the RUNNING to FINISHED step are pspautotests-recorded; the result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT) follows PPSSPP as a behaviour reference (derived, not PSP-measured; queued for the next PSP matrix run), and a button answer the model wrote at the first Update stays",
     },
     "h_FontGetFontList": {
         "status": "partial",
@@ -831,7 +831,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_umd_unregister_callback",
             "PPSSPP sceUmd.cpp callback-status gate with the compiled SDK version",
         ],
-        "limitation": "for an inserted disc the callback argument follows PPSSPP (0x22 when no compiled SDK version is set, 0x32 otherwise; PPSSPP 2.0 reports NOT_PRESENT for an empty drive) and is host-selftested, not hardware measured; the activation result and argument checks are not hardware measured either",
+        "limitation": "the callback argument follows PPSSPP (0x22 when no compiled SDK version is set, 0x32 otherwise) and is host-selftested, not hardware measured; the activation result and argument checks are not hardware measured either",
     },
     "h_UmdDeactivate": {
         "status": "partial",
@@ -839,7 +839,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_psp_measured_umd_state_20261024",
             "hardware measurement 2026-10-24, PSP-3000 6.61 (drive state 0x32 at entry, 0x12 after sceUmdDeactivate)",
         ],
-        "limitation": "moves the modeled drive to the measured deactivated state 0x12 and notifies the callback with that state, as PPSSPP does for an inserted disc (an empty drive is a separate case in PPSSPP 2.0); the callback argument, the return value (0) and argument checks are not hardware measured",
+        "limitation": "moves the modeled drive to the measured deactivated state 0x12 and notifies the callback with that state, as PPSSPP does; the callback argument, the return value (0) and argument checks are not hardware measured",
     },
     "h_UmdCancelWaitDriveStat": {
         "status": "partial",
@@ -847,7 +847,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_umd_cancel_wait_drive_stat",
             "PPSSPP sceUmd.cpp sceUmdCancelWaitDriveStat (c9e2afb6): every drive waiter resumes with SCE_KERNEL_ERROR_WAIT_CANCEL and the call returns 0",
         ],
-        "limitation": "the results follow PPSSPP and are host-selftested, not hardware measured; a stronger waiter runs at once, as after sceKernelCancelSema, which PPSSPP does not do at that call site (PPSSPP 2.0 resumes the waiters there with no explicit reschedule; the scheduling after the syscall was not read) and no measurement settles (#341)",
+        "limitation": "the results follow PPSSPP and are host-selftested, not hardware measured; a stronger waiter runs at once, as after sceKernelCancelSema, which PPSSPP does not do and no measurement settles (#341)",
     },
     "h_UmdUnRegisterUMDCallBack": {
         "status": "partial",

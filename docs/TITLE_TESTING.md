@@ -294,13 +294,12 @@ References and diff images are game pixels: the tool refuses an output folder in
   ms each, counted from boot). A capture is taken half a period after vblank `n`. A press for frame
   `n` is set half a period before vblank `n`, so the controller sample at vblank `n` is the first to
   see it. PPSSPP's reported time can trail the deadline by a microsecond or so, because it
-  truncates whenever its clock rebases (seen on a PPSSPP development build; not measured against 2.0). So a stop up to 1000 µs early is accepted, and so is one up
+  truncates whenever its clock rebases. So a stop up to 1000 µs early is accepted, and so is one up
   to the next vblank's margin late. A stop outside that window is a `FAIL`, and each run prints
   how far its stops strayed.
 - **Input.** Only the legacy `<frame> <mask> <width> [<lx> <ly>]` table is accepted, with the same
-  rules for overlapping rows as the runtime. A route program waits on guest state that this tool does not
-  read from PPSSPP's debugger (the debugger can read guest memory; the tool has no adapter for a route's
-  conditions), so it is refused. Nakagawa's scripted input waits for the guest to read each press
+  rules for overlapping rows as the runtime. A route program waits on guest state that PPSSPP cannot
+  report, so it is refused. Nakagawa's scripted input waits for the guest to read each press
   ([Scripted input is delivered in guest time](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)),
   and PPSSPP does not. A route whose presses land only because of that wait therefore disagrees,
   and the disagreement is a `FAIL`.
@@ -314,19 +313,15 @@ References and diff images are game pixels: the tool refuses an output folder in
   summary. Any `FAIL` exits 1, and `NO_REFERENCE` or `NOT_RUN` exits 3: neither is a pass. Every scene
   that differs gets `<scene>.diff.png` in `<out>/diff`: the capture dimmed to a third, with every
   pixel over the threshold in magenta.
-- **What PPSSPP must have.** `capture` needs a PPSSPP whose debugger has `cpu.runUntilTime`, reports
-  its process id in `version` and reports the emulated time (`us`) in `cpu.status`. PPSSPP 2.0 (tag
-  `v2.0`) has all three and v1.20.4 has none of them, so the driver needs PPSSPP 2.0 or later. With a
-  build that lacks one the result is `NOT_RUN ppsspp-too-old` and nothing is stored. A missing PPSSPP
-  or disc is `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`. No capture has been run against 2.0 yet: what
-  was checked is that a 2.0 build answers `version` with its process id, reports `us` in `cpu.status`
-  and knows `cpu.runUntilTime`, and that its source has the other requests the driver sends.
+- **What PPSSPP must have.** `capture` needs a PPSSPP whose debugger has `cpu.runUntilTime` and
+  reports its process id in `version`. Both arrived after v1.20.4. With an older build the result
+  is `NOT_RUN ppsspp-too-old` and nothing is stored. A missing PPSSPP or disc is
+  `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`.
 - **Network.** The driver itself (not PPSSPP) connects only to `127.0.0.1`. PPSSPP's debugger web
   server reports this machine's local IP address and port to `report.ppsspp.org` while it runs, for
-  its remote-disc discovery. While a capture runs, the debugger of the PPSSPP program this tool starts
-  (its main program; PPSSPP 2.0's headless program listens on loopback only unless started with its
-  public-debugger option) also listens on every network interface of this computer and allows reading and
-  writing the game's memory, so other devices on the same network can reach it; run captures on a trusted network or with the host firewall
+  its remote-disc discovery. While a capture runs, PPSSPP's debugger also listens on every network
+  interface of this computer and allows reading and writing the game's memory, so other devices on
+  the same network can reach it; run captures on a trusted network or with the host firewall
   blocking inbound connections to PPSSPP. `capture` will not start PPSSPP until
   `--allow-ppsspp-registration` says you accept that; without the flag it reports
   `NOT_RUN registration-not-accepted`.

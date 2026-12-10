@@ -1537,9 +1537,8 @@ condition was then tested on the earlier state, one frame's difference.
 
 PPSSPP applies a cheat file on a timer instead, every 77 ms of emulated time unless you change its
 refresh interval, about 13 times a second. A code that sets a value behaves the same at either
-rate, though its timing against the game can differ. A code that changes a value every time it runs (the
-`0x3` add and subtract forms, a `0x7` XOR) changes it about 4.6 times as often here as in PPSSPP at that
-default (PPSSPP 2.0 keeps 77 ms), when the two otherwise run the same schedule, so a cheat tuned to
+rate. A code that changes a value every time it runs (the `0x3` add and subtract forms, a `0x7`
+XOR) changes it about 4.6 times as often here as in PPSSPP at that default, so a cheat tuned to
 PPSSPP's timer counts faster here. There is no setting for the rate.
 
 A cheat applies whole on a VBLANK or not at all: when a pointer it follows leads outside user

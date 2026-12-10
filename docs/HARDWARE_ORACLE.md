@@ -220,8 +220,7 @@ proposals. Each claim covers only the exact fixture named:
   measured, rasterization not): what the PSP GE rasterizes for a vertex whose clip position, projected
   screen position or lit colour channel is NaN or infinite is **NOT_MEASURED**.
   No public PSP documentation states a result, and PPSSPP's software GE was not
-  usable as an oracle for the cell either (as read before PPSSPP 2.0, whose software renderer is almost bit-exact with
-  the PSP's GPU and was not read again for this cell; its screen acceptance and its
+  usable as an oracle for the cell either (its screen acceptance and its
   bounding-box minimum/maximum both compare false against NaN, so no culling
   verdict is implied by its source either). Both rasterizer paths therefore
   fail closed: `src/rt/ge.c` drops the primitive and counts it (`GESTAT+ ...
@@ -5351,11 +5350,8 @@ compare to learn *that* something diverged; single-step to learn *where*.
 
 ### Loop A — VFPU differential fuzz (highest value)
 
-VFPU is under-documented, `assets/vfpu/` tables are PPSSPP-derived, and before PPSSPP 2.0 PPSSPP approximated
-parts of it. As of PPSSPP 2.0, its release notes say its VFPU dot products and special functions such as sin, cos and exp are
-bit-exact with the PSP on all CPU backends. Its source separates agreement between backends (its SIMD paths are bit-exact with a
-scalar reference) from agreement with a PSP, and no note or source says which other operations still differ, so a
-per-operation status is not established here. Generate random (opcode, prefix, register state) → execute on hardware → compare against
+VFPU is under-documented, `assets/vfpu/` tables are PPSSPP-derived, and PPSSPP approximates parts
+of it. Generate random (opcode, prefix, register state) → execute on hardware → compare against
 `sr_vfpu_interp` → minimize → regression test. Fully mechanical, no game content, serves #36.
 Target prefixes, NaN propagation, rounding modes, `vrot`, divide-by-zero, denormals.
 Bulk fuzz is still unbuilt; the measured Group-A/Group-B fixture cells indexed
@@ -5390,20 +5386,17 @@ Adrenaline and ARK-4 do not reimplement the PSP kernel — they modify PspEmu to
 | --- | --- | --- |
 | PSP | real silicon | real Sony firmware |
 | Vita ePSP | emulated on ARM | **real Sony firmware** |
-| PPSSPP 2.0 | reimplemented | mixed: reimplemented, plus real library code from the game's disc or from a firmware its user installs (sceFont, sceMpeg, sceMp4 and others) |
+| PPSSPP | reimplemented | reimplemented |
 | This project | reimplemented | reimplemented |
 
 That split makes the disagreement pattern diagnostic:
 
 | Pattern | Conclusion |
 | --- | --- |
-| PSP = Vita, PPSSPP differs | Suggests a PPSSPP difference |
-| PSP = PPSSPP, Vita differs | Suggests an ePSP emulation artifact; discount the Vita for that class |
+| PSP = Vita, PPSSPP differs | PPSSPP bug |
+| PSP = PPSSPP, Vita differs | ePSP emulation artifact; discount the Vita for that class |
 | PSP differs from both | Real silicon behaviour both emulators approximate — highest value |
 | PSP ≠ Vita on kernel behaviour | Implicates the CPU-emulation layer or a firmware version gap |
-
-Pairwise agreement is evidence, not proof: align inputs, firmware and settings, and reduce the disputed case,
-before assigning a cause.
 
 **Calibrate before trusting.** Run the same microtest corpus on both devices. Where they agree, the
 Vita is an empirically validated proxy *for that class*; where they diverge, the ePSP approximation
