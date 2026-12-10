@@ -254,7 +254,8 @@ class Repository:
 #: Every later case of the class starts from a copy of it. Building the base runs seven git
 #: processes and a copy runs one, and on Windows a git process is most of a case's setup.
 #: Keyed by the concrete class, because a subclass may build a different base. Each case
-#: changes only its own copy.
+#: changes only its own copy. The module cleanup that removes a template's directory also
+#: forgets it.
 _BASE_FIXTURES: dict[type, tuple[Path, str]] = {}
 
 
@@ -275,10 +276,52 @@ def _restore_base_fixture(case: unittest.TestCase, root: Path) -> str | None:
 
 def _record_base_fixture(case: unittest.TestCase, root: Path, base: str) -> None:
     store = tempfile.TemporaryDirectory(prefix="nk-attest-base-")
-    unittest.addModuleCleanup(store.cleanup)
+    cls = type(case)
+
+    def forget_and_remove() -> None:
+        # Forget the template with its directory, so a later run in the same process
+        # builds a new base instead of copying a removed path.
+        _BASE_FIXTURES.pop(cls, None)
+        store.cleanup()
+
+    unittest.addModuleCleanup(forget_and_remove)
     template = Path(store.name) / "fixture"
     shutil.copytree(root, template)
     _BASE_FIXTURES[type(case)] = (template, base)
+
+
+def _run_as_two_suites(test_names: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``test_names`` as two successive unittest suites in one new interpreter.
+
+    Each suite run ends with this module's cleanups, as a second suite in the same process
+    sees them. The exit status is the number of the first run that did not pass, or 0.
+    """
+    script = (
+        "import sys, unittest\n"
+        "for run in (1, 2):\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])\n"
+        "    result = unittest.TextTestRunner(stream=sys.stderr).run(suite)\n"
+        "    if not result.wasSuccessful() or result.skipped or result.testsRun != len(sys.argv) - 1:\n"
+        "        sys.exit(run)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script, *test_names],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+
+
+class BaseFixtureRerunTest(unittest.TestCase):
+    def test_a_second_suite_in_the_same_process_builds_new_bases(self) -> None:
+        """A cached base never outlives the module cleanup that removes its directory.
+
+        One ``GateCase`` class and one ``EphemeralGenerationTests`` class: both record and copy a base.
+        """
+        run = _run_as_two_suites([
+            "tools.test_provenance_attest_verify.MergeIdentityTests.test_an_up_to_date_head_is_accepted",
+            "tools.test_provenance_attest_verify.AuthorityBaselineTests"
+            ".test_envelope_is_bound_to_the_exact_base_and_validates",
+        ])
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
 
 
 class GateCase(unittest.TestCase):

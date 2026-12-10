@@ -496,6 +496,8 @@ class TestCandidateImmutability293(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        # The cached audit judged the tampered copy this cleanup removes.
+        cls._tampered_audit_result = None
         cls._tmp.cleanup()
         super().tearDownClass()
 

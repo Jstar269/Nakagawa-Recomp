@@ -467,7 +467,35 @@ def _git(repo: Path, *args: str) -> str:
 
 #: The base repository ``ForkCheckTest.setUp`` builds, copied before any test changed it, and its
 #: commit. Later tests start from a copy: building it runs four git processes, a copy runs one.
+#: The module cleanup that removes its directory also forgets it.
 _FORK_BASE: tuple[Path, str] | None = None
+
+
+def _run_as_two_suites(test_names: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``test_names`` as two successive unittest suites in one new interpreter.
+
+    Each suite run ends with this module's cleanups, as a second suite in the same process
+    sees them. The exit status is the number of the first run that did not pass, or 0.
+    """
+    script = (
+        "import sys, unittest\n"
+        "for run in (1, 2):\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])\n"
+        "    result = unittest.TextTestRunner(stream=sys.stderr).run(suite)\n"
+        "    if not result.wasSuccessful() or result.skipped or result.testsRun != len(sys.argv) - 1:\n"
+        "        sys.exit(run)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script, *test_names],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+
+
+class ForkBaseTemplateRerunTest(unittest.TestCase):
+    def test_a_second_suite_in_the_same_process_builds_a_new_base(self) -> None:
+        """A cached base never outlives the module cleanup that removes its directory."""
+        run = _run_as_two_suites(["tools.test_provenance_mode.ForkCheckTest.test_a_removed_rule_is_a_rules_change"])
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
 
 
 class ForkCheckTest(unittest.TestCase):
@@ -488,7 +516,15 @@ class ForkCheckTest(unittest.TestCase):
         _git(self.repo, "commit", "--quiet", "-m", "base")
         self.base = _git(self.repo, "rev-parse", "HEAD")
         store = tempfile.TemporaryDirectory(prefix="nk-fork-base-")
-        unittest.addModuleCleanup(store.cleanup)
+
+        def forget_and_remove() -> None:
+            # Forget the template with its directory, so a later run in the same process
+            # builds a new base instead of copying a removed path.
+            global _FORK_BASE
+            _FORK_BASE = None
+            store.cleanup()
+
+        unittest.addModuleCleanup(forget_and_remove)
         template = Path(store.name) / "fork"
         shutil.copytree(self.repo, template)
         _FORK_BASE = (template, self.base)

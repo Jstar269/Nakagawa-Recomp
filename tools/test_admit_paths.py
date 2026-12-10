@@ -149,8 +149,38 @@ def assert_policy_delta(
 #: The directory a ``_Fixture`` built (the public repository, the authority repository and its bare
 #: remote) for each list of extra authority records, copied before any test changed it, and its base
 #: commit. A later fixture with the same records starts from a copy: building one runs twelve git
-#: processes, a push among them, and a copy runs three. Each test changes only its own copy.
+#: processes, a push among them, and a copy runs three. Each test changes only its own copy. The
+#: module cleanup that removes a template's directory also forgets it.
 _FIXTURE_TEMPLATES: dict[str, tuple[Path, str]] = {}
+
+
+def _run_as_two_suites(test_names: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``test_names`` as two successive unittest suites in one new interpreter.
+
+    Each suite run ends with this module's cleanups, as a second suite in the same process
+    sees them. The exit status is the number of the first run that did not pass, or 0.
+    """
+    script = (
+        "import sys, unittest\n"
+        "for run in (1, 2):\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])\n"
+        "    result = unittest.TextTestRunner(stream=sys.stderr).run(suite)\n"
+        "    if not result.wasSuccessful() or result.skipped or result.testsRun != len(sys.argv) - 1:\n"
+        "        sys.exit(run)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script, *test_names],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+
+
+class FixtureTemplateRerunTest(unittest.TestCase):
+    def test_a_second_suite_in_the_same_process_builds_a_new_fixture(self) -> None:
+        """A cached fixture never outlives the module cleanup that removes its directory."""
+        run = _run_as_two_suites([
+            "tools.test_admit_paths.AdmitPathsTest.test_admission_commit_merges_into_the_pull_request",
+        ])
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
 
 
 class _Fixture:
@@ -192,7 +222,14 @@ class _Fixture:
             return
         self._build(records)
         store = tempfile.TemporaryDirectory(prefix="nk-admit-fixture-")
-        unittest.addModuleCleanup(store.cleanup)
+
+        def forget_and_remove() -> None:
+            # Forget the template with its directory, so a later run in the same process
+            # builds a new fixture instead of copying a removed path.
+            _FIXTURE_TEMPLATES.pop(key, None)
+            store.cleanup()
+
+        unittest.addModuleCleanup(forget_and_remove)
         template = Path(store.name) / "fixture"
         shutil.copytree(self.tmp, template)
         _FIXTURE_TEMPLATES[key] = (template, self.base)
