@@ -2917,7 +2917,13 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(!nk_launch_remove_left_behind_run_files("", own, &removed, &in_use, &failed));
 
     if (file_link) assert(remove(link_path) == 0);
+    /* The folder link itself, never what it leads to: a junction is removed as a folder, a
+       POSIX symbolic link as a file. */
+#if defined(_WIN32) || defined(_WIN64)
     if (folder_linked) assert(test_rmdir(folder_link) == 0);
+#else
+    if (folder_linked) assert(unlink(folder_link) == 0);
+#endif
     assert(remove(own_path) == 0 && remove(other_path) == 0 && remove(target) == 0);
     assert(test_rmdir(folder_path) == 0);
     assert(test_rmdir(dir) == 0);
