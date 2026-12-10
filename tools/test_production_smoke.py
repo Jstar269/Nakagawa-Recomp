@@ -20,7 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Iterator
 import unittest
 from unittest import mock
 
@@ -151,6 +151,22 @@ def build_synthetic_decrypted_prx() -> bytes:
 #: and removed with the module. See ``shared_object_cache``.
 _SHARED_OBJECT_CACHE: list[Path] = []
 
+#: The variables that let a package build take objects compiled by someone else: the
+#: object cache and the shared library cache. A caller's value never reaches a build
+#: here: the builds that share objects pin the module's cache, and the builds whose
+#: subject is compilation run with none (#4167).
+CALLER_CACHE_VARIABLES = (
+    package_cache.OBJECT_CACHE_DIR_ENV,
+    package_cache.SHARED_LIBRARY_CACHE_DIR_ENV,
+)
+
+
+def without_caller_caches(environment: dict[str, str]) -> dict[str, str]:
+    """A copy of ``environment`` with no object or shared library cache in it."""
+    return {name: value for name, value in environment.items()
+            if name not in CALLER_CACHE_VARIABLES}
+
+
 def setUpModule() -> None:
     """The package plans build the live HLE manifest in title_codegen_plan, which reads
     hle_manifest.build_manifest by name at call time. LIVE_MEMO serves those builds (#4087)."""
@@ -163,7 +179,8 @@ def setUpModule() -> None:
     _SHARED_OBJECT_CACHE[:] = [cache_root]
 
 
-def shared_object_cache() -> Any:
+@contextlib.contextmanager
+def shared_object_cache() -> Iterator[None]:
     """Send the package builds made inside this context through the module's object cache.
 
     Most package builds here exercise paths, reports and refusals, not compilation, yet
@@ -174,18 +191,23 @@ def shared_object_cache() -> Any:
     compile command and the preprocessed source (``package_cache.object_cache_key``), so
     an object is reused only for the same compile; any changed input compiles afresh
     (``TestSharedObjectCache``). The cache is a new temporary folder for each run of the
-    module, so nothing carries over between runs.
+    module, so nothing carries over between runs. A caller's shared library cache is
+    taken out of the environment for the same reason, so no object from outside the
+    module reaches these builds.
 
-    Builds whose subject is compilation itself stay outside it:
+    Builds whose subject is compilation itself stay outside it and run with no cache
+    (``without_caller_caches``):
     ``test_package_action_runs_production_smoke_and_emits_deterministic_contract`` builds
     cold, and ``test_compiled_stage_packages_the_bytes_regeneration_packages`` compares
     a cold compile against the cached one.
     """
     if not _SHARED_OBJECT_CACHE:
         raise AssertionError("setUpModule did not create the shared object cache")
-    return mock.patch.dict(
+    with mock.patch.dict(
         os.environ, {package_cache.OBJECT_CACHE_DIR_ENV: str(_SHARED_OBJECT_CACHE[0])}
-    )
+    ):
+        os.environ.pop(package_cache.SHARED_LIBRARY_CACHE_DIR_ENV, None)
+        yield
 
 
 class TestProductionSmoke(unittest.TestCase):
@@ -796,6 +818,14 @@ class TestProductionSmokePackage(unittest.TestCase):
                           if "sdl3 dependency is missing" in line.lower())
             self.skipTest(reason.strip())
 
+    def assert_compiled_without_a_cache(self, run: subprocess.CompletedProcess) -> None:
+        """The package route used no object or shared library cache: it prints its
+        ``OBJECT_CACHE:`` count (and any ``SHARED_LIBRARY:`` line) only when it has one,
+        so a build that took any object from a cache fails here (#4190 review)."""
+        lines = (run.stdout + run.stderr).splitlines()
+        reuse = [line for line in lines if line.startswith(("OBJECT_CACHE:", "SHARED_LIBRARY:"))]
+        self.assertEqual(reuse, [], "a build whose subject is compilation used a cache")
+
     def skip_if_sdl3_toolchain_unavailable(self):
         """Prerequisite probe for in-process ``build_package`` calls.
 
@@ -1282,7 +1312,11 @@ class TestProductionSmokePackage(unittest.TestCase):
         if not all(shutil.which(name) for name in required):
             self.skipTest("WINDOWS_ONLY: the production package route requires mingw32-make, gcc, and pwsh")
 
-        env = os.environ.copy()
+        # This test's subject is compilation: both packages compile every object
+        # themselves. A caller's object or shared library cache would let them take
+        # objects compiled elsewhere and pass without compiling anything (#4190 review),
+        # so the child environment carries none, and the route prints no reuse line.
+        env = without_caller_caches(dict(os.environ))
         selected_executable = self.root / "EBOOT.BIN"
         shutil.copyfile(self.fixture_dir / "guest.prx", selected_executable)
         command = self.package_command(executable=selected_executable)
@@ -1291,6 +1325,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         )
         self.skip_if_toolchain_unusable(first)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assert_compiled_without_a_cache(first)
         package_path = self.build_dir / "package.json"
         report_path = self.build_dir / "build-report.json"
         package_bytes = package_path.read_bytes()
@@ -1349,6 +1384,7 @@ class TestProductionSmokePackage(unittest.TestCase):
             command, cwd=ROOT, env=env, capture_output=True, text=True
         )
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assert_compiled_without_a_cache(second)
         self.assertEqual(package_path.read_bytes(), package_bytes)
         self.assertEqual(report_path.read_bytes(), report_bytes)
         self.assertEqual(generator.verify(self.build_dir, mode="aot"), 0)
@@ -1489,11 +1525,12 @@ class TestProductionSmokePackage(unittest.TestCase):
             json.dumps(library, sort_keys=True) + "\n", encoding="utf-8"
         )
 
-        env = os.environ.copy()
+        env = without_caller_caches(dict(os.environ))
         for name in ("RECOMP_OPT", "RECOMP_FLAGS"):
             env.pop(name, None)
         # The module's object cache instead of the data folder's empty one (#4167); the
-        # subject here is the ISO's ELF and the report, not compilation.
+        # subject here is the ISO's ELF and the report, not compilation. A caller's shared
+        # library cache is left out, so the CLI uses the test data folder's own.
         with shared_object_cache():
             env[package_cache.OBJECT_CACHE_DIR_ENV] = os.environ[package_cache.OBJECT_CACHE_DIR_ENV]
         ucrt_bin = Path("C:/msys64/ucrt64/bin")
@@ -1764,10 +1801,10 @@ class TestCodegenStageReuse(unittest.TestCase):
         regenerated = built_bytes(output_dir)
         shutil.move(output_dir, self.root / "regenerated")
 
-        with mock.patch.dict(os.environ):
-            os.environ.pop(package_cache.OBJECT_CACHE_DIR_ENV, None)
+        with mock.patch.dict(os.environ, without_caller_caches(dict(os.environ)), clear=True):
             _package, reused_output = self.build(output_dir, reuse_aot_stage=stage)
         self.assertNotIn("OBJECT_CACHE:", reused_output)
+        self.assertNotIn("SHARED_LIBRARY:", reused_output)
         self.assertIn("AOT_STAGE_REUSE: ACCEPTED AOT_STAGE_ACCEPTED", reused_output)
         reused = built_bytes(output_dir)
         self.assertEqual(sorted(reused), sorted(regenerated))
@@ -1810,6 +1847,25 @@ class TestSharedObjectCache(unittest.TestCase):
         self.assertIsNotNone(cache)
         self.assertEqual(cache.root, _SHARED_OBJECT_CACHE[0])
         self.assertNotIn(package_cache.OBJECT_CACHE_DIR_ENV, environment)
+
+    def test_a_callers_cache_never_reaches_a_build_here(self):
+        caller = {
+            package_cache.OBJECT_CACHE_DIR_ENV: str(Path(tempfile.gettempdir()) / "caller-objects"),
+            package_cache.SHARED_LIBRARY_CACHE_DIR_ENV: str(
+                Path(tempfile.gettempdir()) / "caller-libraries"),
+            "NK_SMOKE_UNRELATED": "kept",
+        }
+        with mock.patch.dict(os.environ, caller):
+            cold = without_caller_caches(dict(os.environ))
+            for name in CALLER_CACHE_VARIABLES:
+                self.assertNotIn(name, cold)
+            self.assertEqual(cold["NK_SMOKE_UNRELATED"], "kept")
+            with shared_object_cache():
+                self.assertEqual(os.environ[package_cache.OBJECT_CACHE_DIR_ENV],
+                                 str(_SHARED_OBJECT_CACHE[0]))
+                self.assertNotIn(package_cache.SHARED_LIBRARY_CACHE_DIR_ENV, os.environ)
+            for name, value in caller.items():
+                self.assertEqual(os.environ[name], value)
 
     def test_a_changed_input_is_never_served_the_stored_object(self):
         cache = package_cache.ObjectCache(_SHARED_OBJECT_CACHE[0])
