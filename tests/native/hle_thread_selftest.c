@@ -20631,9 +20631,10 @@ static void test_savedata_host_out_of_memory_reading_sfo(void) {
            "a READDATA never reads the PARAM.SFO into a buffer smaller than the file");
     expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
            "a PARAM.SFO read one byte short of memory still asks for exactly the file's size");
-    sr_savedata_test_alloc_expect(0u);
 
-    /* No memory at all. */
+    /* No memory at all. The expected size stays armed through every savedata call below, the
+     * recovery LOAD included, so a wrong-size request is refused before any read on every path. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
     sr_savedata_test_alloc_limit(0u);
     expect(sdt_run(2u, "NKHEAP", "SLOT") == 0x80110305u && MEM_R8(SDT_BUF) == 0xeeu &&
                MEM_R32(SDT_PARAM + 0x7cu) == 0x40u,
@@ -20654,10 +20655,18 @@ static void test_savedata_host_out_of_memory_reading_sfo(void) {
     sdt_param(10u /* DELETE */, "NKHEAP", "SLOT", "");
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110345u && nk_platform_file_exists(path),
            "a DELETE in the same case is an access error and deletes nothing");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "a PARAM.SFO read with no memory at all still asks for exactly the file's size");
 
+    /* Recovery: memory again, the expected size still armed. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
     sr_savedata_test_alloc_limit(SIZE_MAX);
     expect(sdt_run(2u, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
            "the save loads again once the host has memory");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "the recovery load's PARAM.SFO read asks for exactly the file's size");
+    /* The guard is disarmed only after the last savedata call of this test. */
+    sr_savedata_test_alloc_expect(0u);
     sdt_root_end(root, old);
 }
 
