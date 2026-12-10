@@ -11,6 +11,7 @@ as a record.
 Start here if you want to play or try the project rather than change it:
 
 - [`../README.md`](../README.md): what the project is, the download and the quick start.
+- [`FIRST_GAME.md`](FIRST_GAME.md): your first game on Windows, from the download to your saves.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md): what the current release does, and how to check the download.
@@ -29,7 +30,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | When you are about to | Read |
 | --- | --- |
 | Get the project building at all | [`README.md`](../README.md), [`SETUP.md`](SETUP.md), [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md), [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) |
-| Play a game you own in the native player | [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) |
+| Play a game you own in the native player | [`FIRST_GAME.md`](FIRST_GAME.md) (the first-time walkthrough on Windows), then [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) |
 | Run the source-owned showcase demos right now | [`SHOWCASE.md`](SHOWCASE.md) |
 | Check title and subsystem compatibility | [`COMPATIBILITY.md`](COMPATIBILITY.md) |
 | Audit user-supplied parser limits and hostile-input evidence | [`PARSER_SAFETY_INVENTORY.json`](PARSER_SAFETY_INVENTORY.json) — per-boundary evidence for #319; an inventory is not issue completion |
@@ -224,6 +225,7 @@ Every substantial document carries one status.
 | `CODE_TOUR.md` | CURRENT | Newcomer route through the code, disc image to frame on screen (source remains authoritative) |
 | `ARCHIVE_VFS.md` | CURRENT | Read-only archive-backed VFS: XB mounts, member lookup and loose-content routes (#298) |
 | `SETUP.md` | CURRENT | Supported toolchain; declared authority for setup claims, including the optional local symbol reference (`FindSymbol`) |
+| `FIRST_GAME.md` | CURRENT | User guide: your first game on Windows, from the download to your saves |
 | `YOUR_OWN_GAMES.md` | CURRENT | User guide: own-game input, unencrypted files, ownership and current limits |
 | `COMPATIBILITY.md` | CURRENT | Per-title and subsystem compatibility states and semantic boundaries |
 | `STATUS.md` | CURRENT | Project status summary: live work areas, execution-contract state and evidence boundary; live GitHub Issues win |
