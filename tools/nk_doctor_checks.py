@@ -1273,7 +1273,9 @@ def linux_sdl3_gap() -> str | None:
 #     whether the title's link resolves the loader, so a library of the link's own that defines
 #     it counts too: the title links to that definition the same way;
 #   - anything else (no status, no reference reported, a link that stopped before resolving
-#     symbols) is no answer, and no answer is never "found": the check names the failure.
+#     symbols, or one where another library is missing and nothing defines the entry point:
+#     GNU ld then names the missing library and reports no undefined reference) is no answer,
+#     and no answer is never "found": the check names the failure, the linker's words included.
 # The header and the loader are separate recipe lines, each in its own shell.
 _VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
 _VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"

@@ -1095,7 +1095,6 @@ class NkCliProgressTests(unittest.TestCase):
             # LDFLAGS, and under each flag that makes an unresolved symbol legal.
             self.assertFalse(probe(LIBS="-lm")[1])
             self.assertFalse(probe(LIBS="-lm", LDFLAGS="")[1])
-            self.assertFalse(probe(LIBS="-lnk_absent_only_4097", LDFLAGS=f"-L{any_folder}")[1])
             for lenient in ("-Wl,--unresolved-symbols=ignore-all", "-Wl,--warn-unresolved-symbols",
                             "-Wl,-z,undefs", "-Wl,--allow-shlib-undefined"):
                 with self.subTest(lenient=lenient):
@@ -1117,13 +1116,17 @@ class NkCliProgressTests(unittest.TestCase):
             shared(static / "libnk_shim_4097.so")
             self.assertTrue(probe(LIBS=f"-L{static} -lnk_shim_4097")[1])
             self.assertFalse(probe(LIBS=f"-L{static} -lnk_shim_4097 -lvulkan_nk_4097_absent")[1])
-            # No answer is never "found": a LIBS the shell cannot parse, or a link that stops
-            # before it resolves a symbol, is named instead.
+            # No answer is never "found": a LIBS the shell cannot parse, a link that stops
+            # before it resolves a symbol, or one where another library is missing and nothing
+            # defines the entry point (GNU ld then reports the missing library and no undefined
+            # reference, so the loader's absence is not shown) is named instead.
             for libs, ldflags, reason in (
                     ("-lvulkan_nk_4053 \"unterminated", f"-L{any_folder}",
                      "did not run the link check"),
                     ("-lvulkan_nk_4053", f"-L{any_folder} -Wl,--nk-no-such-option",
-                     "reported neither a definition nor an unresolved reference")):
+                     "reported neither a definition nor an unresolved reference"),
+                    ("-lnk_absent_only_4097", f"-L{any_folder}",
+                     "reported neither .*cannot find -lnk_absent_only_4097")):
                 with self.subTest(libs=libs, ldflags=ldflags), self.assertRaisesRegex(
                         nk_doctor_checks.VulkanProbeUnanswered, reason):
                     probe(LIBS=libs, LDFLAGS=ldflags)
