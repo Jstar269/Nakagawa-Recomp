@@ -2569,9 +2569,10 @@ class TestPresenterContract(unittest.TestCase):
         # The arguments are display-smoke's own, so its runtime objects are reused, not rebuilt.
         smoke = makefile.split("\ndisplay-smoke:\n", 1)[1].split("\n\n", 1)[0]
         args = makefile.split("\nDISPLAY_SMOKE_TITLE_ARGS = ", 1)[1].split("\ndisplay-smoke-twin-refusal:", 1)[0]
-        self.assertEqual(sorted(args.replace("\\\n\t", " ").split()),
-                         sorted(smoke.split("$(MAKE) all", 1)[1].split("\n\t\"$(PYTHON)\"", 1)[0]
-                                .replace("\\\n\t\t", " ").split()))
+        def words(text: str) -> list[str]:
+            return sorted(word for word in text.split() if word != chr(92))   # without line continuations
+
+        self.assertEqual(words(args), words(smoke.split("$(MAKE) all", 1)[1].split("\n\t\"$(PYTHON)\"", 1)[0]))
         source = display_generator.twin_refusal_title_source()
         self.assertIn(f"sr_register(0x{display_generator.ENTRY:08x}u, twin_title_entry);", source)
         self.assertIn("count == 0x00100000u && size == 8u", source)
