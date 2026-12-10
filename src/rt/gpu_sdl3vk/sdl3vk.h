@@ -430,6 +430,21 @@ int  sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max);
  * input: a press between two samples is not lost the way a held state would be. */
 uint32_t sdl3vk_take_pad_pulses(void);
 
+/* ---- the on-screen touch pad (#4211) ---------------------------------------------------
+ * What the in-game UI draws (ace_ui.h, AceUiFrame.touch_pad) for a pixel_w x pixel_h image of
+ * the window: the area the pad lies in, in the image's pixels, and what fingers hold now.
+ * Returns 1 when the pad shows: fingers reach the game (Android, SR_TOUCH_PAD not off), no
+ * controller is open, neither the overlay nor the on-screen keyboard has the input, and the
+ * app is in the foreground; 0 otherwise, with *out untouched. The zones are nk_touch_zones of
+ * that area, the table fingers are mapped by, so the drawing and the presses cannot drift. */
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
+/* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
+ * window opens), so the pad may show once no controller is open. */
+int sdl3vk_touch_routed(void);
+/* SR_TOUCH_PAD (pure): 0 for "0" or "off" (any case), which turns the pad off, routing and
+ * drawing both; 1 for anything else, unset included. */
+int sdl3vk_touch_pad_setting(const char *value);
+
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
  * them reaches the game, and Esc no longer closes the window. Losing the open pad asks for

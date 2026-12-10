@@ -1825,6 +1825,110 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 13, circle_x, circle_y);
     (void)mbtn_test_sample(&lx, &ly);
 
+    /* The pad the in-game UI draws (#4211), in a 2400 x 1080 window with a cutout strip on its
+     * left and the system's gesture strip along its bottom: the view's area is the window's
+     * safe area in the image's pixels, at the window's size and at half of it, and a finger the
+     * real event path routes presses each zone of nk_touch_zones(view area) where it is drawn:
+     * half a pixel inside a disc's rim, not half a pixel outside it, and nothing in a strip.
+     * The pad hides while a controller is open, the overlay or the on-screen keyboard has the
+     * input, the app is in the background or the routing is off, and SR_TOUCH_PAD reads 0 and
+     * "off" as off. */
+    {
+        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f};
+        NkTouchPadView view, half;
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        s_touch_test_window.w = 2400.0f;
+        s_touch_test_window.h = 1080.0f;
+        s_touch_test_window.area = safe;
+        memset(&view, 0, sizeof view);
+        memset(&half, 0, sizeof half);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && view.area.x == safe.x &&
+                    view.area.y == safe.y && view.area.w == safe.w && view.area.h == safe.h &&
+                    view.pressed == 0 && view.lx == 128 && view.ly == 128,
+                    "the pad's view at the window's size is %.1f,%.1f %.1fx%.1f 0x%x, expected the "
+                    "safe area and nothing held", (double)view.area.x, (double)view.area.y,
+                    (double)view.area.w, (double)view.area.h, view.pressed);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.area.x == 55.0f &&
+                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f,
+                    "the pad's view at half the window's size is %.1f,%.1f %.1fx%.1f",
+                    (double)half.area.x, (double)half.area.y, (double)half.area.w,
+                    (double)half.area.h);
+        nk_touch_zones(&view.area, z);
+        const NkTouchZone *c = &z[NK_TOUCH_ZONE_CROSS];
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, (c->cx + c->r - 0.5f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a finger inside the drawn Cross's rim did not press it (0x%x)", seen);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && (view.pressed & cross),
+                    "the pad's view does not show the held Cross (0x%x)", view.pressed);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 21, (c->cx + c->r + 0.5f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & cross) == 0, "a finger outside the drawn Cross's rim pressed it (0x%x)",
+                    seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 21, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        /* The stick, drawn round its zone: a finger in it dragged right past its rim takes the nub. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 22, z[NK_TOUCH_ZONE_STICK].cx / 2400.0f,
+                          z[NK_TOUCH_ZONE_STICK].cy / 1080.0f);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 22,
+                          (z[NK_TOUCH_ZONE_STICK].cx + 2.0f * z[NK_TOUCH_ZONE_STICK].r) / 2400.0f,
+                          z[NK_TOUCH_ZONE_STICK].cy / 1080.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(lx == 255 && ly == 128, "the drawn stick dragged past its rim gave %u,%u", lx, ly);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && view.lx == 255 &&
+                    view.ly == 128, "the pad's view shows the stick at %u,%u", view.lx, view.ly);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 22, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        /* A finger in the cutout strip, level with L, presses nothing. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 55.0f / 2400.0f,
+                          z[NK_TOUCH_ZONE_L].cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen == 0 && lx == 128 && ly == 128,
+                    "a finger in the cutout strip gave 0x%x %u,%u", seen, lx, ly);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 23, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+
+        /* Where the pad hides. */
+        memset(&view, 0, sizeof view);
+        view.pressed = 0xA5A5u;
+        sdl3vk_set_text_claim(1);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0 && view.pressed == 0xA5A5u,
+                    "the pad shows while the on-screen keyboard has the input");
+        sdl3vk_set_text_claim(0);
+        sdl3vk_set_input_claim(pause_test_sink, &sink);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                    "the pad shows while the overlay has the input");
+        sdl3vk_set_input_claim(NULL, NULL);
+        s_app_background = 1;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0, "the pad shows in the background");
+        s_app_background = 0;
+        {
+            /* A stand-in for an open controller: only its presence is read. */
+            SDL_Gamepad *pad = s_pad;
+            s_pad = (SDL_Gamepad *)&sink;
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                        "the pad shows with a controller open");
+            s_pad = pad;
+        }
+        s_touch_routed = 0;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                    "the pad shows with the touch routing off");
+        s_touch_routed = 1;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(0, 1080, &view) == 0 &&
+                    sdl3vk_touch_pad_view(2400, 1080, NULL) == 0,
+                    "the pad's view takes an empty image or no view");
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1, "the pad does not show again");
+        TOUCH_CHECK(sdl3vk_touch_pad_setting(NULL) && sdl3vk_touch_pad_setting("") &&
+                    sdl3vk_touch_pad_setting("1") && sdl3vk_touch_pad_setting("on") &&
+                    !sdl3vk_touch_pad_setting("0") && !sdl3vk_touch_pad_setting("off") &&
+                    !sdl3vk_touch_pad_setting("OFF"),
+                    "SR_TOUCH_PAD is not read as 0 and off for off, anything else for on");
+        memset(&s_touch_test_window, 0, sizeof s_touch_test_window);
+    }
+
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
     nk_touch_controls_init(&s_touch);
     sdl3vk_reset_input_profile();
@@ -3646,13 +3750,19 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
-    /* ---- touch controls (#3444 stage 5): the layout takes the window's shape ----------- */
+    /* ---- touch controls (#3444 stage 5, #4211): the layout takes the window's pixels, and
+     * the pad's area (its safe area) lies inside them ------------------------------------ */
     {
         int w = 0, h = 0;
+        float ww = 0.0f, wh = 0.0f;
+        NkTouchArea area;
         const int sized = SDL_GetWindowSizeInPixels(s_win, &w, &h) && w > 0 && h > 0;
-        if (!sized || touch_view_aspect() != (float)w / (float)h) {
-            fprintf(stderr, "touch: the layout's aspect %f is not the %dx%d window's\n",
-                    (double)touch_view_aspect(), w, h);
+        touch_window_area(&ww, &wh, &area);
+        if (!sized || ww != (float)w || wh != (float)h || area.w <= 0.0f || area.h <= 0.0f ||
+            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh) {
+            fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
+                            "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
+                    (double)area.y, (double)area.w, (double)area.h, w, h);
             ok = 0;
         }
     }

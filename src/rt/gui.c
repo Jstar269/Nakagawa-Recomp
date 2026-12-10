@@ -1469,6 +1469,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
     AceReadoutView view;
+    NkTouchPadView touch_pad;
     char logic[64];
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
@@ -1554,6 +1555,9 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         if (!f.reduce_motion && s_host_toast_until_ns - now < 300000000ull)
             f.host_toast_alpha = (float)(s_host_toast_until_ns - now) / 300000000.0f;
     }
+    /* The on-screen touch pad (#4211), in any mode, while fingers reach the game and no
+     * controller is open: drawn from the zones the fingers are pressed by. */
+    if (sdl3vk_touch_pad_view(f.pixel_w, f.pixel_h, &touch_pad)) f.touch_pad = &touch_pad;
     s_ui_dialog_asked = f.dialog != NULL || f.save_list != NULL;
     if (!ace_ui_frame_wants(&f)) return 0;
     AceUiTarget t;
@@ -1683,6 +1687,18 @@ static void gui_ace_ui_init(void) {
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);
     ace_confirm(ACE_FEATURE_NOTICE);
+}
+
+/* The on-screen touch pad (#4211) is drawn by the same UI pass, in an authentic run too, where
+ * fingers reach the game (Android). The UI is made here, at start, unless an earlier step made
+ * it, whether or not a controller is open now. A window that cannot make it says so once: the
+ * fingers still press the zones, unseen. */
+static void gui_touch_pad_init(void) {
+    char error[256] = "";
+    if (s_ui_ready || !sdl3vk_touch_routed()) return;
+    if (!gui_ui_create(error, sizeof(error)))
+        fprintf(stderr, "TOUCH_PAD: the on-screen pad cannot be drawn (%s); touch still reaches "
+                        "the game\n", error[0] ? error : "unknown");
 }
 
 /* The cheats marker (cheats.h, #2639) is drawn by the same UI pass, in an authentic run too. The
@@ -2189,6 +2205,7 @@ void gui_init(const char *title) {
                 gui_ace_ui_init();
                 gui_host_toast_init();
                 gui_cheats_marker_init();
+                gui_touch_pad_init();
                 gui_ace_smooth_init();
                 gui_wide_init();   /* after smooth motion, which it steps aside for */
                 gui_upscale_init();
@@ -5578,6 +5595,12 @@ int sdl3vk_window_scales(float *display_scale, float *pixels_per_point) {
     return 1;
 }
 int sdl3vk_hud_mode(void) { return SDL3VK_HUD_OFF; }
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
+    (void)pixel_w;
+    (void)pixel_h;
+    (void)out;
+    return 0;
+}
 const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
     (void)rate;
     if (buf && cap) buf[0] = '\0';

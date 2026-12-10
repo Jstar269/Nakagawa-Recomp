@@ -983,6 +983,134 @@ static void cell_dialogs(void) {
     nk_ui_destroy(ui);
 }
 
+/* ---- the on-screen touch pad (#4211) --------------------------------------------------------
+ * The pad's views: phones in landscape with no strips, with a display cutout's strip and with
+ * the system's gesture strips; a 16:9 window; and a small one, where the layout is the smallest
+ * one and drawn smaller. */
+typedef struct {
+    int w, h;
+    float scale;
+    NkTouchArea area;
+    const char *name;
+} TouchPadCase;
+
+static const TouchPadCase k_touch_pad_cases[] = {
+    {2400, 1080, 2.75f, {0.0f, 0.0f, 2400.0f, 1080.0f}, "phone"},
+    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f}, "phone_cutout"},
+    {2340, 1080, 2.5f, {0.0f, 0.0f, 2244.0f, 1017.0f}, "phone_gestures"},
+    {1920, 1080, 1.0f, {48.0f, 24.0f, 1824.0f, 984.0f}, "wide_strips"},
+    {960, 544, 1.0f, {0.0f, 0.0f, 960.0f, 544.0f}, "small"},
+};
+
+static AceUiFrame frame_touch_pad(const TouchPadCase *c, NkTouchPadView *view, uint32_t pressed,
+                                  uint8_t lx, uint8_t ly) {
+    AceUiFrame f;
+    memset(&f, 0, sizeof(f));
+    memset(view, 0, sizeof(*view));
+    view->area = c->area;
+    view->pressed = pressed;
+    view->lx = lx;
+    view->ly = ly;
+    f.pixel_w = c->w;
+    f.pixel_h = c->h;
+    f.display_scale = c->scale;
+    f.now_s = 1.0;
+    f.reduce_motion = 1;
+    f.touch_pad = view;
+    return f;
+}
+
+/* Layout: a frame with only the pad is wanted; every zone's ground is exactly the zone fingers
+ * press (nk_touch_zones, the mapping's table); the shapes stop at the room they are given; and
+ * laid out, the pad's art draws over exactly the zones' extent in the image's pixels (the view
+ * box is the image), with each zone's words inside it. */
+static void cell_touch_pad(void) {
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_blocks;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "touch pad: nk_ui_create failed");
+    for (size_t k = 0; k < sizeof(k_touch_pad_cases) / sizeof(k_touch_pad_cases[0]); k++) {
+        const TouchPadCase *c = &k_touch_pad_cases[k];
+        NkTouchPadView view;
+        AceUiFrame f = frame_touch_pad(c, &view, 0u, 128, 128);
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        NkUiShape shapes[ACE_UI_TOUCH_PAD_SHAPES];
+        nk_touch_zones(&view.area, z);
+        CHECK(ace_ui_frame_wants(&f), "%s: a frame with only the touch pad is not wanted", c->name);
+        const size_t n = ace_ui_touch_pad_shapes(&view, shapes, ACE_UI_TOUCH_PAD_SHAPES);
+        CHECK(n > (size_t)NK_TOUCH_ZONE_COUNT && n <= ACE_UI_TOUCH_PAD_SHAPES,
+              "%s: the pad has %u shapes", c->name, (unsigned)n);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT && (size_t)i < n; i++) {
+            const NkUiShape *s = &shapes[i];
+            if (z[i].round) {
+                CHECK(s->kind == NK_UI_SHAPE_CIRCLE && s->v[0] == z[i].cx && s->v[1] == z[i].cy &&
+                      s->v[2] == z[i].r,
+                      "%s: zone %d is drawn as kind %d at %.2f,%.2f r %.2f, pressed as a disc at "
+                      "%.2f,%.2f r %.2f", c->name, i, (int)s->kind, (double)s->v[0], (double)s->v[1],
+                      (double)s->v[2], (double)z[i].cx, (double)z[i].cy, (double)z[i].r);
+            } else {
+                CHECK(s->kind == NK_UI_SHAPE_RECT && s->v[0] == z[i].x && s->v[1] == z[i].y &&
+                      s->v[2] == z[i].w && s->v[3] == z[i].h,
+                      "%s: zone %d is drawn as kind %d at %.2f,%.2f %.2fx%.2f, pressed as the "
+                      "rectangle %.2f,%.2f %.2fx%.2f", c->name, i, (int)s->kind, (double)s->v[0],
+                      (double)s->v[1], (double)s->v[2], (double)s->v[3], (double)z[i].x,
+                      (double)z[i].y, (double)z[i].w, (double)z[i].h);
+            }
+        }
+        /* The extent of every zone, in the image's pixels. */
+        float ext[4] = {z[0].x, z[0].y, z[0].x + z[0].w, z[0].y + z[0].h};
+        for (int i = 1; i < NK_TOUCH_ZONE_COUNT; i++) {
+            if (z[i].x < ext[0]) ext[0] = z[i].x;
+            if (z[i].y < ext[1]) ext[1] = z[i].y;
+            if (z[i].x + z[i].w > ext[2]) ext[2] = z[i].x + z[i].w;
+            if (z[i].y + z[i].h > ext[3]) ext[3] = z[i].y + z[i].h;
+        }
+        float density = 1.0f;
+        const NkUiDrawList *list = ui ? build(ui, &f, &density) : NULL;
+        int art[4] = {0, 0, 0, 0};
+        CHECK(list != NULL && element_bounds(list, ACE_UI_ID_TOUCH_PAD_ART, art),
+              "%s: the pad's art drew nothing", c->name);
+        CHECK(art[0] >= (int)ext[0] - 1 && art[0] <= (int)ext[0] + 1 &&
+              art[1] >= (int)ext[1] - 1 && art[1] <= (int)ext[1] + 1 &&
+              art[2] >= (int)(ext[2] + 0.5f) - 1 && art[2] <= (int)(ext[2] + 0.5f) + 1 &&
+              art[3] >= (int)(ext[3] + 0.5f) - 1 && art[3] <= (int)(ext[3] + 0.5f) + 1,
+              "%s: the pad's art covers %d,%d-%d,%d, its zones %.1f,%.1f-%.1f,%.1f", c->name, art[0],
+              art[1], art[2], art[3], (double)ext[0], (double)ext[1], (double)ext[2], (double)ext[3]);
+        static const int named[] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,
+                                    NK_TOUCH_ZONE_START};
+        for (size_t i = 0; list && i < sizeof(named) / sizeof(named[0]); i++) {
+            const NkTouchZone *q = &z[named[i]];
+            int words[4] = {0, 0, 0, 0};
+            const NkUiId id = ACE_UI_ID_TOUCH_PAD_LABEL + (NkUiId)(4 * named[i]) + 2u;
+            CHECK(element_bounds(list, id, words), "%s: zone %d has no words", c->name, named[i]);
+            CHECK(words[0] >= (int)q->x - 1 && words[1] >= (int)q->y - 1 &&
+                  words[2] <= (int)(q->x + q->w) + 1 && words[3] <= (int)(q->y + q->h) + 1,
+                  "%s: zone %d's words %d,%d-%d,%d lie outside it (%.1f,%.1f %.1fx%.1f)", c->name,
+                  named[i], words[0], words[1], words[2], words[3], (double)q->x, (double)q->y,
+                  (double)q->w, (double)q->h);
+        }
+    }
+    /* No view: no shapes; room for five: five written and nothing past them. */
+    {
+        NkTouchPadView view;
+        NkUiShape shapes[8];
+        AceUiFrame f = frame_touch_pad(&k_touch_pad_cases[0], &view, 0u, 128, 128);
+        memset(shapes, 0x5A, sizeof(shapes));
+        CHECK(ace_ui_touch_pad_shapes(NULL, shapes, 8u) == 0u, "no view gave shapes");
+        CHECK(ace_ui_touch_pad_shapes(&view, shapes, 5u) == 5u, "room for five did not give five");
+        const unsigned char *rest = (const unsigned char *)&shapes[5];
+        int untouched = 1;
+        for (size_t i = 0; i < sizeof(shapes) - 5u * sizeof(shapes[0]); i++)
+            if (rest[i] != 0x5A) untouched = 0;
+        CHECK(untouched, "room for five: a shape was written past them");
+        f.touch_pad = NULL;
+        CHECK(!ace_ui_frame_wants(&f), "a frame with nothing on it is wanted");
+    }
+    nk_ui_destroy(ui);
+}
+
 /* ---- gpu ------------------------------------------------------------------------------------- */
 
 typedef struct {
@@ -1776,6 +1904,119 @@ static void cell_gpu_toast_small(const char *dir, const NkUiTextBackend *text) {
     gpu_close();
 }
 
+/* Whether the pixel at (x, y) is inside the image and still the frame's colour; -1 off the
+ * image. */
+static int touch_pad_frame_at(int w, int h, float x, float y, uint32_t frame_colour) {
+    const int px = (int)x, py = (int)y;
+    if (x < 0.0f || y < 0.0f || px >= w || py >= h) return -1;
+    return pixel(w, px, py) == frame_colour;
+}
+
+/* The pad drawn on a device of each case's size, over the cleared frame: every zone's ground
+ * covers the frame two pixels inside each edge (the disc's rim, the rectangle's sides) and
+ * leaves it alone two pixels outside, a strip outside the area is the frame's, and nothing is
+ * drawn outside the list's commands. Then, at the phone's size, with Cross, Up and Start held
+ * and the stick pushed up and right. Each picture is written to
+ * <dir>/ace_ui_selftest_touch_<case>.ppm for review. */
+static void touch_pad_picture(AceUi *ui, const NkUiTextBackend *text, const TouchPadCase *c,
+                              uint32_t pressed, uint8_t lx, uint8_t ly, const char *suffix,
+                              uint32_t frame_colour, const char *dir) {
+    const int w = c->w, h = c->h;
+    NkTouchPadView view;
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    AceUiFrame f = frame_touch_pad(c, &view, pressed, lx, ly);
+    nk_touch_zones(&view.area, z);
+    CHECK(present(ui, &f, w, h, 0) == 1, "%s%s: the touch pad did not draw", c->name, suffix);
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+        const NkTouchZone *q = &z[i];
+        float in[4][2], out[4][2];
+        if (q->round) {
+            const float a = q->r - 2.0f, b = q->r + 2.0f;
+            const float pin[4][2] = {{q->cx - a, q->cy}, {q->cx + a, q->cy}, {q->cx, q->cy - a},
+                                     {q->cx, q->cy + a}};
+            const float pout[4][2] = {{q->cx - b, q->cy}, {q->cx + b, q->cy}, {q->cx, q->cy - b},
+                                      {q->cx, q->cy + b}};
+            memcpy(in, pin, sizeof(in));
+            memcpy(out, pout, sizeof(out));
+        } else {
+            const float pin[4][2] = {{q->x + 2.0f, q->cy}, {q->x + q->w - 2.0f, q->cy},
+                                     {q->cx, q->y + 2.0f}, {q->cx, q->y + q->h - 2.0f}};
+            const float pout[4][2] = {{q->x - 2.0f, q->cy}, {q->x + q->w + 2.0f, q->cy},
+                                      {q->cx, q->y - 2.0f}, {q->cx, q->y + q->h + 2.0f}};
+            memcpy(in, pin, sizeof(in));
+            memcpy(out, pout, sizeof(out));
+        }
+        for (int e = 0; e < 4; e++) {
+            CHECK(touch_pad_frame_at(w, h, in[e][0], in[e][1], frame_colour) == 0,
+                  "%s%s: zone %d is not drawn two pixels inside its edge at %.1f,%.1f (%06x)",
+                  c->name, suffix, i, (double)in[e][0], (double)in[e][1],
+                  pixel(w, (int)in[e][0], (int)in[e][1]));
+            CHECK(touch_pad_frame_at(w, h, out[e][0], out[e][1], frame_colour) != 0,
+                  "%s%s: zone %d is drawn two pixels outside its edge at %.1f,%.1f (%06x)",
+                  c->name, suffix, i, (double)out[e][0], (double)out[e][1],
+                  pixel(w, (int)out[e][0], (int)out[e][1]));
+        }
+    }
+    /* The strips outside the area stay the game's: beside L and below Start. */
+    if (c->area.x >= 4.0f)
+        CHECK(touch_pad_frame_at(w, h, c->area.x * 0.5f, z[NK_TOUCH_ZONE_L].cy, frame_colour) == 1,
+              "%s%s: the strip left of the area is drawn on", c->name, suffix);
+    if (c->area.y + c->area.h <= (float)h - 4.0f)
+        CHECK(touch_pad_frame_at(w, h, z[NK_TOUCH_ZONE_START].cx,
+                                 (c->area.y + c->area.h + (float)h) * 0.5f, frame_colour) == 1,
+              "%s%s: the strip under the area is drawn on", c->name, suffix);
+    /* The middle of the window, between the zones, is the game's. */
+    CHECK(touch_pad_frame_at(w, h, (float)w * 0.5f, (float)h * 0.45f, frame_colour) == 1,
+          "%s%s: the middle of the window is drawn on", c->name, suffix);
+    check_outside(text, &f, w, h, frame_colour, c->name);
+    char path[600];
+    snprintf(path, sizeof(path), "%s%sace_ui_selftest_touch_%s%s.ppm", dir ? dir : "",
+             dir ? "/" : "", c->name, suffix);
+    write_ppm(path, w, h);
+    printf("ace-ui-selftest: touch pad written to %s\n", path);
+}
+
+static void cell_gpu_touch_pad(const char *dir, const NkUiTextBackend *text) {
+    for (size_t k = 0; k < sizeof(k_touch_pad_cases) / sizeof(k_touch_pad_cases[0]); k++) {
+        const TouchPadCase *c = &k_touch_pad_cases[k];
+        char why[128] = "";
+        if (gpu_open(why, sizeof(why), c->w, c->h) <= 0) {
+            gpu_close();
+            printf("ace-ui-selftest: the %s touch pad SKIP (%s)\n", c->name, why);
+            continue;
+        }
+        AceUiInit init;
+        memset(&init, 0, sizeof(init));
+        init.get_instance_proc_addr = g.gipa;
+        init.instance = g.instance;
+        init.physical_device = g.physical;
+        init.device = g.device;
+        init.queue = g.queue;
+        init.queue_family = g.family;
+        init.frames_in_flight = 1;
+        init.text = text;
+        char error[256];
+        AceUi *ui = ace_ui_create(&init, error, sizeof(error));
+        CHECK(ui != NULL, "ace_ui_create for the %s touch pad: %s", c->name, error);
+        if (ui) {
+            AceUiFrame empty;
+            memset(&empty, 0, sizeof(empty));
+            empty.pixel_w = c->w;
+            empty.pixel_h = c->h;
+            empty.display_scale = c->scale;
+            CHECK(present(ui, &empty, c->w, c->h, 0) == 0, "an empty %s frame drew", c->name);
+            const uint32_t frame_colour = pixel(c->w, c->w / 2, c->h / 2);
+            touch_pad_picture(ui, text, c, 0u, 128, 128, "", frame_colour, dir);
+            if (k == 0)
+                touch_pad_picture(ui, text, c,
+                                  NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_UP_BIT | NK_PSP_BTN_START_BIT,
+                                  220, 40, "_held", frame_colour, dir);
+            ace_ui_destroy(ui);
+        }
+        gpu_close();
+    }
+}
+
 static int cell_gpu(const char *dir, const char *fonts_root) {
     const int w = 1280, h = 720;
     char why[128] = "";
@@ -2028,6 +2269,7 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
     }
     gpu_close();
     cell_gpu_toast_small(dir, text);
+    cell_gpu_touch_pad(dir, text);
 #if defined(NK_UI_WITH_SDL_TTF)
     nk_ui_ttf_destroy(ttf);
 #endif
@@ -2044,6 +2286,7 @@ int main(int argc, char **argv) {
     cell_logic_notice();
     cell_cheats_marker();
     cell_dialogs();
+    cell_touch_pad();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
 #endif
