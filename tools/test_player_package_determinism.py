@@ -124,7 +124,10 @@ PROJECT_AUTHORED_PREFIXES = ("assets/", "THIRD_PARTY_NOTICES/")
 GUEST_DERIVED_SUFFIXES = (".c", ".h", ".bin", ".toml")
 # The package files that record the manifest's own identity. Two routes that bind
 # the same guest to two different manifests must differ in exactly these.
-MANIFEST_IDENTIFIED = ("build-report.json", "package.json", "completion-manifest.json")
+# title-manifest.json is a byte copy of the build's input manifest, which tools/nk_cli.py
+# checks against package.json's recorded manifest hash (#4100, #4188).
+MANIFEST_IDENTIFIED = ("build-report.json", "package.json", "completion-manifest.json",
+                       "title-manifest.json")
 # What the runtime writes when a launch stops short of a clean exit. The player hands
 # the child its boot-event file as the destination of the child's stdout and stderr
 # (src/core/nk_launch.c), so the file carries both the named stop record
