@@ -1307,6 +1307,13 @@ class AndroidReleaseSigningTests(unittest.TestCase):
         self.assertIn("require(storeFile.isAbsolute)", function)
         self.assertIn("require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath()))", function)
         self.assertIn("require(isFile(storeFile))", function)
+        # No refusal prints a value it was given, the keystore's path included (review of #4213):
+        # every message names settings only, so none interpolates a setting's value.
+        messages = re.findall(r"(?s)require\(.*?\) \{(.*?)\n?\s*\}\n", function)
+        self.assertEqual(len(messages), 6, messages)
+        for message in messages:
+            for value in ("store", "storeFile", "alias", "storePassword", "keyPassword", "checkout", "named", "it"):
+                self.assertNotRegex(message, r"\$\{?" + value + r"\b", message)
         self.assertIn("require(localBundles.isEmpty())", function)
         self.assertIn("require(missing.isEmpty())", function)
         call = re.search(r"(?s)\nval releaseSigning: ReleaseSigning\? = releaseSigningFrom\((.*?)\n\) \{ it\.isFile \}", self._gradle())
@@ -1334,7 +1341,7 @@ class AndroidReleaseSigningTests(unittest.TestCase):
                      'all + ("nk.signing.storeFile" to "nk-release-check.keystore")',
                      "signing(all, isFile = false)",
                      'signing(all, bundles = listOf("nk.demos"))',
-                     'check(listOf("check-store-secret", "check-key-secret", "check-alias").none { message.contains(it) })'):
+                     "check((settings.values + repoRoot.path).none { message.contains(it) })"):
             self.assertIn(case, checks)
 
     def test_the_guides_name_the_settings_gradle_reads(self) -> None:

@@ -297,11 +297,13 @@ fun releaseSigningFrom(
     }
     val (store, alias, storePassword, keyPassword) = named.values.map { it!! }
     val storeFile = File(store)
-    require(storeFile.isAbsolute) { "the release keystore must be named by its absolute path" }
+    // Each refusal names the setting, never its value: not even the keystore's path is printed.
+    val storeSetting = "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE"
+    require(storeFile.isAbsolute) { "$storeSetting is not an absolute path; name the release keystore by its absolute path" }
     require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath())) {
-        "the release keystore is inside the checkout ($checkout); keep it outside the repository"
+        "$storeSetting names a keystore inside the checkout; keep the release keystore outside the repository"
     }
-    require(isFile(storeFile)) { "the release keystore $storeFile is not a file" }
+    require(isFile(storeFile)) { "$storeSetting does not name a file" }
     return ReleaseSigning(storeFile, storePassword, alias, keyPassword)
 }
 
@@ -325,22 +327,22 @@ run {
     }
     check(signing(environmentOnly).getOrNull()?.keyAlias == "check-alias") { "release signing does not read the environment" }
     // Refused: each setting missing in turn, a password as a property, a keystore inside the checkout,
-    // a relative path, a missing file, and a local bundle. No refusal repeats a value it was given.
-    val refusals = all.keys.map { name -> all - name } + listOf(
+    // a relative path, a missing file, and a local bundle. No refusal repeats any value its case
+    // gives (a path, the alias, a password), nor the checkout's path.
+    val refusals = (all.keys.map { name -> all - name } + listOf(
         all + ("nk.signing.storePassword" to "check-store-secret"),
         all + ("nk.signing.keyPassword" to "check-key-secret"),
         mapOf("NK_ANDROID_SIGNING_STORE_PASSWORD" to "check-store-secret"),
         all + ("nk.signing.storeFile" to File(repoRoot, "android/nk-release-check.keystore").path),
         all + ("nk.signing.storeFile" to "nk-release-check.keystore"),
-    )
-    (refusals.map { signing(it) } + signing(all, isFile = false) + signing(all, bundles = listOf("nk.demos")))
-        .forEachIndexed { index, result ->
-            val message = result.exceptionOrNull()?.message
-            check(message != null) { "release signing takes settings it must refuse (case $index)" }
-            check(listOf("check-store-secret", "check-key-secret", "check-alias").none { message.contains(it) }) {
-                "a release signing refusal repeats a value it was given (case $index)"
-            }
+    )).map { it to signing(it) } + listOf(all to signing(all, isFile = false), all to signing(all, bundles = listOf("nk.demos")))
+    refusals.forEachIndexed { index, (settings, result) ->
+        val message = result.exceptionOrNull()?.message
+        check(message != null) { "release signing takes settings it must refuse (case $index)" }
+        check((settings.values + repoRoot.path).none { message.contains(it) }) {
+            "a release signing refusal repeats a value it was given (case $index)"
         }
+    }
 }
 
 val releaseSigning: ReleaseSigning? = releaseSigningFrom(
