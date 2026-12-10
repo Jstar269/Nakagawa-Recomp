@@ -2114,10 +2114,14 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             "    FILE *f = fopen(path, \"rb\");\n"
             "    if (!f) return 0;\n"
         )
+        # host_read_whole (the whole-file read LOAD and PARAM.SFO use) names its failure result.
+        whole_block = read_block.replace("return 0;", "return HOST_READ_FAILED;")
+        unsafe_whole = unsafe_read.replace("return 0;", "return HOST_READ_FAILED;")
         write_block = WRITE_OPEN_BLOCK
         unsafe_write = UNSAFE_WRITE_OPEN
         self.assertIn(write_block, original_savedata)
         self.assertIn(read_block, original_savedata)
+        self.assertIn(whole_block, original_savedata)
 
         getsize_guard = (
             "if (!span || count > SAVEDATA_MAX_FILE_ENTRIES ||\n"
@@ -2127,7 +2131,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
         # Each mutant names the CHECK it must trip: a failure for any other reason is not a kill.
         mutants = [
             ("path-fopen", original_savedata.replace(write_block, unsafe_write, 1)
-             .replace(read_block, unsafe_read), original_seam, "open",
+             .replace(read_block, unsafe_read).replace(whole_block, unsafe_whole), original_seam, "open",
              "final symlink LOAD must fail closed"),
             ("final-no-follow", original_savedata, original_seam.replace(
                 "int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;",
