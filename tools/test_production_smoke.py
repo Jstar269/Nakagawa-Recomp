@@ -2592,9 +2592,9 @@ class TestPresenterContract(unittest.TestCase):
         }
         for name, (events, (stdout, stderr), failure) in cases.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
-                envs = []
+                envs: list[dict[str, str]] = []
 
-                def fake_run(command, **kwargs):
+                def fake_run(command, *, envs=envs, events=events, stdout=stdout, stderr=stderr, **kwargs):
                     envs.append(kwargs["env"])
                     lines = ["BOOT_EVENT phase=init public_safe=1", *events]
                     Path(kwargs["env"]["SR_BOOT_EVENT_FILE"]).write_text(
