@@ -60,8 +60,7 @@ player first decrypts the game's program from your own disc, on your PC. Buildin
 C toolchain (Python, GCC and GNU Make). The release ZIP carries the exact versions
 it needs. A player built from source can download them after you agree once, or
 you can install them yourself ([`SETUP.md`](SETUP.md)). Many games still stop at a
-named limit, when the package is built or when the game first starts, and a package that builds is not yet a game
-that plays ([whole library](COMPATIBILITY.md#whole-library),
+named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
 [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 
 ## What the player does automatically

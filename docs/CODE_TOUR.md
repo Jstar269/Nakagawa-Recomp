@@ -138,7 +138,7 @@ is the exact contract.
 ## 9. Threads: `src/rt/sched.c`
 
 PSP games run several threads at once. The scheduler runs each guest thread on its own coroutine
-(`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android and macOS) and switches between them: the
+(`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android, macOS and the New 3DS) and switches between them: the
 highest-priority ready thread runs, and equal priorities take turns. Translated code calls
 `SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
 and lets the scheduler switch. Threads that wait on a semaphore, an event flag or a delay block

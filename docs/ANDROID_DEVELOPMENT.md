@@ -446,8 +446,10 @@ command names no NDK or APK.
 The route is Experimental and unmeasured on a device: a source-owned test title builds through
 it on Windows, and its library passes the same ELF, dependency and symbol check as the CI
 showcase libraries; no retail title has been played from an unchanged export on a device yet. The one
-device run recorded so far reached gameplay only after the app's own profile for the disc was replaced
-by hand ([#4068](https://github.com/Jstar269/Nakagawa-Recomp/issues/4068)). That check
+device run recorded so far came before [#4100](https://github.com/Jstar269/Nakagawa-Recomp/pull/4100)
+added `title-manifest.json` to the export, and reached gameplay only after the app's own profile for the
+disc was replaced by hand ([#4068](https://github.com/Jstar269/Nakagawa-Recomp/issues/4068)). No device
+has run an export made since. That check
 runs locally with the NDK installed as above and the APK named:
 
 ```bash
@@ -476,11 +478,6 @@ arm64 package is installed and started through the normal Play path. The import
 preserves an existing package or different identity record. The disc and any
 required staged data must already be in the library. Importing a package leaves
 disc picking and staging to the ordinary disc setup route.
-
-**Known limit.** For a disc that has no title file (an Experimental disc), the import works but
-**PLAY** is then refused with "Game data missing": the profile the app writes for such a disc is
-incomplete ([#4068](https://github.com/Jstar269/Nakagawa-Recomp/issues/4068)). Until that is fixed,
-this route does not start those discs.
 
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
