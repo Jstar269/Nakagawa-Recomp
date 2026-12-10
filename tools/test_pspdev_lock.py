@@ -198,6 +198,14 @@ class LockValidationTests(unittest.TestCase):
         data["reviewed_at"] = "2026-13-40T10:00:00Z"
         self._refused(data, "not RFC 3339")
 
+    def test_reviewed_at_with_no_time_of_day_is_refused_as_not_utc(self) -> None:
+        # "<date>Z" becomes "<date>+00:00" inside the validator. Python parses a
+        # bare date plus an offset as a naive midnight, so only the explicit
+        # timezone check refuses it. This is the one input that reaches it.
+        data = copy.deepcopy(self.lock)
+        data["reviewed_at"] = "2026-12-09Z"
+        self._refused(data, "reviewed_at must be UTC")
+
     def test_archive_sha256_is_null_or_lowercase_hex(self) -> None:
         for bad in ("A" * 64, "a" * 63, "g" * 64, 0):
             with self.subTest(archive_sha256=bad):
