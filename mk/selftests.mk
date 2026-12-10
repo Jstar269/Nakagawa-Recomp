@@ -998,14 +998,20 @@ define HLE_THREAD_SELFTEST_LINK
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
 endef
 
+# An object the variant links (hle-dialog-render-selftest's) is a prerequisite, so a newer one relinks
+# the executable. Make does not treat a prerequisite that is gone and has no rule as a reason to
+# remake its target (it reports the target current), so a missing extra input is a reason of its own
+# (HLE_THREAD_SELFTEST_MISSING, below): the link runs again, and the compiler reports the missing
+# file. Only a dry run, where the parent make has not built the object yet, leaves an absent one out,
+# so its compile prints once, in the parent.
+HLE_THREAD_SELFTEST_EXTRA_OBJS = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),$(wildcard $(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA))),$(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA)))
+HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS)),$(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS))
 -include $(HLE_THREAD_SELFTEST_BIN).cmd $(HLE_THREAD_SELFTEST_BIN).d
-ifneq ($(if $(HLE_THREAD_SELFTEST_RECORDED),$(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_LINK),$(HLE_THREAD_SELFTEST_BIN).d),no-record),)
+ifneq ($(or $(if $(HLE_THREAD_SELFTEST_RECORDED),$(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_LINK),$(HLE_THREAD_SELFTEST_BIN).d),no-record),$(HLE_THREAD_SELFTEST_MISSING)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
-# An object the variant links (hle-dialog-render-selftest's) is a prerequisite once its parent make
-# has built it; a dry run, where it does not exist yet, prints its compile once, in the parent.
-$(HLE_THREAD_SELFTEST_BIN): $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_THREAD_SELFTEST_SOURCE) $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(wildcard $(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA))) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+$(HLE_THREAD_SELFTEST_BIN): $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_THREAD_SELFTEST_SOURCE) $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(call HLE_THREAD_SELFTEST_LINK) $(call nk_link_depflags,$@) > $@.d.tmp
 	$(call nk_replace,$@.d.tmp,$@.d)
 

@@ -29,7 +29,9 @@ import scratch_dir  # noqa: E402
 
 #: The stand-in compiler. It writes the file named by ``-o``; a compile (``-c``) with a dependency
 #: file writes that file; a link that asks for its dependencies on stdout (``-MF -``) prints one rule
-#: for its output naming the extra header the test names in NK_STUB_HEADER. Every call is logged.
+#: for its output naming the extra header the test names in NK_STUB_HEADER (only the link reads it:
+#: a header newer than the executable must relink it through the link's own dependency file, not
+#: through an object that was compiled again). Every call is logged.
 STUB = textwrap.dedent(
     """\
     import os, sys
@@ -43,13 +45,13 @@ STUB = textwrap.dedent(
             handle.write("stub")
     if "-MF" in args:
         target = args[args.index("-MT") + 1]
-        rule = target + ": " + os.environ.get("NK_STUB_HEADER", "") + "\\n"
         dep = args[args.index("-MF") + 1]
         if dep == "-":
-            sys.stdout.write(rule)
+            sys.stdout.write(target + ": " + os.environ.get("NK_STUB_HEADER", "") + "\\n")
         else:
+            # A compile of a prerequisite object does not read the link-only header.
             with open(dep, "w", encoding="utf-8") as handle:
-                handle.write(rule)
+                handle.write(target + ":\\n")
     """
 )
 
@@ -85,6 +87,13 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
 
     def build(self, tree: str, *, cc: str = "cc_a.py", extra: tuple[str, ...] = ()) -> list[str]:
         """Run ``hle-thread-selftest-build`` in the build tree ``tree``; the logged calls, in order."""
+        result, calls = self.run_build(tree, cc=cc, extra=extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return calls
+
+    def run_build(self, tree: str, *, cc: str = "cc_a.py", extra: tuple[str, ...] = ()
+                  ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """The same run, whatever its exit status: (the make run, the logged calls)."""
         build_root = self.tmp / tree
         build_root.mkdir(exist_ok=True)
         log = self.tmp / f"{tree}.log"
@@ -99,9 +108,8 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
              "hle-thread-selftest-build", *extra],
             cwd=ROOT, capture_output=True, text=True, env=env, timeout=300,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # Calls that produce a file; the compiler is also asked for its version at every make start-up.
-        return [call for call in log.read_text(encoding="utf-8").splitlines() if len(call.split()) > 1]
+        return result, [call for call in log.read_text(encoding="utf-8").splitlines() if len(call.split()) > 1]
 
     @staticmethod
     def links(calls: list[str]) -> list[str]:
@@ -137,6 +145,39 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
             earlier = time.time() - 60
             os.utime(self.header, (earlier, earlier))
         self.assertEqual(len(again), 1, "a header newer than the executable must relink it")
+
+    def test_a_missing_extra_object_is_not_served_from_the_old_executable(self) -> None:
+        """An object the link names (HLE_THREAD_SELFTEST_EXTRA) is a prerequisite: with it gone, make
+        must not report the old executable current. Here nothing builds the object, so the run
+        fails naming it; a rule that builds it would run that rule and link again."""
+        extra = self.tmp / "extra_object.o"
+        extra.write_text("object", encoding="utf-8")
+        named = (f"HLE_THREAD_SELFTEST_EXTRA={extra.as_posix()}",)
+        self.assertEqual(len(self.links(self.build("object", extra=named))), 1)
+        self.assertEqual(self.build("object", extra=named), [], "an unchanged object links nothing")
+        extra.unlink()
+        result, calls = self.run_build("object", extra=named)
+        self.assertEqual(self.links(calls), [], "make linked a program that names a missing object")
+        self.assertNotEqual(result.returncode, 0, "a removed object let make call the old executable current")
+        self.assertIn("extra_object.o", result.stdout + result.stderr)
+        # With the object back, the executable is linked again from it, whatever the times say.
+        extra.write_text("object", encoding="utf-8")
+        self.assertEqual(len(self.links(self.build("object", extra=named))), 1,
+                         "the object came back and the old executable was kept")
+
+    def test_a_newer_extra_object_links_again(self) -> None:
+        extra = self.tmp / "newer_object.o"
+        extra.write_text("object", encoding="utf-8")
+        named = (f"HLE_THREAD_SELFTEST_EXTRA={extra.as_posix()}",)
+        self.assertEqual(len(self.links(self.build("newer", extra=named))), 1)
+        later = time.time() + 60
+        os.utime(extra, (later, later))
+        try:
+            again = self.links(self.build("newer", extra=named))
+        finally:
+            earlier = time.time() - 60
+            os.utime(extra, (earlier, earlier))
+        self.assertEqual(len(again), 1, "an object newer than the executable must relink it")
 
     def test_a_missing_record_links_again(self) -> None:
         self.assertEqual(len(self.links(self.build("record"))), 1)
