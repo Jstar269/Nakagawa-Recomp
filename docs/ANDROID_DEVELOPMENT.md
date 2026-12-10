@@ -169,6 +169,46 @@ python -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
 
 Without the three variables it reports `NOT_RUN` as a skip.
 
+### The release APK
+
+A release carries the launcher-only APK for arm64-v8a
+([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)). Build it from a clean checkout
+of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
+
+```bash
+gradle -p android assembleRelease -Pnk.abis=arm64-v8a
+```
+
+The APK is `android/app/build/outputs/apk/release/app-release-unsigned.apk`. It is not signed, and
+Android installs no unsigned APK: it is the file the owner signs offline, by
+[`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#android-apk), and the one two builds of a commit are
+compared by. Its version is the player's, as above. Unlike a debug build it keeps `TitleActivity`
+private and is not debuggable.
+
+Gradle signs the release APK itself only when the builder names all four settings below, from
+outside the repository; the APK is then `app-release.apk`. This is for the owner's own signing
+machine: no keystore, password or alias is in the repository, its `gradle.properties` or CI.
+
+| Setting | Gradle property (`-P`, or `~/.gradle/gradle.properties`) | Environment variable |
+| --- | --- | --- |
+| The keystore, by its absolute path, outside the checkout | `nk.signing.storeFile` | `NK_ANDROID_SIGNING_STORE_FILE` |
+| The key's alias | `nk.signing.keyAlias` | `NK_ANDROID_SIGNING_KEY_ALIAS` |
+| The keystore's password | none | `NK_ANDROID_SIGNING_STORE_PASSWORD` |
+| The key's password | none | `NK_ANDROID_SIGNING_KEY_PASSWORD` |
+
+The passwords are read only from the environment, so that neither is on a command line, in a shell
+history or in a properties file; a password given as a Gradle property stops the build. So do some
+of the four settings without the others, a relative path, a keystore inside the checkout or one
+that is not a file, and any signing setting together with `nk.demos` or `nk.titles`, whose APKs are
+local builds. Each refusal names the settings and never prints a value. With none of the four set,
+every build is as before: debug builds keep their throwaway debug key, and the release APK is
+unsigned.
+
+Hosted CI builds no release APK and holds no signing setting
+(`tools.test_android_build.AndroidReleaseSigningTests` checks both the Gradle side and the
+workflows). Whether CI also builds the unsigned release APK as an artifact is the owner's
+decision ([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)).
+
 ### Dependency verification
 
 `android/gradle/verification-metadata.xml` holds the SHA-256 of every plugin and library the
