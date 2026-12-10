@@ -6,11 +6,12 @@
 # selftests that compare the committed draw-list goldens (#4027). Everything else keeps
 # RUNTIME_OPT, whose -O0 default stays what a direct-Make title build, the generated C and the
 # rest of the player are measured and debugged at; a title's runtime, which holds the pause
-# pages and Ace Mode's UI, takes its level from RUNTIME_OPT as before (-O2 in a package build). -ffp-contract=off keeps the level from
-# changing a result: an optimising compiler may otherwise fuse a multiply and an add into one
-# rounding on a host whose baseline has that instruction (arm64), so the waves and the layout
-# would no longer match the x86-64 goldens. CMakeLists.txt sets the same options
-# (NK_UI_COMPILE_OPTIONS; tools/test_build_system_parity.py).
+# pages and Ace Mode's UI, takes its level from RUNTIME_OPT as before (-O2 in a package build).
+# -ffp-contract=off keeps the level from changing a result: an optimising compiler may
+# otherwise fuse a multiply and an add into one rounding on a host whose baseline has that
+# instruction (arm64), so the waves and the layout would no longer match the x86-64 goldens.
+# CMakeLists.txt sets the same options (NK_UI_COMPILE_OPTIONS;
+# tools/test_build_system_parity.py).
 NK_UI_OPT ?= -O2 -ffp-contract=off
 NK_UI_CORE_SRCS := \
 	src/ui/nk_ui.c \
