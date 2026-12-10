@@ -4582,6 +4582,40 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     assert_file_text(path, "ANEW");
 }
 
+/* #3862: a Bring In journal folder that can be named but is not a plain folder is damage, not a
+   path past the limit. A regular file where bring-in/<slot> belongs makes the offer, and a
+   Bring In of an offer made before it, report BRING_IN_JOURNAL_DAMAGED on every host, so the
+   offer's PATH_TOO_LONG answer above is held to names that do not fit. */
+static void test_memstick_bring_in_damaged_journal_is_not_a_long_path(const char *base) {
+    puts("[LAUNCH_TEST] Bring In names a journal folder that is a file as damaged, not too long (#3862)");
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    const char *slot = "TEST00004";
+    memstick_fixture_path(root, base, "ms-damaged-journal");
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_bring_test_write(root, slot, "B-STAGE", "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-OTHER", "ANEW", "AM02");
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "B-STAGE"));
+    const NkMemstickPlanUnit made = offer;
+    memstick_fixture_path(path, paths.migration, "bring-in");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(path, paths.migration, "bring-in/test00004");
+    write_file_utf8(path, "not a folder");
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in_offer(root, slot, &offer);
+    if (got != NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED)
+        fprintf(stderr, "offer over a journal that is a file: %s, expected BRING_IN_JOURNAL_DAMAGED\n",
+                nk_memstick_bring_in_result_code(got));
+    assert(got == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED);
+    assert(nk_memstick_savedata_bring_in(root, slot, &made) == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED);
+    assert_file_text(path, "not a folder");
+}
+
 static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
     puts("[LAUNCH_TEST] Bring In names a retained copy past the path limit before writing (#3854)");
     char probe[301];
@@ -7007,6 +7041,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_names_a_too_long_path(base);
+    test_memstick_bring_in_damaged_journal_is_not_a_long_path(base);
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
