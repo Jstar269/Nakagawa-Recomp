@@ -20798,12 +20798,14 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
         }
 
 #ifndef _WIN32
-        /* An encrypted save whose directory cannot be read. Root reads it anyway: skipped.
-         * A filesystem that ignores mode bits (for example a Windows drive mounted in
-         * WSL 2 without metadata) also leaves the directory readable after chmod(dir, 0):
-         * probe with opendir and SKIP those cases with the reason (#3619), never pass silently
-         * and never fail. Mode is restored before any SKIP return so cleanup can remove the tree. */
-        if (geteuid() != 0) {
+        /* An encrypted save whose directory cannot be read (#2356). The fixture needs a host
+         * that enforces mode bits: chmod(dir, 0) must really take the directory away. Root
+         * reads it anyway, and a filesystem that ignores mode bits (for example a Windows drive
+         * mounted in WSL 2 without metadata) leaves it readable. Probe that condition at run
+         * time with opendir (#3619): only a directory that is still readable is a SKIP, with
+         * the reason named; a directory that is gone for any other error fails. The mode is
+         * restored before any SKIP return so cleanup can remove the tree. */
+        {
             snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKLOCKEDSLOT", root);
             snprintf(path, sizeof(path), "%s/DATA.BIN", dir);
             const int planted = sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
@@ -20818,10 +20820,9 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                 if (readable) {
                     chmod(dir, 0755);
                     fprintf(stderr,
-                            "SKIP: unreadable-directory save fixture: this filesystem ignores "
-                            "mode bits (chmod(dir, 0) left the directory readable); the DELETE, "
-                            "ERASE and FILES checks did not run. Run from a filesystem that "
-                            "enforces mode bits to run them (#3619)\n");
+                            "SKIP: unreadable-directory save fixture: chmod(dir, 0) left the "
+                            "directory readable (root, or a filesystem that ignores mode bits); "
+                            "the DELETE, ERASE and FILES checks did not run (#3619)\n");
                 } else if (denied) {
                     const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
                     const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
@@ -20836,8 +20837,6 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                     expect(0, "opening the unreadable save directory fails with EACCES");
                 }
             }
-        } else {
-            fprintf(stderr, "SKIP: unreadable-directory save fixture does not apply to root\n");
         }
 #endif
     }
@@ -26634,7 +26633,7 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
      * contents are unknown, so the host's zone is not seeded, the file is not moved aside, and no
      * flush writes over it; once it can be read it loads as saved (audit 2026-11-17, F-e01db03a
      * review). Windows holds it open without sharing; POSIX takes away its read permission, which
-     * root ignores, so root skips the case. */
+     * root, and a filesystem that ignores mode bits, do not honour: the case says so and skips. */
     {
         static const char saved[] =
             "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, \"categories\": [],"
@@ -26652,24 +26651,28 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
                                   FILE_ATTRIBUTE_NORMAL, NULL);
         locked = held != INVALID_HANDLE_VALUE;
 #else
-        if (geteuid() != 0) {
-            if (chmod(SYSREG_SCRATCH_FILE, 0) == 0) {
-                FILE *probe = fopen(SYSREG_SCRATCH_FILE, "rb");
-                if (probe) {
-                    fclose(probe);
-                    chmod(SYSREG_SCRATCH_FILE, 0644);
-                    skipped = 1;
-                    fprintf(stderr,
-                            "SKIP: the unreadable-overlay case: this filesystem ignores mode "
-                            "bits (chmod 0 left the overlay readable); the case did not run "
-                            "(#3619)\n");
-                } else {
-                    locked = 1;
-                }
-            }
-        } else {
+        /* Root and a filesystem that ignores mode bits both leave the overlay readable after
+         * chmod 0, so the case cannot be set up there. A run-time probe decides (#3619): a lock
+         * that did not take is a SKIP with the reason named, never a pass and never a failure. */
+        if (chmod(SYSREG_SCRATCH_FILE, 0) != 0) {
             skipped = 1;
-            fprintf(stderr, "SKIP: the unreadable-overlay case does not apply to root\n");
+            fprintf(stderr,
+                    "SKIP: the unreadable-overlay case: chmod 0 on the overlay failed (%s); the "
+                    "case did not run (#3619)\n",
+                    strerror(errno));
+        } else {
+            FILE *probe = fopen(SYSREG_SCRATCH_FILE, "rb");
+            if (probe) {
+                fclose(probe);
+                chmod(SYSREG_SCRATCH_FILE, 0644);
+                skipped = 1;
+                fprintf(stderr,
+                        "SKIP: the unreadable-overlay case: chmod 0 left the overlay readable "
+                        "(root, or a filesystem that ignores mode bits); the case did not run "
+                        "(#3619)\n");
+            } else {
+                locked = 1;
+            }
         }
 #endif
         if (locked) {
