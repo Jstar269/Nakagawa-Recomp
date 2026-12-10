@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -32,12 +33,16 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import analyze  # noqa: E402
+import enhancement_package  # noqa: E402
+import hle_manifest  # noqa: E402
 import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
 import title_codegen_plan  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
+from test_flight_diff import event as flight_event_fixture, make_bundle as flight_bundle_fixture  # noqa: E402
+from test_hle_manifest import LIVE_MEMO  # noqa: E402
 from test_iso_parity import (  # noqa: E402
     build_plain_mips_elf,
     build_psp_container,
@@ -142,6 +147,14 @@ def build_synthetic_decrypted_prx() -> bytes:
     phoff = struct.unpack_from("<I", module, 28)[0]
     struct.pack_into("<I", module, phoff + 28, 0x100)
     return bytes(module)
+
+
+def setUpModule() -> None:
+    """The package plans build the live HLE manifest in title_codegen_plan, which reads
+    hle_manifest.build_manifest by name at call time. LIVE_MEMO serves those builds (#4087)."""
+    patcher = mock.patch.object(hle_manifest, "build_manifest", LIVE_MEMO.build_manifest)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class TestProductionSmoke(unittest.TestCase):
@@ -2551,6 +2564,254 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("\tdisplay-smoke-cheats-base0 \\\n", makefile)
         clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean", clean)
+
+    def test_display_smoke_run_includes_the_timing_package_route(self):
+        # #3946: hosted CI runs display-smoke-run, so the timing-package route is part of it.
+        gen = display_generator
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"DISPLAY_SMOKE_TIMING_NAME    := {gen.TIMING_ARTIFACT_STEM}\n", makefile)
+        run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\t$(MAKE) display-smoke-timing-package\n", run_recipe)
+        recipe = makefile.split("\ndisplay-smoke-timing-package:\n", 1)[1].split("\n\n", 1)[0]
+        for part in (
+            "generate --out-dir $(DISPLAY_SMOKE_TIMING_FIXTURE)",
+            "--frames $(DISPLAY_SMOKE_FRAMES) --timing-package",
+            "$(MAKE) all",
+            "GAME_NAME=$(DISPLAY_SMOKE_TIMING_NAME)",
+            "GAME_ELF=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.prx",
+            "GAME_BASE=$(DISPLAY_SMOKE_BASE) ",
+            "GAME_ENTRY=$(DISPLAY_SMOKE_BASE) ",
+            "GAME_PSP_HEADER=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.psp",
+            "GAME_EXTRA_ELFS= TITLE_MANIFEST=",
+            "BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR)",
+            "FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1",
+            "ENHANCEMENT_PACKAGE=$(DISPLAY_SMOKE_TIMING_FIXTURE)/timing.json",
+            "$(DISPLAY_SMOKE_GENERATOR) timing-package --build-dir $(DISPLAY_SMOKE_TIMING_DIR)",
+        ):
+            self.assertIn(part, recipe)
+        self.assertIn("\tdisplay-smoke-timing-package \\\n", makefile)
+        clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean", clean)
+        # The refusal's exit code and the lines the route judges are the runtime's own.
+        recomp_h = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
+        self.assertIn("#define SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE "
+                      f"{gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE}\n", recomp_h)
+
+    def test_timing_package_fixture_is_a_valid_timing_package_for_the_guest(self):
+        gen = display_generator
+        frames = 60
+        with tempfile.TemporaryDirectory(prefix="display-smoke-timing-fixture-") as temp_dir:
+            plain, timed = Path(temp_dir) / "plain", Path(temp_dir) / "timed"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gen.generate(plain, frames=frames), 0)
+                self.assertEqual(gen.generate(timed, frames=frames, with_timing_package=True), 0)
+            # Only the route that asks for the package gets one; the guest is the same guest.
+            self.assertEqual(sorted(path.name for path in plain.iterdir()),
+                             ["guest.prx", "guest.psp", "manifest.json"])
+            prx = (timed / "guest.prx").read_bytes()
+            self.assertEqual(prx, (plain / "guest.prx").read_bytes())
+            package = json.loads((timed / "timing.json").read_text(encoding="ascii"))
+            symbols = json.loads((timed / "timing.symbols.json").read_text(encoding="ascii"))
+        self.assertEqual(package, gen.timing_package(prx, frames))
+        enhancement_package.validate_package(copy.deepcopy(package))
+        self.assertEqual(package["category"], "timing_frame_presentation")
+        self.assertEqual(package["id"], gen.TIMING_PACKAGE_ID)
+        self.assertEqual(package["target_title_id"], gen.TIMING_ARTIFACT_STEM)
+        self.assertEqual(package["executable_sha256"], hashlib.sha256(prx).hexdigest())
+        # The one site is the guest's frame-count compare: slti t9, s0, FRAMES.
+        (site,) = package["sites"]
+        self.assertEqual(symbols, {site["function"]: f"0x{gen.ENTRY:08x}"})
+        stock = gen._entry_words(frames)[site["insn_offset"] // 4]
+        self.assertEqual((stock >> 26, stock & 0xFFFF), (0x0A, frames))
+        self.assertEqual(site["stock_digest"], enhancement_package.compute_stock_words_digest([stock]))
+        # A halved odd count is not a frame count, and the recording guest has another layout.
+        with self.assertRaisesRegex(ValueError, "is odd"):
+            gen.timing_package(prx, 61)
+        with tempfile.TemporaryDirectory(prefix="display-smoke-timing-fixture-") as temp_dir:
+            with self.assertRaisesRegex(ValueError, "one-buffer guest"):
+                gen.generate(Path(temp_dir), frames=frames, double_buffer=True, with_timing_package=True)
+
+    @staticmethod
+    def _timing_checkpoint_output(named: bool, activated: bool | None = None) -> str:
+        """What the timing build prints when it is asked for the checkpoint without a window.
+
+        ``named``: gui_init refused the checkpoint for the package (src/rt/gui.c); otherwise it
+        went on to the no-window presenter's reason. ``activated``: the generated startup said the
+        package is on (src/rt/hle_route.c); by default, exactly when the refusal names it.
+        """
+        gen = display_generator
+        lines = ["BOOT_EVENT phase=init public_safe=1 t_ns=1"]
+        if named if activated is None else activated:
+            lines.append(f"BOOT_EVENT phase=timing_active package={gen.TIMING_PACKAGE_ID} t_ns=2")
+        if named:
+            lines += ["TIMING_PACKAGE: the acceptance checkpoint needs an authentic run; refused",
+                      "BOOT_EVENT phase=headless_acceptance status=FAIL reason=timing_package t_ns=3"]
+        else:
+            lines.append("BOOT_EVENT phase=headless_acceptance status=FAIL reason=offscreen_presenter t_ns=3")
+        lines.append("BOOT_EVENT phase=headless_acceptance status=FAIL reason=window_presenter_unavailable t_ns=4")
+        return "\n".join(lines) + "\n"
+
+    def test_timing_checkpoint_judgement_needs_the_refusal_to_follow_the_switch(self):
+        gen = display_generator
+        judge = gen.timing_checkpoint_evidence_failure
+        refused = gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE
+        named, passed_on = self._timing_checkpoint_output(True), self._timing_checkpoint_output(False)
+        self.assertIsNone(judge(True, refused, named))
+        self.assertIsNone(judge(False, refused, passed_on))
+        # A runtime whose checkpoint does not look at the package: the active run is passed on.
+        unchecked = self._timing_checkpoint_output(False, activated=True)
+        self.assertIn("omits: TIMING_PACKAGE:", judge(True, refused, unchecked))
+        # A runtime that refuses the wrong way round: the disabled run is named instead.
+        inverted = self._timing_checkpoint_output(True, activated=False)
+        self.assertIn("omits: BOOT_EVENT phase=headless_acceptance status=FAIL reason=offscreen_presenter",
+                      judge(False, refused, inverted))
+        self.assertIn("contains: TIMING_PACKAGE:", judge(False, refused, passed_on + inverted))
+        # Each line of the active refusal is required, and none of the disabled run's is allowed.
+        for line in named.splitlines()[1:4]:
+            with self.subTest(dropped=line):
+                self.assertIn("omits", judge(True, refused, named.replace(line + "\n", "")))
+        self.assertIn("contains", judge(True, refused, named + passed_on))
+        self.assertIn("contains: phase=timing_active", judge(
+            False, refused, self._timing_checkpoint_output(False, activated=True)))
+        # A granted checkpoint is never accepted, whatever else the run printed.
+        granted = "BOOT_EVENT phase=headless_acceptance status=PASS presented=1 t_ns=9\n"
+        for active, output in ((True, named), (False, passed_on)):
+            with self.subTest(active=active):
+                self.assertIn("status=PASS", judge(active, refused, output + granted))
+                self.assertIn("exited 42", judge(active, 42, output))
+                self.assertIn("exited 0", judge(active, 0, output))
+                # SR_HEADLESS_ACCEPTANCE_EXIT_NOT_REACHED (src/rt/recomp.h): a launch that never
+                # reached the checkpoint exits above the refusal, and is never accepted either.
+                self.assertIn("exited 44", judge(active, 44, output))
+
+    @staticmethod
+    def _timing_bundle_text(enhancements: dict | None) -> str:
+        bundle = flight_bundle_fixture([flight_event_fixture(1, "sched", kind=3, arg1=0x110, version=3)],
+                                       version=3)
+        if enhancements is not None:
+            bundle["runtime"]["enhancements"] = enhancements
+        return json.dumps(bundle)
+
+    def test_timing_bundle_judgement_needs_one_valid_block_naming_ace_and_the_package(self):
+        gen = display_generator
+        judge = gen.timing_bundle_evidence_failure
+        both = {"ace": gen.TIMING_ACE_LINE, "timing": gen.TIMING_PACKAGE_ID}
+        on, off = self._timing_bundle_text(both), self._timing_bundle_text(None)
+        # The schema (assets/flight_recorder_schema.json) accepts the fixture's Ace line and package id.
+        self.assertIsNone(judge(True, on))
+        self.assertIsNone(judge(False, off))
+        # What a writer with no separator between the two stamps leaves: not JSON at all.
+        written = f'"ace": "{gen.TIMING_ACE_LINE}", "timing": "{gen.TIMING_PACKAGE_ID}"'
+        self.assertEqual(on.count(written), 1)
+        self.assertIn("is not JSON", judge(True, on.replace(written, written.replace('", "timing"', '""timing"'))))
+        # Valid JSON that the schema refuses, and a schema-valid block that is not the run's.
+        self.assertIn("does not pass the schema", judge(True, self._timing_bundle_text({**both, "timing": "Not An Id"})))
+        for label, block in (("timing only", {"timing": gen.TIMING_PACKAGE_ID}),
+                             ("ace only", {"ace": gen.TIMING_ACE_LINE}),
+                             ("another package", {**both, "timing": "another.package"}),
+                             ("no block", None)):
+            with self.subTest(block=label):
+                self.assertIn("expected", judge(True, self._timing_bundle_text(block)))
+        # The disabled run's bundle carries no block: any stamp there is a failure.
+        self.assertIn("expected None", judge(False, on))
+        self.assertIn("expected None", judge(False, self._timing_bundle_text({"timing": gen.TIMING_PACKAGE_ID})))
+
+    def test_timing_package_route_runs_the_timing_build_with_the_package_on_and_off(self):
+        gen = display_generator
+        frames = 60
+        calls = []
+        faults: dict[str, object] = {}
+
+        def fake_run(command, **kwargs):
+            env = dict(kwargs["env"])
+            calls.append((list(command), env, kwargs["cwd"]))
+            active = env.get("SR_EXPERIMENTAL_60HZ") == "1"
+            if "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES" in env:
+                named = faults.get("checkpoint", active)
+                return subprocess.CompletedProcess(
+                    command, gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE, "",
+                    self._timing_checkpoint_output(named, activated=active))
+            pixel = gen.final_frame_first_pixel(faults.get("frames_on", frames // 2) if active else frames)
+            block = {"ace": env["SR_ACE"], "timing": gen.TIMING_PACKAGE_ID} if active else None
+            text = self._timing_bundle_text(block)
+            Path(env["SR_FLIGHT_OUTPUT"]).write_text(faults.get("bundle", lambda t: t)(text), encoding="utf-8")
+            lines = [f"BOOT_EVENT phase=timing_active package={gen.TIMING_PACKAGE_ID} t_ns=2"] if active else []
+            lines.append(f"DRIVER_EXPECT_U32 addr=0x{gen.FRAMEBUFFER:08x} got=0x{pixel:08x} "
+                         f"expected={command[-1].split(':')[1]} "
+                         f"status={'PASS' if command[-1].endswith(f':0x{pixel:08x}') else 'FAIL'}")
+            return subprocess.CompletedProcess(command, 0, "", "\n".join(lines) + "\n")
+
+        ambient = {
+            "SR_EXPERIMENTAL_60HZ": "1", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES": "7", "SR_ACE": "off",
+            "SR_FLIGHT": "hle;8", "SR_FLIGHT_OUTPUT": "elsewhere.json", "SR_FLIGHT_TRIGGER": "ge-draw:1",
+            "SR_PRESENT_UPSCALE": "fsr1", "SR_QUIET": "1", "SR_BOOT_EVENT_FILE": "events.txt",
+            "SR_VIDEO": "gdi", "SR_REPLAY": "run.nkrec", "SR_CHEATS": "1",
+        }
+        with tempfile.TemporaryDirectory(prefix="display-smoke-timing-") as temp_dir:
+            build_dir = Path(temp_dir)
+            (build_dir / "fixture").mkdir()
+            (build_dir / "fixture" / "manifest.json").write_text(f'{{"frames": {frames}}}\n', encoding="ascii")
+            suffix = ".exe" if os.name == "nt" else ""
+            (build_dir / f"{gen.TIMING_ARTIFACT_STEM}{suffix}").write_bytes(b"runtime")
+            (build_dir / f"{gen.TIMING_ARTIFACT_STEM}_image.bin").write_bytes(b"image")
+            with mock.patch.dict(os.environ, ambient), mock.patch.object(
+                gen.subprocess, "run", side_effect=fake_run
+            ), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(gen.main(["timing-package", "--build-dir", str(build_dir)]), 0)
+            logs = sorted(path.name for path in build_dir.glob("*.log"))
+            passing_calls = list(calls)
+            # Each way the runtime can be wrong fails the route by name.
+            for fault, value, message in (
+                ("checkpoint", False, "timing-package checkpoint evidence (checkpoint-on) omits: TIMING_PACKAGE:"),
+                ("checkpoint", True, "timing-package checkpoint evidence (checkpoint-unset) omits: "
+                 "BOOT_EVENT phase=headless_acceptance status=FAIL reason=offscreen_presenter"),
+                ("bundle", lambda text: text.replace('", "timing"', '""timing"'),
+                 "timing-package flight bundle (flight-on) is not JSON"),
+                ("frames_on", frames, "timing-package run evidence (flight-on) omits: DRIVER_EXPECT_U32"),
+            ):
+                with self.subTest(fault=fault, value=value):
+                    faults.clear()
+                    faults[fault] = value
+                    with mock.patch.dict(os.environ, ambient), mock.patch.object(
+                        gen.subprocess, "run", side_effect=fake_run
+                    ), contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(gen.main(["timing-package", "--build-dir", str(build_dir)]), 1)
+                    self.assertIn(f"DISPLAY_SMOKE_TIMING-PACKAGE status=FAIL: {message}", err.getvalue())
+        self.assertIn(
+            f"DISPLAY_SMOKE_TIMING-PACKAGE status=PASS package={gen.TIMING_PACKAGE_ID} "
+            "checkpoint_on=refused:timing_package checkpoint_off=3 bundle_on=ace+timing bundle_off=none "
+            f"frames_on={frames // 2} frames_off={frames}", out.getvalue())
+        stem = gen.TIMING_ARTIFACT_STEM
+        self.assertEqual(logs, sorted(
+            f"{stem}.{tag}.{stream}.log"
+            for tag in ("checkpoint-on", "checkpoint-unset", "checkpoint-0", "checkpoint-01", "flight-on", "flight-off")
+            for stream in ("stdout", "stderr")))
+        # Four checkpoint launches (the switch on, unset, "0", "01"), then the two plain runs.
+        self.assertEqual([env.get("SR_EXPERIMENTAL_60HZ") for _, env, _ in passing_calls],
+                         ["1", None, "0", "01", "1", None])
+        self.assertEqual([env.get("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES") for _, env, _ in passing_calls],
+                         ["1", "1", "1", "1", None, None])
+        self.assertEqual([env.get("SR_ACE") for _, env, _ in passing_calls],
+                         [None, None, None, None, gen.TIMING_ACE_LINE, None])
+        self.assertEqual([env.get("SR_FLIGHT") for _, env, _ in passing_calls],
+                         [None, None, None, None, "ge,present;4096", "ge,present;4096"])
+        image = str((build_dir / f"{stem}_image.bin").resolve())
+        for index, (command, env, cwd) in enumerate(passing_calls):
+            self.assertEqual(command[1:9], [
+                "--image", image, f"0x{gen.BASE:08x}", f"0x{gen.ENTRY:08x}", "none", "none", "--sched", "--gui"])
+            expected_frames = None if index < 4 else frames // 2 if index == 4 else frames
+            self.assertEqual(command[9:], [] if expected_frames is None else [
+                f"--expect-u32=0x{gen.FRAMEBUFFER:08x}:0x{gen.final_frame_first_pixel(expected_frames):08x}"])
+            self.assertEqual(env["SR_VIDEO"], "offscreen")
+            for selector in ("SDL_VIDEO_DRIVER", "SDL_VIDEODRIVER", "SDL_AUDIO_DRIVER", "SDL_AUDIODRIVER"):
+                self.assertEqual(env[selector], "dummy")
+            # Nothing inherited may decide the run, silence its lines or stamp its bundle.
+            for inherited in ("SR_FLIGHT_TRIGGER", "SR_PRESENT_UPSCALE", "SR_QUIET", "SR_BOOT_EVENT_FILE",
+                              "SR_REPLAY", "SR_CHEATS"):
+                self.assertNotIn(inherited, env)
+            if index >= 4:
+                self.assertNotEqual(env["SR_FLIGHT_OUTPUT"], "elsewhere.json")
+            self.assertEqual(Path(cwd), ROOT)
 
     def test_display_smoke_offscreen_without_gui_is_a_usage_error(self):
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(None):
@@ -5359,19 +5620,32 @@ class TestSanitizedBringup(unittest.TestCase):
         )
 
 
+def _synthetic_capture(target: int) -> tuple[str, bytes]:
+    """A synthetic code capture at ``target`` (made-up words, no game bytes) and the name the
+    runtime gives those bytes, which the build's capture check requires (#4010)."""
+    import code_capture
+
+    capture = code_capture.Capture(load=target, target=target, pc=target, ra=0,
+                                   data=(0x03E00008).to_bytes(4, "little") + bytes(4))
+    return code_capture.capture_file_name(capture), code_capture.capture_bytes(capture)
+
+
 class TestBringupCaptureRounds(unittest.TestCase):
     """The bring-up's code-capture rounds (#1933), on synthetic captures with the package build
     and the launch faked: no game, PSP or network."""
 
-    CAPTURE_A = "code_capture_08a10000_0123456789abcdef.nkcap"
-    CAPTURE_B = "code_capture_08a20000_fedcba9876543210.nkcap"
+    CAPTURE_A, CAPTURE_A_BYTES = _synthetic_capture(0x08A10000)
+    CAPTURE_B, CAPTURE_B_BYTES = _synthetic_capture(0x08A20000)
+    CAPTURE_BYTES = {CAPTURE_A: CAPTURE_A_BYTES, CAPTURE_B: CAPTURE_B_BYTES}
 
     setUp = TestSanitizedBringup.setUp
 
-    def _run(self, launches, *, capture_rounds=None, case_root=None):
+    def _run(self, launches, *, capture_rounds=None, case_root=None, before_build=None):
         """Run cmd_bringup with one entry of ``launches`` per launch: None runs to a presented
         frame; ("wrote" | "already holds" | "names", NAME) stops at capture NAME, writing it to
-        the run's SR_CODE_CAPTURE folder unless it says "names" (a capture it did not write)."""
+        the run's SR_CODE_CAPTURE folder unless it says "names" (a capture it did not write).
+        ``before_build(capture_dir)`` runs as each package build starts, after the round's own
+        capture check."""
         if case_root is None:
             case_root = self.root / f"case-{len(list(self.root.iterdir()))}"
         self.case_root = case_root
@@ -5388,7 +5662,16 @@ class TestBringupCaptureRounds(unittest.TestCase):
         pending = list(launches)
 
         def fake_package_build(build_args, stage_observer=None):
-            self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
+            if before_build is not None:
+                before_build(build_args.user_data_root / "cache" / "bringup" / "ULUS99998"
+                             / "captures")
+            # The package build's own capture step (its preflight) and codegen arguments: the
+            # set bring-up hands over, or else the title's folder read again.
+            build = argparse.Namespace(args=build_args, disc_id="ULUS99998",
+                                       reporter=argparse.Namespace(log=lambda _text: None))
+            captures = nk_cli._package_code_captures(build, build_args.user_data_root)
+            with nk_cli._code_captures_in_codegen_args(captures):
+                self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
             stage_observer("codegen", "START", 0)
             stage_observer("codegen", "PASS", 3)
             build_args.aot_stage_result = {"status": "REUSED", "reason": "NONE"}
@@ -5432,7 +5715,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
                 ))
             verb, name = step
             if verb != "names":
-                (Path(env["SR_CODE_CAPTURE"]) / name).write_bytes(b"NKCODE01" + bytes(28))
+                (Path(env["SR_CODE_CAPTURE"]) / name).write_bytes(self.CAPTURE_BYTES[name])
             target = name.split("_")[2]
             return FakeProcess(1, (
                 f"DISPATCH_STOP reason=target-not-executable target=0x{target}\n"
@@ -5578,6 +5861,37 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
         self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
         self.assertIn("PACKAGE_UNSUPPORTED_PATH: code-capture folder", self.printed)
+
+    def test_a_damaged_capture_is_a_named_codegen_failure_not_a_build(self):
+        """Bring-up checks its captures with the player's build rule (#4010): a file that does
+        not hold the bytes its name records is refused by name before any build."""
+        case_root = self.root / "damaged-case"
+        capture_dir = case_root / "work" / "user-data" / "cache" / "bringup" / "ULUS99998" / "captures"
+        capture_dir.mkdir(parents=True)
+        (capture_dir / self.CAPTURE_A).write_bytes(self.CAPTURE_B_BYTES)
+        status, report = self._run([], case_root=case_root)
+        self.assertEqual(status, 1)
+        self.assertEqual(self.build_user_args, [], "no build ran")
+        self.assertEqual(self.launch_envs, [])
+        self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
+        self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {self.CAPTURE_A} does "
+                      "not hold the bytes its name records", self.printed)
+
+    def test_a_rounds_build_translates_the_set_the_round_checked_and_reported(self):
+        """Bring-up hands its round's checked captures to the package build (#4010), so the
+        build translates the set the round's report counts, even when the folder gains a
+        capture after the round's check."""
+        def capture_arrives(folder):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / self.CAPTURE_B).write_bytes(self.CAPTURE_B_BYTES)
+
+        status, report = self._run([None], before_build=capture_arrives)
+        self.assertEqual(status, 0, report)
+        self.assertEqual(self.build_user_args, [None],
+                         "the build translates the round's checked set (none), not the folder")
+        self.assertTrue((self.capture_dir / self.CAPTURE_B).is_file())
+        self.assertNotIn("code_capture", report)
 
     def test_the_round_limit_option_is_checked(self):
         self.assertEqual(nk_cli._capture_rounds_argument("3"), 3)

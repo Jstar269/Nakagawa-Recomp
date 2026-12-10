@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 173)
+        self.assertEqual(len(routes), 178)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4045,7 +4045,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200}
-                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
+                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
+                         | {196, 197, 198, 199},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4069,6 +4070,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("vfpu-compare"), "68")
         self.assertEqual(routes.get("sas-init"), "117")
         self.assertEqual(routes.get("at3-delay-sweep"), "150")
+        self.assertEqual(routes.get("at3-synth-sweep"), "177")
         self.assertEqual(routes.get("mpeg-ycbcr"), "151")
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
@@ -5116,6 +5118,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-11-17 (UTC) acceptance-eligible safe-scalar (#2640, boot 221, XMB context)
                 # run of 86279e852.
                 "PSP-SAFE-SCALAR-001",
+                # The 2026-12-08 hle-module-nostart (#3939, boot 302, XMB context) run of
+                # ef9efd3df.
+                "PSP-HLE-MODULE-NOSTART-001",
                 # The 2026-12-08 partition-place (#3908, boot 303, XMB context) run of d40719a76.
                 "PSP-KERNEL-PARTITION-001",
             },
@@ -7335,6 +7340,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #341 part 2: loads the helper PRX of case 172 (probe_hle_self_stop_helper.c).
         ("hle-self-stop-unload", 167, "hle_self_stop_unload", None,
          "HLE_CASE_SELF_STOP", "PSP-HLE-SELFSTOP-001"),
+        # #3939: loads the three no-start helper PRXs of cases 197-199
+        # (probe_hle_nostart_helper.c).
+        ("hle-module-nostart", 196, "hle_module_nostart", None,
+         "HLE_CASE_MODULE_NOSTART", "PSP-HLE-MODULE-NOSTART-001"),
         # #1892: PSP_O_TRUNC on one probe-owned ms0: file; links the CRT's sceUtility pair only.
         ("hle-io-trunc", 105, "hle_io_trunc", "hle_utility_imports.S",
          "HLE_CASE_IO_TRUNC", "PSP-HLE-IO-TRUNC-001"),
@@ -7489,6 +7498,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # hle-self-stop-unload: the module manager calls the probe makes on its helper PRX.
         "sceKernelLoadModule", "sceKernelStartModule", "sceKernelStopModule",
         "sceKernelUnloadModule", "sceKernelGetModuleIdByAddress",
+        # hle-module-nostart: the module query it makes on each helper instance.
+        "sceKernelQueryModuleInfo",
         # hle-utility-dialogs: the vblank counter, the UMD presence check, the directory calls
         # of its gamedata precheck and cleanup, and the net libraries' Init/Term pairs.
         "sceDisplayGetVcount", "sceUmdCheckMedium",
@@ -7650,12 +7661,19 @@ class HleMeasureProbeTests(unittest.TestCase):
         pairs = re.findall(r"else ifeq \(\$\(CASE\),(hle-[a-z0-9-]+)\)\nCASE_ID = (\d+)",
                            self.makefile)
         # The HLE issue cells (106-107) are routed too, from their own source.
-        # The self stop-unload helper PRX (case 172) is built from its own source, not a family.
-        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172))
+        # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
+        # are built from their own sources, not families.
+        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
+                      ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
+                      ("hle-nostart-lib-helper", 199))
         self.assertEqual(sorted(pairs),
                          sorted((case, str(case_id)) for case, case_id, *_ in registered))
         all_ids = re.findall(r"^CASE_ID = (\d+)$", self.makefile, re.MULTILINE)
         self.assertEqual(len(all_ids), len(set(all_ids)), "duplicate CASE_ID in Makefile")
+
+    def test_module_nostart_is_an_observation_case(self) -> None:
+        # Every PSP-HLE-MODULE-NOSTART-001 record is an unconditional PASS observation (#3939).
+        self.assertIn("hle-module-nostart", parse_golden.HLE_OBSERVATION_CASES)
 
     def test_each_family_links_the_probe_threadman_block_and_only_its_own_block(self) -> None:
         for case, _cid, stem, block, _macro, _test in self.ALL_FAMILIES:
@@ -19501,6 +19519,35 @@ class ModuleStartProbeTests(unittest.TestCase):
             parse_campaign_probe_output(
                 stream.replace("case_id=ms-idlist", "case_id=ms-idlist-x"), "module-start")
 
+
+class At3SynthSweepTests(unittest.TestCase):
+    """#3703: the at3-synth-sweep case builds its tracks from the same synthetic frame builder the
+    native bridge selftest decodes through the vendored ATRAC3 decoder, and reads no staged input."""
+
+    @staticmethod
+    def _shared(text: str) -> str:
+        start = text.index("/* at3-synth (#3703), the same text in")
+        return text[start:text.index("/* at3-synth end */", start)]
+
+    def test_the_frame_builder_is_the_bridge_selftests_text(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        native = (root / "tests/native/atrac3p_bridge_selftest.c").read_text(encoding="utf-8")
+        self.assertEqual(self._shared(probe), self._shared(native))
+        self.assertIn("static void at3_synth_unit(uint8_t *unit, uint32_t bytes, uint32_t tag)",
+                      self._shared(probe))
+
+    def test_the_case_reads_no_file_and_every_loop_is_bounded(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP\n#include")
+        section = probe[start:probe.index("#endif\n", start)]
+        for banned in ("sceIoOpen", "sceIoRead", "host0:/at3-", "while (", "for (;;)", "do {", "goto "):
+            self.assertNotIn(banned, section)
+        self.assertIn("call < AT3Y_CALLS", section)
+        self.assertIn("sceKernelDcacheWritebackInvalidateAll();\n    const int set_rc = sceAtracSetData(",
+                      section)
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -22189,3 +22236,119 @@ class Record20261015Tests(unittest.TestCase):
         interp = (self.root / "src" / "rt" / "vfpu_interp.c").read_text(encoding="utf-8")
         self.assertIn("case 28: d[i] = sr_vfpu_exp2(-v[i]); break;", interp)
         self.assertNotIn("-sr_vfpu_exp2(v[i])", interp)
+
+
+def _at3_synth_unit_model(tag: int, size: int) -> bytes:
+    """The at3-synth sound unit as its comment in probe.c specifies it, written independently."""
+
+    lines = [0] * 8
+    amp = 12 + tag % 19
+    lines[tag % 8] = -amp if (tag // 8) & 1 else amp
+    lines[(tag % 8) ^ 4] = 6
+    fields = [(0x28, 6), (0, 2), (0, 3), (0, 5), (0, 5), (1, 1), (7, 3), (51, 6)]
+    fields += [(value & 0x3F, 6) for value in lines]
+    bits = "".join(format(value, f"0{width}b") for value, width in fields).ljust(size * 8, "0")
+    return int(bits, 2).to_bytes(size, "big")
+
+
+@unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+class At3SynthTrackBuilderHostTests(unittest.TestCase):
+    """#3703: every at3-synth-sweep cell's track, as the probe's own at3y_build writes it.
+
+    The case's section of probe.c up to its first PSP call (the cell table, the frame builder and
+    at3y_build) is compiled for the host as written, without its PSP includes; the harness builds
+    each table cell and prints the track. The RIFF header, the fact sample count and delay, the
+    data length and every frame are read back here and compared with the cell's label fields and
+    an independent model of the synthetic unit, so a cell cannot be labelled with one delay and
+    submit another.
+    """
+
+    tmp: ClassVar[str]
+    exe: ClassVar[str]
+    cells: ClassVar[list[tuple[int, int, int, int, bytes]]]
+    HEADER = 76
+    FRAME = 304
+    LEAD_IN = 69
+
+    @classmethod
+    def section(cls) -> str:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP\n#include")
+        code = probe[start:probe.index("static void at3y_line(", start)]
+        return "\n".join(line for line in code.splitlines() if not line.startswith(("#if", "#include")))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="at3_synth_track_host_")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        source = Path(cls.tmp) / "at3y_host.c"
+        source.write_text(
+            "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n" + cls.section() + r"""
+int main(void)
+{
+    for (size_t i = 0; i < sizeof(k_at3y_cells) / sizeof(k_at3y_cells[0]); i++) {
+        const struct at3y_cell *c = &k_at3y_cells[i];
+        const uint32_t bytes = at3y_build(c);
+        printf("CELL %u %u %u %u ", (unsigned)c->frames, (unsigned)c->samples, (unsigned)c->delay,
+               (unsigned)bytes);
+        for (uint32_t k = 0; k < bytes && k < sizeof(s_at3y_track); k++) {
+            printf("%02x", s_at3y_track[k]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+""", encoding="utf-8")
+        cls.exe = str(Path(cls.tmp) / "at3y_host.exe")
+        result = subprocess.run(
+            [cast(str, _HOST_CC), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
+             "-o", cls.exe, str(source)], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise AssertionError("the at3-synth-sweep track harness did not compile:\n" + result.stderr)
+        run = subprocess.run([cls.exe], capture_output=True, text=True, check=True)
+        cls.cells = []
+        for line in run.stdout.splitlines():
+            _, frames, samples, delay, size, track = line.split()
+            cls.cells.append((int(frames), int(samples), int(delay), int(size), bytes.fromhex(track)))
+
+    def test_every_track_carries_its_cells_counts(self) -> None:
+        self.assertEqual(len(self.cells), 22)
+        for frames, samples, delay, size, track in self.cells:
+            with self.subTest(cell=f"f{frames}-s{samples}-d{delay}"):
+                data = frames * self.FRAME
+                self.assertEqual(size, self.HEADER + data)
+                self.assertEqual(len(track), size)
+                fields = struct.unpack_from("<4sI8sIHHIIHHHHI4sH", track, 0)
+                self.assertEqual(fields[:10], (b"RIFF", size - 8, b"WAVEfmt ", 32, 0x0270, 2, 44100, 13230,
+                                               self.FRAME, 0))
+                self.assertEqual(fields[10:], (14, 1, 4096, b"\0\0\0\0", 1))
+                fact = struct.unpack_from("<4sIII4sI", track, 52)
+                self.assertEqual(fact, (b"fact", 8, samples, delay, b"data", data))
+                for f in range(frames):
+                    at = self.HEADER + f * self.FRAME
+                    half = self.FRAME // 2
+                    self.assertEqual(track[at:at + half], _at3_synth_unit_model(3 * f + 1, half), f)
+                    self.assertEqual(track[at + half:at + self.FRAME], _at3_synth_unit_model(3 * f + 2, half), f)
+
+    def test_each_issue_delay_has_its_exact_fit_and_one_sample_over(self) -> None:
+        # #3703: samples + delay + 69 = frames x 1024 is the fit boundary the silent-frame run
+        # measured; one sitting must observe both sides of it for each of these delays.
+        cells = {(frames, samples, delay) for frames, samples, delay, _size, _track in self.cells}
+        self.assertEqual(len(cells), len(self.cells))
+        for delay in (1855, 1914, 1978, 1979):
+            with self.subTest(delay=delay):
+                fits = [(frames, samples) for frames, samples, d in cells
+                        if d == delay and samples + delay + self.LEAD_IN == frames * 1024]
+                self.assertEqual(len(fits), 1, fits)
+                frames, samples = fits[0]
+                self.assertIn((frames, samples + 1, delay), cells)
+
+    def test_the_cell_label_names_the_builders_fields(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        body = " ".join(_c_function_bodies(_c_code(probe))["at3y_one"].split())
+        self.assertIn('(void)snprintf(cell, sizeof(cell), "f%u-s%u-d%u", (unsigned int)c->frames, '
+                      "(unsigned int)c->samples, (unsigned int)c->delay); const uint32_t bytes = at3y_build(c);",
+                      body)
+        self.assertIn("const int set_rc = sceAtracSetData(id, s_at3y_track, bytes);", body)

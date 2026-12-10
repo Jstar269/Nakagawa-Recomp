@@ -283,14 +283,16 @@ static int mkdirs(const char *path) {
     while (*tail == '/' || *tail == '\\') tail++;
     return sr_vfs_mkdirs_contained(tail, canonical_root);
 #else
-#if defined(SR_CD_BACKEND_POSIX_AT)
+#if (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char rel[SR_CD_REL_MAX];
     if (!savedata_root_relative(path, rel, sizeof(rel))) return 0;
     /* The configured root is operator-owned, and creating that bare root is
      * the existing savedata preparation side effect.  All guest-named
      * components below it are still created only through descriptor-relative
      * mkdirat/openat traversal. */
+#ifndef SR_CD_BACKEND_3DS
     if (mkdir(ms_root(), 0777) != 0 && errno != EEXIST) return 0;
+#endif
     sr_cd_root root;
     if (sr_cd_root_open(ms_root(), &root) != SR_CD_OK) return 0;
     sr_cd_status st = sr_cd_mkdirs(&root, rel);
@@ -388,7 +390,7 @@ static int host_read_file(const char *dir, const char *name, uint8_t *data, uint
     if (size) *size = (uint32_t)bytes_read;
     return ok ? 1 : 0;
 #else
-#if defined(SR_CD_BACKEND_POSIX_AT)
+#if (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char rel[SR_CD_REL_MAX];
     if (!savedata_root_relative(dir, rel, sizeof(rel))) return 0;
     sr_cd_root root;
@@ -455,7 +457,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     if (size) *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     if (mtime) *mtime = sd_reported_mtime(name, (int64_t)(ft.QuadPart / 10000000u) - 11644473600);
     return 1;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char rel[SR_CD_REL_MAX];
     if (!savedata_root_relative(dir, rel, sizeof(rel))) return 0;
     sr_cd_root root;
@@ -513,7 +515,7 @@ static int host_read_exact(const char *dir, const char *name, uint8_t *data, uin
     }
     CloseHandle(h);
     return result;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char rel[SR_CD_REL_MAX];
     if (!savedata_root_relative(dir, rel, sizeof(rel))) return 0;
     sr_cd_root root;
@@ -658,8 +660,19 @@ static int sd_host_dir_open(SdHostDir *h, const char *path) {
     h->error = 0;
     h->fault_after = sd_dir_fault_arm(path);
     h->reads = 0;
+#ifdef SR_CD_BACKEND_3DS
+    h->d = NULL;
+    char rel[SR_CD_REL_MAX];
+    if (!savedata_root_relative(path, rel, sizeof(rel))) return 0;
+    sr_cd_root root;
+    if (sr_cd_root_open(ms_root(), &root) != SR_CD_OK) return 0;
+    sr_cd_status st = sr_cd_fat_opendir(&root, rel, &h->d);
+    sr_cd_root_close(&root);
+    return st == SR_CD_OK;
+#else
     h->d = opendir(path);
     return h->d != NULL;
+#endif
 }
 
 /* The next entry's name. NULL at the end, or with h->error set when the read fails: readdir
@@ -677,7 +690,17 @@ static void sd_host_dir_close(SdHostDir *h) {
 
 static int sd_host_stat(const char *path, int *is_dir, int64_t *mtime) {
     struct stat st;
+#ifdef SR_CD_BACKEND_3DS
+    char rel[SR_CD_REL_MAX];
+    if (!savedata_root_relative(path, rel, sizeof(rel))) return 0;
+    sr_cd_root root;
+    if (sr_cd_root_open(ms_root(), &root) != SR_CD_OK) return 0;
+    sr_cd_status status = sr_cd_fat_stat(&root, rel, &st);
+    sr_cd_root_close(&root);
+    if (status != SR_CD_OK) return 0;
+#else
     if (stat(path, &st) != 0) return 0;
+#endif
     if (is_dir) *is_dir = S_ISDIR(st.st_mode);
     if (mtime) *mtime = (int64_t)st.st_mtime;
     return 1;
@@ -869,7 +892,7 @@ typedef struct SavedataDir {
 #ifdef _WIN32
     wchar_t canonical_root[MAX_PATH * 2];
     wchar_t final_dir[MAX_PATH * 2];     /* the directory's own verified final path */
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     sr_cd_root root;
     char rel[SR_CD_REL_MAX];
 #endif
@@ -926,7 +949,7 @@ static int sd_win_final(HANDLE h, wchar_t *out, size_t cap, size_t *slash) {
 #endif
 
 static void sd_dir_close(SavedataDir *d) {
-#if !defined(_WIN32) && defined(SR_CD_BACKEND_POSIX_AT)
+#if !defined(_WIN32) && (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     if (d->open) sr_cd_root_close(&d->root);
 #endif
     d->open = 0;
@@ -946,7 +969,7 @@ static int sd_dir_open(SavedataDir *d, const char *dir) {
     int ok = sd_win_final(h, d->final_dir, sizeof(d->final_dir) / sizeof(wchar_t), &slash);
     CloseHandle(h);
     if (!ok) return 0;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     if (!savedata_root_relative(dir, d->rel, sizeof(d->rel))) return 0;
     if (sr_cd_root_open(ms_root(), &d->root) != SR_CD_OK) return 0;
 #else
@@ -993,7 +1016,7 @@ static int sd_content(SavedataDir *d, const char *name, SdContent *c) {
     }
     CloseHandle(fh);
     if (!ok) return 0;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     FILE *f = NULL;
     sr_cd_status st = sr_cd_open_file(&d->root, d->rel, name, SR_CD_FILE_READ, &f);
     if (st == SR_CD_NOT_FOUND) return 1;
@@ -1058,15 +1081,27 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
     time_ok = SetFileTime(h, NULL, &ft, &ft) != 0;
     if (ok) ok = FlushFileBuffers(h) != 0;
     CloseHandle(h);
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     FILE *f = NULL;
     if (sr_cd_open_file(&d->root, d->rel, name, SR_CD_FILE_READ_WRITE_NEW, &f) != SR_CD_OK || !f)
         return 0;
+#ifdef SR_CD_BACKEND_3DS
+    /* One archive write for each staged member or journal, then one file flush. */
+    errno = 0;
+    ssize_t wrote = -1;
+    if (n && n <= INT32_MAX) wrote = write(fileno(f), data, n);
+    ok = !n || wrote == (ssize_t)n;
+    /* A short count sets no errno: the card took what it had room for. */
+    if (!ok && nospace) *nospace = wrote >= 0 || errno == ENOSPC;
+    (void)mtime;
+    time_ok = 0; /* SD devoptab exposes no timestamp setter. */
+#else
     ok = !n || fwrite(data, 1, n, f) == n;
     if (ok && fflush(f) != 0) ok = 0;
     if (!ok && nospace) *nospace = errno == ENOSPC;
     struct timespec times[2] = { { (time_t)mtime, 0 }, { (time_t)mtime, 0 } };
     time_ok = futimens(fileno(f), times) == 0;
+#endif
     if (ok && fsync(fileno(f)) != 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
 #else
@@ -1140,7 +1175,7 @@ static int sd_rename(SavedataDir *d, const char *from, const char *to, int repla
         }
     }
     CloseHandle(h);
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char a[SR_CD_REL_MAX], b[SR_CD_REL_MAX];
     ok = snprintf(a, sizeof(a), "%s/%s", d->rel, from) < (int)sizeof(a) &&
          snprintf(b, sizeof(b), "%s/%s", d->rel, to) < (int)sizeof(b) &&
@@ -1182,7 +1217,7 @@ static int sd_delete(SavedataDir *d, const char *name) {
         if (!ok) ok = sr_vfs_dispose_by_handle(h);
     }
     CloseHandle(h);
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     sr_cd_status st = sr_cd_delete_leaf(&d->root, d->rel, name);
     ok = st == SR_CD_OK || st == SR_CD_NOT_FOUND;
 #else
@@ -1191,8 +1226,9 @@ static int sd_delete(SavedataDir *d, const char *name) {
     return ok && fault != 2;
 }
 
-/* Ask the host to make the directory's entries durable. One fault step. */
-static int sd_flush_dir(SavedataDir *d) {
+/* Checkpoint publication after a round of renames. Desktop requests a directory
+ * flush. SDMC can check the namespace but offers no directory durability barrier. */
+static int sd_metadata_checkpoint(SavedataDir *d) {
     const int fault = sd_fault();
     if (fault == 1) return 0;
     int ok = 0;
@@ -1205,6 +1241,13 @@ static int sd_flush_dir(SavedataDir *d) {
         ok = FlushFileBuffers(h) != 0;
         CloseHandle(h);
     }
+#elif defined(SR_CD_BACKEND_3DS)
+    static int reported;
+    if (!reported) {
+        reported = 1;
+        fputs("SAVEDATA_SD_METADATA_NOT_DURABLE: FAT metadata has no directory flush\n", stderr);
+    }
+    ok = sr_cd_dir_is_contained(&d->root, d->rel) == SR_CD_OK;
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     ok = sr_cd_sync_dir(&d->root, d->rel) == SR_CD_OK;
 #else
@@ -1528,7 +1571,7 @@ static int sd_recover(SavedataDir *d, int require_empty) {
     }
     if (jst == SD_REC_VALID) {
         if (!sd_roll_back(d, &jr, &leftover)) return SD_RECOVER_FAILED;
-        if (!leftover && !sd_flush_dir(d)) leftover = 1;
+        if (!leftover && !sd_metadata_checkpoint(d)) leftover = 1;
         if (!leftover && !sd_drop(d, SAVEDATA_JOURNAL_NAME, "journal")) leftover = 1;
         result = SD_RECOVER_ROLLED_BACK;
         fprintf(stderr, "savedata: %s: an unfinished save was rolled back; the previous save stands\n",
@@ -1548,9 +1591,9 @@ static int sd_recover(SavedataDir *d, int require_empty) {
     }
     if (cst == SD_REC_VALID) {
         if (!sd_roll_forward(d, &cr, &leftover)) return SD_RECOVER_FAILED;
-        if (!leftover && !sd_flush_dir(d)) leftover = 1;
+        if (!leftover && !sd_metadata_checkpoint(d)) leftover = 1;
         if (!leftover && !sd_drop(d, SAVEDATA_COMMIT_NAME, "commit")) leftover = 1;
-        if (!leftover) (void)sd_flush_dir(d);
+        if (!leftover) (void)sd_metadata_checkpoint(d);
         result = SD_RECOVER_COMMITTED;
     }
     if (jst == SD_REC_ABSENT && cst == SD_REC_ABSENT) {
@@ -1618,6 +1661,8 @@ static int savedata_recover_settled(const char *dir) { return savedata_recover_d
  * POSIX: flock on the PSP/SAVEDATA directory itself (sr_cd_lock_dir). */
 #ifdef _WIN32
 static HANDLE s_sd_lock = NULL;
+#elif defined(SR_CD_BACKEND_3DS)
+static atomic_flag s_sd_sdmc_busy = ATOMIC_FLAG_INIT;
 #else
 static int s_sd_lock_fd = -1;
 #endif
@@ -1629,8 +1674,11 @@ enum { SD_LOCK_HELD = 1, SD_LOCK_NONE = 0, SD_LOCK_BUSY = -1 };
 static int savedata_lock(int create) {
 #ifdef SR_CD_BACKEND_3DS
     (void)create;
-    fprintf(stderr, "SAVEDATA_LOCK_UNAVAILABLE: %s\n", sr_cd_backend_name());
-    return SD_LOCK_BUSY;
+    /* Horizon runs one foreground game. Within the process this flag also
+     * excludes a second utility operation. SDMC has no interprocess flock. */
+    if (atomic_flag_test_and_set_explicit(&s_sd_sdmc_busy, memory_order_acquire))
+        return SD_LOCK_BUSY;
+    return SD_LOCK_HELD;
 #else
     char root[PATH_MAX];
     snprintf(root, sizeof(root), "%s/PSP/SAVEDATA", ms_root());
@@ -1694,6 +1742,8 @@ static void savedata_unlock(int held) {
 #ifdef _WIN32
     if (s_sd_lock) CloseHandle(s_sd_lock);
     s_sd_lock = NULL;
+#elif defined(SR_CD_BACKEND_3DS)
+    atomic_flag_clear_explicit(&s_sd_sdmc_busy, memory_order_release);
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     sr_cd_unlock_dir(s_sd_lock_fd);
     s_sd_lock_fd = -1;
@@ -2290,7 +2340,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         savedata_preempt_point(&d, NULL);
         uint8_t b[SD_RECORD_MAX];
         const uint32_t len = sd_record_encode(&rec, b);
-        ok = sd_write_new(&d, SAVEDATA_JOURNAL_NAME, b, len, when, &nospace) && sd_flush_dir(&d);
+        ok = sd_write_new(&d, SAVEDATA_JOURNAL_NAME, b, len, when, &nospace) && sd_metadata_checkpoint(&d);
     }
     for (unsigned i = 0; ok && i < n; i++) {
         savedata_preempt_point(&d, NULL);
@@ -2299,9 +2349,9 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
              sd_rename(&d, sn, rec.s[i].name, 0);
     }
     savedata_preempt_point(&d, NULL);
-    if (ok) ok = sd_flush_dir(&d);
+    if (ok) ok = sd_metadata_checkpoint(&d);
     if (ok) committed = sd_rename(&d, SAVEDATA_JOURNAL_NAME, SAVEDATA_COMMIT_NAME, 0);
-    if (committed && !sd_flush_dir(&d))
+    if (committed && !sd_metadata_checkpoint(&d))
         fprintf(stderr, "savedata: SAVE %s committed, but the host could not confirm it is on disk\n", dir);
     /* 7. Clean up, or undo, from what is on disk. */
     savedata_preempt_point(&d, NULL);
@@ -2338,7 +2388,7 @@ static int dir_exists(const char *dir) {
     if (!sr_vfs_dir_is_contained(dir, canonical_root)) return 0;
     return sd_host_is_dir(dir);
 #else
-#if defined(SR_CD_BACKEND_POSIX_AT)
+#if (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char rel[SR_CD_REL_MAX];
     if (!savedata_root_relative(dir, rel, sizeof(rel))) return 0;
     sr_cd_root root;

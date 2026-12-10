@@ -173,6 +173,8 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/ui/backend/nk_ui_sdlr.c` | FNV-32 | Glyph atlas cache key | Keep: cache key, not integrity |
 | `src/ui/backend/nk_ui_vk.c` | FNV-32 | Glyph atlas cache key, as in `nk_ui_sdlr.c` | Keep: cache key, not integrity |
 | `src/ui/nk_ui_widgets.c` | FNV-32 | Picks a placeholder art tint from a key | Keep: not a digest check |
+| `src/ui/nk_ui_dump.c` | FNV-64 | Digest of a frame's draw list (`nk_ui_draw_list_digest`, #4027): commands, vertices, indices, text, waves and image serials, so the launcher presents a frame only when it differs from the one shown | Keep: change detector, not integrity; a collision keeps the window on the previous picture until the next event or the one-second heartbeat |
+| `src/player/ui/player_ui_nk.c` | FNV-64 | The launcher's frame key (`player_ui_frame_key`, #4027): the draw-list digest with the window's pixel size, safe area and ground colour | Keep: change detector, not integrity, as `nk_ui_dump.c` |
 | `src/platform/n3ds/lite_frame.h` | FNV-32 | Fingerprint of the 16 x 9 picture-centre samples of a presented New 3DS frame (`nk_lite_sample_top`), written to the `LITE_SCANOUT` device-log line so a run shows whether early frames changed | Keep: change detector in a device log, not integrity |
 
 Outside the scan: the vendored FFmpeg subset compiles its byte-identical `libavutil/sha.c`

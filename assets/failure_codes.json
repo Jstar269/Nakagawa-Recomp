@@ -570,6 +570,12 @@
         "staging"
       ]
     },
+    "PREPARATION_RECOVERY_REQUIRED": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
     "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED": {
       "stage": "import",
       "in": [
@@ -750,6 +756,12 @@
         "player"
       ]
     },
+    "PACKAGE_CODE_CAPTURE_INVALID": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
@@ -912,6 +924,66 @@
         "player"
       ]
     },
+    "BRING_IN_COPY_MISMATCH": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_DESTINATION_CONFLICT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_JOURNAL_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_JOURNAL_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_LAYOUT_BLOCKED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_PATH_TOO_LONG": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_SOURCE_CHANGING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "DISPLAY_PROGRESS_UNVERIFIED": {
       "stage": "run",
       "in": [
@@ -1026,6 +1098,12 @@
         "player"
       ]
     },
+    "MIGRATION_COPY_MISMATCH": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_DESTINATION_CONFLICT": {
       "stage": "run",
       "in": [
@@ -1038,13 +1116,55 @@
         "player"
       ]
     },
+    "MIGRATION_JOURNAL_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_NO_SPACE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PLAN_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PLAN_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PROMOTION_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_SOURCE_CHANGING": {
       "stage": "run",
       "in": [
         "player"
       ]
     },
+    "MIGRATION_SOURCE_RECORD_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_SPACE_UNREADABLE": {
       "stage": "run",
       "in": [
         "player"
@@ -1147,7 +1267,67 @@
         "report"
       ]
     },
+    "SAVES_CLAIMS_ABSENT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_FULL": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_NAME_REFUSED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_NEWER": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_ABSENT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "SAVES_LAYOUT_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_NEWER": {
       "stage": "run",
       "in": [
         "player"
@@ -1160,6 +1340,30 @@
       ]
     },
     "SAVES_NOT_MOVED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_OWNERSHIP_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_OWNERSHIP_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_STICK_NOT_READY": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_STICK_UNREADABLE": {
       "stage": "run",
       "in": [
         "player"

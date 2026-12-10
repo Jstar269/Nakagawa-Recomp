@@ -2052,6 +2052,8 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 /* Test only: the game whose picture is behind the library (the art rest), -1 for
    none; *shown tells it fading in or whole from fading out. */
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
+/* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
+size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif
@@ -2080,8 +2082,16 @@ bool player_ui_nk_music_decoding(const PlayerUiNk *player);
 const char *player_ui_nk_music_state_name(const PlayerUiNk *player);
 /* The open game page's clip state (player_ui_snd0_state_name), for reports. */
 const char *player_ui_nk_snd0_state_name(const PlayerUiNk *player);
-/* Draws one launcher frame. False when it could not be drawn; *out_action still
-   holds an action the frame committed, which the caller applies either way. */
+/* The next frame is presented whatever it shows (player_launcher_present_due): an event
+   reached the loop, or a pass drew nothing. NULL player is a no-op. */
+void player_ui_nk_request_present(PlayerUiNk *player);
+/* Whether the last frame player_ui_nk_render finished was presented; false when it showed
+   the same as the frame already in the window and was not drawn again. */
+bool player_ui_nk_last_presented(const PlayerUiNk *player);
+/* Lays out one launcher frame and presents it when something changed
+   (player_launcher_present_due); an unchanged frame is laid out, not drawn, and still
+   counts as drawn. False when it could not be drawn; *out_action still holds an action the
+   frame committed, which the caller applies either way. */
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          struct SDL_Renderer *renderer,
                          struct SDL_Window *window,

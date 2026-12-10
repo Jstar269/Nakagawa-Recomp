@@ -2835,7 +2835,9 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
     declaration, a `.symbols.json` symbol map, a package's `<disc id>-<kind>.candidates.json`
     candidates file or `<disc id>-<kind>.evidence.json` evidence sidecar, a package elsewhere
     in the tree, or a published package with values read from the game or bytes written into
-    its text is a finding.
+    its text is a finding. A package under assets/enhancements/ whose status is
+    "experimental" is not site data (ENHANCEMENT_CONTRACT.md 5.2): only its file name and a
+    claim of the published form are checked here.
     """
     import enhancement_package  # noqa: PLC0415 - only this check needs the package validator
 
@@ -2883,6 +2885,18 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
                 findings.append(Finding(
                     "ENHANCEMENT_PACKAGE_OUTSIDE_DIR", path,
                     f"an enhancement package is public only as a published package under {PUBLISHED_PACKAGE_DIR}"))
+            continue
+        if isinstance(document, dict) and document.get("status") == "experimental":
+            # The Experimental lane is not the published site-data form (section 5.2).
+            # Its executable pin and declared memory ranges are the public boundary,
+            # so a shipped declaration stays reviewable without pretending it is
+            # a published AOT package.
+            # Presence, as enhancement_package.validate_package reads it: a null value still
+            # claims the published form.
+            if "published_package" in document:
+                findings.append(Finding(
+                    "ENHANCEMENT_PACKAGE_GAME_BYTES", path,
+                    "Experimental status is unavailable in the published format"))
             continue
         for problem in enhancement_package.published_package_findings(document):
             findings.append(Finding("ENHANCEMENT_PACKAGE_GAME_BYTES", path, problem))

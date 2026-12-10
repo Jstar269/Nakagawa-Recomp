@@ -287,6 +287,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
                                                        : SDL_EVENT_WINDOW_FOCUS_GAINED;
         return 1;
     }
+    /* The window shown again over what covered it, or moved to a display of another
+       scale, as SDL reports it: the launcher reads nothing new, but presents (#4027). */
+    if (strcmp(token, "WINDOW_EXPOSED") == 0) {
+        event->type = SDL_EVENT_WINDOW_EXPOSED;
+        return 1;
+    }
+    if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
+        event->type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+        return 1;
+    }
     if (strncmp(token, "WAIT_VIEW=", 10) == 0) {
         char *comma = strchr(token + 10, ',');
         if (!comma) return -1;
@@ -829,7 +839,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "rebuild_queue_paused=%d prompt_version=%s "
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
-           "music=%s game_music=%s inspect_layout=%d script_step=%u\n",
+           "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -917,7 +927,9 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                : strstr(app->drop_notice, "being set up") ? "busy" : "summary",
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_snd0_state_name(g_ui_test_next_ui),
-           app->dev_log.inspect_layout ? 1 : 0, script_step);
+           app->dev_log.inspect_layout ? 1 : 0, script_step,
+           player_ui_nk_last_presented(g_ui_test_next_ui) ? 1 : 0,
+           player_ui_nk_test_font_bytes(g_ui_test_next_ui));
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions, and this is where
