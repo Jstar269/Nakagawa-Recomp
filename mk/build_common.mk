@@ -38,10 +38,13 @@ nk_link_depflags = -MMD -MP -MT $(1) -MF -
 # with a space and no backslash precedes them). The result replaces `to` in one step and `from` is
 # removed, the same under cmd.exe and sh (no quote inside but the single quote).
 nk_keep_rules = "$(PYTHON)" -c "import functools,os,sys; t=sys.argv[3]; lines=[l.rstrip(chr(13)) for l in open(sys.argv[1],encoding='utf-8',errors='replace').read().split(chr(10))]; step=lambda a,l:(lambda k:a+[(l,k,k and l.endswith(chr(92)))])(l.startswith(t+':') or (bool(a) and a[-1][2] and l.startswith(' '))); rows=functools.reduce(step,lines,[]); text=chr(10).join(l for l,k,c in rows if k); keep=[l for l,k,c in rows if k or (l.endswith(':') and ' ' not in l.replace(chr(92)+' ','') and l[:-1] in text)]; open(sys.argv[2]+'.part','w',encoding='utf-8',newline=chr(10)).write(chr(10).join(keep)+chr(10)); os.replace(sys.argv[2]+'.part',sys.argv[2]); os.remove(sys.argv[1])" "$(1)" "$(2)" "$(3)"
-# nk_drop_shadows(exe): delete any file `exe.<ext>` whose extension Windows runs (.com .bat .cmd .vbs .vbe .js
-# .jse .wsf .wsh .msc). A recipe line that names `exe` without a shell finds `exe.cmd` first and hands it to
-# cmd.exe, which fails (#4200); a build directory made by an earlier scheme can hold one. Run before the exe runs.
-nk_drop_shadows = "$(PYTHON)" -c "import os,sys; [os.remove(p) for p in (sys.argv[1]+e for e in ('.com','.bat','.cmd','.vbs','.vbe','.js','.jse','.wsf','.wsh','.msc')) if os.path.isfile(p)]" "$(1)"
+# nk_run(exe): the command word that runs a selftest executable, as an absolute path. GNU make on a run
+# without sh looks a relative program name up with each of PATHEXT's suffixes appended (.cmd, .bat, .js ...)
+# before the name itself, so a file `exe.cmd` beside the executable would be handed to cmd.exe in its place
+# (#4200); an absolute name is run as written. It is left unquoted because make on Windows passes a quoted
+# word to sh with its quotes unbalanced (the other recipe lines name their executables unquoted too).
+# Nothing is deleted: a stale or foreign file beside the executable stays and is never the program that runs.
+nk_run = $(abspath $(1))
 
 # Resolve the already-supported SDL3_ttf dependency (the font selftest, the player and the
 # pause overlay's text). Linux CI installs sdl3-ttf in the SDL3_ttf job; Windows uses the

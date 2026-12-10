@@ -258,12 +258,36 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         ("aot-return-boundary-thread-selftest", (), "hle_thread_selftest.exe", "standin-ran --aot-return-boundary"),
         ("hle-thread-compact-selftest", (), "lite-compact/ci/hle_thread_selftest.exe", "standin-ran --compact-exit-dump"),
     )
-    STALE_OLD_SUFFIXES = (".cmd", ".bat", ".vbs", ".js")
+    @staticmethod
+    def _decoys(tree: Path, exe: str) -> dict[Path, bytes]:
+        """Create the files a cleanup by pattern would take beside the executable of one target, and return each
+        with its bytes: the runnable suffixes (what an earlier scheme left, and ordinary text that happens to carry
+        one), a raw ``.d`` with linker chatter, a temporary of the same prefix, a same-prefix and a same-suffix
+        name, names with glob characters (``*`` itself where the file system allows it) and a folder."""
+        folder = tree / Path(exe).parent
+        name = Path(exe).name
+        names = [f"{name}{suffix}" for suffix in
+                 (".cmd", ".bat", ".vbs", ".js", ".d", ".d.tmp", ".link-deps.old", "2", ".[x]", ".{a,b}")]
+        names += [f"{Path(exe).stem}.cmd", "other.exe.cmd", "notes.js"]
+        if os.name != "nt":
+            names += [f"{name}.*", f"{name}*", "*"]
+        made: dict[Path, bytes] = {}
+        for number, entry in enumerate(names):
+            data = b"/usr/bin/ld: x.o: note: left by an earlier scheme\n .text 0x1\n" if entry.endswith(".d") \
+                else f"@echo decoy {number}, not the executable\r\n".encode()
+            (folder / entry).write_bytes(data)
+            made[folder / entry] = data
+        inner = folder / f"{name}.bat.d"
+        inner.mkdir(exist_ok=True)
+        (inner / "inner.txt").write_bytes(b"kept\n")
+        made[inner / "inner.txt"] = b"kept\n"
+        return made
 
-    def _run_every_target(self, name: str, path: str | None) -> None:
-        """Run each target of ``TARGETS`` twice in a build folder that already holds what earlier schemes left
-        beside the executable (a command record named ``<exe>.cmd`` and other runnable-suffix files, a raw
-        ``<exe>.d`` with linker chatter in it); both runs must succeed and print the stand-in's output."""
+    def _run_every_target(self, name: str, path: str | None, links: bool = False) -> None:
+        """Run each target of ``TARGETS`` twice in a build folder that already holds files a cleanup might take
+        beside the executable (``_decoys``, and with *links* a symbolic link to a file elsewhere); both runs must
+        succeed and print the stand-in's output, and every decoy must be there, unchanged, after each run: the
+        recipes delete nothing they did not write."""
         if self.standin is None:
             raise unittest.SkipTest("no gcc to build a stand-in executable")
         for index, (target, assignments, exe, expected) in enumerate(self.TARGETS):
@@ -279,23 +303,35 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
                 try:
                     root = Path(os.path.relpath(tree, ROOT)).as_posix()
                 except ValueError:
-                    raise unittest.SkipTest("the scratch folder is on another drive than the checkout") from None
+                    root = tree.as_posix()   # another volume than the checkout: the build folder is named absolutely
                 python = sys.executable if " " not in sys.executable else "python"
                 command = [self.make, "--no-print-directory", f"BUILD_ROOT={root}", f"BUILD_DIR={root}",
                            f"CC={python} {(self.tmp / 'cc_a.py').as_posix()}", "GAME_NAME=ci", target, *assignments]
+                decoys = self._decoys(tree, exe)
+                link = tree / Path(exe).parent / f"{Path(exe).name}.lnk"
+                outside = self.tmp / f"outside{index}.txt"
+                if links:
+                    outside.write_text("outside\n", encoding="utf-8")
+                    try:
+                        link.symlink_to(outside)
+                    except (OSError, NotImplementedError) as error:
+                        raise unittest.SkipTest(f"this account may not create symbolic links here: {error}") from None
                 for run in (1, 2):
-                    for suffix in self.STALE_OLD_SUFFIXES:
-                        (tree / f"{exe}{suffix}").write_text("@echo not the executable\r\n", encoding="utf-8")
-                    (tree / f"{exe}.d").write_text(
-                        "/usr/bin/ld: x.o: note: left by an earlier scheme\n .text 0x1\n", encoding="utf-8")
                     done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=600)
                     self.assertEqual(done.returncode, 0, f"run {run}: {done.stdout}{done.stderr}")
                     self.assertIn(expected, done.stdout, f"run {run}: the executable's own output is the proof it ran")
-                    left = [suffix for suffix in self.STALE_OLD_SUFFIXES if (tree / f"{exe}{suffix}").exists()]
-                    self.assertEqual(left, [], f"run {run}: a runnable-suffix file beside the executable survived")
+                    gone = [str(entry.relative_to(tree)) for entry, data in decoys.items()
+                            if not entry.is_file() or entry.read_bytes() != data]
+                    self.assertEqual(gone, [], f"run {run}: a file the recipes did not write was deleted or changed")
+                    if links:
+                        self.assertTrue(link.is_symlink(), f"run {run}: the symbolic link was deleted")
+                        self.assertEqual(outside.read_text(encoding="utf-8"), "outside\n")
 
-    def test_every_selftest_target_runs_with_stale_siblings_from_earlier_schemes(self) -> None:
+    def test_every_selftest_target_runs_and_leaves_every_neighbour_in_place(self) -> None:
         self._run_every_target("stale", None)
+
+    def test_a_symbolic_link_beside_the_executable_survives_every_target(self) -> None:
+        self._run_every_target("links", None, links=True)
 
     def test_every_selftest_target_runs_when_make_has_no_sh(self) -> None:
         """The hosted Windows job's shape: no sh on PATH, forward-slash relative executables in the recipes."""

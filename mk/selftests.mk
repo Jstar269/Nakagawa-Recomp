@@ -986,7 +986,6 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 # mk/build_common.mk): a variant with its own define, such as aot-return-boundary-thread-selftest,
 # never runs a binary linked without it.
 hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_BIN).recorded
-	$(call nk_drop_shadows,$(HLE_THREAD_SELFTEST_BIN))
 define HLE_THREAD_SELFTEST_LINK
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
@@ -1022,7 +1021,7 @@ $(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
 	$(call nk_record_command,$@,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_LINK))
 
 hle-thread-selftest: hle-thread-selftest-build
-	$(BUILD_DIR)/hle_thread_selftest.exe
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe)
 
 # hle-thread-compact-selftest -- the same fixture in Lite's compact 32 MiB layout (#3492). It
 # builds under a build root of its own, because LITE_COMPACT_MEMORY changes every runtime object,
@@ -1034,14 +1033,14 @@ HLE_COMPACT_BUILD_DIR = $(HLE_COMPACT_BUILD_ROOT)/$(GAME_NAME)
 hle-thread-compact-selftest:
 	$(MAKE) --no-print-directory LITE_COMPACT_MEMORY=1 BUILD_ROOT=$(HLE_COMPACT_BUILD_ROOT) \
 		BUILD_DIR=$(HLE_COMPACT_BUILD_DIR) hle-thread-selftest-build
-	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe
-	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-partition-bounds
-	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-exit-dump
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe)
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe) --compact-partition-bounds
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe) --compact-exit-dump
 
 aot-return-boundary-thread-selftest:
 	$(MAKE) --no-print-directory hle-thread-selftest-build HLE_AOT_BOUNDARY_SELFTEST=1
-	$(BUILD_DIR)/hle_thread_selftest.exe --aot-return-boundary
-	$(BUILD_DIR)/hle_thread_selftest.exe --resume-describe
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe) --aot-return-boundary
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe) --resume-describe
 
 # hle-title-selftest — run the same production-HLE executable against the generic
 # profile and both public fixture profiles, then the fixture in Lite's compact layout,
@@ -1074,11 +1073,10 @@ HLE_TITLE_SELFTEST_REUSES_THREAD_BIN := $(and $(filter generic,$(HLE_TITLE_CONFI
 
 ifneq ($(HLE_TITLE_SELFTEST_REUSES_THREAD_BIN),)
 hle-title-selftest-one: hle-thread-selftest-build
-	$(HLE_THREAD_SELFTEST_BIN) --title-config
+	$(call nk_run,$(HLE_THREAD_SELFTEST_BIN)) --title-config
 else
 hle-title-selftest-one: $(HLE_TITLE_SELFTEST_EXE).recorded
-	$(call nk_drop_shadows,$(HLE_TITLE_SELFTEST_EXE))
-	$(HLE_TITLE_SELFTEST_EXE) --title-config
+	$(call nk_run,$(HLE_TITLE_SELFTEST_EXE)) --title-config
 
 # The configured link is a file target like the thread selftest's (see there): a second run with
 # the same manifest content, sources and flags reuses it. The tool rewrites the header only when
