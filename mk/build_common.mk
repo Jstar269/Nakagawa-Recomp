@@ -29,13 +29,19 @@ nk_record_command = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),,$(file >$(1
 # source it compiles to stdout, as one make rule per source for output (redirect it to a file).
 # A shared -MF names one file for every source, which each source's compile would overwrite.
 nk_link_depflags = -MMD -MP -MT $(1) -MF -
-# nk_keep_rules(from, to, target): from the redirected stdout of that link, write to only the lines
-# make can read as dependency rules: a line of target's own rule, its continuation lines (one leading
-# space), and the phony `header:` lines -MP adds. The linker prints to stdout too (GNU ld's note after
-# a warning, `/usr/bin/ld: x.o: note: the message above does not take linker garbage collection into
-# account`, reads to make as a static pattern rule and stops it, #4200). The result replaces `to` in one
-# step and `from` is removed, the same under cmd.exe and sh (no quote inside but the single quote).
-nk_keep_rules = "$(PYTHON)" -c "import os,sys; t=sys.argv[3]; ok=lambda s: s.startswith(t+':') or (s.startswith(' ') and s.strip()!='') or (s.endswith(':') and ' ' not in s.replace(chr(92)+' ','')); keep=[s for s in (l.rstrip(chr(13)) for l in open(sys.argv[1],encoding='utf-8',errors='replace').read().split(chr(10))) if ok(s)]; open(sys.argv[2]+'.part','w',encoding='utf-8',newline=chr(10)).write(chr(10).join(keep)+chr(10)); os.replace(sys.argv[2]+'.part',sys.argv[2]); os.remove(sys.argv[1])" "$(1)" "$(2)" "$(3)"
+# nk_keep_rules(from, to, target): from the redirected stdout of that link, write to only what make can
+# read as dependency rules, the grammar gcc writes: a line that starts `target:`, its continuation lines
+# (a line that starts with a space and follows a kept line that ends in a backslash), and the phony
+# `header:` lines -MP adds (kept only when the rule names that header). Everything else the link printed
+# to stdout is dropped: GNU ld's note after a warning (`/usr/bin/ld: x.o: note: the message above does
+# not take linker garbage collection into account`, #4200), a linker map from `-Wl,-M` (its rows start
+# with a space and no backslash precedes them). The result replaces `to` in one step and `from` is
+# removed, the same under cmd.exe and sh (no quote inside but the single quote).
+nk_keep_rules = "$(PYTHON)" -c "import functools,os,sys; t=sys.argv[3]; lines=[l.rstrip(chr(13)) for l in open(sys.argv[1],encoding='utf-8',errors='replace').read().split(chr(10))]; step=lambda a,l:(lambda k:a+[(l,k,k and l.endswith(chr(92)))])(l.startswith(t+':') or (bool(a) and a[-1][2] and l.startswith(' '))); rows=functools.reduce(step,lines,[]); text=chr(10).join(l for l,k,c in rows if k); keep=[l for l,k,c in rows if k or (l.endswith(':') and ' ' not in l.replace(chr(92)+' ','') and l[:-1] in text)]; open(sys.argv[2]+'.part','w',encoding='utf-8',newline=chr(10)).write(chr(10).join(keep)+chr(10)); os.replace(sys.argv[2]+'.part',sys.argv[2]); os.remove(sys.argv[1])" "$(1)" "$(2)" "$(3)"
+# nk_drop_shadows(exe): delete any file `exe.<ext>` whose extension Windows runs (.com .bat .cmd .vbs .vbe .js
+# .jse .wsf .wsh .msc). A recipe line that names `exe` without a shell finds `exe.cmd` first and hands it to
+# cmd.exe, which fails (#4200); a build directory made by an earlier scheme can hold one. Run before the exe runs.
+nk_drop_shadows = "$(PYTHON)" -c "import os,sys; [os.remove(p) for p in (sys.argv[1]+e for e in ('.com','.bat','.cmd','.vbs','.vbe','.js','.jse','.wsf','.wsh','.msc')) if os.path.isfile(p)]" "$(1)"
 
 # Resolve the already-supported SDL3_ttf dependency (the font selftest, the player and the
 # pause overlay's text). Linux CI installs sdl3-ttf in the SDL3_ttf job; Windows uses the

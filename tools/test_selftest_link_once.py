@@ -44,6 +44,9 @@ STUB = textwrap.dedent(
     if out:
         with open(out, "w", encoding="utf-8") as handle:
             handle.write("stub")
+        if out.endswith(".exe") and os.environ.get("NK_STUB_EXE") and "-c" not in args:
+            import shutil
+            shutil.copyfile(os.environ["NK_STUB_EXE"], out)
     if "-MF" in args:
         target = args[args.index("-MT") + 1]
         dep = args[args.index("-MF") + 1]
@@ -54,6 +57,8 @@ STUB = textwrap.dedent(
             sys.stdout.write(target + ": " + os.environ.get("NK_STUB_HEADER", "") + "\\n")
             if noise:
                 sys.stdout.write("/usr/bin/ld: x.o: note: the message above does not take linker garbage collection into account\\n")
+                # What -Wl,-M prints: rows that start with a space, after the dependency rule.
+                sys.stdout.write("Linker script and memory map\\n .text           0x0000000000401000       0x7a x.o\\n                0x0000000000401000                main\\n")
         else:
             # A compile of a prerequisite object does not read the link-only header.
             with open(dep, "w", encoding="utf-8") as handle:
@@ -74,6 +79,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
     make: str
     tmp: Path
     header: Path
+    standin: Path | None = None
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -84,6 +90,18 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
             (cls.tmp / name).write_text(STUB, encoding="utf-8")
         cls.header = cls.tmp / "extra.h"
         cls.header.write_text("// a header the link read\n", encoding="utf-8")
+        cls.standin = None
+        gcc = shutil.which("gcc")
+        if gcc is not None:
+            source = cls.tmp / "standin.c"
+            source.write_text(
+                "#include <stdio.h>\nint main(int c, char **v) { printf(\"standin-ran\"); "
+                "for (int i = 1; i < c; i++) printf(\" %s\", v[i]); puts(\"\"); return 0; }\n",
+                encoding="utf-8",
+            )
+            built = subprocess.run([gcc, str(source), "-o", str(cls.tmp / "standin.exe")], capture_output=True, text=True)
+            if built.returncode == 0:
+                cls.standin = cls.tmp / "standin.exe"
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -201,8 +219,9 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         noisy = ("NK_STUB_NOISE=1",)
         self.assertEqual(len(self.links(self.build("noise", extra=noisy))), 1)
         self.assertEqual(self.build("noise", extra=noisy), [], "make must read the dependency file and find nothing to do")
-        text = (self.tmp / "noise" / "hle_thread_selftest.exe.d").read_text(encoding="utf-8")
+        text = (self.tmp / "noise" / "hle_thread_selftest.exe.link-deps").read_text(encoding="utf-8")
         self.assertNotIn("/usr/bin/ld", text)
+        self.assertNotIn(".text", text, "a linker map row is not a dependency")
         self.assertIn(self.header.as_posix(), text, "the header the link read is still listed")
 
     # Windows runs `<exe>.cmd` (any PATHEXT suffix) in place of `<exe>`: a recipe line that names the
@@ -229,14 +248,60 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         ]
         self.assertEqual(found, [], "a record named <variable>.cmd shadows the executable <variable> on Windows")
 
-    def test_the_executable_runs_when_make_has_no_sh(self) -> None:
-        """The hosted Windows job's shape: no sh on PATH, a forward-slash relative executable in the recipe."""
+    # Every target that runs a selftest executable this scheme links, with the files it needs to run, and
+    # the build folder its executable lands in (relative to the build root) and the stale name to seed there.
+    TARGETS = (
+        ("hle-thread-selftest", (), "hle_thread_selftest.exe", "standin-ran"),
+        ("hle-title-selftest-one", (), "hle_thread_selftest.exe", "standin-ran --title-config"),
+        ("hle-title-selftest-one", ("HLE_TITLE_CONFIG=fixture-a", "HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json"),
+         "hle_title_production_selftest_fixture-a.exe", "standin-ran --title-config"),
+        ("aot-return-boundary-thread-selftest", (), "hle_thread_selftest.exe", "standin-ran --aot-return-boundary"),
+        ("hle-thread-compact-selftest", (), "lite-compact/ci/hle_thread_selftest.exe", "standin-ran --compact-exit-dump"),
+    )
+    STALE_OLD_SUFFIXES = (".cmd", ".bat", ".vbs", ".js")
+
+    def _run_every_target(self, name: str, path: str | None) -> None:
+        """Run each target of ``TARGETS`` twice in a build folder that already holds what earlier schemes left
+        beside the executable (a command record named ``<exe>.cmd`` and other runnable-suffix files, a raw
+        ``<exe>.d`` with linker chatter in it); both runs must succeed and print the stand-in's output."""
+        if self.standin is None:
+            raise unittest.SkipTest("no gcc to build a stand-in executable")
+        for index, (target, assignments, exe, expected) in enumerate(self.TARGETS):
+            with self.subTest(target=target, assignments=assignments):
+                tree = self.tmp / f"{name}{index}"
+                (tree / Path(exe).parent).mkdir(parents=True, exist_ok=True)
+                log = self.tmp / f"{name}{index}.log"
+                log.write_text("", encoding="utf-8")
+                env = {**os.environ, "NK_STUB_LOG": str(log), "NK_STUB_HEADER": self.header.as_posix(),
+                       "NK_STUB_EXE": str(self.standin)}
+                if path is not None:
+                    env["PATH"] = path
+                try:
+                    root = Path(os.path.relpath(tree, ROOT)).as_posix()
+                except ValueError:
+                    raise unittest.SkipTest("the scratch folder is on another drive than the checkout") from None
+                python = sys.executable if " " not in sys.executable else "python"
+                command = [self.make, "--no-print-directory", f"BUILD_ROOT={root}", f"BUILD_DIR={root}",
+                           f"CC={python} {(self.tmp / 'cc_a.py').as_posix()}", "GAME_NAME=ci", target, *assignments]
+                for run in (1, 2):
+                    for suffix in self.STALE_OLD_SUFFIXES:
+                        (tree / f"{exe}{suffix}").write_text("@echo not the executable\r\n", encoding="utf-8")
+                    (tree / f"{exe}.d").write_text(
+                        "/usr/bin/ld: x.o: note: left by an earlier scheme\n .text 0x1\n", encoding="utf-8")
+                    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=600)
+                    self.assertEqual(done.returncode, 0, f"run {run}: {done.stdout}{done.stderr}")
+                    self.assertIn(expected, done.stdout, f"run {run}: the executable's own output is the proof it ran")
+                    left = [suffix for suffix in self.STALE_OLD_SUFFIXES if (tree / f"{exe}{suffix}").exists()]
+                    self.assertEqual(left, [], f"run {run}: a runnable-suffix file beside the executable survived")
+
+    def test_every_selftest_target_runs_with_stale_siblings_from_earlier_schemes(self) -> None:
+        self._run_every_target("stale", None)
+
+    def test_every_selftest_target_runs_when_make_has_no_sh(self) -> None:
+        """The hosted Windows job's shape: no sh on PATH, forward-slash relative executables in the recipes."""
         if os.name != "nt":
             raise unittest.SkipTest("only Windows resolves a recipe's program name without a shell this way")
-        system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-        hostname = system / "hostname.exe"
-        if not hostname.is_file():
-            raise unittest.SkipTest("no hostname.exe to stand in for the selftest")
+        system = Path(os.environ["SystemRoot"]) / "System32"
         path = os.pathsep.join(
             dict.fromkeys(
                 [str(Path(self.make).parent), str(Path(sys.executable).parent), str(system), str(system.parent)]
@@ -244,30 +309,45 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         )
         if shutil.which("sh", path=path):
             raise unittest.SkipTest("make's own folder carries a sh, so there is no shell-less run to test")
-        try:
-            relative = Path(os.path.relpath(self.tmp / "nosh", ROOT)).as_posix()
-        except ValueError:
-            raise unittest.SkipTest("the scratch folder is on another drive than the checkout") from None
-        (self.tmp / "nosh").mkdir(exist_ok=True)
-        log = self.tmp / "nosh.log"
-        log.write_text("", encoding="utf-8")
+        self._run_every_target("nosh", path)
+
+    def test_a_linker_map_on_stdout_does_not_break_a_real_link(self) -> None:
+        """A real compile and link with ``-Wl,-M`` (the map goes to stdout, after the dependency rules) through
+        the build's own two helpers: make must read the dependency file the second time (#4200 review)."""
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            raise unittest.SkipTest("no gcc")
+        text = (ROOT / "mk" / "build_common.mk").read_text(encoding="utf-8")
+        helpers = [line for line in text.splitlines() if line.startswith(("nk_link_depflags =", "nk_keep_rules ="))]
+        self.assertEqual(len(helpers), 2)
+        folder = self.tmp / "realmap"
+        folder.mkdir(exist_ok=True)
+        (folder / "a.h").write_text("#define A 1\n", encoding="utf-8")
+        (folder / "a.c").write_text('#include "a.h"\nint f(void) { return A; }\n', encoding="utf-8")
+        (folder / "b.c").write_text("int f(void);\nint main(void) { return f() - 1; }\n", encoding="utf-8")
+        makefile = folder / "Makefile"
         python = sys.executable if " " not in sys.executable else "python"
-        command = [
-            self.make, "--no-print-directory", f"BUILD_ROOT={relative}", f"BUILD_DIR={relative}",
-            f"CC={python} {(self.tmp / 'cc_a.py').as_posix()}", "GAME_NAME=ci",
-        ]
-        env = {**os.environ, "PATH": path, "NK_STUB_LOG": str(log), "NK_STUB_HEADER": self.header.as_posix()}
-        built = subprocess.run([*command, "hle-thread-selftest-build"], cwd=ROOT, capture_output=True,
-                               text=True, env=env, timeout=300)
-        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-        # The stub wrote text, so a real program takes the executable's place: it runs, or the recipe fails.
-        shutil.copyfile(hostname, self.tmp / "nosh" / "hle_thread_selftest.exe")
-        ran = subprocess.run([*command, "hle-thread-selftest"], cwd=ROOT, capture_output=True,
-                             text=True, env=env, timeout=300)
-        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-        expected = subprocess.run([str(hostname)], capture_output=True, text=True, timeout=60).stdout.strip()
-        self.assertTrue(expected)
-        self.assertIn(expected.lower(), ran.stdout.lower(), "the executable's own output is the proof that it ran")
+        makefile.write_text(
+            "\n".join([
+                f"PYTHON = {Path(python).as_posix()}",
+                *helpers,
+                "OUT = out.exe",
+                "$(OUT): a.c b.c a.h",
+                "\tgcc -Wl,-M -o $(OUT) a.c b.c $(call nk_link_depflags,$@) > $@.link-deps.tmp",
+                "\t$(call nk_keep_rules,$@.link-deps.tmp,$@.link-deps,$@)",
+                "-include $(OUT).link-deps",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        first = subprocess.run([self.make, "-s", "-C", str(folder)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        listed = (folder / "out.exe.link-deps").read_text(encoding="utf-8")
+        self.assertIn("a.h", listed)
+        self.assertNotIn("Linker script and memory map", listed)
+        second = subprocess.run([self.make, "-C", str(folder)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("up to date", second.stdout, "the second make read the dependency file and found nothing to do")
 
 
 if __name__ == "__main__":
