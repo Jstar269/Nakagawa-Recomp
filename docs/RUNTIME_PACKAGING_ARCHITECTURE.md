@@ -634,7 +634,9 @@ launcher holds a fixed amount of memory for it:
 * Output up to 16 MiB is the file, byte for byte.
 * Past that, the file keeps the run's first MiB (startup, versions, the first
   failure), then one line that says what was left out, then the latest output:
-  at least the last 8 MiB, up to the bound. The line reads
+  of the last 8 MiB the run had written when the file was cut, everything from
+  the first line start in their first 64 KiB (so at least 8 MiB less 64 KiB),
+  then all the run wrote after the cut, up to the bound. The line reads
   `[nakagawa] OUTPUT_CUT: <N> bytes of this run's output were left out here to
   keep this file within 16 MiB: ...`, with how much the run had written by then.
 * The `BOOT_EVENT` lines of the part left out follow that line (the latest 64 of
@@ -648,9 +650,15 @@ launcher holds a fixed amount of memory for it:
 * A write the file refuses is reported, as before: the developer log and the
   launcher's stderr name the OS error, and the run's output is not hidden.
 * When the game ends, the player reads what is left of its output for up to 3
-  seconds. A process the game started that still holds the output does not keep
-  it waiting longer: the developer log says the output was still open, and the
+  seconds, on its UI thread, so its window does not respond while it waits. A
+  process the game started that still holds the output does not keep it
+  waiting longer: the developer log says the output was still open, and the
   file keeps what arrived. On Windows the game's job then ends such a process.
+* On Linux and macOS a game outlives its launcher, as before the relay (#2744):
+  relayed, the game program ignores `SIGPIPE` for its whole run, so once the
+  launcher has ended or stopped reading, a write of its output fails with
+  `EPIPE` and is lost, and the game goes on. A program the game starts inherits
+  that. On Windows the game's job ends the game with its launcher.
 
 The game program writes its events to stderr only when the launcher relays its
 output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that

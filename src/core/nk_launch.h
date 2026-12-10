@@ -506,8 +506,12 @@ void nk_launch_stop(NkLaunchSession *session);
  * reads it and writes the file, which never grows past NK_LAUNCH_RUN_LOG_MAX_BYTES: up to that
  * size it holds the output byte for byte. Once more arrives, the file keeps the first part of
  * the run (the last line that ends within NK_LAUNCH_RUN_LOG_HEAD_BYTES, or exactly that many
- * bytes when no line ends there) and its most recent part (at least
- * NK_LAUNCH_RUN_LOG_TAIL_BYTES, from the first line start), with one line between them:
+ * bytes when no line ends there) and its most recent part, with one line between them. That
+ * part is what each cut keeps of the last NK_LAUNCH_RUN_LOG_TAIL_BYTES the run had written:
+ * from the first line start in their first NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES (from their
+ * first byte when no line starts there), so at most NK_LAUNCH_RUN_LOG_TAIL_BYTES and at least
+ * NK_LAUNCH_RUN_LOG_TAIL_BYTES - NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES, then all the run wrote
+ * after the cut. The line between them reads:
  *
  *   [nakagawa] OUTPUT_CUT: <n> bytes of this run's output were left out here; ...
  *
@@ -518,7 +522,11 @@ void nk_launch_stop(NkLaunchSession *session);
  * stay in the file or not. The relay's memory is fixed: it never holds the output itself. */
 #define NK_LAUNCH_RUN_LOG_HEAD_BYTES (1u * 1024u * 1024u)
 #define NK_LAUNCH_RUN_LOG_TAIL_BYTES (8u * 1024u * 1024u)
+#define NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES (64u * 1024u)
 #define NK_LAUNCH_RUN_LOG_GAP_EVENTS 64u
+/* The most the relay reads from the pipe, and writes to the file, at once: a cut happens on
+   the read that would take the file past NK_LAUNCH_RUN_LOG_MAX_BYTES, before it is written. */
+#define NK_LAUNCH_OUTPUT_READ_BYTES (64u * 1024u)
 /* The longest line, its newline not counted, handed to nk_launch_take_output_lines; the
    player's own reader takes no longer one. */
 #define NK_LAUNCH_OUTPUT_LINE_MAX 1023u

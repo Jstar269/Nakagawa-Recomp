@@ -905,7 +905,9 @@ bool nk_platform_spawn_relayed_process(const char *executable_path,
 long nk_platform_output_pipe_read(NkOutputPipe *pipe, void *buffer, size_t capacity,
                                   unsigned timeout_ms, int *os_error);
 /* Close the read end and free the pipe; NULL is allowed. A writer still running then gets
-   EPIPE (SIGPIPE) or ERROR_NO_DATA on its next write. */
+   EPIPE or ERROR_NO_DATA on its next write. A POSIX writer that has not ignored SIGPIPE is
+   ended by it instead; the runtime ignores it when relayed (nk_shared_output_relay_prepare),
+   so on POSIX a game whose launcher ends or stops reading goes on running (#2744). */
 void nk_platform_output_pipe_close(NkOutputPipe *pipe);
 
 /* A thread of this process, for the launcher's output relay; opaque. */

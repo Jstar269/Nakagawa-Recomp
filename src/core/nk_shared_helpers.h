@@ -105,6 +105,18 @@ void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes);
 /* True when the launcher relays this process's output (SR_OUTPUT_RELAY holds this version). */
 bool nk_shared_output_relayed(void);
 
+/* Called first in the runtime's main, before it starts a thread. When the output is relayed,
+ * a POSIX host ignores SIGPIPE from then on, for the rest of the process's life; nothing
+ * restores it. The game then outlives its launcher as it did when it wrote the file itself
+ * (#2744): a write to the pipe after the launcher has stopped reading it (the launcher ended,
+ * or its final read gave up on a process that still holds the pipe) fails with EPIPE, which
+ * the stream records, and that output, which has no reader, is lost. A program the runtime
+ * starts with exec inherits the ignored disposition (the recorder's encoder, whose stderr is
+ * the same pipe, goes on the same way); the nk_platform spawns reset it to the default for
+ * their children. Nothing on Windows, where such a write fails with ERROR_NO_DATA and no
+ * signal exists, nor when the output is not relayed. */
+void nk_shared_output_relay_prepare(void);
+
 /* Before a boot event written to a relayed stream (#3750): a line end, so the event starts a
    line of its own even after output that did not end one (a game's text with no newline, or
    another stream's partial flush). The launcher's reader takes only a line that starts with

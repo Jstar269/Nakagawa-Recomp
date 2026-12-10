@@ -2568,9 +2568,9 @@ static void launch_stick_give_back(NkLaunchSession *session) {
  * the marker's room free, so a long run is cut once in every few MiB it writes and never
  * rewrites more than the kept tail. */
 
-#define LAUNCH_RELAY_CHUNK_BYTES 65536u
+#define LAUNCH_RELAY_CHUNK_BYTES NK_LAUNCH_OUTPUT_READ_BYTES
 /* How far past the cut the first line start is looked for. */
-#define LAUNCH_RELAY_LINE_SEARCH_BYTES 65536u
+#define LAUNCH_RELAY_LINE_SEARCH_BYTES NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES
 /* The pipe is polled this often, so a stop request is seen. */
 #define LAUNCH_RELAY_POLL_MS 50u
 /* The marker line, the BOOT_EVENT lines after it and their newlines. */
@@ -2750,7 +2750,8 @@ static bool launch_relay_cut(NkOutputRelay *relay, size_t incoming) {
             : (relay->stream < NK_LAUNCH_RUN_LOG_HEAD_BYTES ? relay->stream
                                                              : NK_LAUNCH_RUN_LOG_HEAD_BYTES);
     }
-    /* The new tail: the last NK_LAUNCH_RUN_LOG_TAIL_BYTES, from the first line start. */
+    /* The new tail: the last NK_LAUNCH_RUN_LOG_TAIL_BYTES, from the first line start in their
+       first LAUNCH_RELAY_LINE_SEARCH_BYTES (nk_launch.h says what that keeps). */
     uint64_t lower = relay->cut ? relay->tail_stream : relay->head_end;
     uint64_t tail_stream = relay->stream > NK_LAUNCH_RUN_LOG_TAIL_BYTES
         ? relay->stream - NK_LAUNCH_RUN_LOG_TAIL_BYTES : 0u;

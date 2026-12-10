@@ -2537,6 +2537,87 @@ static void relay_test_pattern(uint64_t at, unsigned char *out, size_t length, b
     for (size_t i = 0u; i < length; i++) out[i] = relay_test_pattern_byte(at + i, no_newline);
 }
 
+/* The cut hand-off's edge (NK_LAUNCH_TEST_OUTPUT_EDGE): the pattern, with numbered BOOT_EVENT
+ * lines on both sides of RELAY_EDGE_AT, where the kept tail starts. The run is cut on the read
+ * that would take the file past NK_LAUNCH_RUN_LOG_MAX_BYTES, which starts less than
+ * NK_LAUNCH_OUTPUT_READ_BYTES below it, so the tail's first candidate byte lies in
+ * (RELAY_EDGE_AT - NK_LAUNCH_OUTPUT_READ_BYTES, RELAY_EDGE_AT]. One line of that length ends
+ * at RELAY_EDGE_AT, so no line starts in that range, its end is within the line search of
+ * every candidate, and the tail starts at RELAY_EDGE_AT however the pipe's reads fell:
+ *
+ *   events 1..RELAY_EDGE_BELOW   the long line   events RELAY_EDGE_BELOW+1.. (the tail's first)
+ *                                                 ^ RELAY_EDGE_AT
+ *
+ * The last NK_LAUNCH_RUN_LOG_GAP_EVENTS events before the cut include the tail's, so the cut
+ * keeps NK_LAUNCH_RUN_LOG_GAP_EVENTS - RELAY_EDGE_ABOVE of those below the edge after its
+ * marker and counts the rest as left out; the tail's events stay in the tail only. */
+#define RELAY_EDGE_AT ((uint64_t)NK_LAUNCH_RUN_LOG_MAX_BYTES - NK_LAUNCH_RUN_LOG_TAIL_BYTES)
+#define RELAY_EDGE_LONG ((uint64_t)NK_LAUNCH_OUTPUT_READ_BYTES)
+#define RELAY_EDGE_BELOW 70u
+#define RELAY_EDGE_ABOVE 3u
+#define RELAY_EDGE_EVENTS_AT (RELAY_EDGE_AT - RELAY_EDGE_LONG - RELAY_EDGE_BELOW * RELAY_TEST_LINE)
+#define RELAY_EDGE_END (RELAY_EDGE_AT + RELAY_EDGE_ABOVE * RELAY_TEST_LINE)
+/* One cut only: the file reaches the bound again only some MiB later. */
+#define RELAY_EDGE_BYTES ((uint64_t)NK_LAUNCH_RUN_LOG_MAX_BYTES + 1024u * 1024u)
+#define RELAY_EDGE_PREFIX "BOOT_EVENT phase=probe-edge n="
+typedef char relay_edge_layout_holds[
+    (NK_LAUNCH_OUTPUT_READ_BYTES <= NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES &&
+     RELAY_EDGE_ABOVE < NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
+     RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE > NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
+     RELAY_EDGE_EVENTS_AT > NK_LAUNCH_RUN_LOG_HEAD_BYTES &&
+     RELAY_EDGE_EVENTS_AT % RELAY_TEST_LINE == 0u) ? 1 : -1];
+
+/* Event n of the edge run, one pattern line long. */
+static void relay_edge_line(unsigned n, unsigned char out[RELAY_TEST_LINE]) {
+    char text[RELAY_TEST_LINE];
+    int length = snprintf(text, sizeof(text), RELAY_EDGE_PREFIX "%u ", n);
+    assert(length > 0 && (size_t)length < RELAY_TEST_LINE);
+    memset(out, '.', RELAY_TEST_LINE - 1u);
+    memcpy(out, text, (size_t)length);
+    out[RELAY_TEST_LINE - 1u] = '\n';
+}
+
+static void relay_edge_fill(uint64_t at, unsigned char *out, size_t length) {
+    unsigned char line[RELAY_TEST_LINE];
+    for (size_t i = 0u; i < length; i++, at++) {
+        bool below = at >= RELAY_EDGE_EVENTS_AT && at < RELAY_EDGE_AT - RELAY_EDGE_LONG;
+        if (below || (at >= RELAY_EDGE_AT && at < RELAY_EDGE_END)) {
+            uint64_t index = below ? (at - RELAY_EDGE_EVENTS_AT) / RELAY_TEST_LINE
+                                   : RELAY_EDGE_BELOW + (at - RELAY_EDGE_AT) / RELAY_TEST_LINE;
+            relay_edge_line((unsigned)index + 1u, line);
+            out[i] = line[at % RELAY_TEST_LINE];
+        } else if (at >= RELAY_EDGE_AT - RELAY_EDGE_LONG && at < RELAY_EDGE_AT) {
+            out[i] = at == RELAY_EDGE_AT - 1u ? '\n' : 'y';
+        } else {
+            out[i] = relay_test_pattern_byte(at, false);
+        }
+    }
+}
+
+/* The probe's part when the launcher stops reading first (NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED):
+   it writes until a write fails, which only the launcher closing the pipe ends, writes that
+   write's errno to result_path, and ends normally. */
+static bool relay_test_write_until_closed(const char *result_path) {
+    static const char line[] = "probe output while the launcher reads it\n";
+    int error = 0;
+    for (;;) {
+#if defined(_WIN32) || defined(_WIN64)
+        int wrote = _write(1, line, (unsigned)(sizeof(line) - 1u));
+#else
+        ssize_t wrote = write(STDOUT_FILENO, line, sizeof(line) - 1u);
+#endif
+        if (wrote > 0) continue;
+        if (wrote < 0 && errno == EINTR) continue;
+        error = wrote < 0 ? errno : 0;
+        break;
+    }
+    FILE *file = fopen(result_path, "wb");
+    if (!file) return false;
+    bool ok = fprintf(file, "%d", error) > 0;
+    if (fclose(file) != 0) ok = false;
+    return ok;
+}
+
 static uint64_t relay_test_env_u64(const char *name) {
     const char *value = getenv(name);
     return value && *value ? (uint64_t)strtoull(value, NULL, 10) : 0u;
@@ -2604,8 +2685,12 @@ static bool relay_test_leave_holder(const char *pid_path) {
 }
 
 static bool relay_test_write_output(void) {
+    /* What the runtime's main does first (driver.c). */
+    nk_shared_output_relay_prepare();
     const char *holder = getenv("NK_LAUNCH_TEST_OUTPUT_HOLDER");
     if (holder && *holder && !relay_test_leave_holder(holder)) return false;
+    const char *until_closed = getenv("NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED");
+    if (until_closed && *until_closed) return relay_test_write_until_closed(until_closed);
     const char *bytes_text = getenv("NK_LAUNCH_TEST_OUTPUT_BYTES");
     if (!bytes_text || !*bytes_text) return true;
 #if defined(_WIN32) || defined(_WIN64)
@@ -2615,6 +2700,7 @@ static bool relay_test_write_output(void) {
 #endif
     uint64_t total = relay_test_env_u64("NK_LAUNCH_TEST_OUTPUT_BYTES");
     bool no_newline = getenv("NK_LAUNCH_TEST_OUTPUT_NO_NEWLINE") != NULL;
+    bool edge = getenv("NK_LAUNCH_TEST_OUTPUT_EDGE") != NULL;
     bool events = getenv("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT") != NULL;
     uint64_t events_at = relay_test_env_u64("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT");
     uint64_t event_count = relay_test_env_u64("NK_LAUNCH_TEST_OUTPUT_EVENTS");
@@ -2638,7 +2724,10 @@ static bool relay_test_write_output(void) {
         uint64_t end = total;
         if (events && events_at > at && events_at < end) end = events_at;
         size_t piece = end - at > sizeof(block) ? sizeof(block) : (size_t)(end - at);
-        relay_test_pattern(at, block, piece, no_newline);
+        if (edge)
+            relay_edge_fill(at, block, piece);
+        else
+            relay_test_pattern(at, block, piece, no_newline);
         if (fwrite(block, 1u, piece, stdout) != piece) return false;
         at += piece;
     }
@@ -2648,6 +2737,7 @@ static bool relay_test_write_output(void) {
 typedef struct {
     unsigned lines;
     unsigned probe_events;
+    unsigned edge_events;
     bool stop_seen;
 } RelayTestLines;
 
@@ -2656,6 +2746,12 @@ static void relay_test_take_line(void *context, const char *line, size_t length)
     assert(strlen(line) == length);
     seen->lines++;
     if (strncmp(line, "BOOT_EVENT phase=probe-flood n=", 31u) == 0) seen->probe_events++;
+    /* The edge run's events, each once and in order. */
+    if (strncmp(line, RELAY_EDGE_PREFIX, sizeof(RELAY_EDGE_PREFIX) - 1u) == 0) {
+        assert(strtoul(line + sizeof(RELAY_EDGE_PREFIX) - 1u, NULL, 10) ==
+               (unsigned long)seen->edge_events + 1u);
+        seen->edge_events++;
+    }
     if (strcmp(line, RELAY_TEST_STOP_LINE) == 0) seen->stop_seen = true;
 }
 
@@ -2796,6 +2892,98 @@ static uint64_t relay_test_assert_cut(const char *run_path, const RelayTestRun *
     }
     assert(fclose(file) == 0);
     return gap_start;
+}
+
+static bool relay_test_file_holds(const char *path, const char *needle, uint64_t *count);
+
+/* The file's bytes [file_at, file_at + length) are the edge run's [stream_at, ...). */
+static void relay_edge_assert_bytes(FILE *file, uint64_t file_at, uint64_t stream_at,
+                                    uint64_t length) {
+    static unsigned char got[65536];
+    static unsigned char want[65536];
+    assert(nk_fseek64(file, (int64_t)file_at, SEEK_SET) == 0);
+    while (length > 0u) {
+        size_t piece = length > sizeof(got) ? sizeof(got) : (size_t)length;
+        assert(fread(got, 1u, piece, file) == piece);
+        relay_edge_fill(stream_at, want, piece);
+        assert(memcmp(got, want, piece) == 0);
+        stream_at += piece;
+        length -= piece;
+    }
+}
+
+/* The edge run's file: what the reader received, what the marker says, which events follow it
+   and where the tail starts (see relay_edge_fill). */
+static void relay_test_assert_edge(const char *run_path, const RelayTestRun *run) {
+    const unsigned total = RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE;
+    const unsigned want_kept = NK_LAUNCH_RUN_LOG_GAP_EVENTS - RELAY_EDGE_ABOVE;
+    const unsigned first_kept = RELAY_EDGE_BELOW - want_kept + 1u;
+    uint64_t gap_end = 0u;
+    unsigned kept = 0u;
+    uint64_t count = 0u;
+
+    /* The reader got every event once, in order, wherever the file keeps it. */
+    assert(run->lines.lines == total && run->lines.edge_events == total);
+    assert(run->report.dropped_lines == 0u);
+
+    uint64_t gap_start = relay_test_assert_cut(run_path, run, false, false, &gap_end, &kept);
+    assert(relay_test_file_holds(run_path, "[nakagawa] OUTPUT_CUT: ", &count) && count == 1u);
+    /* The marker: the bytes between the head and the edge were left out; it keeps the events
+       below the edge that the last NK_LAUNCH_RUN_LOG_GAP_EVENTS hold and counts the others;
+       the tail's own events are neither. */
+    assert(run->report.left_out_bytes == RELAY_EDGE_AT - NK_LAUNCH_RUN_LOG_HEAD_BYTES);
+    assert(kept == want_kept);
+    assert(run->report.left_out_events == RELAY_EDGE_BELOW - want_kept);
+    assert(kept + run->report.left_out_events + RELAY_EDGE_ABOVE == total);
+
+    FILE *file = fopen(run_path, "rb");
+    assert(file != NULL);
+    /* When the cut came, the run had written less than one read past the bound, so the tail
+       it kept was the last NK_LAUNCH_RUN_LOG_TAIL_BYTES from the first line start: at least
+       NK_LAUNCH_RUN_LOG_TAIL_BYTES - NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES of them. */
+    {
+        char marker[1024];
+        unsigned long long written = 0u;
+        assert(nk_fseek64(file, (int64_t)NK_LAUNCH_RUN_LOG_HEAD_BYTES, SEEK_SET) == 0);
+        assert(fgets(marker, sizeof(marker), file) != NULL);
+        const char *written_text = strstr(marker, "had written ");
+        assert(written_text && sscanf(written_text, "had written %llu bytes", &written) == 1);
+        assert(written > (unsigned long long)NK_LAUNCH_RUN_LOG_MAX_BYTES -
+                             NK_LAUNCH_OUTPUT_READ_BYTES &&
+               written <= NK_LAUNCH_RUN_LOG_MAX_BYTES);
+        assert(written - RELAY_EDGE_AT <= NK_LAUNCH_RUN_LOG_TAIL_BYTES);
+        assert(written - RELAY_EDGE_AT >=
+               NK_LAUNCH_RUN_LOG_TAIL_BYTES - NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES);
+    }
+    /* After the marker: the events just below the edge, whole and in order, then the tail
+       from the edge's first byte, which is the first event above it, to the end. */
+    for (unsigned n = first_kept; n <= RELAY_EDGE_BELOW; n++) {
+        unsigned char want[RELAY_TEST_LINE];
+        unsigned char got[RELAY_TEST_LINE];
+        relay_edge_line(n, want);
+        assert(nk_fseek64(file, (int64_t)(gap_start + (uint64_t)(n - first_kept) *
+                                                          RELAY_TEST_LINE),
+                          SEEK_SET) == 0);
+        assert(fread(got, 1u, sizeof(got), file) == sizeof(got));
+        assert(memcmp(got, want, sizeof(got)) == 0);
+    }
+    assert(gap_end == gap_start + (uint64_t)want_kept * RELAY_TEST_LINE);
+    assert(run->file_size - gap_end == RELAY_EDGE_BYTES - RELAY_EDGE_AT);
+    relay_edge_assert_bytes(file, gap_end, RELAY_EDGE_AT, run->file_size - gap_end);
+
+    /* Each event is in the file once at most: those left out not at all, the others once. */
+    unsigned seen[RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE + 1u];
+    memset(seen, 0, sizeof(seen));
+    char line[NK_LAUNCH_OUTPUT_LINE_MAX + 2u];
+    assert(nk_fseek64(file, 0, SEEK_SET) == 0);
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, RELAY_EDGE_PREFIX, sizeof(RELAY_EDGE_PREFIX) - 1u) != 0) continue;
+        unsigned long n = strtoul(line + sizeof(RELAY_EDGE_PREFIX) - 1u, NULL, 10);
+        assert(n >= 1u && n <= total);
+        seen[n]++;
+    }
+    for (unsigned n = 1u; n <= total; n++) assert(seen[n] == (n < first_kept ? 0u : 1u));
+    assert(fclose(file) == 0);
 }
 
 static bool relay_test_file_holds(const char *path, const char *needle, uint64_t *count) {
@@ -3099,6 +3287,48 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     assert(relay_test_file_holds(run_path, RELAY_TEST_STOP_LINE, &count) && count == 1u);
     assert(!relay_test_file_holds(run_path, "BOOT_EVENT phase=probe-flood n=36\n", &count));
     assert(relay_test_file_holds(run_path, "BOOT_EVENT phase=probe-flood n=37\n", &count));
+
+    /* The cut hand-off's edge: an event that starts the kept tail stays in the tail only, the
+       one after it too, and the ones just below it follow the marker, each once. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_EDGE", "1");
+    relay_test_run(&session, run_path, RELAY_EDGE_BYTES, false, -1, 0u, &run);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EDGE", NULL, false);
+    relay_test_assert_edge(run_path, &run);
+
+    /* The launcher stops reading while the game still writes (it ended, or its final read
+       gave up on a process that held the pipe): the game's next write fails and the game goes
+       on to its normal end, as it did when it wrote the file itself. On POSIX that write is
+       EPIPE because the runtime ignores SIGPIPE when relayed
+       (nk_shared_output_relay_prepare); the signal would end the game instead. */
+    {
+        char result_path[1000 + 16];
+        snprintf(result_path, sizeof(result_path), "%s%cclosed-early.txt", root, sep);
+        (void)remove(result_path);
+        (void)remove(run_path);
+        copy_field(session.boot_event_file_path, sizeof(session.boot_event_file_path), run_path);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED", result_path);
+        assert(nk_launch_start(&session) == NK_OK);
+        NkLaunchOutputReport report;
+        nk_launch_output_finish(&session, NULL, NULL, 0u, &report);
+        assert(report.relayed && !report.reached_end);
+        assert(report.read_error == 0 && report.write_error == 0);
+        int code = nk_launch_wait(&session, -1);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED", NULL, false);
+        char *result = read_text_file(result_path);
+        printf("[LAUNCH_TEST] reader closed first: the game exited %d after a write failed "
+               "with errno %s\n", code, result ? result : "<none>");
+        fflush(stdout);
+        assert(code == 0);
+        assert(result != NULL);
+#if defined(_WIN32) || defined(_WIN64)
+        assert(atoi(result) != 0);
+#else
+        assert(atoi(result) == EPIPE);
+#endif
+        free(result);
+        nk_launch_stop(&session);
+        assert(remove(result_path) == 0);
+    }
 
     /* A package whose runtime predates the relay is refused by name, before anything is
        started or written: no run file, and the package as it was. */

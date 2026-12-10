@@ -10,6 +10,8 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#else
+#include <signal.h>
 #endif
 
 typedef struct NkSharedPathJoinPlan {
@@ -422,6 +424,12 @@ bool nk_shared_output_relayed(void) {
     const char *volatile expected = k_output_relay_version;
     const char *value = getenv("SR_OUTPUT_RELAY"); /* NK_OUTPUT_RELAY_ENV */
     return value && strcmp(value, expected) == 0;
+}
+
+void nk_shared_output_relay_prepare(void) {
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (nk_shared_output_relayed()) (void)signal(SIGPIPE, SIG_IGN);
+#endif
 }
 
 /* The event file, opened for appending, when the output is not relayed. */

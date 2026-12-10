@@ -711,6 +711,8 @@ int main(int argc, char **argv) {
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
+    /* Before any thread: a relayed game outlives a launcher that stops reading (#3750). */
+    nk_shared_output_relay_prepare();
 #ifdef SR_LITE_PROFILE
     /* Nakagawa Lite (#3492): no launcher starts this build, so it fixes the settings an Authentic
      * launch exports (ace.h) before anything below reads one. */
