@@ -1343,10 +1343,11 @@ static void expect(int ok, const char *scenario, const char *what) {
  * light_vertex skips the power of a specular term where, in each channel, the light's or the
  * material's specular colour is zero, so the term adds +0, but only for ndh <= 1, where the power is
  * finite. One lit triangle per case through the production T&L, its lit vertex colours read at
- * a backend stand-in: a green-only material specular (the skip must test every channel), the
- * specular colour from the vertex (MATERIALUPDATE bit 2) over a black register, a black
- * material specular beside a lit diffuse colour, and a black specular term whose power is
- * infinite. That last normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
+ * a backend stand-in: a red-only, a green-only and a blue-only material specular (the skip must
+ * test every channel), the specular colour from the vertex (MATERIALUPDATE bit 2) over a black
+ * register, a black material specular beside a lit diffuse colour, whose three powers must be
+ * skipped (g_ge_specular_skips: the output alone cannot show a skip that never happens), and a
+ * black specular term whose power is infinite. That last normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
  * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
  * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
  * and the vertex non-finite: the triangle must stay dropped. ge-specular-skip-mutants requires
@@ -1368,6 +1369,7 @@ typedef struct {
     float normal[3], light[3], coef;
     int drawn;          /* 0: the triangle must be dropped as non-finite */
     int r, g, b;        /* the lit colour of every vertex when drawn */
+    int skips;          /* the specular powers the draw must skip, or -1: not checked */
 } SpecCase;
 
 static void spec_run(const SpecCase *k) {
@@ -1408,6 +1410,7 @@ static void spec_run(const SpecCase *k) {
     hooks.flush = hook_flush;
     hooks.vram_dirty = hook_vram_dirty;
     s_spec_tris = 0;
+    const unsigned long skips_before = g_ge_specular_skips;
     ge_set_gpu_hooks(&hooks);
     char scenario[64];
     snprintf(scenario, sizeof scenario, "specular_skip[%s]", k->name);
@@ -1432,19 +1435,28 @@ static void spec_run(const SpecCase *k) {
         }
     }
     expect(!bad, scenario, "a lit colour is not the specular term's");
+    if (k->skips >= 0 && g_ge_specular_skips - skips_before != (unsigned long)k->skips) {
+        fprintf(stderr, "specular_skip[%s]: %lu specular powers skipped, want %d\n", k->name,
+                g_ge_specular_skips - skips_before, k->skips);
+        expect(0, scenario, "a black specular term's power was computed");
+    }
 }
 
 static void test_ge_specular_skip(void) {
     const float t = ldexpf(1.0f + ldexpf(1.0f, -10), -72);
     const SpecCase cases[] = {
+        { "red-material", 0u, 0x000000u, 0x0000FFu, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 0, 0, -1 },
         { "green-material", 0u, 0x000000u, 0x00FF00u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0, -1 },
+        { "blue-material", 0u, 0x000000u, 0xFF0000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 0, 255, -1 },
         { "vertex-colour", 4u, 0x000000u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, -1 },
         { "black-material", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0, 3 },
         { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0 },
+          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1 },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
 }

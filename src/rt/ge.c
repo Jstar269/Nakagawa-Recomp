@@ -5258,15 +5258,27 @@ void ge_pow_selftest_mul(const uint32_t a[2], const uint32_t b[2], uint32_t out[
  * vertex has two specular lights, #1296), and each such light skips a power per vertex.
  *
  * SR_GE_SPECULAR_SKIP_MUTANT (ge-specular-skip-mutants only; never in a product build)
- * breaks the skip: 1 also skips a power above 1, which can be infinite, 2 checks only the red
- * channel, 3 tests the specular colour register where MATERIALUPDATE takes the vertex colour. */
+ * breaks the skip: 1 also skips a power above 1, which can be infinite, 2, 4 and 5 leave the
+ * green, blue or red channel untested, 3 tests the specular colour register where
+ * MATERIALUPDATE takes the vertex colour, and 6 never skips (the output stays right; only
+ * g_ge_specular_skips shows the work). */
 #ifndef SR_GE_SPECULAR_SKIP_MUTANT
 #define SR_GE_SPECULAR_SKIP_MUTANT 0
 #endif
+unsigned long g_ge_specular_skips;
 static int light_specular_black(const LightConst *l, float msr, float msg, float msb) {
 #if SR_GE_SPECULAR_SKIP_MUTANT == 2
-    (void)msg; (void)msb;
-    return l->scol[0] == 0.0f || msr == 0.0f;
+    (void)msg;
+    return (l->scol[0] == 0.0f || msr == 0.0f) && (l->scol[2] == 0.0f || msb == 0.0f);
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 4
+    (void)msb;
+    return (l->scol[0] == 0.0f || msr == 0.0f) && (l->scol[1] == 0.0f || msg == 0.0f);
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 5
+    (void)msr;
+    return (l->scol[1] == 0.0f || msg == 0.0f) && (l->scol[2] == 0.0f || msb == 0.0f);
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 6
+    (void)l; (void)msr; (void)msg; (void)msb;
+    return 0;
 #elif SR_GE_SPECULAR_SKIP_MUTANT == 3
     (void)msr; (void)msg; (void)msb;
     const LightConsts *lc = light_consts();
@@ -5348,12 +5360,15 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
                  * specular term adds +0 and is skipped with its power. A normal whose length
                  * lost bits to underflow can give ndh > 1, where a large coefficient makes s
                  * infinite and the term NaN, which fails the vertex closed (CVtx::nf). */
-                if (ndh > 0.0f &&
-                    !(specular_power_bounded(ndh) && light_specular_black(l, msr, msg, msb))) {
-                    float s = ge.spec_coef > 0.0f ? ge_light_pow(ndh, ge.spec_coef) : ndh;
-                    r += att*l->scol[0]*msr*s;
-                    g += att*l->scol[1]*msg*s;
-                    b += att*l->scol[2]*msb*s;
+                if (ndh > 0.0f) {
+                    if (specular_power_bounded(ndh) && light_specular_black(l, msr, msg, msb)) {
+                        g_ge_specular_skips++;
+                    } else {
+                        float s = ge.spec_coef > 0.0f ? ge_light_pow(ndh, ge.spec_coef) : ndh;
+                        r += att*l->scol[0]*msr*s;
+                        g += att*l->scol[1]*msg*s;
+                        b += att*l->scol[2]*msb*s;
+                    }
                 }
             }
         }
@@ -5385,8 +5400,9 @@ static int ge_env_nolight(void) {
 /* Decode morph targets first, then apply all active bone weights.  Patch tessellation consumes
  * these model-space values; doing either operation after tessellation changes the surface.
  * Flattened: every field reader, the per-vertex span check and the skinning products are
- * inlined here, so one vertex costs no calls (a separate call per field and per bone, each
- * reloading the vertex's span, was about a fifth of the GE front end on a court frame, #1296).
+ * inlined here, so a vertex in plain RAM decodes without a call (a separate call per field and
+ * per bone, each reloading the vertex's span, was about a fifth of the GE front end on a court
+ * frame, #1296). The capture hooks, the profiling clock and the slow reads stay calls.
  * Inlining moves no value across a rounding: each field is the same conversion and product, and
  * no product of a reader feeds an addition, so a compiler that fuses a multiply into an add
  * fuses the same operations either way. sr_*_slow stay calls (noinline). */

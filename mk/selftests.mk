@@ -682,18 +682,22 @@ native-core-tests: ge-specular-skip-mutants
 
 # ge-specular-skip-mutants — the selftest's black-specular cases (#1296) must kill each
 # SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 1 also skips a power above 1, so a black term whose power
-# is infinite no longer turns the vertex non-finite; 2 tests only the red channel, so a green
-# material specular is dropped; 3 tests the specular colour register where MATERIALUPDATE takes
-# the vertex colour. Each builds its own ge.c object and binary in its own subdirectory and must
-# fail with its own message.
+# is infinite no longer turns the vertex non-finite; 2, 4 and 5 leave the green, blue or red
+# channel untested, so a material specular of that channel alone is dropped; 3 tests the
+# specular colour register where MATERIALUPDATE takes the vertex colour; 6 never skips, which
+# only the skip count shows. Each builds its own ge.c object and binary in its own subdirectory
+# and must fail with its own message.
 ge-specular-skip-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-specular-skip-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3; do \
+	@for m in 1 2 3 4 5 6; do \
 		case $$m in \
 			1) kill="FAIL specular_skip\[infinite-power\]: a vertex whose specular power is infinite was drawn";; \
 			2) kill="FAIL specular_skip\[green-material\]: a lit colour is not the specular term's";; \
-			*) kill="FAIL specular_skip\[vertex-colour\]: a lit colour is not the specular term's";; \
+			3) kill="FAIL specular_skip\[vertex-colour\]: a lit colour is not the specular term's";; \
+			4) kill="FAIL specular_skip\[blue-material\]: a lit colour is not the specular term's";; \
+			5) kill="FAIL specular_skip\[red-material\]: a lit colour is not the specular term's";; \
+			*) kill="FAIL specular_skip\[black-material\]: a black specular term's power was computed";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m.o; \
 		bin=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m$(EXE_EXT); \
