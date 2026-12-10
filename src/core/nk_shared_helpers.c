@@ -197,6 +197,21 @@ static bool win32_is_reserved_device_stem(const char *s, size_t len) {
     unsigned char e = (unsigned char)s[4];
     return d == 0xC2u && (e == 0xB9u || e == 0xB2u || e == 0xB3u);
 }
+
+/* Whether one path component (`len` bytes, no separator) is a reserved device name: its stem,
+   the text before the first '.' or ':' less trailing spaces, is one of the names above. So
+   "NUL", "nul.txt", "LPT1. ", "CON :x" are devices and "CONSOLE", "COM10", "aux_data",
+   ".nul" and "CON foo" are not. */
+static bool win32_component_is_reserved_device(const char *comp, size_t len) {
+    size_t stem_len = 0u;
+    while (stem_len < len && comp[stem_len] != '.' && comp[stem_len] != ':') {
+        stem_len++;
+    }
+    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
+        stem_len--;
+    }
+    return win32_is_reserved_device_stem(comp, stem_len);
+}
 #endif
 
 bool nk_shared_path_is_device(const char *path) {
@@ -207,7 +222,7 @@ bool nk_shared_path_is_device(const char *path) {
        (\\.\) or the extended-length prefix (\\?\), in any slash mix. Every device-namespace
        path is refused. An extended-length path stays allowed only in its two file forms,
        a drive (a drive letter, ':' and a separator after the prefix) and a share
-       (\\?\UNC\server\...), and its last component is checked below like any other path;
+       (\\?\UNC\server\...), and its components are checked below like any other path's;
        every other \\?\ target (a volume, a disk, a port, GLOBALROOT) is refused. */
     if (path_separator_byte(path[0]) &&
         path_separator_byte(path[1]) &&
@@ -235,25 +250,21 @@ bool nk_shared_path_is_device(const char *path) {
         start[1] == ':') {
         start += 2;
     }
-    size_t len = strlen(start);
-    while (len > 0u && path_separator_byte(start[len - 1u])) {
-        len--;
+    /* Every component is checked, not only the last (#3631): "C:\games\NUL\disc.iso" is
+       refused as well as "C:\games\NUL". Win32 opens a device only for a reserved last
+       component, but a folder of that name cannot be made through Win32 paths, so a path
+       through one is refused by name rather than sent to an open. What is walked: after a
+       drive letter and ':' (also after \\?\), and every component of a UNC or \\?\UNC\ path,
+       its server and share names included. Either separator ends a component; empty
+       components (doubled or trailing separators) are skipped. */
+    const char *p = start;
+    for (;;) {
+        while (path_separator_byte(*p)) p++;
+        if (*p == '\0') return false;
+        const char *comp = p;
+        while (*p != '\0' && !path_separator_byte(*p)) p++;
+        if (win32_component_is_reserved_device(comp, (size_t)(p - comp))) return true;
     }
-    if (len == 0u) return false;
-    size_t comp_start = len;
-    while (comp_start > 0u && !path_separator_byte(start[comp_start - 1u])) {
-        comp_start--;
-    }
-    const char *comp = start + comp_start;
-    size_t comp_len = len - comp_start;
-    size_t stem_len = 0u;
-    while (stem_len < comp_len && comp[stem_len] != '.' && comp[stem_len] != ':') {
-        stem_len++;
-    }
-    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
-        stem_len--;
-    }
-    return win32_is_reserved_device_stem(comp, stem_len);
 #else
     /* POSIX has no Win32 device namespace or reserved DOS device path names. */
     (void)path;

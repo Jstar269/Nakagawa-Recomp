@@ -6826,8 +6826,36 @@ static void test_platform_path_is_device_table(void) {
         { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
         { "\\\\server\\share\\NUL", true, "UNC final NUL" },
         { "\\\\server\\share\\dir\\COM1.bin", true, "UNC final COM1.bin" },
-        /* Intermediate reserved name is NOT a final component */
-        { "C:\\CON\\sub", false, "intermediate CON is not final component" },
+        /* A reserved name in any component, not only the last (#3631) */
+        { "C:\\CON\\sub", true, "middle CON after a drive" },
+        { "C:\\games\\NUL\\disc.iso", true, "middle NUL" },
+        { "NUL\\disc.iso", true, "first component NUL" },
+        { "aux/disc.iso", true, "first component lowercase aux, forward slash" },
+        { "\\PRN\\disc.iso", true, "rooted first component PRN" },
+        { "C:NUL\\disc.iso", true, "drive-relative first component NUL" },
+        { "C:/games\\aux.txt/disc.iso", true, "middle aux.txt, mixed separators" },
+        { "C:\\games\\LPT1. \\disc.iso", true, "middle LPT1 with trailing dot and space" },
+        { "C:\\games\\COM9  \\disc.iso", true, "middle COM9 with trailing spaces" },
+        { "C:\\games\\CON .tar.gz\\disc.iso", true, "middle CON with space and extension" },
+        { "C:\\games\\CONIN$\\disc.iso", true, "middle CONIN$" },
+        { "C:\\games\\lpt" UTF8_SUP3 "\\disc.iso", true, "middle lpt superscript three" },
+        { "C:\\games\\\\NUL\\\\disc.iso", true, "middle NUL between doubled separators" },
+        { "C:\\games\\NUL\\disc.iso:stream", true, "middle NUL, stream colon on the last" },
+        { "C:\\a\\b\\c\\COM1\\d\\e\\disc.iso", true, "deep middle COM1" },
+        { "\\\\?\\C:\\NUL\\disc.iso", true, "extended drive middle NUL" },
+        { "//?/C:/games/con/disc.iso", true, "forward-slash extended middle con" },
+        { "\\\\?\\UNC\\server\\share\\CON\\disc.iso", true, "extended UNC middle CON" },
+        { "\\\\server\\share\\COM1\\disc.iso", true, "UNC middle COM1" },
+        { "\\\\server\\AUX\\disc.iso", true, "UNC share named AUX" },
+        { "\\\\NUL\\share\\disc.iso", true, "UNC server named NUL" },
+        /* ... while names that only contain or resemble one stay ordinary in any position */
+        { "C:\\CONSOLE\\COM10\\aux_data\\disc.iso", false, "middle look-alikes" },
+        { "C:\\nulled\\LPT0\\.aux\\CON foo\\disc.iso", false, "more middle look-alikes" },
+        { "CONSOLE\\disc.iso", false, "first component CONSOLE" },
+        { "C:COM10\\disc.iso", false, "drive-relative first component COM10" },
+        { "\\\\?\\C:\\aux_data\\disc.iso", false, "extended drive middle aux_data" },
+        { "\\\\server\\share\\COM10\\disc.iso", false, "UNC middle COM10" },
+        { "\\\\nulserver\\conshare\\disc.iso", false, "UNC server and share look-alikes" },
         /* Ordinary names sharing prefix, leading dot/space, or space-separated */
         { "C:\\CONSOLE\\x", false, "ordinary CONSOLE dir" },
         { "C:\\NULL\\x", false, "ordinary NULL dir" },
@@ -6876,7 +6904,9 @@ static void test_platform_path_is_device_table(void) {
         { "CON", false, "POSIX returns false for CON" },
         { "NUL", false, "POSIX returns false for NUL" },
         { "/dev/null", false, "POSIX returns false for /dev/null" },
-        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" }
+        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" },
+        { "/dir/CON/disc.iso", false, "POSIX returns false for a middle CON" },
+        { "NUL/disc.iso", false, "POSIX returns false for a first-component NUL" }
     };
 #endif
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
