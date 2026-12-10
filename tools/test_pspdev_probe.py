@@ -371,7 +371,16 @@ class ProbeTests(unittest.TestCase):
     def test_require_all_fails_on_missing_tools_and_on_probe_errors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = str(Path(td) / "probe.json")
-            for status, expected in (("missing", 1), ("output_limit", 1), ("ok", 0)):
+            # Every status the CLI counts as an error must fail on its own, so
+            # dropping any one of them from the production set is caught.
+            for status, expected in (
+                ("missing", 1),
+                ("timeout", 1),
+                ("output_limit", 1),
+                ("exec_error", 1),
+                ("probe_error", 1),
+                ("completed", 0),
+            ):
                 with self.subTest(status=status):
                     stub = {"tools": [{"name": "psp-gcc", "status": status}]}
                     with mock.patch.object(pspdev_probe, "probe_tools", return_value=stub):
