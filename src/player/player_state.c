@@ -14925,6 +14925,9 @@ bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocument
             merged->imported_count += one->imported_count;
             merged->replacement_count += one->replacement_count;
         }
+        /* Its check chose a slot for it: when it was not imported after all, the font the user
+           picked for that slot is missing, a failure whatever its second copy turned out to be. */
+        if (was_checked && !merged->files[i].imported) merged->files[i].not_game_font = false;
     }
     free(one);
     if (stopped) {

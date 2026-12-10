@@ -293,6 +293,11 @@ typedef struct {
     const char *change_to;
     const unsigned char *change_bytes;
     size_t change_size;
+    /* On the import copy of change_name: change_fail, the provider fails that copy;
+       change_left_out, the callback hands back an outcome left out by design without
+       importing (a callback that does not go through nk_font_import_checked_file). */
+    bool change_fail;
+    bool change_left_out;
     int imports_checked; /* imports that carried the outcome of a check */
 } FontPickTest;
 
@@ -326,6 +331,22 @@ static bool font_pick_test_import(void *ctx, int step, int steps, const char *ur
             write_binary_file(changed, test->change_bytes, test->change_size);
         }
         if (test->change_to) snprintf(name, sizeof(name), "%s", test->change_to);
+        if (test->change_fail) {
+            snprintf(name_out, name_size, "%s", name);
+            snprintf(error, error_size, "the provider failed the second copy (synthetic provider)");
+            return false;
+        }
+        if (test->change_left_out) {
+            memset(one, 0, sizeof(*one));
+            one->file_count = 1;
+            snprintf(one->files[0].name, sizeof(one->files[0].name), "%s", name);
+            one->files[0].slot = -1;
+            one->files[0].latin_index = -1;
+            one->files[0].not_game_font = true;
+            snprintf(one->files[0].detail, sizeof(one->files[0].detail), "refused: synthetic");
+            snprintf(name_out, name_size, "%s", name);
+            return true;
+        }
     }
     snprintf(name_out, name_size, "%s", name);
     if (test->fail_name && strcmp(name, test->fail_name) == 0) {
@@ -344,6 +365,37 @@ static bool font_pick_test_import(void *ctx, int step, int steps, const char *ur
 static bool font_pick_test_cancelled(void *ctx) {
     const FontPickTest *test = (const FontPickTest *)ctx;
     return test->cancel_after > 0 && test->calls >= test->cancel_after;
+}
+
+/* The .pgf files in a font cache folder, in the order listed. */
+typedef struct {
+    int count;
+    char names[8][64];
+} FontCacheList;
+
+static bool font_cache_collect(const char *name, void *ctx) {
+    FontCacheList *list = (FontCacheList *)ctx;
+    size_t length = strlen(name);
+    if (length < 4u || strcmp(name + length - 4u, ".pgf") != 0) return true;
+    assert(list->count < 8);
+    snprintf(list->names[list->count++], sizeof(list->names[0]), "%s", name);
+    return true;
+}
+
+/* True when the cache folder holds exactly the .pgf files named (NULL-terminated). */
+static bool font_cache_holds_only(const char *cache_dir, const char *const *expected) {
+    FontCacheList list;
+    int want = 0;
+    memset(&list, 0, sizeof(list));
+    if (!nk_platform_list_files(cache_dir, font_cache_collect, &list)) return false;
+    for (; expected[want]; want++) {
+        bool found = false;
+        for (int i = 0; i < list.count; i++) {
+            if (strcmp(list.names[i], expected[want]) == 0) found = true;
+        }
+        if (!found) return false;
+    }
+    return list.count == want;
 }
 
 /* The old key-file override, left set to an existing file for the whole run
@@ -23879,6 +23931,318 @@ int main(int argc, char **argv) {
                                                   10, true, &options, got_name, sizeof(got_name),
                                                   err, sizeof(err)));
             assert(strstr(err, "\"notes.txt\" does not identify") != NULL);
+        }
+
+        /* 16. (#4037) Every outcome of a document's check against every outcome of its
+           second copy at the import, beside jpn0.pgf, which is always imported. Only a
+           document whose check named a slot of its own is copied again, and it is imported
+           only when that copy names the same slot and Latin index. Any other outcome of the
+           copy is a failure by name: nothing is written for it, it is not counted, and the
+           message is a warning, never "left out" or done. A document whose check found no
+           slot of its own is never copied again, whatever the provider would hand over: the
+           check's outcome stands. */
+        {
+            typedef struct {
+                const char *label;
+                const char *subject;               /* the document's name at the check */
+                const unsigned char *check_bytes;
+                size_t check_size;
+                const char *change_to;             /* its name at the import, when it changes */
+                const unsigned char *import_bytes; /* its bytes at the import, when they change */
+                size_t import_size;
+                bool fail_import;                  /* the provider fails the import copy */
+                bool left_out;                     /* the callback says "left out", imports nothing */
+                bool fail_check;                   /* the provider fails every copy */
+                int imports;                       /* import copies made, jpn0.pgf's included */
+                int imported;                      /* documents imported */
+                const char *name;                  /* the document's outcome */
+                const char *detail;
+                bool not_game_font;
+                const char *message;               /* NULL: "Imported 1 of 2 ... Not imported:" it */
+                PlayerNoteKind kind;
+                const char *cache[3];              /* the cache's .pgf files afterwards */
+            } MatrixCell;
+#define NK_CHANGED(then_now) \
+    "not imported: the file changed after it was checked (it named " then_now "); pick it again"
+#define NK_NO_PROBE "covers none of the slot probe characters"
+            unsigned char no_slot[sizeof(kGoldenLatinPgf)];
+            unsigned char second_korean[sizeof(kGoldenKoreanPgf)];
+            unsigned char second_japanese[sizeof(kGoldenJapanesePgf)];
+            const size_t cut = 100u;
+            char m_user[768];
+            char m_source[768];
+            char m_cache[1024];
+            NkFontInspection inspection;
+            uint16_t first;
+            uint16_t last;
+            memcpy(no_slot, kGoldenLatinPgf, sizeof(no_slot));
+            first = (uint16_t)(no_slot[0xB6] | (no_slot[0xB7] << 8));
+            last = (uint16_t)(no_slot[0xB8] | (no_slot[0xB9] << 8));
+            first = (uint16_t)(first + 0x2500u);
+            last = (uint16_t)(last + 0x2500u);
+            no_slot[0xB6] = (unsigned char)(first & 0xFFu);
+            no_slot[0xB7] = (unsigned char)(first >> 8);
+            no_slot[0xB8] = (unsigned char)(last & 0xFFu);
+            no_slot[0xB9] = (unsigned char)(last >> 8);
+            memcpy(second_korean, kGoldenKoreanPgf, sizeof(second_korean));
+            second_korean[0x35u + 1u] ^= 0x01u;
+            memcpy(second_japanese, kGoldenJapanesePgf, sizeof(second_japanese));
+            second_japanese[0x35u + 1u] ^= 0x01u;
+            snprintf(m_user, sizeof(m_user), "%s%cfont_matrix_user", base, sep);
+            snprintf(m_source, sizeof(m_source), "%s%cfont_matrix_source", base, sep);
+            snprintf(m_cache, sizeof(m_cache), "%s%cfonts%cv2", m_user, sep, sep);
+            assert(test_remove_tree(m_source));
+            assert(nk_platform_mkdir_p(m_source));
+            snprintf(path, sizeof(path), "%s%cjpn0.pgf", m_source, sep);
+            write_binary_file(path, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+            snprintf(path, sizeof(path), "%s%cltn7.pgf", m_source, sep);
+            write_binary_file(path, no_slot, sizeof(no_slot));
+            snprintf(path, sizeof(path), "%s%carib.pgf", m_source, sep);
+            write_binary_file(path, no_slot, sizeof(no_slot));
+            snprintf(path, sizeof(path), "%s%cltn0.pgf", m_source, sep);
+            write_binary_file(path, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+            snprintf(path, sizeof(path), "%s%cltn3.pgf", m_source, sep);
+            write_binary_file(path, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+            snprintf(path, sizeof(path), "%s%clatin_a.pgf", m_source, sep);
+            write_binary_file(path, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+            /* The fixtures are what the cells say they are. */
+            snprintf(path, sizeof(path), "%s%cltn7.pgf", m_source, sep);
+            assert(nk_font_inspect_pgf(path, &inspection, err, sizeof(err)) && inspection.slot == -1);
+            snprintf(path, sizeof(path), "%s%csecond_korean.pgf", m_source, sep);
+            write_binary_file(path, second_korean, sizeof(second_korean));
+            assert(nk_font_inspect_pgf(path, &inspection, err, sizeof(err)));
+            assert(inspection.slot == NK_FONT_SLOT_KOREAN && !inspection.replacement);
+            assert(memcmp(second_korean, kGoldenKoreanPgf, sizeof(second_korean)) != 0);
+            assert(remove(path) == 0);
+
+            const MatrixCell cells[] = {
+                /* A: checked as the Korean slot (a generic slot no other document names). */
+                { "A1 same", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), NULL, NULL, 0,
+                  false, false, false, 2, 2, "other.pgf", "imported as the Korean font", false,
+                  "Imported 2 PSP font file(s) into the player's font cache.", PLAYER_NOTE_DONE,
+                  { "nkjpn.pgf", "nkkr.pgf", NULL } },
+                { "A2 other bytes, same slot", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  NULL, second_korean, sizeof(second_korean), false, false, false, 2, 2, "other.pgf",
+                  "imported as the Korean font", false,
+                  "Imported 2 PSP font file(s) into the player's font cache.", PLAYER_NOTE_DONE,
+                  { "nkjpn.pgf", "nkkr.pgf", NULL } },
+                { "A3 another document's slot", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  NULL, second_japanese, sizeof(second_japanese), false, false, false, 2, 1, "other.pgf",
+                  NK_CHANGED("the Korean slot then and names the Japanese slot now"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A4 a free slot", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), NULL,
+                  kGoldenLatinPgf, sizeof(kGoldenLatinPgf), false, false, false, 2, 1, "other.pgf",
+                  NK_CHANGED("the Korean slot then and names the Latin slot now"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A5 accepted, no slot", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), NULL,
+                  no_slot, sizeof(no_slot), false, false, false, 2, 1, "other.pgf",
+                  NK_CHANGED("the Korean slot then and is refused now: " NK_NO_PROBE), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A6 no slot, a game font's name", "other.pgf", kGoldenKoreanPgf,
+                  sizeof(kGoldenKoreanPgf), "ltn7.pgf", NULL, 0, false, false, false, 2, 1, "ltn7.pgf",
+                  NK_CHANGED("the Korean slot then and is refused now: " NK_NO_PROBE), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A7 refused by the reader", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  NULL, kGoldenLatinPgf, cut, false, false, false, 2, 1, "other.pgf",
+                  NK_CHANGED("the Korean slot then and is refused now: truncated"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A8 renamed arib.pgf", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  "arib.pgf", NULL, 0, false, false, false, 2, 1, "arib.pgf",
+                  NK_CHANGED("the Korean slot then and is refused now: " NK_NO_PROBE), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A9 unreadable", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), "gone.pgf",
+                  NULL, 0, false, false, false, 2, 1, "gone.pgf",
+                  NK_CHANGED("the Korean slot then and is refused now: cannot open the file"), false,
+                  NULL, PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A10 the copy fails", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), NULL,
+                  NULL, 0, true, false, false, 2, 1, "other.pgf",
+                  "not imported: the provider failed the second copy (synthetic provider)", false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A11 no .pgf name", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  "notes.txt", NULL, 0, false, false, false, 2, 1, "notes.txt",
+                  "not imported: the picked file does not have a .pgf name", false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A12 a Latin index", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  "ltn3.pgf", NULL, 0, false, false, false, 2, 1, "ltn3.pgf",
+                  NK_CHANGED("the Korean slot then and names Latin index 4 now"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "A13 a callback says left out", "other.pgf", kGoldenKoreanPgf,
+                  sizeof(kGoldenKoreanPgf), NULL, NULL, 0, false, true, false, 2, 1, "other.pgf",
+                  "refused: synthetic", false, NULL, PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                /* B: checked as Latin index 2 (ltn1.pgf). */
+                { "B1 same", "ltn1.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf), NULL, NULL, 0, false,
+                  false, false, 2, 2, "ltn1.pgf", "imported as Latin index 2", false,
+                  "Imported 2 PSP font file(s) into the player's font cache.", PLAYER_NOTE_DONE,
+                  { "nkjpn.pgf", "ltn1.pgf", NULL } },
+                { "B2 another index", "ltn1.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf), "ltn0.pgf",
+                  NULL, 0, false, false, false, 2, 1, "ltn0.pgf",
+                  NK_CHANGED("Latin index 2 then and names Latin index 1 now"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "B3 the generic Latin slot", "ltn1.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf),
+                  "latin_a.pgf", NULL, 0, false, false, false, 2, 1, "latin_a.pgf",
+                  NK_CHANGED("Latin index 2 then and names the Latin slot now"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "B4 accepted, no slot", "ltn1.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf), NULL,
+                  no_slot, sizeof(no_slot), false, false, false, 2, 1, "ltn1.pgf",
+                  NK_CHANGED("Latin index 2 then and is refused now: " NK_NO_PROBE), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "B5 refused by the reader", "ltn1.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf), NULL,
+                  kGoldenLatinPgf, cut, false, false, false, 2, 1, "ltn1.pgf",
+                  NK_CHANGED("Latin index 2 then and is refused now: truncated"), false, NULL,
+                  PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "B6 another slot's font", "ltn1.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf), NULL,
+                  kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), false, false, false, 2, 1, "ltn1.pgf",
+                  NK_CHANGED("Latin index 2 then and is refused now: ltn1.pgf does not name a Latin "
+                             "font"), false, NULL, PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                /* C to F: checks that name no slot of the document's own. The provider would hand
+                   over the Korean font the second time; the document is never copied again. */
+                { "C1 accepted, no slot", "other.pgf", no_slot, sizeof(no_slot), NULL, kGoldenKoreanPgf,
+                  sizeof(kGoldenKoreanPgf), false, false, false, 1, 1, "other.pgf",
+                  "refused: " NK_NO_PROBE, true,
+                  "Imported 1 PSP font file(s) into the player's font cache. Left out, not a PSP "
+                  "game font: other.pgf.", PLAYER_NOTE_DONE, { "nkjpn.pgf", NULL, NULL } },
+                { "C2 no slot, a game font's name", "ltn7.pgf", no_slot, sizeof(no_slot), NULL,
+                  kGoldenLatinPgf, sizeof(kGoldenLatinPgf), false, false, false, 1, 1, "ltn7.pgf",
+                  "refused: " NK_NO_PROBE, false, NULL, PLAYER_NOTE_WARNING,
+                  { "nkjpn.pgf", NULL, NULL } },
+                { "D refused by the reader", "other.pgf", kGoldenLatinPgf, cut, NULL, kGoldenKoreanPgf,
+                  sizeof(kGoldenKoreanPgf), false, false, false, 1, 1, "other.pgf", "refused: truncated",
+                  false, NULL, PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "E the check's copy fails", "other.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf),
+                  NULL, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), false, false, true, 1, 1, "other.pgf",
+                  "not imported: Nakagawa could not open the picked file (synthetic provider).", false,
+                  NULL, PLAYER_NOTE_WARNING, { "nkjpn.pgf", NULL, NULL } },
+                { "F another document's slot", "other.pgf", second_japanese, sizeof(second_japanese),
+                  NULL, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf), false, false, false, 0, 0,
+                  "other.pgf", "not imported: 2 picked files name the Japanese slot; pick only one of them",
+                  false,
+                  "No font was imported from 2 font files. Not imported: jpn0.pgf (2 picked files "
+                  "name the Japanese slot; pick only one of them); other.pgf (2 picked files name "
+                  "the Japanese slot; pick only one of them).", PLAYER_NOTE_WARNING,
+                  { NULL, NULL, NULL } },
+            };
+#undef NK_CHANGED
+#undef NK_NO_PROBE
+            for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+                const MatrixCell *cell = &cells[c];
+                const char *list[3];
+                char anchor_uri[128];
+                char subject_uri[128];
+                char want[1024];
+                PlayerFontPick *set;
+                printf("[PLAYER_STATE_TEST]   14t.16 %s\n", cell->label);
+                fflush(stdout);
+                assert(test_remove_tree(m_user));
+                assert(nk_platform_mkdir_p(m_user));
+                snprintf(path, sizeof(path), "%s%c%s", m_source, sep, cell->subject);
+                write_binary_file(path, cell->check_bytes, cell->check_size);
+                snprintf(path, sizeof(path), "%s%cgone.pgf", m_source, sep);
+                (void)remove(path);
+                snprintf(anchor_uri, sizeof(anchor_uri),
+                         "content://com.example/document/primary%%3AFonts%%2Fjpn0.pgf");
+                snprintf(subject_uri, sizeof(subject_uri),
+                         "content://com.example/document/primary%%3AFonts%%2F%s", cell->subject);
+                list[0] = anchor_uri;
+                list[1] = subject_uri;
+                list[2] = NULL;
+                set = player_font_pick_from_list(list);
+                assert(set != NULL && set->count == 2);
+                memset(&test, 0, sizeof(test));
+                test.user_root = m_user;
+                test.source_dir = m_source;
+                test.change_name = cell->subject;
+                test.change_to = cell->change_to;
+                test.change_bytes = cell->import_bytes;
+                test.change_size = cell->import_size;
+                test.change_fail = cell->fail_import;
+                test.change_left_out = cell->left_out;
+                test.fail_name = cell->fail_check ? cell->subject : NULL;
+                assert(player_font_import_documents(set, font_pick_test_import, NULL, &test, merged,
+                                                    err, sizeof(err)));
+                assert(test.checks == 2 && test.imports == cell->imports);
+                assert(merged->file_count == 2 && merged->imported_count == cell->imported);
+                assert(merged->files[0].imported == (cell->imported > 0));
+                assert(merged->files[1].imported == (cell->imported == 2));
+                assert(strcmp(merged->files[1].name, cell->name) == 0);
+                assert(strcmp(merged->files[1].detail, cell->detail) == 0);
+                assert(merged->files[1].not_game_font == cell->not_game_font);
+                /* (F's outcome keeps the slot its check found, and that it shares.) */
+                if (cell->imported < 2 && cell->imports > 0) {
+                    assert(merged->files[1].slot == -1 && merged->files[1].latin_index == -1);
+                }
+                assert(merged->slot_imported[NK_FONT_SLOT_KOREAN] ==
+                       (cell->imported == 2 && cell->cache[1] && strcmp(cell->cache[1], "nkkr.pgf") == 0));
+                assert(!merged->slot_imported[NK_FONT_SLOT_LATIN]);
+                for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+                    assert(merged->latin_index_imported[index] ==
+                           (index == 1 && cell->imported == 2 && cell->cache[1] &&
+                            strcmp(cell->cache[1], "ltn1.pgf") == 0));
+                }
+                /* Nothing was written for a document that was not imported. */
+                if (cell->cache[0]) {
+                    assert(font_cache_holds_only(m_cache, cell->cache));
+                } else {
+                    assert(!nk_platform_file_exists(m_cache) || font_cache_holds_only(m_cache, cell->cache));
+                }
+                if (cell->message) {
+                    snprintf(want, sizeof(want), "%s", cell->message);
+                } else {
+                    const char *why = cell->detail;
+                    if (strncmp(why, "not imported: ", 14) == 0) why += 14;
+                    snprintf(want, sizeof(want),
+                             "Imported 1 of 2 font files into the player's font cache. Not imported: "
+                             "%s (%s).", cell->name, why);
+                }
+                assert(player_app_note_font_import(pick_app, merged, "") == (cell->imported > 0));
+                if (strcmp(pick_app->wizard.font_message, want) != 0) {
+                    fprintf(stderr, "cell %s: message \"%s\"\n", cell->label,
+                            pick_app->wizard.font_message);
+                }
+                assert(strcmp(pick_app->wizard.font_message, want) == 0);
+                assert(pick_app->wizard.font_message_kind == cell->kind);
+                player_font_pick_free(set);
+            }
+
+            /* G. nk_font_import_checked_file itself, with no player code around it. */
+            {
+                NkFontImportResult *pair_result = (NkFontImportResult *)calloc(2, sizeof(*pair_result));
+                const char *const no_files[] = { NULL };
+                assert(pair_result != NULL);
+                assert(test_remove_tree(m_user));
+                assert(nk_platform_mkdir_p(m_user));
+                /* G1. Checked as Korean, a font with no slot at the import: a failure that says it
+                   changed, never left out, nothing written. */
+                snprintf(path, sizeof(path), "%s%cother.pgf", m_source, sep);
+                write_binary_file(path, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
+                assert(nk_font_check_named_file(m_source, "other.pgf", &pair_result[0], err, sizeof(err)));
+                assert(pair_result[0].files[0].slot == NK_FONT_SLOT_KOREAN);
+                write_binary_file(path, no_slot, sizeof(no_slot));
+                assert(nk_font_import_checked_file(m_user, m_source, "other.pgf",
+                                                   &pair_result[0].files[0], &pair_result[1], err,
+                                                   sizeof(err)));
+                assert(pair_result[1].imported_count == 0 && !pair_result[1].files[0].imported);
+                assert(!pair_result[1].files[0].not_game_font);
+                assert(pair_result[1].files[0].slot == -1);
+                assert(strcmp(pair_result[1].files[0].detail,
+                              "not imported: the file changed after it was checked (it named the "
+                              "Korean slot then and is refused now: covers none of the slot probe "
+                              "characters); pick it again") == 0);
+                assert(!nk_platform_file_exists(m_cache) || font_cache_holds_only(m_cache, no_files));
+                /* G2. A check that found no slot imports nothing, even when the file names a
+                   slot now. */
+                assert(nk_font_check_named_file(m_source, "other.pgf", &pair_result[0], err, sizeof(err)));
+                assert(pair_result[0].files[0].slot == -1);
+                write_binary_file(path, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
+                err[0] = '\0';
+                assert(!nk_font_import_checked_file(m_user, m_source, "other.pgf",
+                                                    &pair_result[0].files[0], &pair_result[1], err,
+                                                    sizeof(err)));
+                assert(strcmp(err, "its check found no font slot for it") == 0);
+                assert(!nk_platform_file_exists(m_cache) || font_cache_holds_only(m_cache, no_files));
+                free(pair_result);
+            }
+            assert(test_remove_tree(m_user));
+            assert(test_remove_tree(m_source));
         }
 
         free(pick_app);

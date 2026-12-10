@@ -603,7 +603,8 @@ any of them is imported: documents that name the same font (two `ltn0.pgf`, or t
 the same generic slot) are all left out, as a folder holding them is, and the others are then
 imported. The import copies each document again, and a document is imported only as what its
 check found: one whose second copy names another slot or Latin index, by its bytes or by its
-name, is not imported and says that it changed. The message counts the fonts imported and names
+name, or names no slot, or is refused by the reader, is not imported and says that it changed.
+Such a document is a failure, never left out, and the message is a warning. The message counts the fonts imported and names
 each document that should have been imported and was not, with its reason, by the provider's
 display name when the provider gave one. A font the reader refuses, such as a truncated file,
 is such a failure whatever its name. A font the reader accepts that is not one of the eighteen

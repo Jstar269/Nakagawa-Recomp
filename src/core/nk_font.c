@@ -1467,22 +1467,32 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
     }
 
     /* A file that was checked before (nk_font_import_checked_file) is imported only as what
-     * the check found. A copy that now names another slot or Latin index, by its bytes or by
-     * its name, is refused by name, so it cannot land where another file of the same pick
-     * does. */
-    if (checked && result->files[0].slot >= 0 &&
-        (result->files[0].slot != checked->slot ||
-         result->files[0].latin_index != checked->latin_index)) {
+     * the check found, a slot and Latin index. A copy whose outcome differs in any way is
+     * refused by name and is a failure, never a file left out by design: it now names
+     * another slot or Latin index (by its bytes or by its name), so it cannot land where
+     * another file of the same pick does; or it names no slot, or the reader refuses it, or it
+     * cannot be read, so the font the user picked for that slot is not imported. */
+    if (checked && (result->files[0].slot != checked->slot ||
+                    result->files[0].latin_index != checked->latin_index)) {
         NkFontFileOutcome *outcome = &result->files[0];
         char then[64];
-        char now[64];
+        char now[480];
         font_target_text(then, sizeof(then), checked->slot, checked->latin_index);
-        font_target_text(now, sizeof(now), outcome->slot, outcome->latin_index);
+        if (outcome->slot >= 0) {
+            char target[64];
+            font_target_text(target, sizeof(target), outcome->slot, outcome->latin_index);
+            snprintf(now, sizeof(now), "names %s now", target);
+        } else {
+            const char *why = outcome->detail;
+            if (strncmp(why, "refused: ", 9) == 0) why += 9;
+            snprintf(now, sizeof(now), "is refused now: %.400s", why);
+        }
         snprintf(outcome->detail, sizeof(outcome->detail),
                  "not imported: the file changed after it was checked (it named %s then and "
-                 "names %s now); pick it again", then, now);
+                 "%s); pick it again", then, now);
         outcome->slot = -1;
         outcome->latin_index = -1;
+        outcome->not_game_font = false;
         memset(candidate_count, 0, sizeof(candidate_count));
         memset(latin_candidate_count, 0, sizeof(latin_candidate_count));
     }
@@ -1864,6 +1874,12 @@ bool nk_font_import_checked_file(const char *user_data_root, const char *folder,
     }
     if (!checked) {
         font_copy_text(out_error, error_len, "no check of the file was given");
+        return false;
+    }
+    /* Only a file whose check named a slot is imported: one the check refused or found no
+       slot for is never written, whatever its second copy holds. */
+    if (checked->slot < 0 || checked->slot >= NK_FONT_SLOT_COUNT) {
+        font_copy_text(out_error, error_len, "its check found no font slot for it");
         return false;
     }
     return font_import(user_data_root, folder, name, NULL, false, checked, result, out_error, error_len);

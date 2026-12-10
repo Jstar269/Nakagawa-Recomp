@@ -2904,8 +2904,10 @@ typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int step, int steps, const
    documents that name the same Latin index, or the same generic slot, are all left
    unimported, as a folder holding them is (nk_font_import_folder), and only the others are
    then imported, each only as what its check found: a document whose second copy names
-   another slot or Latin index is not imported and says so, so no two documents of a pick
-   are written to one cache file. A document that could not be copied or imported is an outcome that is not
+   another slot or Latin index, or no slot, or is refused, is not imported and says so, so no
+   two documents of a pick are written to one cache file. A checked document that is not
+   imported is a failure, never a file left out by design (not_game_font), so the message for
+   the pick is a warning. A document that could not be copied or imported is an outcome that is not
    imported, with its name (the one import_one reported, else the .pgf name its URI carries,
    else its place in the pick) and the reason, never a silent skip. cancelled is asked before
    each copy. False with error only when the pick as a whole is refused (more files than one

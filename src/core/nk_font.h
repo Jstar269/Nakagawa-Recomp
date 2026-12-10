@@ -250,8 +250,11 @@ bool nk_font_import_named_file(const char *user_data_root, const char *folder, c
 
 /* nk_font_import_named_file for a file nk_font_check_named_file classified before, when the
  * bytes or the name may have changed since (a second copy from a document provider):
- * checked is that check's outcome. The file is imported only when it still names the same
- * slot and Latin index. Otherwise nothing is written and its outcome says that it changed. */
+ * checked is that check's outcome, which must name a slot (false with out_error otherwise).
+ * The file is imported only when it still names the same slot and Latin index. When it names
+ * another, or no slot, or the reader refuses it or it cannot be read, nothing is written and
+ * its outcome says that it changed: a failure, never a file left out by design
+ * (not_game_font is false). */
 bool nk_font_import_checked_file(const char *user_data_root, const char *folder, const char *name,
                                  const NkFontFileOutcome *checked, NkFontImportResult *result,
                                  char *out_error, size_t error_len);
