@@ -27034,6 +27034,9 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, "after 5000 ms; still waiting"));
         assert(dev_log_contains(rep, "after 15000 ms; stopping it"));
 
+        /* Events reach a running game's player only through the relay; a build without the
+           test seam cannot feed it, so these legs run in the seam build. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         /* A child whose first boot event is in the session file is starting,
            however long its window takes: the deadline no longer applies. The
            test appends the event the runtime would write. */
@@ -27048,6 +27051,9 @@ int main(int argc, char **argv) {
         player_app_stop_game(rep);
         assert(!rep->is_game_running);
         assert_session_released(&rep->launch_session);
+#else
+        (void)append_runtime_event;
+#endif
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* Audit 2026-11-17: Stop game deleted the cache file even when its copy to the
@@ -27095,6 +27101,7 @@ int main(int argc, char **argv) {
             rep->library.library_path[0] = '\0';
         }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         /* Audit 2026-11-17: the stop reader took any 511-byte chunk of the session file
            for a line, so a long output line whose later part reads like a stop event
            was shown as a semantic stop. Only a line's start is an event. */
@@ -27118,6 +27125,7 @@ int main(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(strcmp(rep->last_error.error_code, error_before) == 0);
         }
+#endif
 
         /* Two titles in a row. The owner's ModNation Racers report listed
            LocoRoco 2's boot events: the report read them from the developer
@@ -27196,6 +27204,9 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
 
+        /* Events reach a running game's player only through the relay; a build without the
+           test seam cannot feed it, so these legs run in the seam build. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a
            resumed frame, and let Stop game reach the existing early-stop card. */
@@ -27851,6 +27862,10 @@ int main(int argc, char **argv) {
         assert(dark_cleared_on_picture);
         assert(dark_returned);
         assert(dark_stopped);
+#else
+        (void)write_sparse_event_file;
+        (void)dev_log_count;
+#endif
 
         /* (d) No repository-tracked file changed across the runs. */
         if (git_available) {

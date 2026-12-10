@@ -2776,9 +2776,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         header = (REPO_ROOT / "src/player/discord_presence.h").read_text(encoding="utf-8")
         self.assertIn(f'#define NK_DISCORD_PIPE_PREFIX "{DISCORD_PIPE_PREFIX}"', header)
         # The local pipe seam opens pipes in this PC's own pipe namespace only, nothing remote.
+        # The game's output pipe (#3750) is the only other one, in the same local namespace.
         win32 = (REPO_ROOT / "src/core/nk_platform_win32.c").read_text(encoding="utf-8")
         pipe_paths = re.findall(r'"(\\\\\\\\[^"]*pipe[^"]*)"', win32)
-        self.assertEqual(pipe_paths, ["\\\\\\\\.\\\\pipe\\\\%s"])
+        self.assertEqual(pipe_paths, ["\\\\\\\\.\\\\pipe\\\\%s",
+                                      "\\\\\\\\.\\\\pipe\\\\nakagawa-game-output-%lu-%ld-%llu"])
+        self.assertIn("PIPE_REJECT_REMOTE_CLIENTS", win32)
         # The pipe's server, whoever created it, may identify the player but never act as it.
         self.assertIn("SECURITY_SQOS_PRESENT", win32)
         self.assertIn("SECURITY_IDENTIFICATION", win32)
