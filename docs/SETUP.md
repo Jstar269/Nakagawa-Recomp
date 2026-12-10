@@ -1,5 +1,7 @@
 # Setup: requirements, install and build
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 Windows 11 x64 remains the supported desktop baseline. On Linux, a test route runs
 the two showcase demos without a screen. To play a game you own, start with
 [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md). For development, see
