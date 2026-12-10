@@ -8001,7 +8001,7 @@ int main(int argc, char **argv) {
         if (s_path_limit_legs_not_run > 0)
             printf("SKIP launch_resolution_test (exit 77): %d Memory Stick Bring In leg(s) were "
                    "NOT_RUN because their paths pass this host's file-path limit; each is named "
-                   "above (#3854)\n", s_path_limit_legs_not_run);
+                   "above (#3854, #3862)\n", s_path_limit_legs_not_run);
         printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }

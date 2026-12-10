@@ -164,10 +164,16 @@ def _build_and_run(
     })
     run = subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True, text=True,
                          timeout=300)
-    test_case.assertEqual(
-        run.returncode, 0,
-        f"{test_source} failed:\n{run.stdout}\n{run.stderr}",
-    )
+    # A harness that could not run one leg on this host names that leg and exits 77. That is
+    # NOT_RUN, not a pass and not a failure: the run is reported as a skip with the harness's
+    # own reason at the end of this function, after the profile check still runs below.
+    not_run = run.returncode == 77 and any(
+        line.startswith("SKIP ") for line in run.stdout.splitlines())
+    if not not_run:
+        test_case.assertEqual(
+            run.returncode, 0,
+            f"{test_source} failed:\n{run.stdout}\n{run.stderr}",
+        )
     # Other command-line modes of the same binary run against the same profile.
     for args in extra_runs:
         mode = subprocess.run([str(out), *args], cwd=ROOT, env=env, capture_output=True,
@@ -180,6 +186,9 @@ def _build_and_run(
                     if "nakagawa" in path.name.lower())
     test_case.assertEqual(
         leaked, [], f"{test_source} wrote into the developer's profile before isolating it")
+    if not_run:
+        named = [line.strip() for line in run.stdout.splitlines() if line.startswith("SKIP ")]
+        test_case.skipTest(" ".join(named[:2]))
     return cast(str, run.stdout)
 
 
