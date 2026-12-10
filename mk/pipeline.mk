@@ -439,6 +439,17 @@ PLAYER_UI_PSEUDO_OBJ_DIR := $(BUILD_ROOT)/player-objects/ui-pseudo
 PLAYER_UI_OBJS := $(patsubst %.c,$(PLAYER_UI_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
 PLAYER_UI_TEST_OBJS := $(patsubst %.c,$(PLAYER_UI_TEST_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
 PLAYER_UI_PSEUDO_OBJS := $(patsubst %.c,$(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
+# An object does not depend on the options it was compiled with, so a changed NK_UI_OPT (or CC),
+# and a change back, would leave every UI object as it was. The options and the compiler are a
+# profile stamp, named after their hash and included by mk/housekeeping.mk like the others: a new
+# hash writes its stamp, deletes the old one and deletes the UI objects (deletion, not a newer
+# time, is what makes them out of date), and Make restarts before it looks at them.
+PLAYER_UI_FLAGS_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(CC)" --entry "NK_UI_OPT=$(NK_UI_OPT)")
+PLAYER_UI_FLAGS_STAMP := $(BUILD_ROOT)/.player-ui-flags-$(PLAYER_UI_FLAGS_HASH)
+PLAYER_UI_INVALIDATE_LIST := $(BUILD_ROOT)/.player-ui-invalidate.lst
+$(PLAYER_UI_FLAGS_STAMP): $(BUILD_PROFILE_TOOL)
+	$(file >$(PLAYER_UI_INVALIDATE_LIST),$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS))
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".player-ui-flags-*" --value "$(PLAYER_UI_FLAGS_HASH)" --invalidate-file "$(PLAYER_UI_INVALIDATE_LIST)"
 PLAYER_UI_UNIT_DEPS = $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP)
 PLAYER_UI_UNIT_COMPILE = $(CC) $(NK_UI_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(PLAYER_INCLUDES) $(DEPFLAGS)
 $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS): | player-vulkan-check sdl3-check

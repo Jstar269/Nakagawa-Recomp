@@ -12,6 +12,7 @@ that selects code.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -257,6 +258,39 @@ def ui_selftest_compiles(makefile_text: str) -> list[str]:
             and ("$(NK_UI_CORE_SRCS)" in line or "$(NK_UI_NATIVE_CORE_SRCS)" in line or "$$host_srcs" in line)]
 
 
+def effective_ui_flags(command: str) -> tuple[str | None, str | None]:
+    """The optimisation level and the floating-point contraction setting a compile command ends
+    up with: the last of each wins, as the compiler reads them."""
+    level = contraction = None
+    for token in command.split():
+        if re.fullmatch(r"-O(\d|s|g|fast)?", token):
+            level = token
+        elif token.startswith("-ffp-contract="):
+            contraction = token
+    return level, contraction
+
+
+def make_effective_ui_commands(make: str, assignments: list[str], build_root: str) -> dict[str, str]:
+    """Each player UI object's compile command as Make would run it with every object rebuilt
+    (a dry run), keyed by the source it compiles. The command is what Make expands from the
+    effective options, not the text of the Makefile."""
+    base = [make, "-s", "--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
+            f"BUILD_ROOT={build_root}", *assignments]
+    listing = subprocess.run(
+        [*base, "--eval=nkprint:;@echo $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS)", "nkprint"],
+        cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+    objects = listing.stdout.split()
+    dry = subprocess.run([make, "-n", "-B", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                          "--no-print-directory", *base[2:], *objects],
+                         cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+    commands: dict[str, str] = {}
+    for line in dry.stdout.splitlines():
+        found = re.search(r" -c (\S+\.c) -o (\S+\.o)", line)
+        if found:
+            commands[f"{found.group(2)}"] = line
+    return commands
+
+
 class BuildSystemParityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.makefile_text = read_makefile(ROOT)
@@ -340,6 +374,89 @@ class BuildSystemParityTests(unittest.TestCase):
                                              "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui")
         self.assertNotEqual(dropped, self.makefile_text)
         self.assertTrue(any("$(NK_UI_OPT)" not in command for command in ui_selftest_compiles(dropped)))
+
+    def test_effective_flags_read_the_last_option(self) -> None:
+        """A later option wins, so a per-source override after the group's is seen."""
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -c a.c"), ("-O2", "-ffp-contract=off"))
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -O0 -c a.c"), ("-O0", "-ffp-contract=off"))
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -ffp-contract=fast -c a.c"),
+                         ("-O2", "-ffp-contract=fast"))
+        self.assertEqual(effective_ui_flags("gcc -c a.c"), (None, None))
+
+    def test_every_ui_unit_compiles_at_the_same_effective_flags_in_make_and_cmake(self) -> None:
+        """What each build system would run for each UI unit, not the text that sets it: Make's
+        dry-run command for every UI object of the player and its UI test, and CMake's compile
+        database for every target that compiles those sources, all end with one level and with
+        contraction off, so an override of a single unit (the waves, the costliest) is seen."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        cmake = shutil.which("cmake")
+        if not make or not cmake:
+            self.skipTest("GNU Make and CMake are required")
+        make_options = make_ui_opt(self.makefile_text)
+        self.assertIsNotNone(make_options)
+        assert make_options is not None
+        wanted = (make_options[0], "-ffp-contract=off")
+        generator = "MinGW Makefiles" if sys.platform == "win32" else "Unix Makefiles"
+        with tempfile.TemporaryDirectory(prefix="nk-uiflags-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            commands = make_effective_ui_commands(make, [], build_root)
+            self.assertGreaterEqual(len(commands), 2 * 30, sorted(commands))
+            for obj, command in commands.items():
+                with self.subTest(make_object=obj):
+                    self.assertEqual(effective_ui_flags(command), wanted, command)
+            cmake_dir = Path(tmp) / "cmake"
+            configured = subprocess.run(
+                [cmake, "-S", str(ROOT), "-B", str(cmake_dir), "-G", generator,
+                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+                capture_output=True, text=True, timeout=600)
+            self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+            database = json.loads((cmake_dir / "compile_commands.json").read_text(encoding="utf-8"))
+        units = {re.search(r" -c (\S+\.c) -o ", command).group(1)  # type: ignore[union-attr]
+                 for command in commands.values()}
+        by_unit: dict[str, list[str]] = {}
+        for entry in database:
+            relative = Path(entry["file"]).resolve().relative_to(ROOT).as_posix() \
+                if Path(entry["file"]).is_absolute() else entry["file"]
+            if relative in units:
+                by_unit.setdefault(relative, []).append(entry.get("command") or " ".join(entry["arguments"]))
+        self.assertEqual(set(by_unit), units, "CMake does not compile these UI units")
+        for unit, unit_commands in sorted(by_unit.items()):
+            for command in unit_commands:
+                with self.subTest(cmake_unit=unit):
+                    self.assertEqual(effective_ui_flags(command), wanted, command)
+            self.assertTrue(any("nakagawa_player.dir" in command for command in unit_commands),
+                            f"the player target does not compile {unit}")
+
+    def test_changed_ui_options_rebuild_the_ui_objects_in_an_incremental_build(self) -> None:
+        """An object does not depend on its options, so the options are a stamp (a hash of them
+        and the compiler) that the UI objects depend on: after a build at other options, the
+        object is out of date again under the first options, and a build under unchanged options
+        has nothing to do."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make or not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("GNU Make and a C compiler are required")
+        with tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            waves = f"{build_root}/player-objects/ui/src/ui/nk_ui_waves.o"
+            base = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                    "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title"]
+
+            def run(*assignments: str, dry: bool = False) -> subprocess.CompletedProcess:
+                return subprocess.run([*base, *(["-n"] if dry else []), *assignments, waves], cwd=ROOT,
+                                      capture_output=True, text=True, timeout=300)
+
+            def recompiles(proc: subprocess.CompletedProcess) -> bool:
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                return "nk_ui_waves.c" in proc.stdout and " -c " in proc.stdout
+
+            first = run()
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertTrue(Path(waves).is_file(), first.stdout + first.stderr)
+            self.assertFalse(recompiles(run(dry=True)), "a second build under the same options rebuilt")
+            other = run("NK_UI_OPT=-O1")
+            self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+            self.assertTrue(recompiles(run(dry=True)),
+                            "the object built at -O1 would be kept when the options go back")
 
     def test_disc_expand_malloc_wrap_is_conditional_in_both(self) -> None:
         """test_disc_expand's failing-allocator case links with -Wl,--wrap=malloc, which Apple's

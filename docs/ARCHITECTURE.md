@@ -659,6 +659,9 @@ The live Makefile currently uses:
   which would round differently from x86-64. `CMakeLists.txt` sets the same options on the same
   units and the parity test checks both. The same sources in a title's build keep `$(CFLAGS)`, so
   `RUNTIME_OPT` and the package build's level still decide there.
+  A profile stamp named after the hash of `NK_UI_OPT` and the compiler (`.player-ui-flags-*` in the
+  build root) makes Make rebuild these objects when the options change and when they change back, and
+  the parity test reads the command each build system would run for every one of these units.
 
 The opt-in guest-PC profiler uses an explicit occupied bit, so guest PC `0x00000000` is a valid
 profile key for zero-based images. Its bounded 64-probe lookup reports `lookup_drops` in every

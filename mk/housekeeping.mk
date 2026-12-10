@@ -13,7 +13,7 @@
 # before target freshness is evaluated (avoiding timestamp-resolution races).
 ifeq ($(strip $(filter clean-preview,$(MAKECMDGOALS))),)
 ifeq ($(strip $(filter clean distclean,$(MAKECMDGOALS))$(NK_INFO_ONLY)),)
--include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP)
+-include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP) $(PLAYER_UI_FLAGS_STAMP)
 endif
 endif
 -include $(DEP_FILES)
