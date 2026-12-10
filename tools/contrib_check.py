@@ -2036,6 +2036,14 @@ def _unittest_failure_notes(stderr: str) -> list[str]:
 #: The time limit of one test module's process never falls below this.  It counts from that module's
 #: own start, never from the start of the step, so the modules before it do not spend it.
 UNIT_MIN_TIMEOUT = 1800
+#: A module whose local work is far larger than its hosted weight gets its own floor, which replaces
+#: ``UNIT_MIN_TIMEOUT`` for it (never lowers a limit).  The weights are hosted measurements, and the
+#: hosted Linux shards skip most of ``tools.test_player_package_route`` (no toolchain), so its weight
+#: is 2.2 s; on a Windows workstation the module builds the native player and launches real titles.
+#: Measured there, through the build lock under load: 2449 s (#3610, 82 tests) before the class
+#: seeded its builds (#4093), and 1475 s inside ``contrib-check`` and 1935 s on its own after it (#4093,
+#: 109 tests).  3600 s is about 1.9 times the slowest of those and still names a hang (#3610).
+UNIT_MODULE_MIN_TIMEOUT: dict[str, int] = {"tools.test_player_package_route": 3600}
 #: Local seconds allowed per measured hosted second (``tools/ci_test_weights.json``).  Those weights
 #: were taken under coverage on hosted runners.  A Windows workstation ran 31 selected modules in one
 #: process in 2.7 times their weight; in four parallel processes, on a machine other sessions were
@@ -2071,8 +2079,9 @@ class ModuleRun:
     gate: Gate
 
 
-def _unit_timeout(planned_seconds: float) -> int:
-    return max(UNIT_MIN_TIMEOUT, math.ceil(UNIT_TIMEOUT_PER_MEASURED_SECOND * planned_seconds))
+def _unit_timeout(planned_seconds: float, module: str = "") -> int:
+    floor = max(UNIT_MIN_TIMEOUT, UNIT_MODULE_MIN_TIMEOUT.get(module, 0))
+    return max(floor, math.ceil(UNIT_TIMEOUT_PER_MEASURED_SECOND * planned_seconds))
 
 
 def _unit_jobs() -> int:
@@ -2112,7 +2121,7 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
     Every module runs in a process of its own, with a time limit scaled to its own measured work.
     """
     def batch(group: list[str]) -> UnitBatch:
-        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data)) for module in group))
+        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data), module) for module in group))
 
     exclusive_names = frozenset().union(*data.separate) if data.separate else frozenset()
     exclusive = [module for module in modules if module.rsplit(".", 1)[-1] in exclusive_names]
