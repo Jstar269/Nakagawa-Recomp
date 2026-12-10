@@ -1260,44 +1260,43 @@ def linux_sdl3_gap() -> str | None:
 # folder is named here.
 #
 # Of $(LIBS) the probe drops only the libraries that are not Vulkan's, so a missing SDL3
-# (reported on its own) is not taken for a missing loader. A word names a library when it is
-# -l<name>, -l <name>, -l:<file>, or a file path ending in .so, .so.<n> or .a; it is Vulkan's
-# when that name or file begins libvulkan / vulkan. Every other word (-L<dir>, -L <dir>,
-# --sysroot=, -B<dir>, -Wl,..., -pthread) is kept as the link line has it, quotes included.
+# (reported on its own) is not taken for a missing loader. The words are the shell's, not
+# Make's: the recipe hands $(LIBS) to `set --` unquoted, exactly as the link line hands it to
+# the compiler, so quotes, escaped spaces and globs make the same arguments in both and a
+# quoted path with a space stays one argument (#4097). Each argument is then sorted with
+# `case`: a library is -l<name>, -l <name> (two arguments), -l:<file>, or a path ending in .so,
+# .so.<n> or .a; it is Vulkan's when the name begins vulkan or :libvulkan, or the path's file
+# name begins libvulkan. Every other argument (-L<dir>, -L <dir>, --sysroot=, -B<dir>,
+# -Wl,..., -pthread) is kept, and the kept ones go to the compiler as "$@", unchanged.
+# The header and the loader are asked on separate recipe lines, each in its own shell, so one
+# answer never depends on the other line running.
 _VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
 _VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
 _VULKAN_PROBE_LIBRARY = "NK_VULKAN_LIBRARY"
-_VULKAN_PROBE_DEFINITIONS = (
-    "NK_VULKAN_PROBE_NOTHING :=",
-    "NK_VULKAN_PROBE_SPACE := $(NK_VULKAN_PROBE_NOTHING) $(NK_VULKAN_PROBE_NOTHING)",
-    # $(LIBS) with each separate "-l name" written "-lname", so the name stays with its -l.
-    "NK_VULKAN_PROBE_WORDS = $(subst $(NK_VULKAN_PROBE_SPACE)-l$(NK_VULKAN_PROBE_SPACE),"
-    "$(NK_VULKAN_PROBE_SPACE)-l,$(NK_VULKAN_PROBE_SPACE)$(strip $(LIBS)))",
-    "NK_VULKAN_PROBE_UNQUOTED = $(subst ',,$(subst \",,$(1)))",
-    "NK_VULKAN_PROBE_NAMES_LIBRARY = $(or $(filter -l%,$(1)),"
-    "$(filter-out -%,$(filter %.so %.a,$(1))),"
-    "$(if $(filter-out -%,$(1)),$(findstring .so.,$(notdir $(1)))))",
-    "NK_VULKAN_PROBE_NAMES_VULKAN = $(or $(filter -lvulkan% -l:libvulkan%,$(1)),"
-    "$(filter libvulkan%,$(notdir $(1))))",
-    "NK_VULKAN_PROBE_LIBS = $(foreach nk_vulkan_probe_word,$(NK_VULKAN_PROBE_WORDS),"
-    "$(if $(call NK_VULKAN_PROBE_NAMES_LIBRARY,"
-    "$(call NK_VULKAN_PROBE_UNQUOTED,$(nk_vulkan_probe_word))),"
-    "$(if $(call NK_VULKAN_PROBE_NAMES_VULKAN,"
-    "$(call NK_VULKAN_PROBE_UNQUOTED,$(nk_vulkan_probe_word))),$(nk_vulkan_probe_word)),"
-    "$(nk_vulkan_probe_word)))",
+_VULKAN_PROBE_KEEP_VULKAN_LIBRARIES = (
+    "set -- $(LIBS); nk_n=$$#; nk_i=0; "
+    "while [ $$nk_i -lt $$nk_n ]; do nk_a=$$1; shift; nk_i=$$((nk_i + 1)); "
+    "case $$nk_a in "
+    "-l) nk_b=; if [ $$nk_i -lt $$nk_n ]; then nk_b=$$1; shift; nk_i=$$((nk_i + 1)); fi; "
+    "case $$nk_b in vulkan*|:libvulkan*) set -- \"$$@\" -l \"$$nk_b\";; esac;; "
+    "-l*) case $${nk_a#-l} in vulkan*|:libvulkan*) set -- \"$$@\" \"$$nk_a\";; esac;; "
+    "-*) set -- \"$$@\" \"$$nk_a\";; "
+    "*.so|*.so.*|*.a) case $${nk_a##*/} in libvulkan*) set -- \"$$@\" \"$$nk_a\";; esac;; "
+    "*) set -- \"$$@\" \"$$nk_a\";; "
+    "esac; done"
 )
 _VULKAN_PROBE_RULE = (
-    f"{_VULKAN_PROBE_GOAL}: ; "
-    "@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
-    f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi; "
+    f"{_VULKAN_PROBE_GOAL}:\n"
+    "\t-@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
+    f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi\n"
+    f"\t-@{_VULKAN_PROBE_KEEP_VULKAN_LIBRARIES}; "
     "if printf '%s\\n' 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) "
-    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(NK_VULKAN_PROBE_LIBS) >/dev/null 2>&1; "
-    f"then echo {_VULKAN_PROBE_LIBRARY}=found; else echo {_VULKAN_PROBE_LIBRARY}=missing; fi"
+    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none \"$$@\" >/dev/null 2>&1; "
+    f"then echo {_VULKAN_PROBE_LIBRARY}=found; else echo {_VULKAN_PROBE_LIBRARY}=missing; fi\n"
 )
-# The --eval arguments, in order: Make reads them before the Makefile, so every definition
-# that reads a build variable is a recursive one, expanded when the recipe runs.
-_VULKAN_PROBE_EVALS = (*_VULKAN_PROBE_DEFINITIONS, f".PHONY: {_VULKAN_PROBE_GOAL}",
-                       _VULKAN_PROBE_RULE)
+# The --eval arguments, in order. Make reads them before the Makefile; the recipe is expanded
+# when it runs, with the Makefile's own values.
+_VULKAN_PROBE_EVALS = (f".PHONY: {_VULKAN_PROBE_GOAL}", _VULKAN_PROBE_RULE)
 
 
 def linux_vulkan_gaps(environ: Mapping[str, str], *,

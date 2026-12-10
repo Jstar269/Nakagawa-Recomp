@@ -821,12 +821,14 @@ class NkCliProgressTests(unittest.TestCase):
         rule = nk_doctor_checks._VULKAN_PROBE_RULE
         evals = nk_doctor_checks._VULKAN_PROBE_EVALS
         # The link is the title's (mk/housekeeping.mk): its compile and link flags, then the
-        # libraries of LIBS, from which only the libraries that are not Vulkan's are left out.
+        # arguments the shell makes of LIBS, from which only the libraries that are not
+        # Vulkan's are left out.
         for variable in ("$(CC) -E -x c $(CFLAGS) -", "$(CC) $(CFLAGS) $(LDFLAGS) ",
-                         "-x c - -x none $(NK_VULKAN_PROBE_LIBS) "):
+                         "-x c - -x none \"$$@\" ", "set -- $(LIBS);"):
             self.assertIn(variable, rule)
-        self.assertEqual(evals[-2:], (".PHONY: nk-vulkan-build-probe", rule))
-        self.assertIn("$(strip $(LIBS))", "".join(evals))
+        self.assertEqual(evals, (".PHONY: nk-vulkan-build-probe", rule))
+        # The header and the loader are separate recipe lines, so each answer has its shell.
+        self.assertEqual([line[:2] for line in rule.splitlines()[1:]], ["\t-", "\t-"])
         for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I"):
             for text in evals:
                 self.assertNotIn(folder, text)
@@ -970,6 +972,39 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertTrue(probe(LIBS=f"-lnk_absent_4053 -l nk_absent_4053 {absent} \"{absent}\" "
                                        f"-l:libnk_absent_4053.so -L{any_folder} "
                                        "-lvulkan_nk_4053")[1])
+            # Folders and files whose names hold a space (#4097 review of 7e25ff98c): the probe
+            # reads LIBS as the link line's shell does, so a quoted or escaped path is one
+            # argument, kept or left out whole. A left-out fragment of one used to leave an
+            # unterminated quote, the recipe printed no answer, and the loader counted as found.
+            spaced = tmp / "dir with space"
+            spaced.mkdir()
+            for name in ("libnk_helper_4097.so", "libvulkan_nk_4053.so", "libvulkan nk 4097.so"):
+                subprocess.run([compiler, "-shared", "-x", "c", os.devnull, "-o",
+                                str(spaced / name)], check=True)
+
+            def spellings(path: Path) -> tuple[str, ...]:
+                text = str(path)
+                return (f'"{text}"', f"'{text}'", text.replace(" ", "\\ "))
+
+            for helper in spellings(spaced / "libnk_helper_4097.so"):
+                with self.subTest(helper=helper):
+                    self.assertFalse(probe(LIBS=f"-lSDL3 -lvulkan_nk_4053 {helper} -lm")[1])
+                    self.assertTrue(probe(LIBS=f"-lSDL3 -lvulkan_nk_4053 {helper} -lm",
+                                          LDFLAGS=f"-L{any_folder}")[1])
+            for folder in spellings(spaced):
+                with self.subTest(folder=folder):
+                    self.assertTrue(probe(LIBS=f"-L {folder} -lvulkan_nk_4053")[1])
+                    self.assertTrue(probe(LIBS=f"-L{folder} -lvulkan_nk_4053")[1])
+                    self.assertTrue(probe(LIBS=f"-L{folder} '-l:libvulkan nk 4097.so'")[1])
+                    self.assertTrue(probe(LIBS=f"-L{folder} \"-l:libnk absent 4097.so\" "
+                                               "-l nk_absent_4053 -lvulkan_nk_4053")[1])
+            self.assertFalse(probe(LIBS="'-l:libvulkan nk 4097.so'")[1])
+            for vulkan in spellings(spaced / "libvulkan_nk_4053.so"):
+                with self.subTest(vulkan=vulkan):
+                    self.assertTrue(probe(LIBS=f"-lSDL3 {vulkan} -lm")[1])
+            for vulkan in spellings(tmp / "no such" / "libvulkan_nk_4053.so"):
+                with self.subTest(vulkan=vulkan):
+                    self.assertFalse(probe(LIBS=f"-lSDL3 {vulkan} -lm")[1])
             # SDL3's folders from pkg-config are on the link line (SDL3_LDFLAGS in LDFLAGS),
             # so a loader that only they hold is found.
             if shutil.which("pkg-config") is not None:
