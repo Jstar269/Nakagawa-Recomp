@@ -21,14 +21,21 @@ nk_mkdir = "$(PYTHON)" -c "from pathlib import Path; Path('$(1)').mkdir(parents=
 nk_command_stale = $(or $(if $(wildcard $(3)),,no-dependency-list),$(if $(strip $(1)),,no-record),$(if $(subst x$(strip $(1)),,x$(strip $(2)))$(subst x$(strip $(2)),,x$(strip $(1))),command-changed))
 # nk_record_command(file, variable, command): write `variable := command` to file, escaped so
 # that make reads back exactly the command. A dry run (-n) records nothing: it linked nothing.
+# Never name that file `<exe>.cmd` or any other Windows PATHEXT suffix (.com .bat .cmd .vbs .js ...): a
+# recipe line that runs `<exe>` without its shell finds `<exe>.cmd` first and hands it to cmd.exe, which fails.
 nk_hash_char := \#
 nk_record_command = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),,$(file >$(1),$(2) := $(subst $$,$$$$,$(subst $(nk_hash_char),\$(nk_hash_char),$(strip $(3))))))
 # nk_link_depflags(output): the flags that make one compile-and-link run print the headers of every
 # source it compiles to stdout, as one make rule per source for output (redirect it to a file).
 # A shared -MF names one file for every source, which each source's compile would overwrite.
 nk_link_depflags = -MMD -MP -MT $(1) -MF -
-# nk_replace(from, to): rename a file over another in a recipe, the same under cmd.exe and sh.
-nk_replace = "$(PYTHON)" -c "import os; os.replace('$(1)', '$(2)')"
+# nk_keep_rules(from, to, target): from the redirected stdout of that link, write to only the lines
+# make can read as dependency rules: a line of target's own rule, its continuation lines (one leading
+# space), and the phony `header:` lines -MP adds. The linker prints to stdout too (GNU ld's note after
+# a warning, `/usr/bin/ld: x.o: note: the message above does not take linker garbage collection into
+# account`, reads to make as a static pattern rule and stops it, #4200). The result replaces `to` in one
+# step and `from` is removed, the same under cmd.exe and sh (no quote inside but the single quote).
+nk_keep_rules = "$(PYTHON)" -c "import os,sys; t=sys.argv[3]; ok=lambda s: s.startswith(t+':') or (s.startswith(' ') and s.strip()!='') or (s.endswith(':') and ' ' not in s.replace(chr(92)+' ','')); keep=[s for s in (l.rstrip(chr(13)) for l in open(sys.argv[1],encoding='utf-8',errors='replace').read().split(chr(10))) if ok(s)]; open(sys.argv[2]+'.part','w',encoding='utf-8',newline=chr(10)).write(chr(10).join(keep)+chr(10)); os.replace(sys.argv[2]+'.part',sys.argv[2]); os.remove(sys.argv[1])" "$(1)" "$(2)" "$(3)"
 
 # Resolve the already-supported SDL3_ttf dependency (the font selftest, the player and the
 # pause overlay's text). Linux CI installs sdl3-ttf in the SDL3_ttf job; Windows uses the

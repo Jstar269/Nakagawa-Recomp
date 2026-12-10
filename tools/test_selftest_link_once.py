@@ -14,6 +14,7 @@ second run links nothing. A case that reused the old executable after such a cha
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,7 +48,12 @@ STUB = textwrap.dedent(
         target = args[args.index("-MT") + 1]
         dep = args[args.index("-MF") + 1]
         if dep == "-":
+            noise = os.environ.get("NK_STUB_NOISE")
+            if noise:
+                sys.stdout.write("/usr/bin/ld: x.o: in function `f':\\nx.c:(.text+0x1): warning: dangerous\\n")
             sys.stdout.write(target + ": " + os.environ.get("NK_STUB_HEADER", "") + "\\n")
+            if noise:
+                sys.stdout.write("/usr/bin/ld: x.o: note: the message above does not take linker garbage collection into account\\n")
         else:
             # A compile of a prerequisite object does not read the link-only header.
             with open(dep, "w", encoding="utf-8") as handle:
@@ -181,7 +187,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
 
     def test_a_missing_record_links_again(self) -> None:
         self.assertEqual(len(self.links(self.build("record"))), 1)
-        for leftover in (self.tmp / "record").glob("hle_thread_selftest.exe.cmd"):
+        for leftover in (self.tmp / "record").glob("hle_thread_selftest.exe.link-record"):
             leftover.unlink()
         self.assertEqual(len(self.links(self.build("record"))), 1, "no recorded command: link again")
 
@@ -189,6 +195,79 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         self.build("dry", extra=("-n",))
         self.assertEqual(list((self.tmp / "dry").glob("hle_thread_selftest.exe*")), [])
         self.assertEqual(len(self.links(self.build("dry"))), 1, "a dry run before must not make the real link look done")
+
+    def test_linker_output_on_stdout_does_not_break_the_dependency_file(self) -> None:
+        """GNU ld prints a note to stdout after a warning; the link's stdout is the dependency file (#4200)."""
+        noisy = ("NK_STUB_NOISE=1",)
+        self.assertEqual(len(self.links(self.build("noise", extra=noisy))), 1)
+        self.assertEqual(self.build("noise", extra=noisy), [], "make must read the dependency file and find nothing to do")
+        text = (self.tmp / "noise" / "hle_thread_selftest.exe.d").read_text(encoding="utf-8")
+        self.assertNotIn("/usr/bin/ld", text)
+        self.assertIn(self.header.as_posix(), text, "the header the link read is still listed")
+
+    # Windows runs `<exe>.cmd` (any PATHEXT suffix) in place of `<exe>`: a recipe line that names the
+    # executable without a shell resolves the name the way cmd.exe does, so a record file beside the
+    # executable with such a suffix is run instead of it. That failed the hosted Windows job (#4200).
+    RUNNABLE_SUFFIXES = frozenset(
+        {".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc", ".py", ".pyw"}
+    )
+
+    def test_no_file_beside_the_executable_can_be_run_in_its_place(self) -> None:
+        self.build("sibling")
+        names = sorted(path.name for path in (self.tmp / "sibling").glob("hle_thread_selftest.exe.*"))
+        self.assertTrue(names, "the link must leave its records beside the executable")
+        runnable = [name for name in names if Path(name).suffix.lower() in self.RUNNABLE_SUFFIXES]
+        self.assertEqual(runnable, [], "a file with an executable suffix beside the executable shadows it on Windows")
+
+    def test_no_make_file_names_a_record_with_an_executable_suffix(self) -> None:
+        pattern = re.compile(r"\$\((?:\w+)\)\.(?:com|bat|cmd|vbs|vbe|jse?|wsf|wsh|msc)\b", re.IGNORECASE)
+        found = [
+            f"{path.name}:{number}"
+            for path in sorted((ROOT / "mk").glob("*.mk"))
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            if pattern.search(line)
+        ]
+        self.assertEqual(found, [], "a record named <variable>.cmd shadows the executable <variable> on Windows")
+
+    def test_the_executable_runs_when_make_has_no_sh(self) -> None:
+        """The hosted Windows job's shape: no sh on PATH, a forward-slash relative executable in the recipe."""
+        if os.name != "nt":
+            raise unittest.SkipTest("only Windows resolves a recipe's program name without a shell this way")
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        hostname = system / "hostname.exe"
+        if not hostname.is_file():
+            raise unittest.SkipTest("no hostname.exe to stand in for the selftest")
+        path = os.pathsep.join(
+            dict.fromkeys(
+                [str(Path(self.make).parent), str(Path(sys.executable).parent), str(system), str(system.parent)]
+            )
+        )
+        if shutil.which("sh", path=path):
+            raise unittest.SkipTest("make's own folder carries a sh, so there is no shell-less run to test")
+        try:
+            relative = Path(os.path.relpath(self.tmp / "nosh", ROOT)).as_posix()
+        except ValueError:
+            raise unittest.SkipTest("the scratch folder is on another drive than the checkout") from None
+        (self.tmp / "nosh").mkdir(exist_ok=True)
+        log = self.tmp / "nosh.log"
+        log.write_text("", encoding="utf-8")
+        python = sys.executable if " " not in sys.executable else "python"
+        command = [
+            self.make, "--no-print-directory", f"BUILD_ROOT={relative}", f"BUILD_DIR={relative}",
+            f"CC={python} {(self.tmp / 'cc_a.py').as_posix()}", "GAME_NAME=ci",
+        ]
+        env = {**os.environ, "PATH": path, "NK_STUB_LOG": str(log), "NK_STUB_HEADER": self.header.as_posix()}
+        built = subprocess.run([*command, "hle-thread-selftest-build"], cwd=ROOT, capture_output=True,
+                               text=True, env=env, timeout=300)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        # The stub wrote text, so a real program takes the executable's place: it runs, or the recipe fails.
+        shutil.copyfile(hostname, self.tmp / "nosh" / "hle_thread_selftest.exe")
+        ran = subprocess.run([*command, "hle-thread-selftest"], cwd=ROOT, capture_output=True,
+                             text=True, env=env, timeout=300)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        expected = subprocess.run([str(hostname)], capture_output=True, text=True, timeout=60).stdout.strip()
+        self.assertTrue(expected)
+        self.assertIn(expected.lower(), ran.stdout.lower(), "the executable's own output is the proof that it ran")
 
 
 if __name__ == "__main__":

@@ -1006,18 +1006,18 @@ endef
 # so its compile prints once, in the parent.
 HLE_THREAD_SELFTEST_EXTRA_OBJS = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),$(wildcard $(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA))),$(filter %.o,$(HLE_THREAD_SELFTEST_EXTRA)))
 HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS)),$(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS))
--include $(HLE_THREAD_SELFTEST_BIN).cmd $(HLE_THREAD_SELFTEST_BIN).d
+-include $(HLE_THREAD_SELFTEST_BIN).link-record $(HLE_THREAD_SELFTEST_BIN).d
 ifneq ($(or $(if $(HLE_THREAD_SELFTEST_RECORDED),$(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_LINK),$(HLE_THREAD_SELFTEST_BIN).d),no-record),$(HLE_THREAD_SELFTEST_MISSING)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
 $(HLE_THREAD_SELFTEST_BIN): $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_THREAD_SELFTEST_SOURCE) $(filter-out %.o,$(HLE_THREAD_SELFTEST_EXTRA)) $(HLE_THREAD_SELFTEST_EXTRA_OBJS) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(call HLE_THREAD_SELFTEST_LINK) $(call nk_link_depflags,$@) > $@.d.tmp
-	$(call nk_replace,$@.d.tmp,$@.d)
+	$(call nk_keep_rules,$@.d.tmp,$@.d,$@)
 
 # Written only after a successful link: the command it ran, read back above on the next run.
 $(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
-	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).cmd,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_LINK))
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).link-record,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_LINK))
 	$(call nk_record_command,$@,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_LINK))
 
 hle-thread-selftest: hle-thread-selftest-build
@@ -1096,17 +1096,17 @@ define HLE_TITLE_SELFTEST_LINK
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
 endef
 
--include $(HLE_TITLE_SELFTEST_EXE).cmd $(HLE_TITLE_SELFTEST_EXE).d
+-include $(HLE_TITLE_SELFTEST_EXE).link-record $(HLE_TITLE_SELFTEST_EXE).d
 ifneq ($(if $(HLE_TITLE_SELFTEST_RECORDED),$(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_LINK),$(HLE_TITLE_SELFTEST_EXE).d),no-record),)
 $(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
 endif
 
 $(HLE_TITLE_SELFTEST_EXE): $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py $(HLE_TITLE_SELFTEST_HEADER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
 	$(call HLE_TITLE_SELFTEST_LINK) $(call nk_link_depflags,$@) > $@.d.tmp
-	$(call nk_replace,$@.d.tmp,$@.d)
+	$(call nk_keep_rules,$@.d.tmp,$@.d,$@)
 
 $(HLE_TITLE_SELFTEST_EXE).recorded: $(HLE_TITLE_SELFTEST_EXE)
-	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).cmd,HLE_TITLE_SELFTEST_RECORDED,$(HLE_TITLE_SELFTEST_LINK))
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).link-record,HLE_TITLE_SELFTEST_RECORDED,$(HLE_TITLE_SELFTEST_LINK))
 	$(call nk_record_command,$@,HLE_TITLE_SELFTEST_LINKED,$(HLE_TITLE_SELFTEST_LINK))
 endif
 
