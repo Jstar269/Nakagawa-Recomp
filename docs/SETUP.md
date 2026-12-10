@@ -465,9 +465,10 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files. PPSSPP reads unencrypted saves, but no
-save-exchange check has been run for each title, and they are not in the form a real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
-card, keep a backup of your PSP's saves on your PC.
+**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
+over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
+saves on your PC.
 
 ## Wine and Proton
 
