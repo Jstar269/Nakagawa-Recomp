@@ -1662,6 +1662,38 @@ One console is one data point; see §11. Nothing here closes issue #70
   - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
 
   `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
+- **PSP-3000 single-case run of `ge-transfer-mirror` (2026-12-09 UTC)**: one PSP-3000, system software 6.61,
+  through PSPLink, game context (`pspver` `0x06060110`, "6.6.1", as that context prints it), one launch on boot 314.
+  `ge-transfer-mirror` (case 201, `tests/fixtures/psp_oracle/probe_ge_sample.c`) at `beabf427d`: 14 records (13
+  rows and the done record), all PASS, and the console's exception print was clean. #3578: where a GE block
+  transfer reads and writes when its rectangle runs through the `0x04200000` or `0x04600000` VRAM view or crosses
+  `0x04200000` or `0x04400000`. The raw host0 log stays in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-09) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-XFER-MIRROR-001` | the 13 rows of the table below and `ge-transfer-mirror-done` (boot 314) | 16-bit transfers, non-zero positions, other strides and shapes, the XMB context | MEASURED: 14 records, all PSP-visible counts as below |
+
+  PSP-3000 6.61 measurement, by row in stream order. "CPU place" is the physical VRAM byte a CPU access to the
+  word's guest address uses (`PSP-VRAM-MIRROR-001`); in the plain views it is also the linear place.
+
+  | Row | Cell | PSP result |
+  | --- | --- | --- |
+  | `ctl-enq-empty` | a list of FINISH and END only | queued, idle in 56 µs |
+  | `ctl-enq-ram` | 64x4 RAM to RAM | 256 of 256 words copied |
+  | `ctl-dst-plain`, `ctl-src-plain` | 64x4 at `0x04100000`, to and from VRAM | 256 of 256 words at the CPU place |
+  | `dst-in-0420`, `src-in-0420` | 64x4 at stride 128 from `0x04201fc0` | 256 of 256 words at the CPU place (offset `^ 0x2040`), none at the linear place |
+  | `dst-in-0460`, `src-in-0460` | 64x4 at stride 128 from `0x04601fc0` | 256 of 256 words at the CPU place, none at the linear place |
+  | `dst-cross-0420`, `src-cross-0420` | 128x17 at stride 128 from `0x041fdf00` | the `0x840` plain words in place and the `0x40` words past `0x04200000` at offset `^ 0x2040`; nothing wrapped to `0x04000000` |
+  | `dst-cross-0440`, `src-cross-0440` | 128x17 at stride 128 from `0x043fdf00` | the `0x840` words in the `0x04200000` view at its CPU place and the `0x40` words past `0x04400000` in place |
+  | `gx-restore` | every 256-byte VRAM granule against its checksum before the first write | 0 differ; the GE idle |
+  | `ge-transfer-mirror-done` | the done record | PASS |
+
+  No cell found a missing, unexpected or duplicated word, or a changed granule outside its window. The runtime's
+  `ge_block_transfer` copies such a rectangle row by row at the CPU place of each byte (#3474), which this run
+  measures for the GE; `test_ge_block_transfer_vram_mirror` in `tests/native/hle_thread_selftest.c` asserts it.
+  The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
+  those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
+  `0xb2` to `0xb5` belong.
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4340,6 +4372,7 @@ not expected PSP values.
 | `io-umd-eof` | `PSP-IO-EOF-002` | `MEASURED` (2026-11-04, `999f3ce3`, boot 116; single launch, not in the campaign queue) | #1380: read-only, a game disc in the drive: seeks past the end and before the start of two `disc0:` files and of the raw device `umd0:` through `sceIoLseek` and `sceIoLseek32`, each with the position after it, reads across and at the end (count, bytes changed, position), and the UMD state before and after; sizes, the last sector's number and the bytes read stay private |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | `MEASURED` (2026-11-17 UTC, PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible; built as case 141; single launch, not in the campaign queue) | #2640: cells the runtime stops at by name or answers from an emulator, with no device, dialog, GE or radio call and no handler installed: `sceRtcCheckValid` for a day of 0 or past the month's length; `sceRtcGetDayOfWeek` for a month of 0 or 13 to 24, a year of 0 or 10000 and a day past 1000000; `sceRtcGetTime_t` before 1970, past 32 bits and with one field out of range; `sceRtcTickAddYears` from a tick past year 9999; `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes; and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, each address recorded only as a difference from a block the probe allocated; the first TLS row records whether the free memory was one run ([how to read the TLS rows](#reading-the-safe-scalar-tls-rows)). 49 records. See the [2026-11-17 `safe-scalar` bullet](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
+| `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |

@@ -325,6 +325,10 @@ CASE_ID = 188
 # through depth tests at columns inside the depth buffer.
 else ifeq ($(CASE),ge-depth-bounds)
 CASE_ID = 192
+# 201: #3578's GE block transfers through the swizzled VRAM mirrors (probe_ge_sample.c), game
+# context only; each cell's window saved and restored, every 256-byte granule checksummed.
+else ifeq ($(CASE),ge-transfer-mirror)
+CASE_ID = 201
 # 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
 # of an antialiased line pixel and where an antialiased textured line takes its texel from.
 else ifeq ($(CASE),ge-aa-line)
@@ -906,6 +910,9 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.
 else ifeq ($(CASE),ge-depth-bounds)
 TARGET = $(BUILD_DIR)/ge_depth_bounds
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),ge-transfer-mirror)
+TARGET = $(BUILD_DIR)/ge_transfer_mirror
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE antialiased-line cells: their own source with the same writer, ThreadManForUser
 # block and module lifecycle as the GE sample-point cells, case 194.
