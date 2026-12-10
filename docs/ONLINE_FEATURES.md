@@ -407,7 +407,7 @@ default 10000).
 - **Infrastructure revivals, per title, later.** A game whose official servers are gone can be revived only by
   rebuilding that game's own server protocol, one title at a time, from interoperability study of the game itself.
 - **Never:** anything that needs the console vendor's online-account sign-in or DNAS authentication. Those depend on
-  the vendor's keys and certificates, which stay out of the project like firmware and decryption.
+  the vendor's server keys and certificates, which stay out of the project.
 - **Still fail-closed where unbuilt.** A network service a title calls that Nakagawa does not implement stays a named,
   visible stop whatever this switch says. No setting makes a refusal permissive.
 - **Before the first connection ships:**
