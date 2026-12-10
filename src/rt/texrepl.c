@@ -2,15 +2,20 @@
 /* Copyright (c) 2012- PPSSPP Project */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 /* Derived from PPSSPP (GPL-2.0-or-later) at 3bc60270eae3069f13dfbfdb7292a7e1375de6f6; modified by Nakagawa Recomp
- * contributors, 2026-11-06. See NOTICE.md and CREDITS.md for upstream lineage. */
+ * contributors, 2026-11-06. See NOTICE.md and CREDITS.md for upstream lineage. The [hashranges] source-size
+ * limit, the DXT1 skip clamps and the address-0 hash range under ignoreAddress are derived from PPSSPP 2.0
+ * (tag v2.0, commit 30ac244e064748164c2ea4a135a597761aa1ab63), GPU/Common/TextureReplacer.cpp
+ * (ParseHashRange, ParseIni options, ComputeHash and LookupHashRange), issue #4137. */
 /*
  * texrepl.c - Texture replacement packs in PPSSPP's layout (#1880), phase 1. See texrepl.h.
  *
  * The quick texture hash and the replacement-pack key and lookup order are translated from PPSSPP
  * (GPL-2.0-or-later), GPU/Common/TextureDecoder.cpp (StableQuickTexHash, QuickTexHashNonSSE),
  * GPU/Common/TextureReplacer.cpp (textures.ini, hash ranges, key and wildcard lookup) and
- * GPU/Common/TextureCacheCommon.cpp (the palette hash) at 3bc60270eae3069f13dfbfdb7292a7e1375de6f6.
- * Copyright (c) 2012- PPSSPP Project. Modified for Nakagawa Recomp.
+ * GPU/Common/TextureCacheCommon.cpp (the palette hash) at 3bc60270eae3069f13dfbfdb7292a7e1375de6f6. The
+ * [hashranges] source-size limit, the DXT1 skip clamps and the address-0 hash range under ignoreAddress
+ * follow PPSSPP 2.0 (30ac244e064748164c2ea4a135a597761aa1ab63) in the same TextureReplacer.cpp file,
+ * derived-translated. Copyright (c) 2012- PPSSPP Project. Modified for Nakagawa Recomp.
  *
  * The hashes must match PPSSPP's bit for bit, since a pack's file names depend on them; the
  * selftest checks them against fixed quick-hash vectors taken from PPSSPP's own code and published
@@ -1008,8 +1013,8 @@ static int parse_ini(NkTexRepl *p, char *text, char *err, size_t err_cap) {
                     diag_add(p, "textures.ini: %s = '%s' is not a whole number; read as 0", key, value);
                     n = 0;
                 }
-                if (opt == OPT_SKIP64) p->skip_dxt1_128x64 = n;
-                else p->skip_dxt1_128x128 = n;
+                if (opt == OPT_SKIP64) p->skip_dxt1_128x64 = n < 0 ? 0 : n > (128 / 4) * (64 / 4) ? (128 / 4) * (64 / 4) : n;
+                else p->skip_dxt1_128x128 = n < 0 ? 0 : n > (128 / 4) * (128 / 4) ? (128 / 4) * (128 / 4) : n;
             } else if (opt == OPT_VERSION) {
                 int v;
                 if (parse_int(value, &v) && v > 1)
@@ -1050,6 +1055,10 @@ static int parse_ini(NkTexRepl *p, char *text, char *err, size_t err_cap) {
             if (!parse_u32(addr, &r.addr) || !parse_u32(kp[1], &r.w) || !parse_u32(kp[2], &r.h) ||
                 !parse_u32(vp[0], &r.new_w) || !parse_u32(vp[1], &r.new_h)) {
                 diag_add(p, "textures.ini: [hashranges] line for '%s' has a bad number; not read", kp[0]);
+                break;
+            }
+            if (r.w > 1024u || r.h > 1024u) {
+                diag_add(p, "textures.ini: [hashranges] line for '%s' has a source larger than 1024x1024; not read", kp[0]);
                 break;
             }
             if (r.new_w > r.w || r.new_h > r.h || r.new_w == 0 || r.new_h == 0) {
@@ -1750,7 +1759,10 @@ void nk_texrepl_close(NkTexRepl *p) {
 
 /* ----------------------------------------------------------------------------- hashing */
 
-static int find_range(const NkTexRepl *p, uint32_t addr, int w, int h, int *nw, int *nh) {
+/* PPSSPP 2.0 LookupHashRange (derived-translated, #4137): first the texture's own address, then, only
+ * with ignoreAddress, a range whose address is 0. ParseIni clears ignore_address for the quick hash, so
+ * this changes nothing for quick-hash packs. */
+static int find_range_at(const NkTexRepl *p, uint32_t addr, int w, int h, int *nw, int *nh) {
     size_t lo = 0, hi = p->range_n;
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
@@ -1763,6 +1775,11 @@ static int find_range(const NkTexRepl *p, uint32_t addr, int w, int h, int *nw, 
         if (c < 0) lo = mid + 1;
         else hi = mid;
     }
+    return 0;
+}
+static int find_range(const NkTexRepl *p, uint32_t addr, int w, int h, int *nw, int *nh) {
+    if (find_range_at(p, addr, w, h, nw, nh)) return 1;
+    if (addr != 0 && p->ignore_address && find_range_at(p, 0, w, h, nw, nh)) return 1;
     *nw = w;
     *nh = h;
     return 0;
@@ -1806,8 +1823,8 @@ uint32_t nk_texrepl_hash_texture(const NkTexRepl *p, const uint8_t *data, size_t
         /* Contiguous: the pixels used. */
         const uint64_t total = (uint64_t)bufw * (uint64_t)h + (uint64_t)(w - bufw);
         uint32_t size = (uint32_t)((float)((bits * total) / 8u) * reduce);
-        if (p->skip_dxt1_128x64 && format == 8 && w == 128 && h == 64) size -= 8u * (uint32_t)p->skip_dxt1_128x64;
-        if (p->skip_dxt1_128x128 && format == 8 && w == 128 && h == 128) size -= 8u * (uint32_t)p->skip_dxt1_128x128;
+        if (p->skip_dxt1_128x64 && format == 8 && w == 128 && h == 64 && 8u * (uint32_t)p->skip_dxt1_128x64 < size) size -= 8u * (uint32_t)p->skip_dxt1_128x64;
+        if (p->skip_dxt1_128x128 && format == 8 && w == 128 && h == 128 && 8u * (uint32_t)p->skip_dxt1_128x128 < size) size -= 8u * (uint32_t)p->skip_dxt1_128x128;
         if (size > avail) return 0;
         return hash_bytes(p, data, size, guest_addr);
     }
