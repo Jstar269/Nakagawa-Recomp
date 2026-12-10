@@ -47,7 +47,7 @@ import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import ClassVar, Mapping
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -1221,6 +1221,46 @@ def build_failure_report(
     return "\n".join(parts)
 
 
+def route_make_jobs() -> int:
+    """Make jobs for the class's player build: the package route's own job count (#4032).
+
+    The player, validator and harness objects are independent compiles, as the package
+    route's own `make compile` treats them; a serial Make spent four minutes of the
+    module's time there. The count is the planner's sizing (at most its balanced cap, within
+    the CPUs and the free memory), at ROUTE_MAKE_JOB_BYTES a job: these are the runtime's
+    and the player's own sources, not a title's generated units.
+    """
+    import title_codegen_plan
+
+    jobs, _reason = title_codegen_plan.package_build_jobs(
+        cpu_count=os.process_cpu_count(),
+        available_bytes=title_codegen_plan.available_physical_memory(),
+        job_bytes=ROUTE_MAKE_JOB_BYTES,
+    )
+    return int(jobs)
+
+
+#: Memory allowed one compile of the player build: a runtime or player source, not a title's
+#: generated unit (title_codegen_plan.compile_job_bytes budgets those).
+ROUTE_MAKE_JOB_BYTES = 512 * 1024**2
+
+
+def sdl3_probe_key(root: Path, build_root: Path, environment: Mapping[str, str]) -> str:
+    """What one `make sdl3-check` result may be reused for (#4032).
+
+    The probe's answer comes from the Makefile and its mk/ fragments as Make parses them in
+    this environment (PATH, the SDL3 and Vulkan locations), for this BUILD_ROOT. A change to
+    any of them gives another key, so the probe runs again.
+    """
+    digest = hashlib.sha256(build_root.as_posix().encode("utf-8") + b"\0")
+    for path in [root / "Makefile", *sorted((root / "mk").glob("*.mk"))]:
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    for name, value in sorted(environment.items()):
+        digest.update(f"{name}={value}".encode("utf-8") + b"\0")
+    return digest.hexdigest()
+
+
 def copy_cached_objects(source_root: Path, destination_root: Path) -> None:
     """Copy each object of one object cache into another under the same key (#4032).
 
@@ -1277,13 +1317,43 @@ class TestObjectCacheSeed(unittest.TestCase):
                                      f"a stale seed was reused after its {what} changed")
                     self.assertFalse(fetched.exists())
 
+    def test_a_kept_sdl3_probe_is_reused_only_for_the_same_makefiles_environment_and_root(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "checkout"
+            (root / "mk").mkdir(parents=True)
+            (root / "Makefile").write_text("include mk/sdl3.mk\n", encoding="utf-8")
+            (root / "mk" / "sdl3.mk").write_text("SDL3_DIR ?= /ucrt64\n", encoding="utf-8")
+            build_root = Path(scratch) / "build"
+            environment = {"PATH": "/ucrt64/bin", "VULKAN_SDK": "/ucrt64"}
+
+            def key(build: Path = build_root, **variables: str) -> str:
+                return sdl3_probe_key(root, build, {**environment, **variables})
+
+            same = key()
+            self.assertEqual(same, key(), "the same inputs share one probe")
+            changed = {
+                "build root": key(Path(scratch) / "other-build"),
+                "PATH": key(PATH="/mingw64/bin"),
+                "a new variable": key(SDL3_DIR="/opt/sdl3"),
+            }
+            (root / "mk" / "sdl3.mk").write_text("SDL3_DIR ?= /opt/sdl3\n", encoding="utf-8")
+            changed["an mk fragment"] = key()
+            (root / "mk" / "new.mk").write_text("\n", encoding="utf-8")
+            changed["a new mk fragment"] = key()
+            (root / "Makefile").write_text("include mk/sdl3.mk mk/new.mk\n", encoding="utf-8")
+            changed["the Makefile"] = key()
+            for what, other in changed.items():
+                with self.subTest(changed=what):
+                    self.assertNotEqual(other, same, f"a kept probe was reused after {what} changed")
+            self.assertEqual(len(set(changed.values())), len(changed))
+
 
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
     object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
-    # One `make sdl3-check` result per build root: the probe reads only the Makefile's
-    # parse-time SDL3 check, which no test changes, so each test need not parse it again.
-    _sdl3_probes: ClassVar[dict[Path, subprocess.CompletedProcess]] = {}
+    # One `make sdl3-check` result per sdl3_probe_key: the probe reads only the Makefile's
+    # parse-time SDL3 check, so a test need not parse it again while its inputs are the same.
+    _sdl3_probes: ClassVar[dict[str, subprocess.CompletedProcess]] = {}
     keep_scratch = False  # Set by build_failure_message for a build that had to pass; see _remove_scratch.
 
     @classmethod
@@ -1439,20 +1509,22 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The package route links SDL3; a host without the supported toolchain
         # is a SKIP carrying the Makefile's own remedy, not a failed route.
         make_name = "mingw32-make" if os.name == "nt" else "make"
-        probe = self._sdl3_probes.get(self.binary_dir)
+        probe_key = sdl3_probe_key(ROOT, self.binary_dir, os.environ)
+        probe = self._sdl3_probes.get(probe_key)
         if probe is None:
             probe = subprocess.run(
                 [make_name, "--no-print-directory", "sdl3-check",
                  f"BUILD_ROOT={self.binary_dir.as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True,
             )
-            self._sdl3_probes[self.binary_dir] = probe
+            self._sdl3_probes[probe_key] = probe
         self.skip_if_toolchain_unusable(probe)
         for binary in (self.player, self.harness, self.validator):
             if not binary.is_file():
                 built = subprocess.run(
-                    [make_name, "--no-print-directory", "player", "player-state-test-bin",
-                     "package-builder-test-bin", f"BUILD_ROOT={self.binary_dir.as_posix()}"],
+                    [make_name, "--no-print-directory", f"-j{route_make_jobs()}", "player",
+                     "player-state-test-bin", "package-builder-test-bin",
+                     f"BUILD_ROOT={self.binary_dir.as_posix()}"],
                     cwd=ROOT, capture_output=True, text=True,
                 )
                 self.skip_if_toolchain_unusable(built)
@@ -2036,8 +2108,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         a kernel library no handler serves, so its run stops there by name.
         """
         self.require_homebrew_toolchain()
-        # Builds with an empty object cache: the class's cold build of an imported program.
-        self.keep_object_cache(self.user_root)
+        # Its subject is the import and the build route, not what compiles: the class's
+        # objects seed it, and the imported program's own translated code still compiles.
+        self.seed_object_cache(self.user_root)
         eboot = self.homebrew_folder(build_homebrew_eboot(self.root / "homebrew"), "NKPHASE5", {})
         _key, title = self.import_and_build_homebrew(eboot)
         self.assertEqual(title, "Nakagawa PSP Recompilation Oracle")
@@ -3043,8 +3116,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def test_synthetic_package_reliability_ten_builds_rebuild_and_reuse(self):
         """#1286/#278: ten BUILD sessions, one stale-package rebuild, then reuse."""
         self.skip_if_toolchain_unavailable()
-        # Builds with an empty object cache: the first session is a whole cold build.
-        self.keep_object_cache(self.user_root)
+        # Its subject is the BUILD sessions' package reuse and stale-package rebuild, not
+        # what compiles: the first session builds the package (no PACKAGE_REUSED) from the
+        # class's objects, as a player that built another title does. The cold build and its
+        # object counts are test_builds_share_compiled_objects_through_the_data_folder's.
+        self.seed_object_cache(self.user_root)
         before = tracked_status()
         package_dir = self.user_root / "packages" / DISC_ID
         executable = package_dir / "display_smoke.exe"
