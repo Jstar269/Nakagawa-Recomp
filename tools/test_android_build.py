@@ -23,7 +23,9 @@ named by its environment variables.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -1582,6 +1584,46 @@ class AndroidPackageTargetTests(unittest.TestCase):
         source = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
         self.assertIn('planner.extend(("--target", package_target))', source)
 
+    def test_the_command_line_parses_the_target_and_its_default(self) -> None:
+        """The argument layer accepts exactly host and android, and leaves the target unset
+        without the flag, so the planner's default (android on Android) still applies."""
+        import nk_cli  # noqa: PLC0415
+
+        seen: list[Any] = []
+
+        def record(args: Any) -> int:
+            seen.append(args)
+            return 0
+
+        with mock.patch.object(nk_cli, "cmd_build_package", side_effect=record):
+            for argument, expected in (([], None), (["--target", "android"], "android"),
+                                       (["--target", "host"], "host")):
+                with self.subTest(target=expected), \
+                        mock.patch.object(sys, "argv",
+                                          ["nk_cli.py", "build-package", "ULUS99998", *argument]):
+                    self.assertEqual(nk_cli.main(), 0)
+                self.assertEqual(seen[-1].target, expected)
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "argv", ["nk_cli.py", "build-package", "ULUS99998",
+                                                  "--target", "ios"]), \
+                    contextlib.redirect_stderr(stderr), \
+                    self.assertRaises(SystemExit) as caught:
+                nk_cli.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--target", stderr.getvalue())
+
+    def test_the_apk_sdl3_member_is_the_apps_arm64_abi(self) -> None:
+        """The package links the APK's libSDL3.so, so the member names the ABI the app
+        Gradle build ships (android/app/build.gradle.kts, `nk.abis`: arm64-v8a first)."""
+        import nk_cli  # noqa: PLC0415
+
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        line = next(text for text in gradle.splitlines()
+                    if "nk.abis" in text and "?:" in text)
+        abis = re.findall(r'"([^"]+)"', line)[-1].split(",")
+        self.assertEqual(abis[0], "arm64-v8a")
+        self.assertEqual(nk_cli.ANDROID_APK_SDL3_MEMBER, f"lib/{abis[0]}/libSDL3.so")
+
 
 def _elf_header(machine: int, elf_type: int = 3, elf_class: int = 2) -> bytes:
     """A bare 64-byte ELF header, for the cases the header alone refuses."""
@@ -2010,6 +2052,138 @@ class AndroidPackageExportTests(unittest.TestCase):
                 self.assertEqual(os.environ[name], "during")
             self.assertEqual(os.environ[name], "before")
             self.assertNotIn(name + "_NEW", os.environ)
+
+    def _command_args(self, **overrides: Any) -> mock.Mock:
+        """A build-package command line, as argparse hands it to cmd_build_package."""
+        args = mock.Mock(
+            disc_id="ULUS99998", user_data_root=self.user, target="android",
+            enhancement_package=None, experimental_60hz=False, code_hook_package=None,
+            ace_cull=False, build_speed=None, progress_json=None, log_file=None,
+            register_local_compatibility_record=False, android_ndk=None, android_apk=None,
+            aot_stage_dir=None)
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_an_export_refuses_the_variants_through_the_command(self) -> None:
+        """The command itself refuses an enhanced or Ace export with ANDROID_EXPORT_STOCK_ONLY,
+        and only a build for Android on another host is held to that rule."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        with mock.patch.object(plan.sys, "platform", "linux"):
+            for name, value in (("enhancement_package", Path("package.json")),
+                                ("experimental_60hz", True),
+                                ("code_hook_package", Path("hook.json")),
+                                ("ace_cull", True)):
+                with self.subTest(option=name):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        status = self.nk_cli.cmd_build_package(self._command_args(**{name: value}))
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                status = self.nk_cli.cmd_build_package(
+                    self._command_args(target="host", ace_cull=True))
+        # The PC's own route keeps its variants: no Android refusal or requirement reaches it.
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+        self.assertNotIn("ANDROID_APK_REQUIRED", stderr.getvalue())
+
+    def test_an_export_package_is_recognized_only_in_the_app_inbox_layout(self) -> None:
+        """Only exports/android/<disc>/packages/<disc> is an export package: that check names
+        where the title-input-identities/ copy and the swap backups go."""
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998")
+        self.assertTrue(self.nk_cli._is_android_export_package(export / "packages" / "ULUS99998"))
+        for other in (export / "packages" / "ULUS99997",
+                      self.user / "data" / "android" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "exports" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "packages" / "ULUS99998",
+                      export / "packages"):
+            with self.subTest(path=other.relative_to(self.user).as_posix()):
+                self.assertFalse(self.nk_cli._is_android_export_package(other))
+
+    def test_a_configured_toolchain_and_sdl3_are_used_as_given(self) -> None:
+        """The developer route: CC, ANDROID_SDL3_INCLUDE and ANDROID_SDL3_LIBDIR set in the
+        environment are used, and nothing is copied over them."""
+        headers = self.root / "android-headers"
+        (headers / "SDL3").mkdir(parents=True)
+        (headers / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n",
+                                                         encoding="ascii")
+        libdir = self.root / "apk-libs"
+        libdir.mkdir()
+        (libdir / "libSDL3.so").write_bytes(b"\x7fELF synthetic")
+        environ = {"CC": str(self.root / "aarch64-linux-android29-clang"),
+                   "ANDROID_SDL3_INCLUDE": str(headers),
+                   "ANDROID_SDL3_LIBDIR": str(libdir)}
+        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                               return_value="aarch64-unknown-linux-android29"):
+            overrides = self.nk_cli._android_export_environment(
+                mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
+        self.assertEqual(overrides, {})
+        # A folder named for SDL3 that holds no libSDL3.so is not the SDL3 the title links.
+        environ["ANDROID_SDL3_LIBDIR"] = str(self.root / "no-library")
+        (self.root / "no-library").mkdir()
+        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                               return_value="aarch64-unknown-linux-android29"), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_REQUIRED"):
+            self.nk_cli._android_export_environment(
+                mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
+
+    def test_the_export_destination_is_its_own_inbox_folder(self) -> None:
+        """The cache check chooses the export's package folder, not the PC's, before any
+        build (a stubbed check: it stops once the destination and the cache key are set)."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        manifest = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(
+            encoding="utf-8"))
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64,
+            args=mock.Mock(target="android", enhancement_package=None, experimental_60hz=False,
+                           code_hook_package=None, ace_cull=False, instruction_trace=False,
+                           aot_stage_dir=None),
+            cache_dir=self.user / "cache" / "packages" / "ULUS99998",
+            cached_header=None, disc_id="ULUS99998",
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest=manifest,
+            manifest_cache_path=self.root / "manifest.json", module_dir=None,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            title_input_identity={"disc": {"id": "ULUS99998", "disc_version": None}},
+            user_root=self.user,
+        )
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        with mock.patch.object(plan.sys, "platform", "linux"), \
+                mock.patch.object(self.nk_cli, "_select_enhancement_package",
+                                  return_value=(None, self.user / "packages" / "ULUS99998")), \
+                mock.patch.object(self.nk_cli, "_current_package_cache_key", return_value=key), \
+                mock.patch.object(self.nk_cli.package_cache, "package_cache_key",
+                                  return_value=None), \
+                mock.patch.object(self.nk_cli.package_cache, "compare_cache_keys",
+                                  return_value=mock.Mock(action="rebuild", reasons=[])), \
+                mock.patch.object(self.nk_cli.package_cache, "validate_package_cache",
+                                  return_value=(False, "package is missing")), \
+                mock.patch.object(self.nk_cli.package_cache, "aot_stage_root",
+                                  return_value=self.user / "cache" / "aot-stages" / "stage"), \
+                mock.patch.object(self.nk_cli.package_cache, "evaluate_aot_stage",
+                                  return_value=mock.Mock(accepted=False)):
+            self.nk_cli._package_cache_check(state)
+        self.assertEqual(state.target_dir, self.nk_cli.android_export_root(
+            self.user, "ULUS99998") / "packages" / "ULUS99998")
+
+    def test_an_export_never_lands_in_the_checkout(self) -> None:
+        """The export is written under the per-user data root; one inside the checkout is
+        refused before anything is read or built (AGENTS.md section 5)."""
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.nk_cli.cmd_build_package(
+                self._command_args(user_data_root=ROOT / "exports"))
+        self.assertNotEqual(status, 0)
+        self.assertIn("must stay in per-user data", stderr.getvalue())
+        # The same command with a per-user root gets past that refusal to its own checks.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.nk_cli.cmd_build_package(self._command_args())
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("must stay in per-user data", stderr.getvalue())
 
 
 # A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package
