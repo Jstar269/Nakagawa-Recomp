@@ -1652,11 +1652,15 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     read (a later one is noted). `[options]` takes `hash = quick | xxh32 | xxh64` (required), `ignoreAddress`,
     `reduceHash`, `skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`, `ignoreMipmap` (which PPSSPP uses only
     when dumping) and `version`; the first line of each counts, and a value that is not a bool or a number leaves
-    the option at its default, as PPSSPP's reader does, with a note. `[hashranges]` (`addr,w,h = newW,newH`; a
-    range larger than its texture or empty is not read) and `[reducehashranges]` (`w,h = fraction`; 0 or a value
-    that is not a finite number is not read) are read as PPSSPP reads them, a later line for the same texture
-    replacing an earlier one. The lines are sorted once at open and looked up by binary search, so any number the
-    4 MiB `textures.ini` holds is read.
+    the option at its default, as PPSSPP's reader does, with a note. The two skip counts are held to the number
+    of 4x4 blocks of the texture (512 and 1024), and a skip that would take all of the hashed bytes is not
+    applied, as in PPSSPP 2.0. `[hashranges]` (`addr,w,h = newW,newH`; a range larger than its texture or empty
+    is not read, nor is one whose source is larger than 1024 in either direction, with a note) and
+    `[reducehashranges]` (`w,h = fraction`; 0 or a value that is not a finite number is not read) are read as
+    PPSSPP reads them, a later line for the same texture replacing an earlier one. With `ignoreAddress`, a range
+    at address 0 applies to every texture of that size that has no range at its own address, as in PPSSPP 2.0;
+    without it only the texture's own address is looked up. The lines are sorted once at open and looked up by
+    binary search, so any number the 4 MiB `textures.ini` holds is read.
   - *`[hashes]` keys* are read as PPSSPP reads them, with the C library's `sscanf("%16llx%8x_%d")` and at least
     its first field matched: up to 16 hex digits of key, up to 8 of data hash, then `_<level>`; a field not
     matched is 0. So every form PPSSPP takes is taken: the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
