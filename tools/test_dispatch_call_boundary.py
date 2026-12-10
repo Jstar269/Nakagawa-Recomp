@@ -1770,7 +1770,8 @@ class _SharedObjects:
 
     def __init__(self) -> None:
         self._folder: scratch_dir.TemporaryDirectory | None = None
-        self._objects: dict[tuple[object, ...], Path] = {}
+        #: key -> (object, the files its compile read, the digest of their contents)
+        self._objects: dict[tuple[object, ...], tuple[Path, tuple[str, ...], str]] = {}
         self._builds: dict[tuple[object, ...], tuple[Path, str, str]] = {}
         self._sets = 0
         self._config: tuple[tuple[str, ...], subprocess.CompletedProcess[str], bytes] | None = None
@@ -1862,8 +1863,10 @@ class _SharedObjects:
         key = (label, keyed, _digest(source), _digest(header), tuple(copies), sources)
         with self._lock:
             found = self._objects.get(key)
-            if found is not None:
-                return found
+            if found is not None and _read_files_digest(found[1], found[0].parent) == found[2]:
+                return found[0]
+            # No object yet, or a file its compile read (a header the key does not name) has other
+            # content now: compile it again.
             folder = self._new_folder()
             (folder / _WORK_HEADER).write_bytes(header)
             compiled = unit
@@ -1874,14 +1877,40 @@ class _SharedObjects:
                 compiled.write_bytes(source)
             obj = folder / (unit.stem + ".o")
             shared_flags = [str(folder) if flag == "<work>" else flag for flag in keyed]
-            result = _gcc([CC or "gcc", *shared_flags, "-c", str(compiled), "-o", str(obj)])
+            depfile = folder / (unit.stem + ".d")
+            result = _gcc([CC or "gcc", *shared_flags, "-MD", "-MF", str(depfile),
+                           "-c", str(compiled), "-o", str(obj)])
             if result.returncode != 0 or not obj.is_file():
                 return None   # the build compiles the unit itself and reports the compiler's error
-            self._objects[key] = obj
+            read = _dependency_files(depfile)
+            self._objects[key] = (obj, read, _read_files_digest(read, folder))
             return obj
 
 
 _SHARED_OBJECTS = _SharedObjects()
+
+
+def _dependency_files(depfile: Path) -> tuple[str, ...]:
+    """The files a compile read, from the make rule ``-MD -MF`` wrote (none if it wrote none)."""
+    if not depfile.is_file():
+        return ()
+    text = depfile.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+    _target, _colon, prerequisites = text.partition(": ")
+    return tuple(sorted(set(re.findall(r"(?:\\ |\S)+", prerequisites))))
+
+
+def _read_files_digest(files: tuple[str, ...], own_folder: Path) -> str:
+    """One digest of the contents of *files*, apart from those in *own_folder* (the shared copies
+    and header, which an object's key already names by their bytes). A file that is gone digests
+    as absent, so an object compiled against it is not reused."""
+    digest = hashlib.sha256()
+    for name in files:
+        path = Path(name.replace("\\ ", " "))
+        if own_folder in path.parents:
+            continue
+        digest.update(name.encode("utf-8"))
+        digest.update(_digest(path.read_bytes()).encode("ascii") if path.is_file() else b"absent")
+    return digest.hexdigest()
 
 
 def tearDownModule() -> None:  # noqa: N802 -- unittest's hook name
@@ -1903,9 +1932,10 @@ def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Pat
 
 
 #: The in-tree files an unmutated depth-probe build reads: codegen and the tools it imports, the
-#: title header's generator, the runtime sources and headers, and the selftest the harness
-#: includes.
-_BUILD_INPUT_GLOBS = (("tools", "*.py"), ("src/rt", "*.[ch]"), ("tests/native", SELFTEST.name))
+#: title header's generator, the runtime sources and headers (``src/core`` holds headers they
+#: include), and the selftest the harness includes.
+_BUILD_INPUT_GLOBS = (("tools", "*.py"), ("src/rt", "*.[ch]"), ("src/core", "*.[ch]"),
+                      ("tests/native", SELFTEST.name))
 
 
 def _depth_probe_build_key(words: tuple[int, ...], codegen_args: tuple[str, ...],
@@ -1916,18 +1946,18 @@ def _depth_probe_build_key(words: tuple[int, ...], codegen_args: tuple[str, ...]
 
     Several tests build the same unmutated fixture with the same arguments (#3932). Such a build
     is kept and copied, keyed on everything that goes into it: the fixture's words, the codegen
-    arguments, the exception vector, the runtime module, and the size and modification time of
-    every in-tree file it reads (``_BUILD_INPUT_GLOBS``), so an edited source is a new key. A
+    arguments, the exception vector, the runtime module, and the content digest of every in-tree file
+    it reads (``_BUILD_INPUT_GLOBS``), so an edited source is a new key whatever its size and
+    modification time say: a replacement that keeps both is still a different file. A
     mutated build, and one whose codegen arguments name a file (``--extra-elf``), is never kept:
     it is built by its own test."""
     if mutate or any(arg.startswith("--extra-elf") for arg in codegen_args):
         return None
     inputs = tuple(sorted(
-        (f"{folder}/{entry.name}", stat.st_size, stat.st_mtime_ns)
+        (f"{folder}/{entry.name}", _digest(Path(entry.path).read_bytes()))
         for folder, pattern in _BUILD_INPUT_GLOBS if (ROOT / folder).is_dir()
-        for entry in os.scandir(ROOT / folder)   # a directory listing carries each stat cheaply
+        for entry in os.scandir(ROOT / folder)
         if entry.is_file() and fnmatch.fnmatchcase(entry.name, pattern)
-        for stat in (entry.stat(),)
     ))
     return (tuple(words), tuple(codegen_args), vector, runtime_module, inputs)
 
@@ -4686,20 +4716,88 @@ class SharedRuntimeObjectTests(unittest.TestCase):
         # A mutant, or a build that reads a file its arguments name, is built by its own test.
         self.assertIsNone(_depth_probe_build_key(words, (), {"recomp.c": ("a", "b")}, None, None))
         self.assertIsNone(_depth_probe_build_key(words, ("--extra-elf=module.elf@0x2000",), {}, None, None))
-        # An edited input is a new key: its size or its modification time changes.
+        # An edited input is a new key. The key is the content, not the file's metadata (a
+        # replacement that keeps the size and the modification time is another file), and a
+        # file that is only touched is the same one.
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
             source = root / "tools" / "codegen.py"
             source.write_text("x = 1\n", encoding="utf-8")
+            stat = source.stat()
             with mock.patch(f"{__name__}.ROOT", root):
                 before = _depth_probe_build_key(words, (), {}, None, None)
-                source.write_text("x = 22\n", encoding="utf-8")
-                resized = _depth_probe_build_key(words, (), {}, None, None)
-                stat = source.stat()
+                source.write_text("x = 2\n", encoding="utf-8")   # the same size
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))   # and the same time
+                replaced = _depth_probe_build_key(words, (), {}, None, None)
+                source.write_text("x = 1\n", encoding="utf-8")
                 os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
                 touched = _depth_probe_build_key(words, (), {}, None, None)
-            self.assertEqual(len({before, resized, touched}), 3)
+            self.assertNotEqual(replaced, before, "a same-size, same-time replacement kept the old key")
+            self.assertEqual(touched, before, "a touched file with the same content is the same input")
+
+    def test_a_completed_build_is_not_reused_after_a_same_size_same_time_replacement(self) -> None:
+        """The kept-build lookup end to end: the key of a build whose input was replaced by other
+        bytes of the same size and time is not the key the old build was kept under."""
+        words = _linked_recursion()
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            header = root / "src" / "rt" / "sr_coro.h"
+            header.write_text("#define STARTUP_MARK 'A'\n", encoding="utf-8")
+            stat = header.stat()
+            kept, work = root / "kept", root / "work"
+            kept.mkdir()
+            work.mkdir()
+            (kept / "depth_probe.exe").write_text("old executable", encoding="utf-8")
+            with mock.patch(f"{__name__}.ROOT", root):
+                key = _depth_probe_build_key(words, (), {}, None, None)
+                assert key is not None
+                self.objects.keep_build(key, kept, kept / "depth_probe.exe", "output A")
+                self.assertIsNotNone(self.objects.built(key, work), "the unchanged build is kept")
+                header.write_text("#define STARTUP_MARK 'B'\n", encoding="utf-8")
+                os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                replaced = _depth_probe_build_key(words, (), {}, None, None)
+            assert replaced is not None
+            self.assertIsNone(self.objects.built(replaced, work),
+                              "an executable built from the old header was served for the new one")
+
+    def test_a_harness_object_is_rebuilt_when_a_header_it_reads_changes(self) -> None:
+        """A header the harness includes through its own includes is not in the object's key, so the
+        compile's own dependency list decides: another content, even at the same size and time,
+        compiles again, and an unchanged header does not."""
+        def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+            # What gcc -MD -MF does: the rule naming every file the compile read.
+            depfile = Path(command[command.index("-MF") + 1])
+            unit = command[command.index("-c") + 1]
+            depfile.write_text(f"{command[-1]}: {unit} \\\n {transitive.as_posix()}\n", encoding="utf-8")
+            Path(command[-1]).write_bytes(b"object")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            transitive = root / "include" / "sr_coro.h"
+            transitive.parent.mkdir()
+            transitive.write_text("#define STARTUP_MARK 'A'\n", encoding="utf-8")
+            stat = transitive.stat()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text('#include "sr_coro.h"\nint harness;\n', encoding="utf-8")
+            flags = ["-O0", "-I", str(work), "-I", str(transitive.parent)]
+            first = self.objects.object_for(work / self._HARNESS, flags, work)
+            self.assertIsNotNone(first)
+            self.assertEqual(self.objects.object_for(work / self._HARNESS, flags, work), first)
+            self.assertEqual(gcc.call_count, 1, "an unchanged header must not compile again")
+            transitive.write_text("#define STARTUP_MARK 'B'\n", encoding="utf-8")
+            os.utime(transitive, ns=(stat.st_atime_ns, stat.st_mtime_ns))   # the same size and time
+            second = self.objects.object_for(work / self._HARNESS, flags, work)
+            self.assertIsNotNone(second)
+            self.assertNotEqual(second, first, "the object built from the old header was reused")
+            self.assertEqual(gcc.call_count, 2)
+            self.assertEqual(self.objects.object_for(work / self._HARNESS, flags, work), second)
+            self.assertEqual(gcc.call_count, 2)
 
     def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
         def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
