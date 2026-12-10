@@ -205,8 +205,27 @@ jmp_buf g_hle_jmp;
 static int g_unregistered_nid_stop = 0;
 static unsigned g_nested_release_all_calls = 0;
 unsigned sr_nested_frame_release_all(void) {{ g_nested_release_all_calls++; return 0; }}
+/* #3320: on x86-64 MinGW the stop's jump buffer must carry no SEH frame, so longjmp restores
+ * the registers and never runs the Windows unwinder. image_unregistered_nid checks that before
+ * it jumps, on every run wherever the stack sits; a frame-bearing buffer is named, and the body
+ * returns without jumping, so the run does not end with the stop's status. */
+static int g_check_jump_frame = 0;
+static int jump_frame_ok(void) {{
+#if defined(__MINGW32__) && defined(__x86_64__)
+    _JUMP_BUFFER saved;
+    _Static_assert(sizeof(saved) <= sizeof(g_hle_jmp), "_JUMP_BUFFER fits jmp_buf");
+    memcpy(&saved, g_hle_jmp, sizeof(saved));
+    if (saved.Frame != 0) {{
+        fprintf(stderr, "SETJMP_FRAME_BEARING: g_hle_jmp records frame 0x%llx\\n",
+                (unsigned long long)saved.Frame);
+        return 0;
+    }}
+#endif
+    return 1;
+}}
 static void dummy_recomp_fn(CpuState *s) {{
     if (g_unregistered_nid_stop) {{
+        if (g_check_jump_frame && !jump_frame_ok()) return;
         sr_hit_hle = 1;
         longjmp(g_hle_jmp, 1);
     }}
@@ -639,6 +658,7 @@ int main(int argc, char **argv) {{
          * with the named unsupported-import status instead of a jump through an unset jmp_buf. */
         if (argc < 3) return 126;
         g_unregistered_nid_stop = 1;
+        g_check_jump_frame = 1;
         char *argv_fake[] = {{
             "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none",
             "--expect-u32=0x08000020:0x12345678"
@@ -1017,6 +1037,7 @@ int main(int argc, char **argv) {{
                 [str(exe), "image_unregistered_nid", str(sample_img)],
                 capture_output=True, text=True, timeout=60,
             )
+            self.assertNotIn("SETJMP_FRAME_BEARING", unregistered.stderr)
             self.assertEqual(unregistered.returncode, 7, unregistered.stderr + unregistered.stdout)
             self.assertIn("done (hit_hle=1)", unregistered.stderr)
             self.assertIn("status=PASS", unregistered.stderr)
