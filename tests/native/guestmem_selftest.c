@@ -52,6 +52,9 @@ static int g_fail = 0;
 static int ref_span_ok(uint32_t a, uint32_t w) {
     uint64_t phys = (uint64_t)(a & PHYS_MASK);
 #ifdef SR_LITE_COMPACT_MEMORY
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    if (phys < 0x00015000u) return phys + w <= 0x00015000u;
+#endif
     if (phys >= 0x00010000u && phys < 0x00014000u) return phys + w <= 0x00014000u;
     if (phys >= 0x04000000u && phys < 0x04800000u) return phys + w <= 0x04800000u;
     if (phys < 0x08000000u) return 0;
@@ -206,7 +209,7 @@ static void test_rect_bounds(void) {
  * independently of sr_vram_cpu_address(). */
 
 uint8_t *g_mem;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 volatile int g_sr_vram_read_pending;
 static int g_oor_calls;
 static uint8_t *g_committed;   /* one flag per physical VRAM byte */
@@ -803,7 +806,10 @@ static void test_inline_loads_match_full_bodies(void) {
 #ifdef SR_LITE_COMPACT_MEMORY
 static void test_compact_windows(void) {
     static const struct { uint32_t begin, end; } windows[] = {
-        { 0x00010000u, 0x00014000u }, { 0x04000000u, 0x04800000u },
+#if SR_LITE_FLAT_IMAGE_BYTES == 0
+        { 0x00010000u, 0x00014000u },
+#endif
+        { 0x04000000u, 0x04800000u },
         { 0x08000000u, 0x0a000000u },
     };
     for (size_t i = 0; i < sizeof windows / sizeof windows[0]; i++) {
@@ -818,9 +824,22 @@ static void test_compact_windows(void) {
     }
     CHECK(sr_guest_fill(0x00010000u, 0x37u, 0x4000u), "fill complete scratchpad");
     CHECK(sr_r32(0xa0013ffcu) == 0x37373737u, "scratchpad alias reads last word");
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    CHECK(sr_guest_span_writable(0, 0x15000u) && !sr_guest_span_writable(0, 0x15001u),
+          "the entire zero-based flat image is writable with an exact end");
+    CHECK(sr_guest_span_writable(0x0000ffffu, 2u) &&
+          SR_HOST(0x0000ffffu) + 1 == SR_HOST(0x00010000u),
+          "the scratchpad uses the flat image backing across its first byte");
+    CHECK(g_mem[0x02214000u] == 0x37u && g_mem[0x02217fffu] == 0x37u &&
+          g_mem[0x02213fffu] == 0u && g_mem[0x02218000u] == 0u && g_mem[0] == 0u,
+          "scratchpad fill stays inside the configured flat image");
+    CHECK(!sr_inrange(0x15000u) && sr_guest_span_prefix(0x14fffu, 2u) == 1u,
+          "the host run ends at the first unbacked flat address");
+#else
     CHECK(g_mem[0x02200000u] == 0x37u && g_mem[0x02203fffu] == 0x37u &&
           g_mem[0x021fffffu] == 0u && g_mem[0] == 0u,
           "scratchpad fill stays within its physical backing");
+#endif
     g_oor_calls = 0;
     g_mem[0] = 0x6bu;
     CHECK(sr_r8(0x0a000000u) == 0u && g_oor_calls == 1,
@@ -855,7 +874,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     /* Keep a layout/extent regression from feeding an invalid pointer to a later test. */
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    CHECK(SR_GUEST_ARENA_SIZE == 0x02219000u, "flat backing follows the three standard windows");
+#else
     CHECK(SR_GUEST_ARENA_SIZE == 0x02204000u, "compact allocation must be 32 MiB + 2 MiB + 16 KiB");
+#endif
     if (g_fail) return 1;
     test_compact_windows();
 #else

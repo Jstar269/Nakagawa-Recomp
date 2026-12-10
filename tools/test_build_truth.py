@@ -907,7 +907,7 @@ class FlightRecorderLinkDependencyTests(unittest.TestCase):
         self.assertIn('#include "recomp.h"', mpeg)
         self.assertIn('#include "flight_recorder.h"', recomp)
         self.assertIn("override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED", makefile)
-        self.assertRegex(recorder, r"(?m)^int g_sr_watch_enabled;")
+        self.assertRegex(recorder, r"(?m)^int g_sr_watch_enabled_(storage);")
         self.assertRegex(recorder, r"(?m)^void sr_watch_store\s*\(")
 
         media_links = [

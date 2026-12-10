@@ -14,6 +14,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scratch_dir  # noqa: E402
 import title_runtime_config  # noqa: E402
+from test_iso_parity import build_custom_param_sfo, create_custom_sfo_iso  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -74,6 +75,42 @@ class TestNativeDriverHardening(unittest.TestCase):
         sfo.write_bytes(sfo.read_bytes()[:-1])
         launch([elf], 2, "LITE_METADATA_UNREADABLE")
         sfo.unlink()
+
+    def check_lite_disc_load(self, standalone, title, directory, image):
+        disc = directory / "fixture.iso"
+        env = dict(os.environ, PSP_ISO=str(disc))
+        env.pop("SR_BOOT_PATH", None)
+
+        def write_disc(disc_id, memsize):
+            sfo = build_custom_param_sfo([
+                ("DISC_ID", 0x0204, disc_id + b"\0"),
+                ("MEMSIZE", 0x0404, struct.pack("<I", memsize)),
+            ])
+            create_custom_sfo_iso(disc, sfo)
+
+        def launch(binary, status, diagnostic, program=image):
+            mode = "compact_launch" if status == 0 else "compact_refusal"
+            result = subprocess.run(
+                [str(binary), mode, "--image", str(program), "0", "10", "none", "none"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn(diagnostic, result.stderr)
+
+        write_disc(b"TEST01234", 0)
+        launch(standalone, 2, "LITE_ENTRY_INVALID")
+        launch(title, 0, "BOOT_EVENT phase=image_loaded entry=0x00000010")
+        wrong_size = directory / "wrong-size.bin"
+        wrong_size.write_bytes(image.read_bytes()[:-1])
+        launch(title, 2, "LITE_TITLE_IMAGE_SIZE_MISMATCH", wrong_size)
+        write_disc(b"TEST00001", 0)
+        launch(title, 2, "LITE_METADATA_UNREADABLE")
+        create_custom_sfo_iso(disc, build_custom_param_sfo([
+            ("MEMSIZE", 0x0404, struct.pack("<I", 0)),
+        ]))
+        launch(title, 2, "LITE_METADATA_UNREADABLE")
+        write_disc(b"TEST01234", 1)
+        launch(title, 2, "LITE_64M_RAM_REQUIRED")
 
     def test_native_driver_malformed_inputs(self):
         assert CC is not None
@@ -180,6 +217,9 @@ static void dummy_recomp_fn(CpuState *s) {{
     synthetic_module_start(s->r[4], s->r[5]);
 }}
 RecompFn sr_lookup(uint32_t addr) {{
+#ifdef SR_LITE_TITLE_DISC_ID
+    if (addr == 0x10u) return dummy_recomp_fn;
+#endif
     if (addr == 0x08000010u || addr == (0x08000010u & 0x01ffffffu)) return dummy_recomp_fn;
     return NULL;
 }}
@@ -314,6 +354,8 @@ int sr_hle_sas_set_band_limited(int on) {{ (void)on; return 0; }}
 int sr_hle_sas_set_wide_mix(int on) {{ (void)on; return 0; }}
 /* No GE in this harness: finer patches (#2053) stay at the PSP's division. */
 int ge_patch_tess_init(int factor) {{ (void)factor; return 1; }}
+/* No software renderer here, so no twin allocation for driver.c's refusal report to hear about (#2150). */
+void ge_set_twin_refusal_report(void (*report)(void)) {{ (void)report; }}
 
 static void check_all_or_nothing_on_exit(void) {{
     if (g_check_all_or_nothing) {{
@@ -838,13 +880,13 @@ int main(int argc, char **argv) {{
                 ),
             )
 
-            def build_harness(binary, flags):
+            def build_harness(binary, flags, *extra_sources):
                 compiled = subprocess.run(
                     [CC, *flags, "-std=c11", "-O2", f"-I{RT_DIR}", f"-I{ROOT / 'src' / 'core'}",
                      f"-I{tmpdir}", "-Wall", "-Wextra", "-Werror",
                      str(src), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
                      str(RT_DIR / "title_config.c"), str(RT_DIR / "perf.c"),
-                     str(RT_DIR / "ace.c"), str(RT_DIR / "videorec.c"), "-o", str(binary)],
+                     str(RT_DIR / "ace.c"), str(RT_DIR / "videorec.c"), *extra_sources, "-o", str(binary)],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
@@ -853,6 +895,17 @@ int main(int argc, char **argv) {{
             lite = tmpdir / "lite.exe"
             build_harness(lite, ["-DSR_LITE_COMPACT_MEMORY"])
             self.check_compact_loads(lite, tmpdir, sample_img)
+            lite_title = tmpdir / "lite-title.exe"
+            layout = tmpdir / "title-layout.h"
+            layout.write_text(
+                '#define SR_LITE_TITLE_DISC_ID "TEST01234"\n'
+                "#define SR_LITE_TITLE_IMAGE_BYTES 256\n"
+                "#define SR_LITE_FLAT_IMAGE_BYTES 4096\n",
+                encoding="ascii",
+            )
+            build_harness(lite_title, ["-DSR_LITE_COMPACT_MEMORY", "-include", str(layout)],
+                          str(RT_DIR / "iso_public.c"))
+            self.check_lite_disc_load(lite, lite_title, tmpdir, sample_img)
 
             # 1. Valid seed trace
             seed_valid = subprocess.run([str(exe), "seed_valid", str(valid_trace)], capture_output=True, text=True)

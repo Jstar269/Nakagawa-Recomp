@@ -878,9 +878,17 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     bool selected = false;
     if (game->is_experimental) {
         char profile_hash[65];
-        selected = nk_title_manifest_read_experimental_profile(
-            root, game->disc_id, game->title_id, game->selected_executable,
-            &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        /* This answers only whether a declared data root is present. Full
+         * source/artifact validation stays in prepare and the pre-spawn gate;
+         * a library display must not hash every game to ask about its folder. */
+        selected = nk_title_manifest_read_package_title_for_display(
+            root, game->disc_id, game->enhancement_package_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, &snapshot, identity_error, sizeof(identity_error));
+        if (!selected) {
+            selected = nk_title_manifest_read_experimental_profile(
+                root, game->disc_id, game->title_id, game->selected_executable,
+                &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        }
     } else {
         selected = launch_select_entry(game, &snapshot, identity_error,
                                        sizeof(identity_error));
@@ -1663,10 +1671,15 @@ NkResult nk_launch_prepare_session_with_declarations(
     NkTitleEntrySnapshot title_snapshot = {0};
     if (game->is_experimental) {
         char profile_hash[65];
-        if (!nk_title_manifest_read_experimental_profile(
+        bool selected = package_info.launch_manifest_path[0]
+            ? nk_title_manifest_read_package_title(
+                &package_info, game->disc_id, game->title_id, &title_snapshot,
+                identity_error, sizeof(identity_error))
+            : nk_title_manifest_read_experimental_profile(
                 root, game->disc_id, game->title_id, game->selected_executable,
                 &title_snapshot, profile_hash, identity_error,
-                sizeof(identity_error))) {
+                sizeof(identity_error));
+        if (!selected) {
             nk_title_catalog_snapshot_release(&title_snapshot);
             snprintf(session->last_error, sizeof(session->last_error), "%s",
                      identity_error[0] ? identity_error : "Experimental profile is invalid.");
@@ -2731,7 +2744,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     if (session->iso_path[0]) {
         NkPbpHomebrewView view = nk_pbp_homebrew_find_view(session->iso_path, homebrew_folder,
                                                            sizeof(homebrew_folder));
-        char problem[512] = "";
+        /* Room for the seed's longest sentence: a path of up to 400 characters, then the
+         * reason. The reason is the part the player needs, so it is never cut. */
+        char problem[1024] = "";
         if (view == NK_PBP_HB_VIEW_MISSING) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program in %.300s has no copy of its Memory Stick folder "
@@ -2760,7 +2775,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                                            session->memstick_root, problem, sizeof(problem))) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program's folder could not be put on its Memory Stick: "
-                     "%.400s", problem);
+                     "%s", problem);
             return NK_ERROR_IO;
         }
     }
