@@ -2098,6 +2098,7 @@ class AndroidPackageExportTests(unittest.TestCase):
         for other in (export / "packages" / "ULUS99997",
                       self.user / "data" / "android" / "ULUS99998" / "packages" / "ULUS99998",
                       self.user / "exports" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "exports" / "ios" / "ULUS99998" / "packages" / "ULUS99998",
                       self.user / "packages" / "ULUS99998",
                       export / "packages"):
             with self.subTest(path=other.relative_to(self.user).as_posix()):
