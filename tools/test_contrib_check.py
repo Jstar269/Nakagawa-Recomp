@@ -17,9 +17,10 @@ from collections.abc import Iterator, Mapping
 import contextlib
 from contextlib import contextmanager, redirect_stdout
 import io
+import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import subprocess
@@ -1173,6 +1174,201 @@ class TestClassLevelRouting(unittest.TestCase):
         self.assertNotIn("only some classes", whole.detail)
 
 
+class TestDocumentClassRouting(unittest.TestCase):
+    """#3928: a module selected only for naming a changed prose document runs the classes whose
+    code names it and every class its review does not let a document change drop; anything less
+    certain runs it whole.  Each row is a changed-path set and the exact selection."""
+
+    BODY = """
+        import subprocess
+
+        class ReadsReadme(unittest.TestCase):
+            def test_it(self):
+                (ROOT / "README.md").read_text()
+
+        class ReadsSetup(unittest.TestCase):
+            PAGE = "docs/SETUP.md"
+
+        class Builds(unittest.TestCase):
+            def test_it(self):
+                # Mentions AGENTS.md and README.md in a comment only.
+                subprocess.run(["make", "player"])
+
+        class Light(unittest.TestCase):
+            pass
+
+        class UsesBuilds(unittest.TestCase):
+            def test_it(self):
+                Builds("test_it")
+    """
+
+    REVIEW = contrib_check.NarrowableModule(
+        keep={"Light": "always", "UsesBuilds": "always", "ReadsReadme": "x", "ReadsSetup": "x", "Builds": "x"},
+        drop={},
+        document_drop={
+            "ReadsReadme": ((), "reads README.md by name"),
+            "ReadsSetup": ((), "names docs/SETUP.md"),
+            "Builds": (("process",), "its build reads no prose document"),
+        },
+    )
+
+    def route(self, changed: list[str], *, body: str | None = None,
+              review: contrib_check.NarrowableModule | None = REVIEW, source_set_changed: bool = False,
+              env: dict[str, str] | None = None) -> dict[str, tuple[str, ...] | None]:
+        reviews = {} if review is None else {"tools.test_docs": review}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "src" / "rt" / "alpha.c").write_text("int x;\n", encoding="utf-8")
+            (root / "tools").mkdir()
+            (root / "tools" / "test_docs.py").write_text(
+                TestClassLevelRouting.PREAMBLE + dedent(self.BODY if body is None else body), encoding="utf-8")
+            clean = {key: value for key, value in os.environ.items() if key != contrib_check.WHOLE_MODULES_ENV}
+            with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                    mock.patch.object(contrib_check, "ROOT", root), \
+                    mock.patch.object(contrib_check, "NARROWABLE_MODULES", reviews), \
+                    mock.patch.object(contrib_check, "TREE_READER_TESTS", {}):
+                selection: dict[str, tuple[str, ...] | None] = contrib_check.python_test_selection(
+                    changed, source_set_changed=source_set_changed)
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules(changed),
+                                 "class-level routing must select exactly the modules module routing selects")
+                return selection
+
+    def test_the_routing_table(self) -> None:
+        light = ("Light", "UsesBuilds")
+        table: list[tuple[list[str], tuple[str, ...] | None]] = [
+            # A prose page a class names: that class and every class the review keeps.
+            (["README.md"], ("Light", "ReadsReadme", "UsesBuilds")),
+            (["docs/SETUP.md"], ("Light", "ReadsSetup", "UsesBuilds")),
+            (["README.md", "docs/SETUP.md"], ("Light", "ReadsReadme", "ReadsSetup", "UsesBuilds")),
+            # Named only in a comment: no class reads it by name, so only the kept classes run.
+            (["AGENTS.md"], light),
+            # The same file name outside the prose set (an asset's README, a deeper docs folder).
+            (["assets/README.md"], None),
+            (["docs/cleanroom/README.md"], None),
+            (["README.md", "assets/README.md"], None),
+            # Anything a dropped class could read beside the page: the Makefile, mk/, a tool or
+            # helper, the test module itself, the router, a fixture.
+            (["README.md", "Makefile"], None),
+            (["README.md", "mk/pipeline.mk"], None),
+            (["README.md", "tools/scratch_dir.py"], None),
+            (["README.md", "tools/test_docs.py"], None),
+            (["README.md", "tools/contrib_check.py"], None),
+            (["README.md", "tests/fixtures/x/README.md"], None),
+        ]
+        for changed, expected in table:
+            with self.subTest(changed=changed):
+                self.assertEqual(self.route(changed).get("tools.test_docs", "absent"), expected)
+
+    def test_uncertain_document_routes_run_whole(self) -> None:
+        cases = {
+            "not on the list": dict(review=None),
+            "a review with no document_drop": dict(
+                review=contrib_check.NarrowableModule(keep={"Light": "x"}, drop={"Builds": (("process",), "x")})),
+            "the whole-module switch": dict(env={contrib_check.WHOLE_MODULES_ENV: "1"}),
+            "a source added or removed": dict(source_set_changed=True),
+            "a module-scope literal names it": dict(body=dedent(self.BODY) + '\nPAGE = "README.md"\n'),
+            "load_tests": dict(body=dedent(self.BODY) + "\ndef load_tests(loader, tests, pattern):\n    return tests\n"),
+        }
+        for label, options in cases.items():
+            with self.subTest(label):
+                self.assertIsNone(self.route(["README.md"], **options)["tools.test_docs"])
+
+    def test_a_dropped_class_whose_reads_changed_runs(self) -> None:
+        review = contrib_check.NarrowableModule(
+            keep={}, drop={},
+            document_drop={**self.REVIEW.document_drop, "Builds": ((), "reviewed before it started make")})
+        self.assertEqual(self.route(["AGENTS.md"], review=review)["tools.test_docs"],
+                         ("Builds", "Light", "UsesBuilds"))
+
+    def test_a_class_that_names_a_dropped_reader_runs_with_it(self) -> None:
+        body = self.BODY + """
+        class ChecksReadme(ReadsReadme):
+            pass
+        """
+        review = contrib_check.NarrowableModule(
+            keep={}, drop={}, document_drop={**self.REVIEW.document_drop, "ChecksReadme": ((), "x")})
+        self.assertEqual(self.route(["README.md"], body=body, review=review)["tools.test_docs"],
+                         ("ChecksReadme", "Light", "ReadsReadme", "UsesBuilds"))
+
+    def test_a_source_and_a_document_change_run_the_classes_either_needs(self) -> None:
+        body = self.BODY + """
+        class ReadsAlpha(unittest.TestCase):
+            SOURCE = "src/rt/alpha.c"
+        """
+        review = contrib_check.NarrowableModule(
+            keep={"Light": "x", "UsesBuilds": "x", "Builds": "x", "ReadsReadme": "x", "ReadsSetup": "x"},
+            drop={"ReadsAlpha": ((), "names its file"), "ReadsReadme": ((), "x"), "ReadsSetup": ((), "x")},
+            document_drop={**self.REVIEW.document_drop, "ReadsAlpha": ((), "x")})
+        self.assertEqual(self.route(["src/rt/alpha.c"], body=body, review=review)["tools.test_docs"],
+                         ("Builds", "Light", "ReadsAlpha", "UsesBuilds"))
+        self.assertEqual(self.route(["README.md"], body=body, review=review)["tools.test_docs"],
+                         ("Light", "ReadsReadme", "UsesBuilds"))
+        self.assertEqual(self.route(["src/rt/alpha.c", "README.md"], body=body, review=review)["tools.test_docs"],
+                         ("Builds", "Light", "ReadsAlpha", "ReadsReadme", "UsesBuilds"))
+
+    def test_a_source_change_beside_a_build_input_runs_whole(self) -> None:
+        """The #3930 source narrowing had the same gap: a dropped class that starts make was left
+        out of a change to the Makefile or to a helper it imports when a source changed too."""
+        for extra in ("Makefile", "mk/pipeline.mk", "tools/makefile_text.py", "tools/title_codegen_plan.py"):
+            with self.subTest(extra=extra):
+                selection = contrib_check.python_test_selection(["src/rt/ge.c", extra])
+                self.assertIsNone(selection["tools.test_build_truth"])
+        self.assertIsNotNone(contrib_check.python_test_selection(["src/rt/ge.c"])["tools.test_build_truth"])
+
+    def test_prose_documents(self) -> None:
+        for path in ("AGENTS.md", "CONTRIBUTING.md", "README.md", "docs/SETUP.md", "docs/README.md"):
+            with self.subTest(path=path):
+                self.assertTrue(contrib_check.is_prose_document(path))
+        for path in ("docs/cleanroom/PGF_CONVERTER_SPEC.md", "docs/decisions/README.md", "assets/README.md",
+                     "NOTICE.md", "CREDITS.md", "third_party/stb/PROVENANCE.md", "docs/images/a.png",
+                     "docs/x.txt", "src/rt/README.md", "Makefile"):
+            with self.subTest(path=path):
+                self.assertFalse(contrib_check.is_prose_document(path))
+
+    def test_real_document_changes(self) -> None:
+        """In the repository: a prose page leaves the package-route build out, keeps every class
+        that names the page, and never narrows for a page outside the prose set."""
+        route = "tools.test_player_package_route"
+        path = ROOT / "tools" / "test_player_package_route.py"
+        text = path.read_text(encoding="utf-8")
+        for changed in ("docs/SMOKE_TEST.md", "README.md", "docs/PREVIEW_RELEASE.md", "AGENTS.md"):
+            with self.subTest(changed=changed):
+                selection = contrib_check.python_test_selection([changed])
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules([changed]))
+                classes = selection[route]
+                self.assertIsNotNone(classes)
+                self.assertNotIn("TestPlayerPackageRoute", classes)
+                scopes = contrib_check._module_document_scopes(path, text, frozenset({PurePosixPath(changed).name}))
+                readers = {scope for scope, found in scopes.items() if found}
+                self.assertNotIn(contrib_check.MODULE_SCOPE, readers)
+                self.assertLessEqual(readers, set(classes), f"a class that names {changed} was dropped")
+                for module, narrowed in selection.items():
+                    if narrowed is not None:
+                        self.assertIn(module, contrib_check.NARROWABLE_MODULES)
+        self.assertIn("TestReleaseDocumentation", contrib_check.python_test_selection(["README.md"])[route])
+        for changed in ("assets/README.md", "third_party/stb/PROVENANCE.md", "src/player/ui/scr_library.c",
+                        "tools/test_player_package_route.py"):
+            with self.subTest(changed=changed):
+                self.assertIsNone(contrib_check.python_test_selection([changed])[route])
+        agents = contrib_check.python_test_selection(["AGENTS.md"])["tools.test_build_truth"]
+        self.assertIsNotNone(agents)
+        self.assertNotIn("BuildArtifactLifecycleTests", agents)
+        self.assertIn("MachinePortabilityTests", agents, "a class that reads every tracked file always runs")
+
+
+def _json_strings(value: object) -> Iterator[str]:
+    """Every string anywhere in a parsed JSON document."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_strings(item)
+
+
 class TestNarrowableModuleReviews(unittest.TestCase):
     """#3930: the review behind each module on the narrowing list stays true.
 
@@ -1193,16 +1389,39 @@ class TestNarrowableModuleReviews(unittest.TestCase):
                                  f"{module}: review each new class (NARROWABLE_MODULES) and drop removed ones")
                 for name, why in (*review.keep.items(), *((n, w) for n, (_r, w) in review.drop.items())):
                     self.assertTrue(why.strip(), f"{module}.{name} has no recorded reason")
+                for name, (_reads, why) in (review.document_drop or {}).items():
+                    self.assertIn(name, classes, f"{module}: document_drop names a class the module lacks")
+                    self.assertTrue(why.strip(), f"{module}.{name} has no recorded reason for documents")
 
     def test_a_dropped_class_reads_only_what_its_review_recorded(self) -> None:
         for module, review in contrib_check.NARROWABLE_MODULES.items():
             path = ROOT / (module.replace(".", "/") + ".py")
             reads = contrib_check._module_run_time_reads(path, path.read_text(encoding="utf-8"))
-            for name, (recorded, _why) in review.drop.items():
+            for name, (recorded, _why) in (*review.drop.items(), *(review.document_drop or {}).items()):
                 with self.subTest(module=module, cls=name):
                     self.assertEqual(reads.get(name), frozenset(recorded),
                                      f"{module}.{name}: its run-time reads changed; review it again "
                                      "or move it to keep")
+
+    def test_no_build_or_package_input_is_a_prose_document(self) -> None:
+        """The ``document_drop`` reviews rest on this: no Makefile line other than an error, warning
+        or info message names a prose document, and neither does a package notice or a third-party
+        file the component inventory lists (``tools/package_notices.py`` stages those)."""
+        named: list[str] = []
+        for makefile in (ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))):
+            for line in makefile.read_text(encoding="utf-8").splitlines():
+                if line.lstrip().startswith("#") or re.search(r"\$\((?:error|warning|info) ", line):
+                    continue
+                named += [token for token in re.findall(r"[\w./-]+\.md\b", line)
+                          if contrib_check.is_prose_document(token)]
+        self.assertEqual(named, [], "a make input is a prose document; review document_drop again")
+        import package_notices
+        inventory = json.loads((ROOT / package_notices.COMPONENTS_IDENTITY).read_text(encoding="utf-8"))
+        files = [value for value in _json_strings(inventory) if value.endswith(".md")]
+        self.assertTrue(files or inventory, "the component inventory could not be read")
+        for path in (*package_notices.PROJECT_NOTICE_FILES, *files):
+            with self.subTest(path=path):
+                self.assertFalse(contrib_check.is_prose_document(path), f"{path} is staged into packages")
 
     def test_the_make_parse_reads_only_the_recorded_sources(self) -> None:
         """Every ``src/`` or ``tests/native/`` file a parse-time ``$(shell ...)`` or ``$(file <...)``
