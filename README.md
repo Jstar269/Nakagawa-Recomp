@@ -12,11 +12,19 @@
 
 Nakagawa translates a game's code into C ahead of time and compiles it into a native Windows program. Like an
 emulator, its runtime re-creates the PSP's system software, graphics and sound, and a small interpreter runs valid
-code that wasn't translated, inside code the analyzer found. Opt-in extras include Widescreen, which shows more of a game's 3D scene on an ultrawide
-screen, and 60 FPS game logic (Ace) for Hot Shots Tennis, with an Experimental Ace package for LittleBigPlanet.
+code that wasn't translated, inside code the analyzer found. Opt-in extras include Widescreen, which shows more of a
+game's 3D scene on an ultrawide screen.
 
-Experimental pre-release: one retail game is playable so far, besides two demos the project wrote.
-[See what works](docs/COMPATIBILITY.md).
+**Ace mode for *Hot Shots Tennis: Get a Grip*.** This opt-in mode runs the game's own logic up to 60 times a second
+instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
+frames. It isn't a steady 60 yet: in a measured match, on a PC busy with other work, it ran at about 57 updates a
+second with short dips ([what was measured, and the known limits](docs/ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
+LittleBigPlanet has an Experimental Ace package.
+
+Experimental pre-release. Windows 11 (64-bit) is the one released platform; Linux builds from source as a development
+setup. One retail game is playable so far, Hot Shots Tennis, tested on its North American edition (UCUS-98701),
+besides two demos the project wrote. You need your own copy of a game.
+[See what works, and the known limits](docs/COMPATIBILITY.md).
 
 **[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Compatibility](docs/COMPATIBILITY.md) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
@@ -25,7 +33,9 @@ Experimental pre-release: one retail game is playable so far, besides two demos 
 [![Platform: Windows 11 x64](https://img.shields.io/badge/platform-Windows%2011%20x64-2F6FD0.svg)](docs/SETUP.md)
 
 **[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53, YouTube): the launcher, Enhanced and Ace modes, and
-games still in development.
+games still in development. It was recorded frame by frame with the player's own recorder
+([how](docs/DEBUGGING.md#recording-a-video-of-a-run)), so it shows how the games look, not how fast they run on a
+given PC.
 
 <sub>The games shown belong to their publishers. This repository contains no game data: you need your own copy of a game, and nothing here downloads one.</sub>
 
