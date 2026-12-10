@@ -6955,7 +6955,7 @@ static void path_padded_to(const char *base, size_t length, char *out, size_t ca
     out[length] = '\0';
 }
 
-/* #3859: the fixture gate below asks nk_platform_path_exceeds_limit whether the deepest
+/* #3859: the fixture gate in main() asks nk_platform_path_exceeds_limit whether the deepest
    scratch path it predicts can be made. Pin that answer to the host itself: the longest
    folder path the predicate accepts is one the host really makes, and the first one it
    refuses is one the host really refuses. A predicate with an off-by-one boundary, or one
@@ -6973,13 +6973,9 @@ static void test_fixture_path_limit_is_real(const char *base) {
     size_t low = strlen(base) + 2u, high = reach;
     assert(high > low);
     path_padded_to(base, low, path, sizeof(path));
-    if (nk_platform_path_exceeds_limit(path, true)) {
-        /* The scratch root is already at the limit: the gate below names the SKIP for the
-           whole suite, so there is nothing to measure here. */
-        printf("[LAUNCH_TEST] SKIP the path-limit boundary: the scratch root %s is already at "
-               "this host's limit (#3859)\n", base);
-        return;
-    }
+    /* The gate in main() has already stopped the run, before this base was made, if the host
+       refuses a path this deep under it, so a base that is almost at the limit is not here. */
+    assert(!nk_platform_path_exceeds_limit(path, true));
     path_padded_to(base, high, path, sizeof(path));
     if (!nk_platform_path_exceeds_limit(path, true)) {
         /* The host's limit is past the longest path this check may make. Make that one, so a
@@ -7042,8 +7038,6 @@ int main(int argc, char **argv) {
     char sep = nk_platform_path_separator();
     char base[600];
     snprintf(base, sizeof(base), "%s%claunch_resolution_tests", cache_dir, sep);
-    assert(nk_platform_mkdir_p(base));
-    test_fixture_path_limit_is_real(base);
     /* Fixture path gate (#3859): the legs below build scratch trees under `base` and drive the
        production move and Bring In code under saves folders there. A Bring In leg that has a
        named SKIP of its own (memstick_bring_in_skip_leg, #3854) is not counted here: it
@@ -7055,7 +7049,9 @@ int main(int argc, char **argv) {
        under base) and the planner's fixture file (54 under its root) are shorter, and every
        folder here is shorter than the file in it, so the file is what a host's limit reaches
        first. If the host refuses it, do not assert on a scratch folder: name the SKIP and stop
-       before any fixture. Counting a leg that skips itself would skip a suite this host runs. */
+       before any fixture, base itself included: a base the host cannot make is the same
+       refusal, named before it is asserted on. Counting a leg that skips itself would skip a
+       suite this host runs. */
     {
         static const char k_deepest_suffix[] =
             "/memstick-leave-out/.nakagawa-migration/bring-in/test09999/"
@@ -7079,6 +7075,8 @@ int main(int argc, char **argv) {
             return 77;
         }
     }
+    assert(nk_platform_mkdir_p(base));
+    test_fixture_path_limit_is_real(base);
     test_homebrew_folder_named_as_picked(base);
     test_project_font_root(base, sep);
     test_memstick_layout(base, sep);
