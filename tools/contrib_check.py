@@ -1133,6 +1133,9 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
             "TestPackageBuilderPythonProbe": "compiles the package builder's Python probe (not reviewed; "
                                              "seconds)",
+            "TestObjectCacheSeed": "keys a real gcc preprocess and checks the object-cache seed and the "
+                                   "player build's job share (not reviewed; seconds)",
+            "Refusal": "not a test case: the result holder of the module's assert_refuses helper",
         },
         drop={},
         document_drop={
