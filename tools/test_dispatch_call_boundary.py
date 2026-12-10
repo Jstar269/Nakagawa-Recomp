@@ -1774,7 +1774,8 @@ class _SharedObjects:
         self._folder: scratch_dir.TemporaryDirectory | None = None
         #: key -> (object, its record, or None when its compile left none that can be trusted)
         self._objects: dict[tuple[object, ...], tuple[Path, _ObjectRecord | None]] = {}
-        self._builds: dict[tuple[object, ...], tuple[Path, str, str]] = {}
+        #: key -> the finished build and its record (``_BuildRecord``)
+        self._builds: dict[tuple[object, ...], _BuildRecord] = {}
         self._sets = 0
         self._config: tuple[tuple[str, ...], subprocess.CompletedProcess[str], bytes] | None = None
         self._lock = threading.Lock()
@@ -1790,29 +1791,46 @@ class _SharedObjects:
     def built(self, key: tuple[object, ...], work: Path) -> tuple[Path, str] | None:
         """A finished depth-probe build kept under *key*, copied into *work*, or None.
 
-        The copy is every file the build left in its folder (the fixture, the generated code,
-        the harness, the header and the executable), so the caller finds what its own build
-        would have left there."""
+        It is served only when ``_record_trusted`` vouches for it: the same key, the live compiler, its
+        files unchanged, its include search state unchanged and every object it linked still trusted.
+        The copy is every file the build left in its folder (the fixture, the generated code, the
+        harness, the header and the executable), so the caller finds what its own build would have
+        left there."""
         with self._lock:
             kept = self._builds.get(key)
-        if kept is None:
+        if kept is None or not _record_trusted(kept, _build_command(key)):
             return None
-        folder, exe_name, output = kept
-        for item in folder.iterdir():
+        for item in kept.folder.iterdir():
             shutil.copy2(item, work / item.name)
-        return work / exe_name, output
+        return work / kept.exe_name, kept.output
 
-    def keep_build(self, key: tuple[object, ...], work: Path, exe: Path, output: str) -> None:
-        """Keep the finished build in *work* under *key* (see ``_depth_probe_build_key``)."""
+    def keep_build(self, key: tuple[object, ...], work: Path, exe: Path, output: str,
+                   flags: list[str], linked: list[Path]) -> None:
+        """Keep the finished build in *work* under *key* (see ``_depth_probe_build_key``), with the objects
+        (*linked*) and compile flags it was made from. A build that linked an object with no trusted record
+        is not kept."""
         with self._lock:
-            if key in self._builds:
+            parts = []
+            for path in linked:
+                part = next((rec for obj, rec in self._objects.values() if obj == path), None)
+                if part is None:
+                    return
+                parts.append(part)
+            if key in self._builds and _record_trusted(self._builds[key], _build_command(key)):
                 return
             folder = self._new_folder()
         for item in work.iterdir():
             if item.is_file():
                 shutil.copy2(item, folder / item.name)
+        shared = tuple("<work>" if flag == str(work) else flag for flag in flags)
+        finished = _BuildRecord(
+            folder=folder, exe_name=exe.name, output=output, command=tuple(_build_command(key)),
+            compiler=_compiler_identity(), flags=shared, search=_search_state(shared),
+            files=tuple((item.name, _digest(item.read_bytes())) for item in sorted(folder.iterdir())),
+            parts=tuple(parts),
+        )
         with self._lock:
-            self._builds[key] = (folder, exe.name, output)
+            self._builds[key] = finished
 
     def _new_folder(self) -> Path:
         if self._folder is None:
@@ -1974,9 +1992,6 @@ def _object_command(shared_flags: list[str], depfile: Path, compiled: Path, obj:
 #: Their values are part of the identity, so a build under another value never reuses an object.
 _DRIVER_ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
                        "GCC_EXEC_PREFIX", "COMPILER_PATH", "SDKROOT", "CCC_OVERRIDE_OPTIONS")
-#: A driver file this small is a wrapper script: its bytes are read each time, because a same-size edit
-#: kept at the same modification time is visible nowhere else. A real driver is keyed on its size and time.
-_WRAPPER_BYTES = 64 * 1024
 #: (command, resolved driver, size, mtime_ns) -> (``--version`` text digest, the driver's own cc1 path):
 #: asked of the compiler again only when the file the command resolves to changes.
 _DRIVER_FACTS: dict[tuple[str, str, int, int], tuple[str, str]] = {}
@@ -1988,7 +2003,8 @@ def _compiler_identity() -> str:
     The command is resolved to the file it runs now (``shutil.which`` then ``realpath``, so a symlink
     follows to its target). Its size and modification time key what ``--version`` and ``-print-prog-name=cc1``
     said, which are asked again only when that key changes; the identity also holds the size, time and (for a
-    wrapper script, see ``_WRAPPER_BYTES``) the bytes of the driver, the size and time of the ``cc1`` it names,
+    wrapper script or a driver, however large) the content digest of the driver file read now, the size and time
+    of the ``cc1`` it names,
     and the values of ``_DRIVER_ENVIRONMENT``. Out of scope: what a wrapper dispatches to by its own
     environment or by a file it reads (``--version`` is asked when the wrapper itself changes, not when
     that changes), and a compiler installation changed in place under unchanged driver and ``cc1`` files."""
@@ -2004,13 +2020,57 @@ def _compiler_identity() -> str:
         prog = subprocess.run([cc, "-print-prog-name=cc1"], capture_output=True, text=True).stdout.strip()
         _DRIVER_FACTS[key] = (_digest((version.stdout + version.stderr).encode("utf-8")), prog)
     version_digest, prog = _DRIVER_FACTS[key]
-    own = _digest(Path(driver).read_bytes()) if stat.st_size <= _WRAPPER_BYTES else ""
+    own = _digest(Path(driver).read_bytes())   # never keyed on size and time alone: an edit may keep both
     cc1 = ""
     if prog and Path(prog).is_file():
         cc1_stat = Path(prog).stat()
         cc1 = f"{os.path.realpath(prog)}:{cc1_stat.st_size}:{cc1_stat.st_mtime_ns}"
     environment = ";".join(f"{name}={os.environ.get(name, '')}" for name in _DRIVER_ENVIRONMENT)
     return "|".join((driver, str(stat.st_size), str(stat.st_mtime_ns), own, version_digest, cc1, environment))
+
+
+_INCLUDE_FLAGS = ("-I", "-isystem", "-iquote", "-idirafter")
+_INCLUDE_ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH")
+
+
+def _include_directories(flags: list[str] | tuple[str, ...]) -> list[str]:
+    """The directories a compile with *flags* searches for headers, in command-line order, then the
+    environment's (``<work>``, a build's own scratch folder, is not one: its files are the build's)."""
+    found: list[str] = []
+    words = iter(flags)
+    for word in words:
+        if word in _INCLUDE_FLAGS:
+            word = next(words, "")
+            if word:
+                found.append(word)
+        elif word.startswith("-I") and len(word) > 2:
+            found.append(word[2:])
+        elif word.startswith("-isystem") and len(word) > 8:
+            found.append(word[8:])
+    for name in _INCLUDE_ENVIRONMENT:
+        found.extend(entry for entry in os.environ.get(name, "").split(os.pathsep) if entry)
+    return [entry for entry in found if entry != "<work>"]
+
+
+def _search_state(flags: list[str] | tuple[str, ...], listed: tuple[str, ...] = ()) -> str:
+    """What decides which file each ``#include`` resolves to, beyond the files a compile read: every file
+    name beneath each include directory (a header added to an earlier directory shadows the one found in
+    a later one) and the names beside each file the compile listed (a quoted include looks beside the
+    including file first). Digested, so a record holds one string."""
+    parts: list[str] = []
+    for directory in _include_directories(flags):
+        names = sorted(
+            os.path.relpath(os.path.join(base, name), directory)
+            for base, _folders, files in os.walk(directory) for name in files
+        )
+        parts.append(f"{directory}|{'/'.join(names)}")
+    for parent in sorted({os.path.dirname(os.path.abspath(name)) for name in listed}):
+        try:
+            names = sorted(entry.name for entry in os.scandir(parent) if entry.is_file())
+        except OSError:
+            names = ["unreadable"]
+        parts.append(f"{parent}|{'/'.join(names)}")
+    return _digest("\n".join(parts).encode("utf-8"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2024,6 +2084,7 @@ class _ObjectRecord:
     compiler: str                           # that compile's compiler (``_compiler_identity``)
     obj_digest: str                         # the object's own bytes
     files: tuple[tuple[str, str], ...]      # every file the compile listed, with its digest then
+    search: str                             # ``_search_state`` of its flags and listed files then
 
 
 def _dependency_rule(depfile: Path, check_exist: bool = True) -> tuple[str, tuple[str, ...]] | None:
@@ -2074,19 +2135,55 @@ def _record_object(obj: Path, unit: Path, command: list[str], depfile: Path) -> 
         obj=obj, unit=unit, depfile=depfile, command=tuple(command), compiler=_compiler_identity(),
         obj_digest=_digest(obj.read_bytes()),
         files=tuple((name, _digest(Path(name).read_bytes())) for name in prerequisites),
+        search=_search_state(command, prerequisites),
     )
 
 
-def _record_trusted(record: _ObjectRecord, command: list[str]) -> bool:
-    """Whether the object the record describes is still the one that compile made from what is on disk
-    now: the same command line and compiler, the object's bytes unchanged, and every listed file there
-    with the digest it had. Anything else compiles again."""
-    if record.command != tuple(command) or record.compiler != _compiler_identity():
+@dataclasses.dataclass(frozen=True)
+class _BuildRecord:
+    """What a finished depth-probe build was made from, kept with it (#3932): every cache layer above the
+    objects goes through ``_record_trusted`` like an object does, and holds the objects it linked."""
+
+    folder: Path
+    exe_name: str
+    output: str
+    command: tuple[str, ...]                # what identifies the build: its key
+    compiler: str                           # the compiler that linked it
+    flags: tuple[str, ...]                  # its own compile flags, ``<work>`` for its scratch folder
+    search: str                             # ``_search_state`` of those flags then
+    files: tuple[tuple[str, str], ...]      # every file it left in its folder, with its digest then
+    parts: tuple[_ObjectRecord, ...]        # the shared objects it linked
+
+
+def _build_command(key: tuple[object, ...]) -> list[str]:
+    """What identifies a finished build to ``_record_trusted``: its key, digested."""
+    return ["depth-probe", _digest(repr(key).encode("utf-8"))]
+
+
+def _record_trusted(record: _ObjectRecord | _BuildRecord, command: list[str], compiler: str | None = None) -> bool:
+    """THE validation: whether what a record describes is still what the same step would make from what is
+    on disk now. Every cached artefact (a shared object, a finished build, and the objects inside it) is
+    served only through this function, and a layer above never answers before the layers it holds pass it.
+
+    The same command (or key) and the live compiler (``_compiler_identity``, derived now); the kept files
+    unchanged byte for byte; for an object, every file its compile listed present with the digest it had; the
+    include search state unchanged (a header that now shadows another); for a build, every object it linked
+    trusted by this same function. Anything else compiles again."""
+    compiler = _compiler_identity() if compiler is None else compiler
+    if record.command != tuple(command) or record.compiler != compiler:
         return False
+    if isinstance(record, _BuildRecord):
+        if _search_state(record.flags) != record.search:
+            return False
+        if not all((record.folder / name).is_file() and _digest((record.folder / name).read_bytes()) == digest
+                   for name, digest in record.files):
+            return False
+        return all(_record_trusted(part, list(part.command), compiler) for part in record.parts)
     if not record.obj.is_file() or _digest(record.obj.read_bytes()) != record.obj_digest:
         return False
-    return all(Path(name).is_file() and _digest(Path(name).read_bytes()) == digest
-               for name, digest in record.files)
+    if not all(Path(name).is_file() and _digest(Path(name).read_bytes()) == digest for name, digest in record.files):
+        return False
+    return _search_state(command, tuple(name for name, _digest_ in record.files)) == record.search
 
 
 def tearDownModule() -> None:  # noqa: N802 -- unittest's hook name
@@ -2098,12 +2195,14 @@ def _gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
 
 
-def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Path
-                      ) -> subprocess.CompletedProcess[str]:
+def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Path,
+                      linked_objects: list[Path] | None = None) -> subprocess.CompletedProcess[str]:
     """``CC flags inputs -lm -o exe``, as one call, with each unmutated runtime unit and harness
     in *inputs* replaced in place by its shared object. Everything else (the generated code, the
     fixture's words, a mutated copy, a harness that reads one) is compiled here exactly as before."""
     linked = [_SHARED_OBJECTS.object_for(path, flags, work) or path for path in inputs]
+    if linked_objects is not None:
+        linked_objects.extend(path for path, unit in zip(linked, inputs, strict=True) if path != unit)
     return _gcc([CC or "gcc", *flags, *(str(path) for path in linked), "-lm", "-o", str(exe)])
 
 
@@ -2227,14 +2326,16 @@ def _build_depth_probe(
     guest_interp = _mutated_copy(GUEST_INTERP, work, mutate.get("guest_interp.c"))
     sr_coro = _mutated_copy(SR_CORO, work, mutate.get("sr_coro.c"))
     exe = work / "depth_probe.exe"
+    flags = [
+        "-std=c11", "-O0", "-fno-strict-aliasing",
+        "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
+        *(("-DSR_STACK_CENSUS_ENABLED",) if "--stack-census" in codegen_args else ()),
+        *((f"-DPROBE_VECTOR=0x{vector:08x}u",) if vector is not None else ()),
+        "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
+    ]
+    linked: list[Path] = []
     compile_result = _compile_and_link(
-        [
-            "-std=c11", "-O0", "-fno-strict-aliasing",
-            "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
-            *(("-DSR_STACK_CENSUS_ENABLED",) if "--stack-census" in codegen_args else ()),
-            *((f"-DPROBE_VECTOR=0x{vector:08x}u",) if vector is not None else ()),
-            "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-        ],
+        flags,
         [
             harness, image, generated, work / "probe_0.c",
             *sorted(work.glob("nk_lib_*.c")),
@@ -2246,12 +2347,13 @@ def _build_depth_probe(
             ROOT / "src" / "rt" / "title_config.c",
             ROOT / "src" / "rt" / "vfpu_tables.c",
         ],
-        exe, work,
+        exe, work, linked,
     )
     if compile_result.returncode != 0:
         return None, compile_result.stderr + compile_result.stdout
     if build_key is not None:
-        _SHARED_OBJECTS.keep_build(build_key, work, exe, compile_result.stderr + compile_result.stdout)
+        _SHARED_OBJECTS.keep_build(build_key, work, exe, compile_result.stderr + compile_result.stdout,
+                                   flags, linked)
     return exe, compile_result.stderr + compile_result.stdout
 
 
@@ -4950,7 +5052,7 @@ class SharedRuntimeObjectTests(unittest.TestCase):
             with mock.patch(f"{__name__}.ROOT", root):
                 key = _depth_probe_build_key(words, (), {}, None, None)
                 assert key is not None
-                self.objects.keep_build(key, kept, kept / "depth_probe.exe", "output A")
+                self.objects.keep_build(key, kept, kept / "depth_probe.exe", "output A", [], [])
                 self.assertIsNotNone(self.objects.built(key, work), "the unchanged build is kept")
                 header.write_text("#define STARTUP_MARK 'B'\n", encoding="utf-8")
                 os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
@@ -5119,16 +5221,20 @@ class SharedRuntimeObjectTests(unittest.TestCase):
     )
 
     @staticmethod
-    def _write_driver(path: Path, real: str, *flags: str) -> None:
-        """A one-line driver at *path* that runs the compiler *real* with *flags* first."""
+    def _write_driver(path: Path, real: str, *flags: str, pad: int = 0) -> None:
+        """A one-line driver at *path* that runs the compiler *real* with *flags* first, then *pad* bytes
+        of comment lines it never reaches (a driver far larger than a wrapper script)."""
         line = " ".join(flags)
+        filler = "".join(f"{'rem' if os.name == 'nt' else '#'} {'x' * 90}\n" for _ in range(pad // 95))
         if os.name == "nt":
-            path.write_text(f'@"{real}" {line} %*\r\n', encoding="utf-8", newline="")
+            text = f'@"{real}" {line} %*\r\n' + ("@exit /b %ERRORLEVEL%\r\n" if pad else "")
+            path.write_text(text + filler.replace("\n", "\r\n"), encoding="utf-8", newline="")
         else:
-            path.write_text(f"#!/bin/sh\nexec '{real}' {line} \"$@\"\n", encoding="utf-8", newline="")
+            path.write_text(f"#!/bin/sh\nexec '{real}' {line} \"$@\"\n" + filler, encoding="utf-8", newline="")
             path.chmod(0o755)
 
-    def _switched_driver(self, second: tuple[str, ...], same_stamp: bool) -> tuple[list[str], list[int]]:
+    def _switched_driver(self, second: tuple[str, ...], same_stamp: bool, pad: int = 0
+                         ) -> tuple[list[str], list[int]]:
         """One process, one ``_SharedObjects``, one driver path: compile and run a harness whose result is a
         compiler's predefined macro, replace the driver's file by another compiler (or other flags), compile
         and run it again: (the programs' outputs, the compiles made after each step: first, second, third)."""
@@ -5148,7 +5254,7 @@ class SharedRuntimeObjectTests(unittest.TestCase):
             driver = root / ("cc.cmd" if os.name == "nt" else "cc")
             gcc = shutil.which("gcc")
             assert gcc is not None
-            self._write_driver(driver, gcc, "-DNK_CC_MARK=1")
+            self._write_driver(driver, gcc, "-DNK_CC_MARK=1", pad=pad)
             objects = _SharedObjects()
             self.addCleanup(objects.cleanup)
             flags = ["-O0", "-I", str(work)]
@@ -5162,7 +5268,7 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                 counts.append(len(compiles))
                 stat = driver.stat()
                 real = second[0] if second[0] != "gcc" else gcc
-                self._write_driver(driver, real, *second[1:])
+                self._write_driver(driver, real, *second[1:], pad=pad)
                 if same_stamp:
                     os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns))
                     self.assertEqual(driver.stat().st_size, stat.st_size, "the case needs a same-size driver")
@@ -5176,6 +5282,177 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                 objects.object_for(work / self._HARNESS, flags, work)
                 counts.append(len(compiles))
         return outputs, counts
+
+    def test_a_driver_larger_than_a_wrapper_script_is_still_validated_by_its_content(self) -> None:
+        """No size threshold: a 70 KB driver edited to other flags at the same size and time compiles again."""
+        outputs, counts = self._switched_driver(("gcc", "-DNK_CC_MARK=2"), same_stamp=True, pad=70_000)
+        self.assertGreater(len(self._SWITCH_HARNESS), 0)
+        self.assertEqual(outputs, ["1", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    def _finished_build(self, work: Path, key: tuple[object, ...], flags: list[str],
+                        main: str | None = None) -> str:
+        """What ``_build_depth_probe`` does with its finished build, on a small program: look the build up first,
+        else compile, link and keep it; then run it. The program's output."""
+        kept = self.objects.built(key, work)
+        if kept is None:
+            (work / "main.c").write_text(main or self._MARKER_MAIN, encoding="utf-8")
+            exe = work / "marker.exe"
+            linked: list[Path] = []
+            units = [work / "main.c"] if main else [work / self._HARNESS, work / "main.c"]
+            result = _compile_and_link(flags, units, exe, work, linked)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.objects.keep_build(key, work, exe, "", flags, linked)
+        else:
+            exe = kept[0]
+        return subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip()
+
+    def _finished_build_case(self, change: Callable[[Path, Path], None],
+                             setup: Callable[[Path, Path], None] | None = None,
+                             harness: str | None = None) -> tuple[list[str], list[int]]:
+        """Two finished-build lookups under one key, *change(root, work)* made between them: (the programs'
+        outputs, the compiler calls made so far after the first, the second and a third, unchanged, lookup)."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=counting):
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(harness or self._SWITCH_HARNESS, encoding="utf-8")
+            if setup is not None:
+                setup(root, work)
+            flags = ["-O0", "-I", str(work), *(("-I", str(root / "inc")) if (root / "inc").is_dir() else ())]
+            key: tuple[object, ...] = ("finished build under test",)
+            outputs = [self._finished_build(work, key, flags)]
+            counts = [len(compiles)]
+            change(root, work)
+            outputs.append(self._finished_build(work, key, flags))
+            counts.append(len(compiles))
+            outputs.append(self._finished_build(work, key, flags))
+            counts.append(len(compiles))
+        return outputs, counts
+
+    def test_a_finished_build_is_not_served_after_the_driver_behind_its_path_changes(self) -> None:
+        """The reviewed case: one driver path, a compile-time marker 1 then 2, through the finished-build lookup.
+        The second lookup must compile again and link the new marker; a third, unchanged, is served."""
+        gcc = shutil.which("gcc")
+        assert gcc is not None
+        for same_stamp in (False, True):
+            with self.subTest(same_stamp=same_stamp),                     scratch_dir.TemporaryDirectory(prefix="shared_objects_driver_") as tmp:
+                driver = Path(tmp) / ("cc.cmd" if os.name == "nt" else "cc")
+                self._write_driver(driver, gcc, "-DNK_CC_MARK=1")
+
+                def change(root: Path, work: Path, driver: Path = driver, same_stamp: bool = same_stamp) -> None:
+                    stat = driver.stat()
+                    self._write_driver(driver, gcc, "-DNK_CC_MARK=2")
+                    ns = stat.st_mtime_ns if same_stamp else stat.st_mtime_ns + 2_000_000_000
+                    os.utime(driver, ns=(stat.st_atime_ns, ns))
+                    self.assertEqual(driver.stat().st_size, stat.st_size)
+
+                with mock.patch(f"{__name__}.CC", str(driver)):
+                    outputs, counts = self._finished_build_case(change)
+                self.assertEqual(outputs, ["1", "2", "2"], "the finished build made with the old driver was served")
+                self.assertEqual(counts, [2, 4, 4], "the changed driver compiles again once; an unchanged one is served")
+
+    def test_a_finished_build_is_not_served_after_a_header_its_object_listed_changes(self) -> None:
+        """The header a shared object's compile read, replaced by other bytes of the same size and time."""
+        def setup(root: Path, work: Path) -> None:
+            (root / "inc").mkdir()
+            (root / "inc" / "sel.h").write_text("#define SEL 1\n", encoding="utf-8")
+
+        def change(root: Path, work: Path) -> None:
+            header = root / "inc" / "sel.h"
+            stat = header.stat()
+            header.write_text("#define SEL 2\n", encoding="utf-8")
+            os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        outputs, counts = self._finished_build_case(
+            change, setup, "#include <sel.h>\nint harness_mark(void) { return SEL; }\n")
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [2, 4, 4])
+
+    def test_a_finished_build_is_not_served_after_a_kept_file_changes(self) -> None:
+        """The kept executable itself, replaced behind the record, is not served."""
+        outputs, counts = self._finished_build_case(lambda root, work: None)
+        self.assertEqual((outputs, counts), (["10", "10", "10"], [2, 2, 2]))
+        kept = self.objects._builds.get(("finished build under test",))
+        self.assertIsNotNone(kept)
+        assert kept is not None
+        (kept.folder / kept.exe_name).write_bytes(b"not the executable that was linked")
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            self.assertIsNone(self.objects.built(("finished build under test",), Path(tmp)),
+                              "a damaged kept executable was served")
+
+    def _include_order_case(self, finished: bool, direct: bool = False) -> tuple[list[str], list[int]]:
+        """Two include directories, the selected header first present only in the second; then in the first too."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=counting):
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            (second / "selected.h").write_text("#define SELECTED 1\n", encoding="utf-8")
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(
+                self._SWITCH_HARNESS if direct
+                else "#include <selected.h>\nint harness_mark(void) { return SELECTED; }\n", encoding="utf-8")
+            main = ('#include <stdio.h>\n#include <selected.h>\n'
+                    'int main(void) { printf("%d\\n", SELECTED); return 0; }\n') if direct else None
+            flags = ["-O0", "-I", str(work), "-I", str(first), "-I", str(second)]
+            key: tuple[object, ...] = ("include order",)
+            outputs: list[str] = []
+            counts: list[int] = []
+
+            def run() -> str:
+                if finished:
+                    return self._finished_build(work, key, flags, main)
+                obj = self.objects.object_for(work / self._HARNESS, flags, work)
+                assert obj is not None
+                return self._marker_run(obj, work)
+
+            outputs.append(run())
+            counts.append(len(compiles))
+            (first / "selected.h").write_text("#define SELECTED 2\n", encoding="utf-8")
+            outputs.append(run())
+            counts.append(len(compiles))
+            outputs.append(run())
+            counts.append(len(compiles))
+        return outputs, counts
+
+    def test_a_header_added_to_an_earlier_include_directory_compiles_again(self) -> None:
+        """Object level: the compile's own dependency list names the header from the second directory, and
+        nothing it names changed, but another file is now the one the compiler selects."""
+        outputs, counts = self._include_order_case(finished=False)
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    def test_a_header_added_to_an_earlier_include_directory_rebuilds_a_directly_compiled_unit(self) -> None:
+        """The finished build's own include search state: its only unit is compiled in the link command (no shared
+        object to vouch for it) and reads the header the earlier directory now holds."""
+        outputs, counts = self._include_order_case(finished=True, direct=True)
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    def test_a_header_added_to_an_earlier_include_directory_rebuilds_the_finished_build(self) -> None:
+        outputs, counts = self._include_order_case(finished=True)
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [2, 4, 4])
 
     def test_a_driver_replaced_at_the_same_path_compiles_again_in_one_process(self) -> None:
         """The compiler behind one command changes inside a run: its record no longer vouches for the object."""
