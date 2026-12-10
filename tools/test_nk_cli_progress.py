@@ -819,10 +819,17 @@ class NkCliProgressTests(unittest.TestCase):
         environment and runs the header through the compile flags and the loader through the
         link flags, so both are found wherever the build would find them."""
         rule = nk_doctor_checks._VULKAN_PROBE_RULE
-        for variable in ("$(CC) -E -x c $(CFLAGS) -", "$(LDFLAGS) $(filter -lvulkan%,$(LIBS))"):
+        evals = nk_doctor_checks._VULKAN_PROBE_EVALS
+        # The link is the title's (mk/housekeeping.mk): its compile and link flags, then the
+        # libraries of LIBS, from which only the libraries that are not Vulkan's are left out.
+        for variable in ("$(CC) -E -x c $(CFLAGS) -", "$(CC) $(CFLAGS) $(LDFLAGS) ",
+                         "-x c - -x none $(NK_VULKAN_PROBE_LIBS) "):
             self.assertIn(variable, rule)
+        self.assertEqual(evals[-2:], (".PHONY: nk-vulkan-build-probe", rule))
+        self.assertIn("$(strip $(LIBS))", "".join(evals))
         for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I"):
-            self.assertNotIn(folder, rule)
+            for text in evals:
+                self.assertNotIn(folder, text)
         calls: list[tuple[list[str], dict]] = []
 
         def make(output: str):
@@ -846,8 +853,9 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertEqual(command[:2], ["/tools/make", "--no-print-directory"])
         self.assertTrue(command[2].startswith("BUILD_ROOT="), command)
         self.assertFalse(Path(command[2].partition("=")[2]).exists(), "the probe's folder was left")
-        self.assertEqual(command[3:], ["--eval", ".PHONY: nk-vulkan-build-probe", "--eval", rule,
-                                       "nk-vulkan-build-probe"])
+        self.assertEqual(command[3:-1:2], ["--eval"] * len(evals))
+        self.assertEqual(tuple(command[4:-1:2]), evals)
+        self.assertEqual(command[-1], "nk-vulkan-build-probe")
         # The build's environment as it is (VULKAN_SDK, CC, LDFLAGS are Make's to read), in
         # the folder whose Makefile the build runs.
         self.assertEqual(kwargs["env"], environ)
@@ -892,11 +900,16 @@ class NkCliProgressTests(unittest.TestCase):
                 {"PATH": "/tools"}, sdl3_gap=lambda: None, make_command="gmake")
         self.assertEqual(asked, [({"PATH": "/tools"}, {"make_command": "gmake"})])
         self.assertIn("Vulkan's loader library (libvulkan.so)", str(refusal))
+        # The planner asks in its own environment. That environment is replaced by a small
+        # synthetic one, so a failing comparison can only print these names and never the
+        # runner's own variables.
+        planner_environ = {"PATH": "/nk-4053-tools", "NK_4053_PLANNER_ENVIRONMENT": "1"}
         with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                patch.object(title_codegen_plan.os, "environ", planner_environ), \
                 patch.object(nk_doctor_checks, "linux_build_library_gaps",
                              return_value=None) as gaps:
             title_codegen_plan._refuse_missing_build_libraries("host", "gmake")
-        gaps.assert_called_once_with(os.environ, make_command="gmake")
+        gaps.assert_called_once_with(planner_environ, make_command="gmake")
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
@@ -934,7 +947,43 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertTrue(probe(VULKAN_SDK=str(tmp / "sdk-lib"))[1])
             self.assertTrue(probe(VULKAN_SDK=str(tmp / "sdk-Lib"))[1])
             self.assertFalse(probe(VULKAN_SDK=str(tmp / "elsewhere"))[1])
-            self.assertTrue(probe(LDFLAGS=f"-L{tmp / 'elsewhere' / 'any'}")[1])
+            any_folder = tmp / "elsewhere" / "any"
+            self.assertTrue(probe(LDFLAGS=f"-L{any_folder}")[1])
+            # The title's link line carries CFLAGS too, and with them any search folder.
+            self.assertTrue(probe(CFLAGS=f"-L{any_folder}")[1])
+            # LIBS carries its own search folders (#4097 review of e0c6e81f1): each stays with
+            # the library it finds, in every spelling the compiler takes.
+            for libs in (f"-lSDL3 -L{any_folder} -lvulkan_nk_4053 -lm",
+                         f"-L \"{any_folder}\" -l vulkan_nk_4053",
+                         f"-Wl,-L,{any_folder} -lvulkan_nk_4053"):
+                with self.subTest(libs=libs):
+                    self.assertTrue(probe(LIBS=libs)[1])
+            # A Vulkan library named by its file is linked as named, not left out.
+            library = any_folder / "libvulkan_nk_4053.so"
+            self.assertFalse(probe(LIBS="-l:libvulkan_nk_4053.so")[1])
+            self.assertTrue(probe(LIBS="-l:libvulkan_nk_4053.so", LDFLAGS=f"-L{any_folder}")[1])
+            self.assertTrue(probe(LIBS=f"-lSDL3 '{library}' -lm")[1])
+            self.assertFalse(probe(LIBS=f"-lSDL3 {tmp / 'sdk-none' / 'libvulkan_nk_4053.so'}")[1])
+            # The other libraries of the link are not the loader: missing here, they are left
+            # out, whichever way they are spelled.
+            absent = tmp / "sdk-none" / "libnk_absent_4053.so"
+            self.assertTrue(probe(LIBS=f"-lnk_absent_4053 -l nk_absent_4053 {absent} \"{absent}\" "
+                                       f"-l:libnk_absent_4053.so -L{any_folder} "
+                                       "-lvulkan_nk_4053")[1])
+            # SDL3's folders from pkg-config are on the link line (SDL3_LDFLAGS in LDFLAGS),
+            # so a loader that only they hold is found.
+            if shutil.which("pkg-config") is not None:
+                prefix = tmp / "sdl3-prefix"
+                (prefix / "lib").mkdir(parents=True)
+                (prefix / "include" / "SDL3").mkdir(parents=True)
+                subprocess.run([compiler, "-shared", "-x", "c", os.devnull, "-o",
+                                str(prefix / "lib" / "libvulkan_nk_4053.so")], check=True)
+                (tmp / "pc").mkdir()
+                (tmp / "pc" / "sdl3.pc").write_text(
+                    f"prefix={prefix}\nlibdir=${{prefix}}/lib\nincludedir=${{prefix}}/include\n\n"
+                    "Name: sdl3\nDescription: scratch\nVersion: 3.2.0\n"
+                    "Libs: -L${libdir} -lSDL3\nCflags: -I${includedir}\n", encoding="ascii")
+                self.assertTrue(probe(PKG_CONFIG_PATH=str(tmp / "pc"), SDL3_DIR="", SDL3_PATH="")[1])
             # The header: only what the compile line searches counts.
             self.assertFalse(probe(CFLAGS="-nostdinc")[0])
             self.assertTrue(probe(CFLAGS=f"-nostdinc -I{tmp / 'sdk-lib' / 'include'}")[0])

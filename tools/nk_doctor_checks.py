@@ -1253,20 +1253,51 @@ def linux_sdl3_gap() -> str | None:
 
 # What the Vulkan check of a Linux package build asks Make to run (#4053). The recipe is
 # written with the build's own variables, so the header is looked for where the compile line
-# looks ($(CC) with $(CFLAGS)) and the loader where the link line looks ($(CC) with $(LDFLAGS)
-# and the Vulkan entry of $(LIBS)): the system folders, an SDK named by VULKAN_SDK, an
-# LDFLAGS of the caller's. No folder is named here.
+# looks ($(CC) with $(CFLAGS)) and the loader where the title's link line looks
+# (mk/housekeeping.mk: $(CC) $(CFLAGS) $(LDFLAGS) ... $(LIBS)): the system folders, an SDK
+# named by VULKAN_SDK, the folders pkg-config gives SDL3 (SDL3_LDFLAGS, part of the default
+# LDFLAGS), an LDFLAGS of the caller's, and every search folder and linker option in LIBS. No
+# folder is named here.
+#
+# Of $(LIBS) the probe drops only the libraries that are not Vulkan's, so a missing SDL3
+# (reported on its own) is not taken for a missing loader. A word names a library when it is
+# -l<name>, -l <name>, -l:<file>, or a file path ending in .so, .so.<n> or .a; it is Vulkan's
+# when that name or file begins libvulkan / vulkan. Every other word (-L<dir>, -L <dir>,
+# --sysroot=, -B<dir>, -Wl,..., -pthread) is kept as the link line has it, quotes included.
 _VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
 _VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
 _VULKAN_PROBE_LIBRARY = "NK_VULKAN_LIBRARY"
+_VULKAN_PROBE_DEFINITIONS = (
+    "NK_VULKAN_PROBE_NOTHING :=",
+    "NK_VULKAN_PROBE_SPACE := $(NK_VULKAN_PROBE_NOTHING) $(NK_VULKAN_PROBE_NOTHING)",
+    # $(LIBS) with each separate "-l name" written "-lname", so the name stays with its -l.
+    "NK_VULKAN_PROBE_WORDS = $(subst $(NK_VULKAN_PROBE_SPACE)-l$(NK_VULKAN_PROBE_SPACE),"
+    "$(NK_VULKAN_PROBE_SPACE)-l,$(NK_VULKAN_PROBE_SPACE)$(strip $(LIBS)))",
+    "NK_VULKAN_PROBE_UNQUOTED = $(subst ',,$(subst \",,$(1)))",
+    "NK_VULKAN_PROBE_NAMES_LIBRARY = $(or $(filter -l%,$(1)),"
+    "$(filter-out -%,$(filter %.so %.a,$(1))),"
+    "$(if $(filter-out -%,$(1)),$(findstring .so.,$(notdir $(1)))))",
+    "NK_VULKAN_PROBE_NAMES_VULKAN = $(or $(filter -lvulkan% -l:libvulkan%,$(1)),"
+    "$(filter libvulkan%,$(notdir $(1))))",
+    "NK_VULKAN_PROBE_LIBS = $(foreach nk_vulkan_probe_word,$(NK_VULKAN_PROBE_WORDS),"
+    "$(if $(call NK_VULKAN_PROBE_NAMES_LIBRARY,"
+    "$(call NK_VULKAN_PROBE_UNQUOTED,$(nk_vulkan_probe_word))),"
+    "$(if $(call NK_VULKAN_PROBE_NAMES_VULKAN,"
+    "$(call NK_VULKAN_PROBE_UNQUOTED,$(nk_vulkan_probe_word))),$(nk_vulkan_probe_word)),"
+    "$(nk_vulkan_probe_word)))",
+)
 _VULKAN_PROBE_RULE = (
     f"{_VULKAN_PROBE_GOAL}: ; "
     "@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
     f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi; "
-    "if printf '%s\\n' 'int main(void) { return 0; }' | $(CC) -x c - $(LDFLAGS) "
-    "$(filter -lvulkan%,$(LIBS)) -o \"$(BUILD_ROOT)/nk-vulkan-probe\" >/dev/null 2>&1; "
+    "if printf '%s\\n' 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) "
+    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(NK_VULKAN_PROBE_LIBS) >/dev/null 2>&1; "
     f"then echo {_VULKAN_PROBE_LIBRARY}=found; else echo {_VULKAN_PROBE_LIBRARY}=missing; fi"
 )
+# The --eval arguments, in order: Make reads them before the Makefile, so every definition
+# that reads a build variable is a recursive one, expanded when the recipe runs.
+_VULKAN_PROBE_EVALS = (*_VULKAN_PROBE_DEFINITIONS, f".PHONY: {_VULKAN_PROBE_GOAL}",
+                       _VULKAN_PROBE_RULE)
 
 
 def linux_vulkan_gaps(environ: Mapping[str, str], *,
@@ -1275,7 +1306,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
 
     Make evaluates the Makefile as the build will, in `environ`, and runs one recipe that
     preprocesses `#include <vulkan/vulkan.h>` with the compile flags and links an empty
-    program with the link flags and the Vulkan library the link names. Its build folder is a
+    program as the title's link line does, with every flag and search folder it has and the
+    Vulkan library it names (the other libraries left out). Its build folder is a
     temporary one, removed afterwards. With no Make or compiler, or a Makefile that Make
     cannot evaluate, there is nothing to ask and both are reported found: the build names
     that failure itself.
@@ -1288,7 +1320,7 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
         with tempfile.TemporaryDirectory(prefix="nk-vulkan-probe-") as build_root:
             output = subprocess.run(
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
-                 "--eval", f".PHONY: {_VULKAN_PROBE_GOAL}", "--eval", _VULKAN_PROBE_RULE,
+                 *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
                 cwd=Path(__file__).resolve().parent.parent, env=dict(environ),
                 capture_output=True, text=True, check=False, timeout=120,

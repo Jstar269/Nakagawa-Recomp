@@ -5825,8 +5825,9 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
         with self._a_linux_pc_with_only_the_installs_sdl3(b"\x7fELF" + b"library bytes") as install_bin:
             rc, events, _log = self._build_with_a_planner(
                 "TEST00115", planner, with_log=False, linux_host=True)
-            self.assertNotIn("NK_LINUX_BUNDLED_SDL3", os.environ)
-            self.assertEqual(os.environ["SDL3_DIR"], "")
+            # One variable at a time: a failure prints that variable, never the environment.
+            self.assertIsNone(os.environ.get("NK_LINUX_BUNDLED_SDL3"))
+            self.assertEqual(os.environ.get("SDL3_DIR"), "")
         self.assertEqual(rc, 2)
         self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("compile", "FAIL"))
         self.assertEqual(len(environments), 1)
