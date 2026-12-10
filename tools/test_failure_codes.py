@@ -170,8 +170,9 @@ PLAYER_NOT_CODES = {
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "DISPLAY_SCALE_CHANGED",
-    # an environment variable the package builder reads to find the MSYS2 UCRT64 bin
-    "MSYS_PATH",
+    # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
+    # one it removes from a release-bundle build's environment (#4199)
+    "MSYS_PATH", "VK_SDK_PATH",
     # cover art: fetch status names (nk_cover_art_status_name, used by tests only) and the cache-clear
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",

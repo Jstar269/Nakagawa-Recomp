@@ -9059,19 +9059,25 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(python_size > 0);
     write_bundle_state_file(prereqs, gcc_rel, "gcc\n");
     write_bundle_state_file(prereqs, make_rel, "make\n");
+    /* The Vulkan header and import library a bundle build compiles against (#4199). */
+    const char *vulkan_header_rel = "msys64/ucrt64/include/vulkan/vulkan.h";
+    const char *vulkan_lib_rel = "msys64/ucrt64/lib/libvulkan-1.dll.a";
+    write_bundle_state_file(prereqs, vulkan_header_rel, "vk\n");
+    write_bundle_state_file(prereqs, vulkan_lib_rel, "lib\n");
     char inventory[NATIVE_TEST_PATH_MAX * 2];
     snprintf(inventory, sizeof(inventory),
-             "%064d %lld %s\n%064d 4 %s\n%064d 5 %s\n",
-             0, (long long)python_size, python_rel, 0, gcc_rel, 0, make_rel);
+             "%064d %lld %s\n%064d 4 %s\n%064d 5 %s\n%064d 3 %s\n%064d 4 %s\n",
+             0, (long long)python_size, python_rel, 0, gcc_rel, 0, make_rel,
+             0, vulkan_header_rel, 0, vulkan_lib_rel);
     write_bundle_state_file(prereqs, "bundle-inventory.txt", inventory);
     char record[1024];
     snprintf(record, sizeof(record),
              "{\"schema_version\": 1, \"bundle\": {\"schema_version\": 1, "
-             "\"inventory\": \"bundle-inventory.txt\", \"file_count\": 3, \"unpacked_bytes\": %lld},\n"
+             "\"inventory\": \"bundle-inventory.txt\", \"file_count\": 5, \"unpacked_bytes\": %lld},\n"
              " \"installed\": {\"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
              "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
              "  \"license\": \"PSF-2.0\", \"notices\": []}}}\n",
-             (long long)python_size + 9);
+             (long long)python_size + 16);
     write_bundle_state_file(prereqs, "installed.json", record);
 
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
