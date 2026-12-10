@@ -1094,11 +1094,13 @@ jobs:
           # target stages the same set). --runtime-manifest records the size, SHA-256 and imports
           # of every .exe and .dll in dist/bin and fails when an import is not beside them (#324).
           "$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest
-          "$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest
-          if ! cmp -s "$MINGW_PREFIX/bin/SDL3.dll" dist/bin/SDL3.dll; then
-            echo "SDL3_STAGED_DLL_MISMATCH: dist/bin/SDL3.dll must match the locked UCRT64 install" >&2
-            exit 1
-          fi
+          # --require-identical: dist/bin/SDL3.dll must have the bytes of the locked UCRT64
+          # install's, and the pinned Python reads both files. Not cmp: the MSYS2 packages this
+          # job installs provide none, so the name would reach whichever cmp the inherited PATH
+          # holds, and one from another POSIX root cannot open a path under $MINGW_PREFIX and,
+          # under -s, reports that exactly like a difference (#4120).
+          "$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest \
+            --require-identical "SDL3.dll=$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")"
           test -s dist/bin/assets/fonts/ui/manifest.json
           cp "$NAKAGAWA_TOOLCHAIN_JSON" dist/toolchain.json
           test -s dist/bin/nakagawa_player.exe

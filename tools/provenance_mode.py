@@ -296,6 +296,41 @@ def _entry(repo: Path, rev: str, path: str) -> str | None:
     return None
 
 
+#: A path ``git ls-tree`` could read as more than its own name: pathspec magic, a wildcard or a
+#: backslash. ``_held_entries`` asks for such a path by itself, as ``_entry`` always did.
+_PATHSPEC_SPECIAL = re.compile(r"^:|[*?\[\]\\]")
+
+
+def _held_entries(repo: Path, revs: tuple[str, ...], paths: list[str]) -> dict[str, tuple[str | None, ...]]:
+    """``_entry`` of each path at each rev, from one full listing per rev.
+
+    A tree is listed once (``ls-tree -r -t``, which also lists subtrees) instead of once per path, so
+    the fork check runs two git processes for its held paths, not two per path. A path that names an
+    entry in a listing gets that listing's record, which is the record ``_entry`` returns for it. A
+    path in neither listing, or one that git could read as a pattern, is asked for alone, exactly as
+    ``_entry`` asks: the answer, and any git error, are its own. The fork check lists both trees in
+    full anyway (``_tree_files``), so a listing adds no failure a per-path read would not meet.
+    """
+    if not paths:
+        return {}
+    listings = []
+    for rev in revs:
+        raw = _git(repo, "ls-tree", "-r", "-t", "-z", "--full-tree", rev).decode("utf-8", "surrogateescape")
+        listing = {}
+        for record in raw.split("\0"):
+            if record:
+                meta, _, name = record.partition("\t")
+                listing[name] = meta
+        listings.append(listing)
+    found: dict[str, tuple[str | None, ...]] = {}
+    for path in paths:
+        if _PATHSPEC_SPECIAL.search(path) is None and any(path in listing for listing in listings):
+            found[path] = tuple(listing.get(path) for listing in listings)
+        else:
+            found[path] = tuple(_entry(repo, rev, path) for rev in revs)
+    return found
+
+
 def _ledger_claims(repo: Path, rev: str) -> dict[str, str]:
     """Each public-ledger entry at ``rev``, by path, in a canonical form; empty when there is none to read."""
     raw = _blob(repo, rev, LEDGER)
@@ -410,8 +445,10 @@ def fork_check(repo: Path, base: str, candidate: str, *, tip: str | None = None,
     changed = _changed_blobs(repo, tip_sha, candidate_sha)
     held |= {path for path in _tree_files(repo, tip_sha) if path.startswith(HELD_PREFIX)}
     held |= {path for path, _ in changed if path.startswith(HELD_PREFIX)}
+    held_entries = _held_entries(repo, (candidate_sha, tip_sha), sorted(held))
     for path in sorted(held):
-        if _entry(repo, candidate_sha, path) != _entry(repo, tip_sha, path):
+        candidate_entry, tip_entry = held_entries[path]
+        if candidate_entry != tip_entry:
             lines.append(
                 f"HELD_BYTES_CHANGED: {shown_path(path)}: the pull request adds, changes or removes this path, "
                 "whose bytes and mode only the fork maintainer's own push changes")

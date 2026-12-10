@@ -5,6 +5,7 @@
 
 #include "nk_h264_api.h"
 
+#include "config.h"
 #include "libavcodec/avcodec.h"
 #include "libavutil/frame.h"
 #include "libavutil/log.h"
@@ -107,4 +108,16 @@ int nk_h264_receive(NkH264Decoder *dec, NkH264Picture *pic) {
 
 const char *nk_h264_ident(void) {
     return LIBAVCODEC_IDENT;
+}
+
+const char *nk_h264_license(void) {
+    return avcodec_license();
+}
+
+const char *nk_h264_configuration(void) {
+    return avcodec_configuration();
+}
+
+int nk_h264_gpl_enabled(void) {
+    return CONFIG_GPL;
 }

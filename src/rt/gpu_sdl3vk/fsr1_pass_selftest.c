@@ -552,10 +552,17 @@ static void cell_limiter(Fsr1Pass *p) {
     image_free(&src);
 }
 
+static unsigned s_record_refusals[2];
+static void record_refused(bool image_limit) {
+    s_record_refusals[image_limit ? 1 : 0]++;
+}
+
 /* size-fail: a size past the device's image limit gives no image, is said once, and is refused
  * before anything is built (no device wait, and the last good size's images stay); going back to
  * that good size rebuilds nothing, and a new size that fits still works after it. */
 static void cell_size_fail(Fsr1Pass *p) {
+    memset(s_record_refusals, 0, sizeof(s_record_refusals));
+    fsr1_set_record_refusal(p, record_refused);
     VkPhysicalDeviceProperties props;
     GetPhysicalDeviceProperties(g.physical, &props);
     const int w = 64, h = 48, big = (int)props.limits.maxImageDimension2D + 1;
@@ -566,11 +573,15 @@ static void cell_size_fail(Fsr1Pass *p) {
     source_fill(&src, w, h, 1);
     CHECK(upscale(p, &src, w, h, 128, 96, FSR1_SHARPNESS_DEFAULT) != VK_NULL_HANDLE,
           "the good size before the refusal gave no image");
+    CHECK(s_record_refusals[0] == 0 && s_record_refusals[1] == 0,
+          "a supported upscale reported a refusal");
     unsigned before = fsr1_size_builds(p);
     CHECK(upscale(p, &src, w, h, big, 96, FSR1_SHARPNESS_DEFAULT) == VK_NULL_HANDLE,
           "a size past the device limit (%d) gave an image", big);
     CHECK(upscale(p, &src, w, h, big, 96, FSR1_SHARPNESS_DEFAULT) == VK_NULL_HANDLE,
           "the failed size gave an image the second time");
+    CHECK(s_record_refusals[1] == 1 && s_record_refusals[0] == 0,
+          "the refused size did not report the GPU limit exactly once");
     CHECK(fsr1_size_builds(p) == before,
           "the size past the limit was built %u time(s): the good size's images were freed first",
           fsr1_size_builds(p) - before);
@@ -580,7 +591,71 @@ static void cell_size_fail(Fsr1Pass *p) {
           "going back to the good size rebuilt its images %u time(s)", fsr1_size_builds(p) - before);
     CHECK(upscale(p, &src, w, h, 160, 96, FSR1_SHARPNESS_DEFAULT) != VK_NULL_HANDLE,
           "a new size that fits failed after a size that did not");
+    CHECK(s_record_refusals[1] == 1 && s_record_refusals[0] == 0,
+          "recovery added a refusal");
+    fsr1_set_record_refusal(p, NULL);
     image_free(&src);
+}
+
+static int s_fail_image_memory;
+static VKAPI_ATTR VkResult VKAPI_CALL fail_image_memory(VkDevice device,
+    const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
+    if (s_fail_image_memory > 0) {
+        --s_fail_image_memory;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return AllocateMemory(device, info, callbacks, memory);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL refusal_device_proc(VkDevice device, const char *name) {
+    if (strcmp(name, "vkAllocateMemory") == 0) return (PFN_vkVoidFunction)fail_image_memory;
+    return GetDeviceProcAddr(device, name);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL refusal_instance_proc(VkInstance instance, const char *name) {
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)refusal_device_proc;
+    return g.gipa(instance, name);
+}
+
+/* The allocation failure runs through fsr1_record's real image construction, after a good
+ * frame. Its per-size cache suppresses repeated attempts and notices; another size recovers. */
+static void cell_allocation_refusal(const Fsr1Init *base) {
+    Fsr1Init init = *base;
+    init.get_instance_proc_addr = refusal_instance_proc;
+    char why[160] = "";
+    Fsr1Pass *p = fsr1_create(&init, why, sizeof(why), NULL);
+    CHECK(p != NULL, "allocation refusal pass: %s", why);
+    if (!p) return;
+    Source src = {0};
+    const int w = 64, h = 48;
+    if (!image_make(&src, w, h, VK_FORMAT_R8G8B8A8_UNORM)) {
+        CHECK(0, "allocation refusal source image");
+        fsr1_destroy(p);
+        return;
+    }
+    for (int i = 0; i < w * h; i++) g.map[i] = grey(128u);
+    source_fill(&src, w, h, 1);
+    memset(s_record_refusals, 0, sizeof(s_record_refusals));
+    fsr1_set_record_refusal(p, record_refused);
+    CHECK(upscale(p, &src, w, h, 128, 96, FSR1_SHARPNESS_DEFAULT) != VK_NULL_HANDLE,
+          "supported frame before the allocation refusal");
+    s_fail_image_memory = 1;
+    CHECK(upscale(p, &src, w, h, 160, 96, FSR1_SHARPNESS_DEFAULT) == VK_NULL_HANDLE,
+          "failed Vulkan allocation did not refuse the frame");
+    CHECK(s_fail_image_memory == 0 && s_record_refusals[0] == 1 && s_record_refusals[1] == 0,
+          "failed Vulkan allocation did not report its reason exactly once");
+    CHECK(upscale(p, &src, w, h, 160, 96, FSR1_SHARPNESS_DEFAULT) == VK_NULL_HANDLE &&
+          s_record_refusals[0] == 1, "cached allocation refusal reported again");
+    CHECK(upscale(p, &src, w, h, 192, 96, FSR1_SHARPNESS_DEFAULT) != VK_NULL_HANDLE &&
+          s_record_refusals[0] == 1, "new size did not recover without a new refusal");
+    fsr1_set_record_refusal(p, NULL);
+    s_fail_image_memory = 1;
+    CHECK(upscale(p, &src, w, h, 224, 96, FSR1_SHARPNESS_DEFAULT) == VK_NULL_HANDLE &&
+          s_record_refusals[0] == 1, "unregistered reporter was called");
+    s_fail_image_memory = 0;
+    image_free(&src);
+    fsr1_destroy(p);
+    if (!s_fail) puts("fsr1-selftest: PASS frame refusal reasons, repeat suppression and recovery");
 }
 
 /* flat-exact: a flat colour stays that colour, every pixel, through both passes, at a non-integer
@@ -741,6 +816,7 @@ int main(int argc, char **argv) {
         cell_limiter(p);
         if (!s_mutant) {
             cell_size_fail(p);
+            cell_allocation_refusal(&init);
             cell_flat(p);
             cell_source(p);
             cell_cost(p);

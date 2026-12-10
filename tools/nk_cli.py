@@ -2040,6 +2040,137 @@ def _sdl3_include_has_headers(folder: Path) -> bool:
     return (folder / "SDL3" / "SDL_version.h").is_file()
 
 
+def _linux_host() -> bool:
+    """True when the build runs on Linux for this PC (a test seam)."""
+    return sys.platform.startswith("linux")
+
+
+def _linux_sdl3_gap() -> str | None:
+    """Why SDL3's development files cannot be used here, or None when they can."""
+    import nk_doctor_checks
+    gap: str | None = nk_doctor_checks.linux_sdl3_gap()
+    return gap
+
+
+# A Linux package build for this PC asks the planner to check the system's SDL3 and Vulkan
+# development files before it generates or compiles anything (#4053). The check is the
+# planner's, not this module's: it runs in the environment Make will run in, after every
+# refusal about the game itself (an encrypted executable, a changed disc image), and never
+# for a build that reuses a finished package and compiles nothing.
+_PLANNER_LIBRARY_CHECK_FLAG = "--check-build-libraries"
+_BUILD_LIBRARIES_MISSING_PREFIX = "BUILD_LIBRARIES_MISSING: "
+
+
+def _report_planner_library_refusal(planner_stderr: str, reporter: Any) -> None:
+    """Report the planner's BUILD_LIBRARIES_MISSING stop as the build's refusal (#4053).
+
+    The planner stops on it before anything is generated or compiled, so the build did not
+    start: it is a preflight failure, which the player shows as "Build not started" with
+    the reason. For any other planner failure this returns, and the caller reports a failed
+    compile.
+    """
+    for line in planner_stderr.splitlines():
+        if line.startswith(_BUILD_LIBRARIES_MISSING_PREFIX):
+            reporter.report("preflight", "FAIL", line.strip())
+            reporter.close()
+            raise PackageBuildError(line.strip())
+
+
+# The SDL3 an unpacked Linux release carries beside its player (#4053): bin/libSDL3.so.0 and
+# its public headers under bin/include/SDL3. Ubuntu 24.04 packages no SDL3, so there a game
+# is compiled against these headers, linked with this library, and given its own copy of it,
+# as a Windows package is given SDL3.dll.
+LINUX_SDL3_SONAME = "libSDL3.so.0"
+LINUX_BUNDLED_SDL3_ENV = "NK_LINUX_BUNDLED_SDL3"
+LINUX_SDL3_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _linux_install_bin() -> Path:
+    """bin/ of the install this source tree belongs to (<install>/source/tools/nk_cli.py)."""
+    return ROOT.parent / "bin"
+
+
+def _linux_sdl3_sdk(install_bin: Path, user_root: Path) -> Path:
+    """A folder SDL3_DIR can name, made from the install's library and headers.
+
+    The linker wants the library under its development name libSDL3.so, and the install
+    holds it under its soname only (and is not this build's to write into), so the two are
+    copied to <user data>/cache/linux-sdl3. The folder is named by a digest of what it holds
+    and marked complete last, so a stopped copy is made again and a new release gets its own.
+    """
+    library = install_bin / LINUX_SDL3_SONAME
+    if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
+        raise PackageBuildError(
+            f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is larger than the "
+            f"{LINUX_SDL3_MAX_BYTES} bytes a {LINUX_SDL3_SONAME} can be."
+        )
+    data = library.read_bytes()
+    if data[:4] != b"\x7fELF":
+        raise PackageBuildError(f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is not an ELF file.")
+    headers = [(header.name, header.read_bytes())
+               for header in sorted((install_bin / "include" / "SDL3").iterdir())
+               if header.is_file() and not header.is_symlink() and header.suffix == ".h"]
+    digest = hashlib.sha256(hashlib.sha256(data).digest())
+    for name, text in headers:
+        digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(text).digest())
+    cache_root = _require_child(user_root, user_root / "cache" / "linux-sdl3", "SDL3 cache")
+    folder = cache_root / f"sdk-{digest.hexdigest()[:32]}"
+    stamp = folder / ".complete"
+    if stamp.is_file():
+        return folder
+    if folder.exists():
+        shutil.rmtree(folder)
+    (folder / "include" / "SDL3").mkdir(parents=True, mode=0o700)
+    (folder / "lib").mkdir(mode=0o700)
+    for name, text in headers:
+        (folder / "include" / "SDL3" / name).write_bytes(text)
+    (folder / "lib" / "libSDL3.so").write_bytes(data)
+    stamp.write_text(f"{len(headers)} headers\n", encoding="ascii")
+    return folder
+
+
+def _linux_bundled_sdl3_environment(user_root: Path, environ: Mapping[str, str], *,
+                                    sdl3_gap=None) -> dict[str, str]:
+    """The variables that make a Linux build use the install's own SDL3, or none.
+
+    Nothing changes when the caller names an SDL3 (SDL3_DIR, SDL3_PATH), when the system
+    has SDL3's development files, or when the install carries no SDL3 headers (a development
+    checkout). RUNTIME_RUNPATH_ORIGIN=. makes the game look for the library beside itself,
+    where the package step puts the copy.
+    """
+    if environ.get("SDL3_DIR") or environ.get("SDL3_PATH"):
+        return {}
+    install_bin = _linux_install_bin()
+    library = install_bin / LINUX_SDL3_SONAME
+    if not library.is_file() or not (install_bin / "include" / "SDL3" / "SDL.h").is_file():
+        return {}
+    if (sdl3_gap or _linux_sdl3_gap)() is None:
+        return {}
+    return {
+        "SDL3_DIR": _linux_sdl3_sdk(install_bin, user_root).as_posix(),
+        "RUNTIME_RUNPATH_ORIGIN": ".",
+        LINUX_BUNDLED_SDL3_ENV: str(library),
+    }
+
+
+def _stage_linux_bundled_sdl3(package_dir: Path, environ: Mapping[str, str]) -> None:
+    """Give a game built against the install's SDL3 its own copy of that library."""
+    source = environ.get(LINUX_BUNDLED_SDL3_ENV)
+    if not source:
+        return
+    target = package_dir / LINUX_SDL3_SONAME
+    if target.is_dir() or target.is_symlink():
+        raise PackageBuildError(
+            f"{LINUX_SDL3_SONAME} staging collision: {target} is not a regular file."
+        )
+    if not Path(source).is_file():
+        raise PackageBuildError(
+            f"LINUX_BUNDLED_SDL3_UNUSABLE: {source}, which this game was linked with, is gone."
+        )
+    shutil.copyfile(source, target)
+    target.chmod(0o755)
+
+
 def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
     """The folder holding SDL3/SDL_version.h that an export compiles against.
 
@@ -2225,6 +2356,8 @@ def _stage_runtime_assets(package_dir: Path, *, target: str = "host") -> None:
                 f"VFPU asset staging collision: {vfpu_target} is a file, expecting a directory."
             )
         shutil.copytree(vfpu_source, vfpu_target, dirs_exist_ok=True)
+    if _linux_host() and target == "host":
+        _stage_linux_bundled_sdl3(package_dir, os.environ)
     # The Windows runtime DLLs belong to a package the PC runs, not to an Android one.
     windows_runtime = _windows_host() and target == "host"
     if windows_runtime and not (package_dir / "SDL3.dll").is_file():
@@ -4079,6 +4212,8 @@ def _package_codegen(st):
         package_target = getattr(args, "target", None)
         if package_target is not None:
             planner.extend(("--target", package_target))
+        if _linux_host() and _package_target(args) == "host":
+            planner.append(_PLANNER_LIBRARY_CHECK_FLAG)
         if module_dir is not None:
             planner.extend(("--module-dir", str(module_dir)))
         if cached_header is not None:
@@ -4146,6 +4281,7 @@ def _package_codegen(st):
         if staged.returncode != 0:
             if stage_observer is not None:
                 stage_observer("codegen", "FAIL", stage_ms)
+            _report_planner_library_refusal(staged.stderr or "", reporter)
             reporter.report(
                 "compile", "FAIL",
                 _package_build_failure_message(
@@ -4237,6 +4373,7 @@ def _package_compile(st):
             reporter.log(completed.stderr)
             if not reporter.is_json_stdout:
                 sys.stderr.write(completed.stderr)
+        _report_planner_library_refusal(completed.stderr or "", reporter)
         if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
             completed.stderr + completed.stdout
         ):
@@ -4520,6 +4657,15 @@ def _package_validate(st):
         raise PackageBuildError(f"Generated package metadata is unreadable before cleanup: {exc}") from exc
     if not isinstance(package_json, dict):
         raise PackageBuildError("Generated package metadata is not an object.")
+    if entry.get("is_experimental"):
+        # The device may still hold the native import's zero-layout profile.
+        # Carry the exact manifest the planner hashed, including its load binding,
+        # so the shared launcher can use the build's validated title snapshot.
+        launch_manifest = build_dir / "title-manifest.json"
+        shutil.copyfile(st.manifest_cache_path, launch_manifest)
+        if package_cache.sha256_file(launch_manifest) != \
+                package_json.get("inputs", {}).get("manifest", {}).get("sha256"):
+            raise PackageBuildError("Packaged title manifest differs from the build input.")
     if package_json.get("schema_version") == 3:
         # Schema 3 is the runtime-only package. Any other schema (an older planner's
         # schema 2 output) keeps its build outputs and the generated objects it
@@ -4751,14 +4897,39 @@ def _run_package_build_stages(st: Any) -> int:
     rc: int | None = _package_cache_check(st)
     if rc is not None:
         return rc
-    rc = _package_codegen(st)
-    if rc is not None:
-        return rc
-    rc = _package_compile(st)
-    if rc is not None:
-        return rc
-    _package_validate(st)
-    return _package_promote(st)
+    with _linux_bundled_sdl3_for_build(st):
+        rc = _package_codegen(st)
+        if rc is not None:
+            return rc
+        rc = _package_compile(st)
+        if rc is not None:
+            return rc
+        _package_validate(st)
+        return _package_promote(st)
+
+
+@contextlib.contextmanager
+def _linux_bundled_sdl3_for_build(st: Any):
+    """The install's own SDL3 in the environment of the stages that generate, compile and package.
+
+    Only those stages use a library, so this is asked only once the game itself has been
+    accepted (the preflight, its program files, its identity) and no finished package answers
+    the request. A game the build refuses is refused for its own reason whatever state the
+    install's SDL3 is in, and a reused package needs none (#4053). An unusable library is a
+    build that did not start: a failed preflight, like the planner's BUILD_LIBRARIES_MISSING.
+    """
+    if not (_linux_host() and _package_target(st.args) == "host"):
+        yield
+        return
+    try:
+        overrides = _linux_bundled_sdl3_environment(st.user_root, os.environ)
+    except PackageBuildError as exc:
+        st.reporter.report("preflight", "FAIL", str(exc))
+        raise
+    for name in sorted(overrides):
+        st.reporter.log(f"LINUX_BUNDLED_SDL3_ENV: {name}={overrides[name]}")
+    with _environment_overrides(overrides):
+        yield
 
 
 def print_progress(event: ProgressEvent) -> None:

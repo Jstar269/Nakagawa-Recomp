@@ -4625,6 +4625,68 @@ static void test_enhancement_logic_speed(void) {
     sr_enhancement_register_updates(NULL);
 }
 
+/* A timing package's activation (#3946) is what evidence policy reads. Before it, the bundle has
+ * no enhancements block; sr_timing_package_activate, which the generated startup calls when
+ * SR_EXPERIMENTAL_60HZ=1 turns a timing package on, sets the switch the acceptance checkpoint
+ * (gui.c) refuses on, writes the timing_active boot event tools/boot_gate.py refuses on and stamps
+ * the bundle's runtime.enhancements with the package's id. */
+static int timing_selftest_read(const char *path, char *text, size_t cap) {
+    FILE *file = fopen(path, "rb");
+    size_t got = file ? fread(text, 1u, cap - 1u, file) : 0u;
+    if (file) fclose(file);
+    text[got] = '\0';
+    return got > 0u;
+}
+
+static void test_timing_package_activation(void) {
+    const char *output = HLE_BUILD_ROOT "/timing_package_flight_selftest.json";
+    const char *events_path = HLE_BUILD_ROOT "/timing_package_events_selftest.txt";
+    static char text[16384];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    remove(output);
+    remove(events_path);
+    g_timing_package_on = 0;
+    sr_flight_set_timing_package(NULL);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) && strstr(text, "\"enhancements\"") == NULL,
+           "timing package: before activation the bundle carries no enhancements block");
+    remove(output);
+    sr_flight_test_disable();
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
+    sr_timing_package_activate("synth.timing.60hz");
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
+    expect(timing_selftest_read(events_path, text, sizeof(text)) &&
+               strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,
+           "timing package: activation writes the timing_active boot event");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: the bundle's runtime block names the active package");
+    remove(output);
+    /* Ace with a timing package is the launcher's usual enhanced pair: both names, one block,
+     * with the separator between them that keeps the bundle valid JSON (#3946 review). */
+    sr_flight_set_enhancements("v1;hz=60");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"ace\": \"v1;hz=60\", "
+                            "\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: beside Ace, the bundle names both, separated");
+    sr_flight_set_enhancements(NULL);
+    remove(output);
+    remove(events_path);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    sr_flight_set_timing_package(NULL);
+    g_timing_package_on = 0;
+}
+
 /* Save states (#2146): while a load replays, nothing is proven until the state's checkpoint
  * matches, so no guest write may reach the Memory Stick. The production sceIoRemove and sceIoOpen
  * handlers stop the run by name before the host file changes (the selftest's stop seam longjmps
@@ -7063,6 +7125,7 @@ static void test_fd_namespace(void) {
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();
+    test_timing_package_activation();
 
     /* Fill every ordinary slot to cover the upper bound and prove std slots can
      * never be reached by allocation, even when the table is exhausted. */
@@ -42608,6 +42671,81 @@ static void test_ge_unset_callback_refuses_out_of_range_ids(void) {
     (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
 }
 
+/* With all 16 callback ids set, sceGeSetCallback answers 0x80000022 (SCE_ERROR_OUT_OF_MEMORY)
+ * and registers nothing (uofw f7b06231 src/kd/ge/ge.c sceGeSetCallback, UNMEASURED; #3605): the
+ * 16 registered callbacks keep their functions, and the next free id goes to the next
+ * registration. */
+uint32_t sr_hle_test_ge_callback_signal_func(uint32_t cbid);
+static void test_ge_set_callback_full_table_refuses(void) {
+    CpuState cpu;
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* The table outlives sr_hle_init (only LoadExec clears it), so start from 16 free ids. */
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = i;
+        (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    }
+    const uint32_t cb_struct = 0x08920000u;
+    uint32_t ids[16];
+    for (uint32_t i = 0; i < 16u; i++) {
+        MEM_W32(cb_struct + 0u, 0x08810000u + i * 0x10u);
+        MEM_W32(cb_struct + 4u, i);
+        MEM_W32(cb_struct + 8u, 0u);
+        MEM_W32(cb_struct + 12u, 0u);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = cb_struct;
+        ids[i] = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+        snprintf(msg, sizeof msg, "registration %u of 16 returns id %u, got 0x%08x", i, i, ids[i]);
+        expect(ids[i] == i, msg);
+    }
+
+    MEM_W32(cb_struct + 0u, 0x088F0000u);
+    MEM_W32(cb_struct + 4u, 0xA5A5A5A5u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing, "full GE callback table: capture the refusal's diagnostic");
+    const uint32_t rc = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    char output[1024] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
+    snprintf(msg, sizeof msg,
+             "a 17th sceGeSetCallback is refused with 0x80000022 (uofw), got 0x%08x", rc);
+    expect(rc == 0x80000022u, msg);
+    /* The refusal is modelled, not PSP-measured, so it is said where the user sees it (#3605). */
+    if (capturing)
+        expect(strstr(output, "HLE: modelled, not PSP-measured: sceGeSetCallback with all 16 "
+                              "callback ids set answers 0x80000022") != NULL,
+               "the full-table refusal names itself as modelled on stderr");
+
+    unsigned kept = 0;
+    for (uint32_t i = 0; i < 16u; i++)
+        kept += sr_hle_test_ge_callback_signal_func(i) == 0x08810000u + i * 0x10u;
+    snprintf(msg, sizeof msg, "the refused registration leaves all 16 callbacks as set, %u kept", kept);
+    expect(kept == 16u, msg);
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 9u;
+    expect(sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK) == 0u, "sceGeUnsetCallback(9) frees id 9");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    expect(sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK) == 9u,
+           "after one unset, the next sceGeSetCallback takes the freed id 9");
+    expect(sr_hle_test_ge_callback_signal_func(9u) == 0x088F0000u,
+           "the freed id holds the new registration's signal function");
+
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = i;
+        (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    }
+}
+
 static void test_ge_guest_sentinel(void) {
     CpuState cpu;
     reset_fixture();
@@ -47556,7 +47694,8 @@ static const GeGpuHooks s_mirror_xfer_hooks = {
  * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
  * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
  * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
- * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+ * what scalar loads there read. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's transfers doing both
+ * on a PSP-3000, 32-bit, RAM to VRAM and VRAM to RAM. */
 static void test_ge_block_transfer_vram_mirror(void) {
     const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
     reset_fixture();
@@ -80520,6 +80659,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
     test_ge_unset_callback_refuses_out_of_range_ids();
+    test_ge_set_callback_full_table_refuses();
     test_hle_hot_log_switches_are_cached();
     test_ge_consumed_list_ignores_late_stall_address();
     test_ge_stall_alias_across_call_return();
