@@ -314,6 +314,9 @@ static char s_flight_ace[ACE_SPEC_MAX];
 /* The window's upscale stamp (gui.c gui_upscale_init): "fsr1", "movie-anime4k", "movie-fsr1",
  * "fsr1+movie-anime4k" or "fsr1+movie-fsr1". 32 holds the longest (18) with room to spare. */
 static char s_flight_upscale[32];
+/* The active timing package's id (sr_flight_set_timing_package): a validated package id is at most
+ * 64 characters (tools/enhancement_package.py ID_RE), so 65 bytes keep it whole. */
+static char s_flight_timing[65];
 /* The longest stamp gui.c writes must fit (C99 has no _Static_assert): a negative size fails the build. */
 typedef char s_flight_upscale_fits[sizeof "fsr1+movie-anime4k" <= sizeof(s_flight_upscale) ? 1 : -1];
 static int s_flight_exit_registered;
@@ -571,6 +574,18 @@ void sr_flight_set_enhancements(const char *ace_line) {
         s_flight_ace[n] = plain ? ch : '?';
     }
     s_flight_ace[n] = '\0';
+}
+
+void sr_flight_set_timing_package(const char *package_id) {
+    size_t n = 0;
+    /* A package id is [a-z0-9][a-z0-9._-]*: each is plain in a JSON string. */
+    for (; package_id && package_id[n] && n + 1 < sizeof(s_flight_timing); n++) {
+        char ch = package_id[n];
+        int plain = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+                    ch == '-';
+        s_flight_timing[n] = plain ? ch : '?';
+    }
+    s_flight_timing[n] = '\0';
 }
 
 void sr_flight_set_present_upscale(const char *mode) {
@@ -1334,16 +1349,23 @@ static int write_bundle(int reason) {
         }
     }
     ok = ok && fprintf(file, "{\n  \"schema_version\": %u,\n", SR_FLIGHT_SCHEMA_VERSION) >= 0;
-    /* An authentic run writes the same bytes as before; an Ace Mode run adds its line, and a run
-     * whose window was upscaled adds the upscaler. */
+    /* An authentic run writes the same bytes as before; an Ace Mode run adds its line, a run
+     * whose window was upscaled adds the upscaler, and a run with a timing package active adds
+     * the package's id (#3946). */
     ok = ok && fputs("  \"runtime\": {\"name\": \"nakagawa-recomp\", ", file) != EOF;
-    if (s_flight_ace[0] || s_flight_upscale[0]) {
+    if (s_flight_ace[0] || s_flight_upscale[0] || s_flight_timing[0]) {
+        const char *separator = "";
         ok = ok && fputs("\"enhancements\": {", file) != EOF;
-        if (s_flight_ace[0])
-            ok = ok && fprintf(file, "\"ace\": \"%s\"%s", s_flight_ace,
-                               s_flight_upscale[0] ? ", " : "") >= 0;
-        if (s_flight_upscale[0])
-            ok = ok && fprintf(file, "\"present_upscale\": \"%s\"", s_flight_upscale) >= 0;
+        if (s_flight_ace[0]) {
+            ok = ok && fprintf(file, "\"ace\": \"%s\"", s_flight_ace) >= 0;
+            separator = ", ";
+        }
+        if (s_flight_upscale[0]) {
+            ok = ok && fprintf(file, "%s\"present_upscale\": \"%s\"", separator, s_flight_upscale) >= 0;
+            separator = ", ";
+        }
+        if (s_flight_timing[0])
+            ok = ok && fprintf(file, "%s\"timing\": \"%s\"", separator, s_flight_timing) >= 0;
         ok = ok && fputs("}, ", file) != EOF;
     }
     ok = ok && fprintf(file, "\"cpu_state_abi\": %u},\n",
