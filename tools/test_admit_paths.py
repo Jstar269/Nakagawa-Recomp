@@ -23,6 +23,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,13 @@ def assert_policy_delta(
     )  # The verifier returns normalized string path lists and rule-change names.
 
 
+#: The directory a ``_Fixture`` built (the public repository, the authority repository and its bare
+#: remote) for each list of extra authority records, copied before any test changed it, and its base
+#: commit. A later fixture with the same records starts from a copy: building one runs twelve git
+#: processes, a push among them, and a copy runs three. Each test changes only its own copy.
+_FIXTURE_TEMPLATES: dict[str, tuple[Path, str]] = {}
+
+
 class _Fixture:
     """A synthetic public repository, its pull request branch, and an authority repository."""
 
@@ -169,6 +177,27 @@ class _Fixture:
         testcase.enterContext(mock.patch.dict(os.environ, GIT_ENV))
 
         self.pr = self.tmp / "public"
+        self.remote = self.tmp / "authority.git"
+        self.authority = self.tmp / "authority"
+        key = json.dumps(records or [], sort_keys=True)
+        recorded = _FIXTURE_TEMPLATES.get(key)
+        if recorded is not None:
+            template, self.base = recorded
+            shutil.copytree(template, self.tmp, dirs_exist_ok=True)
+            # The authority's remote is named by its absolute path, which is this fixture's own.
+            git(self.authority, "remote", "set-url", "origin", str(self.remote))
+            # The copies have new file times, so each index is refreshed as a fresh build's would be.
+            for checkout in (self.pr, self.authority):
+                git(checkout, "update-index", "-q", "--refresh")
+            return
+        self._build(records)
+        store = tempfile.TemporaryDirectory(prefix="nk-admit-fixture-")
+        unittest.addModuleCleanup(store.cleanup)
+        template = Path(store.name) / "fixture"
+        shutil.copytree(self.tmp, template)
+        _FIXTURE_TEMPLATES[key] = (template, self.base)
+
+    def _build(self, records: list[dict] | None) -> None:
         self.pr.mkdir()
         git(self.pr, "init", "-q", "-b", "main")
         write(self.pr, "README.md", "# Synthetic admission fixture\n")
@@ -184,9 +213,7 @@ class _Fixture:
         git(self.pr, "update-ref", "refs/remotes/origin/main", self.base)
         git(self.pr, "checkout", "-q", "-b", "docs/new-pages-20261022")
 
-        self.remote = self.tmp / "authority.git"
         git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.remote))
-        self.authority = self.tmp / "authority"
         self.authority.mkdir()
         git(self.authority, "init", "-q", "-b", "main")
         ledger = {"records": [

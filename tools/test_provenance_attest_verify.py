@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -196,6 +197,13 @@ class Repository:
         self._git("config", "gc.auto", "0")
         self._git("config", "maintenance.auto", "false")
 
+    @classmethod
+    def existing(cls, root: Path) -> "Repository":
+        """The repository already at ``root``, such as a copied base fixture."""
+        repository = cls.__new__(cls)
+        repository.root = root
+        return repository
+
     def _git(self, *args: str) -> str:
         result = run_git(
             args, cwd=self.root, capture_output=True, text=True, check=True,
@@ -241,6 +249,38 @@ class Repository:
         return self._git("rev-parse", "HEAD")
 
 
+#: The base fixture of each test class: the directory the first case's ``setUp`` built (the
+#: repository and the ``outside`` folder), copied before that case ran, and its base commit.
+#: Every later case of the class starts from a copy of it. Building the base runs seven git
+#: processes and a copy runs one, and on Windows a git process is most of a case's setup.
+#: Keyed by the concrete class, because a subclass may build a different base. Each case
+#: changes only its own copy.
+_BASE_FIXTURES: dict[type, tuple[Path, str]] = {}
+
+
+def _restore_base_fixture(case: unittest.TestCase, root: Path) -> str | None:
+    """Copy the class's recorded base fixture into ``root`` and return its base commit.
+
+    ``None`` when the class has none yet: the case builds its base and records it.
+    """
+    recorded = _BASE_FIXTURES.get(type(case))
+    if recorded is None:
+        return None
+    template, base = recorded
+    shutil.copytree(template, root, dirs_exist_ok=True)
+    # The copies have new file times, so the index is refreshed as a fresh build's would be.
+    run_git(["update-index", "-q", "--refresh"], cwd=root / "repo", capture_output=True, check=True)
+    return base
+
+
+def _record_base_fixture(case: unittest.TestCase, root: Path, base: str) -> None:
+    store = tempfile.TemporaryDirectory(prefix="nk-attest-base-")
+    unittest.addModuleCleanup(store.cleanup)
+    template = Path(store.name) / "fixture"
+    shutil.copytree(root, template)
+    _BASE_FIXTURES[type(case)] = (template, base)
+
+
 class GateCase(unittest.TestCase):
     """Base fixture: a clean base commit that the verifier accepts."""
 
@@ -266,10 +306,17 @@ class GateCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         base = Path(self._tmp.name)
-        self.repo = Repository(base / "repo")
         self.outside = base / "outside"
-        self.outside.mkdir()
         self.trusted_ledger = self.outside / "IMPLEMENTATION_PROVENANCE.json"
+        recorded = _restore_base_fixture(self, base)
+        if recorded is not None:
+            self.repo = Repository.existing(base / "repo")
+            self.repo.before_commit = self.regenerate_export
+            self._export_ledger_sha: str | None = None
+            self.base = recorded
+            return
+        self.repo = Repository(base / "repo")
+        self.outside.mkdir()
         self.repo.before_commit = self.regenerate_export
         self.write_trusted(AUTHORITY_RECORDS)
 
@@ -291,6 +338,7 @@ class GateCase(unittest.TestCase):
             })
         self.write_ledger(entries)
         self.base = self.repo.commit("base")
+        _record_base_fixture(self, base, self.base)
 
     # -- fixture helpers -----------------------------------------------------
 
@@ -2840,10 +2888,16 @@ class EphemeralGenerationTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name)
-        self.repo = Repository(root / "repo")
         self.outside = root / "outside"
-        self.outside.mkdir()
         self.trusted_ledger = self.outside / "IMPLEMENTATION_PROVENANCE.json"
+        recorded = _restore_base_fixture(self, root)
+        if recorded is not None:
+            self.repo = Repository.existing(root / "repo")
+            self.repo.before_commit = self.regenerate_export
+            self.base = recorded
+            return
+        self.repo = Repository(root / "repo")
+        self.outside.mkdir()
         self.repo.before_commit = self.regenerate_export
         self.write_trusted(AUTHORITY_RECORDS)
 
@@ -2868,6 +2922,7 @@ class EphemeralGenerationTests(unittest.TestCase):
         ])
         self.write_ledger(entries)
         self.base = self.repo.commit("base")
+        _record_base_fixture(self, root, self.base)
 
     def workflow_bytes(self) -> bytes:
         return (
