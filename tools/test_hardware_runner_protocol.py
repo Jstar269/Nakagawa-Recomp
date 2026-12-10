@@ -391,6 +391,7 @@ class SimulatedPsplinkTransport:
         fail_host0_warmup: bool = False,
         exception_cases: set[str] | None = None,
         exception_at_start: bool = False,
+        exprint_frame_once: bool = False,
     ):
         # Synthetic model of PSPLink's exception slot: launching a case in
         # `exception_cases` leaves an exception frame (as #3343's XMB thread did), and
@@ -398,6 +399,10 @@ class SimulatedPsplinkTransport:
         # `exception_at_start` models a boot that had already faulted before the session.
         self.exception_cases = exception_cases or set()
         self._exception_caught = exception_at_start
+        # `exprint_frame_once`: the frame is readable once; a repeat request times out (the
+        # link dropped after the first read), so containment must keep the first reply.
+        self.exprint_frame_once = exprint_frame_once
+        self._exprint_frames_served = 0
         self.unfinished_cases = unfinished_cases or set()
         # Synthetic model of the PSPLink host0 driver thread: created by the first
         # host0 I/O after a shell start and kept until `reset`.
@@ -590,6 +595,9 @@ class SimulatedPsplinkTransport:
             return 0, "Version: 6.6.1 (0x06060110)\n", "", "PROCESS_EXITED"
         if command == "exprint":
             if self._exception_caught:
+                self._exprint_frames_served += 1
+                if self.exprint_frame_once and self._exprint_frames_served > 1:
+                    return None, "", "", "TIMEOUT"
                 return 0, SYNTHETIC_EXCEPTION_FRAME, "", "PROCESS_EXITED"
             return 0, "No exception occurred\n", "", "PROCESS_EXITED"
         if command == "ls host0:/":
@@ -5142,7 +5150,11 @@ class HostErrorContainmentTests(unittest.TestCase):
             with self.subTest(error_after_exprint=error_after_exprint), tempfile.TemporaryDirectory(
                 prefix="host-error-fault-", dir=SCRATCH_ROOT
             ) as name:
-                transport = self._alarm_transport(exception_cases={"kernel-alarm"})
+                # The frame is readable once: a second `exprint` times out, so the
+                # teardown must keep the first reply instead of asking again.
+                transport = self._alarm_transport(
+                    exception_cases={"kernel-alarm"}, exprint_frame_once=True
+                )
                 if error_after_exprint:
                     patches = ((PsplinkCampaignRunner, "_probe_case_succeeded",
                                 {"side_effect": [True, crash]}),)
@@ -5158,7 +5170,7 @@ class HostErrorContainmentTests(unittest.TestCase):
 
                 commands = [command for command, _timeout in transport.commands]
                 launch = commands.index("ldstart host0:/kernel-alarm.prx")
-                self.assertIn("exprint", commands[launch:])
+                self.assertEqual(commands[launch:].count("exprint"), 1)
                 self.assertEqual(code, 3)
                 self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
                 self.assertIn("AttributeError", report["host_error"])
