@@ -3950,7 +3950,7 @@ static void memstick_move_at_length(const char *base, const char *name, size_t l
    reads, <slot>/PSP/SAVEDATA/A/B (the saves folder plus 1 + the slot + 17), so it exists
    wherever its record would not fit. The names are measured here from that layout, not asked
    of the code under test. */
-#define MEMSTICK_MOVE_LONG_SLOT "SLOT-NAME-IS-LONG-0123456789-0123456789-0123456789-ABCDEFGHIJKL"
+#define MEMSTICK_MOVE_LONG_SLOT "SLOT-NAME-IS-LONG-0123456789-0123456789-0123456789-ABCDEFGHI"
 static void memstick_move_long_slot_at_length(const char *base, const char *name, size_t length,
                                               bool fits) {
     const char sep = nk_platform_path_separator();
