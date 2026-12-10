@@ -483,14 +483,36 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
  * bytes fails, as on a small or fragmented heap (#4163). SIZE_MAX turns it off. */
 #ifdef SR_HLE_THREAD_SELFTEST
 static size_t s_sd_alloc_largest = SIZE_MAX;
+static size_t s_sd_alloc_expected;      /* 0: any size is accepted */
+static size_t s_sd_alloc_last;          /* the size of the last request, 0 before any */
+static unsigned s_sd_alloc_unexpected;  /* requests refused for their size */
 void sr_savedata_test_alloc_limit(size_t largest) {
     s_sd_alloc_largest = largest;
+}
+/* Test builds only: from now on a request of any size other than `bytes` (0: any size) is
+ * refused and counted before anything is read into it, and every request's size is recorded, so
+ * a test pins the exact size without ever reading a file into a buffer of the wrong size. */
+void sr_savedata_test_alloc_expect(size_t bytes) {
+    s_sd_alloc_expected = bytes;
+    s_sd_alloc_last = 0;
+    s_sd_alloc_unexpected = 0;
+}
+size_t sr_savedata_test_alloc_last(void) {
+    return s_sd_alloc_last;
+}
+unsigned sr_savedata_test_alloc_unexpected(void) {
+    return s_sd_alloc_unexpected;
 }
 #endif
 
 /* A host buffer for file bytes read from the Memory Stick; NULL when the host has no memory. */
 static void *sd_alloc(size_t bytes) {
 #ifdef SR_HLE_THREAD_SELFTEST
+    s_sd_alloc_last = bytes;
+    if (s_sd_alloc_expected && bytes != s_sd_alloc_expected) {
+        ++s_sd_alloc_unexpected;
+        return NULL;
+    }
     if (bytes > s_sd_alloc_largest) return NULL;
 #endif
     return malloc(bytes ? bytes : 1u);

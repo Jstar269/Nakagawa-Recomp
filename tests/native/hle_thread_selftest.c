@@ -20593,6 +20593,9 @@ static int sdt_loaded_plain(void) {
  * with no memory at all fails each mode as its own access error, never as a damaged save (which
  * a game may offer to overwrite), and leaves the save exactly as it is. */
 extern void sr_savedata_test_alloc_limit(size_t largest);
+extern void sr_savedata_test_alloc_expect(size_t bytes);
+extern size_t sr_savedata_test_alloc_last(void);
+extern unsigned sr_savedata_test_alloc_unexpected(void);
 static void test_savedata_host_out_of_memory_reading_sfo(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_sfo_nomem";
     char *old = sdt_root_begin(root);
@@ -20609,18 +20612,26 @@ static void test_savedata_host_out_of_memory_reading_sfo(void) {
     snprintf(sfo, sizeof(sfo), "%s/PSP/SAVEDATA/NKHEAPSLOT/PARAM.SFO", root);
     const long sfo_bytes = hle_test_host_file_size(sfo);
     expect(sfo_bytes > 1 && sfo_bytes < 64 * 1024, "the planted PARAM.SFO has a small, known size");
+    /* Any request of another size is refused before a byte is read into it, and recorded. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
     sr_savedata_test_alloc_limit(sfo_bytes > 1 ? (size_t)sfo_bytes : 0u);
     expect(sdt_run(2u /* LOAD */, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
            "a load needs no PARAM.SFO buffer larger than the file");
     expect(sdt_run(16u /* READDATA */, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
            "a READDATA needs no PARAM.SFO buffer larger than the file");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "a PARAM.SFO read asks the host for exactly the file's size");
 
     /* One byte less than the file: the whole file must be read, so this host has no memory for it. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
     sr_savedata_test_alloc_limit(sfo_bytes > 1 ? (size_t)sfo_bytes - 1u : 0u);
     expect(sdt_run(2u, "NKHEAP", "SLOT") == 0x80110305u && MEM_R8(SDT_BUF) == 0xeeu,
            "a load never reads the PARAM.SFO into a buffer smaller than the file");
     expect(sdt_run(16u, "NKHEAP", "SLOT") == 0x80110321u && MEM_R8(SDT_BUF) == 0xeeu,
            "a READDATA never reads the PARAM.SFO into a buffer smaller than the file");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "a PARAM.SFO read one byte short of memory still asks for exactly the file's size");
+    sr_savedata_test_alloc_expect(0u);
 
     /* No memory at all. */
     sr_savedata_test_alloc_limit(0u);

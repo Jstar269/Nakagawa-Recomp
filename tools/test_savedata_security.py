@@ -1419,22 +1419,35 @@ static void check_sfo_alloc_cases(const char *base) {
     snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
     snprintf(path, sizeof(path), "%s/PARAM.SFO", slot);
     struct stat st;
-    CHECK(run_save(root, "DATA.BIN", "SIZE") == 0 && stat(path, &st) == 0 && st.st_size > 1 &&
-              st.st_size < (1 << 20),
-          "PARAM.SFO allocation fixture");
+    if (!(run_save(root, "DATA.BIN", "SIZE") == 0 && stat(path, &st) == 0 && st.st_size > 1 &&
+          st.st_size < (1 << 20))) {
+        CHECK(0, "PARAM.SFO allocation fixture");
+        return;
+    }
     setenv("SR_MEMSTICK", root, 1);
-    const size_t bytes = st.st_size > 1 ? (size_t)st.st_size : 2u;
+    const size_t bytes = (size_t)st.st_size;
     uint32_t n = 0;
     uint8_t *sfo = NULL;
+    /* A request of any other size is refused before a byte is read into it, and recorded: a
+     * mutant that asks for the wrong size never reads the file into a buffer of that size. */
+    sr_savedata_test_alloc_expect(bytes);
     sr_savedata_test_alloc_limit(bytes);
     CHECK(sfo_read(slot, &sfo, &n) == 1 && sfo != NULL && n == (uint32_t)bytes,
           "a PARAM.SFO read must fit a buffer of exactly the file's size (%zu bytes)", bytes);
+    CHECK(sr_savedata_test_alloc_last() == bytes && sr_savedata_test_alloc_unexpected() == 0u,
+          "a PARAM.SFO read must ask the host for exactly the file's size (asked %zu of %zu bytes)",
+          sr_savedata_test_alloc_last(), bytes);
     free(sfo);
     sfo = NULL;
+    sr_savedata_test_alloc_expect(bytes);
     sr_savedata_test_alloc_limit(bytes - 1u);
     CHECK(sfo_read(slot, &sfo, &n) == 0 && sfo == NULL,
           "a PARAM.SFO read must not fit a buffer one byte smaller than the file (%zu bytes)", bytes);
+    CHECK(sr_savedata_test_alloc_last() == bytes && sr_savedata_test_alloc_unexpected() == 0u,
+          "a PARAM.SFO read one byte short of memory must still ask for exactly the file's size "
+          "(asked %zu of %zu bytes)", sr_savedata_test_alloc_last(), bytes);
     free(sfo);
+    sr_savedata_test_alloc_expect(0u);
     sr_savedata_test_alloc_limit(SIZE_MAX);
 #else
     (void)base;
@@ -1843,6 +1856,12 @@ def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
         flags.append("-DSR_CD_TEST_HOOKS")
     if sfo_alloc:
         flags.append("-DSFO_ALLOC_CASES")
+    if os.environ.get("NK_SAVEDATA_SANITIZE") == "1":
+        # A one-off proof that no case or mutant reaches its assertion through undefined behaviour:
+        # with ASAN_OPTIONS/UBSAN_OPTIONS exit codes other than 1, a sanitizer report is FAILED(n),
+        # never a kill.
+        flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                  "-fno-omit-frame-pointer"]
     if order:
         flags += ["-DORDER_INSTRUMENTED", "-Wl,--wrap=openat", "-Wl,--wrap=fstat",
                   "-Wl,--wrap=ftruncate", "-Wl,--wrap=fdopen", "-Wl,--wrap=close"]
@@ -2181,14 +2200,16 @@ class TestSavedataSecurityProduction(unittest.TestCase):
         sfo_alloc = "else if (alloc_out && !(data = (uint8_t *)sd_alloc(*size))) result = HOST_READ_NO_MEMORY;"
         self.assertEqual(original_savedata.count(sfo_alloc), 1)
         # Each mutant names the CHECK it must trip: a failure for any other reason is not a kill.
+        # The two allocation mutants are killed by the recorded request size: the test allocator
+        # refuses a request of the wrong size before anything is read, so neither mutant reads the
+        # file into a buffer smaller than the file.
         mutants = [
             ("sfo-alloc-plus-one", original_savedata.replace(
                 sfo_alloc, sfo_alloc.replace("sd_alloc(*size)", "sd_alloc(*size + 1u)"), 1),
-             original_seam, "sfoalloc", "a PARAM.SFO read must fit a buffer of exactly the file's size"),
+             original_seam, "sfoalloc", "a PARAM.SFO read must ask the host for exactly the file's size"),
             ("sfo-alloc-minus-one", original_savedata.replace(
                 sfo_alloc, sfo_alloc.replace("sd_alloc(*size)", "sd_alloc(*size - 1u)"), 1),
-             original_seam, "sfoalloc",
-             "a PARAM.SFO read must not fit a buffer one byte smaller than the file"),
+             original_seam, "sfoalloc", "a PARAM.SFO read must ask the host for exactly the file's size"),
             ("path-fopen", original_savedata.replace(write_block, unsafe_write, 1)
              .replace(read_block, unsafe_read).replace(whole_block, unsafe_whole), original_seam, "open",
              "final symlink LOAD must fail closed"),
