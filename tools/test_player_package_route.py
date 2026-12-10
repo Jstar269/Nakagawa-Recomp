@@ -802,37 +802,81 @@ class TestRouteToolchainProbe(unittest.TestCase):
         with self.assertRaisesRegex(unittest.SkipTest, "SDL3 dependency is missing"):
             self._probe("error: the SDL3 dependency is missing; install it")
 
-    def test_only_a_passing_sdl3_probe_is_kept(self) -> None:
-        """#4032: a kept pass is reused; a failed probe (a SKIP) is asked again every time."""
-        scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
-        self.addCleanup(scratch.cleanup)
+    def _built_route(self, binary_dir: Path) -> "TestPlayerPackageRoute":
+        """A bare route whose three binaries already exist in binary_dir, so only the probe runs."""
         route = TestPlayerPackageRoute("test_homebrew_finds_its_own_files_in_its_memory_stick_folder")
-        binary_dir = Path(scratch.name)
-        for name in ("nakagawa_player", "test_package_builder", "test_player_state"):
-            (binary_dir / name).write_bytes(b"built")
         route.player, route.harness, route.validator = (
             binary_dir / "nakagawa_player", binary_dir / "test_package_builder",
             binary_dir / "test_player_state")
-        probes: list[int] = []
-        answer = {"code": 2}
+        for binary in (route.player, route.harness, route.validator):
+            binary.write_bytes(b"built")
+        return route
+
+    def test_the_sdl3_probe_is_asked_on_every_call(self) -> None:
+        """#4093 review: a probe's answer, pass or SKIP, is never reused by a later test."""
+        scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
+        self.addCleanup(scratch.cleanup)
+        binary_dir = Path(scratch.name)
+        route = self._built_route(binary_dir)
+        answers = iter([0, 0, 2, 0])
+        asked: list[int] = []
 
         def make(command, **_kwargs):
             self.assertIn("sdl3-check", command, "the binaries exist, so only the probe runs")
-            probes.append(answer["code"])
+            code = next(answers)
+            asked.append(code)
             return subprocess.CompletedProcess(
-                command, answer["code"], "", "" if answer["code"] == 0 else "the SDL3 dependency is missing")
+                command, code, "", "" if code == 0 else "the SDL3 dependency is missing")
 
         with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
-                patch.object(TestPlayerPackageRoute, "_sdl3_probes", {}), \
                 patch("shutil.which", return_value="tool"), patch("subprocess.run", side_effect=make):
-            for _ in range(2):
-                with self.assertRaises(unittest.SkipTest):
-                    route.skip_if_toolchain_unavailable()
-            self.assertEqual(probes, [2, 2], "a failed probe was reused")
-            answer["code"] = 0
             route.skip_if_toolchain_unavailable()
             route.skip_if_toolchain_unavailable()
-            self.assertEqual(probes, [2, 2, 0], "a passing probe runs once for the same inputs")
+            with self.assertRaises(unittest.SkipTest, msg="a pass was reused after the host changed"):
+                route.skip_if_toolchain_unavailable()
+            route.skip_if_toolchain_unavailable()
+        self.assertEqual(asked, [0, 0, 2, 0])
+
+    def test_a_compiler_moved_aside_behind_the_same_path_is_noticed(self) -> None:
+        """#4093 review: the real `make sdl3-check` on a copied MSYS2 UCRT64 SDL3 provider.
+
+        The provider's own bin/ holds a gcc.exe ahead of the installed toolchain on PATH. With
+        it there, the route goes on. Moved aside, the same PATH selects the installed GCC,
+        which is not the provider's toolchain, and the route skips with the Makefile's
+        remedy; restored, it goes on again. A probe answer kept by the route would miss both
+        changes, since the three binaries exist and no other Make run follows.
+        """
+        make = shutil.which("mingw32-make")
+        gcc = shutil.which("gcc")
+        installed = Path(gcc).resolve().parent.parent if gcc else None
+        if not (make and installed is not None and installed.name.lower() == "ucrt64"
+                and (installed / "include" / "SDL3" / "SDL.h").is_file()
+                and (installed / "lib" / "libSDL3.dll.a").is_file()
+                and (installed / "bin" / "SDL3.dll").is_file()):
+            self.skipTest("TOOLCHAIN_MISSING: needs mingw32-make and an MSYS2 UCRT64 GCC with its SDL3 package")
+        assert installed is not None
+        scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
+        self.addCleanup(scratch.cleanup)
+        provider = Path(scratch.name) / "ucrt64"
+        for relative in ("include/SDL3/SDL.h", "include/SDL3/SDL_version.h",
+                         "lib/libSDL3.dll.a", "bin/SDL3.dll", "bin/gcc.exe"):
+            (provider / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(installed / relative, provider / relative)
+        binary_dir = Path(scratch.name) / "build"
+        binary_dir.mkdir()
+        route = self._built_route(binary_dir)
+        environment = {"PATH": str(provider / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                       "SDL3_DIR": provider.as_posix()}
+        moved = provider / "gcc.exe.aside"
+        with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
+                patch.dict(os.environ, environment):
+            route.skip_if_toolchain_unavailable()
+            (provider / "bin" / "gcc.exe").replace(moved)
+            with self.assertRaisesRegex(unittest.SkipTest,
+                                        "SDL3 dependency is missing from the compiler's toolchain"):
+                route.skip_if_toolchain_unavailable()
+            moved.replace(provider / "bin" / "gcc.exe")
+            route.skip_if_toolchain_unavailable()
 
 
 class TestReleaseLayoutRules(unittest.TestCase):
@@ -1287,26 +1331,6 @@ ROUTE_MAKE_JOBS_SHARE_ENV = "NK_BUILD_JOBS"
 ROUTE_MAKE_JOB_BYTES = 512 * 1024**2
 
 
-def sdl3_probe_key(root: Path, build_root: Path, environment: Mapping[str, str]) -> str:
-    """What one `make sdl3-check` result may be reused for (#4032).
-
-    The probe's answer comes from the Makefile and its mk/ fragments as Make parses them in
-    this environment (PATH, the SDL3 and Vulkan locations), for this BUILD_ROOT, and from the
-    discovery code they run (tools/nk_doctor_checks.py, tools/vulkan_sdk.py). A change to any
-    of them gives another key, so the probe runs again. The SDL3 and Vulkan files that
-    discovery finds on disk are not in the key: only a passing probe is kept, and every build
-    after it discovers them again itself (skip_if_toolchain_unavailable).
-    """
-    digest = hashlib.sha256(build_root.as_posix().encode("utf-8") + b"\0")
-    for path in [root / "Makefile", *sorted((root / "mk").glob("*.mk")),
-                 root / "tools" / "nk_doctor_checks.py", root / "tools" / "vulkan_sdk.py"]:
-        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
-        digest.update(path.read_bytes() + b"\0")
-    for name, value in sorted(environment.items()):
-        digest.update(f"{name}={value}".encode("utf-8") + b"\0")
-    return digest.hexdigest()
-
-
 def copy_cached_objects(source_root: Path, destination_root: Path) -> None:
     """Copy each object of one object cache into another under the same key (#4032).
 
@@ -1363,6 +1387,53 @@ class TestObjectCacheSeed(unittest.TestCase):
                                      f"a stale seed was reused after its {what} changed")
                     self.assertFalse(fetched.exists())
 
+    def test_a_real_compile_s_key_follows_its_header_contents_and_flags(self):
+        """The key the planner gives an object (CompiledObjectReuse._key), with the host's GCC.
+
+        A header is read only by the compiler, so only the preprocessed input can carry it: an
+        edit to an included header, or to one found through CPATH, gives another key, and so
+        does a changed flag; the same inputs give the same key.
+        """
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("TOOLCHAIN_MISSING: needs a gcc on PATH to preprocess a real compile")
+        identity = package_cache.object_compiler_identity("gcc")
+        self.assertIsNotNone(identity)
+        assert identity is not None
+        with tempfile.TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            (work / "include").mkdir()
+            (work / "cpath").mkdir()
+            (work / "unit.c").write_text(
+                '#include "shown.h"\n#include <found.h>\nint value(void) { return SHOWN + FOUND; }\n',
+                encoding="utf-8")
+            (work / "include" / "shown.h").write_text("#define SHOWN 1\n", encoding="utf-8")
+            (work / "cpath" / "found.h").write_text("#define FOUND 1\n", encoding="utf-8")
+            environment = {**os.environ, "CPATH": str(work / "cpath")}
+
+            def key(flags: str = "-O2") -> str:
+                command = package_cache.parse_compile_command(
+                    f"gcc {flags} -Iinclude -c unit.c -o out/unit.o")
+                assert command is not None
+                preprocessed = subprocess.run(
+                    package_cache.preprocess_command(command), cwd=work, env=environment,
+                    capture_output=True, check=True).stdout
+                return str(package_cache.object_cache_key(
+                    command, compiler_identity_text=identity, build_dir="", preprocessed=preprocessed))
+
+            same = key()
+            self.assertEqual(key(), same)
+            changed = {"flags": key("-O0")}
+            (work / "include" / "shown.h").write_text("#define SHOWN 2\n", encoding="utf-8")
+            changed["an included header"] = key()
+            (work / "include" / "shown.h").write_text("#define SHOWN 1\n", encoding="utf-8")
+            self.assertEqual(key(), same, "restoring the header restores the key")
+            (work / "cpath" / "found.h").write_text("#define FOUND 2\n", encoding="utf-8")
+            changed["a header found through CPATH"] = key()
+            for what, other in changed.items():
+                with self.subTest(changed=what):
+                    self.assertNotEqual(other, same, f"a seeded object would be reused after {what} changed")
+
     def test_player_build_jobs_keep_to_the_machine_s_share(self):
         planner = "title_codegen_plan.package_build_jobs"
         with patch(planner, return_value=(8, "")):
@@ -1378,49 +1449,10 @@ class TestObjectCacheSeed(unittest.TestCase):
             self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "3"}), 2,
                              "the planner's memory bound still holds under a larger share")
 
-    def test_a_kept_sdl3_probe_is_reused_only_for_the_same_makefiles_environment_and_root(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch) / "checkout"
-            (root / "mk").mkdir(parents=True)
-            (root / "Makefile").write_text("include mk/sdl3.mk\n", encoding="utf-8")
-            (root / "mk" / "sdl3.mk").write_text("SDL3_DIR ?= /ucrt64\n", encoding="utf-8")
-            (root / "tools").mkdir()
-            for name in ("nk_doctor_checks.py", "vulkan_sdk.py"):
-                (root / "tools" / name).write_text("# discovery\n", encoding="utf-8")
-            build_root = Path(scratch) / "build"
-            environment = {"PATH": "/ucrt64/bin", "VULKAN_SDK": "/ucrt64"}
-
-            def key(build: Path = build_root, **variables: str) -> str:
-                return sdl3_probe_key(root, build, {**environment, **variables})
-
-            same = key()
-            self.assertEqual(same, key(), "the same inputs share one probe")
-            changed = {
-                "build root": key(Path(scratch) / "other-build"),
-                "PATH": key(PATH="/mingw64/bin"),
-                "a new variable": key(SDL3_DIR="/opt/sdl3"),
-            }
-            (root / "mk" / "sdl3.mk").write_text("SDL3_DIR ?= /opt/sdl3\n", encoding="utf-8")
-            changed["an mk fragment"] = key()
-            (root / "mk" / "new.mk").write_text("\n", encoding="utf-8")
-            changed["a new mk fragment"] = key()
-            (root / "Makefile").write_text("include mk/sdl3.mk mk/new.mk\n", encoding="utf-8")
-            changed["the Makefile"] = key()
-            for name in ("nk_doctor_checks.py", "vulkan_sdk.py"):
-                (root / "tools" / name).write_text("# discovery, changed\n", encoding="utf-8")
-                changed[name] = key()
-            for what, other in changed.items():
-                with self.subTest(changed=what):
-                    self.assertNotEqual(other, same, f"a kept probe was reused after {what} changed")
-            self.assertEqual(len(set(changed.values())), len(changed))
-
 
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
     object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
-    # One `make sdl3-check` result per sdl3_probe_key: the probe reads only the Makefile's
-    # parse-time SDL3 check, so a test need not parse it again while its inputs are the same.
-    _sdl3_probes: ClassVar[dict[str, subprocess.CompletedProcess]] = {}
     keep_scratch = False  # Set by build_failure_message for a build that had to pass; see _remove_scratch.
 
     @classmethod
@@ -1576,19 +1608,15 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The package route links SDL3; a host without the supported toolchain
         # is a SKIP carrying the Makefile's own remedy, not a failed route.
         make_name = "mingw32-make" if os.name == "nt" else "make"
-        probe_key = sdl3_probe_key(ROOT, self.binary_dir, os.environ)
-        probe = self._sdl3_probes.get(probe_key)
-        if probe is None:
-            probe = subprocess.run(
-                [make_name, "--no-print-directory", "sdl3-check",
-                 f"BUILD_ROOT={self.binary_dir.as_posix()}"],
-                cwd=ROOT, capture_output=True, text=True,
-            )
-            # Only a passing probe is kept. Every build after it runs Make's own SDL3
-            # discovery again, from the files on disk, so a kept pass can never stand in
-            # for a build; a failed probe (a SKIP) is asked again, never reused.
-            if probe.returncode == 0:
-                self._sdl3_probes[probe_key] = probe
+        # Asked afresh on every call, never kept (#4093 review): its answer depends on the
+        # compiler PATH selects, the SDL3 provider's files and the environment, any of
+        # which can change between two tests, and once the route's three binaries exist
+        # no other Make run in this check would notice.
+        probe = subprocess.run(
+            [make_name, "--no-print-directory", "sdl3-check",
+             f"BUILD_ROOT={self.binary_dir.as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
         self.skip_if_toolchain_unusable(probe)
         for binary in (self.player, self.harness, self.validator):
             if not binary.is_file():
