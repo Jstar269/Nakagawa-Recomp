@@ -5000,8 +5000,13 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         job = self.blocks["candidate_binary_l2"]
         name = "Stage the binary and runtime closure"
         self.assertLess(_ci_step_index(job, name), _ci_step_index(job, "Attest the complete staged binary bundle (SLSA Build L2)"))
+        # The runner's cmp (#4120): the MSYS2 packages the job installs hold none, so the name
+        # reaches the cmp of another program on the inherited PATH. That one maps a POSIX path
+        # such as /ucrt64/bin/SDL3.dll to a folder of its own, opens nothing, and exits 2
+        # without a word under -s. The step must decide without it.
         fixture = textwrap.dedent("""\
             printf '%s\\n' "$PATH" > nk-toolchain-path
+            cmp() { printf '%s\\n' "$*" >> foreign-cmp-calls; return 2; }
             pwsh() {
               while [[ $# -gt 1 && "$1" != -Sdl3DllPath ]]; do shift; done
               [[ "$1" == -Sdl3DllPath && "$2" == "$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")" ]] ||
@@ -5012,46 +5017,83 @@ class TrustedAttestationRouteTests(unittest.TestCase):
             }
             fixture_python() {
               [[ "$1 $2 $3" == "tools/stage_runtime_dlls.py --target dist/bin" ]] || return 99
-              case "$4 ${5-}" in
-                "--include-ui-fonts --runtime-manifest")
-                  if [[ "$TEST_DIFFERENT_DLL" == 1 ]]; then
-                    printf 'lOcked DLL' > dist/bin/SDL3.dll
-                  fi
+              case "$4" in
+                --include-ui-fonts)
+                  [[ "${5-}" == --runtime-manifest && $# -eq 5 ]] || return 99
+                  case "$TEST_STAGED" in
+                    same) ;;
+                    lost-source) rm "$MINGW_PREFIX/bin/SDL3.dll" ;;
+                    *) printf '%s' "$TEST_STAGED" > dist/bin/SDL3.dll ;;
+                  esac
                   sha256sum dist/bin/SDL3.dll > runtime-fixture.sha256
                   ;;
-                "--verify-runtime-manifest ")
-                  sha256sum --check --status runtime-fixture.sha256 || return
-                  echo "fixture runtime manifest verified" >&2
+                --verify-runtime-manifest)
+                  "$TEST_PYTHON" stage_fixture.py "$@"
                   ;;
                 *) return 99 ;;
               esac
             }
         """)
-        for different in (False, True):
-            with self.subTest(different=different), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
+        # The real stager decides; only its manifest verification, which needs real binaries
+        # and their notices, is replaced by the fixture's digest check.
+        driver = textwrap.dedent(f"""\
+            import subprocess
+            import sys
+            from unittest import mock
+
+            sys.path.insert(0, {str(ROOT / "tools")!r})
+            import stage_runtime_dlls
+
+            def verified(target):
+                subprocess.run(["sha256sum", "--check", "--status", "runtime-fixture.sha256"], check=True)
+                print("fixture runtime manifest verified", file=sys.stderr)
+                return {{"files": []}}
+
+            assert sys.argv[1] == "tools/stage_runtime_dlls.py", sys.argv
+            with mock.patch.object(stage_runtime_dlls, "verify_runtime_manifest", verified):
+                raise SystemExit(stage_runtime_dlls.main(sys.argv[2:]))
+        """)
+        contents = b"locked DLL"
+        cases = (
+            ("same", contents, ""),
+            ("lOcked DLL", b"lOcked DLL", "STAGED_FILE_MISMATCH"),
+            ("locked DLL!", b"locked DLL!", "STAGED_FILE_MISMATCH"),
+            ("locked DL", b"locked DL", "STAGED_FILE_MISMATCH"),
+            ("lost-source", contents, "STAGED_FILE_UNREADABLE"),
+        )
+        for staged_as, staged_bytes, diagnostic in cases:
+            with self.subTest(staged=staged_as), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
                 root = Path(tmp)
                 prefix = root / "ucrt64"
                 (prefix / "bin").mkdir(parents=True)
-                contents = b"locked DLL"
                 (prefix / "bin" / "SDL3.dll").write_bytes(contents)
                 (root / "build" / "production-smoke").mkdir(parents=True)
                 (root / "build" / "nakagawa_player.exe").write_bytes(b"fixture player")
                 (root / "build" / "production-smoke" / "production_smoke.exe").write_bytes(b"fixture smoke")
                 (root / "toolchain.json").write_text("{}", encoding="utf-8")
+                (root / "stage_fixture.py").write_text(driver, encoding="utf-8")
                 result = self._run_candidate_msys2_step(
-                    name, fixture, root, PYTHON="fixture_python", MINGW_PREFIX=_bash_path(prefix),
+                    name, fixture, root, PYTHON="fixture_python", TEST_PYTHON=_bash_path(sys.executable),
+                    MINGW_PREFIX=_bash_path(prefix),
                     NAKAGAWA_TOOLCHAIN_JSON=_bash_path(root / "toolchain.json"),
-                    TEST_DIFFERENT_DLL=str(int(different)),
+                    TEST_STAGED=staged_as,
                 )
-                self.assertEqual(result.returncode, int(different), result.stderr)
+                failed = bool(diagnostic)
+                self.assertEqual(result.returncode, int(failed), result.stderr)
+                # Nothing in the step asks a program outside the pinned toolchain to compare.
+                self.assertFalse((root / "foreign-cmp-calls").exists(), result.stderr)
                 diagnostics = result.stderr.splitlines()
-                self.assertEqual(len(diagnostics), 1 + different, result.stderr)
+                self.assertEqual(len(diagnostics), 1 + failed, result.stderr)
                 self.assertEqual(diagnostics[0], "fixture runtime manifest verified")
                 staged = root / "dist" / "bin" / "SDL3.dll"
-                self.assertEqual(staged.read_bytes(), b"lOcked DLL" if different else contents)
-                self.assertEqual((root / "dist" / "toolchain.json").exists(), not different)
-                if different:
-                    self.assertTrue(diagnostics[1].startswith("SDL3_STAGED_DLL_MISMATCH:"), result.stderr)
+                self.assertEqual(staged.read_bytes(), staged_bytes)
+                self.assertEqual((root / "dist" / "toolchain.json").exists(), not failed)
+                if failed:
+                    self.assertTrue(diagnostics[1].startswith(f"stage_runtime_dlls: FAIL: {diagnostic}: "), result.stderr)
+                else:
+                    # The separator is the step's Python's: a MinGW build under MSYSTEM prints "/".
+                    self.assertRegex(result.stdout, r"SDL3\.dll in dist[\\/]bin has the bytes of ")
+                    self.assertIn(f"(SHA-256 {hashlib.sha256(contents).hexdigest()})", result.stdout)
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
         for name, context in (("pull_request_target", self._target()), ("workflow_run", self._ci()),
