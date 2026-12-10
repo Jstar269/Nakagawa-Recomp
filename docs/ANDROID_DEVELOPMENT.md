@@ -214,6 +214,49 @@ no C or C++ source files in the project. The function is
 `Java_io_github_jstar269_nakagawa_LauncherActivity_nativeImportEnvironment` in
 `src/core/nk_platform_posix.c`, which `libmain.so` links through `nakagawa_core` and exports.
 
+### Check that the release APK is reproducible
+
+Two builds of one commit give the same unsigned release APK, byte for byte
+([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004),
+[#4005](https://github.com/Jstar269/Nakagawa-Recomp/issues/4005)): the check a distribution that
+rebuilds the app, such as F-Droid, makes before it ships the owner-signed APK. Check it from two
+fresh clones of the commit at two different paths, each fetching its own SDL3 sources:
+
+```bash
+git clone https://github.com/Jstar269/Nakagawa-Recomp.git first
+git clone https://github.com/Jstar269/Nakagawa-Recomp.git second/nakagawa-recomp
+git -C first checkout --detach <commit>
+git -C second/nakagawa-recomp checkout --detach <commit>
+gradle -p first/android assembleRelease -Pnk.abis=arm64-v8a
+gradle -p second/nakagawa-recomp/android assembleRelease -Pnk.abis=arm64-v8a
+python first/tools/package_repro_check.py \
+  first/android/app/build/outputs/apk/release/app-release-unsigned.apk \
+  second/nakagawa-recomp/android/app/build/outputs/apk/release/app-release-unsigned.apk
+```
+
+An APK is a ZIP, so `tools/package_repro_check.py` ([`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#check-that-the-package-is-reproducible))
+compares it: identical files print `IDENTICAL` and the SHA-256 and exit 0; otherwise it names each
+entry that differs and how (content, order, time, flags, compression). For a native library that
+differs, compare the two `lib/arm64-v8a/*.so` with the NDK's `llvm-readelf` and `llvm-objdump`.
+
+What keeps the two builds equal:
+
+- The Android Gradle plugin writes the APK's entries in a fixed order with fixed times.
+- The native build maps the checkout, the SDL3 sources, its own build folder and the NDK to fixed
+  names (`-ffile-prefix-map` in `android/app/CMakeLists.txt`), so no path of the build machine is in
+  a library. A scan of the launcher-only release APK found no build folder, user folder or scratch
+  path in any entry.
+- The About page's build date is the commit's time, or `SOURCE_DATE_EPOCH` when it is set
+  (`NK_PLAYER_BUILD_EPOCH` in `CMakeLists.txt`). A build outside a Git checkout with no
+  `SOURCE_DATE_EPOCH` has no build date, and its `libmain.so` differs from a checkout's.
+
+Measured on Windows 11 with the versions under [Prerequisites](#prerequisites) and the JDK of
+Android Studio, from two clones at different paths sharing one Gradle cache: the two APKs were
+identical. Not yet measured: builds on two machines, on Linux (F-Droid builds on Debian), with
+another JDK, or with `nk.demos`, `nk.titles`
+or `nk.toolchain`. Compare unsigned APKs: signing adds the signature to the file, so a signed APK
+never equals an unsigned build.
+
 ### A title library from the package route
 
 The Makefile builds a title for Android when `NK_TARGET=android`. The compile goal then links
