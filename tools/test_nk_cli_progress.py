@@ -891,7 +891,7 @@ class NkCliProgressTests(unittest.TestCase):
         for opened in (traced, f"-lvulkan ({traced})", f"({traced})member.o"):
             with self.subTest(opened=opened):
                 self.assertEqual(probe(header + failed, environ,
-                                       f"/tmp/cc1.o\n{opened}\n"
+                                       f"cc1.o\n{opened}\n"
                                        "/usr/bin/ld: cannot find -lSDL3: No such file or directory\n"),
                                  (True, True))
         # No answer is never "found": the link failed and reached no Vulkan library (a file
