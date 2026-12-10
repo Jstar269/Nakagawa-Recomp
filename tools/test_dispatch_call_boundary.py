@@ -1770,8 +1770,8 @@ class _SharedObjects:
 
     def __init__(self) -> None:
         self._folder: scratch_dir.TemporaryDirectory | None = None
-        #: key -> (object, the files its compile read, the digest of their contents)
-        self._objects: dict[tuple[object, ...], tuple[Path, tuple[str, ...], str]] = {}
+        #: key -> (object, the files its compile read or None if that list is not trusted, their digest)
+        self._objects: dict[tuple[object, ...], tuple[Path, tuple[str, ...] | None, str]] = {}
         self._builds: dict[tuple[object, ...], tuple[Path, str, str]] = {}
         self._sets = 0
         self._config: tuple[tuple[str, ...], subprocess.CompletedProcess[str], bytes] | None = None
@@ -1863,7 +1863,8 @@ class _SharedObjects:
         key = (label, keyed, _digest(source), _digest(header), tuple(copies), sources)
         with self._lock:
             found = self._objects.get(key)
-            if found is not None and _read_files_digest(found[1], found[0].parent) == found[2]:
+            if (found is not None and found[1] is not None
+                    and _read_files_digest(found[1], found[0].parent) == found[2]):
                 return found[0]
             # No object yet, or a file its compile read (a header the key does not name) has other
             # content now: compile it again.
@@ -1883,20 +1884,98 @@ class _SharedObjects:
             if result.returncode != 0 or not obj.is_file():
                 return None   # the build compiles the unit itself and reports the compiler's error
             read = _dependency_files(depfile)
-            self._objects[key] = (obj, read, _read_files_digest(read, folder))
+            self._objects[key] = (obj, read, "" if read is None else _read_files_digest(read, folder))
             return obj
 
 
 _SHARED_OBJECTS = _SharedObjects()
 
 
-def _dependency_files(depfile: Path) -> tuple[str, ...]:
-    """The files a compile read, from the make rule ``-MD -MF`` wrote (none if it wrote none)."""
-    if not depfile.is_file():
-        return ()
-    text = depfile.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
-    _target, _colon, prerequisites = text.partition(": ")
-    return tuple(sorted(set(re.findall(r"(?:\\ |\S)+", prerequisites))))
+def _make_words(text: str) -> list[str] | None:
+    """The words of a make rule as gcc writes it with ``-MD``, each with gcc's escapes undone.
+
+    gcc escapes a prerequisite's name for make: a space or tab gets a backslash (and each backslash
+    before it is doubled), a ``#`` gets a backslash, a ``$`` is doubled, and a rule continues past
+    a backslash at the end of a line. Anything else, a drive letter's colon included, is written as
+    it is. Text that holds something gcc does not write (a ``#`` or ``$`` outside those escapes) is
+    not read at all: None, so the caller does not trust the list."""
+    words: list[str] = []
+    word: list[str] = []
+    started = False
+
+    def end_word() -> None:
+        nonlocal started
+        if started:
+            words.append("".join(word))
+            word.clear()
+            started = False
+
+    index, size = 0, len(text)
+    while index < size:
+        char = text[index]
+        if char == "\\":
+            end = index
+            while end < size and text[end] == "\\":
+                end += 1
+            run, following = end - index, (text[end] if end < size else "")
+            if following in "\r\n" and following and run == 1:
+                end_word()   # a continuation line
+                index = end
+                while index < size and text[index] in "\r\n":
+                    index += 1
+                continue
+            if following in " \t" and following and run % 2 == 1:
+                word.append("\\" * ((run - 1) // 2) + following)   # an escaped space or tab
+                started = True
+                index = end + 1
+            elif following == "#":
+                word.append("\\" * (run - 1) + "#")   # an escaped `#`: the last backslash is the escape
+                started = True
+                index = end + 1
+            else:
+                word.append("\\" * run)
+                started = True
+                index = end
+        elif char == "$":
+            if text[index + 1:index + 2] != "$":
+                return None
+            word.append("$")
+            started = True
+            index += 2
+        elif char == "#":
+            return None
+        elif char in " \t\r\n":
+            end_word()
+            index += 1
+        else:
+            word.append(char)
+            started = True
+            index += 1
+    end_word()
+    return words
+
+
+def _dependency_files(depfile: Path, check_exist: bool = True) -> tuple[str, ...] | None:
+    """The files a compile read, from the make rule ``-MD -MF`` wrote, or None when that list cannot
+    be trusted: the file is missing or empty, is not one rule (``target: prerequisites``), holds
+    make syntax gcc does not write, or (``check_exist``) names a file that is not there after a compile
+    that succeeded. An object with no trusted list is never reused."""
+    try:
+        text = depfile.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    words = _make_words(text)
+    if not words:
+        return None
+    if words[0].endswith(":") and len(words[0]) > 1:
+        prerequisites = words[1:]
+    elif len(words) > 1 and words[1] == ":":
+        prerequisites = words[2:]
+    else:
+        return None
+    if check_exist and not all(Path(name).is_file() for name in prerequisites):
+        return None
+    return tuple(sorted(set(prerequisites)))
 
 
 def _read_files_digest(files: tuple[str, ...], own_folder: Path) -> str:
@@ -1905,7 +1984,7 @@ def _read_files_digest(files: tuple[str, ...], own_folder: Path) -> str:
     as absent, so an object compiled against it is not reused."""
     digest = hashlib.sha256()
     for name in files:
-        path = Path(name.replace("\\ ", " "))
+        path = Path(name)
         if own_folder in path.parents:
             continue
         digest.update(name.encode("utf-8"))
@@ -4595,6 +4674,8 @@ class SharedRuntimeObjectTests(unittest.TestCase):
     def test_a_harness_object_is_reused_only_for_the_same_text_copies_flags_and_header(self) -> None:
         def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
             Path(command[-1]).write_bytes(b"object")
+            # What gcc -MD -MF writes: the rule for the object, here naming nothing else it read.
+            Path(command[command.index("-MF") + 1]).write_text(f"{Path(command[-1]).name}:\n", encoding="utf-8")
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
@@ -4801,9 +4882,88 @@ class SharedRuntimeObjectTests(unittest.TestCase):
             self.assertEqual(self.objects.object_for(work / self._HARNESS, flags, work), second)
             self.assertEqual(gcc.call_count, 2)
 
+    def test_the_dependency_list_reader_undoes_every_make_escape(self) -> None:
+        def parsed(text: str) -> tuple[str, ...] | None:
+            depfile = Path(tmp) / "unit.d"
+            depfile.write_bytes(text.encode("utf-8"))
+            return _dependency_files(depfile, check_exist=False)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            self.assertEqual(parsed("t.o: a.h b.h\n"), ("a.h", "b.h"))
+            self.assertEqual(parsed("t.o: dir\\#x/a.h\n"), ("dir#x/a.h",))
+            self.assertEqual(parsed("t.o: sp\\ ace/a.h\n"), ("sp ace/a.h",))
+            self.assertEqual(parsed("t.o: d$$/a.h\n"), ("d$/a.h",))
+            self.assertEqual(parsed("t.o: a.h \\\n b.h \\\r\n c.h\n"), ("a.h", "b.h", "c.h"))
+            self.assertEqual(parsed("C:/x/t.o: C:/x/a.h C:/y/b.h\n"), ("C:/x/a.h", "C:/y/b.h"))
+            self.assertEqual(parsed("t.o: C:\\dir\\a.h\n"), ("C:\\dir\\a.h",))
+            # A backslash before a space is doubled and the space escaped (three in all); before a
+            # `#` the `#` is escaped (two in all); before `$$` it stays as it is.
+            self.assertEqual(parsed("t.o: a\\\\\\ b.h\n"), ("a\\ b.h",))
+            self.assertEqual(parsed("t.o: dir\\\\#x.h\n"), ("dir\\#x.h",))
+            self.assertEqual(parsed("t.o: a\\$$b.h\n"), ("a\\$b.h",))
+            self.assertIsNone(parsed("t.o: a\\$b.h\n"), "a backslash before `$` is not an escape make writes")
+            # What it cannot read with certainty is not a list at all.
+            for text in ("", "no colon here\n", "t.o: a$b.h\n", "t.o: a#b.h\n", "t.o: a$\n"):
+                self.assertIsNone(parsed(text), text)
+
+    def test_a_harness_object_rebuilds_for_a_changed_header_under_any_directory_name(self) -> None:
+        """Real compiler: the dependency list names the header under a path with characters make
+        escapes or the reader could misread, and a replacement of the same size and time rebuilds
+        the object (it does not fall back on a header it believes absent)."""
+        names = ["plain", "hash#dir", "sp ace", "dollar$dir", "pct%dir", "eq=dir", "caf\u00e9", "a #$%= \u00e9 z"]
+        for name in names:
+            with self.subTest(directory=name), scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir()
+                include = root / name / "inc"
+                include.mkdir(parents=True)
+                header = include / "sr_coro.h"
+                header.write_text("#define STARTUP_MARK 1\n", encoding="utf-8")
+                stat = header.stat()
+                (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+                (work / self._HARNESS).write_text('#include "sr_coro.h"\nint harness_mark = STARTUP_MARK;\n',
+                                                  encoding="utf-8")
+                flags = ["-O0", "-I", str(work), "-I", str(include)]
+                first = self.objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(first)
+                header.write_text("#define STARTUP_MARK 2\n", encoding="utf-8")   # the same size
+                os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))        # and the same time
+                second = self.objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(second)
+                self.assertNotEqual(second, first, f"the object built from the old header under {name!r} was reused")
+
+    def test_a_dependency_list_that_cannot_be_read_never_lets_an_object_be_reused(self) -> None:
+        listings = {
+            "unparsable": "{obj}: a$b.h\n",
+            "empty": "",
+            "names a missing file": "{obj}: {missing}\n",
+        }
+        for label, listing in listings.items():
+            with self.subTest(listing=label), scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                    mock.patch(f"{__name__}._gcc") as gcc:
+                work = Path(tmp)
+                (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+                (work / self._HARNESS).write_text("int harness;\n", encoding="utf-8")
+
+                def fake_gcc(command: list[str], listing: str = listing, work: Path = work
+                              ) -> subprocess.CompletedProcess[str]:
+                    Path(command[-1]).write_bytes(b"object")
+                    Path(command[command.index("-MF") + 1]).write_text(
+                        listing.format(obj=command[-1], missing=(work / "gone.h").as_posix()), encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                gcc.side_effect = fake_gcc
+                flags = ["-O0", "-I", str(work)]
+                for _build in range(2):
+                    self.assertIsNotNone(self.objects.object_for(work / self._HARNESS, flags, work))
+                self.assertEqual(gcc.call_count, 2, "an object whose dependency list is unreliable was reused")
+
     def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
         def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
             Path(command[-1]).write_bytes(b"object")
+            # What gcc -MD -MF writes: the rule for the object, here naming nothing else it read.
+            Path(command[command.index("-MF") + 1]).write_text(f"{Path(command[-1]).name}:\n", encoding="utf-8")
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
