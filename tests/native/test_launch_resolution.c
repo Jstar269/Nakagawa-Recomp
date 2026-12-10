@@ -8094,8 +8094,7 @@ int main(int argc, char **argv) {
            "which Android does through TitleActivity; every other subtest passed\n");
     return 77;
 #else
-    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0 ||
-        s_fixture_path_legs_not_run > 0) {
+    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0) {
         native_test_assert_real_config_untouched();
         if (s_link_legs_not_run > 0)
             printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review "
@@ -8105,11 +8104,6 @@ int main(int argc, char **argv) {
             printf("SKIP launch_resolution_test (exit 77): %d Memory Stick Bring In leg(s) were "
                    "NOT_RUN because their paths pass this host's file-path limit; each is named "
                    "above (#3854)\n", s_path_limit_legs_not_run);
-        if (s_fixture_path_legs_not_run > 0)
-            printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
-                   "NOT_RUN because their paths pass this host's file-path limit; each is "
-                   "named above (#3859)\n",
-                   s_fixture_path_legs_not_run);
         printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }
