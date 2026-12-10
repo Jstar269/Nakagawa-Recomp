@@ -103,12 +103,13 @@ states. Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
-**Try it without a game:** [download v0.0.4](#download) for Windows 11, extract the ZIP and start
-`bin\nakagawa_player.exe`. The library's **TEST THIS PC** row has two demos the project wrote, a rotating 3D cube
-and a small Breakout game, which need no game files.
+**Try it without a game:** start with [Your first game on Windows](docs/FIRST_GAME.md). It checks the
+[download](#download) and walks you through the two demos in the library's **TEST THIS PC** row, a rotating 3D cube
+and a small Breakout game that the project wrote and that need no game files.
 
-**To play a game you own:** drag its disc image (`.iso`, `.cso`, `.zso` or `.chd`), or the `EBOOT.PBP` of a PSN
-release, into the player window, then press **BUILD PACKAGE** and **PLAY**. A first build takes several minutes. [Download](#download) has the steps and what you need.
+**To play a game you own:** follow the same guide. It uses the tested disc, *Hot Shots Tennis: Get a Grip*
+(UCUS98701), and explains each step from adding the disc to your saves. [Download](#download) lists the file formats
+the player takes and what you need.
 
 **If you're stuck:** ask in [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help) on
 Discussions; [Getting help](#getting-help) says where each kind of question goes.
@@ -191,10 +192,9 @@ your own copy of its game.
 [Download v0.0.4](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4), the latest release: one ZIP for
 Windows 11, 64-bit. It includes the build tools, so there is nothing else to install.
 
-1. Extract the ZIP and start `bin\nakagawa_player.exe`.
-2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
-   on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
-3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
+Follow [Your first game on Windows](docs/FIRST_GAME.md) to check the download, extract it, try a demo and prepare your
+own disc. Nakagawa decrypts your own disc
+on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.4.md) say what works, what doesn't, and

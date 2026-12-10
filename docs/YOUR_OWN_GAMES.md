@@ -47,12 +47,15 @@ Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the ga
 
 Before you add a game, you can check that Nakagawa runs on your PC. When the
 showcase demos come with your copy of the player, the library lists them in
-their own **Test this PC** row, apart from your games. Play one to check that
-graphics, sound and controls work ([`SHOWCASE.md`](SHOWCASE.md)).
+their own **Test this PC** row, apart from your games. On Windows,
+[Your first game](FIRST_GAME.md) checks the download and tests the demos, with
+the keyboard and controller controls; [`SHOWCASE.md`](SHOWCASE.md) has the demos' own detail.
 
-What to expect: adding an ISO identifies the disc and shows a checklist of what
-will and won't work. **BUILD PACKAGE** recompiles the game while you watch, and
-**PLAY** starts it once the package checks out. For most retail discs the
+What to expect: for the Windows walkthrough, use [Your first game](FIRST_GAME.md).
+Adding an image identifies the disc and prepares it; the
+[compatibility record](COMPATIBILITY.md), not a successful import alone, says
+how far a game is known to run. **BUILD PACKAGE** recompiles the game while you
+watch, and **PLAY** starts it once the package checks out. For most retail discs the
 player first decrypts the game's program from your own disc, on your PC. Building needs a
 C toolchain (Python, GCC and GNU Make). The release ZIP carries the exact versions
 it needs. A player built from source can download them after you agree once, or

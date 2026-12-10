@@ -215,8 +215,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Every game's saves are on one shared Memory
-  Stick in the `saves` folder, as on a PSP: [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. On `main`, Windows packaged games keep their saves on one
+  shared Memory Stick in the `saves` folder, as on a PSP: [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
+  The v0.0.4 player keeps each game's saves in its own `saves/<DISC_ID>` folder.
 - **If you used an earlier Linux or macOS build.** While any of its folders exists, Nakagawa keeps
   using it, even an empty one: on Linux `~/.local/share/nakagawa-recomp` (or
   `$XDG_DATA_HOME/nakagawa-recomp`), its `saves` folder, and `~/.config/nakagawa-recomp` (or
@@ -314,7 +315,7 @@ folder holds:
 | In `saves/` | What it is |
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds every game's saves |
-| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.3. Nakagawa copies from them once and never changes or deletes them, so an older player still reads them |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. Nakagawa copies from them once and never changes or deletes them, so an older player still reads them |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
@@ -343,7 +344,7 @@ in later with **Bring in** on the game's Saves page, which copies a save from th
 and never overwrites one: when the stick already has a different version, the stick's stays and the
 old folder's goes to `Kept copies`.
 
-**Before you go back to an older player.** An older player (v0.0.3 or earlier) does not know the
+**Before you go back to an older player.** An older player (v0.0.4 or earlier) does not know the
 shared stick and reads only the per-game folders, which hold your saves as they were before the
 move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
 `saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
