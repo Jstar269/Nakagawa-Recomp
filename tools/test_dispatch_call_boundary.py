@@ -5183,23 +5183,74 @@ class SharedRuntimeObjectTests(unittest.TestCase):
         self.assertEqual(outputs, ["1", "2", "2"])
         self.assertEqual(counts, [1, 2, 3])
 
-    def test_every_entry_point_that_builds_compiles_and_links_each_time_it_is_called(self) -> None:
+    @staticmethod
+    def _link_commands(commands: list[list[str]]) -> list[list[str]]:
+        """The compiler commands that link an executable (an ``-o`` and no ``-c``): what really ran."""
+        return [command for command in commands if "-o" in command and "-c" not in command]
+
+    def test_every_entry_point_that_builds_links_a_real_executable_each_time_it_is_called(self) -> None:
         """Every function of this module that builds something (``_build_depth_probe``, ``_build_and_run_stack_census``,
-        ``_build_and_run``) reaches the compiler through ``_compile_and_link`` on every call: two identical calls
-        link twice, with real gcc, and no finished build is served from an earlier call."""
-        entries = {
-            "_build_depth_probe": lambda work: _build_depth_probe(_linked_recursion(), work),
+        ``_build_and_run``) runs the compiler's link command on every call: two identical calls make two real
+        gcc link invocations (counted at ``_gcc``, below ``_compile_and_link``, so a helper that returns an
+        earlier executable before calling gcc is seen), and each call's build succeeded."""
+        entries: dict[str, Callable[[Path], bool]] = {
+            "_build_depth_probe": lambda work: _build_depth_probe(_linked_recursion(), work)[0] is not None,
             "_build_and_run_stack_census": lambda work: _build_and_run_stack_census(
-                (0x03E00008, 0x00000000), "SR_STACK_CENSUS_COMPLETE"),
-            "_build_and_run": lambda work: _build_and_run(),
+                (0x03E00008, 0x00000000), "SR_STACK_CENSUS_COMPLETE")[0] == 0,
+            "_build_and_run": lambda work: _build_and_run()[0] == 0,
         }
+        real_gcc = _gcc
         for name, call in entries.items():
-            with self.subTest(entry=name), mock.patch(f"{__name__}._compile_and_link",
-                                                       wraps=_compile_and_link) as linked:
+            commands: list[list[str]] = []
+
+            def recording(command: list[str], log: list[list[str]] = commands) -> subprocess.CompletedProcess[str]:
+                log.append(list(command))
+                return real_gcc(command)
+
+            with self.subTest(entry=name), mock.patch(f"{__name__}._gcc", side_effect=recording):
                 for _ in range(2):
                     with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
-                        call(Path(tmp))
-                self.assertEqual(linked.call_count, 2, f"{name} did not link on every call")
+                        self.assertTrue(call(Path(tmp)), f"{name}: the build did not succeed")
+                links = self._link_commands(commands)
+                self.assertEqual(len(links), 2, f"{name}: gcc linked {len(links)} times for two builds")
+
+    def test_a_changed_shared_object_is_relinked_into_the_executable(self) -> None:
+        """The link helper's own decision, with a shared object among its inputs: after the object is compiled
+        again (the compiler behind the command changed), the executable is linked again and prints the new
+        marker; an unchanged object is still linked again (nothing is served from an earlier link)."""
+        gcc = shutil.which("gcc")
+        assert gcc is not None
+        real_gcc = _gcc
+        commands: list[list[str]] = []
+
+        def recording(command: list[str]) -> subprocess.CompletedProcess[str]:
+            commands.append(list(command))
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=recording):
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(self._SWITCH_HARNESS, encoding="utf-8")
+            (work / "main.c").write_text(self._MARKER_MAIN, encoding="utf-8")
+            driver = root / ("cc.cmd" if os.name == "nt" else "cc")
+            self._write_driver(driver, gcc, "-DNK_CC_MARK=1")
+            flags = ["-O0", "-I", str(work)]
+            exe = work / "linked.exe"
+            outputs: list[str] = []
+            with mock.patch(f"{__name__}.CC", str(driver)):
+                for step in range(3):
+                    if step == 1:
+                        stat = driver.stat()
+                        self._write_driver(driver, gcc, "-DNK_CC_MARK=2")
+                        os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    result = _compile_and_link(flags, [work / self._HARNESS, work / "main.c"], exe, work)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    outputs.append(subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip())
+            self.assertEqual(outputs, ["1", "2", "2"])
+            self.assertEqual(len(self._link_commands(commands)), 3, "each build must run gcc's link command")
 
     def test_a_driver_replaced_at_the_same_path_compiles_again_in_one_process(self) -> None:
         """The compiler behind one command changes inside a run: its record no longer vouches for the object."""
