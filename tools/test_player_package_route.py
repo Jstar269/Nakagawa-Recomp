@@ -47,7 +47,7 @@ import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
-from typing import ClassVar, Mapping
+from typing import Callable, ClassVar, Mapping, ParamSpec, TypeVar
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -122,6 +122,23 @@ HOMEBREW_FIXTURE = ROOT / "tests" / "fixtures" / "pspdev_phase5"
 # tests/fixtures/homebrew_view/Makefile: it opens its own files by relative path.
 HOMEBREW_VIEW_FIXTURE = ROOT / "tests" / "fixtures" / "homebrew_view"
 HOMEBREW_SOURCES = ("main.c", "Makefile")
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def assert_proceeds(case: unittest.TestCase, call: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """call(*args, **kwargs), where a test needs it to go on: a SkipTest it raises is a failure.
+
+    unittest reports a SkipTest that reaches it as a skipped case, which exits 0, so a
+    check that a step goes on (or fails) would pass by being skipped. A test keeps its own
+    skip for a host without its prerequisites, decided before its scenario starts.
+    """
+    try:
+        return call(*args, **kwargs)
+    except unittest.SkipTest as skipped:
+        case.fail(f"{getattr(call, '__name__', call)} was skipped where it must go on: {skipped}")
 
 
 def prebuilt_homebrew_eboot(source_dir: Path, out_dir: Path) -> Path | None:
@@ -709,12 +726,15 @@ class TestHomebrewPrebuilt(unittest.TestCase):
                 lines.append(f"{digest}  {path.relative_to(self.prebuilt).as_posix()}")
         (self.prebuilt / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def build(self, environment: dict[str, str]) -> Path:
+    def build(self, environment: dict[str, str], *, may_skip: bool = False) -> Path:
+        """The build under environment; a SkipTest from it fails the case unless may_skip."""
         with patch.dict(os.environ, environment, clear=False):
             for name in (HOMEBREW_PREBUILT, HOMEBREW_REQUIRED):
                 if name not in environment:
                     os.environ.pop(name, None)
-            return build_homebrew_eboot(self.root / "out")
+            if may_skip:
+                return build_homebrew_eboot(self.root / "out")
+            return assert_proceeds(self, build_homebrew_eboot, self.root / "out")
 
     def test_checked_program_is_used_without_pspdev(self) -> None:
         eboot = self.build({HOMEBREW_PREBUILT: str(self.prebuilt), HOMEBREW_REQUIRED: "1"})
@@ -747,15 +767,18 @@ class TestHomebrewPrebuilt(unittest.TestCase):
     def test_local_run_without_prebuilt_or_pspdev_skips(self) -> None:
         with patch("test_profile_zero_e2e._pspdev_backend", return_value=None):
             with self.assertRaises(unittest.SkipTest):
-                self.build({})
+                self.build({}, may_skip=True)
 
-    def _route_toolchain(self, environment: dict[str, str]) -> None:
+    def _route_toolchain(self, environment: dict[str, str], *, may_skip: bool = False) -> None:
         route = TestPlayerPackageRoute("test_homebrew_finds_its_own_files_in_its_memory_stick_folder")
         with patch.dict(os.environ, environment, clear=False), patch.object(
             TestPlayerPackageRoute, "skip_if_toolchain_unavailable",
             side_effect=unittest.SkipTest("WINDOWS_ONLY: git is not on PATH"),
         ):
-            route.require_homebrew_toolchain()
+            if may_skip:
+                route.require_homebrew_toolchain()
+            else:
+                assert_proceeds(self, route.require_homebrew_toolchain)
 
     def test_required_route_fails_when_its_toolchain_is_missing(self) -> None:
         with self.assertRaisesRegex(AssertionError, "the route cannot run: WINDOWS_ONLY"):
@@ -763,7 +786,7 @@ class TestHomebrewPrebuilt(unittest.TestCase):
 
     def test_local_route_skips_when_its_toolchain_is_missing(self) -> None:
         with self.assertRaises(unittest.SkipTest):
-            self._route_toolchain({HOMEBREW_REQUIRED: "0"})
+            self._route_toolchain({HOMEBREW_REQUIRED: "0"}, may_skip=True)
 
 
 class TestRouteToolchainProbe(unittest.TestCase):
@@ -793,10 +816,7 @@ class TestRouteToolchainProbe(unittest.TestCase):
     def test_player_build_failure_fails_the_route(self) -> None:
         with self.assertRaisesRegex(AssertionError, r"^the player package route needs nakagawa_player; "
                                                     r"build failed \(exit 2\):\nplayer\.c:1: error"):
-            try:
-                self._probe("player.c:1: error: expected ';'")
-            except unittest.SkipTest as skipped:
-                self.fail(f"a player that does not build was reported as SKIP: {skipped}")
+            assert_proceeds(self, self._probe, "player.c:1: error: expected ';'")
 
     def test_missing_sdl3_still_skips(self) -> None:
         with self.assertRaisesRegex(unittest.SkipTest, "SDL3 dependency is missing"):
@@ -830,11 +850,11 @@ class TestRouteToolchainProbe(unittest.TestCase):
 
         with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
                 patch("shutil.which", return_value="tool"), patch("subprocess.run", side_effect=make):
-            route.skip_if_toolchain_unavailable()
-            route.skip_if_toolchain_unavailable()
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
             with self.assertRaises(unittest.SkipTest, msg="a pass was reused after the host changed"):
                 route.skip_if_toolchain_unavailable()
-            route.skip_if_toolchain_unavailable()
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
         self.assertEqual(asked, [0, 0, 2, 0])
 
     def test_a_compiler_moved_aside_behind_the_same_path_is_noticed(self) -> None:
@@ -870,13 +890,13 @@ class TestRouteToolchainProbe(unittest.TestCase):
         moved = provider / "gcc.exe.aside"
         with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
                 patch.dict(os.environ, environment):
-            route.skip_if_toolchain_unavailable()
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
             (provider / "bin" / "gcc.exe").replace(moved)
             with self.assertRaisesRegex(unittest.SkipTest,
                                         "SDL3 dependency is missing from the compiler's toolchain"):
                 route.skip_if_toolchain_unavailable()
             moved.replace(provider / "bin" / "gcc.exe")
-            route.skip_if_toolchain_unavailable()
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
 
 
 class TestReleaseLayoutRules(unittest.TestCase):
