@@ -1115,7 +1115,7 @@ A file that covers both kana and Hangul, or neither, names no slot and is skippe
 
 If you already copied your own PSP's fonts into a folder for another program, point the import at that folder; replacement fonts that other programs ship in place of a PSP's are accepted too, but they are shown as stand-ins, never as your PSP's own.
 
-Fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
+Your PSP's own system fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
 
 #### Copying the fonts from your PSP
 
@@ -2223,7 +2223,7 @@ check (the one slow step).
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
