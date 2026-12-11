@@ -799,6 +799,12 @@ static uint32_t pause_test_sample(void) {
     return seen;
 }
 
+/* The pause check's own pads: the pad filter opens only these while the check runs (#4322). */
+static void pause_test_allow_pad(SDL_JoystickID id) {
+    if (s_pad_filter_count < (int)(sizeof s_pad_filter_ids / sizeof s_pad_filter_ids[0]))
+        s_pad_filter_ids[s_pad_filter_count++] = id;
+}
+
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 
@@ -816,17 +822,25 @@ int sdl3vk_pause_input_selftest(void) {
     desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
     desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
     desc.name = "Nakagawa pause selftest pad";
-    /* A real controller plugged into the PC is not the test's to read (#4322). This virtual
-     * stand-in for one is attached before the test's own pad and stays connected for the whole
-     * check, as a controller the player has plugged in would. */
+    /* A real controller plugged into the PC is not the test's to read (#4322). Only the pads this
+     * check attaches are opened for its duration: a pad opened before it started is closed, and
+     * the pad filter refuses any other. The stand-in below is a virtual pad that is not the
+     * test's own, attached before the test's pad and connected for the whole check, as a
+     * controller the player has plugged in would be. */
+    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
     SDL_VirtualJoystickDesc extra_desc = desc;
     extra_desc.name = "Nakagawa pause selftest stand-in for a real pad";
     SDL_JoystickID extra_id = SDL_AttachVirtualJoystick(&extra_desc);
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+    if (id) pause_test_allow_pad(id);
     if (!joy) {
         fprintf(stderr, "pause_input_selftest: virtual gamepad unavailable: %s\n", SDL_GetError());
         if (id) SDL_DetachVirtualJoystick(id);
+        if (extra_id) SDL_DetachVirtualJoystick(extra_id);
+        s_pad_filter_on = 0;
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         return 0;
     }
@@ -964,6 +978,7 @@ int sdl3vk_pause_input_selftest(void) {
      * passed by when it arrived, since one was open then. */
     SDL_JoystickID id2 = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy2 = id2 ? SDL_OpenJoystick(id2) : NULL;
+    if (id2) pause_test_allow_pad(id2);
     PAUSE_CHECK(joy2 != NULL, "a second virtual gamepad is unavailable: %s", SDL_GetError());
     (void)pause_test_sample();
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "a second pad arriving replaced the open one");
@@ -1008,6 +1023,9 @@ int sdl3vk_pause_input_selftest(void) {
                 "returning to foreground left window minimized");
 
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    if (extra_id) SDL_DetachVirtualJoystick(extra_id);
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     nk_input_gate_init(&s_gate);
     s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
