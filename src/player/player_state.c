@@ -3719,6 +3719,7 @@ const char *player_app_title_cull_problem(const PlayerApp *app, int game_index) 
 static void player_app_choose_package_variant(GameRecord *game,
                                               const PlayerTitleEnhancement *enhancement,
                                               bool logic_60, bool cull);
+static void player_outdated_remove(PlayerApp *app, const char *disc_id);
 
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
@@ -3736,6 +3737,7 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     /* Another package of the game is the one PLAY starts now, and it has its
        own age: which games an older Nakagawa built is read again (#4325). */
     if (strncmp(before, game->enhancement_package_id, sizeof(before)) != 0) {
+        player_outdated_remove(app, game->disc_id);
         app->outdated.scan_requested = true;
     }
 }
@@ -16149,6 +16151,13 @@ static const PlayerOutdatedTitle *player_outdated_find(const PlayerApp *app,
         sizeof(app->outdated.titles[0]), player_outdated_compare);
 }
 
+static const PlayerOutdatedTitle *player_outdated_find_package(const PlayerApp *app,
+                                                               const GameRecord *game) {
+    if (!game) return NULL;
+    const PlayerOutdatedTitle *title = player_outdated_find(app, game->disc_id);
+    return title && strcmp(title->variant, game->enhancement_package_id) == 0 ? title : NULL;
+}
+
 static void player_outdated_remove(PlayerApp *app, const char *disc_id) {
     const PlayerOutdatedTitle *found = player_outdated_find(app, disc_id);
     if (!found) return;
@@ -16199,14 +16208,32 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size) {
     return true;
 }
 
+static bool player_outdated_package_root(const PlayerApp *app, char *out, size_t out_size) {
+    if (!app->runtime_root[0]) return nk_platform_resolve_app_data_dir(out, out_size);
+    int written = snprintf(out, out_size, "%s", app->runtime_root);
+    return written >= 0 && (size_t)written < out_size;
+}
+
+static bool player_outdated_scan_game(const GameRecord *game) {
+    /* The demos beside the player are rebuilt with the player itself. */
+    return game->disc_id[0] && game->title_id[0] && !game->is_sample &&
+           !game->is_showcase_package && !player_game_is_showcase(game) &&
+           strlen(game->disc_id) < MAX_DISC_ID_LEN;
+}
+
+static bool player_package_built_by_older_version(const char *root, const char *disc_id,
+                                                   const char *variant,
+                                                   const NkPackageBuildIdentity *current) {
+    NkPackageBuildIdentity built;
+    return nk_title_manifest_aot_package_build_identity(root, disc_id, variant, &built) &&
+           !nk_package_build_identity_equal(&built, current);
+}
+
 bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     if (!app || !scan) return false;
     memset(scan, 0, sizeof(*scan));
     app->outdated.scan_requested = false;
-    if (app->runtime_root[0]) {
-        snprintf(scan->user_data_root, sizeof(scan->user_data_root), "%s", app->runtime_root);
-    } else if (!nk_platform_resolve_app_data_dir(scan->user_data_root,
-                                                 sizeof(scan->user_data_root))) {
+    if (!player_outdated_package_root(app, scan->user_data_root, sizeof(scan->user_data_root))) {
         return false;
     }
     scan->identity_known = app->outdated.identity_known;
@@ -16223,12 +16250,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     }
     for (int i = 0; i < app->game_count && scan->count < MAX_LIBRARY_GAMES; i++) {
         const GameRecord *game = &app->games[i];
-        /* The demos beside the player are rebuilt with the player itself. */
-        if (game->disc_id[0] == '\0' || game->title_id[0] == '\0' || game->is_sample ||
-            game->is_showcase_package || player_game_is_showcase(game) ||
-            strlen(game->disc_id) >= sizeof(scan->disc_ids[0])) {
-            continue;
-        }
+        if (!player_outdated_scan_game(game)) continue;
         snprintf(scan->disc_ids[scan->count], sizeof(scan->disc_ids[0]), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
@@ -16249,11 +16271,8 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     }
     if (!scan->identity_known) return;
     for (int i = 0; i < scan->count; i++) {
-        NkPackageBuildIdentity built;
-        if (!nk_title_manifest_aot_package_build_identity(scan->user_data_root,
-                                                          scan->disc_ids[i],
-                                                          scan->variants[i], &built) ||
-            nk_package_build_identity_equal(&built, &scan->identity)) {
+        if (!player_package_built_by_older_version(scan->user_data_root, scan->disc_ids[i],
+                                                    scan->variants[i], &scan->identity)) {
             continue;
         }
         scan->outdated[i] = true;
@@ -16263,27 +16282,20 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
 }
 
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
-    if (!app || !game) return false;
-    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
-    if (!scan) return false;
-    bool outdated = false;
-    const bool requested = app->outdated.scan_requested;
-    if (player_app_outdated_scan_begin(app, scan)) {
-        player_outdated_scan_run(scan);
-        for (int i = 0; i < scan->count; i++) {
-            /* The scan's entry for a game carries the package that game selects. */
-            if (scan->outdated[i] && strcmp(scan->disc_ids[i], game->disc_id) == 0) outdated = true;
+    char root[NK_MAX_PATH];
+    if (!app || !game || !player_outdated_scan_game(game) ||
+        !player_outdated_package_root(app, root, sizeof(root))) return false;
+    if (!app->outdated.identity_known) {
+        char source_root[NK_MAX_PATH];
+        if (!player_app_build_source_root(app, source_root, sizeof(source_root)) ||
+            !nk_title_manifest_source_build_identity(source_root, &app->outdated.identity)) {
+            return false;
         }
-        if (scan->identity_known && !app->outdated.identity_known) {
-            app->outdated.identity_known = true;
-            app->outdated.identity = scan->identity;
-        }
-        app->outdated.scan_running = false;
+        app->outdated.identity_known = true;
     }
-    /* This check applies nothing, so a scan the library asked for is still owed. */
-    app->outdated.scan_requested = requested;
-    free(scan);
-    return outdated;
+    return player_package_built_by_older_version(root, game->disc_id,
+                                                  game->enhancement_package_id,
+                                                  &app->outdated.identity);
 }
 
 void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *scan,
@@ -16302,11 +16314,14 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     app->outdated.count = 0;
     for (int i = 0; scan->identity_known && i < scan->count; i++) {
         /* The library may have changed while the worker read the packages. */
-        if (!scan->outdated[i] || player_app_find_game_by_disc_id(app, scan->disc_ids[i]) < 0) {
+        if (!scan->outdated[i]) continue;
+        int index = player_app_find_game_by_disc_id(app, scan->disc_ids[i]);
+        if (index < 0 || strcmp(scan->variants[i], app->games[index].enhancement_package_id) != 0) {
             continue;
         }
         PlayerOutdatedTitle *title = &app->outdated.titles[app->outdated.count++];
         snprintf(title->disc_id, sizeof(title->disc_id), "%s", scan->disc_ids[i]);
+        snprintf(title->variant, sizeof(title->variant), "%s", scan->variants[i]);
         title->disc_missing = scan->disc_missing[i];
     }
     if (app->outdated.count > 1) {
@@ -16334,7 +16349,6 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     if (requeued) (void)player_app_rebuild_queue_save(app);
     if (app->outdated.count == 0) {
         app->outdated.prompt_visible = false;
-        app->outdated.reminder_visible = false;
     } else if (!app->rebuild_queue.active && app->outdated.player_version[0] &&
                strcmp(app->settings.rebuild_prompt_version,
                       app->outdated.player_version) != 0) {
@@ -16345,7 +16359,7 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
 }
 
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game) {
-    return game && player_outdated_find(app, game->disc_id) != NULL;
+    return player_outdated_find_package(app, game) != NULL;
 }
 
 int player_app_outdated_count(const PlayerApp *app) {
@@ -16504,15 +16518,14 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
                            game->disc_id);
         return false;
     }
-    const PlayerOutdatedTitle *outdated = player_outdated_find(app, game->disc_id);
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
     bool queued = entry && app->rebuild_queue.active &&
                   (entry->state == PLAYER_REBUILD_PENDING ||
                    entry->state == PLAYER_REBUILD_ACTIVE);
     /* Ask only when a rebuild can follow: its disc is there and it is not
        already waiting its turn. */
-    if (outdated && !outdated->disc_missing && !queued &&
-        !player_played_anyway(app, game->disc_id)) {
+    if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
+        nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
         app->outdated.reminder_visible = true;
         snprintf(app->outdated.reminder_disc_id, sizeof(app->outdated.reminder_disc_id),
                  "%s", game->disc_id);
@@ -16852,7 +16865,7 @@ bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id) {
 bool player_app_build_queue_add(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
-    PlayerQueueKind kind = player_outdated_find(app, game->disc_id) ? PLAYER_QUEUE_REBUILD
+    PlayerQueueKind kind = player_app_game_is_outdated(app, game) ? PLAYER_QUEUE_REBUILD
                                                                     : PLAYER_QUEUE_BUILD;
     player_rebuild_queue_begin_run(app);
     if (!player_rebuild_queue_add(app, game->disc_id, kind)) return false;
@@ -17096,7 +17109,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         int index = player_app_find_game_by_disc_id(app, entry->disc_id);
         bool rebuilt_since = entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
-            !player_outdated_find(app, entry->disc_id);
+            index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
+            !player_app_selected_package_outdated(app, &app->games[index]);
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
@@ -17203,7 +17217,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
         }
         return true;
     }
-    const PlayerOutdatedTitle *outdated = player_outdated_find(app, game->disc_id);
+    const PlayerOutdatedTitle *outdated = player_outdated_find_package(app, game);
     if (!outdated) return false;
     if (outdated->disc_missing || (entry && entry->state == PLAYER_REBUILD_NO_DISC)) {
         out->word = "Disc missing";

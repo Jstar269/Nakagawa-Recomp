@@ -6016,6 +6016,36 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
  * was selected, so a rebuilt Ace game still said "Older build", and a game whose Ace package
  * was old said nothing. On entry ULUS99998 (games[0], disc in place) has a current authentic
  * package and ULUS99997 is the one outdated game; the same on return. */
+static void test_play_during_package_selection_change(PlayerApp *app, const char *ace,
+                                                       bool authentic_outdated) {
+    GameRecord *game = &app->games[0];
+    PlayerOutdatedScan *scan = calloc(1, sizeof(*scan));
+    assert(scan);
+    assert(strcmp(game->enhancement_package_id, ace) == 0);
+    assert(player_app_outdated_scan_begin(app, scan));
+    player_outdated_scan_run(scan);
+
+    /* Apply the Authentic settings while the completed Ace scan is still unpublished. */
+    player_app_refresh_title_enhancements(app);
+    assert(game->enhancement_package_id[0] == '\0');
+    assert(app->outdated.scan_requested);
+    player_app_outdated_scan_finish(app, scan, "9.9.9-test");
+    assert(app->outdated.scan_requested);
+
+    app->request_launch = false;
+    assert((player_app_request_play(app, 0) == !authentic_outdated) &&
+           "PLAY must use the selected Authentic package's age before the replacement scan");
+    assert(app->request_launch == !authentic_outdated);
+    assert(player_app_rebuild_reminder_visible(app) == authentic_outdated);
+    app->outdated.reminder_visible = false;
+    app->request_launch = false;
+    assert(!player_app_game_is_outdated(app, game)); /* Ace result was discarded */
+
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    player_app_runtime_package_cache_invalidate(app);
+    free(scan);
+}
+
 static void test_outdated_judges_the_selected_package(PlayerApp *app, const char *user_root,
                                                       const char *source_media_json,
                                                       const NkPackageBuildIdentity *current,
@@ -6072,6 +6102,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     app->request_launch = false;
     assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
     app->request_launch = false;
+    test_play_during_package_selection_change(app, ace, true);
     /* Set to Authentic, the same two packages: PLAY starts the old one, and the card says so. */
     game->enhancement_package_id[0] = '\0';
     assert(player_app_selected_package_outdated(app, game));
@@ -6095,6 +6126,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     player_app_runtime_package_cache_invalidate(app);
     assert(player_app_validate_runtime_package(app, game, NULL, reason, sizeof(reason)) ==
            NK_RUNTIME_PACKAGE_OK);
+    test_play_during_package_selection_change(app, ace, false);
     scan_outdated(app, "9.9.9-test");
     assert(player_app_game_is_outdated(app, game));
     assert(player_app_outdated_count(app) == 2);

@@ -994,6 +994,7 @@ typedef struct {
 
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
 } PlayerOutdatedTitle;
 
