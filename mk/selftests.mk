@@ -654,13 +654,14 @@ native-core-tests: ge-aa-line-mutants
 # bilinear filtering, 6 samples at the pixel's centre, 7 drops the size / 512 scale, 8 moves the
 # texel point along the line, 9 applies the coverage after the texture function, 10 measures the
 # distance to the line in float32 instead of on the 1/16 grid, 11 scales u by the texture's height,
-# 12 flips the side of a line drawn in reverse and 13 applies the coverage before flat shading
-# picks the alpha. Each builds its own ge.c object and binary in its own subdirectory and must fail
-# with its own message.
+# 12 flips the side of a line drawn in reverse, 13 applies the coverage before flat shading picks
+# the alpha, 14 counts a segment that ends on a pixel's diamond as leaving it before its end and 15
+# steps (int) len pixels from the first vertex's instead of the diamond-exit rule (#3340). Each
+# builds its own ge.c object and binary in its own subdirectory and must fail with its own message.
 ge-aa-line-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-aa-line-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
 		case $$m in \
 			1|2) kill="FAIL aa_line\[alpha-through\]: a coverage alpha is not the measured one";; \
 			3|5|8) kill="FAIL aa_line\[texel-nearest-through\]: a texel is not the measured one";; \
@@ -670,6 +671,8 @@ ge-aa-line-mutants: $(RT_GE_O)
 			11) kill="FAIL aa_line\[texel-256\]: a texel is not the measured one";; \
 			12) kill="FAIL aa_line\[texel-reverse\]: a texel is not the measured one";; \
 			13) kill="FAIL aa_line\[alpha-flat-shading\]: a coverage alpha is not the rule's";; \
+			14) kill="FAIL line_pixels\[py13-through-plain\]: a pixel the segment never leaves the diamond of was drawn";; \
+			15) kill="FAIL line_pixels\[st-through-plain\]: a pixel the segment leaves the diamond of was not drawn";; \
 			*) kill="FAIL aa_line\[replace-rgba\]: a pixel's alpha after the texture function is not the measured one";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m.o; \
@@ -1929,7 +1932,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	done
 
 # gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
-# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# breaks the textured line path one way: 1 draws one pixel past ge_line_span's last, 2 samples each pixel at its
 # leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
 # major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
