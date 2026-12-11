@@ -2632,7 +2632,7 @@ static int coherence_run_uv_edge_clamp(void) {
         { 100.5f, 112.5f, 90.5f, 102.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "sprite-ties-flipped-u", 1 },
         { 120.1875f, 133.75f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-glyph-magnified", 1 },
         /* No 1x pixel centre lies in this x span. At 2x and 4x both primitives draw it. */
-        { 140.0625f, 140.4375f, 70.3125f, 82.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "strip-thin" },
+        { 140.0625f, 140.4375f, 70.3125f, 82.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "strip-thin", 0 },
         { 140.0625f, 140.4375f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-thin", 1 },
     };
     const int nfrac = (int)(sizeof(fcells) / sizeof(fcells[0]));
