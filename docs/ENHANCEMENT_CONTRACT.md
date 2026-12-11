@@ -2,7 +2,7 @@
 
 > **Status: CURRENT — maintained architectural contract.** Issue reference: #327. Build cache coordination coordinates with #316, and high-refresh presentation coordinates with #328.
 
-Sections 1–7 define the authentic baseline, category boundaries, fail-closed package validation (`tools/enhancement_package.py`), and AOT cache epoch separation (`tools/nk_core/package_cache.py`, `tools/codegen.py`). Declarative frame-rate rescale packages (60 Hz logic rescaling for 30 Hz titles) are implemented on the AOT codegen and package-builder path; host runtime asset replacement and overlay loaders are not built. Section 10 covers the project-authored library-wide mode, and section 11 the class of its items that change what the guest can observe (#2055).
+Sections 1–7 define the authentic baseline, category boundaries, fail-closed package validation (`tools/enhancement_package.py`), and AOT cache epoch separation (`tools/nk_core/package_cache.py`, `tools/codegen.py`). Declarative frame-rate rescale packages (60 Hz logic rescaling for 30 Hz titles) are implemented on the AOT codegen and package-builder path; an enhancement package of the `asset_replacement` category (section 2.1) passes the validator but nothing loads it, and overlay loaders are not built. A user's texture pack is a separate, implemented path: the Texture Replacement of section 10.12. Section 10 covers the project-authored library-wide mode, and section 11 the class of its items that change what the guest can observe (#2055).
 
 ## 1. Core Principle: Authentic Mode is the Untouched Baseline
 
@@ -240,7 +240,7 @@ It holds no game bytes: no instruction words, data, tables, strings or values co
 
 **Why this is publishable.** It is the same practice as decompilation projects that publish symbol maps (function names and addresses for one ROM checksum) and emulator patch and cheat databases that publish addresses and their own replacement values for a named game ID. In each case the game comes only from the user's own copy, and the published file is useless without it.
 
-**Where they live.** Published packages are separate data files in `assets/enhancements/`, one per disc and package, and pass the publication audit's no-game-bytes check before they enter the public tree. That check sees only the file. It refuses any property outside the format, and any string holding an address, an instruction-word-shaped or long hex run, a base64-like run or an escaped byte. It cannot tell a keyed digest from 32 raw bytes, and no pattern check can stop free text encoded on purpose; those are its stated limits. The export command holds the executable and computes every digest from it, so it is what makes each digest a digest, and review covers the text.
+**Where they live.** Published packages are separate data files in `assets/enhancements/`, one per disc and package, and pass the publication audit's no-game-bytes check before they enter the public tree. That check sees only the file. It refuses any property outside the format, and any string holding an address, an instruction-word-shaped or long hex run, a base64-like run or an escaped byte. It cannot tell a keyed digest from 32 raw bytes, and no pattern check can stop free text encoded on purpose; those are its stated limits. The export command holds the executable and computes every digest from it, so it is what makes each digest a digest, and review covers the text. The check skips a file there whose top-level `status` is `"experimental"`, because an Experimental package (section 5.2) is not site data; it still refuses such a file that also declares `published_package`, and the folder's file-name rule still applies (maintainer decision of 2026-12-07 on [#3534](https://github.com/Jstar269/nakagawa-recomp/pull/3534)). Review and the standalone validator judge what an Experimental package holds.
 
 **How a player gets one.** The source tree, which every release carries beside the player, ships these files, so a published package needs no copying. The player and `build-package --experimental-60hz` look for `<user data>/enhancements/<disc_id>-60hz.json` first and, only when that file does not exist, for the same name in `assets/enhancements/` (section 9.4). A file in the user's data folder always comes first, even one that cannot be used, so a package author can try a new declaration; build-package refuses a shipped file that is not in the published form.
 
@@ -269,8 +269,14 @@ while they are brought into scope. The native aiming work tracks the first inten
 - **Opt-in and evidence.** Experimental packages start off. Wherever the player offers an enable control,
   show **Experimental** and the reason beside it. These packages cannot apply in Authentic mode, in a
   hardware-oracle run or in a correctness run. Results with them enabled cannot support a compatibility
-  claim. Experimental packages forbid game bytes, including `stock_values`, as well as patched machine code
-  and host code.
+  claim.
+- **Declared guest values.** An Experimental package may carry a game-derived guest value that a declared
+  access compares with or writes, such as the guest pointer value a declared read is compared against
+  (maintainer decision of 2026-12-07 on [#3534](https://github.com/Jstar269/nakagawa-recomp/pull/3534), which
+  defines the field). Each value is declared in the package beside the access that uses it.
+- **What it never carries.** Executable bytes (instruction words, patched machine code or a copied table),
+  game assets, keys, `stock_values` and host code stay out of every package, Experimental or not. The hard
+  limits of [`AGENTS.md`](../AGENTS.md#hard-limits) are unchanged.
 - **Graduation.** Replace every raw access with a symbolic site and verify its stock-word digest under
   sections 2.3 and 6. The package must satisfy the normal category and site rules before the author removes
   `status`, `experimental_reason` and the Experimental memory fields.
@@ -636,8 +642,10 @@ The flag changes one thing: the title page's ENHANCEMENTS card tags the title's 
 EXPERIMENTAL for an experimental package and OPTIONAL for a released one. The switch keeps its tier (Ace), its
 default (off, section 9.1, item 2) and what it runs. The flag is part of the declaration, so it is in the
 declaration digest and the AOT cache key like every other field (section 9.8): the next build of the enhanced
-package misses the cache once. An enhanced package already built keeps launching, because the player checks only the
-enhancement package id a build records, not its declaration.
+package misses the cache once. An enhanced package already built must be rebuilt too: a build records its
+declaration's fingerprint, and the player refuses to launch an enhanced package whose recorded fingerprint differs
+from the current declaration's (`The selected Ace declaration changed. Rebuild the enhanced package from the
+library.`, `nk_launch_validate_runtime_package_for_launch` in `src/core/nk_launch.c`).
 
 Only the maintainer releases a package the project ships in `assets/enhancements/` (section 5.1), by a decision
 recorded in an entry for that package under this section, with what was measured and the limits known when it was
@@ -1073,6 +1081,15 @@ bundle's bytes are unchanged. `tools/flight_diff.py` refuses to compare any bund
 `tools/boot_gate.py` refuses an Enhanced or Ace run's log, the acceptance checkpoint refuses both
 (`reason=ace_mode`), and the launcher never starts either for it.
 
+A run whose timing package is on (`SR_EXPERIMENTAL_60HZ=1` with a `timing_frame_presentation` package built in) runs
+rewritten game logic whatever its `SR_ACE` line says, so the generated startup stamps it as well, before the package's
+data is applied (#3946): a `phase=timing_active package=<id>` boot event, `"timing": "<id>"` in the bundle's
+`runtime.enhancements`, and the run's timing switch (`g_timing_package_on`, `src/rt/ace.h`). `tools/boot_gate.py`
+refuses that event and a `phase=timing_package mode=timing` record alike (`timing-package-run`), and the acceptance
+checkpoint refuses the run (`reason=timing_package`). A timing build launched with the switch off records nothing of
+this and stays eligible. `display-smoke-timing-package` (part of `display-smoke-run`) checks the checkpoint's refusal
+and the bundle on the full runtime, with a synthetic package switched on and off and no window.
+
 ### 10.5. Per-Title Choice and Precedence
 
 The library's default is Authentic or Enhanced. Ace is never a library default: it depends on a package only some titles
@@ -1370,9 +1387,10 @@ Here the library defaults to Enhanced with texture replacement off. `ULUS10000` 
 replacement off even when a folder is saved.
 
 `"texture_packs"` maps a disc ID to the folder of the texture pack the player chose for it (section 10.12), at most
-256 of them; choosing one more is refused with a message. A member that is not a disc ID and a folder string is
-skipped. Choosing a pack sets that title's `"texpack"` part on; removing it forgets the folder (the folder itself
-is untouched) and returns the part to the library's.
+256 of them; choosing one more is refused with a message. A member that is not a disc ID and a full UTF-8 folder
+path under 512 bytes is skipped, as is a Windows device path (section 10.12); the settings notice counts the
+choices skipped. Choosing a pack sets that title's `"texpack"` part on; removing it forgets the folder (the folder
+itself is untouched) and returns the part to the library's.
 
 `"font_note_hidden": ["ULUS10000"]` lists the games whose Authentic page no longer shows the font note (the Hide on
 its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at most as many as the library holds. A
@@ -1596,7 +1614,8 @@ at `s_twin`) for the Vulkan renderer, and in `src/rt/ge.c` (the comment at `s_tw
 
 A user-supplied texture pack replaces guest textures in the Vulkan GE renderer (#1880), the way PPSSPP's texture
 packs do. It is guest-visible (section 11.1) and admitted under section 11.2, off by default: section 11.3.4 is
-its entry, and this section says how it draws. The code is `src/rt/texrepl.c` (the pack reader and the hashes: no GPU, no guest
+its entry, and this section says how it draws. It remains **Experimental**: performance and the absence of
+regressions with a real title and pack have not been measured (section 11.3.4). The code is `src/rt/texrepl.c` (the pack reader and the hashes: no GPU, no guest
 memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and its inflater
 `src/core/nk_psp_inflate.c`) and its hook in `ge_gpu.c`'s scaled-copy path (`tex_xs_offer`, section 10.10).
 
@@ -1625,7 +1644,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   at a time, and each fails alone. The player reads the pack the same way when it is chosen and again before each
   launch, and refuses it with its reason (`TEXTURE_PACK_REFUSED`), as it does a pack whose `[games]` section lists
   other games only (`nk_texrepl_names_game`; disc IDs compare in one form, upper case without `-` or `_`) or more
-  than 64, and a folder that is not a full UTF-8 path under 512 bytes. The runtime checks `[games]` again against
+  than 64, and a folder that is not a full UTF-8 path under 512 bytes. On Windows the player also refuses a device
+  path before reading the pack, using `nk_platform_path_is_device`: device namespaces, unsupported extended
+  namespaces and a reserved DOS device name in any component of the path, not only the last. Supported
+  extended-length drive and UNC filesystem paths remain usable; on POSIX, names such as `NUL` are ordinary
+  folder names. Loading a saved choice applies the same path
+  check and reports a skipped choice in the settings notice. The runtime checks `[games]` again against
   the run's `SR_DISC_ID` when it reads the pack, so a `textures.ini` changed after the launch check is still refused
   for a game it does not name (a run with no `SR_DISC_ID` refuses a pack that names any game). A refused pack is
   never stored. A stored pack that no longer reads is never used, whole or in part: the card says why and offers
@@ -1654,9 +1678,10 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     when dumping) and `version`; the first line of each counts, and a value that is not a bool or a number leaves
     the option at its default, as PPSSPP's reader does, with a note. `[hashranges]` (`addr,w,h = newW,newH`; a
     range larger than its texture or empty is not read) and `[reducehashranges]` (`w,h = fraction`; 0 or a value
-    that is not a finite number is not read) are read as PPSSPP reads them, a later line for the same texture
-    replacing an earlier one. The lines are sorted once at open and looked up by binary search, so any number the
-    4 MiB `textures.ini` holds is read.
+    that is not a finite number is not read) are read as PPSSPP read them at the revision `texrepl.c` was translated
+    from (PPSSPP 2.0's later range rules are not followed: *PPSSPP 2.0's `[hashranges]` rules*, below), a later
+    line for the same texture replacing an earlier one. The lines are sorted once at open and looked up by binary
+    search, so any number the 4 MiB `textures.ini` holds is read.
   - *`[hashes]` keys* are read as PPSSPP reads them, with the C library's `sscanf("%16llx%8x_%d")` and at least
     its first field matched: up to 16 hex digits of key, up to 8 of data hash, then `_<level>`; a field not
     matched is 0. So every form PPSSPP takes is taken: the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
@@ -1717,6 +1742,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     loads them at the same address, so on the same disc version and with the same memory layout; this project's
     HLE allocator has not been checked against PPSSPP's placement, so a pack made in PPSSPP without
     `ignoreAddress` may miss textures here that PPSSPP finds.
+  - *PPSSPP 2.0's `[hashranges]` rules.* `texrepl.c` follows PPSSPP at the revision it was translated from, not the
+    range rules PPSSPP 2.0 added. With `ignoreAddress`, PPSSPP 2.0 applies a range at address 0 to every texture of
+    that size that has no range of its own; `find_range` looks up the texture's own address only, so such a range is
+    not applied here and the texture is hashed whole. The issue also lists PPSSPP 2.0's new checks on malformed
+    ranges, aliases and `skipLastDXT1Blocks` values
+    ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
   - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
@@ -1838,10 +1869,11 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   named the way the
   folder's pack names it (`nk_texrepl_file_key`), `<16 hex cache key><8 hex hash>.png` and `..._<level>.png` for mip
   levels, into `<user data>/texdump/<disc ID>` (`sr_texdump_folder`: one folder a disc ID, never shared). Before
-  anything is made or written there, the folder is checked as a texture pack folder is (`sr_texdump_folder_problem`):
+  anything is made or written there, the dump's folder check (`sr_texdump_folder_problem`) requires
   strict UTF-8, a full path on this host (`nk_platform_path_is_absolute`), shorter than 512 bytes (the length a pack
-  folder may have, so the folder can be chosen as the pack as it is), and no Windows device or extended namespace
-  (`\\.\`, `\\?\`); a refusal says which, without naming the path. What is written is always the game's own
+  folder may have, so the folder can be chosen as the pack as it is), and no `\\.\` or `\\?\` namespace prefix
+  (including extended-length filesystem forms, unlike the pack choice above); a refusal says which, without
+  naming the path. What is written is always the game's own
   texture, decoded from guest memory and named by its own content: a texture drawn from a scaled copy, a softened
   copy (soft shadows, section 10.23) or a pack's image is dumped as the stock texture under the stock name, the
   file a pack would replace, never the copy or the image the frame shows. A texture
@@ -1891,7 +1923,13 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   looks at, the next present, or when the row is read). A level is handed over only when the workers' queue (its
   64 slots and 128 MiB of host memory, shared with scaling) has room; when it has none, the level is not dropped: it
   is counted (`queue_full=`), said once a stretch in a `TEX_DUMP: note:` line, and the texture is looked at again
-  on its next draw. A file being written is not handed over twice. When no worker thread could start, the jobs run
+  on its next draw. Dump jobs compete with xBRZ jobs for those workers and with both scaled copies and finished
+  replacement and soft-shadow images for queue slots and host memory. A burst of dump writes can therefore delay
+  a scaled, replacement or softened image; until its copy is ready and uploaded, the renderer draws the guest
+  texture and tries again on a later draw. Replacement PNG decoding and shadow softening still run on the
+  renderer thread. There is no separate dump pool or
+  priority reservation, and no measured bound on this contention for v0.1.0. A file being written is not handed
+  over twice. When no worker thread could start, the jobs run
   on the guest thread, as scaling does then. Three things stop the whole dump, each with `TEX_DUMP: stopped
   (<reason>)` and `Stopped: <reason>` on the row: `SR_TEX_DUMP_BUDGET_MB` (1 to 65536, default 4096), the bytes a
   run writes; `SR_TEX_DUMP_MAX_FILES` (1 to 1000000, default 20000), the files a run writes; and the first file that
@@ -1914,7 +1952,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   `TEX_DUMP: off` and, at exit, `TEX_DUMP: exit (written=, already_there=, skipped=, changing=, failed=,
   queue_full=, writing=, mb=)`. At the end of a run the dump waits, for at most 10 seconds, for every file handed to
   the workers, so `writing=` is 0 there unless a worker did not finish in that time; then a `TEX_DUMP: note:` line
-  says so, `writing=` counts the files left, and a temp file can be left beside one. That end runs at a normal exit
+  says so, `writing=` counts the files left, and a temp file can be left beside one. **Even an ordinary exit can
+  therefore leave an incomplete dump**; the 10-second bound and unfinished-file count are intentional, not a
+  promise that every queued file has reached disk. That end runs at a normal exit
   (`atexit`), at `sceKernelExitGame`, and at every stop that ends the run with `_Exit`, which skips `atexit`: each
   calls `sr_texdump_exit_finish` beside its video recording's finish (`SR_EXIT_AT_VBLANK`, `SR_WATCHDOG_EXIT`, the
   `SR_FBDUMP` capture exit and its no-framebuffer stop, an unsupported import, an unregistered NID, a guest fault,
@@ -2003,7 +2043,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   names no folder, the renderer going on without the pack.
   `ace-selftest` checks the key (optional, off when missing, on or off only, written after `peak` and before
   `cull`); `test_player_state`'s `test_play_mode_texpack_settings` checks the settings round trip, the
-  refusals, the line and the folder a launch gets; `test_launch_resolution` checks that only a `texpack=on`
+  refusals, the line and the folder a launch gets. Its `test_texture_pack_path_rules` checks device refusal through
+  inspect, choosing and settings load on Windows, retained extended-length filesystem choices, and real POSIX
+  packs whose folder names resemble devices; `test_launch_resolution` checks that only a `texpack=on`
   line exports the folder. `gpu-texscale-selftest`'s `dump` cell checks the dump in a folder whose name holds
   an accented letter and a CJK ideograph: refused in an authentic run, nothing written while off, a texture already
   in the cache and a newly decoded one written under the names a pack gives them (worked out in the cell from the

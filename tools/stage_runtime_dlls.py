@@ -38,7 +38,10 @@ records the identity of every executable and DLL in the folder: its size, its
 SHA-256 and the non-system DLLs it imports. Writing it fails closed when an
 import resolves to no file in the folder, and ``--verify-runtime-manifest``
 re-checks a staged or extracted folder against it, so a release cannot ship a
-changed, missing, extra or unlisted runtime library unnoticed.
+changed, missing, extra or unlisted runtime library unnoticed. With
+``--require-identical NAME=SOURCE`` the same run also proves that a staged file
+has the bytes of a named source, which is how the release job ties the staged
+``SDL3.dll`` to the locked toolchain install (#4120).
 
 The Linux install (``tools/stage_install.py``, #306) stages the same roots as ELF
 shared libraries, ``libSDL3.so.0`` and ``libSDL3_ttf.so.0``
@@ -832,6 +835,59 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def parse_identical_requirement(text: str) -> tuple[str, Path]:
+    """Split one ``--require-identical`` value, ``NAME=SOURCE``, at its first ``=``.
+
+    ``NAME`` is a file name in the target folder, never a path, and ``SOURCE`` is the file it
+    must equal. An empty half is refused: a shell substitution that failed leaves one.
+    """
+    name, separator, source = text.partition("=")
+    if not separator or not name or not source.strip():
+        raise StageError(f"STAGED_FILE_REQUIREMENT_INVALID: expected NAME=SOURCE, got {text!r}")
+    if Path(name).name != name or name in (".", ".."):
+        raise StageError(
+            f"STAGED_FILE_REQUIREMENT_INVALID: {name!r} must be a file name in the target folder, not a path"
+        )
+    return name, Path(source)
+
+
+def verify_staged_identical(target_dir: Path, name: str, source: Path) -> str:
+    """Check that ``target_dir/name`` has the bytes of ``source``; return their SHA-256.
+
+    The release job uses it to prove that the staged ``SDL3.dll`` is the one the locked
+    toolchain install holds (#4120). Both files are read by this interpreter, so the answer
+    does not depend on which ``cmp`` a runner's ``PATH`` reaches or on how that program maps
+    a POSIX path. A file that cannot be read is ``STAGED_FILE_UNREADABLE``, never a
+    difference and never a match; different bytes are ``STAGED_FILE_MISMATCH``.
+    """
+    staged = target_dir / name
+    identities: list[tuple[int, str]] = []
+    for role, path in (("the staged file", staged), ("its required source", source)):
+        try:
+            if not path.is_file():
+                raise FileNotFoundError("not an existing file")
+            # The size is the count of the bytes hashed, so one read decides both.
+            size = 0
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    size += len(chunk)
+                    digest.update(chunk)
+        except OSError as exc:
+            raise StageError(
+                f"STAGED_FILE_UNREADABLE: {role} {path} could not be read ({type(exc).__name__}: {exc}); "
+                f"{staged} was not compared with {source}"
+            ) from exc
+        identities.append((size, digest.hexdigest()))
+    (staged_size, staged_sha256), (source_size, source_sha256) = identities
+    if (staged_size, staged_sha256) != (source_size, source_sha256):
+        raise StageError(
+            f"STAGED_FILE_MISMATCH: {staged} ({staged_size} bytes, SHA-256 {staged_sha256}) must have the "
+            f"bytes of {source} ({source_size} bytes, SHA-256 {source_sha256})"
+        )
+    return staged_sha256
+
+
 def _is_host_import(name: str, host: frozenset[str]) -> bool:
     """A library the host provides: a recorded host-resolved DLL, or a Linux host library
     (``native.host_library_patterns``: the C library family, the GCC runtime, the Vulkan loader)."""
@@ -1143,7 +1199,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="stage nothing; check that the target's libSDL3.so.0 was built with the video, audio and "
              "controller backends a Linux desktop needs (a release stage)",
     )
+    parser.add_argument(
+        "--require-identical",
+        action="append",
+        default=[],
+        metavar="NAME=SOURCE",
+        help="with --verify-runtime-manifest: also fail unless the target's file NAME has the same "
+             "bytes as the file SOURCE (repeatable); a file that cannot be read fails too",
+    )
     args = parser.parse_args(argv)
+    if args.require_identical and not args.verify_runtime_manifest:
+        parser.error("--require-identical is a check of --verify-runtime-manifest; it stages nothing")
 
     if args.verify_desktop_backends:
         try:
@@ -1167,6 +1233,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(f"stage_runtime_dlls: {verb} {RUNTIME_MANIFEST_NAME} for "
               f"{len(manifest['files'])} file(s) in {args.target}")
+        try:
+            for requirement in args.require_identical:
+                name, source = parse_identical_requirement(requirement)
+                sha256 = verify_staged_identical(args.target, name, source)
+                print(f"stage_runtime_dlls: {name} in {args.target} has the bytes of {source} (SHA-256 {sha256})")
+        except StageError as exc:
+            print(f"stage_runtime_dlls: FAIL: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if os.name != "nt":

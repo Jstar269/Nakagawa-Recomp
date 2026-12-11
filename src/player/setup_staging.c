@@ -1663,12 +1663,40 @@ bool player_stage_prepare_document(const char *uri, const char *display_name, in
                                         error, error_size)) return false;
     if (!font || stage_import_pgf_name(name)) return true;
     if (error && error_size) {
+        /* At most 100 bytes of the name, cut at a whole character. */
+        char shown[101];
+        player_stage_document_label(name, shown, sizeof(shown));
         snprintf(error, error_size,
-                 "The provider's file name \"%.100s\" does not identify a .pgf font. "
-                 "Choose it from a location that supplies its .pgf name.", name);
+                 "The provider's file name \"%s\" does not identify a .pgf font. "
+                 "Choose it from a location that supplies its .pgf name.", shown);
     }
     name[0] = '\0';
     return false;
+}
+
+void player_stage_document_label(const char *display_name, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!display_name) return;
+    size_t len = strlen(display_name);
+    if (!nk_json_validate_utf8((const uint8_t *)display_name, len)) return;
+    /* A provider's name may carry a path: the last part names the file. */
+    const char *start = display_name;
+    for (const char *p = display_name; *p; ++p) {
+        if (*p == '/' || *p == '\\') start = p + 1;
+    }
+    size_t used = 0;
+    for (const char *p = start; *p; ++p) {
+        const unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == 0x7f) continue;
+        /* Stop at the last whole character that fits. */
+        size_t width = ch < 0x80 ? 1u : ch < 0xe0 ? 2u : ch < 0xf0 ? 3u : 4u;
+        if (used + width > out_size - 1u) break;
+        memcpy(out + used, p, width);
+        used += width;
+        p += width - 1u;
+    }
+    out[used] = '\0';
 }
 
 bool player_stage_content_uri_font_filename(const char *uri, char *name, size_t name_size,

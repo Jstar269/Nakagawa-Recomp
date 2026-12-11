@@ -2541,6 +2541,11 @@ _SETUP = f"nakagawa-recomp-{_V}-windows-x64-setup.exe"
 _SETUP_ASSETS = [_SETUP, f"{_SETUP}.sha256"]
 
 
+def _windows_spelling(path) -> str:
+    """A path as Windows writes it, so one path compares equal however its separators were made."""
+    return str(path).replace("/", "\\") if os.name == "nt" else str(path)
+
+
 class UninstallTests(unittest.TestCase):
     """--uninstall removes what the install wrote and never the user's data (#2003, #324)."""
 
@@ -2668,16 +2673,19 @@ class UninstallTests(unittest.TestCase):
 
         summary = stage_install.uninstall(self.dest)
 
+        # The kept paths come back in the host's spelling; a Python whose separator is "/" (MSYS2's)
+        # joins them with "\\" after a "/" root, so compare the same spelling on both sides (#3979).
+        kept = [_windows_spelling(path) for path in summary["kept"]]
         self.assertTrue((self.dest / stage_install.MARKER).is_file())
         for folder in (current, old):
             with self.subTest(bin=folder.name):
                 self.assertFalse((folder / "installed.dll").exists())
                 marker = folder / marker_name
                 data = folder / "Data"
-                self.assertIn(str(marker.resolve()), summary["kept"])
+                self.assertIn(_windows_spelling(marker.resolve()), kept)
                 self.assertEqual(marker.read_bytes(), b"marker")
                 if os.name == "nt":
-                    self.assertIn(str(data.resolve()), summary["kept"])
+                    self.assertIn(_windows_spelling(data.resolve()), kept)
                     self.assertEqual((data / "save.sav").read_bytes(), b"save")
                 else:
                     self.assertFalse(data.exists())

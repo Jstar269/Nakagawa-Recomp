@@ -7857,6 +7857,12 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         'executable span(s)\\n");'
     )
     if ENHANCEMENT_PKG_META is not None:
+        if ENHANCEMENT_PKG_META["timing"]:
+            # The runtime learns that the rewritten logic is on (#3946), before any of it is applied,
+            # whatever the launch line says and whether or not the timing identity is recorded:
+            # the acceptance checkpoint, the boot log and the flight bundle read it.
+            main_out.append(f"    if (nk_enhancement_on()) "
+                            f"sr_timing_package_activate({c_string(ENHANCEMENT_PKG_META['id'])});")
         main_out.append("    if (nk_enhancement_on()) nk_enhancement_apply_data();")
         main_out += _enhancement_soft_shadow_call()
         if ENHANCEMENT_STORE_SITES:

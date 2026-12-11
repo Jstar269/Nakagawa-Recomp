@@ -1,5 +1,7 @@
 # Setup: requirements, install and build
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 Windows 11 x64 remains the supported desktop baseline. On Linux, a test route runs
 the two showcase demos without a screen. To play a game you own, start with
 [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md). For development, see
@@ -215,8 +217,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Every game's saves are on one shared Memory
-  Stick in the `saves` folder, as on a PSP: [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. On `main`, Windows packaged games keep their saves on one
+  shared Memory Stick in the `saves` folder, as on a PSP: [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
+  The v0.0.4 player keeps each game's saves in its own `saves/<DISC_ID>` folder.
 - **If you used an earlier Linux or macOS build.** While any of its folders exists, Nakagawa keeps
   using it, even an empty one: on Linux `~/.local/share/nakagawa-recomp` (or
   `$XDG_DATA_HOME/nakagawa-recomp`), its `saves` folder, and `~/.config/nakagawa-recomp` (or
@@ -314,7 +317,7 @@ folder holds:
 | In `saves/` | What it is |
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds every game's saves |
-| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.3. Nakagawa copies from them once and never changes or deletes them, so an older player still reads them |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. Nakagawa copies from them once and never changes or deletes them, so an older player still reads them |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
@@ -343,7 +346,7 @@ in later with **Bring in** on the game's Saves page, which copies a save from th
 and never overwrites one: when the stick already has a different version, the stick's stays and the
 old folder's goes to `Kept copies`.
 
-**Before you go back to an older player.** An older player (v0.0.3 or earlier) does not know the
+**Before you go back to an older player.** An older player (v0.0.4 or earlier) does not know the
 shared stick and reads only the per-game folders, which hold your saves as they were before the
 move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
 `saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
@@ -377,7 +380,8 @@ the commit exported into `source/` and stops with `INSTALL_PLAYER_SOURCE_MISMATC
 for another commit or an unfinished build; pass `--allow-player-source-mismatch` to downgrade that stop to a
 warning (executables without a stamp warn and still stage).
 
-**Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)). To start a game from Steam
+**Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)), on Windows and Linux; the
+player does not offer it on Android or macOS, where it cannot find Steam. To start a game from Steam
 (for Steam Input, Big Picture or a handheld), exit Steam, open the game's page in the player, and choose
 **Add to Steam**. Choose the Steam account if more than one has signed in on this system, then **Add to Steam**
 again. The shortcut starts the player executable with `--launch-title=<disc ID>` from the player's own folder, which
@@ -465,9 +469,10 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
-real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
-card, keep a backup of your PSP's saves on your PC.
+**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
+over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
+saves on your PC.
 
 ## Wine and Proton
 
@@ -623,6 +628,12 @@ already on `PATH`, `MSYS_PATH` and `C:\msys64\ucrt64`. An explicit path or `VULK
 usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
+
+None of this applies to **BUILD PACKAGE** from the release ZIP. The player sets `VULKAN_SDK` to the
+bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title builds against the
+ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
+whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
+`PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
 ## 1. Install the core toolchain
 
@@ -858,7 +869,7 @@ In short: the library modules a game carries on its own disc are decrypted like 
 one of the two tags these libraries share with system software is decrypted only when the player reads it itself from that disc
 image's `PSP_GAME/USRDIR` folder; the same file from anywhere else is refused as system software. In detail: the library modules a game ships on its own disc (`libfont.prx`, `psmf.prx`, `libpsmfplayer.prx`, `libccc.prx`, `libadler.prx` and Sony's other SDK libraries) are part of that game, and the player decrypts them like the game's other modules ([#3235](https://github.com/Jstar269/nakagawa-recomp/issues/3235)). Two of the tags they carry, `0x457B05F0` and `0x457B06F0`, are tags system software modules carry too (PPSSPP's table names their keys for versions 2.80 and 3.00), so the tag cannot tell a game's library from a firmware file. Where the file came from can, and the boundary establishes that itself: it reads the file out of your disc image by its path, and opens these two tags only for a file under `PSP_GAME/USRDIR` of an image that has a `PSP_GAME/PARAM.SFO` with a `DISC_ID`, when the file's header declares a user module (no kernel or VSH attribute, decrypt mode 4) and it is not inside a package. The same bytes as a loose file, in a package, under `PSP_GAME/SYSDIR`, or from anywhere else stop as `FIRMWARE_OUT_OF_SCOPE`; no option tells the boundary where a loose file came from. Every tag in the refusal list other than these two is refused from every source, a game disc included, and no key for the listed kernel, VSH, updater-archive, Media Engine or system-menu tags is carried. The refusal goes by the tag, the form, for a disc image the path, and, for a loose file or a package, one thing the header declares: a module whose header has the VSH bit (`0x0800`) in its module attribute, the privilege level of the system menu's modules, stops as `FIRMWARE_OUT_OF_SCOPE` when it is handed over as a loose file or inside a package ([#3485](https://github.com/Jstar269/nakagawa-recomp/issues/3485)). Three tags of the 1.x and 2.x era that the game table carries (`0x00000000`, `0x02000000`, `0x4467415D`) are otherwise decrypted from any source; the kernel-attribute driver modules games ship under them have no VSH bit and pass. The `UPDATE` folder is refused by its path only when the boundary reads it from the disc image; a copy of a file from it handed over as a loose file is judged by its tag and by that bit, which the two disc updaters in #3235's header study carry. A file the boundary reads from a disc image itself is not judged by that bit: there the tag and the path decide. A disc image carries no signature the player can check, so this is a rule about the source, not proof of it.
 
-These two paragraphs are the boundary [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries) points to; they bind every change to the decryption code, its refusal list, its keys and how it establishes where a file came from. The refusal list holds the tags of the Media Engine image, the system-menu index, the updater files and the `flash0` modules it names, and every refusal comes before any decryption step.
+These two paragraphs are the boundary [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries) points to; they bind every change to the decryption code, its refusal list, its keys and how it establishes where a file came from. The refusal list holds the tags of the Media Engine image, the system-menu index, the updater files and the `flash0` modules it names, and every refusal comes before any decryption step. They describe the game route. Section 5 also allows the user's own firmware through a separate firmware route ([Your own firmware](#your-own-firmware), tracked by [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)); until it lands, these refusals apply to every file. When it lands, the game route keeps them, and firmware is decrypted only through that route.
 
 A file the boundary can't decrypt stops with a named result:
 
@@ -869,6 +880,14 @@ ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted and built-in decryption stopped: KE
 The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR`. An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
 
 A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read; DRM bound to the console that bought the game stops as `CONTEXT_REQUIRED` and is never run with a default. Other PSN (NPDRM) packages and PGD-protected data are not decrypted yet.
+
+### Your own firmware
+
+Not available yet. Until [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143) lands, the player has no firmware route and refuses PSP system software as [Encrypted executables](#encrypted-executables) describes. The first slice will be Experimental and opt-in.
+
+The rule is in [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries). In short, as PPSSPP 2.0 does: firmware you obtain yourself, from your own PSP updater file or the update folder of a game disc you added, may be decrypted on your PC into your own firmware folder and kept there, and its modules may run as guest code; the code built from them stays in your build folder, like the code built from your game. You start an install yourself with **Add firmware**, and that includes taking only the fonts from a disc's updater. An automatic install or font extraction from a game disc would be a separate setting, documented here if the maintainer enables it. Nakagawa never downloads firmware and never bundles, uploads or shares it or anything made from it. A value tied to your console, such as its Fuse ID, comes only from you. The boot loader (IPL) is never decrypted or run: an install skips the updater's IPL entries. Nothing writes to a real PSP's NAND or idStorage.
+
+When the firmware route lands, this section becomes its boundary, as [Encrypted executables](#encrypted-executables) is the game route's.
 
 ### Compressed disc images
 
@@ -1082,7 +1101,7 @@ with no options it opens the launcher window and your usual library.
 
 ### System fonts
 
-Firmware follows PPSSPP's model. The operating system is HLE, the modules a game ships on its disc may run as LLE, and Nakagawa ships no firmware and is built to refuse it. A library module on the game's disc is the game's, even when system software has one of the same name and tag; the player takes it only from the disc image ([Encrypted executables](#encrypted-executables)). It ships open replacement fonts. Authentic in-game typography needs the PSP's own system fonts in Sony's PlayStation Glyph Format (`.pgf`): you may copy those plain files from your own console's `flash0:/font/` into a local folder that Nakagawa reads. They stay on your PC. The project never bundles, commits, packages or uploads them, and the font import reads them as plain files, decrypting nothing.
+Firmware follows PPSSPP 2.0's model. The core of the operating system is HLE; library modules, the game's own or those of firmware you install, may run as LLE. Nakagawa ships no firmware. Your own firmware may be used on your PC ([Your own firmware](#your-own-firmware)); until [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143) lands, the player refuses it. A library module on the game's disc is the game's, even when system software has one of the same name and tag; the player takes it only from the disc image ([Encrypted executables](#encrypted-executables)). It ships open replacement fonts. Authentic in-game typography needs the PSP's own system fonts in Sony's PlayStation Glyph Format (`.pgf`): you may copy those plain files from your own console's `flash0:/font/` into a local folder that Nakagawa reads. They stay on your PC. The project never bundles, commits, packages or uploads them, and the font import reads them as plain files, decrypting nothing.
 
 > [!NOTE]
 > Do not confuse system fonts with `libfont.prx`. `libfont.prx` (located under `place_game_here/EXTRACTED/decrypted/libfont.prx` or `<user data>/titles/<DISC_ID>/decrypted/libfont.prx`) is a game-supplied guest middleware PRX executable module implementing the `sceFont` API; it does not contain the actual font glyph outlines. Typography requires the separate `.pgf` font files.
@@ -1099,7 +1118,7 @@ A file that covers both kana and Hangul, or neither, names no slot and is skippe
 
 If you already copied your own PSP's fonts into a folder for another program, point the import at that folder; replacement fonts that other programs ship in place of a PSP's are accepted too, but they are shown as stand-ins, never as your PSP's own.
 
-Fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
+Your PSP's own system fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
 
 #### Copying the fonts from your PSP
 
@@ -1193,7 +1212,7 @@ To verify that system fonts are in place:
    - **REMOVE IMPORTED FONTS** removes the imports.
 
    Each button reports its outcome on that page. The setup wizard's **Fonts and display** step shows the same line and has the same three buttons. Both work with a keyboard, a mouse or a controller.
-4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. The game starts either way.
+4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
 
 ## 3. Build
 
@@ -2207,7 +2226,7 @@ check (the one slow step).
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title), each at most 16 MiB: a longer run keeps its first and latest parts and one `[nakagawa] OUTPUT_CUT:` line between them ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title), each at most 16 MiB: a longer run keeps its first and latest parts and one `[nakagawa] OUTPUT_CUT:` line between them ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |

@@ -40,6 +40,7 @@
 #ifndef NK_STEAM_SHORTCUTS_H
 #define NK_STEAM_SHORTCUTS_H
 
+#include "nk_platform.h"
 #include "nk_types.h"
 
 #include <stdbool.h>
@@ -110,6 +111,14 @@ NkSteamStatus nk_steam_add_to_file(const char *vdf_path, const NkSteamShortcut *
                                    char *backup_path, size_t backup_cap, NkSteamChange *change);
 
 /* ---- Finding Steam ---- */
+
+/* Whether Add to Steam can work on this host at all (#4002): Windows and Linux, the hosts that
+ * find Steam by themselves. nk_steam_find_root answers NK_STEAM_ERR_UNSUPPORTED everywhere else
+ * (macOS, Android, another POSIX system), and the launcher offers no Add to Steam there. Inline so
+ * the SDL-free screen code, which links no core file, gives the same answer. */
+static inline bool nk_steam_host_supported(NkHostKind host) {
+    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX;
+}
 
 typedef struct {
     char id[24];                       /* the account folder name: digits, the 32-bit account ID */

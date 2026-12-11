@@ -3634,6 +3634,12 @@ static int ge_twin_alloc(void) {
     return 1;
 }
 
+/* The host's report that this renderer could not make the twin the launch line asked for
+ * (#2150): the runtime writes the launcher's allocation refusal event; NULL reports nothing more. */
+static void (*s_twin_refused_report)(void) = NULL;
+
+void ge_set_twin_refusal_report(void (*report)(void)) { s_twin_refused_report = report; }
+
 /* The switch, read once (see above); the messages are the Vulkan twin's. */
 static int ge_twin_decide(void) {
     s_twin_mode = 0;
@@ -3668,7 +3674,10 @@ static int ge_twin_decide(void) {
     s_twin_show_authentic = cap && strcmp(cap, "authentic") == 0;
     if (!ge_twin_alloc()) {
         fprintf(stderr, "TWIN: unavailable (the software renderer could not allocate its twin): native colour\n");
-        if (key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+        if (key) {
+            ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+            if (s_twin_refused_report) s_twin_refused_report();
+        }
         return 0;
     }
     /* The selftest's failing-befores: a running twin is never confirmed (KEY_CONFIRM, the line asked
@@ -8776,11 +8785,11 @@ static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stri
  * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
  * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
  * PSP-MEMEDGE-001 (captured, not acceptance-eligible) saw a DMA source read past 0x04200000
- * complete, neither refused nor cut short; its counts of changed bytes cannot tell a read through
- * the mirror from a wrap to 0x04000000, and it measured no write past an edge. So a tail past
- * 0x04200000 landing at offset ^ 0x2040 rather than wrapping, and any write there, is the
- * project's model from the CPU mapping, unmeasured for the GE (#3578). A row is at most 1024
- * pixels of 4 bytes. */
+ * complete, neither refused nor cut short. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's own
+ * transfers on a PSP-3000: 32-bit rectangles through the 0x04200000 and 0x04600000 views, and ones
+ * crossing 0x04200000 or 0x04400000, read and wrote every word at the CPU place of its guest
+ * address, with nothing wrapped to 0x04000000, in both directions. A row is at most 1024 pixels
+ * of 4 bytes. */
 static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
     uint8_t row[1024u * 4u];
     if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;

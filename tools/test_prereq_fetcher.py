@@ -938,6 +938,35 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             root = self.root / f"loop-after-links-{way}"
             self.assertEqual([path for path in root.rglob("*") if path.is_symlink()], [], way)
 
+    def test_ordinary_symlinks_with_several_path_parts_read_back_through_the_link(self) -> None:
+        # #3979: a target with "/" between its parts is unusable on Windows, so every separator
+        # of every link is converted, not only the first. This installs ordinary (not looping)
+        # links of two and of three parts and reads each file through its installed link.
+        from nk_core import prereq_fetcher
+
+        if not self._host_makes_symlinks():
+            self.skipTest("SYMLINKS_UNAVAILABLE: this host cannot create symlinks")
+        members = [("a/sub/g", "file", "two parts"), ("a/x/y/z", "file", "three parts"),
+                   ("a/deep2", "symlink", "sub/g"), ("a/deep3", "symlink", "x/y/z")]
+        archive = self._link_archive("ordinary-links", members)
+        root = self.root / "ordinary-links-installed"
+        real_relpath = os.path.relpath
+
+        def slash_relpath(path: str | os.PathLike[str], start: str | os.PathLike[str]) -> str:
+            # A Python whose separator is "/" (MSYS2's) spells a relative target with "/"; native
+            # Windows Python already writes "\", so the "/" spelling is made here to cover both.
+            return real_relpath(path, start).replace("\\", "/")
+
+        with patch.object(prereq_fetcher.os.path, "relpath", slash_relpath):
+            prereq_fetcher._extract_tar({"id": "links-test"}, archive, root, self.root / "notices")
+        for link, expected in (("deep2", "two parts"), ("deep3", "three parts")):
+            with self.subTest(link):
+                path = root / "a" / link
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(path.read_text(encoding="utf-8"), expected)
+                if os.name == "nt":
+                    self.assertNotIn("/", os.readlink(path))
+
     @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: an 8.3 short name is a Windows volume's alias")
     def test_a_symlink_into_its_own_short_name_is_refused(self) -> None:
         # No name comparison sees that LONGLI~1 is longlinkname itself; following the link does.

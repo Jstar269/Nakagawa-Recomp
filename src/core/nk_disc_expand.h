@@ -102,6 +102,8 @@ extern "C" {
 #define NK_DISC_CHD_UNSUPPORTED        "DISC_IMAGE_CHD_UNSUPPORTED"
 #define NK_DISC_IMPORT_BUSY            "DISC_IMAGE_IMPORT_BUSY"
 #define NK_DISC_WRONG_DISC             "DISC_IMAGE_WRONG_DISC"
+/* The path names a Windows device, not a file (nk_shared_path_is_device); it is not opened. */
+#define NK_DISC_PATH_IS_DEVICE         "DISC_PATH_IS_DEVICE"
 /* The library an import is keyed by cannot be read (the player's code for it). */
 #define NK_DISC_LIBRARY_UNREADABLE     "IO_FAILURE"
 #define NK_DISC_CANCELLED              "CANCELLED"

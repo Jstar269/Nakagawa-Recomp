@@ -116,6 +116,12 @@ static void sr_driver_boot_event(const char *format, ...) {
     va_end(args);
 }
 
+/* The software renderer could not allocate the Full 32-bit colour twin the launch asked for:
+ * the launcher's preset note names it (#2150). */
+static void sr_driver_twin_refused(void) {
+    sr_driver_boot_event("%s", nk_twin_refusal_event(NK_TWIN_REFUSAL_ALLOCATION));
+}
+
 #ifndef SR_SELFTEST_ONLY
 #ifdef _WIN32
 /* Last-resort crash reporter: a silent host fault (access violation etc.) otherwise kills
@@ -771,6 +777,7 @@ int main(int argc, char **argv) {
      * ordinary exit (exit(), the window closing); a fatal _Exit path writes no report. */
     if (ace_init_from_env()) {
         sr_flight_set_enhancements(ace_spec_text());
+        ge_set_twin_refusal_report(sr_driver_twin_refused);
         /* sas=sinc (#2054): the feature runs once a SAS mixer has the switch. A link without
          * the mixer (the headless gate) refuses it, and ace_finish reports it as never run. */
         if (ace_effective()->sas == ACE_SAS_SINC && sr_hle_sas_set_band_limited(1))
@@ -1089,7 +1096,7 @@ have_image:;
         /* Without the scheduler an HLE stop (an unsupported import in hle.c, among others)
          * longjmps to g_hle_jmp; arm it here, so the stop returns to main and the trace
          * closes and the results report. */
-        if (setjmp(g_hle_jmp) == 0) {
+        if (sr_setjmp(g_hle_jmp) == 0) {
             dispatch_from_host(&s, entry);
         } else {
             /* The jump discarded every nested native body's C frames: drop the parallel AOT
