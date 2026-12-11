@@ -774,6 +774,18 @@ class InstalledCopyGapTests(unittest.TestCase):
         self.assertNotIn(private_path, doctor)
         self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
 
+    def test_doctor_launch_failure_does_not_export_exception(self) -> None:
+        (self.staged / "tools" / "nk_doctor.py").touch()
+        launch_error = OSError("synthetic doctor launch diagnostic")
+        with mock.patch.object(rb.subprocess, "run", side_effect=launch_error) as launch:
+            plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                                 gpu=no_gpu, memory=lambda: None)
+        launch.assert_called_once()
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            doctor = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertEqual(doctor, "nk_doctor could not run.\n")
+
 
 class NoNetworkTests(unittest.TestCase):
     def test_module_imports_no_network_library(self) -> None:
