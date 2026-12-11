@@ -14,6 +14,7 @@
 
 #include "nk_iso.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 #define HB_PBP_HEADER_SIZE 0x28u
 #define HB_SECTOR 2048u
@@ -1592,8 +1593,12 @@ static bool hb_manifest_read(const char *view_root, HbManifest *manifest)
 static int hb_image_is_homebrew(const char *iso_path)
 {
     uint8_t pvd[64];
-    FILE *f = nk_fopen_utf8(iso_path, "rb");
+    FILE *f;
     int result;
+    /* A path that names a Windows device is not opened (#3631). The caller's answer is an
+       enum with no message, so the refusal reads as an image that cannot be read. */
+    if (nk_shared_path_is_device(iso_path)) return -1;
+    f = nk_fopen_utf8(iso_path, "rb");
     if (f == NULL) return -1;
     result = hb_read_at(f, 16u * HB_SECTOR, pvd, sizeof(pvd)) != 0 ? -1 :
              (pvd[0] == 1 && memcmp(pvd + 1, "CD001", 5) == 0 &&

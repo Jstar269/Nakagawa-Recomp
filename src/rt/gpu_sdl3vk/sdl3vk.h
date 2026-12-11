@@ -415,7 +415,9 @@ typedef enum {
     SDL3VK_KEY_ESCAPE,
     SDL3VK_KEY_TAB,
     SDL3VK_KEY_BACKSPACE,
-    SDL3VK_KEY_TEXT        /* codepoint holds one Unicode character typed */
+    SDL3VK_KEY_TEXT,       /* codepoint holds one Unicode character typed */
+    SDL3VK_KEY_DONE        /* the system screen keyboard's Enter (Android's soft keyboard):
+                            * finish the entry (#4003). A physical Enter stays ENTER. */
 } Sdl3VkKey;
 
 typedef struct {
@@ -424,6 +426,18 @@ typedef struct {
 } Sdl3VkKeyEvent;
 
 void sdl3vk_set_text_claim(int on);
+/* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
+ * must leave in view while the text input is claimed (#4003): the in-window keyboard's OK row
+ * and controls line. They become SDL's text input area as the claim starts, so Android pans the
+ * window to keep them above its soft keyboard instead of covering them. y1 <= y0 asks for
+ * nothing (SDL's default area). */
+void sdl3vk_set_text_area_rows(int y0, int y1);
+/* The window rectangle (in window points) of frame rows y0..y1 across the picture's width, for
+ * a picture placed at plan in a swapchain of pixels_per_point pixels per window point (pure).
+ * Returns 0 and leaves the rectangle alone for an empty plan, an empty band or a scale that is
+ * not positive. */
+int  sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
+                           int *x, int *y, int *w, int *h);
 /* Drains up to max queued key and text events in order. Returns the count. */
 int  sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max);
 /* PSP button bits of gamepad buttons that went down since the last take. The keyboard's pad

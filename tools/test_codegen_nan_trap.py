@@ -1042,7 +1042,7 @@ int main(void) {{
 INTERP_STUBS = VFPU_STUBS + """
 uint8_t *g_mem;
 int g_hle_depth;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 CpuState *s_cpu;
 volatile int g_sr_vram_read_pending;
 void sr_oor(uint32_t a, uint32_t v, int store) { (void)a; (void)v; (void)store; }

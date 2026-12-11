@@ -907,7 +907,7 @@ class FlightRecorderLinkDependencyTests(unittest.TestCase):
         self.assertIn('#include "recomp.h"', mpeg)
         self.assertIn('#include "flight_recorder.h"', recomp)
         self.assertIn("override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED", makefile)
-        self.assertRegex(recorder, r"(?m)^int g_sr_watch_enabled;")
+        self.assertRegex(recorder, r"(?m)^int g_sr_watch_enabled_(storage);")
         self.assertRegex(recorder, r"(?m)^void sr_watch_store\s*\(")
 
         media_links = [
@@ -4643,8 +4643,22 @@ def _bound_names(target: ast.AST) -> list[str]:
     return []
 
 
-def _assignments(scope: ast.AST) -> list[tuple[list[str], ast.AST]]:
-    """(bound names, value) for every assignment and for-loop binding in ``scope``."""
+#: The bindings of one AST node, kept for the length of one scan (#4167). The checkout scan
+#: asks for the same scope's bindings several times (each class's fixed point, then each
+#: function, then the scan itself); a tree is never changed while it is scanned.
+_Bindings = dict[ast.AST, list[tuple[list[str], ast.AST]]]
+
+
+def _assignments(scope: ast.AST, memo: _Bindings | None = None) -> list[tuple[list[str], ast.AST]]:
+    """(bound names, value) for every assignment and for-loop binding in ``scope``.
+
+    ``memo``, when given, holds the result for each scope already read in the same tree.
+    """
+    if memo is not None:
+        known = memo.get(scope)
+        if known is None:
+            known = memo[scope] = _assignments(scope)
+        return known
     bindings: list[tuple[list[str], ast.AST]] = []
     for node in ast.walk(scope):
         if isinstance(node, ast.Assign):
@@ -4834,7 +4848,8 @@ def _argv_extensions(scope: ast.AST, name: str) -> list[ast.expr]:
     return added
 
 
-def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
+def _checkout_scopes(tree: ast.Module, memo: _Bindings | None = None
+                     ) -> list[tuple[ast.AST, set[str]]]:
     """Each function and module-level statement, with the names anchored to the checkout there.
 
     A path is *checkout-anchored* when it is computed from `__file__` (the usual
@@ -4842,11 +4857,13 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
     from it (`ROOT`, `TOOLS`, `ROOT / "build"` ...), or from a local or `self`/`cls`
     attribute bound to such a value.
     """
+    if memo is None:
+        memo = {}
     module_level = [node for node in tree.body if not isinstance(
         node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     module_bindings: list[tuple[list[str], ast.AST]] = []
     for node in module_level:
-        module_bindings.extend(_assignments(node))
+        module_bindings.extend(_assignments(node, memo))
     anchored_module = _propagate(module_bindings, {"__file__"})
 
     # Attributes a class binds from anchored values in any of its methods. Each
@@ -4858,7 +4875,7 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
         while True:
             found = set(attrs)
             for method in methods:
-                found |= {name for name in _propagate(_assignments(method), anchored_module | attrs)
+                found |= {name for name in _propagate(_assignments(method, memo), anchored_module | attrs)
                           if name.startswith("@")}
             if found == attrs:
                 break
@@ -4881,7 +4898,7 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
         owner_class = owner.get(fn)
         if owner_class is not None:
             anchored |= class_attrs[owner_class]
-        scopes.append((fn, _propagate(_assignments(fn), anchored)))
+        scopes.append((fn, _propagate(_assignments(fn, memo), anchored)))
     scopes.extend((node, anchored_module) for node in module_level)
     return scopes
 
@@ -4978,10 +4995,12 @@ def _scan_for_checkout_damage(source: str, label: str) -> list[str]:
         elif all(is_anchored(e) for e in relocations):
             report(node, f"runs Make for {goals} with BUILD_ROOT inside the repository checkout")
 
+    memo: _Bindings = {}
     module_bindings = [binding for node in tree.body if not isinstance(
-        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for binding in _assignments(node)]
-    for scope, anchored in _checkout_scopes(tree):
-        subtrees = _subtree_names(module_bindings + _assignments(scope), anchored)
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for binding in _assignments(node, memo)]
+    for scope, anchored in _checkout_scopes(tree, memo):
+        subtrees = _subtree_names(module_bindings + _assignments(scope, memo), anchored)
         def is_anchored(expr: ast.AST, anchored: set[str] = anchored) -> bool:
             return _is_anchored(expr, anchored)
 
@@ -5232,6 +5251,31 @@ class CheckoutDeletionGuardTests(unittest.TestCase):
             [7, 8, 9, 10, 15],
             "\n".join(findings),
         )
+
+    def test_each_scan_reads_its_own_source_bindings(self) -> None:
+        """The bindings kept during one scan (#4167) never answer for another source.
+
+        The two sources differ only in what `self.target` is bound to, on the same line, so
+        bindings carried over from the first scan would hide the second's deletion.
+        """
+        template = (
+            "import shutil\nimport tempfile\nfrom pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parent\n\n\n"
+            "class Case:\n"
+            "    def setUp(self):\n"
+            "        self.target = {value}\n\n"
+            "    def test_cleanup(self):\n"
+            "        target = self.target\n"
+            "        shutil.rmtree(target)\n"
+        )
+        scratch = template.format(value="Path(tempfile.mkdtemp())")
+        checkout = template.format(value="ROOT / 'build'")
+        for _round in range(2):
+            self.assertEqual(_scan_for_checkout_damage(scratch, "scratch.py"), [])
+            findings = _scan_for_checkout_damage(checkout, "checkout.py")
+            self.assertEqual(len(findings), 1, findings)
+            self.assertIn("checkout.py:13: deletes a path inside the repository checkout: target",
+                          findings[0])
 
     def test_scan_reports_each_destructive_shape(self) -> None:
         source = textwrap.dedent('''

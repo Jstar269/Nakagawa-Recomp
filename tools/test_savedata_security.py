@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 try:
@@ -61,7 +62,8 @@ SECURITY_HARNESS = r"""
 
 uint8_t *g_mem;
 CpuState *s_cpu;
-int g_sr_heap_watch, g_hle_depth;
+int g_sr_heap_watch_storage;
+int g_hle_depth;
 static int g_oor;
 void sr_oor(uint32_t a, uint32_t v, int s) { (void)a; (void)v; (void)s; g_oor++; }
 void sr_heap_note_write(uint32_t a, uint32_t w, uint32_t v, uint32_t p)
@@ -337,6 +339,11 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 }
 #endif
 
+#if (defined(SR_CD_TEST_FAT) || defined(SFO_ALLOC_CASES)) && !defined(SR_HLE_THREAD_SELFTEST)
+/* The FAT cases drive savedata.c's own fault seam (sd_fault) to stop a SAVE at each step; the
+ * PARAM.SFO allocation cases drive its allocation ceiling (sr_savedata_test_alloc_limit). */
+#define SR_HLE_THREAD_SELFTEST 1
+#endif
 #include "savedata.c"
 
 /* No GE in this harness: the VRAM coherence hooks the guest accessors call are inert. */
@@ -1391,13 +1398,60 @@ static void check_bounds_cases(const char *base) {
           "large PARAM.SFO fixture");
     setenv("SR_MEMSTICK", root, 1);
     uint32_t sfo_n = 0;
-    uint8_t *sfo = sfo_read(slot, &sfo_n);
-    CHECK(sfo == NULL, "a PARAM.SFO larger than 4 GiB must be refused, not read as %u bytes",
+    uint8_t *sfo = NULL;
+    CHECK(sfo_read(slot, &sfo, &sfo_n) == 1 && sfo == NULL,
+          "a PARAM.SFO larger than 4 GiB must be refused, not read as %u bytes",
           (unsigned)sfo_n);
     free(sfo);
 #else
     (void)base;
     printf("SKIP: savedata bounds cases require the POSIX descriptor backend\n");
+#endif
+}
+
+/* #4163: sfo_read allocates exactly the PARAM.SFO's size. With the allocation ceiling at the
+ * file's size the read succeeds; one byte below it the host has no memory for the read, which is
+ * reported as such (0), never as a damaged save and never as a read into a smaller buffer. */
+static void check_sfo_alloc_cases(const char *base) {
+#if defined(SR_CD_BACKEND_POSIX_AT) && defined(SFO_ALLOC_CASES)
+    char root[512], slot[600], path[700];
+    snprintf(root, sizeof(root), "%s/sfoalloc", base);
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
+    snprintf(path, sizeof(path), "%s/PARAM.SFO", slot);
+    struct stat st;
+    if (!(run_save(root, "DATA.BIN", "SIZE") == 0 && stat(path, &st) == 0 && st.st_size > 1 &&
+          st.st_size < (1 << 20))) {
+        CHECK(0, "PARAM.SFO allocation fixture");
+        return;
+    }
+    setenv("SR_MEMSTICK", root, 1);
+    const size_t bytes = (size_t)st.st_size;
+    uint32_t n = 0;
+    uint8_t *sfo = NULL;
+    /* A request of any other size is refused before a byte is read into it, and recorded: a
+     * mutant that asks for the wrong size never reads the file into a buffer of that size. */
+    sr_savedata_test_alloc_expect(bytes);
+    sr_savedata_test_alloc_limit(bytes);
+    CHECK(sfo_read(slot, &sfo, &n) == 1 && sfo != NULL && n == (uint32_t)bytes,
+          "a PARAM.SFO read must fit a buffer of exactly the file's size (%zu bytes)", bytes);
+    CHECK(sr_savedata_test_alloc_last() == bytes && sr_savedata_test_alloc_unexpected() == 0u,
+          "a PARAM.SFO read must ask the host for exactly the file's size (asked %zu of %zu bytes)",
+          sr_savedata_test_alloc_last(), bytes);
+    free(sfo);
+    sfo = NULL;
+    sr_savedata_test_alloc_expect(bytes);
+    sr_savedata_test_alloc_limit(bytes - 1u);
+    CHECK(sfo_read(slot, &sfo, &n) == 0 && sfo == NULL,
+          "a PARAM.SFO read must not fit a buffer one byte smaller than the file (%zu bytes)", bytes);
+    CHECK(sr_savedata_test_alloc_last() == bytes && sr_savedata_test_alloc_unexpected() == 0u,
+          "a PARAM.SFO read one byte short of memory must still ask for exactly the file's size "
+          "(asked %zu of %zu bytes)", sr_savedata_test_alloc_last(), bytes);
+    free(sfo);
+    sr_savedata_test_alloc_expect(0u);
+    sr_savedata_test_alloc_limit(SIZE_MAX);
+#else
+    (void)base;
+    printf("SKIP: PARAM.SFO allocation cases require the POSIX descriptor backend\n");
 #endif
 }
 
@@ -1408,11 +1462,143 @@ static void check_unsupported_host(void) {
     CHECK(sr_savedata_execute(PARAM) != 0, "unsupported host must fail closed");
 }
 
+#ifdef SR_CD_TEST_FAT
+static void check_fat_savedata(const char *root) {
+    char load[128];
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "FIRST") == 0, "FAT initial SAVE");
+    CHECK(run_save(root, "DATA.BIN", "SECOND") == 0, "FAT overwrite SAVE");
+    set_save_request(root, SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, BOUNDS_IDLIST);
+    sr_w32(BOUNDS_IDLIST + 0u, 4u);
+    sr_w32(BOUNDS_IDLIST + 8u, BOUNDS_ENTRIES);
+    CHECK(sr_savedata_execute(PARAM) == 0 && MEM_R32(BOUNDS_IDLIST + 4u) == 1u,
+          "FAT LIST finds the committed save");
+    CHECK(run_load(root, "DATA.BIN", load, sizeof(load)) == 0 && !strcmp(load, "SECOND"),
+          "FAT LOAD returns committed payload");
+    CHECK(run_mode(root, SD_DELETE, "DATA.BIN") == 0, "FAT DELETE");
+    CHECK(run_load(root, "DATA.BIN", load, sizeof(load)) != 0, "FAT LOAD after DELETE is absent");
+}
+
+#define FAT_NAMES 0x08a20000u
+#define FAT_SLOT "/PSP/SAVEDATA/ULUS99999SLOT00"
+
+/* An automatic LISTSAVE of `data` onto the listed row SLOT00. */
+static uint32_t run_fat_listsave(const char *root, const char *data) {
+    size_t n = strlen(data);
+    set_save_request(root, SD_LISTSAVE, "DATA.BIN");
+    set_guest_string(FAT_NAMES, "SLOT00");
+    sr_w32(PARAM + SDP_saveNameList, FAT_NAMES);
+    sr_w32(PARAM + SDP_dataSize, (uint32_t)n);
+    for (size_t i = 0; i < n; i++) sr_w8(DATA + (uint32_t)i, (uint8_t)data[i]);
+    return sr_savedata_execute(PARAM);
+}
+
+/* Names in `dir` starting with `prefix`. */
+static int fat_count(const char *dir, const char *prefix) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int n = 0;
+    for (struct dirent *e; (e = readdir(d)) != NULL; )
+        n += !strncmp(e->d_name, prefix, strlen(prefix));
+    closedir(d);
+    return n;
+}
+
+static int fat_read(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(out, 1, cap - 1u, f);
+    fclose(f);
+    out[n] = '\0';
+    return 1;
+}
+
+/* SDMC has no replacing rename IPC. Each automatic list overwrite still keeps exactly one
+ * copy per member, the version just before (as the PC keeps), not one more copy per save. */
+static void check_fat_list_overwrites(const char *root) {
+    char slot[1200], kept[1300], text[32];
+    snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced-DATA.BIN", slot);
+    CHECK(make_dir(root), "FAT stick root");
+    unsetenv("SR_SAVEDATA_LIST_SELECT");
+    CHECK(run_save(root, "DATA.BIN", "ONE") == 0, "FAT SAVE before the list overwrites");
+    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO" };
+    for (size_t i = 0; i < sizeof(again) / sizeof(again[0]); i++)
+        CHECK(run_fat_listsave(root, again[i]) == 0, "FAT automatic LISTSAVE %s", again[i]);
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CUATRO"),
+          "FAT LOAD after the list overwrites returns the last one (%s)", text);
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "TRES"),
+          "FAT keeps the version just before the last list overwrite (%s)", text);
+    CHECK(fat_count(slot, ".nakagawa-kept-") == fat_count(slot, ".nakagawa-kept-replaced-") &&
+              fat_count(slot, ".nakagawa-kept-replaced-DATA.BIN") == 1,
+          "FAT list overwrites keep one replaced copy per member (%d kept, %d replaced)",
+          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced-"));
+}
+
+/* The save lock: a second operation while one holds it is refused, and runs once it is free. */
+static void check_fat_lock(const char *root) {
+    char text[32];
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "LOCKED") == 0, "FAT SAVE before the lock");
+    const int held = savedata_lock(1);
+    CHECK(held == SD_LOCK_HELD, "FAT savedata lock is taken (%d)", held);
+    CHECK(run_save(root, "DATA.BIN", "BLOCKED") != 0, "FAT SAVE while the lock is held is refused");
+    savedata_unlock(held);
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "LOCKED"),
+          "FAT refused SAVE changed nothing (%s)", text);
+    CHECK(run_save(root, "DATA.BIN", "FREE") == 0, "FAT SAVE after the lock is released");
+}
+
+/* A SAVE stopped at each of its steps (the step fails, or it and every later step fail, as when
+ * the console loses power): the next LOAD recovers the previous save whole, or the new one when
+ * the commit was reached, and leaves no bookkeeping file. Recovery of an uncommitted SAVE puts
+ * the previous member back over the new one through the FAT replacing rename. */
+static void check_fat_rollback(const char *root) {
+    char slot[1200], text[32];
+    snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
+    CHECK(make_dir(root), "FAT stick root");
+    CHECK(run_save(root, "DATA.BIN", "OLD") == 0, "FAT SAVE before the faults");
+    sr_savedata_test_fault(SD_FAULT_ONCE, 1 << 30);
+    CHECK(run_save(root, "DATA.BIN", "NEW") == 0, "FAT counted SAVE");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SD_FAULT_OFF, 0);
+    CHECK(total >= 8, "FAT SAVE takes several host steps (%d)", total);
+    static const int modes[] = { SD_FAULT_ONCE, SD_FAULT_FROM };
+    int restored = 0;
+    for (size_t m = 0; m < 2; m++) {
+        for (int k = 1; k <= total; k++) {
+            CHECK(run_save(root, "DATA.BIN", "OLD") == 0, "FAT previous save before step %d", k);
+            sr_savedata_test_fault(modes[m], k);
+            const uint32_t r = run_save(root, "DATA.BIN", "NEW");
+            sr_savedata_test_fault(SD_FAULT_OFF, 0);
+            const int recovered = r != 0 && fat_count(slot, ".nakagawa-prev-") > 0;
+            const uint32_t l = run_load(root, "DATA.BIN", text, sizeof(text));
+            CHECK(l == 0 && !strcmp(text, r ? "OLD" : "NEW"),
+                  "FAT step %d (mode %d): SAVE 0x%08x, then LOAD 0x%08x reads %s", k, modes[m],
+                  (unsigned)r, (unsigned)l, text);
+            const int live = fat_count(slot, ".nakagawa-stage-") + fat_count(slot, ".nakagawa-prev-") +
+                             fat_count(slot, ".nakagawa-journal") + fat_count(slot, ".nakagawa-commit");
+            CHECK(live == 0, "FAT step %d (mode %d) leaves %d bookkeeping files", k, modes[m], live);
+            restored += recovered && l == 0;
+        }
+    }
+    CHECK(restored > 0, "FAT recovery restored a previous member over a new one at least once");
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 2;
     uint8_t *arena = (uint8_t *)calloc(1, ARENA);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
+#ifdef SR_CD_TEST_FAT
+    if (!strcmp(argv[1], "fat") && argc == 3) check_fat_savedata(argv[2]);
+    else if (!strcmp(argv[1], "fat-list") && argc == 3) check_fat_list_overwrites(argv[2]);
+    else if (!strcmp(argv[1], "fat-lock") && argc == 3) check_fat_lock(argv[2]);
+    else if (!strcmp(argv[1], "fat-rollback") && argc == 3) check_fat_rollback(argv[2]);
+    else
+#endif
     if (!strcmp(argv[1], "open") && argc == 3) check_open_cases(argv[2]);
     else if (!strcmp(argv[1], "order") && argc == 3) check_write_order_cases(argv[2]);
     else if (!strcmp(argv[1], "atomic") && argc == 3) check_atomic_cases(argv[2]);
@@ -1420,6 +1606,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "inject") && argc == 3) check_inject_cases(argv[2]);
     else if (!strcmp(argv[1], "edges") && argc == 3) check_edge_cases(argv[2]);
     else if (!strcmp(argv[1], "bounds") && argc == 3) check_bounds_cases(argv[2]);
+    else if (!strcmp(argv[1], "sfoalloc") && argc == 3) check_sfo_alloc_cases(argv[2]);
     else if (!strcmp(argv[1], "getsize")) check_getsize_cases();
     else if (!strcmp(argv[1], "unsupported")) check_unsupported_host();
     else { free(arena); return 2; }
@@ -1446,7 +1633,8 @@ WINDOWS_HARNESS = r"""
 #include "recomp.h"
 uint8_t *g_mem;
 CpuState *s_cpu;
-int g_sr_heap_watch, g_hle_depth;
+int g_sr_heap_watch_storage;
+int g_hle_depth;
 volatile int g_sr_vram_read_pending;
 void sr_oor(uint32_t a, uint32_t v, int s) { (void)a; (void)v; (void)s; }
 void sr_ge_vram_read_prepare(uint32_t address, uint32_t bytes) { (void)address; (void)bytes; }
@@ -1652,7 +1840,7 @@ def _build_windows(tmp, savedata_override=None):
 
 
 def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
-           unsupported=False, order=False, inject=False):
+           unsupported=False, order=False, inject=False, fat=False, sfo_alloc=False):
     harness = Path(tmp) / "savedata_security_selftest.c"
     harness.write_text(SECURITY_HARNESS, encoding="utf-8", newline="\n")
     if savedata_override is not None:
@@ -1662,8 +1850,18 @@ def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
     exe = Path(tmp) / ("savedata_security_selftest.exe" if os.name == "nt" else "savedata_security_selftest")
     rt = ROOT / "src" / "rt"
     flags = [CC, "-std=c11", "-O1"] + POSIX_PROFILE
+    if fat:
+        flags.append("-DSR_CD_TEST_FAT")
     if hooks:
         flags.append("-DSR_CD_TEST_HOOKS")
+    if sfo_alloc:
+        flags.append("-DSFO_ALLOC_CASES")
+    if os.environ.get("NK_SAVEDATA_SANITIZE") == "1":
+        # A one-off proof that no case or mutant reaches its assertion through undefined behaviour:
+        # with ASAN_OPTIONS/UBSAN_OPTIONS exit codes other than 1, a sanitizer report is FAILED(n),
+        # never a kill.
+        flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                  "-fno-omit-frame-pointer"]
     if order:
         flags += ["-DORDER_INSTRUMENTED", "-Wl,--wrap=openat", "-Wl,--wrap=fstat",
                   "-Wl,--wrap=ftruncate", "-Wl,--wrap=fdopen", "-Wl,--wrap=close"]
@@ -1738,7 +1936,7 @@ class TestSavedataSecurityShape(unittest.TestCase):
                      ("static int sd_content", "/* Create `name` exclusively"),
                      ("static int host_read_file", "/* One regular file's size"),
                      ("static int host_file_stat", "/* A whole regular file read"),
-                     ("static int host_read_exact", "static int cmp_names"))
+                     ("static int host_read_whole", "static int cmp_names"))
 
     def test_posix_storage_uses_the_contained_descriptor_open(self):
         text = SAVEDATA_C.read_text(encoding="utf-8")
@@ -1787,6 +1985,26 @@ class TestSavedataSecurityShape(unittest.TestCase):
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestSavedataSecurityProduction(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "FAT adapter uses the POSIX fixture filesystem")
+    def test_fat_save_list_load_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _build(tmp, fat=True)
+            result = _run(exe, "fat", str(Path(tmp) / "stick"))
+            self.assertIsNotNone(result)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("SAVEDATA_SD_METADATA_NOT_DURABLE", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "FAT adapter uses the POSIX fixture filesystem")
+    def test_fat_list_overwrites_lock_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _build(tmp, fat=True)
+            for case in ("fat-list", "fat-lock", "fat-rollback"):
+                with self.subTest(case=case):
+                    result = _run(exe, case, str(Path(tmp) / case), timeout=MUTANT_TIMEOUT)
+                    self.assertIsNotNone(result, case + " timed out")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-4000:])
+                    self.assertIn("security_selftest: OK", result.stdout)
+
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
         with scratch_dir.TemporaryDirectory(prefix="savedata_open_") as tmp:
@@ -1879,6 +2097,18 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertIn("security_selftest: OK", run.stdout)
             self.assertNotIn("SKIP", run.stdout)
 
+    @unittest.skipIf(os.name == "nt", "the POSIX PARAM.SFO allocation cases run in the WSL POSIX lane")
+    def test_sfo_read_allocates_exactly_the_file_size(self):
+        """#4163: the PARAM.SFO buffer is the file's own size: a heap whose largest block is that
+        size reads it, and a heap one byte short reports no memory instead of a smaller read."""
+        with scratch_dir.TemporaryDirectory(prefix="savedata_sfoalloc_") as tmp:
+            exe = _build(tmp, sfo_alloc=True)
+            run = _run(exe, "sfoalloc", tmp)
+            self.assertIsNotNone(run, "savedata PARAM.SFO allocation selftest timed out")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("security_selftest: OK", run.stdout)
+            self.assertNotIn("SKIP", run.stdout)
+
     @unittest.skipIf(os.name == "nt", "GETSIZE production harness runs in the WSL POSIX lane")
     def test_getsize_regressions(self):
         with scratch_dir.TemporaryDirectory(prefix="savedata_getsize_") as tmp:
@@ -1952,20 +2182,36 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             "    FILE *f = fopen(path, \"rb\");\n"
             "    if (!f) return 0;\n"
         )
+        # host_read_whole (the whole-file read LOAD and PARAM.SFO use) names its failure result.
+        whole_block = read_block.replace("return 0;", "return HOST_READ_FAILED;")
+        unsafe_whole = unsafe_read.replace("return 0;", "return HOST_READ_FAILED;")
         write_block = WRITE_OPEN_BLOCK
         unsafe_write = UNSAFE_WRITE_OPEN
         self.assertIn(write_block, original_savedata)
         self.assertIn(read_block, original_savedata)
+        self.assertIn(whole_block, original_savedata)
 
         getsize_guard = (
             "if (!span || count > SAVEDATA_MAX_FILE_ENTRIES ||\n"
             "        !sr_size_mul_ok(count, SAVEDATA_SIZE_ENTRY_BYTES, span)) {"
         )
         self.assertIn(getsize_guard, original_savedata)
+        # The POSIX PARAM.SFO allocation (#4163): exactly the file's size.
+        sfo_alloc = "else if (alloc_out && !(data = (uint8_t *)sd_alloc(*size))) result = HOST_READ_NO_MEMORY;"
+        self.assertEqual(original_savedata.count(sfo_alloc), 1)
         # Each mutant names the CHECK it must trip: a failure for any other reason is not a kill.
+        # The two allocation mutants are killed by the recorded request size: the test allocator
+        # refuses a request of the wrong size before anything is read, so neither mutant reads the
+        # file into a buffer smaller than the file.
         mutants = [
+            ("sfo-alloc-plus-one", original_savedata.replace(
+                sfo_alloc, sfo_alloc.replace("sd_alloc(*size)", "sd_alloc(*size + 1u)"), 1),
+             original_seam, "sfoalloc", "a PARAM.SFO read must ask the host for exactly the file's size"),
+            ("sfo-alloc-minus-one", original_savedata.replace(
+                sfo_alloc, sfo_alloc.replace("sd_alloc(*size)", "sd_alloc(*size - 1u)"), 1),
+             original_seam, "sfoalloc", "a PARAM.SFO read must ask the host for exactly the file's size"),
             ("path-fopen", original_savedata.replace(write_block, unsafe_write, 1)
-             .replace(read_block, unsafe_read), original_seam, "open",
+             .replace(read_block, unsafe_read).replace(whole_block, unsafe_whole), original_seam, "open",
              "final symlink LOAD must fail closed"),
             ("final-no-follow", original_savedata, original_seam.replace(
                 "int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;",
@@ -1996,7 +2242,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
         for name, savedata, seam, mode, expected in mutants:
             with scratch_dir.TemporaryDirectory(prefix="savedata_mutant_") as tmp:
                 exe = _build(tmp, savedata_override=savedata, seam_override=seam,
-                             hooks=(mode == "open"))
+                             hooks=(mode == "open"), sfo_alloc=(mode == "sfoalloc"))
                 run = _run(exe, mode, tmp, timeout=MUTANT_TIMEOUT)
                 outcomes[name] = _mutant_outcome(run, expected)
         self.assertEqual(outcomes, {name: "KILLED" for name, *_ in mutants},

@@ -46,6 +46,7 @@ def _strip_c_comments(code):
 _SEAM_BANNERS = {
     "SR_CD_BACKEND_WINDOWS": "/* Windows backend: OPEN -> HANDLE",
     "SR_CD_BACKEND_POSIX_AT": "/* POSIX backend: descriptor-relative",
+    "SR_CD_BACKEND_3DS": "/* SDMC is the ARM11 FAT archive",
     "SR_CD_BACKEND_NONE": "/* Fail-closed backend for hosts",
 }
 
@@ -160,14 +161,14 @@ class TestSavedataSpanPreflight(unittest.TestCase):
         self.assertIn("host_read_exact(", do_load_code, "do_load must size and read the data file through one open")
         # host_read_exact narrows the host size only after a 64-bit range check, so a file
         # larger than 4 GiB can never wrap below the guest buffer's capacity.
-        exact_idx = text.find("static int host_read_exact")
+        exact_idx = text.find("static int host_read_whole")
         exact = text[exact_idx:text.find("static int cmp_names", exact_idx)]
         self.assertIn("(uint64_t)info.st_size <= UINT32_MAX", exact, "the POSIX size must be range-checked as 64 bits before narrowing")
         self.assertIn("sz.QuadPart <= UINT32_MAX", exact, "the Win32 size must be range-checked as 64 bits before narrowing")
 
     def test_sfo_reader_checks_index_extent_and_bounded_keys(self):
         text = SAVEDATA_C.read_text(encoding="utf-8")
-        sfo_idx = text.find("static uint8_t *sfo_read")
+        sfo_idx = text.find("static int sfo_read")
         self.assertNotEqual(sfo_idx, -1)
         sfo_code = text[sfo_idx:text.find("/* ---- modes", sfo_idx)]
         self.assertIn("cnt > (n - 20u) / 16u", sfo_code)
@@ -238,7 +239,8 @@ SFO_HARNESS = r"""
 #include "recomp.h"
 uint8_t *g_mem;
 CpuState *s_cpu;
-int g_sr_heap_watch, g_hle_depth;
+int g_sr_heap_watch_storage;
+int g_hle_depth;
 volatile int g_sr_vram_read_pending;
 void sr_oor(uint32_t a, uint32_t v, int s) { (void)a; (void)v; (void)s; }
 void sr_ge_vram_read_prepare(uint32_t address, uint32_t bytes)
@@ -704,7 +706,7 @@ class TestWindowsContainmentArchitecture(unittest.TestCase):
     def test_storage_reads_route_through_the_containment_boundary(self):
         text = SAVEDATA_C.read_text(encoding="utf-8")
         for fn_marker, next_marker in (("static int host_read_file", "/* One regular file's size"),
-                                       ("static int host_read_exact", "static int cmp_names")):
+                                       ("static int host_read_whole", "static int cmp_names")):
             fn_idx = text.find(fn_marker)
             self.assertNotEqual(fn_idx, -1)
             fn_code = text[fn_idx:text.find(next_marker, fn_idx)]

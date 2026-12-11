@@ -89,6 +89,29 @@ def _init_synthetic_repo(root: Path, sensitive: bool) -> None:
         _git(["commit", "-qm", "legacy artifact"], root)
 
 
+def _small_public_safe_source(root: Path) -> Path:
+    """A small source index under the real public-safe profile, for tests of the export's own procedure.
+
+    It holds the real profile and release manifest, one published file and one file the profile
+    excludes, all staged. A test of how the export promotes, rejects or quarantines its staging tree
+    needs an export, not this repository's 2,000 files: writing those out and reading them back costs
+    about a minute per export on Windows. The export of this repository itself is covered by the
+    shared read-only export, ``export_b`` and the real candidate-tree audit's promotion test.
+    """
+    root.mkdir()
+    _git(["init", "-q"], root)
+    assets = root / "assets"
+    assets.mkdir()
+    for name in ("public_source_profile.json", "release_manifest.json"):
+        shutil.copy2(ROOT / "assets" / name, assets / name)
+    (root / "README.md").write_text("readme\n", encoding="utf-8", newline="\n")
+    excluded = root / "src" / "rt" / "pgf.c"
+    excluded.parent.mkdir(parents=True)
+    excluded.write_text("/* excluded by the profile */\n", encoding="utf-8", newline="\n")
+    _git(["add", "-A"], root)
+    return root
+
+
 _READ_ONLY_EXPORT: tuple[bool, Path] | None = None
 
 # The export commits under the operator's own Git identity and refuses without one. A
@@ -417,6 +440,32 @@ class TestCandidateImmutability293(unittest.TestCase):
     manifest_b: ClassVar[dict[str, Any]]
     trusted_ledger: ClassVar[Path]
     tampered: ClassVar[Path]
+    _tampered_audit_result: ClassVar[subprocess.CompletedProcess[str] | None]
+
+    @classmethod
+    def _tampered_audit(cls) -> subprocess.CompletedProcess[str]:
+        """The candidate-tree audit of the tampered copy against the trusted ledger, run once per class.
+
+        Two tests judge this run. Its command and inputs are fixed in ``setUpClass`` and no test
+        changes them, so a second run would audit the same bytes the same way, at a minute or more
+        on Windows.
+        """
+        if cls._tampered_audit_result is None:
+            cls._tampered_audit_result = subprocess.run(
+                [
+                    sys.executable,
+                    "tools/publish_audit.py",
+                    "--candidate-root", str(cls.tampered),
+                    "--candidate-tree",
+                    "--public-scope",
+                    "--provenance-ledger", str(cls.trusted_ledger),
+                ],
+                cwd=ROOT,
+                env=isolated_git_env(root=cls.tampered),
+                capture_output=True,
+                text=True,
+            )
+        return cls._tampered_audit_result
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -443,9 +492,12 @@ class TestCandidateImmutability293(unittest.TestCase):
         shutil.copytree(cls.export_a, cls.tampered, ignore=shutil.ignore_patterns(".git"))
         pre_commit = cls.tampered / ".pre-commit-config.yaml"
         pre_commit.write_bytes(pre_commit.read_bytes() + b"# tampered after freeze\n")
+        cls._tampered_audit_result = None
 
     @classmethod
     def tearDownClass(cls) -> None:
+        # The cached audit judged the tampered copy this cleanup removes.
+        cls._tampered_audit_result = None
         cls._tmp.cleanup()
         super().tearDownClass()
 
@@ -513,20 +565,7 @@ class TestCandidateImmutability293(unittest.TestCase):
     def test_tampered_candidate_fails_the_candidate_tree_audit(self):
         # Property: any post-freeze byte change is detected by re-auditing the
         # materialized candidate against the trusted ledger.
-        res = subprocess.run(
-            [
-                sys.executable,
-                "tools/publish_audit.py",
-                "--candidate-root", str(self.tampered),
-                "--candidate-tree",
-                "--public-scope",
-                "--provenance-ledger", str(self.trusted_ledger),
-            ],
-            cwd=ROOT,
-            env=isolated_git_env(root=self.tampered),
-            capture_output=True,
-            text=True,
-        )
+        res = self._tampered_audit()
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("PROVENANCE_CONTENT_MISMATCH", res.stdout + res.stderr)
 
@@ -607,20 +646,7 @@ class TestCandidateImmutability293(unittest.TestCase):
         self.assertIn("PROVENANCE_UNVERIFIED", no_authority_out)
         self.assertNotIn("PROVENANCE_CONTENT_MISMATCH", no_authority_out)
 
-        invalid = subprocess.run(
-            [
-                sys.executable,
-                "tools/publish_audit.py",
-                "--candidate-root", str(self.tampered),
-                "--candidate-tree",
-                "--public-scope",
-                "--provenance-ledger", str(self.trusted_ledger),
-            ],
-            cwd=ROOT,
-            env=isolated_git_env(root=self.tampered),
-            capture_output=True,
-            text=True,
-        )
+        invalid = self._tampered_audit()
         self.assertNotEqual(invalid.returncode, 0)
         invalid_out = invalid.stdout + invalid.stderr
         self.assertIn("PROVENANCE_CONTENT_MISMATCH", invalid_out)
@@ -674,10 +700,12 @@ class TestCandidateImmutability293(unittest.TestCase):
             return GateResult("Candidate-Tree Audit", True, "synthetic clear")
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            source = _small_public_safe_source(Path(tmpdir) / "source")
             target = Path(tmpdir) / "cleared"
-            ok = export_sanitized_public_tree(
-                target, public_safe_profile=True, audit_candidate=_clear
-            )
+            with mock.patch.object(build_public_export, "ROOT", source):
+                ok = export_sanitized_public_tree(
+                    target, public_safe_profile=True, audit_candidate=_clear
+                )
             self.assertTrue(ok)
             self.assertTrue(target.is_dir())
             self.assertEqual(seen["tree"], _tree_bytes(target))
@@ -699,10 +727,12 @@ class TestCandidateImmutability293(unittest.TestCase):
             return GateResult("Candidate-Tree Audit", False, "synthetic reject")
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            source = _small_public_safe_source(Path(tmpdir) / "source")
             target = Path(tmpdir) / "rejected"
-            ok = export_sanitized_public_tree(
-                target, public_safe_profile=True, audit_candidate=_reject
-            )
+            with mock.patch.object(build_public_export, "ROOT", source):
+                ok = export_sanitized_public_tree(
+                    target, public_safe_profile=True, audit_candidate=_reject
+                )
             self.assertFalse(ok)
             self.assertIn("root", audited)
             self.assertNotEqual(audited["root"], target)
@@ -720,8 +750,9 @@ class TestCandidateImmutability293(unittest.TestCase):
         # fails, the requested path is never created -- staging is cleaned up
         # and no partially promoted candidate survives anywhere releasable.
         with tempfile.TemporaryDirectory() as tmpdir:
+            source = _small_public_safe_source(Path(tmpdir) / "source")
             target = Path(tmpdir) / "quarantine_boom"
-            with mock.patch.object(
+            with mock.patch.object(build_public_export, "ROOT", source), mock.patch.object(
                 build_public_export,
                 "_quarantine_failed_export",
                 side_effect=OSError("simulated quarantine failure"),

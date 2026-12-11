@@ -6,6 +6,9 @@
 from __future__ import annotations
 from typing import Any
 
+import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,11 +17,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
+import nk_cli  # noqa: E402
+import nk_doctor_checks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "tools" / "nk_cli.py"
@@ -555,6 +561,611 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(events[0]["stage"], "preflight")
             self.assertEqual(events[-1]["status"], "FAIL")
             self.assertIn("stage", events[-1])
+
+    def test_missing_linux_libraries_do_not_hide_what_is_wrong_with_the_game(self) -> None:
+        """#4053: a refusal about the game itself comes first. On a Linux PC with no SDL3,
+        an encrypted executable is still reported as the encrypted boundary, which the user
+        has to clear before any build can run; the library check never answers for it."""
+        no_sdl3 = nk_doctor_checks.Sdl3ProviderError("SDL3 dependency is missing.")
+        with patch.object(nk_doctor_checks, "discover_sdl3_provider", side_effect=no_sdl3):
+            status, events, text, _user_root = self._build_an_encrypted_game()
+        self.assertEqual(status, 1)
+        self.assertEqual([(event["stage"], event["status"]) for event in events],
+                         [("preflight", "START"), ("preflight", "FAIL")])
+        self.assertIn("ENCRYPTED_EXECUTABLE", events[-1]["message"])
+        self.assertNotIn("BUILD_LIBRARIES_MISSING", text)
+
+    def test_the_installs_own_sdl3_does_not_hide_what_is_wrong_with_the_game(self) -> None:
+        """#4053: the install's SDL3 is a step of a build that compiles, so a game the build
+        refuses is refused for its own reason whatever state that library is in: damaged
+        (which used to answer first, as LINUX_BUNDLED_SDL3_UNUSABLE), or sound (and then
+        nothing is copied for a game that will not be built)."""
+        from test_iso_parity import linux_install_with_sdl3
+
+        for library in (b"truncated", b"\x7fELF" + b"library bytes"):
+            with self.subTest(library=library), \
+                    tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+                install_bin = linux_install_with_sdl3(Path(tmpdir), library=library)
+                with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin), \
+                        patch.object(nk_cli, "_linux_sdl3_gap", return_value="missing"), \
+                        patch.dict(os.environ, {"SDL3_DIR": "", "SDL3_PATH": ""}):
+                    status, events, text, user_root = self._build_an_encrypted_game()
+                    self.assertEqual(status, 1)
+                    self.assertEqual([(event["stage"], event["status"]) for event in events],
+                                     [("preflight", "START"), ("preflight", "FAIL")])
+                    self.assertIn("ENCRYPTED_EXECUTABLE", events[-1]["message"])
+                    self.assertNotIn("LINUX_BUNDLED_SDL3_UNUSABLE", text)
+                    self.assertFalse((user_root / "cache" / "linux-sdl3").exists())
+
+    def _build_an_encrypted_game(self) -> tuple[int, list[dict], str, Path]:
+        """build-package on a Linux PC for a game whose executable is still encrypted:
+        (exit status, progress events, the progress text, the user data folder)."""
+        from test_iso_parity import build_psp_container, create_test_iso_with_executables
+
+        scratch = tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_")
+        self.addCleanup(scratch.cleanup)
+        user_root = Path(scratch.name)
+        iso_path = user_root / "encrypted.iso"
+        create_test_iso_with_executables(iso_path, build_psp_container(), disc_id="ULUS99998")
+        (user_root / "library.json").write_text(json.dumps({
+            "schema_version": 1,
+            "games": [{
+                "disc_id": "ULUS99998",
+                "title_id": "experimental-ulus99998",
+                "iso_path": str(iso_path),
+                "selected_executable": "EBOOT.BIN",
+                "is_experimental": True,
+            }],
+        }), encoding="utf-8")
+        progress = user_root / "progress.jsonl"
+        args = argparse.Namespace(disc_id="ULUS99998", user_data_root=user_root,
+                                  progress_json=str(progress), log_file=None)
+        with patch.object(nk_cli, "_linux_host", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = nk_cli.cmd_build_package(args)
+        text = progress.read_text(encoding="utf-8")
+        return status, [json.loads(line) for line in text.splitlines()], text, user_root
+
+    def _planner_library_check(self, argv_extra: list[str], *, linux: bool = True):
+        """Run the package planner on a synthetic title with the library probes replaced.
+
+        Returns (exit status, stderr, whether the probes were asked, whether the planner went
+        on past the check). The planner stops at its first step after the check.
+        """
+        import title_codegen_plan
+        from test_iso_parity import build_plain_mips_elf
+
+        refusal = nk_doctor_checks.linux_build_library_gaps(
+            {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True))
+        assert refusal is not None
+        went_on = title_codegen_plan.PackageRouteError("PACKAGE_INVALID_GAME_NAME", "the planner went on")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
+            elf = Path(tmpdir) / "game.elf"
+            elf.write_bytes(build_plain_mips_elf())
+            output = Path(tmpdir) / "package"
+            stderr = io.StringIO()
+            with patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
+                    patch.object(nk_doctor_checks, "linux_build_library_gaps",
+                                 return_value=refusal) as probes, \
+                    patch.object(title_codegen_plan, "_package_game_name", side_effect=went_on) as later, \
+                    patch.object(title_codegen_plan.subprocess, "run",
+                                 side_effect=AssertionError("Make ran")), \
+                    contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                status = title_codegen_plan.main([
+                    str(ROOT / "assets" / "titles" / "synthetic-title2.json"), "--package",
+                    "--game-elf", str(elf), "--output-dir", str(output), *argv_extra,
+                ])
+            self.assertFalse(output.exists())
+        return status, stderr.getvalue(), probes.called, later.called, refusal
+
+    def test_the_planner_refuses_a_linux_build_without_the_development_files_by_name(self) -> None:
+        """#4053: asked to, the planner checks before it writes, generates or compiles, and
+        prints the refusal the build shows: each missing piece and what provides it."""
+        status, stderr, asked, went_on, refusal = self._planner_library_check(
+            ["--check-build-libraries"])
+        self.assertEqual(status, 2)
+        self.assertTrue(asked, "the planner did not check the libraries")
+        self.assertFalse(went_on, "the planner went on after the refusal")
+        self.assertEqual(stderr, refusal + "\n")
+        self.assertTrue(refusal.startswith("BUILD_LIBRARIES_MISSING: "), refusal)
+        for words in ("SDL3's development files", "Vulkan's headers (vulkan/vulkan.h)",
+                      "libvulkan-dev", "libsdl3-dev", "Ubuntu 24.04 has none",
+                      "docs/LINUX_DEVELOPMENT.md"):
+            self.assertIn(words, refusal)
+        self.assertNotIn("loader library", refusal)
+        # The player's card keeps 400 characters of the reason after the code.
+        self.assertLessEqual(len(refusal) - len("BUILD_LIBRARIES_MISSING: "), 400)
+        # The same request for the generated-code stage, the first planner run of a bring-up.
+        status, stderr, asked, went_on, _ = self._planner_library_check(
+            ["--check-build-libraries", "--aot-stage"])
+        self.assertEqual((status, asked, went_on), (2, True, False))
+        self.assertEqual(stderr, refusal + "\n")
+
+    def test_the_linux_library_check_names_only_what_is_missing(self) -> None:
+        def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
+            """The refusal, or an empty string when the build may go on."""
+            refusal = nk_doctor_checks.linux_build_library_gaps(
+                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan)
+            self.assertIsInstance(refusal, (str, type(None)))
+            return str(refusal) if refusal is not None else ""
+
+        self.assertEqual(gaps(None, (True, True)), "")
+        only_loader = gaps(None, (True, False))
+        self.assertIn("Vulkan's loader library (libvulkan.so)", only_loader)
+        self.assertNotIn("SDL3", only_loader)
+        both = gaps(None, (False, False))
+        self.assertIn("Vulkan's headers and loader library", both)
+        only_sdl3 = gaps("missing", (True, True))
+        self.assertIn("SDL3's development files", only_sdl3)
+        self.assertNotIn("Vulkan", only_sdl3)
+        everything = gaps("missing", (False, False))
+        self.assertLessEqual(len(everything) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
+        import title_codegen_plan
+
+        # Not asked: the planner goes on without the probes.
+        status, stderr, asked, went_on, _ = self._planner_library_check([])
+        self.assertEqual((status, asked, went_on), (2, False, True), stderr)
+        self.assertNotIn("BUILD_LIBRARIES_MISSING", stderr)
+        # Asked on another host, or for an Android export, which bring their own SDL3 and Vulkan.
+        status, stderr, asked, went_on, _ = self._planner_library_check(
+            ["--check-build-libraries"], linux=False)
+        self.assertEqual((status, asked, went_on), (2, False, True), stderr)
+        refuse = AssertionError("the Linux library check ran")
+        with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                patch.object(nk_doctor_checks, "linux_build_library_gaps", side_effect=refuse):
+            title_codegen_plan._refuse_missing_build_libraries("android")
+        # The request belongs to a package build.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            title_codegen_plan.main([str(ROOT / "assets" / "titles" / "synthetic-title2.json"),
+                                     "--check-build-libraries"])
+
+    def _linux_install(self, tmp: Path) -> Path:
+        """An unpacked release: bin/ with the SDL3 library and headers, and source/ beside it."""
+        from test_iso_parity import linux_install_with_sdl3
+
+        install_bin: Path = linux_install_with_sdl3(tmp)
+        return install_bin
+
+    def test_a_linux_install_without_a_system_sdl3_builds_against_its_own(self) -> None:
+        """#4053: Ubuntu 24.04 packages no SDL3. The install's library and headers become an
+        SDL3_DIR, and the game looks for the library beside itself."""
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            install_bin = self._linux_install(tmp)
+            user_root = tmp / "data"
+            user_root.mkdir()
+            with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
+                overrides = nk_cli._linux_bundled_sdl3_environment(
+                    user_root, {}, sdl3_gap=lambda: "SDL3 dependency is missing.")
+                again = nk_cli._linux_bundled_sdl3_environment(
+                    user_root, {}, sdl3_gap=lambda: "SDL3 dependency is missing.")
+            self.assertEqual(overrides, again)
+            self.assertEqual(sorted(overrides),
+                             ["NK_LINUX_BUNDLED_SDL3", "RUNTIME_RUNPATH_ORIGIN", "SDL3_DIR"])
+            self.assertEqual(overrides["RUNTIME_RUNPATH_ORIGIN"], ".")
+            self.assertEqual(Path(overrides["NK_LINUX_BUNDLED_SDL3"]), install_bin / "libSDL3.so.0")
+            sdk = Path(overrides["SDL3_DIR"])
+            self.assertEqual(sdk.parent, user_root / "cache" / "linux-sdl3")
+            self.assertEqual((sdk / "lib" / "libSDL3.so").read_bytes(),
+                             (install_bin / "libSDL3.so.0").read_bytes())
+            self.assertEqual(sorted(path.name for path in (sdk / "include" / "SDL3").iterdir()),
+                             ["SDL.h", "SDL_vulkan.h"])
+            # The project's own discovery accepts the folder as an explicit SDL3.
+            provider = nk_doctor_checks.discover_sdl3_provider(explicit=sdk)
+            self.assertEqual(provider.import_lib, (sdk / "lib" / "libSDL3.so").resolve())
+            # A stopped copy (no completion mark) is made again.
+            (sdk / ".complete").unlink()
+            (sdk / "lib" / "libSDL3.so").write_bytes(b"half")
+            with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
+                nk_cli._linux_bundled_sdl3_environment(user_root, {}, sdl3_gap=lambda: "missing")
+            self.assertEqual((sdk / "lib" / "libSDL3.so").read_bytes(),
+                             (install_bin / "libSDL3.so.0").read_bytes())
+
+    def test_the_installs_sdl3_is_not_used_when_another_is_named_present_or_none_is_carried(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            install_bin = self._linux_install(tmp)
+            user_root = tmp / "data"
+            user_root.mkdir()
+
+            def overrides(environ: dict[str, str], gap: str | None) -> dict[str, str]:
+                with patch.object(nk_cli, "_linux_install_bin", return_value=install_bin):
+                    return dict(nk_cli._linux_bundled_sdl3_environment(
+                        user_root, environ, sdl3_gap=lambda: gap))
+
+            self.assertEqual(overrides({"SDL3_DIR": "/opt/sdl3"}, "missing"), {})
+            self.assertEqual(overrides({"SDL3_PATH": "/opt/sdl3"}, "missing"), {})
+            self.assertEqual(overrides({}, None), {})  # the system has SDL3: as before
+            (install_bin / "include" / "SDL3" / "SDL.h").unlink()
+            self.assertEqual(overrides({}, "missing"), {})  # a development checkout
+            self.assertFalse((user_root / "cache").exists())
+            (install_bin / "include" / "SDL3" / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
+            (install_bin / "libSDL3.so.0").write_bytes(b"not a library")
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "LINUX_BUNDLED_SDL3_UNUSABLE"):
+                overrides({}, "missing")
+
+    def test_a_game_linked_with_the_installs_sdl3_gets_its_own_copy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            install_bin = self._linux_install(tmp)
+            package = tmp / "package"
+            package.mkdir()
+            nk_cli._stage_linux_bundled_sdl3(package, {})
+            self.assertEqual(list(package.iterdir()), [])
+            environ = {"NK_LINUX_BUNDLED_SDL3": str(install_bin / "libSDL3.so.0")}
+            nk_cli._stage_linux_bundled_sdl3(package, environ)
+            self.assertEqual((package / "libSDL3.so.0").read_bytes(),
+                             (install_bin / "libSDL3.so.0").read_bytes())
+            (install_bin / "libSDL3.so.0").unlink()
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "LINUX_BUNDLED_SDL3_UNUSABLE"):
+                nk_cli._stage_linux_bundled_sdl3(package, environ)
+            # The package step calls it for a Linux build for this PC only.
+            calls: list[Path] = []
+            with patch.object(nk_cli, "_stage_linux_bundled_sdl3",
+                              side_effect=lambda folder, _environ: calls.append(folder)), \
+                    patch.object(nk_cli, "_windows_host", return_value=False):
+                with patch.object(nk_cli, "_linux_host", return_value=True):
+                    nk_cli._stage_runtime_assets(package, target="host")
+                    nk_cli._stage_runtime_assets(package, target="android")
+                with patch.object(nk_cli, "_linux_host", return_value=False):
+                    nk_cli._stage_runtime_assets(package, target="host")
+            self.assertEqual(calls, [package])
+
+    def test_the_vulkan_probe_asks_make_with_the_builds_own_flags(self) -> None:
+        """#4053, #4097: the probe names no folder and reads no argument of LIBS. Make
+        evaluates the Makefile in the build's environment, runs the header through the compile
+        flags and links a program calling the loader's entry point with the title's link flags
+        and its whole LIBS; the answer is who the linker says defines that symbol."""
+        rule = nk_doctor_checks._VULKAN_PROBE_RULE
+        evals = nk_doctor_checks._VULKAN_PROBE_EVALS
+        for variable in ("$(CC) -E -x c $(CFLAGS) -", "$(CC) $(CFLAGS) $(LDFLAGS) ",
+                         "-x c - -x none $(LIBS) -Wl,--trace-symbol=vkGetInstanceProcAddr ",
+                         "return vkGetInstanceProcAddr((void *)0, \"\") != (void *)0;"):
+            self.assertIn(variable, rule)
+        self.assertEqual(evals, (".PHONY: nk-vulkan-build-probe", rule))
+        # The header and the loader are separate recipe lines, so each answer has its shell;
+        # the loader's needs no Vulkan header.
+        lines = rule.splitlines()
+        self.assertEqual([line[:2] for line in lines[1:]], ["\t-", "\t-"])
+        self.assertNotIn("#include", lines[2])
+        for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I", "case "):
+            for text in evals:
+                self.assertNotIn(folder, text)
+        calls: list[tuple[list[str], dict]] = []
+
+        def make(output: str, link: str | None = None):
+            def run(command, **kwargs):
+                calls.append((command, kwargs))
+                build_root = Path(command[2].partition("=")[2])
+                self.assertTrue(build_root.is_dir(), command)
+                if link is not None:
+                    (build_root / "nk-vulkan-link.txt").write_text(link, encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, output, "make: said this\n")
+            return run
+
+        def probe(output: str, environ: dict[str, str], link: str | None = None,
+                  **kwargs) -> tuple[bool, bool]:
+            with patch.object(nk_doctor_checks.shutil, "which",
+                              side_effect=lambda name, path=None: f"{path}/{name}"), \
+                    patch.object(nk_doctor_checks.subprocess, "run",
+                                 side_effect=make(output, link)):
+                found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ, **kwargs)
+            return found
+
+        def unanswered(output: str, link: str | None, reason: str) -> None:
+            with self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered, reason):
+                probe(output, environ, link)
+
+        environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk", "CC": "clang"}
+        linked = "NK_VULKAN_LINK_STATUS=0\n"
+        failed = "NK_VULKAN_LINK_STATUS=1\n"
+        # What GNU ld, gold and lld print for --trace-symbol (the GNU and gold forms as
+        # measured with binutils 2.42 for #4097).
+        referenced = "/usr/bin/ld: cc1.o: reference to vkGetInstanceProcAddr\n"
+        definitions = ("/usr/bin/ld: vk dir/libvulkan.so: definition of vkGetInstanceProcAddr",
+                       "vk/libvulkan_nk_static.a(m.o): definition of vkGetInstanceProcAddr",
+                       "shim/libnk_shim.so: definition of vkGetInstanceProcAddr",
+                       "libvulkan.so.1: shared definition of vkGetInstanceProcAddr",
+                       "libvulkan.a: lazy definition of vkGetInstanceProcAddr")
+        defined = referenced + definitions[0] + "\n"
+        self.assertEqual(probe("NK_VULKAN_HEADER=missing\n" + linked, environ, defined),
+                         (False, True))
+        command, kwargs = calls[0]
+        self.assertEqual(command[:2], ["/tools/make", "--no-print-directory"])
+        self.assertTrue(command[2].startswith("BUILD_ROOT="), command)
+        self.assertFalse(Path(command[2].partition("=")[2]).exists(), "the probe's folder was left")
+        self.assertEqual(command[3:-1:2], ["--eval"] * len(evals))
+        self.assertEqual(tuple(command[4:-1:2]), evals)
+        self.assertEqual(command[-1], "nk-vulkan-build-probe")
+        # The build's environment as it is (VULKAN_SDK, CC, LDFLAGS are Make's to read), in
+        # the folder whose Makefile the build runs.
+        self.assertEqual(kwargs["env"], environ)
+        self.assertEqual(Path(kwargs["cwd"]), ROOT)
+        self.assertEqual(probe("NK_VULKAN_HEADER=found\n" + linked, environ, defined,
+                               make_command="gmake"), (True, True))
+        self.assertEqual(calls[-1][0][0], "/tools/gmake")
+        header = "codegen profile: 0\nNK_VULKAN_HEADER=found\n"
+        # Found: a file the link reads defines the entry point, in each way a linker says so,
+        # whether the link succeeded or failed for another library.
+        for definition in definitions:
+            for status, other in ((linked, ""), (failed, "ld: cannot find -lSDL3\n")):
+                with self.subTest(definition=definition, status=status):
+                    self.assertEqual(probe(header + status, environ,
+                                           f"{referenced}{other}{definition}\n"), (True, True))
+        # Missing: the linker could not find a Vulkan library it was asked for (that wins
+        # over a definition elsewhere), or it referenced the entry point and found no
+        # definition: an unresolved reference, or a link whose flags let it succeed anyway.
+        for said in ("/usr/bin/ld: cannot find -lvulkan: No such file or directory",
+                     "/usr/bin/ld.gold: error: cannot find -l:libvulkan nk.so.1",
+                     "/usr/bin/ld: cannot find /opt/x y/libvulkan.so: No such file or directory",
+                     "ld.lld: error: unable to find library -lvulkan-1"):
+            with self.subTest(said=said):
+                self.assertEqual(probe(header + failed, environ, f"{defined}{said}\n"),
+                                 (True, False))
+        for status, said in ((failed, "<stdin>:(.text+0x18): undefined reference to "
+                                      "`vkGetInstanceProcAddr'"),
+                             (failed, "cc1.o:<stdin>:function main:(.text+0x18): error: "
+                                      "undefined reference to 'vkGetInstanceProcAddr'"),
+                             (failed, "ld.lld: error: undefined symbol: vkGetInstanceProcAddr"),
+                             (linked, "<stdin>:(.text+0x18): warning: undefined reference to "
+                                      "`vkGetInstanceProcAddr'"),
+                             (linked, "")):
+            with self.subTest(said=said, status=status):
+                self.assertEqual(probe(header + status, environ, f"{referenced}{said}\n"),
+                                 (True, False))
+        # No answer is never "found": a link that succeeded or failed without the linker
+        # reporting the reference (no trace, or it stopped before resolving symbols), a
+        # failure with a reference but no word on the symbol, a mention that is not the
+        # linker's line, or no status, no header answer, or an answer that is not a line.
+        unanswered(header + linked, "", "exit 0. reported neither a definition nor an unresolved")
+        unanswered(header + failed, "/usr/bin/ld: unrecognized option '--nope'\n",
+                   "exit 1. reported neither .*unrecognized option")
+        unanswered(header + failed, referenced + "/usr/bin/ld: cannot find -lnk_other\n",
+                   "cannot find -lnk_other")
+        unanswered(header + failed, "x: reference to vkGetInstanceProcAddr2\n"
+                   "y: definition of vkGetInstanceProcAddr (copy)\n", "reported neither")
+        unanswered(header, None, "did not run the link check .make: said this.")
+        unanswered("echo NK_VULKAN_LINK_STATUS=0; fi\n" + linked, defined,
+                   "did not run the header check")
+        unanswered(header + "NK_VULKAN_LINK_STATUS=\n", defined, "did not run the link check")
+        unanswered(header + linked + failed, defined, "did not run the link check")
+        unanswered("", None, "did not run the header check")
+        ran = len(calls)
+        for missing in ("make", "clang"):
+            with patch.object(nk_doctor_checks.shutil, "which",
+                              side_effect=lambda name, path=None, missing=missing:
+                              None if name == missing else f"/tools/{name}"), \
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=make("")), \
+                    self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
+                                           "needs make and the C compiler clang"):
+                nk_doctor_checks.linux_vulkan_gaps(environ)
+        self.assertEqual(len(calls), ran)
+        for error in (OSError("no make"), subprocess.TimeoutExpired("make", 120)):
+            with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/x"), \
+                    patch.object(nk_doctor_checks.subprocess, "run", side_effect=error), \
+                    self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
+                                           "Make did not finish"):
+                nk_doctor_checks.linux_vulkan_gaps(environ)
+        # The refusal says why there was no answer; it never lets the build through.
+        with patch.object(nk_doctor_checks, "linux_vulkan_gaps",
+                          side_effect=nk_doctor_checks.VulkanProbeUnanswered("why not")):
+            refusal = nk_doctor_checks.linux_build_library_gaps({}, sdl3_gap=lambda: None)
+        self.assertEqual(refusal, "BUILD_LIBRARIES_MISSING: Whether this system has Vulkan's "
+                         "headers and loader library could not be checked: why not.")
+
+    def test_the_library_check_asks_the_make_the_build_will_run(self) -> None:
+        import title_codegen_plan
+
+        asked: list[tuple[dict, dict]] = []
+
+        def vulkan(environ, **kwargs):
+            asked.append((dict(environ), kwargs))
+            return True, False
+
+        with patch.object(nk_doctor_checks, "linux_vulkan_gaps", side_effect=vulkan):
+            refusal = nk_doctor_checks.linux_build_library_gaps(
+                {"PATH": "/tools"}, sdl3_gap=lambda: None, make_command="gmake")
+        self.assertEqual(asked, [({"PATH": "/tools"}, {"make_command": "gmake"})])
+        self.assertIn("Vulkan's loader library (libvulkan.so)", str(refusal))
+        # The planner asks in its own environment. That environment is replaced by a small
+        # synthetic one, so a failing comparison can only print these names and never the
+        # runner's own variables.
+        planner_environ = {"PATH": "/nk-4053-tools", "NK_4053_PLANNER_ENVIRONMENT": "1"}
+        with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                patch.object(title_codegen_plan.os, "environ", planner_environ), \
+                patch.object(nk_doctor_checks, "linux_build_library_gaps",
+                             return_value=None) as gaps:
+            title_codegen_plan._refuse_missing_build_libraries("host", "gmake")
+        gaps.assert_called_once_with(planner_environ, make_command="gmake")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_finds_what_the_builds_flags_find(self) -> None:
+        """#4053 with nothing standing in for Make or the compiler. The library and header
+        have names no system carries, so every answer is this test's own folders': a loader
+        that only an SDK's link folder holds is found (it used to be reported missing), and
+        one that no folder of the link line holds is not. Every stand-in loader defines
+        vkGetInstanceProcAddr and every other library is empty, as the real ones are."""
+        import shlex
+        import shutil
+
+        if shutil.which("make") is None or shutil.which(os.environ.get("CC") or "gcc") is None:
+            self.skipTest("TOOLCHAIN_MISSING: the Vulkan probe needs make and a C compiler")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_vulkan_test_") as tmpdir:
+            tmp = Path(tmpdir)
+            compiler = os.environ.get("CC") or "gcc"
+            entry_point = ("void *vkGetInstanceProcAddr(void *i, const char *n) "
+                           "{ (void)i; (void)n; return 0; }\n")
+
+            def shared(path: Path, loader: bool = True) -> None:
+                """A shared library at `path`: a stand-in loader, or an empty library."""
+                subprocess.run([compiler, "-shared", "-fPIC", "-x", "c", "-", "-o", str(path)],
+                               input=entry_point if loader else "", text=True, check=True)
+
+            for sdk, folder in (("sdk-lib", "lib"), ("sdk-Lib", "Lib"), ("elsewhere", "any")):
+                (tmp / sdk / folder).mkdir(parents=True)
+                shared(tmp / sdk / folder / "libvulkan_nk_4053.so")
+            (tmp / "sdk-none").mkdir()
+            (tmp / "sdk-lib" / "include" / "vulkan").mkdir(parents=True)
+            (tmp / "sdk-lib" / "include" / "vulkan" / "vulkan.h").write_text("/* scratch */\n",
+                                                                           encoding="ascii")
+
+            def probe(**variables: str) -> tuple[bool, bool]:
+                environ = {name: value for name, value in os.environ.items()
+                           if name not in {"VULKAN_SDK", "LDFLAGS", "CFLAGS", "LIBS"}}
+                environ.update({"LIBS": "-lSDL3 -lvulkan_nk_4053 -lm"}, **variables)
+                found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ)
+                return found
+
+            # The loader: only what the link line searches counts.
+            self.assertFalse(probe()[1])
+            self.assertFalse(probe(VULKAN_SDK=str(tmp / "sdk-none"))[1])
+            self.assertTrue(probe(VULKAN_SDK=str(tmp / "sdk-lib"))[1])
+            self.assertTrue(probe(VULKAN_SDK=str(tmp / "sdk-Lib"))[1])
+            self.assertFalse(probe(VULKAN_SDK=str(tmp / "elsewhere"))[1])
+            any_folder = tmp / "elsewhere" / "any"
+            self.assertTrue(probe(LDFLAGS=f"-L{any_folder}")[1])
+            # The title's link line carries CFLAGS too, and with them any search folder.
+            self.assertTrue(probe(CFLAGS=f"-L{any_folder}")[1])
+            # LIBS carries its own search folders (#4097 review of e0c6e81f1): each stays with
+            # the library it finds, in every spelling the compiler takes.
+            for libs in (f"-lSDL3 -L{any_folder} -lvulkan_nk_4053 -lm",
+                         f"-L \"{any_folder}\" -l vulkan_nk_4053",
+                         f"-Wl,-L,{any_folder} -lvulkan_nk_4053"):
+                with self.subTest(libs=libs):
+                    self.assertTrue(probe(LIBS=libs)[1])
+            # A Vulkan library named by its file is linked as named, not left out.
+            library = any_folder / "libvulkan_nk_4053.so"
+            self.assertFalse(probe(LIBS="-l:libvulkan_nk_4053.so")[1])
+            self.assertTrue(probe(LIBS="-l:libvulkan_nk_4053.so", LDFLAGS=f"-L{any_folder}")[1])
+            self.assertTrue(probe(LIBS=f"-lSDL3 '{library}' -lm")[1])
+            self.assertFalse(probe(LIBS=f"-lSDL3 {tmp / 'sdk-none' / 'libvulkan_nk_4053.so'}")[1])
+            # The other libraries of the link are not the loader: missing here, they are left
+            # out, whichever way they are spelled.
+            absent = tmp / "sdk-none" / "libnk_absent_4053.so"
+            self.assertTrue(probe(LIBS=f"-lnk_absent_4053 -l nk_absent_4053 {absent} \"{absent}\" "
+                                       f"-l:libnk_absent_4053.so -L{any_folder} "
+                                       "-lvulkan_nk_4053")[1])
+            # Folders and files whose names hold a space (#4097 review of 7e25ff98c): the probe
+            # reads LIBS as the link line's shell does, so a quoted or escaped path is one
+            # argument, kept or left out whole. A left-out fragment of one used to leave an
+            # unterminated quote, the recipe printed no answer, and the loader counted as found.
+            spaced = tmp / "dir with space"
+            spaced.mkdir()
+            for name in ("libnk_helper_4097.so", "libvulkan_nk_4053.so", "libvulkan nk 4097.so"):
+                shared(spaced / name, loader=name != "libnk_helper_4097.so")
+
+            def spellings(path: Path) -> tuple[str, ...]:
+                text = str(path)
+                return (f'"{text}"', f"'{text}'", text.replace(" ", "\\ "))
+
+            for helper in spellings(spaced / "libnk_helper_4097.so"):
+                with self.subTest(helper=helper):
+                    self.assertFalse(probe(LIBS=f"-lSDL3 -lvulkan_nk_4053 {helper} -lm")[1])
+                    self.assertTrue(probe(LIBS=f"-lSDL3 -lvulkan_nk_4053 {helper} -lm",
+                                          LDFLAGS=f"-L{any_folder}")[1])
+            for folder in spellings(spaced):
+                with self.subTest(folder=folder):
+                    self.assertTrue(probe(LIBS=f"-L {folder} -lvulkan_nk_4053")[1])
+                    self.assertTrue(probe(LIBS=f"-L{folder} -lvulkan_nk_4053")[1])
+                    self.assertTrue(probe(LIBS=f"-L{folder} '-l:libvulkan nk 4097.so'")[1])
+                    self.assertTrue(probe(LIBS=f"-L{folder} \"-l:libnk absent 4097.so\" "
+                                               "-l nk_absent_4053 -lvulkan_nk_4053")[1])
+            self.assertFalse(probe(LIBS="'-l:libvulkan nk 4097.so'")[1])
+            for vulkan in spellings(spaced / "libvulkan_nk_4053.so"):
+                with self.subTest(vulkan=vulkan):
+                    self.assertTrue(probe(LIBS=f"-lSDL3 {vulkan} -lm")[1])
+            for vulkan in spellings(tmp / "no such" / "libvulkan_nk_4053.so"):
+                with self.subTest(vulkan=vulkan):
+                    self.assertFalse(probe(LIBS=f"-lSDL3 {vulkan} -lm")[1])
+            # A separate -L folder below one whose name holds ".so." (#4097 review of
+            # f1a48886f): its operand is the link line's, so the absent loader after it is
+            # still missing, as with a plain name.
+            for ancestor in ("libgraphics.so.p", "simple"):
+                (tmp / ancestor / "sdk").mkdir(parents=True)
+                with self.subTest(ancestor=ancestor):
+                    self.assertFalse(probe(LIBS=f"-L \"{tmp / ancestor / 'sdk'}\" "
+                                                "-lvulkan_nk_4097_absent")[1])
+            # Positive evidence only (#4097 review of fe33fd335): the loader is found when a
+            # file of the link defines its entry point, never because a link succeeded. A link
+            # with no loader at all is missing, even when it succeeds: plain, with an empty
+            # LDFLAGS, and under each flag that makes an unresolved symbol legal.
+            self.assertFalse(probe(LIBS="-lm")[1])
+            self.assertFalse(probe(LIBS="-lm", LDFLAGS="")[1])
+            for lenient in ("-Wl,--unresolved-symbols=ignore-all", "-Wl,--warn-unresolved-symbols",
+                            "-Wl,-z,undefs", "-Wl,--allow-shlib-undefined"):
+                with self.subTest(lenient=lenient):
+                    self.assertFalse(probe(LIBS="-lm", LDFLAGS=lenient)[1])
+                    self.assertTrue(probe(LDFLAGS=f"{lenient} -Wl,--as-needed -L{any_folder}")[1])
+            # A static loader counts as a shared one does; an empty library named like the
+            # loader does not.
+            static = tmp / "static"
+            static.mkdir()
+            subprocess.run([compiler, "-c", "-x", "c", "-", "-o", str(static / "entry.o")],
+                           input=entry_point, text=True, check=True)
+            subprocess.run(["ar", "rcs", str(static / "libvulkan_nk_static.a"),
+                            str(static / "entry.o")], check=True)
+            shared(static / "libvulkan_nk_hollow.so", loader=False)
+            self.assertTrue(probe(LIBS=f"-L{static} -lvulkan_nk_static")[1])
+            self.assertFalse(probe(LIBS=f"-L{static} -lvulkan_nk_hollow")[1])
+            # A library of the link's own that defines the entry point is what the title links
+            # to, so it counts; a Vulkan library the link names and cannot find still does not.
+            shared(static / "libnk_shim_4097.so")
+            self.assertTrue(probe(LIBS=f"-L{static} -lnk_shim_4097")[1])
+            self.assertFalse(probe(LIBS=f"-L{static} -lnk_shim_4097 -lvulkan_nk_4097_absent")[1])
+            # No answer is never "found": a LIBS the shell cannot parse, a link that stops
+            # before it resolves a symbol, or one where another library is missing and nothing
+            # defines the entry point (GNU ld then reports the missing library and no undefined
+            # reference, so the loader's absence is not shown) is named instead.
+            for libs, ldflags, reason in (
+                    ("-lvulkan_nk_4053 \"unterminated", f"-L{any_folder}",
+                     "did not run the link check"),
+                    ("-lvulkan_nk_4053", f"-L{any_folder} -Wl,--nk-no-such-option",
+                     "reported neither a definition nor an unresolved reference"),
+                    ("-lnk_absent_only_4097", f"-L{any_folder}",
+                     "reported neither .*cannot find -lnk_absent_only_4097")):
+                with self.subTest(libs=libs, ldflags=ldflags), self.assertRaisesRegex(
+                        nk_doctor_checks.VulkanProbeUnanswered, reason):
+                    probe(LIBS=libs, LDFLAGS=ldflags)
+            # A sweep of folder and file names built from the pieces that fooled spelling
+            # rules (.so, .so.N, .a, -l, -L, =, spaces, both quotes): in every spelling the shell
+            # takes, the answer is whether the loader is really in the folder the link names.
+            pieces = ("libx.so.p", "y.a", "-lz", "-L w", "k=v", "sp ace", "q'uote", 'd"q', "lib.so")
+            for index, piece in enumerate(pieces):
+                sweep_folder = tmp / "sweep" / f"{index}{piece}"
+                sweep_folder.mkdir(parents=True)
+                present = index % 2 == 0
+                if present:
+                    shared(sweep_folder / "libvulkan_nk_4053.so")
+                sweep_helper = sweep_folder / f"lib{piece}.so"
+                shared(sweep_helper, loader=False)
+                quoted = shlex.quote(str(sweep_folder))
+                for libs in (f"-L {quoted} -lvulkan_nk_4053 {shlex.quote(str(sweep_helper))}",
+                             f"-L{quoted} {shlex.quote(str(sweep_helper))} -lvulkan_nk_4053",
+                             shlex.quote(str(sweep_folder / "libvulkan_nk_4053.so"))):
+                    with self.subTest(sweep=libs, present=present):
+                        self.assertEqual(probe(LIBS=libs)[1], present)
+            # SDL3's folders from pkg-config are on the link line (SDL3_LDFLAGS in LDFLAGS),
+            # so a loader that only they hold is found.
+            if shutil.which("pkg-config") is not None:
+                prefix = tmp / "sdl3-prefix"
+                (prefix / "lib").mkdir(parents=True)
+                (prefix / "include" / "SDL3").mkdir(parents=True)
+                shared(prefix / "lib" / "libvulkan_nk_4053.so")
+                (tmp / "pc").mkdir()
+                (tmp / "pc" / "sdl3.pc").write_text(
+                    f"prefix={prefix}\nlibdir=${{prefix}}/lib\nincludedir=${{prefix}}/include\n\n"
+                    "Name: sdl3\nDescription: scratch\nVersion: 3.2.0\n"
+                    "Libs: -L${libdir} -lSDL3\nCflags: -I${includedir}\n", encoding="ascii")
+                self.assertTrue(probe(PKG_CONFIG_PATH=str(tmp / "pc"), SDL3_DIR="", SDL3_PATH="")[1])
+            # The header: only what the compile line searches counts.
+            self.assertFalse(probe(CFLAGS="-nostdinc")[0])
+            self.assertTrue(probe(CFLAGS=f"-nostdinc -I{tmp / 'sdk-lib' / 'include'}")[0])
+            # A link that names no Vulkan library has no loader (#4097 review of fe33fd335).
+            self.assertFalse(probe(LIBS="-lm", CFLAGS=f"-nostdinc -I{tmp / 'sdk-lib' / 'include'}")[1])
 
     def test_progress_json_to_file(self) -> None:
         """Verify --progress-json <file> writes JSON lines to a file."""

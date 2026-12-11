@@ -663,6 +663,40 @@ typedef struct {
     char bundle_root[NK_MAX_PATH];
 } PlayerPrerequisiteState;
 
+/* Build for Android (#3956, Experimental): a game's page builds its stock package for the
+   Nakagawa Android app here on the PC (nk_cli.py build-package --target android
+   --android-apk) into <user data>/exports/android/<disc>/, laid out as the app's import
+   folder. The export runs in the one build session and never touches the PC package, its
+   check or its status. */
+typedef enum {
+    PLAYER_ANDROID_EXPORT_IDLE = 0,    /* nothing built for this game yet, or it was stopped */
+    PLAYER_ANDROID_EXPORT_BUILDING,
+    PLAYER_ANDROID_EXPORT_READY,       /* folder holds the export */
+    PLAYER_ANDROID_EXPORT_NDK_MISSING, /* ANDROID_NDK_MISSING or _UNUSABLE: the NDK screen */
+    PLAYER_ANDROID_EXPORT_FAILED       /* failure_code (may be empty) and failure_message */
+} PlayerAndroidExportState;
+
+typedef struct {
+    /* The APK chosen in the dialog, kept for every game until the player closes. */
+    char apk_path[NK_MAX_PATH];
+    /* The game the rest is for. */
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char iso_path[NK_MAX_PATH];
+    PlayerAndroidExportState state;
+    uint64_t session_generation;       /* the export's build session, 0 before one */
+    char folder[NK_MAX_PATH];          /* READY: <user data>/exports/android/<disc> */
+    char failure_code[48];             /* an ANDROID_* code nk_cli.py named, or "" */
+    char failure_message[512];         /* what the build said, without the code */
+    char log_file_path[NK_MAX_PATH];
+    /* The dialog's Choose APK asks main.c for the file picker; main.c puts the file picked
+       in apk_path and sets apk_pick_ready. A cancelled picker changes nothing. */
+    bool request_apk_picker;
+    bool apk_pick_ready;
+    /* The build tools download was started by this export: it builds for Android when the
+       download ends, not for the PC. */
+    bool resume_after_tools;
+} PlayerAndroidExport;
+
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
 #define PLAYER_ERROR_DETAILS_MAX (MAX_PATH_LEN * 3 + 512)
@@ -851,6 +885,9 @@ bool player_preflight_check_blocks(const PlayerPreflightCheck *check);
 /* The first blocking check, or NULL when the game can be added. */
 const PlayerPreflightCheck *player_preflight_blocking_check(
     const PlayerCompatibilityPreflight *preflight);
+/* True when the disc card points to Settings, PSP fonts (#4031): the fonts check is there
+   and not every PSP font is the user's own. */
+bool player_preflight_fonts_pointer(const PlayerCompatibilityPreflight *preflight);
 
 #define PLAYER_DEV_LOG_LINES 256
 #define PLAYER_DEV_LOG_LINE_MAX 240
@@ -1123,6 +1160,7 @@ struct PlayerApp {
        to the prerequisite card, not the package build card. */
     uint64_t prerequisite_session_generation;
     PlayerPrerequisiteState prerequisites;
+    PlayerAndroidExport android_export;
     PackageBootstrapSession bootstrap_session;
     bool prerequisite_job_started;
     bool prerequisite_fetcher_started;
@@ -1429,6 +1467,8 @@ struct PlayerApp {
        game hidden is the one remembered. */
     int fsr1_session_preset;          /* requesting preset for the current launch */
     NkFsr1Refusal fsr1_session_refusal;
+    int twin_session_preset;         /* only a preset that requested full colour for this launch */
+    NkTwinRefusal twin_session_refusal;
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -2539,6 +2579,26 @@ PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_see
                                         bool window_focused, bool game_running,
                                         uint32_t ui_wait_ms);
 
+/* Whether the launcher presents the frame it has just laid out (#4027), the way the pause
+ * menu draws only when something changed. `key` stands for everything the frame shows: its
+ * draw list's digest (nk_ui_draw_list_digest), the window's size and the ground colour. A
+ * frame is presented when nothing has been presented yet, when `requested` (an input,
+ * window, device or worker event reached the loop this pass, or the last pass drew nothing),
+ * when its key differs from the last frame presented, or when PLAYER_LAUNCHER_HEARTBEAT_MS
+ * have passed since then, so a screen stays live even if its window lost what was shown.
+ * Otherwise the window keeps the frame it already shows. A clock that went back counts as
+ * due. Pure, so the rule is tested without SDL. */
+#define PLAYER_LAUNCHER_HEARTBEAT_MS 1000u
+typedef struct {
+    bool presented;      /* a frame has been presented */
+    uint64_t key;        /* the last presented frame's key */
+    uint64_t at_ms;      /* when it was presented */
+} PlayerLauncherShown;
+bool player_launcher_present_due(const PlayerLauncherShown *shown, bool requested,
+                                 uint64_t key, uint64_t now_ms);
+/* Records a frame that was presented. */
+void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, uint64_t now_ms);
+
 /* The boot-event marker pathname the next interactive launch will use, without
  * consuming the sequence. Pure naming so tests can build a filesystem seam at
  * the exact path production will choose instead of assuming a sequence. */
@@ -2860,7 +2920,58 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+/* The message for an import's result: how many of its files were imported and, for each one
+   that should have been and was not, its name and why, as a warning. A file left out by
+   design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no
+   failure, so a complete import of a PSP's font folder reads as done. A list too long for
+   the message ends with how many more it left out. One stderr line names each file that was
+   not imported: a FONT_NOT_IMPORTED line for a failure, a plain line for one left out by
+   design. */
 bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
+
+/* One answer of the font picker (#4031), held whole until the main thread takes it: every
+   path or content:// document it returned, in order. picked is how many it returned; count
+   how many are held, at most NK_FONT_IMPORT_MAX_FILES. One allocation; free it with
+   player_font_pick_free. */
+typedef struct {
+    int picked;
+    int count;
+    char *paths[NK_FONT_IMPORT_MAX_FILES];
+} PlayerFontPick;
+/* The picker's NULL-terminated list as one PlayerFontPick; NULL for an empty list or when
+   memory runs out. */
+PlayerFontPick *player_font_pick_from_list(const char *const *filelist);
+void player_font_pick_free(PlayerFontPick *pick);
+/* Copy one picked document and, with check_only, classify it without writing anything
+   (nk_font_check_named_file), else import it into the font cache: as what an earlier check
+   of it found when checked is that check's outcome (nk_font_import_checked_file: the
+   provider may hand over other bytes or another name the second time), else as it is
+   (nk_font_import_named_file, checked NULL).
+   one is the result of that one file, step of steps which of the pick's copies this is. name
+   receives the document's file name as soon as it is known (the provider's display name),
+   also when the call then fails. False with error when the document could not be copied,
+   checked or imported. */
+typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int step, int steps, const char *uri,
+                                           bool check_only, const NkFontFileOutcome *checked,
+                                           NkFontImportResult *one,
+                                           char *name, size_t name_size,
+                                           char *error, size_t error_size);
+/* Import every document of a pick through import_one, merged into one result with one
+   outcome per document, in the pick's order. A pick of several documents is checked first:
+   documents that name the same Latin index, or the same generic slot, are all left
+   unimported, as a folder holding them is (nk_font_import_folder), and only the others are
+   then imported, each only as what its check found: a document whose second copy names
+   another slot or Latin index, or no slot, or is refused, is not imported and says so, so no
+   two documents of a pick are written to one cache file. A checked document that is not
+   imported is a failure, never a file left out by design (not_game_font), so the message for
+   the pick is a warning. A document that could not be copied or imported is an outcome that is not
+   imported, with its name (the one import_one reported, else the .pgf name its URI carries,
+   else its place in the pick) and the reason, never a silent skip. cancelled is asked before
+   each copy. False with error only when the pick as a whole is refused (more files than one
+   import holds, out of memory) or the import was cancelled; merged is then empty. */
+bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocumentImportFn import_one,
+                                  bool (*cancelled)(void *ctx), void *ctx,
+                                  NkFontImportResult *merged, char *error, size_t error_size);
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,
@@ -2869,6 +2980,10 @@ bool player_app_fonts_import_from_psp(PlayerApp *app);
 /* The same over the given drive roots instead of the mounted drives (tests). */
 bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *roots,
                                             int root_count);
+/* What that import says when it finds no PSP, in the host's words: a PC is told to connect
+   its PSP by USB; Android, which cannot read a USB drive's mount points, is told to copy the
+   .pgf files to the device and choose them, and no PC is named (#4034). */
+const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
 void player_app_refresh_font_status(PlayerApp *app);
 
@@ -3063,6 +3178,43 @@ bool player_app_prereq_resume_build(PlayerApp *app);
 /* True when the build session's state is the prerequisite fetcher's: it reuses the build
    session, and its outcome belongs to the prerequisite card, not to a package build. */
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app);
+/* Build for Android (#3956). Whether games[game_index]'s page offers it: a game of the
+   user's own library (what Add to Steam offers it for), on a PC. */
+bool player_app_can_build_for_android(const PlayerApp *app, int game_index);
+/* The same, for the host `host` (player_app_can_build_for_android asks this host's kind). */
+bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
+                                         NkHostKind host);
+/* What games[game_index]'s dialog shows: android_export's state when the export is that
+   game's own (its disc ID and its image), IDLE for any other game or image; BUILDING only while
+   the build session is that export and runs. */
+PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
+                                                             int game_index);
+/* True when the export that is READY is another image's with games[game_index]'s disc ID.
+   Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
+   image replaces it; the dialog says so. */
+bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
+/* True when another build runs (a PC build, or Android's for another game or image), so
+   games[game_index]'s Build waits. */
+bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
+/* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
+   shows that screen again. */
+void player_app_android_export_leave_ndk(PlayerApp *app);
+/* Builds games[game_index]'s stock package for the Android app chosen in
+   android_export.apk_path, when no build runs. False, with nothing started, when there is no
+   APK or a build runs; a refusal on the way (no build tools, no data folder) opens its card as
+   a PC build's does, and a needed build tools download builds for Android when it ends. */
+bool player_app_start_android_export(PlayerApp *app, int game_index);
+/* True when the build session is a build for Android: its outcome is the dialog's, never the
+   PC package check's or the error card's. */
+bool player_app_build_session_is_android_export(const PlayerApp *app);
+/* Records a finished build for Android in android_export once per session: READY with the
+   export's folder, NDK_MISSING, FAILED with the code and message nk_cli.py gave, or IDLE when
+   it was stopped. False when there is nothing new to record. */
+bool player_app_apply_android_export_outcome(PlayerApp *app);
+/* The ANDROID_* code a build for Android stopped with, read from the start of its message
+   ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
+   the whole message, when the message starts with no code the player knows. */
+const char *player_android_export_code(const char *message, const char **rest);
 bool player_app_open_prerequisite_about(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
