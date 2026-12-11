@@ -3469,6 +3469,21 @@ class TestJsonNestingBound(unittest.TestCase):
             enhancement_package.load_symbol_map(path)
         self.assertLess(monotonic() - started, 10.0)
 
+    def test_nesting_after_an_escaped_string_is_still_refused(self) -> None:
+        """A string holding an escaped backslash and an escaped quote ends where JSON says, so nesting after
+        it is counted (a scan whose escape flag stuck on would read the rest as string and let 20000 levels
+        reach the decoder)."""
+        head = json.dumps({"v": 'a\\b"c\\'})
+        self.assertIn("\\\\", head)
+        self.assertIn('\\"', head)
+        path = self._write(head[:-1] + ', "w": ' + "[" * 20000 + "]" * 20000 + "}")
+        with self.assertRaisesRegex(EnhancementPackageError, "nests JSON arrays or objects deeper than 64 levels"):
+            load_package(path)
+
+    def test_brackets_after_an_escape_inside_a_string_do_not_count(self) -> None:
+        text = json.dumps({"v": 'q"' + "[" * 500 + "\\" + "{" * 500 + '"' + "[" * 500, "w": [1]})
+        self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
+
     def test_brackets_inside_strings_do_not_count(self) -> None:
         text = json.dumps({"v": "[" * 500 + '\\"' + "{" * 500, "w": ["a]"]})
         self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
