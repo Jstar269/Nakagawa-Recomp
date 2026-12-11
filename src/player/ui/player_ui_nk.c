@@ -6053,7 +6053,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         memset(&model, 0, sizeof(model));
         model.version_line = player->version_line;
         model.build_commit = NK_PLAYER_BUILD_COMMIT;
-        model.data_root_line = player->data_root_line;
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;

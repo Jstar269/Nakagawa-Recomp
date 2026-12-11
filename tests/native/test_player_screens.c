@@ -2748,6 +2748,82 @@ static void test_cheats_singular_plural_and_empty_copy(void) {
           "empty cheats lead points to Settings > Game defaults");
 }
 
+static void test_about_date_uses_written_month_and_unified_trademark(void) {
+    static char dump[CASE_DUMP_CAP];
+    static char notices_dump[CASE_DUMP_CAP];
+    char version[64];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiAboutModel about;
+    NkUiRect lic_r, cred_r;
+    NkUi *ui;
+    const char *trademark =
+        "Not affiliated with or endorsed by Sony Interactive Entertainment. PlayStation and PSP "
+        "are trademarks of Sony Interactive Entertainment. No game data is included.";
+    player_ui_version_line(NK_PLAYER_VERSION, 1792713600LL, version, sizeof(version));
+    CHECK(strstr(version, "Oct 23, 2026") != NULL && strstr(version, "10-23-2026") == NULL,
+          "About build date uses written month format (Oct 23, 2026)");
+
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&about, 0, sizeof(about));
+    about.version_line = version;
+    about.build_commit = "0123abc";
+    about.data_root_line = "Data folder: C:\\Users\\Example\\AppData\\Roaming\\Nakagawa";
+    about.logical_width = 1280.0f;
+    about.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create About UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_about(ui, &about);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Data folder:") == NULL &&
+              !nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Fu), NULL),
+          "About omits Data folder path (lives in Settings > Storage)");
+    CHECK(strstr(dump, "LICENSES AND NOTICES") != NULL &&
+              strstr(dump, "THIRD-PARTY NOTICES") == NULL,
+          "About button reads Licenses and notices");
+    CHECK(strcmp(NK_UI_STR(SHARED_TRADEMARK_NOTICE), trademark) == 0 &&
+              strcmp(NK_UI_STR(ABOUT_TRADEMARK_NOTICE), trademark) == 0 &&
+              dump_text_says(dump, trademark),
+          "About shows the unified Sony/PlayStation/PSP trademark line");
+    CHECK(strstr(dump, "Carries PPSSPP lineage") == NULL &&
+              strstr(dump, "PPSSPP (lineage)") != NULL &&
+              strstr(dump, "sal063") != NULL && strstr(dump, "FFmpeg") != NULL &&
+              strstr(dump, "Clay") != NULL,
+          "About credits use scannable format while keeping every attribution");
+    nk_ui_destroy(ui);
+
+    /* Notices page carries the exact same unified trademark line. */
+    CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, notices_dump, sizeof(notices_dump)) &&
+              dump_text_says(notices_dump, trademark),
+          "Notices carries the identical unified trademark line");
+
+    /* At 960x540 narrow width, Credits stacks below License vertically. */
+    about.logical_width = 960.0f;
+    about.logical_height = 540.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create narrow About UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 960, 540);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_about(ui, &about);
+        (void)end_frame(ui);
+    }
+    CHECK(nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000029u), &lic_r) &&
+              nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Au), &cred_r) &&
+              cred_r.y >= lic_r.y + lic_r.h - 1.0f,
+          "narrow 960x540 About stacks Credits card below License card");
+    nk_ui_destroy(ui);
+}
+
 /* While the compile stage counts its parts, the build card's bar is filled to the
    compiled share instead of sweeping. */
 static void test_build_bar_shows_compiled_parts(void) {
@@ -3602,7 +3678,7 @@ static bool build_title_golden(char *out, size_t cap, size_t *used) {
             nk_ui_destroy(ui);
             return false;
         }
-        CHECK(strstr(out, "\"v" NK_PLAYER_VERSION " (10-23-2026)\"") != NULL,
+        CHECK(strstr(out, "\"v" NK_PLAYER_VERSION " \xC2\xB7 Oct 23, 2026\"") != NULL,
               "the About page draws the version line exactly");
         g_about_case = NULL;
     }
@@ -3610,20 +3686,20 @@ static bool build_title_golden(char *out, size_t cap, size_t *used) {
     return true;
 }
 
-/* The version line: one version, the build date as MM-DD-YYYY in UTC from the
-   build epoch (SOURCE_DATE_EPOCH or the commit time), "dev build" without one. */
+/* The version line: one version, the build date with a written month in UTC from
+   the build epoch (SOURCE_DATE_EPOCH or the commit time), "dev build" without one. */
 static void test_version_line(void) {
     char out[64];
     player_ui_version_line(NK_PLAYER_VERSION, 1792713600LL, out, sizeof(out));
-    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " (10-23-2026)") == 0, "the owner's example line");
+    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " \xC2\xB7 Oct 23, 2026") == 0, "the owner's example line");
     player_ui_version_line(NK_PLAYER_VERSION, 1792713600LL + 86399LL, out, sizeof(out));
-    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " (10-23-2026)") == 0, "the last second of the day is the same date");
+    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " \xC2\xB7 Oct 23, 2026") == 0, "the last second of the day is the same date");
     player_ui_version_line(NK_PLAYER_VERSION, 1792713600LL + 86400LL, out, sizeof(out));
-    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " (10-24-2026)") == 0, "midnight UTC starts the next date");
+    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " \xC2\xB7 Oct 24, 2026") == 0, "midnight UTC starts the next date");
     player_ui_version_line(NK_PLAYER_VERSION, 951782400LL, out, sizeof(out));
-    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " (02-29-2000)") == 0, "a leap day");
+    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " \xC2\xB7 Feb 29, 2000") == 0, "a leap day");
     player_ui_version_line(NK_PLAYER_VERSION, 0LL, out, sizeof(out));
-    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " (01-01-1970)") == 0, "the epoch itself");
+    CHECK(strcmp(out, "v" NK_PLAYER_VERSION " \xC2\xB7 Jan 1, 1970") == 0, "the epoch itself");
     player_ui_version_line(NK_PLAYER_VERSION, -1LL, out, sizeof(out));
     CHECK(strcmp(out, "v" NK_PLAYER_VERSION " (dev build)") == 0, "no build epoch says dev build");
     CHECK(!player_ui_build_date(1792713600LL, out, 8u), "a short buffer is refused");
@@ -14870,6 +14946,7 @@ int main(int argc, char **argv) {
     test_title_achievements_signed_out_has_sign_in_button();
     test_title_narrow_960x540_stacks_above_fold();
     test_cheats_singular_plural_and_empty_copy();
+    test_about_date_uses_written_month_and_unified_trademark();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

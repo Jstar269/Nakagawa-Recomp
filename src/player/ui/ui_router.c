@@ -116,6 +116,10 @@ NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router) {
    Howard Hinnant's public-domain date algorithms), so the date never depends on
    the host's gmtime or time zone. */
 bool player_ui_build_date(long long epoch, char *out, size_t cap) {
+    static const char *const k_months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
     long long z;
     long long era;
     long long doe;
@@ -126,7 +130,7 @@ bool player_ui_build_date(long long epoch, char *out, size_t cap) {
     long long month;
     long long year;
     int written;
-    if (epoch < 0 || out == NULL || cap < 11u) {
+    if (epoch < 0 || out == NULL || cap < 12u) {
         return false;
     }
     z = epoch / 86400 + 719468;
@@ -138,15 +142,16 @@ bool player_ui_build_date(long long epoch, char *out, size_t cap) {
     day = doy - (153 * mp + 2) / 5 + 1;
     month = mp < 10 ? mp + 3 : mp - 9;
     year = yoe + era * 400 + (month <= 2 ? 1 : 0);
-    if (year < 1 || year > 9999) {
+    if (year < 1 || year > 9999 || month < 1 || month > 12) {
         return false;
     }
-    written = snprintf(out, cap, NK_UI_STR(SHARED_ABOUT_BUILD_DATE), month, day, year);
-    return written == 10;
+    written = snprintf(out, cap, NK_UI_STR(SHARED_ABOUT_BUILD_DATE),
+                       k_months[month - 1], day, year);
+    return written > 0 && (size_t)written < cap;
 }
 
 void player_ui_version_line(const char *version, long long epoch, char *out, size_t cap) {
-    char date[16];
+    char date[24];
     if (out == NULL || cap == 0u) {
         return;
     }

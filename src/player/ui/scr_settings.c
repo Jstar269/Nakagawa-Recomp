@@ -3383,6 +3383,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         nk_ui_text_role(ui, FLOW_ID_LEAD,
                         NK_UI_STR(SETTINGS_NOTICES_LICENCE_SUMMARY),
                         NK_UI_TYPE_CAPTION, theme->muted);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0xF0u,
+                        NK_UI_STR(SHARED_TRADEMARK_NOTICE),
+                        NK_UI_TYPE_CAPTION, theme->muted);
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
