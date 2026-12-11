@@ -604,29 +604,32 @@ make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-porta
 ```
 
 `LINUX_PORTABLE_OUT=<folder>` moves the output. `tools/linux_portable.py` stages the player with
-`tools/stage_install.py` in a temporary folder and packs it under one top-level folder:
+`tools/stage_install.py` in a temporary folder and packs it under one top-level folder that holds:
 
-| Path | Holds |
-| --- | --- |
-| `nakagawa-recomp` | the launcher script |
-| `bin/` | `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, the UI fonts, `THIRD_PARTY_NOTICES/`, `runtime-manifest.json` |
-| `source/` | the source of the commit the player was built from |
-| `LICENSE`, `NOTICE.md`, `CREDITS.md`, `README.txt`, `SHA256SUMS.txt` | the licence, the notices, a short guide and every other file's SHA-256 |
+- the launcher script, `nakagawa-recomp`;
+- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, the UI fonts, `THIRD_PARTY_NOTICES/`
+  and `runtime-manifest.json`;
+- `source/`, the source of the commit the player was built from;
+- `LICENSE`, `NOTICE.md`, `CREDITS.md`, a short `README.txt` and `SHA256SUMS.txt`, every other file's SHA-256.
 
 Nothing is installed. Unpack the archive into any folder and run `./nakagawa-recomp`. The player
 keeps its data in the per-user folders listed in [System requirements](#system-requirements); in
-[portable mode](#portable-mode-portabletxt), an empty `bin/portable.txt` keeps it in `bin/data` instead. Delete the folder to remove the program.
+[portable mode](#portable-mode-portabletxt), an empty `bin/portable.txt` keeps it in `bin/data` instead.
+Delete the folder to remove the program.
 
 The launcher checks the system before it starts the player. A missing requirement stops it with exit
 code 125 and a `LINUX_PORTABLE_` line that names it:
 
-| Line | Means |
-| --- | --- |
-| `LINUX_PORTABLE_ARCH` | the machine is not the architecture the player was built for |
-| `LINUX_PORTABLE_GLIBC_MISSING` | the system has no glibc program loader (for example a musl system) |
-| `LINUX_PORTABLE_GLIBC_TOO_OLD` | the system's glibc is older than the newest `GLIBC_` version the bundled files need, which `objdump -p` read when the archive was written |
-| `LINUX_PORTABLE_LIBRARY_MISSING`, `LINUX_PORTABLE_LIBRARY_VERSION_MISSING` | `ldd` found a library, or a symbol version, that is neither in `bin/` nor on the system |
-| `WARNING LINUX_PORTABLE_VULKAN_LOADER_MISSING`, `WARNING LINUX_PORTABLE_VULKAN_DRIVER_MISSING` | no `libvulkan.so.1`, or no Vulkan driver manifest in a `vulkan/icd.d` folder; the launcher still opens, but games need both |
+- `LINUX_PORTABLE_ARCH`: the machine is not the architecture the player was built for.
+- `LINUX_PORTABLE_GLIBC_MISSING`: the system has no glibc program loader (for example a musl system).
+- `LINUX_PORTABLE_GLIBC_TOO_OLD`: the system's glibc is older than the newest `GLIBC_` version the bundled
+  files need, which `objdump -p` read when the archive was written.
+- `LINUX_PORTABLE_LIBRARY_MISSING` or `LINUX_PORTABLE_LIBRARY_VERSION_MISSING`: `ldd` found a library, or a
+  symbol version, that is neither in `bin/` nor on the system.
+
+`WARNING LINUX_PORTABLE_VULKAN_LOADER_MISSING` (no `libvulkan.so.1`) and
+`WARNING LINUX_PORTABLE_VULKAN_DRIVER_MISSING` (no Vulkan driver manifest in a `vulkan/icd.d` folder) do
+not stop it: the launcher window opens, but games need both.
 
 `./nakagawa-recomp --portable-check` only reports. `./nakagawa-recomp --portable-selftest` also runs
 the player's headless checks in a temporary data folder: `--version`, `--help` and an offscreen
@@ -637,10 +640,10 @@ The archive needs the glibc of the system it was built on or newer: one built on
 glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35). Build on an older distribution to reach older
 systems. Building a game for this PC still uses the system's build tools; the route without a
 compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
-game disc has been tried with the archive.
-`NK_LINUX_PORTABLE_BUILD=1 python -m unittest tools.test_linux_portable` builds the archive, checks
-its contents and every `ldd` need against `bin/` and the host libraries
-(`host_library_patterns` in `assets/third_party_components.json`), and runs the selftest.
+game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
+launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
+`ldd` need against `bin/` and the host libraries (`host_library_patterns` in
+`assets/third_party_components.json`).
 
 ## Supported development baseline
 

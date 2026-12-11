@@ -432,9 +432,10 @@ class BuiltArchiveTests(unittest.TestCase):
         if make is None:
             raise unittest.SkipTest("LINUX_PORTABLE_BUILD_NOT_RUN: GNU Make is not on PATH")
         out = cls.folder / "out"
+        # A scratch BUILD_ROOT: the player is rebuilt there, so nothing is written to the checkout's build/.
         result = subprocess.run([make, "--no-print-directory", "linux-portable", f"PYTHON={sys.executable}",
-                                 f"LINUX_PORTABLE_OUT={out}"], cwd=ROOT, capture_output=True, text=True,
-                                timeout=3600, check=False)
+                                 f"BUILD_ROOT={cls.folder / 'build'}", f"LINUX_PORTABLE_OUT={out}"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=3600, check=False)
         if result.returncode != 0:
             shutil.rmtree(cls.folder, True)
             raise AssertionError(f"make linux-portable failed:\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}")
