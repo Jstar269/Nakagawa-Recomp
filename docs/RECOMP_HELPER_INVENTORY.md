@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **573** (declared in `recomp.h`: 488)
-- reach class: emitter-reached 95, production-runtime-only 436, selftest-only 0, address-only 7, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 82, upstream_derived 490
+- helpers: **574** (declared in `recomp.h`: 489)
+- reach class: emitter-reached 96, production-runtime-only 436, selftest-only 0, address-only 7, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 82, upstream_derived 491
 
 ## Helpers
 
@@ -335,6 +335,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_enhancement_register_updates` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_update_begin` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_update_waits` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
+| `sr_enhancement_wait_skip` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `sr_enhancement_widen_clip_x` | `rt/ge.c` | yes | emitter-reached (direct) | `rt/ge.c`: upstream_derived |
 | `sr_exec_span_overlaps` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_exec_span_owns_fetch` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |

@@ -698,13 +698,6 @@ declares.
   menu checkpoint takes 0.88 s in the authentic game and 0.82 s at 60 Hz.
 - **Not run.** A run on a fully idle host; a side-by-side check of 15.0.0-pre1 itself; and a measurement of
   whether 15.0.0-pre1 costs more per update than 13.0.0-pre1.
-- **Package 16.0.0-pre1** (#4274) adds one site to 15.0.0-pre1 and changes no other: P001_first, the
-  `vblank_wait_test_first` site (section 11.3.2.8) of the title's flip wait, whose compare is P001. The rate the
-  60 Hz logic can reach is one update per VBLANK, 60000/1001 = 59.94 updates a second; the 57.1 above is measured
-  against that. In 15.0.0-pre1 the flip wait is a do-while that waits before it tests the title's VBLANK count, so
-  every update that took longer than one VBLANK of host time waited a whole extra VBLANK: 3.4 % of the match's
-  updates in the 14.0.0-pre1 run above, enough on their own to hold it near 57. Measured numbers are in the
-  pull request of #4274; they were taken on a host loaded by other work and are not an idle-host result.
 
 #### 9.10.2. *LittleBigPlanet* (UCUS98744): `lbp.timing.native_60hz`
 
