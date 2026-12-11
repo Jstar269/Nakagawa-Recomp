@@ -887,7 +887,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_PROBLEM_REPORT "Diagnostic report"
 #define NK_UI_EN_SETTINGS_PSP_FONTS "PSP fonts"
 #define NK_UI_EN_SETTINGS_PSP_FONTS_LEAD "Optional. Games use substitute fonts for missing originals \xE2\x80\x94 letters look different, and some rare Japanese and Korean characters may not show."
-#define NK_UI_EN_SETTINGS_PSP_FONTS_LEAD_DEVICE "Games use the PSP's built-in fonts for menus and dialogue. Import your PSP's fonts to see the original lettering."
+#define NK_UI_EN_SETTINGS_PSP_FONTS_LEAD_DEVICE "Games use the PSP's built-in fonts for menus and dialog. Import your PSP's fonts to see the original lettering."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_STATE_NONE "0 of 18 original PSP fonts imported. Games use substitute fonts."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_STATE_SOME_FORMAT "%u of 18 original PSP fonts imported. The rest use substitute fonts."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_STATE_ALL "All 18 original PSP fonts imported."
