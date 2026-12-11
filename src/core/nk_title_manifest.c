@@ -6908,9 +6908,9 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
 
 bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *disc_id,
+                                                  const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out) {
-    char normalized[10];
-    char package_relative[NK_MAX_DISC_ID_LEN + 32];
+    char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char resolved_root[NK_MAX_PATH * 2];
     char package_path[NK_MAX_PATH * 2];
@@ -6920,9 +6920,8 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!user_data_root || !*user_data_root ||
-        !nk_manifest_normalize_disc_id(disc_id, normalized)) return false;
-    snprintf(package_relative, sizeof(package_relative), "packages%c%s",
-             nk_platform_path_separator(), normalized);
+        !package_variant_relative(disc_id, enhancement_package_id, package_relative,
+                                  sizeof(package_relative))) return false;
     if (!package_join_path(package_root, sizeof(package_root), user_data_root,
                            package_relative) ||
         !nk_platform_dir_exists(package_root) ||

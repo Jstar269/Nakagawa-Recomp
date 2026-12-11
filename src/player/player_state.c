@@ -3716,6 +3716,10 @@ const char *player_app_title_cull_problem(const PlayerApp *app, int game_index) 
    package is usable, with its culling package beside it (<timing id>+<hook id>) when an Ace
    launch has Wider culling on and that package is usable too; the culling package alone when
    only Wider culling asks for a build; else the authentic package. */
+static void player_app_choose_package_variant(GameRecord *game,
+                                              const PlayerTitleEnhancement *enhancement,
+                                              bool logic_60, bool cull);
+
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
     const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
@@ -3726,6 +3730,19 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     bool logic_60 = enhancement->available && logic_60_on;
     bool cull = enhancement->cull_available &&
                 player_app_title_cull_on_play(app, game_index, &play, logic_60_on);
+    char before[sizeof(game->enhancement_package_id)];
+    memcpy(before, game->enhancement_package_id, sizeof(before));
+    player_app_choose_package_variant(game, enhancement, logic_60, cull);
+    /* Another package of the game is the one PLAY starts now, and it has its
+       own age: which games an older Nakagawa built is read again (#4325). */
+    if (strncmp(before, game->enhancement_package_id, sizeof(before)) != 0) {
+        app->outdated.scan_requested = true;
+    }
+}
+
+static void player_app_choose_package_variant(GameRecord *game,
+                                              const PlayerTitleEnhancement *enhancement,
+                                              bool logic_60, bool cull) {
     game->enhancement_hook_only = false;
     if (logic_60) {
         if (cull) {
@@ -16215,6 +16232,9 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
         snprintf(scan->disc_ids[scan->count], sizeof(scan->disc_ids[0]), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
+        /* The package PLAY starts and a rebuild builds (#4325). */
+        snprintf(scan->variants[scan->count], sizeof(scan->variants[0]), "%s",
+                 game->enhancement_package_id);
         scan->count++;
     }
     app->outdated.scan_running = true;
@@ -16231,7 +16251,8 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     for (int i = 0; i < scan->count; i++) {
         NkPackageBuildIdentity built;
         if (!nk_title_manifest_aot_package_build_identity(scan->user_data_root,
-                                                          scan->disc_ids[i], &built) ||
+                                                          scan->disc_ids[i],
+                                                          scan->variants[i], &built) ||
             nk_package_build_identity_equal(&built, &scan->identity)) {
             continue;
         }
@@ -16239,6 +16260,30 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
         scan->disc_missing[i] = scan->iso_paths[i][0] == '\0' ||
                                 !nk_platform_file_exists(scan->iso_paths[i]);
     }
+}
+
+bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
+    if (!app || !game) return false;
+    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
+    if (!scan) return false;
+    bool outdated = false;
+    const bool requested = app->outdated.scan_requested;
+    if (player_app_outdated_scan_begin(app, scan)) {
+        player_outdated_scan_run(scan);
+        for (int i = 0; i < scan->count; i++) {
+            /* The scan's entry for a game carries the package that game selects. */
+            if (scan->outdated[i] && strcmp(scan->disc_ids[i], game->disc_id) == 0) outdated = true;
+        }
+        if (scan->identity_known && !app->outdated.identity_known) {
+            app->outdated.identity_known = true;
+            app->outdated.identity = scan->identity;
+        }
+        app->outdated.scan_running = false;
+    }
+    /* This check applies nothing, so a scan the library asked for is still owed. */
+    app->outdated.scan_requested = requested;
+    free(scan);
+    return outdated;
 }
 
 void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *scan,
@@ -16366,6 +16411,30 @@ static bool player_rebuild_queue_running(const PlayerApp *app) {
            (!app->rebuild_queue.held || player_rebuild_active_index(&app->rebuild_queue) >= 0);
 }
 
+/* The games this run of the queue has finished with: built, failed, or skipped
+   for a missing disc. */
+static int player_rebuild_run_finished(const PlayerRebuildQueue *queue) {
+    int finished = 0;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildState state = queue->entries[i].state;
+        if (state != PLAYER_REBUILD_PENDING && state != PLAYER_REBUILD_ACTIVE) finished++;
+    }
+    return finished;
+}
+
+/* A waiting or building game's place in this run of the queue, from 1, and the
+   run's size in *out_total: the games the run has finished with come first.
+   The library header and the cards both show these numbers, so they agree
+   (#4311). 0 for a game that neither waits nor builds. */
+static int player_rebuild_run_place(const PlayerApp *app, const char *disc_id, int *out_total) {
+    int waiting = 0;
+    int place = player_app_build_queue_place(app, disc_id, &waiting);
+    int finished = app && app->rebuild_queue.active
+        ? player_rebuild_run_finished(&app->rebuild_queue) : 0;
+    if (out_total) *out_total = finished + waiting;
+    return place > 0 ? finished + place : 0;
+}
+
 bool player_app_rebuild_banner_visible(const PlayerApp *app) {
     if (!app || player_app_rebuild_prompt_visible(app)) return false;
     /* A running queue shows its count whether or not the notice was hidden,
@@ -16384,17 +16453,18 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
     if (!app) return 0;
     int written;
     if (player_rebuild_queue_running(app)) {
-        int finished = 0;
         bool first_builds = false;
         for (int i = 0; i < app->rebuild_queue.count; i++) {
-            PlayerRebuildState state = app->rebuild_queue.entries[i].state;
-            if (state != PLAYER_REBUILD_PENDING && state != PLAYER_REBUILD_ACTIVE) finished++;
             if (app->rebuild_queue.entries[i].kind == PLAYER_QUEUE_BUILD) first_builds = true;
         }
-        int current = finished < app->rebuild_queue.count ? finished + 1 : finished;
+        /* The game that builds, or the next one: the first that waits. Its
+           card shows the same two numbers (player_rebuild_run_place). */
+        int total = 0;
+        int finished = player_rebuild_run_finished(&app->rebuild_queue);
+        (void)player_rebuild_run_place(app, "", &total);
+        int current = finished < total ? finished + 1 : finished;
         written = snprintf(out, out_size, "%s %d of %d",
-                           first_builds ? "Building" : "Rebuilding", current,
-                           app->rebuild_queue.count);
+                           first_builds ? "Building" : "Rebuilding", current, total);
     } else if (player_app_build_queue_has_waiting(app) &&
                (app->outdated.count == 0 || app->outdated.banner_dismissed)) {
         /* Paused (the person's Pause, or a build could not start): nothing
@@ -17015,8 +17085,13 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        that ran when Pause came was followed above; no next one starts. */
     if (queue->paused || queue->held || app->build_session.is_building ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
-    for (int i = 0; i < queue->count; i++) {
-        PlayerRebuildEntry *entry = &queue->entries[i];
+    /* First, every waiting game the queue has nothing to build for leaves the
+       run, wherever it stands: gone from the library, or built some other way
+       since (Rebuild all can take a game whose own rebuild still runs or is
+       still being checked: it is outdated until that ends). Neither the
+       header's numbers nor the cards' count such a game (#4311). */
+    for (int i = queue->count - 1; i >= 0; i--) {
+        const PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_app_find_game_by_disc_id(app, entry->disc_id);
         bool rebuilt_since = entry->kind == PLAYER_QUEUE_REBUILD &&
@@ -17025,10 +17100,16 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
-            /* Gone from the library, or built some other way since. */
-            entry->state = PLAYER_REBUILD_DONE;
-            continue;
+            player_dev_log_add(app, "rebuild", "%s: needs no build; left the queue",
+                               entry->disc_id);
+            player_rebuild_queue_drop(queue, i);
         }
+    }
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        if (entry->state != PLAYER_REBUILD_PENDING) continue;
+        int index = player_app_find_game_by_disc_id(app, entry->disc_id);
+        if (index < 0) continue;                  /* dropped above */
         const GameRecord *game = &app->games[index];
         if ((app->is_game_running &&
              strcmp(app->launch_session.disc_id, game->disc_id) == 0)) {
@@ -17077,7 +17158,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
     if (entry) {
         out->kind = entry->kind;
-        out->queue_place = player_app_build_queue_place(app, game->disc_id, &out->queue_total);
+        out->queue_place = player_rebuild_run_place(app, game->disc_id, &out->queue_total);
     }
     if (entry && entry->kind == PLAYER_QUEUE_BUILD) {
         /* A first build from the queue: it waits, builds, or says it did not. */

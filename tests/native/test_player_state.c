@@ -5978,6 +5978,15 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
     assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
     assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    {
+        /* The second of the run's two games: the header and its card say so (#4311). */
+        PlayerRebuildCard card;
+        char text[64];
+        (void)player_app_rebuild_banner_text(app, text, sizeof(text), NULL);
+        assert(strcmp(text, "Building 2 of 2") == 0);
+        assert(player_app_rebuild_card(app, second, &card) && card.rebuilding);
+        assert(card.queue_place == 2 && card.queue_total == 2);
+    }
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete && !app->build_session.is_failed);
     /* The synthetic child wrote no package for it, so its check fails; the queue ends. */
@@ -5998,6 +6007,331 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
     memset(queue, 0, sizeof(*queue));
     assert(nk_remove_utf8(second_iso) == 0);
+}
+
+/* #4325: a game has one package for each way it was built (the authentic one, and one for
+ * each Ace variant), and each records the Nakagawa that built it. The card, the header and
+ * the launch reminder judge the package PLAY starts, the one the game's settings select,
+ * which is also the one a rebuild builds. They used to judge the authentic package whatever
+ * was selected, so a rebuilt Ace game still said "Older build", and a game whose Ace package
+ * was old said nothing. On entry ULUS99998 (games[0], disc in place) has a current authentic
+ * package and ULUS99997 is the one outdated game; the same on return. */
+static void test_outdated_judges_the_selected_package(PlayerApp *app, const char *user_root,
+                                                      const char *source_media_json,
+                                                      const NkPackageBuildIdentity *current,
+                                                      const NkPackageBuildIdentity *older) {
+    static const char ace[] = "fixture-60hz";
+    static const char executable[] = "experimental-ulus99998.exe";
+    char sep = nk_platform_path_separator();
+    char authentic_json[NATIVE_TEST_PATH_MAX + 192];
+    char hash_before[65];
+    char hash_after[65];
+    char reason[2048];
+    char text[256];
+    bool offers = false;
+    bool had_enhancement_env = false;
+    char *saved_enhancement_env = capture_environment_value(
+        "NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID", &had_enhancement_env);
+    PlayerRebuildCard card;
+    NkPackageBuildIdentity recorded;
+    GameRecord *game = &app->games[0];
+    GameRecord saved_game = *game;
+
+    assert(player_app_outdated_count(app) == 1 && !player_app_game_is_outdated(app, game));
+    write_ace_declaration_fixture(user_root, game->disc_id, game->title_id, ace, false, 0, false);
+
+    /* The authentic package is an older Nakagawa's, the Ace package this one's (a rebuild of
+       a game set to Ace leaves exactly this). */
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable,
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = current;
+    write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, executable,
+                                          source_media_json, ace, false);
+    g_fixture_build_identity = NULL;
+    assert(nk_title_manifest_aot_package_build_identity(user_root, game->disc_id, NULL,
+                                                        &recorded) &&
+           nk_package_build_identity_equal(&recorded, older));
+    assert(nk_title_manifest_aot_package_build_identity(user_root, game->disc_id, ace,
+                                                        &recorded) &&
+           nk_package_build_identity_equal(&recorded, current));
+    assert(!nk_title_manifest_aot_package_build_identity(user_root, game->disc_id,
+                                                         "no-such-variant", &recorded));
+    /* Set to Ace: PLAY starts the current package, so nothing says "Older build". */
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, game, NULL, reason, sizeof(reason)) ==
+           NK_RUNTIME_PACKAGE_OK);
+    scan_outdated(app, "9.9.9-test");
+    assert(!player_app_game_is_outdated(app, game));
+    assert(player_app_outdated_count(app) == 1);
+    assert(!player_app_rebuild_card(app, game, &card));
+    assert(!player_app_selected_package_outdated(app, game));     /* what --prepare asks */
+    app->outdated.played_anyway_count = 0;
+    app->request_launch = false;
+    assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
+    app->request_launch = false;
+    /* Set to Authentic, the same two packages: PLAY starts the old one, and the card says so. */
+    game->enhancement_package_id[0] = '\0';
+    assert(player_app_selected_package_outdated(app, game));
+    assert(player_app_outdated_count(app) == 1);                  /* that check applies nothing */
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_game_is_outdated(app, game));
+    printf("[PLAYER_STATE_TEST] a game with a current Ace package and an old authentic one is "
+           "judged by the one it plays PASS\n");
+
+    /* The reverse: the authentic package is current and the Ace package old. Set to Ace, it
+       is an older build: the card and the header say so, and PLAY asks first. */
+    g_fixture_build_identity = current;
+    write_runtime_package_fixture_with_source_media(
+        user_root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable,
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, executable,
+                                          source_media_json, ace, false);
+    g_fixture_build_identity = NULL;
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, game, NULL, reason, sizeof(reason)) ==
+           NK_RUNTIME_PACKAGE_OK);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_game_is_outdated(app, game));
+    assert(player_app_outdated_count(app) == 2);
+    assert(player_app_rebuild_card(app, game, &card));
+    assert(strcmp(card.word, "Older build") == 0 && card.can_rebuild);
+    app->outdated.banner_dismissed = false;
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "2 games were built by an older Nakagawa.") == 0 && offers);
+    app->request_launch = false;
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    assert(!app->request_launch);
+    {
+        /* --prepare keeps or rebuilds each of the two on its own age. */
+        assert(player_app_selected_package_outdated(app, game));
+        game->enhancement_package_id[0] = '\0';
+        assert(!player_app_selected_package_outdated(app, game));
+        snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    }
+
+    /* Rebuild now builds that same package, the Ace one, and "Older build" goes; the
+       authentic package is left as it was. */
+    snprintf(authentic_json, sizeof(authentic_json), "%s%cpackages%c%s%cpackage.json",
+             user_root, sep, sep, game->disc_id, sep);
+    fixture_sha_file(authentic_json, hash_before);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID", ace);
+    app->active_view = VIEW_LIBRARY;
+    player_app_rebuild_reminder_rebuild_now(app);
+    assert(app->rebuild_queue.active && app->rebuild_queue.count == 1);
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.enhancement_package_id, ace) == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_runtime_package_cache_invalidate(app);
+    player_app_rebuild_queue_build_checked(
+        app, player_app_validate_runtime_package(app, game, NULL, reason, sizeof(reason)) ==
+                 NK_RUNTIME_PACKAGE_OK);
+    assert(app->rebuild_queue.entries[0].state == PLAYER_REBUILD_DONE &&
+           !app->rebuild_queue.active);
+    assert(!player_app_game_is_outdated(app, game));
+    scan_outdated(app, "9.9.9-test");                 /* the scan main.c asks for after it */
+    assert(!player_app_game_is_outdated(app, game));
+    assert(player_app_outdated_count(app) == 1);
+    assert(!player_app_rebuild_card(app, game, &card));
+    assert(nk_title_manifest_aot_package_build_identity(user_root, game->disc_id, ace,
+                                                        &recorded) &&
+           nk_package_build_identity_equal(&recorded, current));
+    fixture_sha_file(authentic_json, hash_after);
+    assert(strcmp(hash_before, hash_after) == 0);
+    app->request_launch = false;
+    assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
+    app->request_launch = false;
+    printf("[PLAYER_STATE_TEST] a game with an old Ace package is an older build, and its "
+           "rebuild clears it PASS\n");
+
+    /* Another package becomes the one PLAY starts (here the settings, which play this game
+       as Authentic, are applied): the ages are read again. */
+    app->outdated.scan_requested = false;
+    player_app_refresh_title_enhancements(app);
+    assert(game->enhancement_package_id[0] == '\0');
+    assert(app->outdated.scan_requested);
+    app->outdated.scan_requested = false;
+    player_app_refresh_title_enhancements(app);       /* the same selection: no new scan */
+    assert(!app->outdated.scan_requested);
+    printf("[PLAYER_STATE_TEST] a change of the package a game plays asks for a new age scan "
+           "PASS\n");
+
+    *game = saved_game;
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID",
+                  had_enhancement_env ? saved_enhancement_env : NULL);
+    free(saved_enhancement_env);
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    app->outdated.played_anyway_count = 0;
+    app->outdated.reminder_visible = false;
+    app->outdated.banner_dismissed = true;
+    app->active_view = VIEW_LIBRARY;
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_outdated_count(app) == 1 && !player_app_game_is_outdated(app, game));
+}
+
+/* #4311: the library header said "Rebuilding 2 of 4" while the cards said "Queued 2 of 3"
+ * and "Queued 3 of 3". Four games are outdated; one is rebuilt on its own from its page,
+ * and Rebuild all is chosen before that rebuild has ended and been checked, so it is still
+ * outdated and enters the queue. The queue then finds it needs no build. Such a game leaves
+ * the run, and the header and the cards count the same games: the ones this run builds,
+ * the finished ones first. On entry the games are as test_build_queue wants them, and the
+ * same on return. */
+static void test_rebuild_all_counts_what_it_builds(PlayerApp *app, const char *user_root,
+                                                   const char *source_media_json,
+                                                   const NkPackageBuildIdentity *current,
+                                                   const NkPackageBuildIdentity *older) {
+    char sep = nk_platform_path_separator();
+    char isos[3][NATIVE_TEST_PATH_MAX + 128];
+    char reason[2048];
+    char text[256];
+    bool offers = true;
+    PlayerRebuildCard card;
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    GameRecord saved_games[4];
+    memcpy(saved_games, app->games, sizeof(saved_games));
+
+    /* All four were built by an older Nakagawa, each with its disc in place. */
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, app->games[0].disc_id, app->games[0].title_id, SR_CPUSTATE_ABI_VERSION,
+        "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, source_media_json);
+    for (int i = 1; i < 4; i++) {
+        GameRecord *game = &app->games[i];
+        int length = snprintf(isos[i - 1], sizeof(isos[0]), "%s%ccount-%s.iso", user_root, sep,
+                              game->disc_id);
+        assert(length > 0 && (size_t)length < sizeof(game->iso_path));
+        write_player_package_preflight_iso(isos[i - 1], game->disc_id, game->title_name, false);
+        memcpy(game->iso_path, isos[i - 1], (size_t)length + 1u);
+        game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(isos[i - 1]);
+        game->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+        game->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+        write_experimental_profile_fixture(user_root, game->disc_id, game->title_id,
+                                           game->selected_executable, FIXTURE_SHA256);
+        write_runtime_package_fixture_with_source_media(
+            user_root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, "fixture.exe",
+            FIXTURE_SHA256, NULL, source_media_json);
+    }
+    g_fixture_build_identity = NULL;
+    memset(queue, 0, sizeof(*queue));
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_outdated_count(app) == 4);
+    for (int i = 0; i < 4; i++) {
+        assert(player_app_rebuild_card(app, &app->games[i], &card) &&
+               strcmp(card.word, "Older build") == 0 && card.can_rebuild);
+    }
+
+    /* ULUS99998 is rebuilt on its own, from its page. While that build runs, the header
+       still offers Rebuild all for four games, and Rebuild all takes all four. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    assert(player_app_rebuild_package(app, 0));
+    assert(app->build_session.is_building && !queue->active);
+    app->outdated.banner_dismissed = false;
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "4 games were built by an older Nakagawa.") == 0 && offers);
+    assert(player_app_rebuild_all(app));
+    assert(queue->active && queue->count == 4);
+    player_app_rebuild_queue_step(app);                     /* one build at a time */
+    assert(!player_app_rebuild_queue_owns_build(app));
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* Its check passes and the library is read again, as main.c does after a build. */
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    scan_outdated(app, "9.9.9-test");
+    assert(!player_app_game_is_outdated(app, &app->games[0]));
+    assert(player_app_outdated_count(app) == 3);
+
+    /* The queue goes on with the three that need a rebuild: the first of three. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    app->active_view = VIEW_LIBRARY;
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    assert(queue->count == 3);
+    for (int i = 0; i < queue->count; i++) {
+        assert(strcmp(queue->entries[i].disc_id, "ULUS99998") != 0);
+    }
+    assert(!player_app_rebuild_card(app, &app->games[0], &card));    /* nothing to say */
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "Rebuilding 1 of 3") == 0 && !offers);
+    assert(player_app_rebuild_card(app, &app->games[3], &card) && card.rebuilding &&
+           card.queue_place == 1 && card.queue_total == 3);
+    assert(player_app_rebuild_card(app, &app->games[2], &card) &&
+           strcmp(card.word, "Queued") == 0 && card.queue_place == 2 && card.queue_total == 3);
+    assert(player_app_rebuild_card(app, &app->games[1], &card) &&
+           strcmp(card.word, "Queued") == 0 && card.queue_place == 3 && card.queue_total == 3);
+    printf("[PLAYER_STATE_TEST] Rebuild all does not count a game that was rebuilt on its own "
+           "PASS\n");
+
+    /* The first one ends: the second of three builds, and the third still waits third. */
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete);
+    player_app_rebuild_queue_build_checked(app, true);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE && queue->active);
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building &&
+           strcmp(app->build_session.disc_id, "ULUS99996") == 0);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "Rebuilding 2 of 3") == 0);
+    assert(player_app_rebuild_card(app, &app->games[2], &card) && card.rebuilding &&
+           card.queue_place == 2 && card.queue_total == 3);
+    assert(player_app_rebuild_card(app, &app->games[1], &card) &&
+           strcmp(card.word, "Queued") == 0 && card.queue_place == 3 && card.queue_total == 3);
+    {
+        /* The queue screen's own count is of the games that still wait or build. */
+        int waiting = 0;
+        assert(player_app_build_queue_place(app, "ULUS99997", &waiting) == 2 && waiting == 2);
+    }
+    poll_player_package_build_to_terminal(app);
+    player_app_rebuild_queue_build_checked(app, true);
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building &&
+           strcmp(app->build_session.disc_id, "ULUS99997") == 0);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "Rebuilding 3 of 3") == 0);
+    poll_player_package_build_to_terminal(app);
+    player_app_rebuild_queue_build_checked(app, true);
+    assert(!queue->active && queue->count == 3);
+    printf("[PLAYER_STATE_TEST] the library header and the cards count the same games of a "
+           "queue run PASS\n");
+
+    /* The games as they were: ULUS99997 an older build with its disc gone, ULUS99996 built
+       by this Nakagawa, ULUS99995 with no recorded identity. */
+    memcpy(app->games, saved_games, sizeof(saved_games));
+    for (int i = 1; i < 4; i++) {
+        assert(nk_remove_utf8(isos[i - 1]) == 0);
+        g_fixture_build_identity = i == 1 ? older : i == 2 ? current : NULL;
+        write_runtime_package_fixture_with_source_media(
+            user_root, app->games[i].disc_id, app->games[i].title_id, SR_CPUSTATE_ABI_VERSION,
+            "fixture.exe", FIXTURE_SHA256, NULL, source_media_json);
+    }
+    g_fixture_build_identity = NULL;
+    memset(queue, 0, sizeof(*queue));
+    {
+        char queue_path[MAX_PATH_LEN];
+        assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+        assert(!nk_platform_file_exists(queue_path));
+    }
+    app->outdated.banner_dismissed = true;
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_outdated_count(app) == 1 &&
+           player_app_game_is_outdated(app, &app->games[1]));
 }
 
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
@@ -6085,9 +6419,9 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
                                                sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
     NkPackageBuildIdentity recorded;
-    assert(nk_title_manifest_aot_package_build_identity(user_root, "ULUS99998", &recorded));
+    assert(nk_title_manifest_aot_package_build_identity(user_root, "ULUS99998", NULL, &recorded));
     assert(!nk_package_build_identity_equal(&recorded, &current));
-    assert(!nk_title_manifest_aot_package_build_identity(user_root, "ULUS99995", &recorded));
+    assert(!nk_title_manifest_aot_package_build_identity(user_root, "ULUS99995", "", &recorded));
     assert(!player_app_game_is_outdated(app, &app->games[0]));   /* no scan yet */
     scan_outdated(app, "9.9.9-test");
     assert(app->outdated.identity_known);
@@ -6275,6 +6609,9 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     printf("[PLAYER_STATE_TEST] a newer rebuild queue file is not resumed PASS\n");
 
     memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    test_outdated_judges_the_selected_package(app, user_root, source_media_json, &current,
+                                              &older);
+    test_rebuild_all_counts_what_it_builds(app, user_root, source_media_json, &current, &older);
     test_build_queue(app, user_root);
     test_build_queue_tool_download(app, user_root);
 

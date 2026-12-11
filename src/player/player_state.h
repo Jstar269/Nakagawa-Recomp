@@ -2999,7 +2999,11 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index);
    a worker: begin (UI thread) copies what it needs, run touches only the work,
    finish (UI thread) applies it. begin returns false when there is nothing to
    scan; finish shows the once-per-update prompt when outdated games are found
-   and settings.rebuild_prompt_version is not player_version. */
+   and settings.rebuild_prompt_version is not player_version.
+   A game is judged by the package PLAY would start: the one its settings select
+   (GameRecord.enhancement_package_id: its authentic package, or an Ace build),
+   which is also the one a rebuild builds. Its other packages are not judged
+   (#4325). A change of that selection asks for a new scan. */
 typedef struct {
     char source_root[NK_MAX_PATH];
     char user_data_root[NK_MAX_PATH];
@@ -3008,6 +3012,8 @@ typedef struct {
     int count;
     char disc_ids[MAX_LIBRARY_GAMES][MAX_DISC_ID_LEN];
     char iso_paths[MAX_LIBRARY_GAMES][NK_MAX_PATH];
+    /* The package each game selects ("" is its authentic one). */
+    char variants[MAX_LIBRARY_GAMES][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* Results, written by player_outdated_scan_run. */
     bool outdated[MAX_LIBRARY_GAMES];
     bool disc_missing[MAX_LIBRARY_GAMES];
@@ -3023,6 +3029,12 @@ bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_si
    itself ("/", "C:\") for a tree at a filesystem or drive root. */
 bool player_source_root_from_cli(const char *cli, char *out, size_t out_size);
 
+/* The same check run now, on this thread, for one game of the library: an older Nakagawa
+   built the package the game selects at this moment. --prepare asks it for each package
+   it is about to keep, so a new release builds each again on its own age. Nothing is shown
+   or saved, but this player's own identity, once hashed, is kept for the next call. */
+bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game);
+
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game);
 int player_app_outdated_count(const PlayerApp *app);
 
@@ -3033,8 +3045,10 @@ bool player_app_rebuild_prompt_visible(const PlayerApp *app);
 size_t player_app_rebuild_prompt_text(const PlayerApp *app, char *out, size_t out_size);
 void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all);
 /* The library banner: after Later, while outdated games remain and it was not
-   hidden this session, or while the queue runs ("Rebuilding 2 of 5"). Its
-   text, and whether it offers Rebuild all (not while the queue runs). */
+   hidden this session, or while the queue runs ("Rebuilding 2 of 5": the
+   second game of the five this run builds; a game the queue dropped because
+   it needed no build is in neither number). Its text, and whether it offers
+   Rebuild all (not while the queue runs). */
 bool player_app_rebuild_banner_visible(const PlayerApp *app);
 size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t out_size,
                                       bool *offers_rebuild_all);
@@ -3123,7 +3137,10 @@ typedef struct {
     bool can_rebuild;
     float fraction;
     /* Its build queue entry, when it has one: a first build (not a rebuild),
-       and its place while it waits (player_app_build_queue_place). */
+       and, while it waits or builds, its place in this run of the queue and
+       the run's size. They are the library header's numbers ("Rebuilding 2 of
+       3" is the game whose queue_place is 2), so games the run has finished
+       are counted, unlike player_app_build_queue_place (#4311). */
     PlayerQueueKind kind;
     int queue_place;
     int queue_total;
