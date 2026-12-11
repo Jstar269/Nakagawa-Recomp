@@ -244,6 +244,13 @@ class SelftestObjectRulesReaderTests(unittest.TestCase):
         self.assertEqual(makefile_text.with_selftest_link_inputs(command, rules), command)
         self.assertEqual(makefile_text.selftest_object_rules(command), [])
 
+    def test_a_suffixed_response_file_does_not_supply_the_original_inputs(self) -> None:
+        rules = makefile_text.selftest_object_rules(makefile_text.read_makefile(ROOT))
+        for rule in rules:
+            with self.subTest(response_file=rule.response_file):
+                command = f"\t$(CC) -o $(BUILD_DIR)/x.exe {rule.response_file}.bak $(LIBS)"
+                self.assertEqual(makefile_text.with_selftest_link_inputs(command, rules), command)
+
     def test_a_changed_rule_shape_stops_the_reader(self) -> None:
         """A define that no longer writes the inputs' objects to link.rsp must not be read as one that does."""
         makefile = makefile_text.read_makefile(ROOT)

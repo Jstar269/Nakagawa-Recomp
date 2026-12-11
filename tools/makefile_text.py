@@ -137,5 +137,6 @@ def with_selftest_link_inputs(command: str, rules: list[SelftestObjectRules]) ->
     The appended text is the set's inputs argument, unexpanded, so a reader resolves it through
     the Makefile's variables as it does any other word of the command.
     """
-    words = [rule.inputs for rule in rules if rule.response_file in command]
+    operands = command.split()
+    words = [rule.inputs for rule in rules if rule.response_file in operands]
     return " ".join([command, *words]) if words else command

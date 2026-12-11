@@ -555,7 +555,7 @@ def _logical_lines(makefile: str) -> list[tuple[int, str]]:
 
 #: A link that names a response file (`@$(BUILD_DIR)/x.rsp`) and the `$(file >...)` statement
 #: that writes it.
-_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)\b")
+_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)")
 _RESPONSE_FILE_WRITE = re.compile(r"^\$\(file >\$\(BUILD_DIR\)/([\w.-]+\.rsp),(.*)\)\s*$")
 
 
@@ -583,8 +583,10 @@ def _with_response_file_inputs(logical: list[tuple[int, str]]) -> list[tuple[int
     variables = _make_variables(joined) if selftest_rules else {}
     result: list[tuple[int, str]] = []
     for number, text in logical:
-        words = [written[name] for name in _RESPONSE_FILE_REF.findall(text) if name in written]
-        words += [_expanded(rule.inputs, variables) for rule in selftest_rules if rule.response_file in text]
+        operands = text.split()
+        references = (_RESPONSE_FILE_REF.fullmatch(operand) for operand in operands)
+        words = [written[match[1]] for match in references if match is not None and match[1] in written]
+        words += [_expanded(rule.inputs, variables) for rule in selftest_rules if rule.response_file in operands]
         result.append((number, " ".join([text, *words])))
     return result
 
@@ -1045,6 +1047,22 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.makefile = read_makefile(ROOT)
+
+    def test_response_file_inputs_require_the_complete_operand(self) -> None:
+        response = "@$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp"
+        logical = _logical_lines(self.makefile)
+        [(number, link)] = [
+            (number, text) for number, text in logical
+            if _is_link_statement(text) and "$(HLE_TITLE_SELFTEST_EXE)" in text
+        ]
+        self.assertIn(response, link.split())
+        edited = link.replace(response, response + ".bak")
+        statements = [(n, edited if n == number else text) for n, text in logical]
+        self.assertEqual(dict(_with_response_file_inputs(statements))[number], edited)
+
+        writer = "$(file >$(BUILD_DIR)/objects.rsp,src/rt/audio_resample.o)"
+        other_link = "$(CC) -o output @$(BUILD_DIR)/objects.rsp.bak"
+        self.assertEqual(_with_response_file_inputs([(1, writer), (2, other_link)])[1], (2, other_link))
 
     def test_runtime_sources_keep_both_h264_backends(self) -> None:
         sources = _rt_runtime_sources(self.makefile)
