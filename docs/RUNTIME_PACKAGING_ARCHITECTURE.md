@@ -518,6 +518,10 @@ would use (the folder above `tools/nk_cli.py`: a checkout, or a release's
 the Python digest; `tests/native/test_player_state.c` and
 `tests/native/test_player_ui.py` pin the two together). It reads a package's
 values from `package.json` alone (`nk_title_manifest_aot_package_build_identity`).
+A game can have several packages (the authentic one, and one for each Ace
+variant it was built as). Each is built on its own and records its own values,
+and the player judges the one the game's settings select, which is the one
+PLAY starts and a rebuild builds.
 A package whose values differ is *outdated*: rebuilding it compiles this
 version's runtime, and regenerates its C when the translator changed. These
 are exactly the components the build tools compare before they reuse a
@@ -552,7 +556,12 @@ What the player does (it suggests a rebuild and never forces one):
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD PACKAGE. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
-  its state, its place in the queue and its compile progress. A game can be
+  its state, its place in the queue and its compile progress. The line and
+  the cards count the same games: the ones this run of the queue builds, with
+  the finished ones first, so the game behind "Rebuilding 2 of 5" is followed
+  by "Queued 3 of 5". A queued game that turns out to need no build (it was
+  rebuilt on its own in the meantime) leaves the run and is not counted. A
+  game can be
   played until its own rebuild starts; while it runs, that game cannot launch
   and its card says why. A game whose disc image is missing is skipped and its
   card asks for the disc again; a failed or cancelled build is noted on its
