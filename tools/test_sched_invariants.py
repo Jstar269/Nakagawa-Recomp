@@ -47,7 +47,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHED = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
@@ -332,6 +332,18 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
         # Recipe lines only: a comment mentioning the macro compiles nothing.
         defines = [line for line in makefile.splitlines()
                    if line.startswith("\t") and "-DSR_CORO_LIFECYCLE_TEST" in line]
+        # A per-object selftest (#4169) compiles each source and links with the flags variable its
+        # rule set names, so a macro in that variable's value is that one build recipe's. Any other
+        # recipe line that uses the variable compiles the instrumentation as well.
+        joined = makefile.replace("\\\n", " ")
+        for rules in selftest_object_rules(makefile):
+            value = re.search(rf"(?m)^{re.escape(rules.flags)}\s*[:?]?=(.*)$", joined)
+            if value is None or "-DSR_CORO_LIFECYCLE_TEST" not in value.group(1):
+                continue
+            defines.append(f"{rules.flags} (the selftest objects in {rules.folder})")
+            defines += [line for line in joined.splitlines()
+                        if line.startswith("\t") and f"$({rules.flags})" in line
+                        and rules.response_file not in line]
         self.assertEqual(len(defines), 1,
                          "exactly one build recipe may compile the instrumentation, got "
                          + repr(defines))

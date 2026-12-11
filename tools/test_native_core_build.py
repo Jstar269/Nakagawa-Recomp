@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,6 +102,57 @@ def _link_outputs(commands: list[str]) -> set[str]:
             target = tokens[tokens.index("-o") + 1]
             outputs.add(os.path.basename(target).replace(".exe", ""))
     return outputs
+
+
+def _links_of(commands: list[str], binary: str) -> list[str]:
+    """The gcc commands whose ``-o`` operand is ``binary``'s executable.
+
+    A per-object selftest compiles its objects beneath a folder named after its binary (#4169),
+    so a command that merely mentions the name is not its link.
+    """
+    output = re.compile(r"(?:^|\s)-o\s+(\S+)")
+    return [c for c in commands if c.startswith("gcc") and any(
+        os.path.basename(target).replace(".exe", "") == binary for target in output.findall(c))]
+
+
+def _linked_words(commands: list[str], link: str) -> list[str]:
+    """The words of ``link``, with the objects of a per-object selftest response file it reads.
+
+    A dry run writes no ``link.rsp``, so make itself is asked for the objects the compile record
+    would write there (``nk_selftest_objs`` of the rule set's folder and inputs, as
+    tools/makefile_text.py reads them), under the assignments of the sub-make that ran the link.
+    """
+    words = link.split()
+    responses = [word[1:] for word in words if word.startswith("@") and word.endswith("/link.rsp")]
+    if not responses:
+        return words
+    make = _make_program()
+    assert make is not None
+    submakes = [c for c in commands if " --no-print-directory " in c and c.split()[0].lower().endswith(
+        ("make", "make.exe")) and "-selftest-build" in c]
+    assignments = [token for c in submakes[-1:] for token in shlex.split(c)
+                   if re.match(r"^[A-Z_][A-Z0-9_]*=", token)]
+    rules = selftest_object_rules(read_makefile(ROOT))
+    probe = "nkprobe:" + "".join(
+        f"\n\t@echo NKPROBE {rule.folder}/link.rsp $(call nk_selftest_objs,{rule.folder},{rule.inputs})"
+        for rule in rules)
+    result = subprocess.run(
+        [make, "--no-print-directory", "-n", "CC=gcc", f"BUILD_ROOT={_SCRATCH}", *assignments,
+         "--eval", probe, "nkprobe"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"the response-file probe failed:\n{result.stderr}")
+    listed = {}
+    for line in result.stdout.splitlines():
+        probed = _fold_root(line.strip()).split()
+        if probed[:2] == ["echo", "NKPROBE"] and len(probed) > 2:
+            listed[probed[2]] = probed[3:]
+    for response in responses:
+        if response not in listed:
+            raise AssertionError(f"{response} is no selftest rule set's response file: {sorted(listed)}")
+        words += listed[response]
+    return words
 
 
 class NativeCoreTestsContractTests(unittest.TestCase):
@@ -273,14 +325,18 @@ class DialogRenderSelftestWiringTests(unittest.TestCase):
 
     def test_the_link_follows_the_object_compile(self) -> None:
         commands = _dry_run("hle-dialog-render-selftest")
-        compiles = [c for c in commands if c.startswith("gcc") and " -c src/rt/gui.c " in c]
-        self.assertEqual(len(compiles), 1, "\n".join(compiles))
-        object_path = compiles[0].split(" -o ", 1)[1].split()[0]
-        links = [c for c in commands if c.startswith("gcc") and " -o " in c
-                 and f" {object_path} " in c and "hle_dialog_render_selftest" in c]
-        self.assertEqual(len(links), 1, f"no link command names {object_path}")
+        compiles = [(index, c) for index, c in enumerate(commands)
+                    if c.startswith("gcc") and " -c src/rt/gui.c " in c]
+        # The link's sub-make has the object as a prerequisite of its own (#4169). A dry run makes
+        # nothing, so the sub-make lists the outer compile again, word for word; a real build finds
+        # the object made. Any other compile of gui.c is a second object or flag set.
+        self.assertEqual(len({c for _index, c in compiles}), 1, "\n".join(c for _index, c in compiles))
+        object_path = compiles[0][1].split(" -o ", 1)[1].split()[0]
+        links = _links_of(commands, "hle_dialog_render_selftest")
+        self.assertEqual(len(links), 1, "\n".join(commands))
+        self.assertIn(object_path, _linked_words(commands, links[0]), f"no link command names {object_path}")
         self.assertLess(
-            commands.index(compiles[0]), commands.index(links[0]),
+            max(index for index, _c in compiles), commands.index(links[0]),
             "the dialog link ran before gui_dialog_render_selftest.o was compiled (#3753)",
         )
 
@@ -289,8 +345,7 @@ class DialogRenderSelftestWiringTests(unittest.TestCase):
         headers = [c for c in commands
                    if "sr_title_config.h" in c and "--output" in c and "title_config" in c]
         self.assertEqual(len(headers), 1, "\n".join(commands))
-        links = [c for c in commands if c.startswith("gcc") and " -o " in c
-                 and "hle_dialog_render_selftest" in c]
+        links = _links_of(commands, "hle_dialog_render_selftest")
         self.assertEqual(len(links), 1, "\n".join(commands))
         self.assertLess(
             commands.index(headers[0]), commands.index(links[0]),
