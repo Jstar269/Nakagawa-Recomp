@@ -21,8 +21,8 @@
 #define GLYPH       8          /* SDL_RenderDebugText character cell, pixels */
 #define UNIT_W      44         /* one key column in the grid */
 #define GRID_X      20
-#define GRID_Y      56
-#define ROW_H       28         /* key height plus gap */
+#define GRID_Y      OSK_PAINT_GRID_Y
+#define ROW_H       OSK_PAINT_ROW_H
 #define KEY_H       24
 #define KEY_GAP     2
 

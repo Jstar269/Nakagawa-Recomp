@@ -596,6 +596,14 @@ class TestSourceFileTestSelection(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("tools.test_dispatch_fatal_policy", contrib_check.python_test_modules([path]))
         self.assertNotIn("tools.test_dispatch_fatal_policy", contrib_check.python_test_modules(["src/player/zz_new.c"]))
+        # The #3320 setjmp scan of src/rt/*.[ch]: one class of a module that compiles the native driver.
+        setjmp_class = "tools.test_native_driver_hardening.TestRuntimeSetjmp"
+        for path in ("src/rt/zz_new_unit.c", "src/rt/zz_new.h"):
+            with self.subTest(path=path):
+                self.assertIn(setjmp_class, contrib_check.python_test_modules([path]))
+        for path in ("src/rt/sub/zz_new.c", "src/player/zz_new.c"):
+            with self.subTest(path=path):
+                self.assertNotIn(setjmp_class, contrib_check.python_test_modules([path]))
         # A class whose whole module is selected runs with it, not again on its own.
         both = contrib_check.python_test_modules(["src/rt/zz_new_unit.c", "tools/test_prereq_fetcher.py"])
         self.assertIn("tools.test_prereq_fetcher", both)

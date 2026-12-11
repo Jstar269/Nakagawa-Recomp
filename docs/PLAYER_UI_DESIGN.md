@@ -34,10 +34,11 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa never
-  uploads anything, and downloads only the build tools you approve.") appears on the setup wizard's Welcome step
-  and on About, and nowhere else: not in prompt-bar corners, not on the Add card, not in page footers. A screen
-  that asks for consent (the build-tool download) says exactly what it fetches, from where, and how big it is.
+- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa only
+  goes online when you say yes, and it tells you first what it will send or download.")
+  appears on the setup wizard's Welcome step and on About, and nowhere else: not in prompt-bar corners, not on the
+  Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
+  fetches, from where, and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
   waves, the palette and the seasonal arc are the project's own.
 - **No key-file UI anywhere.** The player decrypts the user's own disc with built-in tables (#1494) and reads no key
@@ -640,7 +641,9 @@ saves stayed. Each of these writes holds the stick lock and stops at once with
 
 ### Add to Steam (built)
 
-ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). It finds Steam and its accounts on
+ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). The title page shows it only on
+Windows and Linux, the hosts that find Steam by themselves (`nk_steam_host_supported`); on Android and macOS it is
+not offered (#4002). It finds Steam and its accounts on
 this PC when it opens and writes nothing until ADD TO STEAM is chosen. The eyebrow is ADD TO STEAM with an
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Adds a shortcut to your
 Steam library that starts this game directly, for Steam Input and Big Picture. Nakagawa changes only Steam's list

@@ -5,6 +5,7 @@
 
 from pathlib import Path
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -204,8 +205,27 @@ jmp_buf g_hle_jmp;
 static int g_unregistered_nid_stop = 0;
 static unsigned g_nested_release_all_calls = 0;
 unsigned sr_nested_frame_release_all(void) {{ g_nested_release_all_calls++; return 0; }}
+/* #3320: on x86-64 MinGW the stop's jump buffer must carry no SEH frame, so longjmp restores
+ * the registers and never runs the Windows unwinder. image_unregistered_nid checks that before
+ * it jumps, on every run wherever the stack sits; a frame-bearing buffer is named, and the body
+ * returns without jumping, so the run does not end with the stop's status. */
+static int g_check_jump_frame = 0;
+static int jump_frame_ok(void) {{
+#if defined(__MINGW32__) && defined(__x86_64__)
+    _JUMP_BUFFER saved;
+    _Static_assert(sizeof(saved) <= sizeof(g_hle_jmp), "_JUMP_BUFFER fits jmp_buf");
+    memcpy(&saved, g_hle_jmp, sizeof(saved));
+    if (saved.Frame != 0) {{
+        fprintf(stderr, "SETJMP_FRAME_BEARING: g_hle_jmp records frame 0x%llx\\n",
+                (unsigned long long)saved.Frame);
+        return 0;
+    }}
+#endif
+    return 1;
+}}
 static void dummy_recomp_fn(CpuState *s) {{
     if (g_unregistered_nid_stop) {{
+        if (g_check_jump_frame && !jump_frame_ok()) return;
         sr_hit_hle = 1;
         longjmp(g_hle_jmp, 1);
     }}
@@ -391,6 +411,34 @@ static void make_base_elf(uint8_t *elf, size_t size) {{
     memcpy(elf, "\\x7f" "ELF", 4);
     wr32(elf, 24, 0x08000010u); /* entry */
 }}
+
+#ifdef _WIN32
+/* #3320: an HLE stop longjmps to g_hle_jmp, armed in driver_main. Run driver_main on a fiber
+ * whose first frame is within 512 bytes of the top of its stack, and keep the 64 KiB above that
+ * stack unreadable: an unwind that reads above driver_main's frame faults on every run, not
+ * only on the runs where Windows happened to start the main stack close to its top. */
+static char **g_stack_top_argv;
+static int g_stack_top_argc;
+static int g_stack_top_result = -1;
+static int g_stack_top_placed = 0;
+static void *g_stack_top_return_fiber;
+static __attribute__((noinline)) int reserve_above_stack(const volatile char *frame) {{
+    char *base = (char *)((NT_TIB *)NtCurrentTeb())->StackBase;
+    MEMORY_BASIC_INFORMATION above;
+    if (base - (const char *)frame > 0x200) return 0;   /* not near the top: not placed */
+    if (VirtualQuery(base, &above, sizeof(above)) != sizeof(above)) return 0;
+    if (above.State == MEM_RESERVE) return 1;
+    if (above.State != MEM_FREE) return 0;
+    return VirtualAlloc(base, 0x10000, MEM_RESERVE, PAGE_NOACCESS) == base;
+}}
+static VOID CALLBACK stack_top_fiber(LPVOID unused) {{
+    volatile char frame = 0;
+    (void)unused;
+    g_stack_top_placed = reserve_above_stack(&frame);
+    if (g_stack_top_placed) g_stack_top_result = driver_main(g_stack_top_argc, g_stack_top_argv);
+    SwitchToFiber(g_stack_top_return_fiber);   /* a fiber routine never returns */
+}}
+#endif
 
 int main(int argc, char **argv) {{
     if (argc < 2) return 90;
@@ -612,6 +660,7 @@ int main(int argc, char **argv) {{
          * with the named unsupported-import status instead of a jump through an unset jmp_buf. */
         if (argc < 3) return 126;
         g_unregistered_nid_stop = 1;
+        g_check_jump_frame = 1;
         char *argv_fake[] = {{
             "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none",
             "--expect-u32=0x08000020:0x12345678"
@@ -623,6 +672,44 @@ int main(int argc, char **argv) {{
             return 127;
         }}
         return result;
+    }}
+
+    if (strcmp(mode, "image_unregistered_nid_stack_top") == 0) {{
+        /* The same stop with driver_main at the top of its thread's stack (#3320). */
+#ifdef _WIN32
+        if (argc < 3) return 130;
+        g_unregistered_nid_stop = 1;
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none",
+            "--expect-u32=0x08000020:0x12345678"
+        }};
+        g_stack_top_argv = argv_fake;
+        g_stack_top_argc = 8;
+        g_stack_top_return_fiber = ConvertThreadToFiber(NULL);
+        if (!g_stack_top_return_fiber) return 131;
+        /* Windows starts each new stack at a random offset below its top. A fiber that starts
+         * too far down runs nothing and is replaced; the stop runs once, on the first fiber
+         * placed at the top. */
+        for (int attempt = 0; attempt < 64 && !g_stack_top_placed; attempt++) {{
+            void *fiber = CreateFiber(0, stack_top_fiber, NULL);
+            if (!fiber) return 131;
+            SwitchToFiber(fiber);
+            DeleteFiber(fiber);
+        }}
+        if (!g_stack_top_placed) {{
+            fprintf(stderr, "STACK_TOP_UNPLACEABLE: the fiber frame is not at the top of its stack, "
+                            "or the region above the stack is mapped\\n");
+            return 132;
+        }}
+        if (g_nested_release_all_calls != 1u) {{
+            fprintf(stderr, "nested frames reclaimed %u times, expected 1\\n",
+                    g_nested_release_all_calls);
+            return 127;
+        }}
+        return g_stack_top_result;
+#else
+        return 133;
+#endif
     }}
 
     if (strcmp(mode, "image_entry_ra") == 0) {{
@@ -952,10 +1039,27 @@ int main(int argc, char **argv) {{
                 [str(exe), "image_unregistered_nid", str(sample_img)],
                 capture_output=True, text=True, timeout=60,
             )
+            self.assertNotIn("SETJMP_FRAME_BEARING", unregistered.stderr)
             self.assertEqual(unregistered.returncode, 7, unregistered.stderr + unregistered.stdout)
             self.assertIn("done (hit_hle=1)", unregistered.stderr)
             self.assertIn("status=PASS", unregistered.stderr)
             self.assertIn("HLE_BOUNDARY_STOP", unregistered.stderr)
+
+            # #3320: the same stop with driver_main at the top of a fiber stack whose next
+            # 64 KiB are unreadable. An unwind that reads above the frame faults here every time.
+            with self.subTest(stop="image_unregistered_nid_stack_top"):
+                if sys.platform != "win32":
+                    self.skipTest("WINDOWS_ONLY: the stack-top placement uses a Win32 fiber")
+                stack_top = subprocess.run(
+                    [str(exe), "image_unregistered_nid_stack_top", str(sample_img)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if stack_top.returncode == 132:
+                    self.skipTest("STACK_TOP_UNPLACEABLE: the fiber frame is not at the top of its stack")
+                self.assertEqual(stack_top.returncode, 7, stack_top.stderr + stack_top.stdout)
+                self.assertIn("done (hit_hle=1)", stack_top.stderr)
+                self.assertIn("status=PASS", stack_top.stderr)
+                self.assertIn("HLE_BOUNDARY_STOP", stack_top.stderr)
 
             for refusal in ("reset", "boot", "sched_run"):
                 with self.subTest(loadexec_refusal=refusal):
@@ -1112,6 +1216,23 @@ int main(int argc, char **argv) {{
                 env=quiet_env,
             )
             self.assertEqual(quiet.returncode, 2, quiet.stderr + quiet.stdout)
+
+
+class TestRuntimeSetjmp(unittest.TestCase):
+    """#3320: the runtime arms its non-local exits with sr_setjmp (recomp.h), never setjmp."""
+
+    def test_runtime_arms_no_bare_setjmp(self):
+        comment = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+        bare = re.compile(r"(?<![\w])setjmp\s*\(")
+        found = []
+        for path in sorted(RT_DIR.glob("*.[ch]")):
+            code = comment.sub("", path.read_text(encoding="utf-8", errors="replace"))
+            for line in code.splitlines():
+                if bare.search(line) and not line.lstrip().startswith("#define sr_setjmp"):
+                    found.append(f"{path.name}: {line.strip()}")
+        self.assertEqual(found, [], "use sr_setjmp (recomp.h) for a runtime setjmp")
+        header = (RT_DIR / "recomp.h").read_text(encoding="utf-8")
+        self.assertIn("#define sr_setjmp(buffer) _setjmp((buffer), NULL)", header)
 
 
 if __name__ == "__main__":

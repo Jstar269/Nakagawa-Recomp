@@ -2,7 +2,7 @@
 
 > **Status: CURRENT — maintained architectural contract.** Issue reference: #327. Build cache coordination coordinates with #316, and high-refresh presentation coordinates with #328.
 
-Sections 1–7 define the authentic baseline, category boundaries, fail-closed package validation (`tools/enhancement_package.py`), and AOT cache epoch separation (`tools/nk_core/package_cache.py`, `tools/codegen.py`). Declarative frame-rate rescale packages (60 Hz logic rescaling for 30 Hz titles) are implemented on the AOT codegen and package-builder path; host runtime asset replacement and overlay loaders are not built. Section 10 covers the project-authored library-wide mode, and section 11 the class of its items that change what the guest can observe (#2055).
+Sections 1–7 define the authentic baseline, category boundaries, fail-closed package validation (`tools/enhancement_package.py`), and AOT cache epoch separation (`tools/nk_core/package_cache.py`, `tools/codegen.py`). Declarative frame-rate rescale packages (60 Hz logic rescaling for 30 Hz titles) are implemented on the AOT codegen and package-builder path; an enhancement package of the `asset_replacement` category (section 2.1) passes the validator but nothing loads it, and overlay loaders are not built. A user's texture pack is a separate, implemented path: the Texture Replacement of section 10.12. Section 10 covers the project-authored library-wide mode, and section 11 the class of its items that change what the guest can observe (#2055).
 
 ## 1. Core Principle: Authentic Mode is the Untouched Baseline
 
@@ -642,8 +642,10 @@ The flag changes one thing: the title page's ENHANCEMENTS card tags the title's 
 EXPERIMENTAL for an experimental package and OPTIONAL for a released one. The switch keeps its tier (Ace), its
 default (off, section 9.1, item 2) and what it runs. The flag is part of the declaration, so it is in the
 declaration digest and the AOT cache key like every other field (section 9.8): the next build of the enhanced
-package misses the cache once. An enhanced package already built keeps launching, because the player checks only the
-enhancement package id a build records, not its declaration.
+package misses the cache once. An enhanced package already built must be rebuilt too: a build records its
+declaration's fingerprint, and the player refuses to launch an enhanced package whose recorded fingerprint differs
+from the current declaration's (`The selected Ace declaration changed. Rebuild the enhanced package from the
+library.`, `nk_launch_validate_runtime_package_for_launch` in `src/core/nk_launch.c`).
 
 Only the maintainer releases a package the project ships in `assets/enhancements/` (section 5.1), by a decision
 recorded in an entry for that package under this section, with what was measured and the limits known when it was
@@ -1676,9 +1678,10 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     when dumping) and `version`; the first line of each counts, and a value that is not a bool or a number leaves
     the option at its default, as PPSSPP's reader does, with a note. `[hashranges]` (`addr,w,h = newW,newH`; a
     range larger than its texture or empty is not read) and `[reducehashranges]` (`w,h = fraction`; 0 or a value
-    that is not a finite number is not read) are read as PPSSPP reads them, a later line for the same texture
-    replacing an earlier one. The lines are sorted once at open and looked up by binary search, so any number the
-    4 MiB `textures.ini` holds is read.
+    that is not a finite number is not read) are read as PPSSPP read them at the revision `texrepl.c` was translated
+    from (PPSSPP 2.0's later range rules are not followed: *PPSSPP 2.0's `[hashranges]` rules*, below), a later
+    line for the same texture replacing an earlier one. The lines are sorted once at open and looked up by binary
+    search, so any number the 4 MiB `textures.ini` holds is read.
   - *`[hashes]` keys* are read as PPSSPP reads them, with the C library's `sscanf("%16llx%8x_%d")` and at least
     its first field matched: up to 16 hex digits of key, up to 8 of data hash, then `_<level>`; a field not
     matched is 0. So every form PPSSPP takes is taken: the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
@@ -1739,6 +1742,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     loads them at the same address, so on the same disc version and with the same memory layout; this project's
     HLE allocator has not been checked against PPSSPP's placement, so a pack made in PPSSPP without
     `ignoreAddress` may miss textures here that PPSSPP finds.
+  - *PPSSPP 2.0's `[hashranges]` rules.* `texrepl.c` follows PPSSPP at the revision it was translated from, not the
+    range rules PPSSPP 2.0 added. With `ignoreAddress`, PPSSPP 2.0 applies a range at address 0 to every texture of
+    that size that has no range of its own; `find_range` looks up the texture's own address only, so such a range is
+    not applied here and the texture is hashed whole. The issue also lists PPSSPP 2.0's new checks on malformed
+    ranges, aliases and `skipLastDXT1Blocks` values
+    ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
   - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
