@@ -3215,8 +3215,9 @@ def _check_wait_test_first(site_path: str, fn_addr: int, site_addr: int, counter
     absolute address (a ``lui`` of its base register before it), and not written again before the
     compare; the next word is a ``beq``/``beql`` of the compare's result against ``$zero`` to a
     target after it (false leaves the loop); a branch between that word and its target goes back
-    to the jal (the loop); and within 32 words of the target a ``sw $zero`` clears that same
-    address. Skipping the wait is then exactly the compare being false before the call."""
+    to the jal (the loop); and on the taken exit, a ``sw $zero`` clears that same address in the
+    delay slot or within 32 words of the target before any control transfer. Skipping the wait
+    is then exactly the compare being false before the call."""
     _site, counter_path, counter_fn, cmp_addr, cmp_words = counter
     cmp_word = int(cmp_words[0]) & 0xFFFFFFFF
 
@@ -3270,13 +3271,30 @@ def _check_wait_test_first(site_path: str, fn_addr: int, site_addr: int, counter
     if not any(_branch_target(word_at(pc), pc) == site_addr for pc in range(cmp_addr + 8, exit_target, 4)):
         fail(site_path, f"vblank_wait_test_first: nothing between the compare and 0x{exit_target:08x} branches "
                         f"back to the wait, so it is not a wait loop (fail-closed refusal)")
-    clear_words = {pc: word_at(pc) for pc in range(exit_target - 4 * _LOOKBACK,
-                                                   exit_target + 4 * WAIT_TEST_FIRST_CLEAR_WORDS, 4)}
-    if not any((w >> 26) == 0x2B and (w >> 16) & 31 == 0 and _global_address(clear_words, pc, w) == address
-               for pc, w in clear_words.items() if pc >= exit_target):
-        fail(site_path, f"vblank_wait_test_first: no sw $zero clears the counter 0x{address:08x} within "
-                        f"{WAIT_TEST_FIRST_CLEAR_WORDS} words of the loop's exit (fail-closed refusal)")
-    return {"counter": address, "bound": 1, "signed": op == 0x0A}
+    # Only use instructions executed on the taken exit, starting at its delay slot.
+    # A nearby store or address setup on the untaken path does not prove a clear.
+    clear_bases: dict[int, int] = {}
+    for pc in (cmp_addr + 8, *range(exit_target, exit_target + 4 * WAIT_TEST_FIRST_CLEAR_WORDS, 4)):
+        w = word_at(pc)
+        if _branch_target(w, pc) is not None or _is_jump(w):
+            break
+        clear_op = w >> 26
+        if clear_op == 0x01 or (clear_op == 0 and w & 0x3F in (0x0C, 0x0D, 0x30, 0x31, 0x32, 0x33, 0x34, 0x36)):
+            break  # REGIMM without a recognized branch, syscall, break or a trap
+        written = _gpr_destination(w)
+        if written < 0:
+            break
+        if clear_op == 0x2B and (w >> 16) & 31 == 0:
+            base = clear_bases.get((w >> 21) & 31)
+            if base is not None and (base + _sx16(w & 0xFFFF)) & 0xFFFFFFFF == address:
+                return {"counter": address, "bound": 1, "signed": op == 0x0A}
+        if written:
+            if clear_op == 0x0F:
+                clear_bases[written] = (w & 0xFFFF) << 16
+            else:
+                clear_bases.pop(written, None)
+    fail(site_path, f"vblank_wait_test_first: no sw $zero clears the counter 0x{address:08x} on the "
+                    f"straight-line exit within {WAIT_TEST_FIRST_CLEAR_WORDS} words of its target (fail-closed refusal)")
 
 
 # --- gate_30hz_alt: the static proof that the alternates stand for the skipped update ----------

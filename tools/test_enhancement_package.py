@@ -10017,6 +10017,18 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 self.assertEqual(rc, 1, output)
                 self.assertIn(message, output)
 
+    def test_exit_branch_cannot_bypass_counter_clear(self) -> None:
+        self._put(self.loader + 44, 0x10000002)  # b +56
+        self._put(self.loader + 48, _TF_LOOP[-2])  # lui in the delay slot
+        self._put(self.loader + 52, _TF_LOOP[-1])  # sw zero on the skipped path
+        self.elf = bytes(self.data)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rc, output, files = self._codegen(Path(tmp_dir), "bypass", self.tf_package(), self.symbols())
+        self.assertEqual(rc, 1, output)
+        self.assertIn("no sw $zero clears the counter", output)
+        self.assertFalse(files)
+
 
 class TestAcePartsSoftShadows(_AcePartsFixture):
     """ace_parts.soft_shadows and its alpha_edge_soften transform (ENHANCEMENT_CONTRACT.md sections
