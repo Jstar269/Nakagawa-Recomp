@@ -57,6 +57,7 @@
 #include "backend/nk_ui_sdlr.h"
 #endif
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1020,6 +1021,158 @@ static AceUiFrame frame_touch_pad(const TouchPadCase *c, NkTouchPadView *view, u
     return f;
 }
 
+/* The words on L, R, Select and Start (#4211), as a text backend it wraps is asked to measure
+ * them: the largest type size, in device px, each was measured at. */
+static const char *const k_touch_label_words[4] = {"L", "R", "SELECT", "START"};
+static const int k_touch_label_zones[4] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,
+                                           NK_TOUCH_ZONE_START};
+typedef struct {
+    const NkUiTextBackend *inner;
+    int px[4];
+} TouchLabelProbe;
+
+static NkUiTextSize touch_label_measure(void *user, int font, int px, const char *s, size_t n) {
+    TouchLabelProbe *p = (TouchLabelProbe *)user;
+    for (int i = 0; i < 4; i++)
+        if (strlen(k_touch_label_words[i]) == n && memcmp(s, k_touch_label_words[i], n) == 0 &&
+            px > p->px[i])
+            p->px[i] = px;
+    return p->inner->measure(p->inner->user, font, px, s, n);
+}
+
+static int touch_label_shape(void *user, int font, int px, const char *s, size_t n,
+                             NkUiGlyph *out, int max) {
+    const TouchLabelProbe *p = (const TouchLabelProbe *)user;
+    return p->inner->shape(p->inner->user, font, px, s, n, out, max);
+}
+
+static bool touch_label_raster(void *user, int font, int px, uint32_t glyph,
+                               NkUiGlyphBitmap *out) {
+    const TouchLabelProbe *p = (const TouchLabelProbe *)user;
+    return p->inner->raster(p->inner->user, font, px, glyph, out);
+}
+
+/* The words' fit, laid out by `text` for case c: each is set at a quarter more than the
+ * overlay's label type (NK_UI_TYPE_LABEL), within 1.2 and 1.3 times it at the case's density,
+ * and lies inside its zone with at least a twentieth of the zone's width and of its height
+ * spare on each side. `report` prints each word's size and room. */
+static void touch_pad_label_fit(const NkUiTextBackend *text, const TouchPadCase *c,
+                                const char *what, int report) {
+    TouchLabelProbe probe;
+    NkUiTextBackend probing = {&probe, touch_label_measure, touch_label_shape, touch_label_raster};
+    NkUiConfig config;
+    NkTouchPadView view;
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    memset(&probe, 0, sizeof(probe));
+    probe.inner = text;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &probing;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "%s: the label probe could not be made", what);
+    if (!ui) return;
+    AceUiFrame f = frame_touch_pad(c, &view, 0u, 128, 128);
+    nk_touch_zones(&view.area, z);
+    float density = 1.0f;
+    const NkUiDrawList *list = build(ui, &f, &density);
+    const float label_px = (float)nk_ui_type(NK_UI_TYPE_LABEL, 0u).size_px * density;
+    for (int i = 0; list && i < 4; i++) {
+        const NkTouchZone *q = &z[k_touch_label_zones[i]];
+        int words[4] = {0, 0, 0, 0};
+        const NkUiId id = ACE_UI_ID_TOUCH_PAD_LABEL + (NkUiId)(4 * k_touch_label_zones[i]) + 2u;
+        CHECK(probe.px[i] >= (int)(1.2f * label_px) && probe.px[i] <= (int)(1.3f * label_px + 0.5f),
+              "%s: %s is set at %d px, expected a quarter more than the label type's %.1f px",
+              what, k_touch_label_words[i], probe.px[i], (double)label_px);
+        CHECK(element_bounds(list, id, words), "%s: %s has no words", what, k_touch_label_words[i]);
+        const float mx = 0.05f * q->w, my = 0.05f * q->h;
+        const float left = (float)words[0] - q->x, right = q->x + q->w - (float)words[2];
+        const float top = (float)words[1] - q->y, bottom = q->y + q->h - (float)words[3];
+        CHECK(left >= mx && right >= mx && top >= my && bottom >= my,
+              "%s: %s's words %d,%d-%d,%d leave %.1f/%.1f/%.1f/%.1f px of its zone %.1f,%.1f "
+              "%.1fx%.1f, expected at least %.1f across and %.1f down", what,
+              k_touch_label_words[i], words[0], words[1], words[2], words[3], (double)left,
+              (double)right, (double)top, (double)bottom, (double)q->x, (double)q->y,
+              (double)q->w, (double)q->h, (double)mx, (double)my);
+        if (report)
+            printf("ace-ui-selftest: %s %s %d px (label type %.1f px), %dx%d in its %.0fx%.0f zone, "
+                   "room %.0f/%.0f/%.0f/%.0f px\n", what, k_touch_label_words[i], probe.px[i],
+                   (double)label_px, words[2] - words[0], words[3] - words[1], (double)q->w,
+                   (double)q->h, (double)left, (double)right, (double)top, (double)bottom);
+    }
+    nk_ui_destroy(ui);
+}
+
+/* The face buttons' symbols and the D-pad's arrows (#4211): each symbol's (for the D-pad, each
+ * arrow's) larger side, over its zone's radius, as drawn at the owner's first look review;
+ * now 1.12 to 1.3 times that, every point of it inside 0.9 of the zone's radius. */
+static const struct {
+    int zone;
+    float reviewed;
+} k_touch_symbols[] = {
+    {NK_TOUCH_ZONE_TRIANGLE, 1.015f},
+    {NK_TOUCH_ZONE_CIRCLE, 0.950f},
+    {NK_TOUCH_ZONE_CROSS, 0.798f},
+    {NK_TOUCH_ZONE_SQUARE, 0.720f},
+    {NK_TOUCH_ZONE_DPAD, 0.400f},
+};
+
+static void touch_pad_symbols(const TouchPadCase *c, const NkTouchZone *z, const NkUiShape *shapes,
+                              size_t n) {
+    for (size_t k = 0; k < sizeof(k_touch_symbols) / sizeof(k_touch_symbols[0]); k++) {
+        const NkTouchZone *q = &z[k_touch_symbols[k].zone];
+        const int per_shape = k_touch_symbols[k].zone == NK_TOUCH_ZONE_DPAD;
+        float box[4] = {1e9f, 1e9f, -1e9f, -1e9f}, side = 0.0f, reach = 0.0f;
+        int found = 0;
+        /* Past the grounds, every shape but the stick's knob (the last) whose middle is in q. */
+        for (size_t i = NK_TOUCH_ZONE_COUNT; i + 1u < n; i++) {
+            const NkUiShape *s = &shapes[i];
+            float pts[16][2];
+            unsigned np = 0;
+            if (s->kind == NK_UI_SHAPE_RECT) {
+                const float r4[4][2] = {{s->v[0], s->v[1]}, {s->v[0] + s->v[2], s->v[1]},
+                                        {s->v[0], s->v[1] + s->v[3]},
+                                        {s->v[0] + s->v[2], s->v[1] + s->v[3]}};
+                memcpy(pts, r4, sizeof(r4));
+                np = 4u;
+            } else if (s->kind == NK_UI_SHAPE_POLY) {
+                for (np = 0; np < s->count && np < 8u; np++) {
+                    pts[np][0] = s->v[2 * np];
+                    pts[np][1] = s->v[2 * np + 1];
+                }
+            }
+            if (np == 0u) continue;
+            float mid[2] = {0.0f, 0.0f}, own[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+            for (unsigned p = 0; p < np; p++) {
+                mid[0] += pts[p][0] / (float)np;
+                mid[1] += pts[p][1] / (float)np;
+            }
+            if (hypotf(mid[0] - q->cx, mid[1] - q->cy) > q->r) continue;
+            found = 1;
+            for (unsigned p = 0; p < np; p++) {
+                const float d = hypotf(pts[p][0] - q->cx, pts[p][1] - q->cy);
+                if (d > reach) reach = d;
+                own[0] = fminf(own[0], pts[p][0]);
+                own[1] = fminf(own[1], pts[p][1]);
+                own[2] = fmaxf(own[2], pts[p][0]);
+                own[3] = fmaxf(own[3], pts[p][1]);
+            }
+            if (per_shape) side = fmaxf(side, fmaxf(own[2] - own[0], own[3] - own[1]));
+            box[0] = fminf(box[0], own[0]);
+            box[1] = fminf(box[1], own[1]);
+            box[2] = fmaxf(box[2], own[2]);
+            box[3] = fmaxf(box[3], own[3]);
+        }
+        if (!per_shape) side = fmaxf(box[2] - box[0], box[3] - box[1]);
+        const float size = side / q->r, grow = size / k_touch_symbols[k].reviewed;
+        CHECK(found && grow >= 1.12f && grow <= 1.3f,
+              "%s: zone %d's symbol is %.3f of its radius, %.3f times its reviewed %.3f, expected "
+              "1.12 to 1.3 times", c->name, k_touch_symbols[k].zone, (double)size, (double)grow,
+              (double)k_touch_symbols[k].reviewed);
+        CHECK(reach <= 0.9f * q->r, "%s: zone %d's symbol reaches %.3f of its radius", c->name,
+              k_touch_symbols[k].zone, (double)(reach / q->r));
+    }
+}
+
 /* Layout: a frame with only the pad is wanted; every zone's ground is exactly the zone fingers
  * press (nk_touch_zones, the mapping's table); the shapes stop at the room they are given; and
  * laid out, the pad's art draws over exactly the zones' extent in the image's pixels (the view
@@ -1078,6 +1231,8 @@ static void cell_touch_pad(void) {
               art[3] >= (int)(ext[3] + 0.5f) - 1 && art[3] <= (int)(ext[3] + 0.5f) + 1,
               "%s: the pad's art covers %d,%d-%d,%d, its zones %.1f,%.1f-%.1f,%.1f", c->name, art[0],
               art[1], art[2], art[3], (double)ext[0], (double)ext[1], (double)ext[2], (double)ext[3]);
+        touch_pad_symbols(c, z, shapes, n);
+        touch_pad_label_fit(&k_blocks, c, c->name, 0);
         static const int named[] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,
                                     NK_TOUCH_ZONE_START};
         for (size_t i = 0; list && i < sizeof(named) / sizeof(named[0]); i++) {
@@ -1969,6 +2124,7 @@ static void touch_pad_picture(AceUi *ui, const NkUiTextBackend *text, const Touc
     CHECK(touch_pad_frame_at(w, h, (float)w * 0.5f, (float)h * 0.45f, frame_colour) == 1,
           "%s%s: the middle of the window is drawn on", c->name, suffix);
     check_outside(text, &f, w, h, frame_colour, c->name);
+    if (!suffix[0]) touch_pad_label_fit(text, c, c->name, 1);
     char path[600];
     snprintf(path, sizeof(path), "%s%sace_ui_selftest_touch_%s%s.ppm", dir ? dir : "",
              dir ? "/" : "", c->name, suffix);

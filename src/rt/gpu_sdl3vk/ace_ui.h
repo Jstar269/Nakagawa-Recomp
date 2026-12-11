@@ -145,6 +145,9 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
  * (ACE_UI_TOUCH_PAD_SHAPES is enough); 0 for no view. */
 #define ACE_UI_TOUCH_PAD_SHAPES 96u
 size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_t max);
+/* The type size, in logical px, of the words on L, R, Select and Start: the overlay's label
+ * type (NK_UI_TYPE_LABEL, 12) a quarter larger. */
+#define ACE_UI_TOUCH_PAD_LABEL_PX 15
 
 /* Element ids, in the overlay's family (nk_overlay.h) above its pages' range. */
 #define ACE_UI_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x00A000u + (offset))
@@ -207,10 +210,10 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_SAVE_LIST_HEAD ACE_UI_ID(0x501u)
 #define ACE_UI_ID_SAVE_LIST_COUNT ACE_UI_ID(0x502u) /* "3 of 12" */
 #define ACE_UI_ID_SAVE_LIST_HINT ACE_UI_ID(0x503u)
-#define ACE_UI_ID_SAVE_LIST_ROWS ACE_UI_ID(0x510u)
+#define ACE_UI_ID_SAVE_LIST_ROWS ACE_UI_ID(0x510u)  /* + 4 * shown row: the row, its title, its date */
 #define ACE_UI_ID_TOUCH_PAD ACE_UI_ID(0x600u)       /* the layer over the whole window */
 #define ACE_UI_ID_TOUCH_PAD_ART ACE_UI_ID(0x601u)   /* its shapes */
-#define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */  /* + 4 * shown row: the row, its title, its date */
+#define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
 /* The message wraps to at most this many lines; more ends in an ellipsis. */
 #define ACE_UI_DIALOG_LINES 10
 /* The list shows at most this many rows at once and scrolls to keep the cursor in view. */

@@ -787,6 +787,9 @@ void ace_ui_test_scrim_only(int enabled) { s_test_scrim_only = enabled; }
 #define TOUCH_PAD_SQUARE 0xE699D1D9u
 /* Segments of a drawn ring. */
 #define TOUCH_PAD_RING_SEGMENTS 20
+/* How much larger than first drawn the face buttons' symbols and the D-pad's arrows are, each
+ * about its own middle (the owner's look review, #4211): a little larger, stroke and all. */
+#define TOUCH_PAD_SYMBOL_SCALE 1.15f
 
 typedef struct {
     NkUiShape *out;
@@ -856,9 +859,13 @@ static void pad_ring(TouchPadShapes *s, uint32_t rgba, float cx, float cy, float
     }
 }
 
-/* One of the D-pad's arrows, pointing (ux, uy) away from its middle. */
+/* One of the D-pad's arrows, pointing (ux, uy) away from its middle: TOUCH_PAD_SYMBOL_SCALE
+ * times its first size about its own middle, which stays where it was. */
 static void pad_arrow(TouchPadShapes *s, uint32_t rgba, const NkTouchZone *z, float ux, float uy) {
-    const float tip = 0.84f * z->r, base = 0.52f * z->r, half = 0.2f * z->r;
+    const float k = TOUCH_PAD_SYMBOL_SCALE;
+    const float mid = (0.84f + 2.0f * 0.52f) / 3.0f * z->r;
+    const float tip = mid + k * (0.84f * z->r - mid), base = mid + k * (0.52f * z->r - mid);
+    const float half = k * 0.2f * z->r;
     const float xy[6] = {z->cx + ux * tip, z->cy + uy * tip,
                          z->cx + ux * base - uy * half, z->cy + uy * base + ux * half,
                          z->cx + ux * base + uy * half, z->cy + uy * base - ux * half};
@@ -887,14 +894,16 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
         if (q->round) pad_disc(&s, ground, q->cx, q->cy, q->r);
         else pad_rect(&s, ground, q->x, q->y, q->w, q->h);
     }
-    /* The face buttons' symbols. */
+    /* The face buttons' symbols, each TOUCH_PAD_SYMBOL_SCALE times its first size about its
+     * zone's middle. */
+    const float k = TOUCH_PAD_SYMBOL_SCALE;
     {
         const NkTouchZone *q = &z[NK_TOUCH_ZONE_TRIANGLE];
-        const float t = 0.11f * q->r;
+        const float t = k * 0.11f * q->r;
         const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_TRIANGLE;
-        const float ax = q->cx, ay = q->cy - 0.5f * q->r;
-        const float bx = q->cx - 0.46f * q->r, by = q->cy + 0.3f * q->r;
-        const float cx = q->cx + 0.46f * q->r, cy = q->cy + 0.3f * q->r;
+        const float ax = q->cx, ay = q->cy - k * 0.5f * q->r;
+        const float bx = q->cx - k * 0.46f * q->r, by = q->cy + k * 0.3f * q->r;
+        const float cx = q->cx + k * 0.46f * q->r, cy = q->cy + k * 0.3f * q->r;
         pad_bar(&s, ink, ax, ay, bx, by, t);
         pad_bar(&s, ink, bx, by, cx, cy, t);
         pad_bar(&s, ink, cx, cy, ax, ay, t);
@@ -902,19 +911,19 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
     {
         const NkTouchZone *q = &z[NK_TOUCH_ZONE_CIRCLE];
         const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_CIRCLE;
-        pad_ring(&s, ink, q->cx, q->cy, 0.42f * q->r, 0.11f * q->r);
+        pad_ring(&s, ink, q->cx, q->cy, k * 0.42f * q->r, k * 0.11f * q->r);
     }
     {
         const NkTouchZone *q = &z[NK_TOUCH_ZONE_CROSS];
         const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_CROSS;
-        const float e = 0.36f * q->r, t = 0.11f * q->r;
+        const float e = k * 0.36f * q->r, t = k * 0.11f * q->r;
         pad_bar(&s, ink, q->cx - e, q->cy - e, q->cx + e, q->cy + e, t);
         pad_bar(&s, ink, q->cx - e, q->cy + e, q->cx + e, q->cy - e, t);
     }
     {
         const NkTouchZone *q = &z[NK_TOUCH_ZONE_SQUARE];
         const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_SQUARE;
-        const float e = 0.36f * q->r, t = 0.11f * q->r;
+        const float e = k * 0.36f * q->r, t = k * 0.11f * q->r;
         pad_rect(&s, ink, q->cx - e, q->cy - e, 2.0f * e, t);
         pad_rect(&s, ink, q->cx - e, q->cy + e - t, 2.0f * e, t);
         pad_rect(&s, ink, q->cx - e, q->cy - e + t, t, 2.0f * e - 2.0f * t);
@@ -942,7 +951,10 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 }
 
 /* The words on L, R, Select and Start, each centred in its zone: a layer over the whole window
- * whose padding puts a box of the zone's size where the zone is. */
+ * whose padding puts a box of the zone's size where the zone is. They are the overlay's label
+ * type (NK_UI_TYPE_LABEL) a quarter larger, its tracking with it, since at that type's own size
+ * they were small for their zones (the owner's look review, #4211); every case the selftest
+ * draws, the smallest included, keeps them inside their zones with room to spare. */
 static void touch_pad_label(NkUi *ui, const NkTouchZone *q, int zone, const char *words,
                             uint32_t rgba, float logical_w, float logical_h, float density) {
     NkUiLayout layer = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIXED, logical_w),
@@ -957,6 +969,9 @@ static void touch_pad_label(NkUi *ui, const NkTouchZone *q, int zone, const char
     if (!nk_ui_begin_overlay(ui, id, &layer, NULL, 4)) return;
     if (nk_ui_begin_container(ui, id + 1u, &box, NULL)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL, rgba);
+        const float grow = (float)ACE_UI_TOUCH_PAD_LABEL_PX / (float)text.size_px;
+        text.size_px = ACE_UI_TOUCH_PAD_LABEL_PX;
+        text.letter_spacing *= grow;
         text.wrap = false;
         nk_ui_text(ui, id + 2u, words, &text);
         nk_ui_end_container(ui);

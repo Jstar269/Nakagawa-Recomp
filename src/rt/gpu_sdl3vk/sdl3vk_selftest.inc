@@ -1625,8 +1625,9 @@ static int sdl3vk_text_keys_selftest(void) {
  * on, as on Android: a touch SDL makes up from a mouse or a pen presses nothing; a tap shorter
  * than one poll is a press; a finger that stays down holds its button until its UP; a stick
  * finger moves the stick and a cancel centres it; a focus loss, the background, the overlay
- * and the on-screen keyboard each let go of every finger; and under SR_PADSCRIPT no finger
- * reaches the game. No window is open, so the mapping takes the PSP screen's shape. */
+ * and the on-screen keyboard each let go of every finger; under SR_PADSCRIPT no finger
+ * reaches the game; and while a controller is connected no finger does either (#4211). No
+ * window is open, so the mapping takes the PSP screen's shape. */
 #define TOUCH_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "touch_controls_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 /* A point `h` window heights from the left or the right edge, on the PSP screen's shape. */
@@ -1927,6 +1928,71 @@ static int sdl3vk_touch_controls_selftest(void) {
                     !sdl3vk_touch_pad_setting("OFF"),
                     "SR_TOUCH_PAD is not read as 0 and off for off, anything else for on");
         memset(&s_touch_test_window, 0, sizeof s_touch_test_window);
+    }
+
+    /* A controller takes over from the touch pad (#4211), through the real event path with a
+     * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
+     * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
+     * once it disconnects, that finger still holds nothing and a new tap presses at once. */
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        TOUCH_CHECK(0, "SDL gamepad subsystem unavailable: %s", SDL_GetError());
+    } else {
+        NkTouchPadView view;
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+        desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+        desc.name = "Nakagawa touch selftest pad";
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad == NULL, "a controller is open before the virtual one connects");
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 30, cross_x, cross_y);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a finger down on Cross before the controller is not held (0x%x)",
+                    seen);
+        const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+        TOUCH_CHECK(id != 0, "the virtual gamepad is unavailable: %s", SDL_GetError());
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
+        for (int i = 0; i < 2; i++) {
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) == 0, "a finger held on Cross as the controller connected "
+                        "still holds it (sample %d: 0x%x)", i, seen);
+        }
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 31, circle_x, circle_y);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 32, cross_x, cross_y);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 32, cross_x, cross_y);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 33, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 33, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
+        for (int i = 0; i < 2; i++) {
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
+                        "with a controller connected a touch pressed the pad (sample %d: 0x%x "
+                        "%u,%u)", i, seen, lx, ly);
+        }
+        TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                    "the pad shows with a controller connected");
+        if (id) SDL_DetachVirtualJoystick(id);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad == NULL, "the virtual gamepad stayed open after it disconnected");
+        (void)sdl3vk_take_pause_request();
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
+                    "after the controller disconnected, fingers that went down while it was "
+                    "connected press the pad (0x%x %u,%u)", seen, lx, ly);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                    "the pad does not show once the controller disconnected");
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 34, cross_x, cross_y);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 34, cross_x, cross_y);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a tap on Cross right after the controller disconnected was not "
+                    "seen (0x%x)", seen);
+        for (SDL_FingerID f = 30; f <= 33; f++)
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, f, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
 
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;

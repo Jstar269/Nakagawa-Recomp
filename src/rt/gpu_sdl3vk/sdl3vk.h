@@ -436,7 +436,9 @@ uint32_t sdl3vk_take_pad_pulses(void);
  * Returns 1 when the pad shows: fingers reach the game (Android, SR_TOUCH_PAD not off), no
  * controller is open, neither the overlay nor the on-screen keyboard has the input, and the
  * app is in the foreground; 0 otherwise, with *out untouched. The zones are nk_touch_zones of
- * that area, the table fingers are mapped by, so the drawing and the presses cannot drift. */
+ * that area, the table fingers are mapped by, so the drawing and the presses cannot drift.
+ * While a controller is open fingers press nothing either: a finger held as it connects lets
+ * go, and once the last controller goes the pad shows and presses again at once. */
 int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
 /* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
  * window opens), so the pad may show once no controller is open. */
