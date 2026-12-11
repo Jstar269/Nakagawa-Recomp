@@ -4070,6 +4070,7 @@ static void memstick_loose_file_at_length(const char *base, const char *name, si
     assert(nk_memstick_layout_paths(saves, &paths));
     assert(memstick_relative_fits(paths.staging, loose, false, &staged) == fits);
     assert(staged == length);
+    assert(strlen(source) + 10u == staged);
     assert(memstick_relative_fits(paths.migration, "psp-savedata/unit-0000000000000000/record",
                                   false, NULL) &&
            memstick_relative_fits(paths.migration, "unit-0000000000000000/contents", false, NULL));
@@ -4093,12 +4094,14 @@ static void memstick_loose_file_at_length(const char *base, const char *name, si
         if (got != NK_MEMSTICK_SHARED_REFUSED ||
             strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") != 0)
             fprintf(stderr, "loose file staged at %lu characters: result %d, \"%s\", expected "
-                    "REFUSED, SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG\n",
-                    (unsigned long)length, (int)got, error);
+                    "REFUSED, SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG (layout absent: %d)\n",
+                    (unsigned long)length, (int)got, error, nk_platform_path_missing(paths.record));
         assert(got == NK_MEMSTICK_SHARED_REFUSED);
         assert(strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") == 0);
         assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.migration) &&
                nk_platform_path_missing(paths.staging) && nk_platform_path_missing(paths.stick));
+        assert(nk_platform_path_missing(paths.record_temp) &&
+               nk_platform_path_missing(paths.kept_copies));
     }
     assert_file_text(source, "loose save");
     nk_platform_file_lock_release(&lock);
