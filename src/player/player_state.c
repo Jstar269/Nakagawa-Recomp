@@ -4282,11 +4282,14 @@ bool player_ace_last_session_line(const char *user_root, const char *disc_id, ch
         bool rated = dominant && (strcmp(dominant, "60 Hz") == 0 || strcmp(dominant, "30 Hz") == 0 ||
                                   strcmp(dominant, "20 Hz") == 0 || strcmp(dominant, "15 Hz") == 0);
         if (features[0] && rated) {
-            snprintf(out, cap, "Last session: %s; the game ran at %s.", features, dominant);
+            int hz = atoi(dominant);
+            snprintf(out, cap, "Last session: %s; typical new-frame cadence: about %d per second.",
+                     features, hz);
         } else if (features[0]) {
             snprintf(out, cap, "Last session: %s.", features);
         } else if (rated) {
-            snprintf(out, cap, "Last session: the game ran at %s.", dominant);
+            int hz = atoi(dominant);
+            snprintf(out, cap, "Last session: typical new-frame cadence: about %d per second.", hz);
         }
     }
     nk_json_free(root);
@@ -4654,7 +4657,7 @@ static const char *achievements_block_reason(bool cheats, bool timing_package) {
     if (cheats)
         return "Achievements are off for this session because cheats are on.";
     if (timing_package)
-        return "60 FPS game logic changes the game's speed, so it earns nothing.";
+        return "Achievements are off for this session because this game uses a 60 FPS timing build.";
     return NULL;
 }
 

@@ -13674,7 +13674,7 @@ static void test_play_mode_settings(void) {
             "  \"rate\": {\"dominant\": \"30 Hz\", \"seconds\": {\"30 Hz\": 50.0}},\n"
             "  \"frames\": {\"flips\": 10, \"new\": 5},\n  \"pc_limited_seconds\": 0\n}\n");
         assert(player_ace_last_session_line(root, "TEST90001", line, sizeof(line)));
-        assert(strcmp(line, "Last session: 16x filtering, crisp keyboard; the game ran at 30 Hz.") == 0);
+        assert(strcmp(line, "Last session: 16x filtering, crisp keyboard; typical new-frame cadence: about 30 per second.") == 0);
         write_text_file(report, "{not json");
         assert(!player_ace_last_session_line(root, "TEST90001", line, sizeof(line)));
         write_text_file(report, "{\"schema\": 2, \"effective\": {\"af\": 16}}");

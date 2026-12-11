@@ -176,9 +176,12 @@ typedef enum {
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
                                            the op (PlayerUiAndroidOp) */
-    PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
+    PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS, /* the title page's font note on a device that is
                                                not a PC: Choose font files, which opens
                                                Settings > PSP fonts and its font picker (#4034) */
+    PLAYER_UI_ACTION_TITLE_TOGGLE_DISC_DETAILS,
+    PLAYER_UI_ACTION_TITLE_TOGGLE_SESSION_DETAILS,
+    PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -1330,6 +1333,10 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    bool disc_details_open;
+    bool session_details_open;
+    bool achievements_can_sign_in;
+    const char *ace_group_summary;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1413,6 +1420,10 @@ enum {
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
+    PLAYER_UI_ID_TITLE_DISC_DETAILS = 0x2025u,
+    PLAYER_UI_ID_TITLE_SESSION_DETAILS = 0x2026u,
+    PLAYER_UI_ID_TITLE_ACHIEVEMENTS_SIGN_IN = 0x2027u,
+    PLAYER_UI_ID_TITLE_SEE_QUEUE = 0x2028u,
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,

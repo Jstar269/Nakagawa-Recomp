@@ -3004,6 +3004,14 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         player_app_hide_font_note(app, (int)action->title_index);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS) {
+        if (!app->settings.achievements_enabled) {
+            player_app_set_view(app, VIEW_ACHIEVEMENTS_CARD);
+        } else {
+            (void)player_app_open_achievements_sign_in(app);
+        }
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS) {
         /* The font note's Get fonts from my PSP: the PSP fonts step, then the same search
            for a PSP as that page's own button; the page shows what it found. */

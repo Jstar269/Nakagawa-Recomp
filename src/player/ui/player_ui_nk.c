@@ -379,6 +379,10 @@ struct PlayerUiNk {
     bool prereq_details_open;
     bool disc_details_open;
     bool build_details_open;
+    int title_details_index;
+    bool title_disc_details_open;
+    bool title_session_details_open;
+    char ace_group_summary[128];
     /* After a removal the library focuses the tile that took its place. */
     bool library_focus_pending;
     size_t library_focus_index;
@@ -3138,13 +3142,24 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
                        NK_UI_STR(ADAPTER_CHEATS_NOTE_NONE));
     } else if (refused > 0u) {
         model->note_kind = PLAYER_UI_NOTE_WARNING;
-        (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
-                       NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_REFUSED_FORMAT), (unsigned long)on,
-                       (unsigned long)refused);
+        if (on == 1u) {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_REFUSED_SINGLE),
+                           (unsigned long)refused);
+        } else {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_REFUSED_FORMAT), (unsigned long)on,
+                           (unsigned long)refused);
+        }
     } else {
         model->note_kind = PLAYER_UI_NOTE_DONE;
-        (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
-                       NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_FORMAT), (unsigned long)on);
+        if (on == 1u) {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note), "%s",
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_SINGLE));
+        } else {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_FORMAT), (unsigned long)on);
+        }
     }
     model->note = player->cheats_note;
 }
@@ -4080,9 +4095,16 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
         out->enhancement_shown = false;
     }
     if (index != app->selected_game_index || !out->ace_shown) return;
+    player->ace_group_summary[0] = '\0';
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
         out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
     } else {
+        static const PlayerUiEnhancedGroup part_groups[] = {
+#define X(part, group) group,
+            PLAYER_UI_ENHANCED_LAYOUT(X)
+#undef X
+        };
+        unsigned g_counts[PLAYER_UI_ENHANCED_GROUP_COUNT] = {0u};
         /* Every part: each as long as its part[64], with the ", " before it. */
         char words[PLAYER_PART_COUNT * (64 + 2)] = "";
         size_t used = 0;
@@ -4091,6 +4113,9 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
             char part[64];
             if (info == NULL || play.part[p] == 0) continue;
+            if ((size_t)p < sizeof(part_groups) / sizeof(part_groups[0])) {
+                g_counts[(unsigned)part_groups[p]]++;
+            }
             /* "16x texture filtering" for a part with levels, else "crisp system text". */
             if (info->value_count > 2) {
                 snprintf(part, sizeof(part), NK_UI_STR(ADAPTER_TITLE_PART_WITH_VALUE),
@@ -4108,6 +4133,19 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             if (n < 0 || used + (size_t)n >= sizeof(words)) break;
             used += (size_t)n;
             count++;
+        }
+        {
+            size_t gu = 0u;
+            for (int g = 0; g < (int)PLAYER_UI_ENHANCED_GROUP_COUNT; ++g) {
+                if (g_counts[g] == 0u) continue;
+                int n = snprintf(player->ace_group_summary + gu,
+                                 sizeof(player->ace_group_summary) - gu,
+                                 "%s%s %u", gu > 0u ? " \xC2\xB7 " : "",
+                                 player_ui_enhanced_group_label((PlayerUiEnhancedGroup)g),
+                                 g_counts[g]);
+                if (n < 0 || gu + (size_t)n >= sizeof(player->ace_group_summary)) break;
+                gu += (size_t)n;
+            }
         }
         bool ace = play.mode == PLAYER_PLAY_ACE;
         /* Smooth motion turned on, but off for this launch: the line says why (contract
@@ -5437,10 +5475,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
+            if (player->title_details_index != index) {
+                player->title_details_index = index;
+                player->title_disc_details_open = false;
+                player->title_session_details_open = false;
+            }
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
             model.title_index = (size_t)index;
+            model.disc_details_open = player->title_disc_details_open;
+            model.session_details_open = player->title_session_details_open;
+            model.ace_group_summary = player->ace_group_summary[0] ? player->ace_group_summary : NULL;
+            model.achievements_can_sign_in =
+                app->settings.achievements_enabled && !app->achievements_signed_in;
             player_ui_title_cheats(player, app, index, &model);
             if (app->settings.achievements_enabled) {
                 /* Static: the rows outlive this function, for the frame that draws them. */
@@ -5609,6 +5657,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player_app_open_title_enhanced(app, index);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TITLE_TOGGLE_DISC_DETAILS) {
+                player->title_disc_details_open = !player->title_disc_details_open;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TITLE_TOGGLE_SESSION_DETAILS) {
+                player->title_session_details_open = !player->title_session_details_open;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS) {
+                nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             } else if (action.kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS ||
                        action.kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS) {
                 /* main.c opens Settings > PSP fonts and looks for a PSP, or on a device that is

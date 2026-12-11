@@ -4901,7 +4901,9 @@ class NativePlayerUiTests(unittest.TestCase):
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
     ACHIEVEMENTS_CHEATS_REASON = "Achievements are off for this session because cheats are on."
-    ACHIEVEMENTS_TIMING_REASON = "60 FPS game logic changes the game's speed, so it earns nothing."
+    ACHIEVEMENTS_TIMING_REASON = (
+        "Achievements are off for this session because this game uses a 60 FPS timing build."
+    )
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
     # nineteen stops from Resolution to Online and developer.
@@ -4941,7 +4943,7 @@ class NativePlayerUiTests(unittest.TestCase):
         title = self.achievements_lines(plain, "title")
         self.assertTrue(title, plain["stdout"])
         self.assertTrue(title[-1].endswith(
-            "Sign in in Settings > Online to load this game's set."), title)
+            "Sign in to see this game's achievements."), title)
         cheats = self.next_ui_run("library", self.OPEN_TITLE, wait_background=True,
                                   settings={"achievements_enabled": True, "cheats": True})
         title = self.achievements_lines(cheats, "title")

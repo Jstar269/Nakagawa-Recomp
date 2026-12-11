@@ -1344,6 +1344,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.title_index = 6u;
         title.logical_width = g_flow_width;
         title.logical_height = g_flow_height;
+        title.session_details_open = true;
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_ABOUT) {
@@ -1951,6 +1952,7 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
                                             NkUi **out_ui);
 static bool dump_flow_case(FlowCase which, char *dump, size_t cap);
 static PlayerUiAction activate_queue_button(NkUiId id, const PlayerUiQueueModel *model);
+static PlayerUiAction activate_title_button(NkUiId id, const PlayerUiTitleModel *model);
 
 /* The draw command of the text element `id` in `draw`, or NULL when it draws none. */
 static const NkUiDrawCmd *text_element_cmd(const NkUiDrawList *draw, NkUiId id) {
@@ -2568,6 +2570,182 @@ static void test_library_tiles_omit_art_placeholder_and_disc_id(void) {
     CHECK(strstr(dump, "\"TEST00007\"") != NULL,
           "tiles sharing a name keep their disc IDs to tell them apart");
     nk_ui_destroy(ui);
+}
+
+static void test_title_untested_hides_what_to_expect_card(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiTitleModel model;
+    PlayerUiTitle untested = k_titles[3]; /* PLAYER_UI_TIER_NONE, no known issues */
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.title = &untested;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create untested title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "WHAT TO EXPECT") == NULL,
+          "untested game hides empty What to expect card");
+    CHECK(strstr(dump, "Compatibility unknown") != NULL,
+          "untested game shows one-line compatibility note near Play");
+    nk_ui_destroy(ui);
+
+    /* A game with a compatibility tier still shows What to expect. */
+    model.title = &k_titles[0]; /* PLAYER_UI_TIER_PLAYABLE */
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create tested title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "WHAT TO EXPECT") != NULL && strstr(dump, "PLAYABLE") != NULL,
+          "tested game shows What to expect card with its tier");
+    nk_ui_destroy(ui);
+}
+
+static void test_title_has_no_package_card_or_back_button(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiTitle fixture = k_titles[0];
+    PlayerUiTitleModel model;
+    NkUi *ui;
+    fixture.disc_check_note = "Disc check: this image matches a retail disc in Redump's disc list.";
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.title = &fixture;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create clean title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"PACKAGE\"") == NULL,
+          "title page drops left-column Package card");
+    CHECK(strstr(dump, "ART FROM YOUR DISC") == NULL && strstr(dump, "480 \xC3\x97 272") == NULL,
+          "title page cover omits ART FROM YOUR DISC and unlabelled 480 x 272 overlays");
+    CHECK(strstr(dump, "LIBRARY \xE2\x80\xBA TITLE") == NULL &&
+              strstr(dump, "SYNTHETIC SHOWCASE SCENE") != NULL,
+          "title page breadcrumb names the game rather than Title");
+    CHECK(!nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_BACK, NULL),
+          "title page removes redundant Back button from action row");
+    CHECK(strstr(dump, "DISC DETAILS") != NULL && strstr(dump, "matches a retail disc") == NULL,
+          "title page collapses disc check text behind Disc details");
+    nk_ui_destroy(ui);
+
+    model.disc_details_open = true;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create expanded disc-details title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "HIDE DISC DETAILS") != NULL &&
+              strstr(dump, "matches a retail disc") != NULL,
+          "expanded Disc details reveals the disc check text");
+    nk_ui_destroy(ui);
+}
+
+static void test_title_achievements_signed_out_has_sign_in_button(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiTitleModel model;
+    PlayerUiAction act;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.title = &k_titles[0];
+    model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_SIGN_IN);
+    model.achievements_can_sign_in = true;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create achievements sign-in title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"SIGN IN\"") != NULL && strstr(dump, "Sign in in ") == NULL,
+          "signed-out Achievements card has a direct Sign in button without stutter");
+    nk_ui_destroy(ui);
+
+    act = activate_title_button(PLAYER_UI_ID_TITLE_ACHIEVEMENTS_SIGN_IN, &model);
+    CHECK(act.kind == PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS,
+          "Sign in button on Achievements card emits PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS");
+}
+
+static void test_title_narrow_960x540_stacks_above_fold(void) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiTitleModel model;
+    NkUiRect hero_r, play_r;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.title = &k_titles[0];
+    model.logical_width = 960.0f;
+    model.logical_height = 540.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create narrow title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 960, 540);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    CHECK(nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000023u), &hero_r) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_PRIMARY, &play_r),
+          "narrow title page draws hero and Play");
+    CHECK(hero_r.w <= 160.0f && play_r.y + play_r.h <= 500.0f && play_r.x + play_r.w <= 960.0f,
+          "narrow 960x540 title page uses compact header and keeps Play above the fold");
+    nk_ui_destroy(ui);
+}
+
+static void test_cheats_singular_plural_and_empty_copy(void) {
+    CHECK(strstr(NK_UI_STR(ADAPTER_CHEATS_NOTE_NONE), "Cheats are on. None turned on") != NULL,
+          "cheats none-enabled note reads naturally");
+    CHECK(strstr(NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_SINGLE), "1 cheat on") != NULL,
+          "single enabled cheat uses singular wording");
+    CHECK(strstr(NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), "Game defaults") != NULL,
+          "empty cheats lead points to Settings > Game defaults");
 }
 
 /* While the compile stage counts its parts, the build card's bar is filled to the
@@ -5914,11 +6092,11 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"PLAY MODE: ACE\"") != NULL &&
               strstr(dump, "\"ENHANCED OPTIONS\"") != NULL &&
-              strstr(dump, "the game ran at 30 Hz.") != NULL &&
+              strstr(dump, "\"SESSION DETAILS\"") != NULL &&
               strstr(dump, "\"60 FPS GAME LOGIC: OFF\"") != NULL &&
               strstr(dump, "Ace Mode") == NULL,
-          "the title page's ENHANCEMENTS card shows the play mode, Enhanced options, the "
-          "last session and Ace's 60 FPS switch");
+          "the title page's Game settings card shows play mode, Enhanced options, Session "
+          "details and Ace's 60 FPS switch");
     CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_ACE, FLOW_PAGE_TITLE_ACE).kind ==
               PLAYER_UI_ACTION_CYCLE_PLAY_MODE,
           "the title page's play mode button steps library default, Authentic, Enhanced, Ace");
@@ -6707,7 +6885,7 @@ static void test_tall_title_page_scrolls(void) {
     static char dump[CASE_DUMP_CAP];
     static const NkUiId reach[] = {
         PLAYER_UI_ID_TITLE_ACE, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, PLAYER_UI_ID_TITLE_60FPS,
-        PLAYER_UI_ID_TITLE_REMOVE, PLAYER_UI_ID_TITLE_BACK
+        PLAYER_UI_ID_TITLE_REMOVE, PLAYER_UI_ID_TITLE_REPORT
     };
     static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {1366, 705}};
     bool scrolls = false;
@@ -10099,9 +10277,6 @@ static void test_screen_actions(void) {
     action = activate_title_button(PLAYER_UI_ID_TITLE_SAVES, &detail);
     CHECK(action.kind == PLAYER_UI_ACTION_OPEN_SAVES && action.title_index == 0u,
           "the Saves button opens the title's Saves dialog");
-    action = activate_title_button(PLAYER_UI_ID_TITLE_BACK, &detail);
-    CHECK(action.kind == PLAYER_UI_ACTION_BACK,
-          "the back button returns to the Library");
     action = activate_title_button(PLAYER_UI_ID_TITLE_REPORT, &detail);
     CHECK(action.kind == PLAYER_UI_ACTION_REPORT_PROBLEM && action.title_index == 0u,
           "Report a problem asks for that title's report link");
@@ -13333,10 +13508,20 @@ static void test_disc_verify_line_badge_and_note(void) {
             (void)end_frame(ui);
         }
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(strstr(dump, "\"UNKNOWN DUMP\"") != NULL &&
-                  strstr(dump, "That doesn't mean it's bad") != NULL,
-              "the title page names the tier and what it means");
+        CHECK(strstr(dump, "Unknown dump") != NULL &&
+                  strstr(dump, "\"DISC DETAILS\"") != NULL &&
+                  strstr(dump, "That doesn't mean it's bad") == NULL,
+              "the title page names the tier and collapses disc-check details behind Disc details");
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY keeps the default focus");
+        detail.disc_details_open = true;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &detail);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "That doesn't mean it's bad") != NULL,
+              "opening Disc details shows what the tier means");
         nk_ui_destroy(ui);
     }
 
@@ -14680,6 +14865,11 @@ int main(int argc, char **argv) {
     test_library_empty_has_single_add_game_button();
     test_library_populated_header_has_add_game_and_games_count();
     test_library_tiles_omit_art_placeholder_and_disc_id();
+    test_title_untested_hides_what_to_expect_card();
+    test_title_has_no_package_card_or_back_button();
+    test_title_achievements_signed_out_has_sign_in_button();
+    test_title_narrow_960x540_stacks_above_fold();
+    test_cheats_singular_plural_and_empty_copy();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
