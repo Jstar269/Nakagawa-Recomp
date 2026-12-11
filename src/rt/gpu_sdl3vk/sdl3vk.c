@@ -95,14 +95,13 @@ static int              s_pad_filter_on;
 static SDL_JoystickID   s_pad_filter_ids[4];
 static int              s_pad_filter_count;
 
-/* Opens a pad for the input layer, unless the pad filter is on and the pad is not one it allows. */
-static SDL_Gamepad *open_pad_if_allowed(SDL_JoystickID id) {
-    if (s_pad_filter_on) {
-        int allowed = 0;
-        for (int i = 0; i < s_pad_filter_count; i++) allowed |= s_pad_filter_ids[i] == id;
-        if (!allowed) return NULL;
-    }
-    return SDL_OpenGamepad(id);
+/* Whether the input layer may open this pad: always, unless the pad filter is on and the pad is
+ * not one it allows. Calls no SDL function; each caller opens the pad itself. */
+static int pad_allowed(SDL_JoystickID id) {
+    if (!s_pad_filter_on) return 1;
+    for (int i = 0; i < s_pad_filter_count; i++)
+        if (s_pad_filter_ids[i] == id) return 1;
+    return 0;
 }
 
 static VkInstance       s_inst;
@@ -1666,7 +1665,7 @@ int sdl3vk_init(const char *title) {
     if (SDL_HasGamepad()) {
         int npads = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0) s_pad = open_pad_if_allowed(ids[0]);
+        if (ids && npads > 0 && pad_allowed(ids[0])) s_pad = SDL_OpenGamepad(ids[0]);
         SDL_free(ids);
     }
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",
@@ -2159,7 +2158,7 @@ static void poll_input_on_this_stack(void *arg) {
             break;
 #endif
         case SDL_EVENT_GAMEPAD_ADDED:
-            if (!s_pad) s_pad = open_pad_if_allowed(ev.gdevice.which);
+            if (!s_pad && pad_allowed(ev.gdevice.which)) s_pad = SDL_OpenGamepad(ev.gdevice.which);
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
@@ -2169,7 +2168,7 @@ static void poll_input_on_this_stack(void *arg) {
                 int npads = 0;
                 SDL_JoystickID *ids = SDL_GetGamepads(&npads);
                 for (int i = 0; ids && i < npads && !s_pad; i++)
-                    if (ids[i] != ev.gdevice.which) s_pad = open_pad_if_allowed(ids[i]);
+                    if (ids[i] != ev.gdevice.which && pad_allowed(ids[i])) s_pad = SDL_OpenGamepad(ids[i]);
                 SDL_free(ids);
                 /* The controller in use went away mid-game either way: the game pauses. */
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
