@@ -3634,6 +3634,12 @@ static int ge_twin_alloc(void) {
     return 1;
 }
 
+/* The host's report that this renderer could not make the twin the launch line asked for
+ * (#2150): the runtime writes the launcher's allocation refusal event; NULL reports nothing more. */
+static void (*s_twin_refused_report)(void) = NULL;
+
+void ge_set_twin_refusal_report(void (*report)(void)) { s_twin_refused_report = report; }
+
 /* The switch, read once (see above); the messages are the Vulkan twin's. */
 static int ge_twin_decide(void) {
     s_twin_mode = 0;
@@ -3668,7 +3674,10 @@ static int ge_twin_decide(void) {
     s_twin_show_authentic = cap && strcmp(cap, "authentic") == 0;
     if (!ge_twin_alloc()) {
         fprintf(stderr, "TWIN: unavailable (the software renderer could not allocate its twin): native colour\n");
-        if (key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+        if (key) {
+            ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+            if (s_twin_refused_report) s_twin_refused_report();
+        }
         return 0;
     }
     /* The selftest's failing-befores: a running twin is never confirmed (KEY_CONFIRM, the line asked
@@ -4693,8 +4702,8 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * (line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
  * long exact diagonal land a hair to either side and would move their texel the wrong way.
  * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
- * those drawn, clear mode, flat shading, mip levels and the joins of a line strip are not measured
- * (each strip segment takes the single-segment rule). Rounding to the nearest unit is this file's
+ * those drawn, clear mode, flat shading and mip levels are not measured; which pixels a segment
+ * draws, and that a strip draws each segment on its own, are (ge_line_span, #3340). Rounding to the nearest unit is this file's
  * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
  * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
  * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
@@ -4707,7 +4716,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *
  * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
  * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
- * default, is the real code. */
+ * default, is the real code. 14 sits in ge_line_before_end (ge_shared.h), 15 in draw_line_vtx. */
 #ifndef SR_GE_AA_LINE_MUTANT
 #define SR_GE_AA_LINE_MUTANT 0
 #endif
@@ -4787,21 +4796,27 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     }
     float dx=B->x-A->x, dy=B->y-A->y;
     float len=fmaxf(fabsf(dx),fabsf(dy));
-    int steps=(int)len;
-    if (steps<1) steps=1;
-    if (steps>2048) steps=2048;
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
     int use_z    = persp ? ge.ztest_enable : thru_ztest();
     int use_fog  = persp && ge.fog_enable && !ge.clear;
     const int aa = line_aa_on();
     s_in3d = persp;
-    /* The PSP steps the major axis one pixel at a time from the first endpoint's pixel and
-     * leaves the last endpoint's pixel out; the minor coordinate is the line's value at
-     * the centre of each major-axis pixel, truncated (PSP-GE-RASTER-001 e-line0..2). */
-    int xmajor = fabsf(dx) >= fabsf(dy);
+    /* The pixels the PSP draws (ge_line_span, ge_shared.h): one per major-axis pixel the segment
+     * crosses, each the pixel whose diamond it leaves before its end, so the first and the last
+     * can be left out and a segment that leaves no diamond draws nothing (#3340). The minor
+     * coordinate is the line's value at the centre of each major-axis pixel, truncated. */
+    const int xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
     float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
     float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
-    int p0 = (int)floorf(a_major), dir = d_major < 0.0f ? -1 : 1;
+    const int dir = d_major < 0.0f ? -1 : 1;
+#if SR_GE_AA_LINE_MUTANT == 15
+    int p0 = (int)floorf(a_major), steps = (int)len;   /* (int)len pixels from the first vertex's */
+    if (steps < 1) steps = 1;
+#else
+    int p0, steps;
+    ge_line_span(A->x, A->y, B->x, B->y, xmajor, &p0, &steps);
+#endif
+    if (steps>2048) steps=2048;
     /* The antialiased line on the 1/16 grid (line_aa_dist). */
     const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
     const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
@@ -6217,12 +6232,24 @@ static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *co
 /* Rasterise a sprite (axis-aligned rect from two corner vertices). Used by both modes;
  * persp=1 recovers UV from the over-w storage and depth-tests with the second vertex's z.
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
+static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
+
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (vtx_nonfinite(p0, p1, NULL)) return;
     const int wing = s_wing != NULL;
     if (s_ge_timing_model && !wing) ge_time_sprite(p0, p1);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
+    /* Once per run, the first through-mode sprite whose corners lie off the pixel grid names the
+     * rule both renderers apply to it (ge_sprite_axis). */
+    if (!persp && !wing && !s_sprite_subpixel_noted &&
+        (p0->x != floorf(p0->x) || p1->x != floorf(p1->x) ||
+         p0->y != floorf(p0->y) || p1->y != floorf(p1->y))) {
+        s_sprite_subpixel_noted = 1;
+        fprintf(stderr, "GE: through-mode sprite with sub-pixel corners: pixel centres inside its "
+                "28.4 corners are covered and sampled there (#1300; not PSP-measured, matches "
+                "PPSSPP's software renderer)\n");
+    }
     if (s_gpu && s_gpu->sprite && !wing) {
         uint64_t profile_started = ge_cpu_profile_begin();
         int handled = s_gpu->sprite(p0, p1, persp);
@@ -6233,6 +6260,13 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
 
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
     int ya=(int)fminf(p0->y,p1->y), yb=(int)fmaxf(p0->y,p1->y);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners and samples from
+     * them (ge_sprite_axis, #1300); a transform-mode sprite keeps the truncated corners. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &xa, &xb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &ya, &yb, &thru_v[0], &thru_v[1]);
+    }
 
     if (ge.clear) {
         /* Clear-mode: bit 10 clears depth (to the sprite's z), bits 8/9 colour/alpha. */
@@ -6277,11 +6311,15 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     /* The texture coordinate is linear across the rectangle and each pixel samples it at
      * its centre (PSP-GE-SAMPLE-001, the rule sample_level_f documents): u runs from the
      * u of the vertex on the left edge to the u of the vertex on the right edge, whichever
-     * endpoint each is, and likewise v. Use the same floored rectangle span as the GPU hook;
-     * carrying the discarded subpixel fraction into UV would make the software and Vulkan
-     * paths disagree for otherwise identical sprites. */
+     * endpoint each is, and likewise v. A through-mode sprite takes its rectangle and edge
+     * coordinates from ge_sprite_axis, as the GPU hook does, so both paths cover and sample
+     * the same pixels; a transform-mode one keeps the truncated corners. */
     float u_left = (p0->x <= p1->x) ? u0 : u1, u_right = (p0->x <= p1->x) ? u1 : u0;
     float v_top = (p0->y <= p1->y) ? v0 : v1, v_bottom = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) {   /* the coordinates at the covered pixels' edges (ge_sprite_axis) */
+        u_left = thru_u[0]; u_right = thru_u[1];
+        v_top = thru_v[0]; v_bottom = thru_v[1];
+    }
     float u_dir = (xb > xa) ? (u_right - u_left) / (float)(xb - xa) : 0.0f;
     float v_dir = (yb > ya) ? (v_bottom - v_top) / (float)(yb - ya) : 0.0f;
     float u_start = u_left + 0.5f * u_dir;
@@ -8850,11 +8888,11 @@ static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stri
  * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
  * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
  * PSP-MEMEDGE-001 (captured, not acceptance-eligible) saw a DMA source read past 0x04200000
- * complete, neither refused nor cut short; its counts of changed bytes cannot tell a read through
- * the mirror from a wrap to 0x04000000, and it measured no write past an edge. So a tail past
- * 0x04200000 landing at offset ^ 0x2040 rather than wrapping, and any write there, is the
- * project's model from the CPU mapping, unmeasured for the GE (#3578). A row is at most 1024
- * pixels of 4 bytes. */
+ * complete, neither refused nor cut short. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's own
+ * transfers on a PSP-3000: 32-bit rectangles through the 0x04200000 and 0x04600000 views, and ones
+ * crossing 0x04200000 or 0x04400000, read and wrote every word at the CPU place of its guest
+ * address, with nothing wrapped to 0x04000000, in both directions. A row is at most 1024 pixels
+ * of 4 bytes. */
 static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
     uint8_t row[1024u * 4u];
     if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;

@@ -2375,7 +2375,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_partition_unknown_block_codes",
             "tests/native/hle_thread_selftest.c:test_td28_partition_free_reuse",
         ],
-        "limitation": "returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose High and aligned types do not yet match partition.expected (sceKernelAllocPartitionMemory stays unreviewed)",
+        "limitation": "returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose Low, High, LowAligned and HighAligned placement in the user partition follows the PSP-3000 measurement PSP-KERNEL-PARTITION-001; LowAligned's 256-byte minimum, either aligned type in fragmented free memory and where an alignment of 0x1000000 places a block are inferred, not measured (sceKernelAllocPartitionMemory stays unreviewed)",
     },
     "h_FreePartitionMemory": {
         "status": "partial",
@@ -2400,9 +2400,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeSetCallback with a {NULL, NULL} struct returned ID 1 and queued no handler)",
+            "uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): with all 16 IDs set, sceGeSetCallback returns 0x80000022 and registers nothing",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+            "tests/native/hle_thread_selftest.c:test_ge_set_callback_full_table_refuses",
         ],
-        "limitation": "registration with null handlers returning an ID is captured on the PSP-3000 (the P1/P2 envelope is CAPTURED, not acceptance-eligible); the PSP returned 1 for the first registration it saw while this runtime hands out the lowest free ID from 0, the table size (16 here) and the full-table result are not measured, and a struct that is not readable returns the illegal-address code unmeasured (#341)",
+        "limitation": "registration with null handlers returning an ID is captured on the PSP-3000 (the P1/P2 envelope is CAPTURED, not acceptance-eligible); the PSP returned 1 for the first registration it saw while this runtime hands out the lowest free ID from 0, the table size (16 here) is not measured, a full table returns 0x80000022 following uOFW and recorded by no PSP cell, and a struct that is not readable returns the illegal-address code unmeasured (#341)",
     },
     "h_GeUnsetCallback": {
         "status": "partial",

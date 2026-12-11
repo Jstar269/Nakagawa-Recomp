@@ -847,14 +847,25 @@ int sched_stack_arena_free_at(uint32_t addr, uint32_t *end_out) {
  * stack, so a block never reaches memory the partition has handed out. Returns 1 with the block's
  * low address in *base_out, 0 when no range fits. */
 int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out) {
+    return sched_partition_alloc_high_aligned(size, 1u, ceiling, base_out);
+}
+
+/* The same with the block's low address rounded down to `align` (a power of two; 1 for none), the
+ * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001: (top - size) rounded down. A range
+ * that holds the block only unaligned is passed over for the next lower one: inferred, not measured
+ * (the measurement had one free range). The block never starts below its range, which would put it
+ * over memory in use. */
+int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
+                                       uint32_t *base_out) {
     if (!s_stack_allocator_ready) stack_ranges_reset();
-    if (!base_out || size == 0u) return 0;
+    if (!base_out || size == 0u || align == 0u || (align & (align - 1u)) != 0u) return 0;
     for (int i = s_stack_free_count - 1; i >= 0; i--) {
         StackRange *range = &s_stack_free[i];
         uint32_t end = range->base + range->size;
         if (end > ceiling) end = ceiling;
         if (end <= range->base || end - range->base < size) continue;
-        uint32_t base = end - size;
+        uint32_t base = (end - size) & ~(align - 1u);
+        if (base < range->base) continue;
 #ifdef SR_LITE_COMPACT_MEMORY
         if ((base & ~0xfffu) < sr_loaded_end()) return 0;
 #endif
@@ -3084,7 +3095,7 @@ static void coro_body(void *param) {
         if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
         if (sched_uid_is_worker(t->uid)) fprintf(stderr, "DISPATCH uid=0x%x entry=0x%08x\n", t->uid, t->entry);
         t->has_unwind_jmp = 1;
-        if (setjmp(t->unwind_jmp) == 0) {
+        if (sr_setjmp(t->unwind_jmp) == 0) {
             if (t->service_body) {
                 t->service_body(s_cpu, t->service_arg);   /* a host body: until it returns */
                 s_cpu->r[2] = 0u;

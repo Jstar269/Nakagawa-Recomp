@@ -949,13 +949,40 @@ static int s_selftest_pipeline_create_fail = 0;   /* fail the next pipeline crea
 /* tex-make-fail, target-image-fail: this many of the next image memory allocations fail, as
  * vkAllocateMemory out of memory. */
 static int s_selftest_alloc_fail = 0;
+static int s_selftest_twin_refusal = 0;   /* 1: missing blit, 2: twin startup failure */
 #endif
 static int s_twin_unavailable = 0;         /* asked for and allowed, but this GPU refused it at init */
 static int s_twin_from_key = 0;            /* the launch line asks for the twin (twin=on): its report names the outcome */
+static NkTwinRefusal s_twin_refusal = NK_TWIN_REFUSAL_NONE;
+static int s_twin_refusal_reported = 0;
 #ifdef SR_GPU_COHERENCE_SELFTEST
 static int s_twin_inject_fail = 0;         /* the selftest: fail the Nth twin allocation from now */
 static int s_twin_inject_drain_fail = 0;   /* the selftest: twin_off_for_run's drain reports a failure */
 #endif
+
+static void gegpu_boot_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, sr_perf_now_ns(), format, args);
+    va_end(args);
+}
+
+static void twin_refusal_emit(void) {
+    const char *event = nk_twin_refusal_event(s_twin_refusal);
+    if (!s_twin_from_key || s_twin_refusal_reported || !event) return;
+    gegpu_boot_event("%s", event);
+    s_twin_refusal_reported = 1;
+}
+
+/* Reported at once, whether or not this renderer then starts: every refusal site has already
+ * marked the twin unavailable for the run (ace_feature_unavailable), so a software GE that
+ * stands in after a failed start reads twin=off too and keeps native colour (#2150). Neither
+ * the setting nor the requested launch line is rewritten. */
+static void twin_refusal_record(NkTwinRefusal reason) {
+    if (!s_twin_from_key || s_twin_refusal != NK_TWIN_REFUSAL_NONE) return;
+    s_twin_refusal = reason;
+    twin_refusal_emit();
+}
 
 /* SR_GPU_TWIN_COLOR: unset, empty, "0" or "off" is 0 (off); "1" is 1 (full colour); "native" is 2
  * (the twin with native colour). Any other value is -1: refused, and the twin stays off. */
@@ -4496,6 +4523,7 @@ static void twin_off_for_run(const char *what) {
         char why[96];
         snprintf(why, sizeof(why), "%s could not be allocated", what);
         ace_feature_unavailable(ACE_FEATURE_TWIN, why);
+        twin_refusal_record(NK_TWIN_REFUSAL_ALLOCATION);
     }
     int drained = cmd_drain(GEGPU_BOUNDARY_LIFETIME);
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -9965,7 +9993,34 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
+     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
+     * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
+     * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
+     * pixel is covered and sampled where it lies, as a strip's are. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    int frac = 0;
+    float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        int ixa, ixb, iya, iyb;
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
+        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
+        const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
+        const GeVtx *pv[2] = { p0, p1 };
+        qx[0] = ge_sprite_snap(pv[xl]->x); qx[1] = ge_sprite_snap(pv[1 - xl]->x);
+        qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
+        qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
+        qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
+        frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
+    }
+    /* The draw can cover device samples even when an axis spans no guest pixel centre.
+     * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
+    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
+    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
+    if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
+    const int guest_span = xb > xa && yb > ya;
+    if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
@@ -9985,8 +10040,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
     float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
-    if (hm_level0_candidate(&b) &&
+    if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))
         hm_level0_apply(&b);
@@ -10006,7 +10062,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
-    if (s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
+    if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
         sprite_nearest_axis(&ua, &ub, xb - xa);
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
@@ -10023,16 +10079,17 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    put_vert(xa, ya, z, 1.0f, ua, va, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xb, yb, z, 1.0f, ub, vb, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        if (s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
+        if (!frac && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
             sprite_nearest_axis(&tua, &tub, xb - xa);
             sprite_nearest_axis(&tva, &tvb, yb - ya);
         }
@@ -10041,6 +10098,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
             uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
         }
+        if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
@@ -10052,9 +10110,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     if (!s_wing_dst) {
-        movie_note_write(s_cur, movie, 1, xa, ya, xb, yb);
+        movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
-        if (g_ace_hud_on) ace_hud_draw(&b, xa, ya, xb, yb);
+        if (g_ace_hud_on) ace_hud_draw(&b, sx0, sy0, sx1, sy1);
     }
     return cpu_profile_hook_leave(1);
 }
@@ -10062,9 +10120,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 /* Lines draw ge.c draw_line_vtx's pixels exactly: its DDA runs here, and each pixel becomes a
  * one-pixel quad carrying the values ge.c gives that pixel, constant across it (a run of pixels
  * on one row or column with equal values shares one quad). The PSP steps the major axis one
- * pixel at a time from the first endpoint's pixel, leaves the last endpoint's pixel out, and
- * takes the minor coordinate at the centre of each major-axis pixel, truncated
- * (PSP-GE-RASTER-001 e-line0..2); colour, depth and fog are interpolated at that centre with the
+ * pixel at a time over the pixels whose diamond the segment leaves (ge_line_span, fitted to the
+ * measurements on #3340), and takes the minor coordinate at the centre of each major-axis pixel,
+ * truncated (PSP-GE-RASTER-001 e-line0..3); colour, depth and fog are interpolated at that centre with the
  * parameter clamped to the segment and truncated; a pixel outside the depth range is dropped.
  * psp.frag then runs the same fragment stage as for any primitive.
  *
@@ -10120,23 +10178,23 @@ static int line_same(const LinePx *a, const LinePx *b) {
 }
 
 /* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
- * pixel count. */
+ * pixel count, which ge_line_span (ge_shared.h) takes from the PSP's diamond-exit rule (#3340): the
+ * first and the last major-axis pixel can be left out, and a segment can draw no pixel. */
 typedef struct LineDda { float len, a_major, d_major, a_minor, d_minor; int steps, xmajor, p0, dir; } LineDda;
 
 static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
     const float dx = B->x - A->x, dy = B->y - A->y;
     d->len = fmaxf(fabsf(dx), fabsf(dy));
-    d->steps = (int)d->len;
-    if (d->steps < 1) d->steps = 1;
-    if (d->steps > 2048) d->steps = 2048;
 #if SR_GPU_LINE_MUTANT == 4
-    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : fabsf(dx) >= fabsf(dy);
+    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : ge_line_xmajor(A->x, A->y, B->x, B->y);
 #else
-    d->xmajor = fabsf(dx) >= fabsf(dy);
+    d->xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
 #endif
     d->a_major = d->xmajor ? A->x : A->y; d->d_major = d->xmajor ? dx : dy;
     d->a_minor = d->xmajor ? A->y : A->x; d->d_minor = d->xmajor ? dy : dx;
-    d->p0 = (int)floorf(d->a_major); d->dir = d->d_major < 0.0f ? -1 : 1;
+    d->dir = d->d_major < 0.0f ? -1 : 1;
+    ge_line_span(A->x, A->y, B->x, B->y, d->xmajor, &d->p0, &d->steps);
+    if (d->steps > 2048) d->steps = 2048;
 }
 
 /* The unclamped parameter of the centre of major-axis pixel `p`. */
@@ -11298,6 +11356,9 @@ void gegpu_ace_stats(GeGpuAceStats *out) {
 /* Make the run's twin resources (s_twin). Called by gegpu_init before any target exists; a
  * failure leaves the twin off. `color`: the twin's pass skips dither and the 16-bit colour snap. */
 static int twin_init(int color) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_twin_refusal == 2) return 0;
+#endif
     VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u };
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -11517,12 +11578,16 @@ static int gegpu_init_parts(void) {
         VkFormatProperties cf, df;
         vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &cf);
         vkGetPhysicalDeviceFormatProperties(s_pdev, s_depth_fmt, &df);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (s_selftest_twin_refusal == 1) df.optimalTilingFeatures &= ~blit;
+#endif
         if ((cf.optimalTilingFeatures & blit) != blit || (df.optimalTilingFeatures & blit) != blit) {
             fprintf(stderr, "TWIN: unavailable (no nearest blit of RGBA8 and %s on this GPU): native "
                     "colour at render scale %dx\n", s_depth32 ? "D32" : "D16", s_scale);
             if (s_twin_from_key)
                 ace_feature_unavailable(ACE_FEATURE_TWIN, s_depth32 ? "no nearest blit of RGBA8 and D32 on this GPU"
                                                                     : "no nearest blit of RGBA8 and D16 on this GPU");
+            twin_refusal_record(NK_TWIN_REFUSAL_FORMAT_BLIT);
             twin_req = 0;
             s_twin_unavailable = 1;
             if (s_ssaa > 1) ace_set_ssaa_effective(1, "the host twin, which renders its samples, is unavailable");
@@ -11807,6 +11872,7 @@ static int gegpu_init_parts(void) {
         fprintf(stderr, "TWIN: unavailable (the GPU could not make it): native colour at render "
                 "scale %dx\n", s_scale);
         if (s_twin_from_key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the GPU could not make it");
+        twin_refusal_record(NK_TWIN_REFUSAL_STARTUP);
         twin_release();
         s_twin_unavailable = 1;
         if (s_ssaa > 1) ace_set_ssaa_effective(1, "the host twin, which renders its samples, could not be made");
@@ -11820,6 +11886,7 @@ static int gegpu_init_parts(void) {
             fprintf(stderr, "TWIN: unavailable (no memory for its vertices): native colour at render scale "
                     "%dx\n", s_scale);
             if (s_twin_from_key) ace_feature_unavailable(ACE_FEATURE_TWIN, "no memory for its vertices");
+            twin_refusal_record(NK_TWIN_REFUSAL_ALLOCATION);
             twin_release();
             s_twin_unavailable = 1;
             ace_set_ssaa_effective(1, "no memory for the host twin's vertices");
@@ -11903,6 +11970,8 @@ static int gegpu_init_parts(void) {
 
 int gegpu_init(void) {
     s_dev = VK_NULL_HANDLE;   /* set by the first step, once sdl3vk lends its device */
+    s_twin_refusal = NK_TWIN_REFUSAL_NONE;
+    s_twin_refusal_reported = 0;
     if (gegpu_init_parts()) return 1;
     /* A failed init leaves nothing behind (the host falls back to the software renderer and
      * sdl3vk later destroys the device): what its steps made goes once the device is idle. */

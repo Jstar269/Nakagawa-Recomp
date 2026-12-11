@@ -20,6 +20,7 @@ job already uses, which is where the POSIX half actually means something.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from pathlib import Path
@@ -106,6 +107,7 @@ def _build_and_run(
     exe_stem: str,
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -162,24 +164,83 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    run = subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True, text=True,
-                         timeout=300)
-    test_case.assertEqual(
-        run.returncode, 0,
-        f"{test_source} failed:\n{run.stdout}\n{run.stderr}",
-    )
+    return _run_harness([str(out)], env, test_case, test_source, profile, extra_runs,
+                        passed_marker)
+
+
+def _run_harness(
+    argv: list[str],
+    env: dict[str, str],
+    test_case: unittest.TestCase,
+    label: str,
+    profile: Path,
+    extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
+) -> str:
+    """Run one harness and apply the gate's contract to it (see _finish_harness_run).
+
+    This is the spawn step of _build_and_run, which every native test below goes through,
+    so a test that drives this with a real command covers the delegation that carries the
+    contract to the real harnesses.
+    """
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
+                               passed_marker)
+
+
+def _named_not_run(returncode: int, stdout: str) -> str | None:
+    """The harness's own NOT_RUN reason, or None.
+
+    A harness that could not run one leg on this host names that leg with a "SKIP " line
+    and exits 77. A bare 77 names nothing and is a failure, so this cannot be used to hide
+    one: the reason text must come from the harness itself.
+    """
+    if returncode != 77:
+        return None
+    named = [line.strip() for line in stdout.splitlines()
+             if line.startswith("SKIP ") and line[len("SKIP "):].strip()]
+    return " ".join(named[:2]) if named else None
+
+
+def _finish_harness_run(
+    test_case: unittest.TestCase,
+    run: subprocess.CompletedProcess[str],
+    argv: list[str],
+    env: dict[str, str],
+    label: str,
+    profile: Path,
+    extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
+) -> str:
+    """The gate's contract for one harness run. Returns its stdout.
+
+    A named NOT_RUN (see _named_not_run) is reported as a unittest skip carrying the
+    harness's reason, after the extra modes and the developer-profile check still run, so
+    a red run never stands for a missing leg and a green one never does either. A bare
+    non-zero exit fails, and a 0 run must print `passed_marker` when one is given.
+    """
+    reason = _named_not_run(run.returncode, run.stdout)
+    if reason is None:
+        test_case.assertEqual(
+            run.returncode, 0,
+            f"{label} failed:\n{run.stdout}\n{run.stderr}",
+        )
+        if passed_marker is not None:
+            test_case.assertIn(passed_marker, run.stdout)
     # Other command-line modes of the same binary run against the same profile.
     for args in extra_runs:
-        mode = subprocess.run([str(out), *args], cwd=ROOT, env=env, capture_output=True,
+        mode = subprocess.run([*argv, *args], cwd=ROOT, env=env, capture_output=True,
                               text=True, timeout=300)
         test_case.assertEqual(
             mode.returncode, 0,
-            f"{test_source} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
+            f"{label} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
         )
     leaked = sorted(str(path.relative_to(profile)) for path in profile.rglob("*")
                     if "nakagawa" in path.name.lower())
     test_case.assertEqual(
-        leaked, [], f"{test_source} wrote into the developer's profile before isolating it")
+        leaked, [], f"{label} wrote into the developer's profile before isolating it")
+    if reason is not None:
+        test_case.skipTest(reason)
     return cast(str, run.stdout)
 
 
@@ -189,6 +250,120 @@ def _function_body(source: str, head: str) -> str:
         raise AssertionError(f"expected exactly one definition: {head}")
     start = source.index(head)
     return source[start:source.index("\n}\n", start) + 3]
+
+
+class HarnessExitContractTests(unittest.TestCase):
+    """The gate's contract for one native harness run (#3862).
+
+    A harness that names a leg it could not run prints "SKIP ..." and exits 77; the gate
+    reports that as a skip carrying the reason. A bare 77 fails, and a 0 run must print
+    the passed marker its test names. Each outcome is asserted here against a fake run,
+    so deleting any half of the handling breaks a test on every host.
+    """
+
+    _MARKER = "ALL LAUNCH RESOLUTION TESTS PASSED"
+
+    def _finish(self, returncode: int, stdout: str, marker: str | None = None) -> str:
+        proxy = unittest.TestCase()
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            root = Path(tmp)
+            run = subprocess.CompletedProcess(["harness"], returncode, stdout, "")
+            return _finish_harness_run(proxy, run, [str(root / "harness")], {}, "harness",
+                                       root, (), marker)
+
+    def test_only_a_skip_line_names_a_not_run(self) -> None:
+        self.assertIsNone(_named_not_run(77, "nothing was skipped\n"))
+        self.assertIsNone(_named_not_run(0, "SKIP a zero exit is not a not-run\n"))
+        reason = _named_not_run(77, "SKIP ms-limit-over: the test folder is already 200 characters\n")
+        self.assertIsNotNone(reason)
+        self.assertIn("SKIP ms-limit-over", cast(str, reason))
+
+    def test_a_named_not_run_is_reported_as_a_skip(self) -> None:
+        with self.assertRaises(unittest.SkipTest) as caught:
+            self._finish(77, "SKIP ms-limit-over: the test folder is already 200 characters\n")
+        self.assertIn("SKIP ms-limit-over", str(caught.exception))
+
+    def test_a_77_without_a_named_skip_fails(self) -> None:
+        with self.assertRaises(AssertionError):
+            self._finish(77, "the harness stopped without naming a leg\n")
+
+    def test_a_skip_line_with_no_reason_names_nothing(self) -> None:
+        # A SKIP line must name its leg or reason: the prefix alone, however many spaces
+        # follow it, is a bare 77.
+        for text in ("SKIP \n", "SKIP    \n", "SKIP \t\n", "before\nSKIP  \nafter\n"):
+            with self.subTest(text=text):
+                self.assertIsNone(_named_not_run(77, text))
+                with self.assertRaises(AssertionError):
+                    self._finish(77, text)
+
+    def test_a_zero_run_without_the_marker_fails(self) -> None:
+        with self.assertRaises(AssertionError):
+            self._finish(0, "[LAUNCH_TEST] every subtest ran\n", self._MARKER)
+
+    def test_a_zero_run_with_the_marker_passes(self) -> None:
+        text = self._MARKER + "\n"
+        self.assertEqual(self._finish(0, text, self._MARKER), text)
+
+    def test_a_named_not_run_still_checks_the_profile_first(self) -> None:
+        # A leg the harness could not run must not hide a developer-profile leak: the
+        # profile check runs before the skip, so a leaked "nakagawa" folder fails the run
+        # instead of being skipped past.
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            root = Path(tmp)
+            (root / "nakagawa-leak").mkdir()
+            run = subprocess.CompletedProcess(
+                ["harness"], 77, "SKIP ms-limit-over: the test folder is already 200 characters\n", ""
+            )
+            # A SkipTest here would be reported as a skip, not a failure, so it is caught
+            # by name: the skip must come after the leak check, not before it.
+            try:
+                _finish_harness_run(unittest.TestCase(), run, [str(root / "harness")], {},
+                                    "harness", root)
+            except unittest.SkipTest:
+                self.fail("the skip was raised before the developer-profile check")
+            except AssertionError:
+                pass
+            else:
+                self.fail("a leaked developer-profile folder did not fail the run")
+
+    def test_a_real_command_is_held_to_the_same_contract(self) -> None:
+        # Drives the one function the gate spawns a harness through, with a real process.
+        # That _build_and_run uses it is held by the next test.
+        command = [sys.executable, "-c",
+                   "print('SKIP ms-limit-over: the test folder is already 200 characters'); "
+                   "raise SystemExit(77)"]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            with self.assertRaises(unittest.SkipTest) as caught:
+                _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp))
+        self.assertIn("SKIP ms-limit-over", str(caught.exception))
+
+    def test_a_failed_extra_run_fails_even_after_a_named_skip(self) -> None:
+        # The first run names a leg it could not run and exits 77; the extra mode of the
+        # same binary then exits 17. The skip must not stand for that failure.
+        script = ("import sys\n"
+                  "if '--extra' in sys.argv:\n"
+                  "    raise SystemExit(17)\n"
+                  "print('SKIP ms-limit-over: the test folder is already 200 characters')\n"
+                  "raise SystemExit(77)\n")
+        command = [sys.executable, "-c", script]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            try:
+                _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp),
+                             (("--extra",),))
+            except unittest.SkipTest:
+                self.fail("a failed extra run was reported as a skip")
+            except AssertionError as error:
+                self.assertIn("17", str(error))
+            else:
+                self.fail("a failed extra run did not fail the gate")
+
+    def test_every_native_harness_is_spawned_through_the_contract(self) -> None:
+        # _build_and_run is what every native test below runs its harness through. One that
+        # spawned the harness itself would run without this contract, and a host that names a
+        # NOT_RUN would then fail there while every test above stays green.
+        body = inspect.getsource(_build_and_run)
+        self.assertIn("return _run_harness(", body)
+        self.assertNotIn("subprocess.run([str(out)]", body)
 
 
 class NativeHostBackendTests(unittest.TestCase):
@@ -272,7 +447,8 @@ class NativeHostBackendTests(unittest.TestCase):
     def test_launch_resolution(self) -> None:
         """Sibling image discovery and writable save routing, on this host."""
         stdout = _build_and_run(
-            self, "tests/native/test_launch_resolution.c", "test_launch_resolution"
+            self, "tests/native/test_launch_resolution.c", "test_launch_resolution",
+            passed_marker="ALL LAUNCH RESOLUTION TESTS PASSED",
         )
         self.assertIn("ALL LAUNCH RESOLUTION TESTS PASSED", stdout)
 
@@ -729,6 +905,44 @@ class NativeHostExitSourceTests(unittest.TestCase):
                         "the overlay host's fonts must go before SDL shuts down")
         self.assertIn("s_pause_host = NULL;", release)
         self.assertIn("s_pause_host_tried = 0;", release)
+
+    def test_an_active_timing_package_refuses_the_acceptance_checkpoint(self) -> None:
+        """#3946 review: an active timing package rewrites game logic, so the acceptance checkpoint
+        must refuse it by name and never reach PASS. No selftest reaches gui_init or the checkpoint's
+        parse (both are outside gui-present-selftest); the full runtime is run for it, without a
+        window, by display-smoke-timing-package. This pins the source beside that run, as the Ace
+        refusal is pinned: dropping or inverting either check in these lines fails here."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        parse = _function_body(gui, "static void gui_headless_acceptance_parse(void) {")
+        refusal = ("    if (g_timing_package_on) {\n"
+                   '        fprintf(stderr, "TIMING_PACKAGE: the acceptance checkpoint needs an '
+                   'authentic run; refused\\n");\n'
+                   "        s_headless_accept_invalid = 1;\n"
+                   "        s_headless_accept_timing = 1;\n"
+                   "        return;\n"
+                   "    }\n")
+        self.assertTrue(refusal in parse, "an active timing package no longer refuses the checkpoint")
+        self.assertLess(parse.index("s_headless_accept_requested = 1;"), parse.index(refusal),
+                        "the timing refusal runs before the checkpoint is known to be asked for")
+        self.assertLess(parse.index(refusal), parse.index("strtoull("),
+                        "a frame target is read for a run whose timing package is active")
+        self.assertEqual(gui.count("s_headless_accept_timing = 1;"), 1,
+                         "the timing refusal is set somewhere other than the checkpoint's parse")
+        ready = _function_body(gui, "int gui_headless_acceptance_ready(void) {")
+        self.assertTrue("return s_headless_accept_requested && !s_headless_accept_invalid &&" in ready,
+                      "a refused checkpoint can still become ready")
+
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        event = ("    if (s_headless_accept_requested && s_headless_accept_timing) {\n"
+                 '        sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL '
+                 'reason=timing_package");\n'
+                 "        return;\n"
+                 "    }\n")
+        self.assertTrue(event in init, "a timing-package refusal is no longer named in the boot events")
+        self.assertLess(init.index("gui_headless_acceptance_parse();"), init.index(event))
+        for later in ("reason=invalid_frame_target", "reason=offscreen_presenter"):
+            self.assertLess(init.index(event), init.index(later),
+                            f"a timing-package run is reported as {later} instead")
 
 
     def test_pause_notice_is_wired_when_the_menu_is_unavailable(self) -> None:

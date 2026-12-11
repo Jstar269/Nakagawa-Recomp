@@ -215,6 +215,11 @@ typedef struct {
     int latin_index; /* 0..15 for a named ltnN.pgf, or -1 for a generic file */
     bool imported;
     bool replacement;
+    /* Left out by design, and no failure: a font the reader accepted that names no slot and
+     * is not named as one of the PSP's game fonts (nk_font_is_psp_font_filename), or a PSP's
+     * arib.pgf. A file the reader refused, and a file that is named for a game font and was
+     * not imported, are failures. */
+    bool not_game_font;
     char detail[NK_FONT_TEXT_MAX];
 } NkFontFileOutcome;
 
@@ -242,6 +247,27 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
  * write as a folder import. The name must be a single file component. */
 bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
                                NkFontImportResult *result, char *out_error, size_t error_len);
+
+/* nk_font_import_named_file for a file nk_font_check_named_file classified before, when the
+ * bytes or the name may have changed since (a second copy from a document provider):
+ * checked is that check's outcome, which must name a slot (false with out_error otherwise).
+ * The file is imported only when it still names the same slot and Latin index. When it names
+ * another, or no slot, or the reader refuses it or it cannot be read, nothing is written and
+ * its outcome says that it changed: a failure, never a file left out by design
+ * (not_game_font is false). */
+bool nk_font_import_checked_file(const char *user_data_root, const char *folder, const char *name,
+                                 const NkFontFileOutcome *checked, NkFontImportResult *result,
+                                 char *out_error, size_t error_len);
+
+/* Read and classify the named .pgf in folder as nk_font_import_named_file would, and stop
+ * there: the outcome says which slot or Latin index the file names, or why it is refused.
+ * Nothing is written and no font cache is touched. */
+bool nk_font_check_named_file(const char *folder, const char *name, NkFontImportResult *result,
+                              char *out_error, size_t error_len);
+
+/* True for the file names of the PSP's eighteen game fonts, in any letter case: ltn0.pgf to
+ * ltn15.pgf, jpn0.pgf and kr0.pgf. */
+bool nk_font_is_psp_font_filename(const char *name);
 
 /* Remove the imported font for each slot with remove[slot] set. Deletes only the cache's slot
  * files. A slot's manifest entry is dropped once its file is gone, deleted now or already

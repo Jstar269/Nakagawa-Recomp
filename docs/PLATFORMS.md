@@ -7,6 +7,9 @@ documents the current renderer and codec decisions.
 
 ## Support tiers
 
+A tier says how far the port has come, not who can play on it. **Exists** means the project builds and tests
+it; the Scope column says what that covers. Only Windows 11 x64 has a player release to download and play on.
+
 | Tier | Target | Scope |
 | --- | --- | --- |
 | Exists | Windows x64 | Windows 11 player and runtime. |

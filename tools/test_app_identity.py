@@ -532,9 +532,9 @@ class BuildSystemTextTests(unittest.TestCase):
 
     def test_the_renamed_player_hands_its_identity_to_the_builds_it_starts(self):
         builder = _source("src/player/package_builder.c")
-        self.assertEqual(builder.count("#ifdef NK_APP_IDENTITY_RENAMED"), 2)
-        self.assertIn('envp[used++] = "NK_APP_NAME=" NK_APP_NAME;', builder)
-        self.assertIn('envp[used] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;', builder)
+        self.assertEqual(builder.count("#ifdef NK_APP_IDENTITY_RENAMED"), 1)
+        self.assertIn('envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;', builder)
+        self.assertIn('envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;', builder)
 
 
 class MakefileTests(unittest.TestCase):

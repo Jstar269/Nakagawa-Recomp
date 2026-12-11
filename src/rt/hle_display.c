@@ -1172,6 +1172,21 @@ int nk_ace_load_skip_wait(CpuState *s, const char *site, uint32_t pc) {
     return 1;
 }
 
+/* vblank_wait_test_first (docs/ENHANCEMENT_CONTRACT.md section 9.2): the generated site has found
+ * that a VBLANK already came while the logic update ran, so the title's wait loop would leave after
+ * this wait anyway; the update starts now instead of one whole period later. The block is the load
+ * skip's (above), for the same reason: a title may release a lock just before this wait (Hot Shots
+ * Tennis signals a semaphore there), and a thread waiting on it, of any priority, must run as it
+ * would during the stock wait. */
+int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc) {
+    (void)site;
+    (void)pc;
+    if (!sched_wait_permitted()) return 0;
+    sched_delay_current_dispatching(1u);
+    s->r[2] = 0u;
+    return 1;
+}
+
 /* The public multi-wait contract blocks through the requested number of
  * vertical periods, then returns at the following VBLANK start. The CB form
  * also services the caller's callbacks in each period. */

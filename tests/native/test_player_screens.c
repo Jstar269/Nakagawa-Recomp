@@ -245,14 +245,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      "RETRY PACKAGE CHECK", "◆", 0xC29AF4FFu,
@@ -260,35 +260,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      "BUILD PACKAGE", "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      "Player launch stops at the package boundary.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul}
+     NULL, NULL, false, false, 0ul, 0ul, false}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -300,28 +300,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul}
+     NULL, NULL, false, false, 0ul, 0ul, false}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -332,14 +332,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul},
+     NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul}
+     NULL, NULL, false, false, 0ul, 0ul, false}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -384,6 +384,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
                FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
+               /* PSP fonts on Android (#4031). */
+               FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
@@ -403,6 +405,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_SAVES, FLOW_PAGE_SAVES_RESTORE, FLOW_PAGE_SAVES_REPLACE,
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
+               /* Build for Android (#3956): the title page's button, the dialog before an
+                  APK is chosen, building, the result card, a failure and the NDK screen. */
+               FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID, FLOW_PAGE_ANDROID_BUILDING,
+               FLOW_PAGE_ANDROID_READY, FLOW_PAGE_ANDROID_FAILED, FLOW_PAGE_ANDROID_NDK,
                FLOW_PAGE_QUEUE, FLOW_PAGE_QUEUE_PAUSED, FLOW_PAGE_QUEUE_HELD,
                FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
@@ -519,9 +525,11 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
             disc.disc_id = "TEST00001";
             rows = k_disc_rows_fonts;
             count = sizeof(k_disc_rows_fonts) / sizeof(k_disc_rows_fonts[0]);
+            disc.fonts_hint = true; /* #4031: the fonts row is not Ready */
             break;
         case FLOW_DISC_BLOCKED:
             disc.kind = PLAYER_UI_DISC_BLOCKED;
+            disc.fonts_hint = true; /* its fonts row is not Ready either, but nothing is added */
             disc.reason = "Nakagawa couldn't decrypt the game's program: it uses an encryption "
                           "Nakagawa doesn't cover yet. You can put a decrypted EBOOT.elf from your own copy in "
                           "D:/Synthetic Players/Long User Name/Nakagawa Recomp/data/runtime/"
@@ -585,7 +593,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
         : which == FLOW_SETTINGS_BUILD_CACHE ? PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE
-        : which == FLOW_SETTINGS_FONTS ? PLAYER_UI_SETTINGS_PAGE_FONTS
+        : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
+            ? PLAYER_UI_SETTINGS_PAGE_FONTS
         : which == FLOW_SETTINGS_ACCESSIBILITY ? PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
                 which == FLOW_SETTINGS_ACE_TITLE
@@ -852,7 +861,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             "Nakagawa couldn't reach GitHub. Check your internet connection and try again "
             "later. Nothing was changed.";
     }
-    if (which == FLOW_SETTINGS_FONTS) {
+    if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
+        if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
             settings.font_lines[settings.font_line_count++] = k_font_lines[i];
         }
@@ -1589,6 +1599,56 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         steam.logical_width = g_flow_width;
         steam.logical_height = g_flow_height;
         return player_ui_screen_steam(ui, &steam);
+    }
+    if (which == FLOW_PAGE_TITLE_ANDROID) {
+        /* #3956: a disc's title page with Add to Steam, Build for Android, Report a problem
+           and Remove from library in one row. */
+        static PlayerUiTitle fixture;
+        PlayerUiTitleModel title;
+        fixture = k_titles[3];
+        fixture.can_remove = true;
+        fixture.can_add_to_steam = true;
+        fixture.can_build_for_android = true;
+        memset(&title, 0, sizeof(title));
+        title.title = &fixture;
+        title.title_index = 3u;
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        return player_ui_screen_title(ui, &title);
+    }
+    if (which == FLOW_PAGE_ANDROID || which == FLOW_PAGE_ANDROID_BUILDING ||
+        which == FLOW_PAGE_ANDROID_READY || which == FLOW_PAGE_ANDROID_FAILED ||
+        which == FLOW_PAGE_ANDROID_NDK) {
+        /* #3956: no APK yet; building with a long APK name; the result card with a long
+           folder; a refusal with its log; and the NDK screen. */
+        PlayerUiAndroidModel android;
+        memset(&android, 0, sizeof(android));
+        android.title = "Synthetic Untested Fixture";
+        android.title_index = 3u;
+        if (which != FLOW_PAGE_ANDROID) {
+            android.apk_name = "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk";
+        }
+        if (which == FLOW_PAGE_ANDROID_BUILDING) {
+            android.stage = PLAYER_UI_ANDROID_BUILDING;
+            android.progress = "Compiling the game for arm64";
+            android.parts_done = 12u;
+            android.parts_total = 48u;
+        } else if (which == FLOW_PAGE_ANDROID_READY) {
+            android.stage = PLAYER_UI_ANDROID_READY;
+            android.folder = "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\exports"
+                             "\\android\\TEST00005";
+        } else if (which == FLOW_PAGE_ANDROID_FAILED) {
+            android.stage = PLAYER_UI_ANDROID_FAILED;
+            android.problem = "the APK has no libSDL3.so for arm64-v8a, so the game can't be "
+                              "linked for it. Choose the Nakagawa APK from the release page.";
+            android.log_path = "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\logs"
+                               "\\build_TEST00005_android.log";
+        } else if (which == FLOW_PAGE_ANDROID_NDK) {
+            android.stage = PLAYER_UI_ANDROID_NDK_MISSING;
+        }
+        android.logical_width = g_flow_width;
+        android.logical_height = g_flow_height;
+        return player_ui_screen_android(ui, &android);
     }
     if (which == FLOW_PAGE_QUEUE || which == FLOW_PAGE_QUEUE_PAUSED ||
         which == FLOW_PAGE_QUEUE_HELD) {
@@ -2864,7 +2924,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_CHEATS + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ANDROID + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -3738,6 +3798,17 @@ static void test_disc_cards(void) {
     CHECK(dump_flow_case(FLOW_DISC_UNTESTED, dump, sizeof(dump)) &&
               strstr(dump, "Not tested with this game yet") != NULL,
           "an untested disc says so in plain words");
+    /* #4031: adding a game points to Settings, PSP fonts while a font is not the user's own;
+       a disc that is not added, or one whose fonts are all the user's own, does not. */
+    CHECK(dump_flow_case(FLOW_DISC_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "Optional: add your PSP's own fonts") != NULL,
+          "a disc card with fonts missing points to Settings, PSP fonts");
+    CHECK(dump_flow_case(FLOW_DISC_SUPPORTED, dump, sizeof(dump)) &&
+              strstr(dump, "Optional: add your PSP's own fonts") == NULL,
+          "a disc card with every font the user's own has no fonts pointer");
+    CHECK(dump_flow_case(FLOW_DISC_BLOCKED, dump, sizeof(dump)) &&
+              strstr(dump, "Optional: add your PSP's own fonts") == NULL,
+          "a disc that can't be added has no fonts pointer");
     CHECK(dump_flow_case(FLOW_DISC_BLOCKED, dump, sizeof(dump)) &&
               strstr(dump, "ADD TO LIBRARY") == NULL &&
               strstr(dump, "couldn't decrypt the game's program") != NULL &&
@@ -4589,6 +4660,38 @@ static void test_settings_pages(void) {
         }
         g_flow_text_size_pct = saved_text;
     }
+    {
+        /* A GPU may refuse both preset parts. Both complete paragraphs must remain readable
+         * in the existing scrolling detail panel, including the smallest/largest-text view. */
+        char refused[512];
+        int n = snprintf(refused, sizeof(refused), NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED),
+                         "Ultra");
+        CHECK(n > 0 && (size_t)n < sizeof(refused), "preset refusal prefix fits");
+        if (n > 0 && (size_t)n < sizeof(refused)) {
+            int tail = snprintf(refused + n, sizeof(refused) - (size_t)n, "\n\n%s",
+                                NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
+            CHECK(tail > 0 && (size_t)tail < sizeof(refused) - (size_t)n, "both preset refusals fit");
+            g_enhanced_preset_note = refused;
+            /* enhanced_panel_reads joins rendered lines with spaces. Keep the actual model's
+             * paragraph break, but compare every rendered word in that helper's form. */
+            char rendered[512];
+            memcpy(rendered, refused, (size_t)n);
+            int joined = snprintf(rendered + n, sizeof(rendered) - (size_t)n, " %s",
+                                  NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
+            CHECK(joined > 0 && (size_t)joined < sizeof(rendered) - (size_t)n,
+                  "whole rendered refusal text fits");
+            const int saved_text = g_flow_text_size_pct;
+            g_flow_text_size_pct = 150;
+            CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 960, 540,
+                                       "Graphics preset", "Ultra",
+                                       "Applies to every game in Enhanced and Ace, not in "
+                                       "Authentic. A game's own part choices come first.",
+                                       rendered, true),
+                  "both device refusals can be read whole at 960x540 and 150% text");
+            g_flow_text_size_pct = saved_text;
+        }
+    }
+    g_enhanced_preset_note = NULL;
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_ACE_MODE;
     CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 1280, 720, "Play mode", "Enhanced",
                                "The default for every game; each game's page can choose its "
@@ -4983,9 +5086,11 @@ static void test_settings_pages(void) {
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
     /* #2007: "Online mode" has nothing to switch yet, so the options step and the Online and
-       developer page say so in one line and offer no switch, News or Reports button. */
+       developer page offer no switch, News or Reports button. #4259: their one line tells the
+       player to turn on online features in Settings, never that none are built. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              strstr(dump, "Online features aren't built yet") != NULL &&
+              strstr(dump, "Turn on online features in Settings.") != NULL &&
+              strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL && strstr(dump, "NEWS:") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
               strstr(dump, "\"ONLINE PLAY: ") != NULL &&
@@ -5169,7 +5274,8 @@ static void test_settings_pages(void) {
                                              "Online mode is on in your settings"),
           "wizard Options keeps the stored Online mode sentence beside its button at design size");
     CHECK(dump_flow_case(FLOW_WIZ_OPTIONS, dump, sizeof(dump)) &&
-              strstr(dump, "Online features aren't built yet") != NULL &&
+              strstr(dump, "Turn on online features in Settings.") != NULL &&
+              strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS).kind ==
                   PLAYER_UI_ACTION_NONE,
@@ -10129,7 +10235,14 @@ static int capture_screens(const char *directory) {
             /* #2639: the Cheats panel with every row state, with the setting off, and empty. */
             {FLOW_PAGE_CHEATS, "flow-cheats", PLAYER_UI_ID_CHEATS_SWITCH},
             {FLOW_PAGE_CHEATS_OFF, "flow-cheats-off", PLAYER_UI_ID_CHEATS_SWITCH},
-            {FLOW_PAGE_CHEATS_NONE, "flow-cheats-none", PLAYER_UI_ID_CHEATS_SWITCH}
+            {FLOW_PAGE_CHEATS_NONE, "flow-cheats-none", PLAYER_UI_ID_CHEATS_SWITCH},
+            /* #3956: Build for Android, from the title page's button to the result card. */
+            {FLOW_PAGE_TITLE_ANDROID, "title-build-for-android", PLAYER_UI_ID_TITLE_ANDROID},
+            {FLOW_PAGE_ANDROID, "android-choose-apk", PLAYER_UI_ID_ANDROID_CHOOSE},
+            {FLOW_PAGE_ANDROID_BUILDING, "android-building", PLAYER_UI_ID_ANDROID_BACK},
+            {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER},
+            {FLOW_PAGE_ANDROID_FAILED, "android-failed", PLAYER_UI_ID_ANDROID_BUILD},
+            {FLOW_PAGE_ANDROID_NDK, "android-ndk-needed", PLAYER_UI_ID_ANDROID_CHECK_AGAIN}
         };
         g_enhanced_value[PLAYER_PART_TEXSCALE] = "4x";
         g_enhanced_value[PLAYER_PART_SMART2D] = "On";
@@ -11215,6 +11328,38 @@ static void test_add_to_steam_dialog(void) {
     action = activate_title_button(PLAYER_UI_ID_TITLE_STEAM, &title);
     CHECK(action.kind == PLAYER_UI_ACTION_ADD_TO_STEAM && action.title_index == 3u,
           "Add to Steam asks for the dialog for that title");
+    /* #4002: the button only where a shortcut can be written. Windows (above) and Linux offer
+       it; Android, macOS and other POSIX hosts, whose dialog could only say it is
+       unavailable, do not, and no press there opens it. */
+    {
+        static const struct {
+            NkHostKind host;
+            bool offered;
+            const char *what;
+        } hosts[] = {
+            {NK_HOST_LINUX, true, "a Linux title page offers Add to Steam"},
+            {NK_HOST_ANDROID, false, "an Android title page offers no Add to Steam"},
+            {NK_HOST_MACOS, false, "a macOS title page offers no Add to Steam"},
+            {NK_HOST_OTHER_POSIX, false, "another POSIX host's title page offers no Add to Steam"},
+        };
+        for (size_t i = 0u; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+            title.host = hosts[i].host;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &title);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK((strstr(dump, "ADD TO STEAM") != NULL) == hosts[i].offered, hosts[i].what);
+            action = activate_title_button(PLAYER_UI_ID_TITLE_STEAM, &title);
+            CHECK((action.kind == PLAYER_UI_ACTION_ADD_TO_STEAM) == hosts[i].offered,
+                  hosts[i].what);
+        }
+        title.host = NK_HOST_WINDOWS;
+        CHECK(nk_steam_host_supported(NK_HOST_WINDOWS) && nk_steam_host_supported(NK_HOST_LINUX) &&
+                  !nk_steam_host_supported(NK_HOST_ANDROID) &&
+                  !nk_steam_host_supported(NK_HOST_MACOS) &&
+                  !nk_steam_host_supported(NK_HOST_OTHER_POSIX),
+              "Add to Steam's host answer is Windows and Linux only");
+    }
     fixture.can_add_to_steam = false;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &title);
@@ -11296,6 +11441,318 @@ static void test_add_to_steam_dialog(void) {
         CHECK(flow_case_shows(FLOW_PAGE_STEAM_ACCOUNTS, 960, 540, "Steam is running") &&
                   flow_case_shows(FLOW_PAGE_STEAM, 960, 540, "nakagawa-backup-20261108"),
               "at 960 x 540 the result, with its backup's name, is on screen");
+    }
+}
+
+static PlayerUiAction activate_android_button(NkUiId id, const PlayerUiAndroidModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_android(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+static unsigned android_op(PlayerUiAction action) {
+    return action.kind == PLAYER_UI_ACTION_ANDROID ? (unsigned)action.primary : 0u;
+}
+
+/* The control the Build for Android dialog gives focus to on its own. */
+static NkUiId android_default_focus(const PlayerUiAndroidModel *model) {
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiId focused = 0u;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return 0u;
+    set_test_viewport(ui, 1280, 800);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_android(ui, model);
+        (void)end_frame(ui);
+    }
+    focused = nk_ui_focused(ui);
+    nk_ui_destroy(ui);
+    return focused;
+}
+
+/* #3956: the title page offers Build for Android (Experimental) for a game on a PC, and its
+   dialog says what it makes and that nothing is sent, keeps Build off until an APK is
+   chosen, shows the build with Stop build, then a card with the export's folder and how to
+   copy it to the phone, a failure with its log, and for a missing NDK one screen that names
+   the version and how to install it. Every case fits 960 x 540. */
+static void test_build_for_android_dialog(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiTitleModel title;
+    PlayerUiTitle fixture;
+    PlayerUiAndroidModel android;
+    PlayerUiAction action;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Build for Android UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+
+    fixture = k_titles[3];
+    fixture.can_build_for_android = true;
+    memset(&title, 0, sizeof(title));
+    title.title = &fixture;
+    title.title_index = 3u;
+    title.logical_width = 1280.0f;
+    title.logical_height = 800.0f;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &title);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "BUILD FOR ANDROID (EXPERIMENTAL)") != NULL,
+          "a game's title page on a PC offers Build for Android (Experimental)");
+    action = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID, &title);
+    CHECK(action.kind == PLAYER_UI_ACTION_BUILD_FOR_ANDROID && action.title_index == 3u,
+          "Build for Android asks for the dialog for that title");
+    fixture.can_build_for_android = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &title);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "BUILD FOR ANDROID") == NULL,
+          "a game that can't be built, or the Android app itself, offers no Build for Android");
+
+    memset(&android, 0, sizeof(android));
+    android.title = "Synthetic Untested Fixture";
+    android.title_index = 3u;
+    android.logical_width = 1280.0f;
+    android.logical_height = 800.0f;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL &&
+              strstr(dump, "Nakagawa sends nothing anywhere") != NULL &&
+              strstr(dump, "Enhanced and Ace aren't in it") != NULL,
+          "the dialog names the game, says nothing is sent and that it is the original game");
+    /* Review of #3996: a needed build tools download comes first, after its consent card, so
+       the dialog never says nothing downloads. */
+    CHECK(strstr(dump, "asks before downloading") != NULL &&
+              strstr(dump, "downloads the Android NDK") != NULL &&
+              strstr(dump, "downloads nothing") == NULL,
+          "the dialog says it asks before a build tools download and never downloads the NDK");
+    CHECK(strstr(dump, "None chosen.") != NULL, "with no APK the dialog says to choose one");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_CHOOSE,
+          "with no APK, Choose APK has the focus");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "with no APK there is no Build");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_CHOOSE, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_CHOOSE_APK && action.title_index == 3u,
+          "Choose APK asks for the file picker");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BACK, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the dialog");
+
+    android.apk_name = "nakagawa-android-arm64.apk";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "nakagawa-android-arm64.apk") != NULL && strstr(dump, "None chosen.") == NULL,
+          "the APK chosen shows by its file name");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BUILD,
+          "with an APK, Build has the focus");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_BUILD && action.title_index == 3u,
+          "Build starts the build for Android of this title");
+    android.blocked = "Another game is building.";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Another game is building.") != NULL,
+          "while another build runs the dialog says why Build waits");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "while another build runs there is no Build");
+    android.blocked = NULL;
+    android.replaces_other_image = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Another image of this game") != NULL &&
+              strstr(dump, "replaces it") != NULL,
+          "another image's export in the same folder: the dialog says Build replaces it");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_BUILD,
+          "Build still builds this image, replacing the other's");
+    android.replaces_other_image = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Another image of this game") == NULL,
+          "with no other image's export there is nothing to replace");
+
+    android.stage = PLAYER_UI_ANDROID_BUILDING;
+    android.progress = "Compiling the game";
+    android.parts_done = 3u;
+    android.parts_total = 9u;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Building for Android: Compiling the game (3 of 9 parts)") != NULL &&
+              strstr(dump, "the build goes on") != NULL,
+          "while it builds the dialog says what it is doing and that Back doesn't stop it");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BACK,
+          "while it builds, Back has the focus, not Stop build");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_STOP, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_STOP, "Stop build stops the build");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_CHOOSE, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "while it builds the APK can't be changed");
+
+    android.stage = PLAYER_UI_ANDROID_READY;
+    android.folder = "C:\\Nakagawa data\\exports\\android\\TEST00005";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "ANDROID PACKAGE READY") != NULL &&
+              /* The dump escapes each backslash. */
+              strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
+          "the result card says the package is ready and where it is");
+    /* Wrapped text is dumped a line at a time. */
+    CHECK(strstr(dump, "Android/data/io.github.jstar269.nakagawa/files/package-import/") != NULL &&
+              strstr(dump, "choose Import and") != NULL,
+          "the result card says where it goes on the phone and what to choose there");
+    CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
+    {
+        /* Review of #3996: once built the result card leads, before the APK and the buttons. */
+        const char *ready = strstr(dump, "ANDROID PACKAGE READY");
+        const char *choose = strstr(dump, "CHOOSE APK");
+        CHECK(ready != NULL && choose != NULL && ready < choose &&
+                  strstr(dump, "Nakagawa sends nothing anywhere") == NULL,
+              "once built the result card leads the dialog");
+    }
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_OPEN_FOLDER, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_OPEN_FOLDER, "Open folder shows the export");
+
+    android.stage = PLAYER_UI_ANDROID_FAILED;
+    android.problem = "the APK has no libSDL3.so for arm64-v8a.";
+    android.log_path = "C:\\Nakagawa data\\logs\\build_TEST00005_android.log";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "The Android package wasn't built: the APK has no libSDL3.so") != NULL &&
+              strstr(dump, "build_TEST00005_android.log") != NULL,
+          "a failure says what the build said and where its log is");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_BUILD, "after a failure Build tries again");
+
+    android.stage = PLAYER_UI_ANDROID_NDK_MISSING;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Android NDK needed") != NULL &&
+              strstr(dump, "30.0.16248370 where") != NULL &&
+              strstr(dump, "Android Studio installs it") != NULL &&
+              strstr(dump, "open Android Studio") != NULL &&
+              strstr(dump, "tick NDK (Side by") != NULL,
+          "without the NDK one screen names the version, where it is looked for and how to "
+          "install it");
+    /* Review of #3996: nk_cli.py takes the NDK that ANDROID_NDK_HOME names at any version, so
+       the screen doesn't say another version won't do. */
+    CHECK(strstr(dump, "won't do") == NULL,
+          "the NDK screen claims no version rule the build doesn't apply");
+    CHECK(strstr(dump, "CHOOSE APK") == NULL && strstr(dump, "None chosen.") == NULL,
+          "the NDK screen is about the NDK alone");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_CHECK_AGAIN,
+          "the NDK screen gives Check again the focus");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_CHECK_AGAIN, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_CHECK_AGAIN,
+          "Check again looks for the NDK again");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BACK, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_BACK, "the NDK screen's Back leaves");
+    nk_ui_destroy(ui);
+
+    {
+        static const FlowCase cases[] = {FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID,
+                                         FLOW_PAGE_ANDROID_BUILDING, FLOW_PAGE_ANDROID_READY,
+                                         FLOW_PAGE_ANDROID_FAILED, FLOW_PAGE_ANDROID_NDK};
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
+                  "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
+        }
+        CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "package-import") &&
+                  flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
+              "at 960 x 540 the copy steps and Check again are on screen");
+    }
+    {
+        /* Review of #3996: at 125% and 150% text the copy steps and Open folder of the
+           result card are on screen as it opens, at the minimum window and at 1280 x 720. */
+        static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+        static const int pcts[] = {125, 150};
+        const int saved = g_flow_text_size_pct;
+        for (size_t p = 0u; p < sizeof(pcts) / sizeof(pcts[0]); ++p) {
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[160];
+                g_flow_text_size_pct = pcts[p];
+                (void)snprintf(message, sizeof(message),
+                               "at %d x %d with %d%% text the result card's copy steps and Open "
+                               "folder are on screen unscrolled",
+                               sizes[z].w, sizes[z].h, pcts[p]);
+                CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
+                                      "package-import") &&
+                          flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
+                                          "OPEN FOLDER"),
+                      message);
+            }
+        }
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* The control each stage the dialog reaches leads to (the player's focus on a change),
+           and that it is a live control on that stage's screen. */
+        static const struct { PlayerUiAndroidStage stage; NkUiId id; } leads[] = {
+            {PLAYER_UI_ANDROID_CHOOSE, PLAYER_UI_ID_ANDROID_BUILD},
+            {PLAYER_UI_ANDROID_BUILDING, PLAYER_UI_ID_ANDROID_BACK},
+            {PLAYER_UI_ANDROID_READY, PLAYER_UI_ID_ANDROID_OPEN_FOLDER},
+            {PLAYER_UI_ANDROID_FAILED, PLAYER_UI_ID_ANDROID_BUILD},
+            {PLAYER_UI_ANDROID_NDK_MISSING, PLAYER_UI_ID_ANDROID_CHECK_AGAIN}};
+        PlayerUiAndroidModel model;
+        memset(&model, 0, sizeof(model));
+        model.title = "Synthetic Untested Fixture";
+        model.title_index = 3u;
+        model.apk_name = "nakagawa-android-arm64.apk";
+        model.folder = "D:\\Nakagawa data\\exports\\android\\TEST00005";
+        model.problem = "the APK has no libSDL3.so for arm64-v8a.";
+        for (size_t i = 0u; i < sizeof(leads) / sizeof(leads[0]); ++i) {
+            PlayerUiAction pressed;
+            char message[120];
+            model.stage = leads[i].stage;
+            pressed = activate_android_button(player_ui_android_focus_for(leads[i].stage), &model);
+            (void)snprintf(message, sizeof(message),
+                           "stage %d leads to its own live control", (int)leads[i].stage);
+            CHECK(player_ui_android_focus_for(leads[i].stage) == leads[i].id &&
+                      pressed.kind != PLAYER_UI_ACTION_NONE,
+                  message);
+        }
     }
 }
 
@@ -12362,6 +12819,110 @@ static void test_safe_area_pixel_rect(void) {
     CHECK(r.x0 == 0 && r.y0 == 0 && r.x1 == 800 && r.y1 == 600, "a window with no size is the whole");
 }
 
+/* #4034: only a PC can find a PSP connected by USB, so on Android neither the game page's font
+   note nor the wizard's Fonts step offers Get fonts from my PSP or tells the user to connect the
+   PSP by USB. The note offers Choose font files, which asks for Settings > PSP fonts and its
+   picker, and the step keeps Choose font files and Remove imported fonts. A PC keeps the search. */
+static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *title,
+                                          const PlayerUiWizardModel *wizard, NkUiId activate_id,
+                                          char *dump, size_t dump_size) {
+    PlayerUiAction result;
+    if (activate_id != 0u) {
+        NkUiEvent activate;
+        nk_ui_focus(ui, activate_id);
+        memset(&activate, 0, sizeof(activate));
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_push_event(ui, &activate);
+    }
+    nk_ui_begin(ui, 0.0);
+    result = title != NULL ? player_ui_screen_title(ui, title) : player_ui_screen_wizard(ui, wizard);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, dump_size);
+    return result;
+}
+
+static void test_android_fonts_offer_no_psp_search(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    NkUi *ui;
+    PlayerUiTitleModel title;
+    PlayerUiWizardModel wizard;
+    PlayerUiAction act;
+    static char dump[CASE_DUMP_CAP];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the font routes");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+
+    memset(&title, 0, sizeof(title));
+    title.title = &k_titles[6];
+    title.title_index = 6u;
+    title.logical_width = 1280.0f;
+    title.logical_height = 800.0f;
+    title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+    title.host = NK_HOST_ANDROID;
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "Text uses stand-in fonts.") != NULL &&
+              strstr(dump, "\"CHOOSE FONT FILES\"") != NULL && strstr(dump, "\"HIDE\"") != NULL,
+          "on Android the font note offers Choose font files and Hide");
+    CHECK(strstr(dump, "GET FONTS FROM MY PSP") == NULL,
+          "on Android the font note never offers Get fonts from my PSP");
+    act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE, dump,
+                              sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS && act.title_index == 6u,
+          "on Android the font note's Choose font files asks for the fonts page's picker");
+    act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_FONT_NOTE_GET, dump,
+                              sizeof(dump));
+    CHECK(act.kind != PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS,
+          "on Android nothing on the font note starts the search for a PSP");
+    title.host = NK_HOST_WINDOWS;
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL &&
+              strstr(dump, "CHOOSE FONT FILES") == NULL,
+          "a PC's font note keeps Get fonts from my PSP");
+    act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_FONT_NOTE_GET, dump,
+                              sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS,
+          "a PC's font note still looks for a PSP");
+
+    memset(&wizard, 0, sizeof(wizard));
+    wizard.step = 4;
+    wizard.logical_width = 1280.0f;
+    wizard.logical_height = 800.0f;
+    wizard.host = NK_HOST_ANDROID;
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"CHOOSE FONT FILES\"") != NULL &&
+              strstr(dump, "\"REMOVE IMPORTED FONTS\"") != NULL,
+          "on Android the Fonts step offers Choose font files and Remove imported fonts");
+    CHECK(strstr(dump, "GET FONTS FROM MY PSP") == NULL &&
+              strstr(dump, "Get fonts from my PSP") == NULL && strstr(dump, "by USB") == NULL &&
+              strstr(dump, "this device") != NULL,
+          "on Android the Fonts step neither offers nor names the search for a PSP by USB");
+    act = android_fonts_frame(ui, NULL, &wizard, PLAYER_UI_ID_WIZARD_PSP_FONTS, dump,
+                              sizeof(dump));
+    CHECK(!(act.kind == PLAYER_UI_ACTION_WIZARD &&
+            (PlayerUiWizardOp)act.primary == PLAYER_UI_WIZARD_PSP_FONTS),
+          "on Android nothing on the Fonts step starts the search for a PSP");
+    act = android_fonts_frame(ui, NULL, &wizard, PLAYER_UI_ID_WIZARD_IMPORT_FONTS, dump,
+                              sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_WIZARD &&
+              (PlayerUiWizardOp)act.primary == PLAYER_UI_WIZARD_IMPORT_FONTS,
+          "on Android the Fonts step's Choose font files opens the picker");
+    wizard.host = NK_HOST_LINUX;
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL && strstr(dump, "by USB") != NULL,
+          "a PC's Fonts step keeps Get fonts from my PSP and its USB help");
+    nk_ui_destroy(ui);
+}
+
 static void test_host_words_on_android(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -12458,7 +13019,59 @@ static void test_host_words_on_android(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Built for this PC and ready to play.") != NULL,
           "a PC's ready package is built for this PC");
+
+    /* #4031: Settings, PSP fonts. A device copies the .pgf files to itself and chooses them;
+       Get fonts from my PSP, which looks for a PSP among a PC's drives, is a PC's. */
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "Download") != NULL && strstr(dump, "indexed") != NULL &&
+              strstr(dump, "storage") != NULL && strstr(dump, "flash0:/font") != NULL &&
+              strstr(dump, "\"CHOOSE FONT FILES\"") != NULL,
+          "on Android PSP fonts says to copy the files to the device and choose them");
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "this PC") == NULL && strstr(dump, "USB") == NULL &&
+              strstr(dump, "GET FONTS FROM MY PSP") == NULL &&
+              strstr(dump, "Get fonts from my PSP") == NULL,
+          "on Android PSP fonts offers no PC folder and no Get fonts from my PSP");
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "USB") != NULL && strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL &&
+              strstr(dump, "\"CHOOSE FONT FILES\"") != NULL &&
+              strstr(dump, "Download") == NULL && strstr(dump, "indexed") == NULL,
+          "a PC's PSP fonts keeps its USB route and its folder on this PC");
     nk_ui_destroy(ui);
+
+    /* The page's primary button is its main way in: Choose font files on a device, which
+       has no Get fonts from my PSP, and Get fonts from my PSP on a PC. */
+    for (int device = 0; device < 2; ++device) {
+        const NkUiDrawList *draw = NULL;
+        const NkUiTheme *theme;
+        bool choose;
+        bool get;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the PSP fonts buttons");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        theme = nk_ui_theme(ui);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, device ? FLOW_SETTINGS_FONTS_DEVICE : FLOW_SETTINGS_FONTS);
+            draw = end_frame(ui);
+        }
+        choose = find_command(draw, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_DRAW_RECTANGLE,
+                              theme->accent_dark) != NULL;
+        get = find_command(draw, PLAYER_UI_ID_SETTINGS_PSP_FONTS, NK_UI_DRAW_RECTANGLE,
+                           theme->accent_dark) != NULL;
+        CHECK(find_command(draw, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_DRAW_TEXT, 0u) != NULL,
+              "PSP fonts draws Choose font files");
+        if (device) {
+            CHECK(choose && !get, "on Android Choose font files is the primary button");
+        } else {
+            CHECK(get && !choose, "on a PC Get fonts from my PSP is the primary button");
+        }
+        nk_ui_destroy(ui);
+    }
 }
 
 /* With touch, the top bar's chip says TOUCH and the library's prompt bar offers FIND and
@@ -13405,6 +14018,7 @@ int main(int argc, char **argv) {
     test_update_page_folder_and_error_text();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
+    test_build_for_android_dialog();
     test_wizard_steps_match_the_route();
     test_outcome_lines_take_their_colour();
     test_stop_game_asks_first();
@@ -13414,6 +14028,7 @@ int main(int argc, char **argv) {
     test_binding_labels_fit();
     test_input_chip_words();
     test_host_words_on_android();
+    test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_bar_shows_compiled_parts();

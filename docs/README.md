@@ -6,11 +6,14 @@ for open work. Private run notes and legal review documents are kept outside thi
 public repository on purpose, while pages clearly marked as historical stay here
 as a record.
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 ## For players
 
 Start here if you want to play or try the project rather than change it:
 
 - [`../README.md`](../README.md): what the project is, the download and the quick start.
+- [`FIRST_GAME.md`](FIRST_GAME.md): your first game on Windows, from the download to your saves.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md): what the current release does, and how to check the download.
@@ -29,7 +32,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | When you are about to | Read |
 | --- | --- |
 | Get the project building at all | [`README.md`](../README.md), [`SETUP.md`](SETUP.md), [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md), [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) |
-| Play a game you own in the native player | [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) |
+| Play a game you own in the native player | [`FIRST_GAME.md`](FIRST_GAME.md) (the first-time walkthrough on Windows), then [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) |
 | Run the source-owned showcase demos right now | [`SHOWCASE.md`](SHOWCASE.md) |
 | Check title and subsystem compatibility | [`COMPATIBILITY.md`](COMPATIBILITY.md) |
 | Audit user-supplied parser limits and hostile-input evidence | [`PARSER_SAFETY_INVENTORY.json`](PARSER_SAFETY_INVENTORY.json) — per-boundary evidence for #319; an inventory is not issue completion |
@@ -41,7 +44,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | Find your way around the code for the first time | [`CODE_TOUR.md`](CODE_TOUR.md) — one game from disc image to a frame on screen, file by file |
 | Change runtime, codegen, or the two-phase build | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Pick up work, or check whether something is already known | [`STATUS.md`](STATUS.md) (live GitHub Issues win) |
-| Check what may be committed (game titles and disc IDs yes; game data, keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts |
+| Check what may be committed (game titles and disc IDs yes; game data, keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts and [`SETUP.md`](SETUP.md#your-own-firmware) for the user's own firmware |
 | Reopen a design choice that looks settled | [`decisions/README.md`](decisions/README.md) — one-page records of decisions already made, with their reasons |
 | **Add a tracked file that did not exist before** | [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md) — a new implementation path needs its *own* record; blanket records such as `tools/*` are deliberately inert and will not cover it |
 | **Change a `*_posix.c` / `*_win32.c` pair, or code behind a `!_WIN32` guard** | [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — hosted CI compiles the POSIX backend on Linux; a Windows-green change can still fail there |
@@ -135,6 +138,9 @@ a target and what isn't built yet.
 - [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md) — scope, packaging and qualification
   guide for each release. Creating a tag or release needs the maintainer's
   explicit authorization in the current turn (`AGENTS.md` section 3).
+- [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md) — draft notes for v0.1.0, which is not released;
+  the player stability policy entry is written, and the full release notes are tracked in
+  [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md) — the notes of the
   v0.0.4 release, the latest. `main` is the development version, toward v0.1.0.
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
@@ -221,6 +227,7 @@ Every substantial document carries one status.
 | `CODE_TOUR.md` | CURRENT | Newcomer route through the code, disc image to frame on screen (source remains authoritative) |
 | `ARCHIVE_VFS.md` | CURRENT | Read-only archive-backed VFS: XB mounts, member lookup and loose-content routes (#298) |
 | `SETUP.md` | CURRENT | Supported toolchain; declared authority for setup claims, including the optional local symbol reference (`FindSymbol`) |
+| `FIRST_GAME.md` | CURRENT | User guide: your first game on Windows, from the download to your saves |
 | `YOUR_OWN_GAMES.md` | CURRENT | User guide: own-game input, unencrypted files, ownership and current limits |
 | `COMPATIBILITY.md` | CURRENT | Per-title and subsystem compatibility states and semantic boundaries |
 | `STATUS.md` | CURRENT | Project status summary: live work areas, execution-contract state and evidence boundary; live GitHub Issues win |
@@ -267,6 +274,7 @@ Every substantial document carries one status.
 | `NATIVE_UI_REGRESSION_MATRIX.md` | CURRENT | Authoritative capability disposition table plus the native slice functional checklist |
 | `NATIVE_PLAYER_IMPLEMENTATION_PROGRESS.md` | CURRENT | Native player implementation narrative and launch-path evidence; per-capability status is maintained in `NATIVE_UI_REGRESSION_MATRIX.md` |
 | `PREVIEW_RELEASE.md` | CURRENT | Release scope and qualification guide; tags and releases are maintainer-only |
+| `RELEASE_NOTES_v0.1.0.md` | DRAFT | Unreleased v0.1.0 notes: player stability policy; full release notes tracked in #2752 |
 | `RELEASE_NOTES_v0.0.4.md` | CURRENT | Notes of the v0.0.4 release |
 | `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |

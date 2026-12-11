@@ -37,6 +37,9 @@
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "nk_nickname.h" /* the owner_name default: SR_NICKNAME or the neutral one */
+#ifdef __3DS__
+#include "../core/nk_platform.h"
+#endif
 #define SR_EVIDENCE_NO_VFPU /* this file reads the NID table only */
 #include "hle_evidence.h" /* generated: NIDs with no recorded evidence (docs/HLE_COVERAGE.md) */
 int sr_thread_has_pending_callbacks(uint32_t thread_uid);
@@ -755,16 +758,24 @@ static int partition_high_block_overlaps(uint32_t base, uint32_t end) {
     return 0;
 }
 
-static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out) {
-    if (!base_out || size == 0u || (size & 0xFFu) != 0u) return 0;
+/* `align` is a power of two of at least 0x100: the block's low address is rounded down to it
+ * (HighAligned, PSP-KERNEL-PARTITION-001); 0x100 places it as every other High block. A free block
+ * that holds the size only unaligned is passed over for the next lower one: inferred, not measured
+ * (the measurement had one free range). */
+static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t *base_out) {
+    if (!base_out || size == 0u || (size & 0xFFu) != 0u || align < 0x100u ||
+        (align & (align - 1u)) != 0u)
+        return 0;
     for (int i = s_nfree_blocks - 1; i >= 0; i--) {
         const uint32_t f_addr = s_free_blocks[i].addr;
         const uint32_t f_end = f_addr + s_free_blocks[i].size;
         /* A free block can end unaligned after a fixed block (sr_alloc_block_at keeps its exact
          * bounds); the request sits 256-aligned like every other partition block. */
-        const uint32_t end = f_end & ~0xFFu;
-        if (end <= f_addr || end - f_addr < size) continue;
-        const uint32_t base = end - size;
+        const uint32_t top = f_end & ~0xFFu;
+        if (top <= f_addr || top - f_addr < size) continue;
+        const uint32_t base = (top - size) & ~(align - 1u);
+        if (base < f_addr) continue;
+        const uint32_t end = base + size;
         /* A fixed reservation above the bump pointer returns its skipped gap to the free list
          * (sr_alloc_block_at) without looking at the stacks and High blocks inside it: never place
          * a request over one of those. */
@@ -800,11 +811,21 @@ static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out) {
     return 0;
 }
 
+static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out) {
+    return partition_hole_alloc_high_aligned(size, 0x100u, base_out);
+}
+
 static void partition_hole_release(uint32_t base, uint32_t size) { partition_free_block(base, size); }
 
-uint32_t alloc_block_high(uint32_t size) {
+uint32_t alloc_block_high(uint32_t size) { return alloc_block_high_aligned(size, 1u); }
+
+/* A High block whose low address is rounded down to `align` (a power of two; 1 for none): the
+ * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001, (top - size) rounded down, the size
+ * rounded up to 256 bytes first as for every High block. */
+uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
     user_partition_init();
     if (size == 0u || size > UINT32_MAX - 0xffu) return 0xFFFFFFFFu;
+    if (align == 0u || (align & (align - 1u)) != 0u) return 0xFFFFFFFFu;
     uint32_t slot_size = (size + 0xffu) & ~0xffu;
     int slot = -1;
     for (int i = 0; i < s_nblocks; i++)
@@ -814,8 +835,10 @@ uint32_t alloc_block_high(uint32_t size) {
         slot = s_nblocks;
     }
     uint32_t addr = 0u;
-    int in_arena = sched_partition_alloc_high(slot_size, user_partition_ceiling(), &addr);
-    if (!in_arena && !partition_hole_alloc_high(slot_size, &addr)) return 0xFFFFFFFFu;
+    int in_arena = sched_partition_alloc_high_aligned(slot_size, align, user_partition_ceiling(), &addr);
+    if (!in_arena &&
+        !partition_hole_alloc_high_aligned(slot_size, align < 0x100u ? 0x100u : align, &addr))
+        return 0xFFFFFFFFu;
     if (slot == s_nblocks) s_nblocks++;
     sr_last_alloc_addr = addr;
     uint32_t uid = sr_alloc_uid();
@@ -829,6 +852,30 @@ uint32_t alloc_block_high(uint32_t size) {
     s_blocks[slot].high      = in_arena;
     s_blocks[slot].part5     = 0;
     return uid;
+}
+
+/* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two) that holds
+ * the size rounded up to 256 bytes. Measured by PSP-KERNEL-PARTITION-001: alignment 0x10000 with
+ * the lowest free address 0x0a0ef000 gives 0x0a0f0000, and a later Low block takes the gap left
+ * below it. Inferred, not measured: an alignment under 0x100 still places the block on 256 bytes,
+ * as every Low block (the PSP's lowest free address was 4 KiB aligned, so its 0x10 to 0x1000 rows
+ * do not tell); and with fragmented free memory the first free block in address order that holds
+ * the aligned block is taken. The block is reserved at that address (sr_alloc_block_at), which
+ * returns a gap skipped above the bump pointer to the free list. */
+uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align) {
+    user_partition_init();
+    if (size == 0u || size > 0xFFFFFF00u || align == 0u || (align & (align - 1u)) != 0u)
+        return 0xFFFFFFFFu;
+    const uint32_t slot_size = (size + 0xFFu) & ~0xFFu;
+    const uint64_t a = align < 0x100u ? 0x100u : align;
+    for (int i = 0; i < s_nfree_blocks; i++) {
+        const uint64_t f_addr = s_free_blocks[i].addr, f_end = f_addr + s_free_blocks[i].size;
+        const uint64_t base = (f_addr + a - 1u) & ~(a - 1u);
+        if (base + slot_size <= f_end) return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
+    }
+    const uint64_t base = ((uint64_t)s_heap + a - 1u) & ~(a - 1u);
+    if (base + slot_size > user_partition_top()) return 0xFFFFFFFFu;
+    return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
 }
 
 /* The pieces of a skipped gap [lo, hi) that may join the free list, written to out[] (at most
@@ -1784,9 +1831,11 @@ static int console_profile_apply(const NkJsonNode *console, char *why, size_t wh
     return 1;
 }
 
-/* The host's random source: rand_s() (RtlGenRandom) on Windows, /dev/urandom elsewhere. */
+/* Use the host's random source for the guest's generated identity. */
 static int console_random_bytes(uint8_t *out, size_t n) {
-#ifdef _WIN32
+#if defined(__3DS__)
+    return nk_platform_random_bytes(out, n);
+#elif defined(_WIN32)
     for (size_t i = 0; i < n; i++) {
         unsigned int r = 0;
         if (rand_s(&r) != 0) return 0;
@@ -2910,6 +2959,10 @@ FILE *sr_fopen_utf8(const char *path, const wchar_t *mode) {
 #endif /* _WIN32 */
 
 void flash0_font_sources(Flash0Sources *out) {
+#ifdef SR_LITE_TITLE_DISC_ID
+    out->user_data_dir[0] = '\0';
+    flash0_copy_root(out->project_dir, sizeof(out->project_dir), "sdmc:/3ds/nakagawa-lite/fonts");
+#else
     flash0_user_data_root(out->user_data_dir, sizeof(out->user_data_dir));
 
     wchar_t *configured = NULL;
@@ -2931,6 +2984,7 @@ void flash0_font_sources(Flash0Sources *out) {
         out->project_dir[0] = '\0';
     free(utf8);
     free(root);
+#endif
 }
 
 /* HLE-to-guest call replay (defined later; used to invoke the game's allocFunc with the PSP
@@ -3993,6 +4047,10 @@ static uint64_t ge_timing_next_deadline_us(void) {
 /* Scheduler hook, after each owed VBLANK episode: every waiting finish callback (the ones that
  * episode's handlers raised, and any a thread raised under the mask before the batch). */
 static void ge_finish_deliver_waiting(void) {
+#ifdef __3DS__
+    /* A finish callback that runs now can change the frame: the batch's scanout is not reused. */
+    if (ge_finish_masked_pending()) sched_scanout_invalidate();
+#endif
     ge_finish_deliver_masked(s_cpu);
 }
 

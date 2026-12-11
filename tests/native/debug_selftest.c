@@ -196,7 +196,97 @@ static int streams_abort_selftest(void) {
     abort();
 }
 
+/* ---- the store instruments' armed word (#3978) --------------------------------------
+ * A generated store takes the inline path only while sr_store_armed() is zero, so each
+ * setter here must leave its instrument's bit equal to its state: a set state with a clear
+ * bit is a watch that silently misses stores. Each step is checked against the states. */
+static void clear_test_env(const char *name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+static uint32_t armed_bits_from_states(void) {
+    return (g_sr_store_context_pc != 0u ? SR_STORE_ARMED_CONTEXT : 0u) |
+           (g_sr_last_writer_enabled != 0 ? SR_STORE_ARMED_LAST_WRITER : 0u) |
+           (g_sr_mem_watch_count != 0 ? SR_STORE_ARMED_MEM_WATCH : 0u);
+}
+
+/* Bits whose instruments live outside debug.c (the heap watch, SR_WATCH): armed throughout,
+ * so a setter here that disturbs another instrument's bit is caught. */
+static uint32_t s_armed_elsewhere;
+
+static int armed_step(const char *step, uint32_t want) {
+    const uint32_t got = sr_store_armed();
+    if (got != (want | s_armed_elsewhere) || armed_bits_from_states() != want) {
+        fprintf(stderr, "store armed selftest: %s: word 0x%02x, states 0x%02x, want 0x%02x\n",
+                step, (unsigned)got, (unsigned)armed_bits_from_states(),
+                (unsigned)(want | s_armed_elsewhere));
+        return 1;
+    }
+    return 0;
+}
+
+static int store_armed_selftest(void) {
+    static const char *const vars[] = {
+        "SR_TRACK_LAST_WRITER", "SR_GE_ARM_RECT", "SR_STORE_CONTEXT_PC", "SR_WATCHPOINTS_FILE",
+    };
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++) clear_test_env(vars[i]);
+    set_test_env("SR_WATCHPOINTS_FILE", "no-watchpoints-here.json");
+    int bad = 0;
+    s_armed_elsewhere = SR_STORE_ARMED_HEAP_WATCH | SR_STORE_ARMED_SR_WATCH;
+    sr_store_armed_note(s_armed_elsewhere, 1);
+    /* Armed by an earlier session, then nothing configured: every bit init owns clears. */
+    sr_store_armed_note(SR_STORE_ARMED_CONTEXT | SR_STORE_ARMED_LAST_WRITER |
+                        SR_STORE_ARMED_MEM_WATCH, 1);
+    sr_debug_init_watches();
+    bad |= armed_step("nothing configured", 0u);
+    sr_add_value_watch(0x440b4000u, "value");
+    bad |= armed_step("value watch added", SR_STORE_ARMED_MEM_WATCH);
+    sr_debug_init_watches();
+    bad |= armed_step("re-initialised", 0u);
+    sr_add_mem_watch(0x0a200000u, 0x0a200020u, "range");
+    bad |= armed_step("range watch added", SR_STORE_ARMED_MEM_WATCH);
+
+    set_test_env("SR_STORE_CONTEXT_PC", "0x5678");
+    sr_debug_init_watches();
+    bad |= armed_step("SR_STORE_CONTEXT_PC=0x5678", SR_STORE_ARMED_CONTEXT);
+    set_test_env("SR_STORE_CONTEXT_PC", "0");
+    sr_debug_init_watches();
+    bad |= armed_step("SR_STORE_CONTEXT_PC=0", 0u);
+    clear_test_env("SR_STORE_CONTEXT_PC");
+
+    set_test_env("SR_TRACK_LAST_WRITER", "1");
+    sr_debug_init_watches();
+    bad |= armed_step("SR_TRACK_LAST_WRITER=1", SR_STORE_ARMED_LAST_WRITER);
+    set_test_env("SR_TRACK_LAST_WRITER", "0");
+    sr_debug_init_watches();
+    bad |= armed_step("SR_TRACK_LAST_WRITER=0", 0u);
+    clear_test_env("SR_TRACK_LAST_WRITER");
+    set_test_env("SR_GE_ARM_RECT", "1");
+    sr_debug_init_watches();
+    bad |= armed_step("SR_GE_ARM_RECT", SR_STORE_ARMED_LAST_WRITER);
+    clear_test_env("SR_GE_ARM_RECT");
+
+    /* The instruments arm together and one leaving keeps the others armed. */
+    set_test_env("SR_STORE_CONTEXT_PC", "0x5678");
+    set_test_env("SR_TRACK_LAST_WRITER", "1");
+    sr_debug_init_watches();
+    sr_add_mem_watch(0x0a200000u, 0x0a200020u, "range");
+    bad |= armed_step("all three", SR_STORE_ARMED_CONTEXT | SR_STORE_ARMED_LAST_WRITER |
+                                   SR_STORE_ARMED_MEM_WATCH);
+    clear_test_env("SR_STORE_CONTEXT_PC");
+    sr_debug_init_watches();
+    bad |= armed_step("store context left", SR_STORE_ARMED_LAST_WRITER);
+    if (bad) return 1;
+    puts("store armed selftest: OK");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "armed") == 0) return store_armed_selftest();
     if (argc > 1 && strcmp(argv[1], "streams") == 0) return streams_selftest();
     if (argc > 1 && strcmp(argv[1], "streams-abort") == 0) return streams_abort_selftest();
 

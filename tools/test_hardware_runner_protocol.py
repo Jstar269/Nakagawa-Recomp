@@ -390,12 +390,19 @@ class SimulatedPsplinkTransport:
         host0_driver_thread: bool = False,
         fail_host0_warmup: bool = False,
         exception_cases: set[str] | None = None,
+        exception_at_start: bool = False,
+        exprint_frame_once: bool = False,
     ):
         # Synthetic model of PSPLink's exception slot: launching a case in
         # `exception_cases` leaves an exception frame (as #3343's XMB thread did), and
         # every later `exprint` repeats it until `reset`, as PSPLink keeps a boot's first one.
+        # `exception_at_start` models a boot that had already faulted before the session.
         self.exception_cases = exception_cases or set()
-        self._exception_caught = False
+        self._exception_caught = exception_at_start
+        # `exprint_frame_once`: the frame is readable once; a repeat request times out (the
+        # link dropped after the first read), so containment must keep the first reply.
+        self.exprint_frame_once = exprint_frame_once
+        self._exprint_frames_served = 0
         self.unfinished_cases = unfinished_cases or set()
         # Synthetic model of the PSPLink host0 driver thread: created by the first
         # host0 I/O after a shell start and kept until `reset`.
@@ -588,6 +595,9 @@ class SimulatedPsplinkTransport:
             return 0, "Version: 6.6.1 (0x06060110)\n", "", "PROCESS_EXITED"
         if command == "exprint":
             if self._exception_caught:
+                self._exprint_frames_served += 1
+                if self.exprint_frame_once and self._exprint_frames_served > 1:
+                    return None, "", "", "TIMEOUT"
                 return 0, SYNTHETIC_EXCEPTION_FRAME, "", "PROCESS_EXITED"
             return 0, "No exception occurred\n", "", "PROCESS_EXITED"
         if command == "ls host0:/":
@@ -2777,6 +2787,61 @@ class HardwareRunnerProtocolTests(unittest.TestCase):
                 self.assertIn("after case a1", event)
                 self.assertIn("SCE_VSH_GRAPHICS", event)
                 self.assertIn("power cycle", event)
+
+    def _run_on_a_faulted_boot(self, case_ids, *, host0_qualified=False, **run_options):
+        with tempfile.TemporaryDirectory(prefix="runner-exprint-prelaunch-", dir=SCRATCH_ROOT) as scratch_name:
+            scratch = Path(scratch_name)
+            cases = []
+            for case_id in case_ids:
+                binary = scratch / f"{case_id}.prx"
+                binary.write_bytes(b"synthetic PRX")
+                cases.append(CampaignCase(case_id, binary, 0.02))
+            transport = SimulatedPsplinkTransport(exception_at_start=True)
+            transport.host0_root = scratch
+            runner = PsplinkCampaignRunner(
+                transport,
+                console_model="PSP-3000-04g",
+                source_commit=SOURCE_COMMIT,
+                model_code=3,
+            )
+            runner.host0_qualified = host0_qualified
+            return transport, runner.run(cases, **run_options)
+
+    def test_exprint_exception_before_the_first_launch_launches_nothing(self):
+        """#3471: a boot that already faulted gets no launch; the stop names the frame, not a case."""
+        transport, report = self._run_on_a_faulted_boot(("transport-write", "a1"))
+        commands = [command for command, _timeout in transport.commands]
+        self.assertIn("exprint", commands)
+        self.assertEqual([c for c in commands if c.startswith("ldstart ")], [])
+        self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
+        self.assertEqual(report["envelopes"], [])
+        self.assertIsNone(report["intervention_case_id"])
+        self.assertEqual(report["resume_case_index"], 0)
+        event = next(event for event in report["recovery_events"] if event.startswith("L4: "))
+        for term in ("before the first launch", "SCE_VSH_GRAPHICS", "power cycle"):
+            self.assertIn(term, event)
+        self.assertNotIn("reset", commands)
+
+    def test_exprint_exception_before_a_resumed_first_launch_keeps_the_resume_position(self):
+        transport, report = self._run_on_a_faulted_boot(
+            ("a1", "a2"), require_transport_preflight=False, host0_qualified=True,
+            case_index_offset=3,
+        )
+        commands = [command for command, _timeout in transport.commands]
+        self.assertEqual([c for c in commands if c.startswith("ldstart ")], [])
+        self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
+        self.assertEqual(report["resume_case_index"], 3)
+
+    def test_reset_before_a_resumed_case_clears_a_stale_exception_first(self):
+        """With reset_between_cases the reset precedes the check: the new boot is clean and launches."""
+        transport, report = self._run_on_a_faulted_boot(
+            ("a1",), require_transport_preflight=False, host0_qualified=True,
+            case_index_offset=1, reset_between_cases=True, stop_on_incomplete=True,
+        )
+        commands = [command for command, _timeout in transport.commands]
+        self.assertIn("ldstart host0:/a1.prx", commands)
+        self.assertLess(commands.index("reset"), commands.index("ldstart host0:/a1.prx"))
+        self.assertIsNone(report["terminal_reason"])
 
     def test_l1_requalification_failure_proceeds_to_bounded_l2(self):
         class FailPspverOnceAfterRestartTransport(SimulatedPsplinkTransport):
@@ -5077,6 +5142,64 @@ class HostErrorContainmentTests(unittest.TestCase):
         self.assertEqual(checkpoint["completed_cases"], ["transport-write"])
         self.assertEqual(checkpoint["interrupted_cases"], ["kernel-alarm"])
         self.assertEqual(checkpoint["failed_case_id"], "kernel-alarm")
+
+    def test_error_after_a_case_that_also_faulted_demands_a_new_boot(self):
+        """#3471: a host-side error must not hide an exception PSPLink caught during the case."""
+        crash = AttributeError("'str' object has no attribute 'status'")
+        for error_after_exprint in (True, False):
+            with self.subTest(error_after_exprint=error_after_exprint), tempfile.TemporaryDirectory(
+                prefix="host-error-fault-", dir=SCRATCH_ROOT
+            ) as name:
+                # The frame is readable once: a second `exprint` times out, so the
+                # teardown must keep the first reply instead of asking again.
+                transport = self._alarm_transport(
+                    exception_cases={"kernel-alarm"}, exprint_frame_once=True
+                )
+                if error_after_exprint:
+                    patches = ((PsplinkCampaignRunner, "_probe_case_succeeded",
+                                {"side_effect": [True, crash]}),)
+                else:
+                    # The host error comes before the teardown's own exprint.
+                    patches = ((PsplinkCampaignRunner, "_module_threads", {
+                        "autospec": True,
+                        "side_effect": _raise_on_second_call(
+                            PsplinkCampaignRunner._module_threads, crash
+                        ),
+                    }),)
+                code, report, checkpoint = self._plan_run(Path(name), transport, *patches)
+
+                commands = [command for command, _timeout in transport.commands]
+                launch = commands.index("ldstart host0:/kernel-alarm.prx")
+                self.assertEqual(commands[launch:].count("exprint"), 1)
+                self.assertEqual(code, 3)
+                self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
+                self.assertIn("AttributeError", report["host_error"])
+                teardown = report["envelopes"][-1]["TEARDOWN_CHECK"]
+                self.assertEqual(report["envelopes"][-1]["PROCESS_STATUS"], "HOST_ERROR")
+                self.assertFalse(teardown["post_error_teardown_clean"])
+                self.assertEqual(teardown["exprint_status"], "FAIL")
+                self.assertEqual(teardown["exprint_reply"], SYNTHETIC_EXCEPTION_FRAME)
+                self.assertTrue(any("SCE_VSH_GRAPHICS" in issue for issue in teardown["issues"]))
+                self.assertTrue(any(
+                    event.startswith("L4: ") and "kernel-alarm" in event
+                    for event in report["recovery_events"]
+                ))
+                self.assertEqual(checkpoint["state"], "WAITING_FOR_NEW_QUALIFIED_BOOT")
+                self.assertEqual(checkpoint["next_case_index"], 2)
+                self.assertEqual(checkpoint["interrupted_cases"], ["kernel-alarm"])
+
+    def test_faulted_boot_before_the_first_launch_checkpoints_a_wait_for_a_new_boot(self):
+        """#3471: the pre-launch `exprint` stop keeps case 0 queued and needs a newer boot."""
+        with tempfile.TemporaryDirectory(prefix="prelaunch-fault-", dir=SCRATCH_ROOT) as name:
+            transport = self._alarm_transport(exception_at_start=True)
+            code, report, checkpoint = self._plan_run(Path(name), transport)
+        self.assertEqual(code, 3)
+        self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
+        self.assertEqual([c for c, _t in transport.commands if c.startswith("ldstart ")], [])
+        self.assertEqual(checkpoint["state"], "WAITING_FOR_NEW_QUALIFIED_BOOT")
+        self.assertEqual(checkpoint["next_case_index"], 0)
+        self.assertEqual(checkpoint["completed_cases"], [])
+        self.assertIsNone(checkpoint.get("failed_case_id"))
 
     def test_error_before_unload_still_unloads_the_probe(self):
         for fail_unload, expected_state, expected_code in (

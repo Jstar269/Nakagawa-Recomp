@@ -22,8 +22,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
-from typing import Any, ClassVar, cast
+from typing import Any, Callable, ClassVar, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import hle_manifest
 import hle_registry_meta as meta
+import hle_sources
 from import_fixtures import build_import_elf
 import nid_name_proof
 from hle_manifest import (
@@ -152,6 +154,165 @@ def pspsdk_adhoc_refusals() -> dict[str, tuple[str, str]]:
         if e["class"] == "pspsdk-sourced" and e["name"].startswith("sceNetAdhoc")
     ]
     return {f"0x{nid_name_proof.nid_of(n):08x}": (n, "0x80010086") for n in names}
+
+
+# -- Live memo (#4087) -----------------------------------------------------------------------
+# build_manifest() and selftest_dispatched_nids() are pure functions of what they read, and the
+# live tests rebuilt them per test (about 4 s and 18-21 s each). LIVE_MEMO computes each distinct
+# input once. Its key is every input the build reads: the runtime HLE source text, the oracle
+# documents, and the globals of hle_manifest, hle_sources and hle_registry_meta (the curated
+# metadata). A test that patches one of them, or a file that changes within the run, therefore
+# gets a fresh computation. Each caller gets its own copy of a result. The evidence-file reads
+# go through hle_manifest's process-lifetime _EVIDENCE_FILE_CACHE, which predates this memo, so
+# that cache is not a key input here.
+
+_UNCACHED_BUILD_MANIFEST = hle_manifest.build_manifest
+_UNCACHED_SELFTEST_DISPATCHED = hle_manifest.selftest_dispatched_nids
+_KEY_EXCLUDED_GLOBALS = frozenset({"_EVIDENCE_FILE_CACHE"})
+
+
+def _key_item(value: Any) -> Any:
+    """A hashable stand-in for one module global. A hashable value is its own key: a callable or
+    an object is compared by identity, and the key keeps it alive, so its id cannot be reused.
+    An unhashable value (a dict, list or set) is keyed by its repr, which is its content."""
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
+
+
+def _globals_key(module: types.ModuleType) -> tuple[tuple[str, Any], ...]:
+    return tuple(
+        (name, _key_item(value))
+        for name, value in sorted(vars(module).items())
+        if not name.startswith("__")
+        and name not in _KEY_EXCLUDED_GLOBALS
+        and not isinstance(value, types.ModuleType)
+    )
+
+
+def live_inputs() -> tuple[Any, ...]:
+    """Every input the manifest build reads, read now. A memo hit costs only these reads."""
+    return (
+        tuple(hle_manifest.runtime_hle_sources()),
+        hle_manifest._read_optional(hle_manifest.PSP_ORACLE_MANIFEST),
+        hle_manifest._read_optional(hle_manifest.ROOT / "docs" / "HARDWARE_ORACLE.md"),
+        _globals_key(hle_manifest),
+        _globals_key(hle_sources),
+        _globals_key(meta),
+    )
+
+
+class LiveMemo:
+    """Computes each distinct live input once; see the comment above."""
+
+    def __init__(
+        self,
+        build: Callable[..., dict] = _UNCACHED_BUILD_MANIFEST,
+        selftest: Callable[[str], set[int]] = _UNCACHED_SELFTEST_DISPATCHED,
+    ) -> None:
+        self._build = build
+        self._selftest = selftest
+        self._manifests: dict[tuple[Any, ...], str] = {}
+        self._scans: dict[tuple[Any, ...], frozenset[int]] = {}
+        self.builds = 0
+
+    def build_manifest(self, source: str | None = None) -> dict:
+        if source is not None:
+            return self._build(source)
+        key = live_inputs()
+        blob = self._manifests.get(key)
+        if blob is None:
+            blob = json.dumps(self._build())
+            self.builds += 1
+            self._manifests[key] = blob
+        return cast(dict, json.loads(blob))
+
+    def selftest_dispatched_nids(self, selftest_text: str) -> set[int]:
+        key = (selftest_text, _globals_key(hle_manifest))
+        nids = self._scans.get(key)
+        if nids is None:
+            nids = frozenset(self._selftest(selftest_text))
+            self._scans[key] = nids
+        return set(nids)
+
+
+LIVE_MEMO = LiveMemo()
+
+
+def setUpModule() -> None:
+    """Route the live calls of this module, and of the evidence chain and census inside
+    hle_manifest, through LIVE_MEMO for the length of the run."""
+    for patcher in (
+        mock.patch.object(hle_manifest, "build_manifest", LIVE_MEMO.build_manifest),
+        mock.patch.object(hle_manifest, "selftest_dispatched_nids", LIVE_MEMO.selftest_dispatched_nids),
+        mock.patch.object(sys.modules[__name__], "build_manifest", LIVE_MEMO.build_manifest),
+    ):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
+class LiveMemoTests(unittest.TestCase):
+    """LIVE_MEMO builds each distinct input once and never serves a result for an input it has
+    not seen (#4087). The uncached build and scan are the real functions."""
+
+    def test_unchanged_inputs_build_once_and_each_caller_gets_its_own_copy(self) -> None:
+        calls: list[int] = []
+
+        def counting_build(source: str | None = None) -> dict:
+            calls.append(1)
+            return cast(dict, _UNCACHED_BUILD_MANIFEST())
+
+        memo = LiveMemo(build=counting_build)
+        first = memo.build_manifest()
+        second = memo.build_manifest()
+        self.assertEqual((len(calls), memo.builds), (1, 1))
+        self.assertEqual(
+            json.dumps(first, sort_keys=True),
+            json.dumps(_UNCACHED_BUILD_MANIFEST(), sort_keys=True),
+            "the memoised manifest differs from an uncached build of the same tree",
+        )
+        first["registrations"].clear()
+        self.assertEqual(len(memo.build_manifest()["registrations"]), len(second["registrations"]))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_source_that_changes_within_the_run_is_rebuilt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-live-memo-") as tmp:
+            unit = Path(tmp) / "unit.c"
+
+            def sources() -> list[tuple[str, str]]:
+                return [("unit.c", unit.read_text(encoding="utf-8"))]
+
+            memo = LiveMemo(build=lambda source=None: {"seen": [text for _, text in sources()]})
+            with mock.patch.object(hle_manifest, "runtime_hle_sources", side_effect=sources):
+                unit.write_text("int a;\n", encoding="utf-8")
+                self.assertEqual(memo.build_manifest()["seen"], ["int a;\n"])
+                unit.write_text("int b;\n", encoding="utf-8")
+                self.assertEqual(memo.build_manifest()["seen"], ["int b;\n"])
+                unit.write_text("int a;\n", encoding="utf-8")
+                self.assertEqual(memo.build_manifest()["seen"], ["int a;\n"])
+            self.assertEqual(memo.builds, 2)
+
+    def test_a_patched_metadata_global_is_rebuilt_and_restored(self) -> None:
+        original = meta.PROFILE_ZERO_ISSUE
+        memo = LiveMemo(build=lambda source=None: {"meta": meta.PROFILE_ZERO_ISSUE})
+        self.assertEqual(memo.build_manifest()["meta"], original)
+        with mock.patch.object(meta, "PROFILE_ZERO_ISSUE", "#0000"):
+            self.assertEqual(memo.build_manifest()["meta"], "#0000")
+        self.assertEqual(memo.build_manifest()["meta"], original)
+        self.assertEqual(memo.builds, 2)
+
+    def test_the_selftest_scan_is_keyed_on_the_text_it_reads(self) -> None:
+        memo = LiveMemo()
+        first = "(void)sr_syscall(&cpu, 0x11111111u);\n"
+        second = "(void)sr_syscall(&cpu, 0x22222222u);\n"
+        self.assertEqual(memo.selftest_dispatched_nids(first), {0x11111111})
+        self.assertEqual(memo.selftest_dispatched_nids(second), {0x22222222})
+        self.assertEqual(memo.selftest_dispatched_nids(first), {0x11111111})
+        got = memo.selftest_dispatched_nids(first)
+        got.add(0x99999999)
+        self.assertEqual(memo.selftest_dispatched_nids(first), {0x11111111})
 
 
 class ExtractionTests(unittest.TestCase):
@@ -2190,8 +2351,9 @@ citations (PSP-B1-01, no-colon forms) need their own check.
         )
 
     def test_manifest_build_is_deterministic(self) -> None:
-        a = json.dumps(build_manifest(), sort_keys=True)
-        b = json.dumps(build_manifest(), sort_keys=True)
+        # Two real builds, not LIVE_MEMO's: a memo hit would compare one result with itself (#4087).
+        a = json.dumps(_UNCACHED_BUILD_MANIFEST(), sort_keys=True)
+        b = json.dumps(_UNCACHED_BUILD_MANIFEST(), sort_keys=True)
         self.assertEqual(a, b)
 
 
@@ -3167,16 +3329,19 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001",
                 "PSP-GE-SYNC-001", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
+                "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-SEEK-001",
                 "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
-                "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-NICKNAME-001",
+                "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",
+                "PSP-HLE-NICKNAME-001",
                 "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-SAVEDATA-GETSIZE-001",
                 "PSP-HLE-SELFSTOP-001", "PSP-HLE-STDIO-001", "PSP-HLE-SYSPARAM-001",
                 "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
                 "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002", "PSP-KERNEL-001",
-                "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-SEM-001", "PSP-KERNEL-STATUS-001",
+                "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001", "PSP-KERNEL-SEM-001",
+                "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",

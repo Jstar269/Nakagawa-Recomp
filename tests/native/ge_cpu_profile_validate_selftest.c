@@ -68,12 +68,13 @@ extern uint32_t ge_run_list(uint32_t addr, int resume);
 uint8_t *g_mem;
 CpuState *s_cpu;
 uint32_t g_sr_debug;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 int g_sr_metadata_watch;
-int g_sr_last_writer_enabled;
-int g_sr_mem_watch_count;
+int g_sr_last_writer_enabled_storage;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-uint32_t g_sr_store_context_pc;
+uint32_t g_sr_store_context_pc_storage;
 unsigned g_sr_store_context_count;
 unsigned g_sr_store_context_limit;
 uint32_t g_sr_mem_watch_context_pc;
@@ -951,13 +952,13 @@ static void test_ge_rgb_only_clear(void) {
         s_clear_watch_addr = i == RGB_CLEAR_WATCHED ? first : 0u;
         s_clear_watch_writes = 0;
         s_clear_watch_value = 0;
-        g_sr_last_writer_enabled = s_clear_watch_addr != 0u;
+        sr_set_last_writer_enabled(s_clear_watch_addr != 0u);
         unsigned long long direct0, accessor0, direct1, accessor1;
         const unsigned long pixels0 = g_ge_pixels;
         ge_fb_access_counts(&direct0, &accessor0);
         expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "clear list did not reach END");
         ge_fb_access_counts(&direct1, &accessor1);
-        g_sr_last_writer_enabled = 0;
+        sr_set_last_writer_enabled(0);
         s_clear_watch_addr = 0;
         /* A depth surface still installed and dirty would be written back here, over the
          * second row's new colour. */
@@ -2224,13 +2225,11 @@ static void test_ge_raster_stride_bounds(void) {
  * alpha-flat-shading pins a choice of ge.c, not a PSP measurement (flat shading is unmeasured): the
  * coverage replaces the alpha flat shading picks (the second vertex's), as the published rule
  * replaces the vertex alpha outright.
- * Through and transform mode draw the same steep line at the same drawing coordinates. Not covered:
- * the measured steep line's pixel (41, 17), which the PSP lights and this file's line rule
- * (PSP-GE-RASTER-001 e-line0..2) leaves out (#3340), the joins of a line strip (each segment is a
- * single line; the measured strip was not analysed), mip levels, wrap modes, and clear mode, which
- * is unmeasured and where ge.c's choice (the bit off) cannot show yet: a clear-mode line there
- * writes no fragment alpha (#3249). ge-aa-line-mutants requires these cases to kill each
- * SR_GE_AA_LINE_MUTANT in ge.c. */
+ * Through and transform mode draw the same steep line at the same drawing coordinates; the steep
+ * line's last pixel (41, 17) is drawn, as measured, by the diamond-exit rule (#3340, below). Not
+ * covered: mip levels, wrap modes, and clear mode, which is unmeasured and where ge.c's choice (the
+ * bit off) cannot show yet: a clear-mode line there writes no fragment alpha (#3249).
+ * ge-aa-line-mutants requires these cases to kill each SR_GE_AA_LINE_MUTANT in ge.c. */
 #define AAL_FB     0x04000000u   /* 8888, 512 wide, 512 rows (the self-texture case reads all of them) */
 #define AAL_ZB     0x04180000u
 #define AAL_COORD  0x09000000u   /* 512x512 8888: R = u & 255, G = v & 255, B = u >> 8 | (v >> 8) << 1 */
@@ -2360,7 +2359,7 @@ typedef struct { int x, y; float d; int alpha; } AalPx;
 static const AalPx k_aal_steep[] = {
     {38, 6, +0.026f, 122}, {38, 7, -0.291f, 53}, {39, 8, +0.392f, 28}, {39, 9, +0.074f, 109},
     {39, 10, -0.243f, 65}, {40, 11, +0.440f, 16}, {40, 12, +0.123f, 97}, {40, 13, -0.195f, 78},
-    {41, 14, +0.488f, 4}, {41, 15, +0.171f, 85}, {41, 16, -0.146f, 90},
+    {41, 14, +0.488f, 4}, {41, 15, +0.171f, 85}, {41, 16, -0.146f, 90}, {41, 17, -0.463f, 9},
 };
 #define AAL_NSTEEP ((int)(sizeof k_aal_steep / sizeof k_aal_steep[0]))
 /* The measured texel u at the steep line's pixels (nearest, a 512-texel u axis): x - sign(d). */
@@ -2406,12 +2405,11 @@ static void aal_coord_at(int x, int y, int *u, int *v) {
 }
 
 /* The steep line's alphas (R of the readout) against the measurement; every other pixel of the
- * window x 30..50, y 0..24 stays black, except (41, 17) (see above). want_r overrides the expected R
+ * window x 30..50, y 0..24 stays black. want_r overrides the expected R
  * of a drawn pixel when nonnegative; msg, when set, replaces the failure text of a wrong alpha. */
 static void aal_check_steep_alpha_msg(const char *scenario, int want_r, const char *msg) {
     for (int y = 0; y < 25; y++)
         for (int x = 30; x < 51; x++) {
-            if (x == 41 && y == 17) continue;
             const AalPx *m = aal_steep_at(x, y);
             const int r = (int)(aal_px(x, y) & 0xFFu);
             if (!m) {
@@ -2479,12 +2477,141 @@ static void test_ge_aa_lines_mode(int transform) {
     }
 }
 
+/* Which pixels a line or line strip draws (#3340): a segment draws pixel (x, y) when it leaves the
+ * pixel's diamond |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 past its start and strictly before its
+ * end, exact ties broken as if the vertices sat an infinitesimal step toward +x and +y, and a strip
+ * draws each segment on its own, so a pixel two segments both leave is drawn twice. The rule was
+ * fitted to and predicts every measured draw of PSP-GE-AALINE-001 (PSP-3000, system software 6.61;
+ * #3340, issuecomment-7290360090 and issuecomment-7291340849), antialiased or not, through or
+ * transform mode. The measured geometries are private; these are this file's lines of the measured
+ * kinds, and each pixel set below is the rule's:
+ *   st            the measured steep line of #3325, whose last pixel (41, 17) the PSP lights;
+ *   py13 .. nx2   lines whose last major-axis pixel is the end vertex's own: +y ending 13/16 into
+ *                 the row and pyb 4/16 (measured: left out), +y 14/16 and 15/16, +x 14/16, -y and -x
+ *                 2/16 into the pixel (measured: drawn);
+ *   s0 .. s9      a zero-length line and lines of 0.28, 0.53, 0.81, 1.03, 1.56, 2.14, 2.80 and 1.31
+ *                 px (also reversed): measured none, none, none, 1, 1, 2, 2, 2, 1 and 1 pixels;
+ *   sk1, sk2      five-vertex strips of 1.6 to 1.8 px and 0.6 to 0.7 px segments: measured 6 and 2;
+ *   strip2        a strip whose first and second segments both draw (39, 15), measured drawn twice.
+ * Each draw adds a fixed 0x40 grey (fixed blend factors, A 0x404040 and B 0xFFFFFF) over black, so a
+ * pixel drawn once reads one value and a pixel drawn twice another. The 1/16 grid a vertex is rounded
+ * to is ge.c's choice; every vertex here lies on it. */
+typedef struct {
+    const char *name;
+    int n;
+    float v[5][2];
+    int npx;
+    int px[28][3];   /* x, y, how many times it is drawn */
+} LinePixCase;
+static const LinePixCase k_line_pix[] = {
+    {"st", 2, {{38.375f, 6.1875f}, {42.0625f, 17.8125f}},
+     12, {{38, 6, 1}, {38, 7, 1}, {39, 8, 1}, {39, 9, 1}, {39, 10, 1}, {40, 11, 1}, {40, 12, 1}, {40, 13, 1},
+      {41, 14, 1}, {41, 15, 1}, {41, 16, 1}, {41, 17, 1}}},
+    {"py14", 2, {{40.3125f, 6.25f}, {41.3125f, 15.875f}},
+     10, {{40, 6, 1}, {40, 7, 1}, {40, 8, 1}, {40, 9, 1}, {40, 10, 1}, {40, 11, 1}, {40, 12, 1}, {41, 13, 1},
+      {41, 14, 1}, {41, 15, 1}}},
+    {"py13", 2, {{38.3125f, 6.25f}, {39.3125f, 16.8125f}},
+     10, {{38, 6, 1}, {38, 7, 1}, {38, 8, 1}, {38, 9, 1}, {38, 10, 1}, {38, 11, 1}, {38, 12, 1}, {38, 13, 1},
+      {39, 14, 1}, {39, 15, 1}}},
+    {"py15", 2, {{42.3125f, 5.25f}, {43.3125f, 17.9375f}},
+     13, {{42, 5, 1}, {42, 6, 1}, {42, 7, 1}, {42, 8, 1}, {42, 9, 1}, {42, 10, 1}, {42, 11, 1}, {42, 12, 1},
+      {42, 13, 1}, {43, 14, 1}, {43, 15, 1}, {43, 16, 1}, {43, 17, 1}}},
+    {"px14", 2, {{36.25f, 10.3125f}, {46.875f, 11.3125f}},
+     11, {{36, 10, 1}, {37, 10, 1}, {38, 10, 1}, {39, 10, 1}, {40, 10, 1}, {41, 10, 1}, {42, 10, 1}, {43, 10, 1},
+      {44, 11, 1}, {45, 11, 1}, {46, 11, 1}}},
+    {"ny2", 2, {{44.3125f, 17.75f}, {45.3125f, 7.125f}},
+     11, {{45, 7, 1}, {45, 8, 1}, {45, 9, 1}, {44, 10, 1}, {44, 11, 1}, {44, 12, 1}, {44, 13, 1}, {44, 14, 1},
+      {44, 15, 1}, {44, 16, 1}, {44, 17, 1}}},
+    {"nx2", 2, {{47.75f, 14.3125f}, {38.125f, 15.3125f}},
+     10, {{41, 14, 1}, {42, 14, 1}, {43, 14, 1}, {44, 14, 1}, {45, 14, 1}, {46, 14, 1}, {47, 14, 1}, {38, 15, 1},
+      {39, 15, 1}, {40, 15, 1}}},
+    {"pyb", 2, {{37.3125f, 6.75f}, {38.3125f, 13.25f}},
+     7, {{37, 6, 1}, {37, 7, 1}, {37, 8, 1}, {37, 9, 1}, {37, 10, 1}, {38, 11, 1}, {38, 12, 1}}},
+    {"s0", 2, {{40.3125f, 10.3125f}, {40.3125f, 10.3125f}},
+     0, {{0, 0, 0}}},
+    {"s1", 2, {{40.3125f, 10.3125f}, {40.5625f, 10.4375f}},
+     0, {{0, 0, 0}}},
+    {"s2", 2, {{40.3125f, 10.3125f}, {40.8125f, 10.5f}},
+     0, {{0, 0, 0}}},
+    {"s3", 2, {{40.3125f, 10.3125f}, {41.0625f, 10.625f}},
+     1, {{40, 10, 1}}},
+    {"s4", 2, {{40.3125f, 10.3125f}, {41.3125f, 10.5625f}},
+     1, {{40, 10, 1}}},
+    {"s5", 2, {{40.6875f, 10.3125f}, {42.1875f, 10.75f}},
+     2, {{40, 10, 1}, {41, 10, 1}}},
+    {"s6", 2, {{40.4375f, 10.4375f}, {42.4375f, 11.1875f}},
+     2, {{40, 10, 1}, {41, 10, 1}}},
+    {"s7", 2, {{40.125f, 10.125f}, {42.625f, 11.375f}},
+     2, {{40, 10, 1}, {41, 10, 1}}},
+    {"s8", 2, {{40.3125f, 10.3125f}, {40.6875f, 11.5625f}},
+     1, {{40, 10, 1}}},
+    {"s9", 2, {{40.6875f, 11.5625f}, {40.3125f, 10.3125f}},
+     1, {{40, 11, 1}}},
+    {"sk1", 5, {{36.25f, 12.25f}, {37.75f, 12.875f}, {39.0625f, 11.6875f}, {40.5f, 12.5f}, {41.25f, 13.875f}},
+     6, {{39, 11, 1}, {36, 12, 1}, {37, 12, 1}, {38, 12, 1}, {40, 12, 1}, {41, 13, 1}}},
+    {"sk2", 5, {{44.25f, 8.25f}, {44.8125f, 8.5f}, {45.25f, 8.9375f}, {45.5f, 9.625f}, {45.9375f, 10.0f}},
+     2, {{44, 8, 1}, {45, 9, 1}}},
+    {"strip2", 4, {{36.25f, 6.25f}, {39.3125f, 15.875f}, {47.875f, 17.3125f}, {44.3125f, 7.125f}},
+     28, {{36, 6, 1}, {36, 7, 1}, {44, 7, 1}, {36, 8, 1}, {44, 8, 1}, {37, 9, 1}, {45, 9, 1}, {37, 10, 1}, {45, 10, 1},
+      {37, 11, 1}, {45, 11, 1}, {38, 12, 1}, {46, 12, 1}, {38, 13, 1}, {46, 13, 1}, {38, 14, 1}, {46, 14, 1},
+      {39, 15, 2}, {47, 15, 1}, {40, 16, 1}, {41, 16, 1}, {42, 16, 1}, {43, 16, 1}, {44, 16, 1}, {45, 16, 1},
+      {47, 16, 1}, {46, 17, 1}, {47, 17, 1}}},
+};
+
+static void test_ge_line_pixels_mode(int transform, int aa) {
+    char name[64];
+    s_aal_transform = transform;
+    for (size_t k = 0; k < sizeof k_line_pix / sizeof k_line_pix[0]; k++) {
+        const LinePixCase *c = &k_line_pix[k];
+        aal_fill(aal_black, 32);
+        aal_begin(aa);
+        W(0x21, 1u);
+        W(0xDF, 10u | (10u << 4));                                    /* fixed A and B, add */
+        W(0xE0, 0x404040u);
+        W(0xE1, 0xFFFFFFu);
+        const uint32_t at = s_wide_vc;
+        for (int i = 0; i < c->n; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, c->v[i][0], c->v[i][1]);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (2u << 16) | (uint32_t)c->n);                         /* line strip */
+        snprintf(name, sizeof name, "line_pixels[%s-%s-%s]", c->name, transform ? "transform" : "through",
+                 aa ? "aa" : "plain");
+        aal_end(name);
+        uint32_t once = 0u, twice = 0u;
+        for (int y = 0; y < 25; y++)
+            for (int x = 30; x < 51; x++) {
+                int want = 0;
+                for (int i = 0; i < c->npx; i++)
+                    if (c->px[i][0] == x && c->px[i][1] == y) want = c->px[i][2];
+                const uint32_t got = aal_px(x, y) & 0x00FFFFFFu;
+                uint32_t *seen = want == 1 ? &once : want == 2 ? &twice : NULL;
+                const int bad = want == 0 ? got != 0u : got == 0u || (*seen != 0u && got != *seen);
+                if (!bad && seen) *seen = got;
+                if (bad || (once != 0u && once == twice)) {
+                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, the rule draws it %d time%s\n", name, x, y,
+                            got, want, want == 1 ? "" : "s");
+                    expect(0, name, want == 0   ? "a pixel the segment never leaves the diamond of was drawn"
+                                    : got == 0u ? "a pixel the segment leaves the diamond of was not drawn"
+                                                : "a pixel is not drawn as many times as the rule says");
+                    s_aal_transform = 0;
+                    return;
+                }
+            }
+    }
+    s_aal_transform = 0;
+}
+
+static void test_ge_line_pixels(void) {
+    for (int transform = 0; transform < 2; transform++)
+        for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
+}
+
 static void test_ge_aa_lines(void) {
     ge_wide_set_wing(0);
     aal_textures();
     test_ge_aa_lines_mode(0);
     test_ge_aa_lines_mode(1);
     s_aal_transform = 0;
+    test_ge_line_pixels();
 
     /* alpha 80 along y = 12.3125 and 128 on a 45-degree line through pixel centres */
     aal_fill(aal_black, 272);
@@ -2748,17 +2875,21 @@ static void test_ge_aa_lines(void) {
             expect(0, "aa_line[choice-grid]", "a vertex off the 1/16 grid is not rounded to the nearest 1/16");
             break;
         }
-    /* a line with no length on the grid still has a distance: (100, 60.1875) to itself draws
-     * (100, 60), whose centre lies 0.3125 below the point, alpha 48 */
+    /* a line with no length on the grid leaves no pixel's diamond, so it draws nothing: measured in
+     * the coverage readout (#3340, issuecomment-7291340849) */
     aal_fill(aal_black, 272);
     aal_begin(1);
     aal_alpha_readout();
     aal_line(0xFFFFFFFFu, 100.0f, 60.1875f, 100.0f, 60.1875f);
-    aal_end("aa_line[choice-zero-length]");
-    if ((aal_px(100, 60) & 0xFFu) != 48u) {
-        fprintf(stderr, "aa_line[choice-zero-length]: pixel (100,60) alpha %u, the rule's 48\n", aal_px(100, 60) & 0xFFu);
-        expect(0, "aa_line[choice-zero-length]", "a line with no length on the grid lost its distance");
-    }
+    aal_end("aa_line[zero-length]");
+    for (int y = 59; y < 62; y++)
+        for (int x = 99; x < 102; x++)
+            if ((aal_px(x, y) & 0x00FFFFFFu) != 0u) {
+                fprintf(stderr, "aa_line[zero-length]: pixel (%d,%d) is %08x\n", x, y, aal_px(x, y));
+                expect(0, "aa_line[zero-length]", "a line with no length drew a pixel");
+                y = 62;
+                break;
+            }
     /* a centre more than half a pixel off the line takes alpha 0, not less: on the grid the line
      * (100, 51.03125) to (116, 50.02) passes (100, 50)'s centre 0.53 below it, and an alpha test
      * that passes alpha 0 alone draws that pixel */

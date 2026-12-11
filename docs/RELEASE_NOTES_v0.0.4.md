@@ -4,6 +4,10 @@ Status: CURRENT. These are the notes of the v0.0.4 release, **v0.0.4 - Pro Shop*
 exact commit.
 Release scope: what landed on `main` after v0.0.3, listed below.
 Audience: players updating from v0.0.3 or an older release, or trying Nakagawa for the first time.
+Corrected 2026-12-10, after the release: three sentences now say no more than their evidence. Enhanced improvements
+are available for any game, with results that vary by game; package format version 2 is a format and part of a
+planner, not yet buildable; antialiased lines keep one known difference from a PSP
+([#3340](https://github.com/Jstar269/Nakagawa-Recomp/issues/3340)).
 
 ## What v0.0.4 is
 
@@ -18,7 +22,9 @@ checksum file. There is no installer, no Linux download, no Android APK and no N
 builds from source as a development setup ([Linux development](LINUX_DEVELOPMENT.md)).
 
 A game plays in one of three modes. **Authentic** is the game as released. **Enhanced** adds optional improvements
-that work for any game, such as a higher resolution. **Ace** is Enhanced plus parts made for one game, such as Hot
+that are available for any game, such as a higher resolution; results vary by game, and the Smart 2D filter, for
+one, makes the text of Hot Shots Tennis and LittleBigPlanet worse
+([known limits](ENHANCEMENT_CONTRACT.md#1133-texture-scaling-and-the-smart-2d-filter-texscale-smart2d)). **Ace** is Enhanced plus parts made for one game, such as Hot
 Shots Tennis's 60 FPS game logic; a game's page offers it only when an Ace package exists for that game.
 
 What it adds: the player's first opt-in online features (achievements, cover art, online play and a cheat database
@@ -138,9 +144,13 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3371](https://github.com/Jstar269/Nakagawa-Recomp/pull/3371),
   [#3019](https://github.com/Jstar269/Nakagawa-Recomp/pull/3019),
   [#2625](https://github.com/Jstar269/Nakagawa-Recomp/pull/2625)
-- **Enhancement packages (Experimental).** The package format gains version 2, which can rescale a game's logic from
-  any stock rate, not only 30 to 60, and a timing package can change only the game's data, with no change to its
-  code. No new game package ships with them in this release.
+- **Enhancement packages (Experimental).** The package format gains a version 2 declaration, for a game whose logic
+  runs at another stock rate than 30 updates a second, and part of the planner that will rescale such a game's
+  logic. Nakagawa checks and publishes a version 2 file but cannot build a playable package from one yet: building
+  one stops with `version_2_not_built`
+  ([format only](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate-format-only)). Separately, a timing
+  package can now change only the game's data, with no change to its code. No new game package ships with them in
+  this release.
   [#3496](https://github.com/Jstar269/Nakagawa-Recomp/pull/3496),
   [#3525](https://github.com/Jstar269/Nakagawa-Recomp/pull/3525),
   [#3043](https://github.com/Jstar269/Nakagawa-Recomp/pull/3043)
@@ -191,8 +201,10 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3176](https://github.com/Jstar269/Nakagawa-Recomp/pull/3176),
   [#2962](https://github.com/Jstar269/Nakagawa-Recomp/pull/2962)
 - **Graphics.** Vulkan draws more stencil, logic-operation, colour-test, line and point cases on the graphics card,
-  and a render target drawn with another stride or format keeps its images. Antialiased lines are drawn as a
-  PSP-3000 measures them.
+  and a render target drawn with another stride or format keeps its images. Antialiased lines take the edge
+  coverage and texture offset measured on a PSP-3000 and are drawn on the software path; one known difference
+  remains: a line whose length is not a whole number of pixels can lose a pixel the PSP lights
+  ([#3340](https://github.com/Jstar269/Nakagawa-Recomp/issues/3340)).
   [#3292](https://github.com/Jstar269/Nakagawa-Recomp/pull/3292),
   [#3310](https://github.com/Jstar269/Nakagawa-Recomp/pull/3310),
   [#3302](https://github.com/Jstar269/Nakagawa-Recomp/pull/3302),
@@ -491,8 +503,10 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 If something goes wrong in the player (`bin\nakagawa_player.exe`), note what you did and what the screen said.
 Testers who want a full pass/fail run can follow [`SMOKE_TEST.md`](SMOKE_TEST.md).
 
-Send smoke test results and bug reports with the
-[Smoke Test Report issue template](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=smoke_test_report.yml).
+Send the result of a [`SMOKE_TEST.md`](SMOKE_TEST.md) run with the
+[Smoke Test Report issue template](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=smoke_test_report.yml),
+and a bug you met in ordinary use with the
+[bug report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=bug_report.yml).
 To tell us how far a game gets, post in
 [Compatibility reports](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports), and
 for questions, ask in [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help).

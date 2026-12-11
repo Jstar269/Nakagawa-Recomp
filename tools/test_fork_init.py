@@ -20,8 +20,10 @@ try:
     import admit_paths
     import fork_init
     import provenance_ledger
+    from test_git_history import offline_git, require_local_history
 except ModuleNotFoundError:  # Running as ``python -m unittest tools.test_fork_init``.
     from tools import admit_paths, fork_init, provenance_ledger
+    from tools.test_git_history import offline_git, require_local_history
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -128,6 +130,8 @@ class AuthorityTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.enterClassContext(offline_git())
+        require_local_history(ROOT, ("HEAD",), label="fork authority's committed tree", hosted_required=False)
         cls.scratch = tempfile.TemporaryDirectory(prefix="nk-fork-authority-")
         cls.authority = Path(cls.scratch.name) / "authority"
         with mock.patch.dict(os.environ, IDENTITY):

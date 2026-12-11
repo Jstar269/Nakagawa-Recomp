@@ -8,6 +8,12 @@
 # Split out of the root Makefile (#1531), text unchanged: the native runtime self-tests and the native-core-tests aggregate.
 # The root Makefile includes it where the text used to be, so evaluation order is unchanged.
 
+# The libraries a core-only selftest links: those of the host platform, and neither SDL3 nor
+# Vulkan, which $(LIBS) names (#3603). heap-selftest, profiler-selftest, vfpu-tables-selftest,
+# vfpu-interp-selftest, watchpoints-file-selftest and dispatch-isolation-selftest call neither,
+# so they build and run on a host that has neither installed.
+NK_CORE_SELFTEST_LIBS = $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
+
 # NK_HEADLESS_SDL3=1 -- run the selftests below on a POSIX host that has no SDL3 installed (a
 # container or a cloud agent, where their results were otherwise NOT_RUN). They open no window
 # and touch no GPU or audio device; they use only SDL3's mutexes, conditions, semaphores,
@@ -24,11 +30,10 @@
 # (the public target catalog lists both); no other target, variable or flag changes. A Python
 # test covers the refusals and runs the stand-in's own selftest.
 # A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
-# which links the presenter) is not in the list and still needs SDL3.
+# which links the presenter) is not in the list and still needs SDL3. The core-only selftests
+# (NK_CORE_SELFTEST_LIBS above) need no stand-in: they link no SDL3 with or without the switch.
 ifeq ($(NK_HEADLESS_SDL3),1)
-NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
-                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
-                            dispatch-isolation-selftest-one
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build
 ifneq ($(NK_TARGET_OS),posix)
 $(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
 endif
@@ -126,7 +131,7 @@ selftest-repeat:
 # standalone binary fails to link after the table-loader integration.
 heap-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/heap_selftest.exe \
-		tests/native/heap_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/heap_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/heap_selftest.exe
 
 native-core-tests: heap-selftest
@@ -138,7 +143,7 @@ profiler-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables $(LDFLAGS) \
 		$(LD_GC_SECTIONS) -o $(BUILD_DIR)/profiler_selftest.exe \
-		tests/native/profiler_selftest.c src/rt/recomp.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/profiler_selftest.c src/rt/recomp.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/profiler_selftest.exe
 
 # Also covers the SR_PERF line formats, PERF_AUDIO included (#1296).
@@ -158,7 +163,7 @@ gui-present-selftest:
 # path validates against the committed assets/vfpu/ tables.
 vfpu-tables-selftest:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/vfpu_tables_selftest.exe -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		tests/native/vfpu_tables_selftest.c src/rt/vfpu_tables.c $(LIBS)
+		tests/native/vfpu_tables_selftest.c src/rt/vfpu_tables.c $(NK_CORE_SELFTEST_LIBS)
 	$(BUILD_DIR)/vfpu_tables_selftest.exe
 
 # strbuf-selftest — unit and adversarial tests for sr_buf_append / strbuf.h.
@@ -190,7 +195,7 @@ native-core-tests: xr-selftest
 # bare-array form. No game inputs required.
 watchpoints-file-selftest:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/watchpoints_file_selftest.exe \
-		tests/native/watchpoints_file_selftest.c src/rt/watchpoints_file.c $(LIBS)
+		tests/native/watchpoints_file_selftest.c src/rt/watchpoints_file.c $(NK_CORE_SELFTEST_LIBS)
 	$(BUILD_DIR)/watchpoints_file_selftest.exe
 
 # ge-texture-ref-selftest — project-authored GE texture sampling reference model
@@ -511,7 +516,7 @@ atrac3p-title-accept:
 # scheduler/driver plumbing is stubbed. No game inputs or private data required.
 vfpu-interp-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(BUILD_DIR)/vfpu_overlap_diff_cases.h
 	$(CC) $(CFLAGS) -DSR_FLIGHT_RECORDER_STANDALONE -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) $(LDFLAGS) -o $(BUILD_DIR)/vfpu_interp_selftest.exe \
-		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/vfpu_interp_selftest.exe
 
 $(BUILD_DIR)/vfpu_overlap_diff_cases.h: tools/vfpu_overlap_diff_gen.py tools/codegen.py
@@ -649,13 +654,14 @@ native-core-tests: ge-aa-line-mutants
 # bilinear filtering, 6 samples at the pixel's centre, 7 drops the size / 512 scale, 8 moves the
 # texel point along the line, 9 applies the coverage after the texture function, 10 measures the
 # distance to the line in float32 instead of on the 1/16 grid, 11 scales u by the texture's height,
-# 12 flips the side of a line drawn in reverse and 13 applies the coverage before flat shading
-# picks the alpha. Each builds its own ge.c object and binary in its own subdirectory and must fail
-# with its own message.
+# 12 flips the side of a line drawn in reverse, 13 applies the coverage before flat shading picks
+# the alpha, 14 counts a segment that ends on a pixel's diamond as leaving it before its end and 15
+# steps (int) len pixels from the first vertex's instead of the diamond-exit rule (#3340). Each
+# builds its own ge.c object and binary in its own subdirectory and must fail with its own message.
 ge-aa-line-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-aa-line-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
 		case $$m in \
 			1|2) kill="FAIL aa_line\[alpha-through\]: a coverage alpha is not the measured one";; \
 			3|5|8) kill="FAIL aa_line\[texel-nearest-through\]: a texel is not the measured one";; \
@@ -665,6 +671,8 @@ ge-aa-line-mutants: $(RT_GE_O)
 			11) kill="FAIL aa_line\[texel-256\]: a texel is not the measured one";; \
 			12) kill="FAIL aa_line\[texel-reverse\]: a texel is not the measured one";; \
 			13) kill="FAIL aa_line\[alpha-flat-shading\]: a coverage alpha is not the rule's";; \
+			14) kill="FAIL line_pixels\[py13-through-plain\]: a pixel the segment never leaves the diamond of was drawn";; \
+			15) kill="FAIL line_pixels\[st-through-plain\]: a pixel the segment leaves the diamond of was not drawn";; \
 			*) kill="FAIL aa_line\[replace-rgba\]: a pixel's alpha after the texture function is not the measured one";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m.o; \
@@ -995,11 +1003,11 @@ $(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui
 	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_GUI_DIALOG_RENDER_SELFTEST \
 		-ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -c $< -o $@
 
-.PHONY: hle-dialog-render-selftest
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
-hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread-selftest-build
+.PHONY: hle-dialog-render-selftest hle-dialog-render-selftest-build
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
+hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
@@ -1007,6 +1015,16 @@ hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread
 	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
+
+# The dialog variant links with hle-thread-selftest-build's own rule, run as a sub-make with
+# this variant's binary, flags and extra sources once gui_dialog_render_selftest.o exists.
+# A target-specific variable cannot add a prerequisite to that shared rule, and naming the
+# object beside it left the order to make: on a clean Windows tree the link ran first (#3753).
+hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
+	$(MAKE) --no-print-directory hle-thread-selftest-build \
+		"HLE_THREAD_SELFTEST_BIN=$(HLE_THREAD_SELFTEST_BIN)" \
+		"HLE_THREAD_SELFTEST_EXTRA=$(HLE_THREAD_SELFTEST_EXTRA)" \
+		"HLE_THREAD_SELFTEST_FLAGS=$(HLE_THREAD_SELFTEST_FLAGS)"
 
 hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
@@ -1242,7 +1260,7 @@ dispatch-isolation-selftest-one: $(TITLE_CONFIG_TOOL) tools/title_manifest.py
 	$(CC) $(CFLAGS) -I$(DISPATCH_ISO_DIR) $(LDFLAGS) \
 		-o $(BUILD_DIR)/dispatch_isolation_selftest_$(DISPATCH_ISO_CONFIG).exe \
 		tests/native/dispatch_isolation_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/vfpu_tables.c src/rt/perf.c \
-		$(LIBS) -lm
+		$(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/dispatch_isolation_selftest_$(DISPATCH_ISO_CONFIG).exe
 
 # memory-watch-selftest — exercise the opt-in shared AOT/interpreter store hook
@@ -1429,9 +1447,19 @@ GPU_COHERENCE_RUN = @$(GPU_COHERENCE_LEG)
 
 # GPU_COHERENCE_BIN's compile flags, its link flags, and its inputs in link order; the mutant families
 # below build from the same three, so their binaries cannot drift from it.
+# The twin-refusal software-allocation leg refuses the software renderer's twin allocation by
+# wrapping calloc, as GE_PATCH_TESS_WRAP_MALLOC wraps malloc (Makefile); Apple's ld64 has no
+# --wrap, so there that leg prints a named SKIP.
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS :=
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS :=
+else
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS := -DNK_TEST_WRAP_CALLOC
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS := -Wl,--wrap=calloc
+endif
 GPU_COHERENCE_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
-	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
-GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS)
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(GPU_COHERENCE_WRAP_CALLOC_CFLAGS)
+GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS)
 GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
 	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
 
@@ -1682,6 +1710,15 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
+	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events
+	$(GPU_COHERENCE_RUN) --twin-refusal startup $(BUILD_DIR)/preset-twin-startup.events
+	$(GPU_COHERENCE_RUN) --twin-refusal allocation $(BUILD_DIR)/preset-twin-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal supported $(BUILD_DIR)/preset-twin-supported.events
+	$(GPU_COHERENCE_RUN) --twin-refusal authentic $(BUILD_DIR)/preset-twin-authentic.events
+	$(GPU_COHERENCE_RUN) --twin-refusal off $(BUILD_DIR)/preset-twin-off.events
+	$(GPU_COHERENCE_RUN) --twin-refusal renderer-failed $(BUILD_DIR)/preset-twin-renderer-failed.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-allocation $(BUILD_DIR)/preset-twin-software-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-fallback $(BUILD_DIR)/preset-twin-software-fallback.events
 	@$(MAKE) --no-print-directory gpu-coherence-selftest-snapbar-mutants
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants
@@ -1935,7 +1972,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	done
 
 # gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
-# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# breaks the textured line path one way: 1 draws one pixel past ge_line_span's last, 2 samples each pixel at its
 # leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
 # major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
