@@ -263,6 +263,9 @@ static inline int ge_vtx_finite(const GeVtx *v) {
     return isfinite(v->x) && isfinite(v->y) && isfinite(v->z) && isfinite(v->rw);
 }
 
+/* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
+static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
+
 /* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
  * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
  * (#1300). The corners `a` and `b` (either order) are snapped to the 28.4 grid as raster_tri snaps
@@ -279,9 +282,6 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  * the same rectangle gave the same pixels). The sub-pixel case is not PSP-measured; it treats a
  * sprite as that triangle pair, and the reference it matches is PPSSPP's software renderer
  * (v1.20.4-3761-gda92d72d81) on Hot Shots Tennis's dialog text, reference evidence only. */
-/* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
-static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
-
 static inline void ge_sprite_axis(float a, float b, float ca, float cb,
                                   int *first, int *end, float *c_first, float *c_end) {
     const float lo = a <= b ? a : b, hi = a <= b ? b : a;

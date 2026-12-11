@@ -9993,12 +9993,12 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, and its quad
-     * carries the coordinates at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). */
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
+     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
+     * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
+     * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
+     * pixel is covered and sampled where it lies, as a strip's are. */
     float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
-    /* A corner off the pixel grid: the quad goes on the snapped corners themselves with their own
-     * coordinates, so at 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and,
-     * above 1x, each device pixel is covered and sampled where it lies, as a strip's are. */
     int frac = 0;
     float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
     if (!persp) {
