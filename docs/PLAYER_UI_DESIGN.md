@@ -641,7 +641,9 @@ saves stayed. Each of these writes holds the stick lock and stops at once with
 
 ### Add to Steam (built)
 
-ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). It finds Steam and its accounts on
+ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). The title page shows it only on
+Windows and Linux, the hosts that find Steam by themselves (`nk_steam_host_supported`); on Android and macOS it is
+not offered (#4002). It finds Steam and its accounts on
 this PC when it opens and writes nothing until ADD TO STEAM is chosen. The eyebrow is ADD TO STEAM with an
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Adds a shortcut to your
 Steam library that starts this game directly, for Steam Input and Big Picture. Nakagawa changes only Steam's list
@@ -1045,7 +1047,7 @@ step says the privacy promise once. The left rail below is a design that is not 
   primary, the way out last ("NOT NOW", "CANCEL"); a destructive action is a danger button and is never the
   default focus.
 - Focus is trapped in the dialog and starts on the first button; BACK closes it with the safe choice.
-- Cases to cover: unreadable or unsupported disc image (a store package is not a disc image), a different release of
+- Cases to cover: unreadable or unsupported disc image (a store package is not a disc image, except the PSN release of a UMD game, which is imported as its disc), a different release of
   a known game (add as Experimental), build failure (stage named, log path shown), controller disconnected, quit to
   library. A disc whose program can't be decrypted gets the plain reason and its folder, never a request for a
   key file.

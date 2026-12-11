@@ -596,6 +596,14 @@ class TestSourceFileTestSelection(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("tools.test_dispatch_fatal_policy", contrib_check.python_test_modules([path]))
         self.assertNotIn("tools.test_dispatch_fatal_policy", contrib_check.python_test_modules(["src/player/zz_new.c"]))
+        # The #3320 setjmp scan of src/rt/*.[ch]: one class of a module that compiles the native driver.
+        setjmp_class = "tools.test_native_driver_hardening.TestRuntimeSetjmp"
+        for path in ("src/rt/zz_new_unit.c", "src/rt/zz_new.h"):
+            with self.subTest(path=path):
+                self.assertIn(setjmp_class, contrib_check.python_test_modules([path]))
+        for path in ("src/rt/sub/zz_new.c", "src/player/zz_new.c"):
+            with self.subTest(path=path):
+                self.assertNotIn(setjmp_class, contrib_check.python_test_modules([path]))
         # A class whose whole module is selected runs with it, not again on its own.
         both = contrib_check.python_test_modules(["src/rt/zz_new_unit.c", "tools/test_prereq_fetcher.py"])
         self.assertIn("tools.test_prereq_fetcher", both)
@@ -2955,6 +2963,22 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(len(parallel), 4)
         separated = {f"tools.{name}" for group in data.separate for name in group}
         self.assertEqual(set(alone[0].modules), separated & set(modules))
+
+    def test_the_native_route_module_has_its_own_floor_above_its_hosted_weight(self) -> None:
+        """#3610: ``test_player_package_route`` weighs 2.2 s on hosted runners, where it skips, so it got
+        the 1800 s floor, and on a Windows workstation it took 1935 s on its own after #4093 (2449 s
+        before).  Failing before: its limit was ``UNIT_MIN_TIMEOUT``.  Another module keeps the
+        default floor, and a heavier hosted weight still raises the limit past the module floor."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        module = "tools.test_player_package_route"
+        self.assertLess(6 * contrib_check._module_weight(module, data), contrib_check.UNIT_MIN_TIMEOUT)
+        parallel, alone = contrib_check.plan_unit_batches([module, "tools.test_unmeasured_a"], data, 1)
+        limits = {name: limit for unit in (*parallel, *alone)
+                  for name, limit in zip(unit.modules, unit.limits, strict=True)}
+        self.assertGreater(limits[module], 1935)
+        self.assertEqual(limits["tools.test_unmeasured_a"], contrib_check.UNIT_MIN_TIMEOUT)
+        self.assertEqual(contrib_check._unit_timeout(2000.0, module), 12000)
+        self.assertEqual(contrib_check._unit_timeout(2.0, "tools.test_other"), contrib_check.UNIT_MIN_TIMEOUT)
 
     def test_a_split_module_weighs_the_sum_of_its_class_weights(self) -> None:
         """#3374 review: ``test_production_smoke`` is listed under ``split`` and has only

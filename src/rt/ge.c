@@ -4702,8 +4702,8 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * (line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
  * long exact diagonal land a hair to either side and would move their texel the wrong way.
  * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
- * those drawn, clear mode, flat shading, mip levels and the joins of a line strip are not measured
- * (each strip segment takes the single-segment rule). Rounding to the nearest unit is this file's
+ * those drawn, clear mode, flat shading and mip levels are not measured; which pixels a segment
+ * draws, and that a strip draws each segment on its own, are (ge_line_span, #3340). Rounding to the nearest unit is this file's
  * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
  * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
  * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
@@ -4716,7 +4716,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *
  * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
  * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
- * default, is the real code. */
+ * default, is the real code. 14 sits in ge_line_before_end (ge_shared.h), 15 in draw_line_vtx. */
 #ifndef SR_GE_AA_LINE_MUTANT
 #define SR_GE_AA_LINE_MUTANT 0
 #endif
@@ -4796,21 +4796,27 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     }
     float dx=B->x-A->x, dy=B->y-A->y;
     float len=fmaxf(fabsf(dx),fabsf(dy));
-    int steps=(int)len;
-    if (steps<1) steps=1;
-    if (steps>2048) steps=2048;
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
     int use_z    = persp ? ge.ztest_enable : thru_ztest();
     int use_fog  = persp && ge.fog_enable && !ge.clear;
     const int aa = line_aa_on();
     s_in3d = persp;
-    /* The PSP steps the major axis one pixel at a time from the first endpoint's pixel and
-     * leaves the last endpoint's pixel out; the minor coordinate is the line's value at
-     * the centre of each major-axis pixel, truncated (PSP-GE-RASTER-001 e-line0..2). */
-    int xmajor = fabsf(dx) >= fabsf(dy);
+    /* The pixels the PSP draws (ge_line_span, ge_shared.h): one per major-axis pixel the segment
+     * crosses, each the pixel whose diamond it leaves before its end, so the first and the last
+     * can be left out and a segment that leaves no diamond draws nothing (#3340). The minor
+     * coordinate is the line's value at the centre of each major-axis pixel, truncated. */
+    const int xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
     float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
     float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
-    int p0 = (int)floorf(a_major), dir = d_major < 0.0f ? -1 : 1;
+    const int dir = d_major < 0.0f ? -1 : 1;
+#if SR_GE_AA_LINE_MUTANT == 15
+    int p0 = (int)floorf(a_major), steps = (int)len;   /* (int)len pixels from the first vertex's */
+    if (steps < 1) steps = 1;
+#else
+    int p0, steps;
+    ge_line_span(A->x, A->y, B->x, B->y, xmajor, &p0, &steps);
+#endif
+    if (steps>2048) steps=2048;
     /* The antialiased line on the 1/16 grid (line_aa_dist). */
     const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
     const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;

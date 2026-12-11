@@ -3,6 +3,8 @@
 Status: CURRENT. This guide explains what the native player needs to play a PSP
 game you own, what it does for you, and its current limits.
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 ## Status of retail games
 
 Nakagawa Recomp never downloads games, keys, firmware or fonts. You bring your own.
@@ -59,8 +61,9 @@ watch, and **PLAY** starts it once the package checks out. For most retail discs
 player first decrypts the game's program from your own disc, on your PC. Building needs a
 C toolchain (Python, GCC and GNU Make). The release ZIP carries the exact versions
 it needs. A player built from source can download them after you agree once, or
-you can install them yourself ([`SETUP.md`](SETUP.md)). For most titles the build
-stops at a named limit ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+you can install them yourself ([`SETUP.md`](SETUP.md)). Many games still stop at a
+named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
+[#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 
 ## What the player does automatically
 
@@ -395,7 +398,8 @@ what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
 ## Making a texture pack from your own game
 
 Nakagawa can save the textures your game draws, so you can enlarge them with an upscaler of your choice and play
-with the result as a texture pack. Nakagawa ships no textures and no upscaler, and the files stay on your PC.
+with the result as a texture pack. Nakagawa ships no texture pack and no tool that enlarges the saved
+files (its own texture scaling works while the game draws and writes no files), and the files stay on your PC.
 
 1. Start the game in Enhanced or Ace. Open the pause menu (Esc, F1 or the controller's Guide button), choose
    **Settings**, and turn **Dump textures** on.
@@ -408,10 +412,14 @@ with the result as a texture pack. Nakagawa ships no textures and no upscaler, a
    again the next time the game starts, and only this switch starts it: a game started from the library never dumps
    on its own, whatever your environment variables say. The row shows how many files are saved, and says why when the dump stops: the run
    wrote as much as it may, or a file could not be written (a full disk, for example). Movies, and pictures that
-   change every frame, are not saved. Images you enlarged or saved with another program are kept. A smaller mip
-   level the dump wrote itself can be refreshed when the game changes that level.
-3. Enlarge the PNG files with your upscaler, 2 to 6 times their size (the same on both sides), keeping each file's
-   name. Delete the files you don't want to change.
+   change every frame, are not saved. A file already in the folder is kept, with one exception: when the game
+   changes one of the smaller copies of a texture it stores at several sizes (a mip level), the dump replaces the
+   file it wrote for that copy. A file you edited, or one another program saved, is never replaced. To be safe,
+   turn **Dump textures** off and copy the folder before you edit its files.
+3. Enlarge the PNG files with your upscaler, a whole number from 2 to 6 times their size (the same on both sides),
+   with no side over 2048 pixels, keeping each file's name: a 512-pixel side can grow 4 times at most. A texture
+   the game stores at several sizes is saved but not replaced yet, so enlarging its files changes nothing
+   ([the limits](ENHANCEMENT_CONTRACT.md#1012-texture-replacement)). Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
 
 Dumping uses the texture scaler's workers and shares queue space and host memory with scaled, replacement and
@@ -430,8 +438,11 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa never fakes what it can't do: it doesn't pretend that something
-unsupported, missing or not built yet worked. When a game needs something
+Nakagawa is built not to fake what it can't do: it doesn't pretend that
+something unsupported, missing or not built yet worked. One known exception is
+the PSP's sound reverb (SAS effect): a game that turns it on gets success, but
+no reverb is played and nothing is logged
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something
 Nakagawa doesn't support, it usually stops and names the missing piece, but
 not always: some games end without naming a cause, and some keep running on
 a black screen.
@@ -462,8 +473,8 @@ a black screen.
   ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist
   reports `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with the reason and names
   the game's folder. An unencrypted `BOOT.BIN` on the disc, or a valid
-  `EBOOT.elf` already in that folder, is used as it is. PGD/amctrl protection is
-  not supported.
+  `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files are
+  not supported; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is.
 - **No package built yet:** if a game has been identified and set up but there
   is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
   checklist marks `RUNTIME_PACKAGE` as missing and the card offers

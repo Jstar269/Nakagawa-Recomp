@@ -33,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 from typing import Any, BinaryIO, Literal, cast, overload
 import unittest
 from unittest import mock
@@ -3385,10 +3386,11 @@ class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
 
 
 # A placeholder string in a package that _refusal_of_raw_value() replaces with raw JSON text, and the
-# two list values json.dumps cannot write or that make a long repr: nested 20000 deep (its repr
-# raises RecursionError) and 5000 elements long.
+# two list values json.dumps cannot write or that make a long repr: nested 50 deep (the deepest the
+# loader's nesting bound leaves room for inside a package) and 5000 elements long. A list nested past the
+# bound is refused by the loader before it is decoded (TestJsonNestingBound).
 _RAW_VALUE = "__raw_json_value__"
-_RAW_LISTS = {"20000 deep": "[" * 20000 + "]" * 20000, "5000 long": "[" + ",".join(["7"] * 5000) + "]"}
+_RAW_LISTS = {"50 deep": "[" * 50 + "]" * 50, "5000 long": "[" + ",".join(["7"] * 5000) + "]"}
 _SHORT_REFUSAL = 200
 _MIB_STRING = "x" * (1 << 20)
 
@@ -3412,6 +3414,79 @@ def _refusal_of_raw_value(test: unittest.TestCase, pkg: dict[str, Any], raw: str
         with test.assertRaises(EnhancementPackageError) as ctx:
             enhancement_package.load_and_validate_package(path)
     return str(ctx.exception)
+
+
+class TestJsonNestingBound(unittest.TestCase):
+    """A package or symbol map nested past MAX_JSON_NESTING is refused by name before it is decoded, so the
+    refusal does not depend on the interpreter's recursion limit or C stack (#4192: MSYS2 UCRT64 Python
+    overflowed its C stack decoding a list nested 20000 deep)."""
+
+    def _write(self, text: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "doc.json"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_a_package_nested_20000_deep_is_refused_by_name(self) -> None:
+        for opener, closer in (("[", "]"), ('{"k":', "}")):
+            with self.subTest(opener=opener):
+                path = self._write('{"id": ' + opener * 20000 + "7" + closer * 20000 + "}")
+                with self.assertRaisesRegex(
+                        EnhancementPackageError,
+                        r"^Package JSON .* nests JSON arrays or objects deeper than 64 levels\Z"):
+                    load_package(path)
+
+    def test_a_symbol_map_nested_20000_deep_is_refused_by_name(self) -> None:
+        path = self._write('{"symbols": ' + "[" * 20000 + "]" * 20000 + "}")
+        with self.assertRaisesRegex(
+                EnhancementPackageError,
+                r"^Symbol map JSON .* nests JSON arrays or objects deeper than 64 levels\Z"):
+            enhancement_package.load_symbol_map(path)
+        with self.assertRaises(EnhancementPackageError):
+            enhancement_package.load_symbol_map_with_digest(path)
+
+    def test_the_bound_is_exact(self) -> None:
+        limit = enhancement_package.MAX_JSON_NESTING
+        # The root object is level 1, so a list of limit - 1 levels inside it is the deepest accepted.
+        at_limit = '{"v": ' + "[" * (limit - 1) + "]" * (limit - 1) + "}"
+        self.assertEqual(list(load_package(self._write(at_limit))), ["v"])
+        past = '{"v": ' + "[" * limit + "]" * limit + "}"
+        with self.assertRaisesRegex(EnhancementPackageError, "nests JSON arrays or objects deeper than"):
+            load_package(self._write(past))
+
+    def test_a_one_mebibyte_unterminated_escaped_string_is_scanned_in_linear_time(self) -> None:
+        """An unterminated string of escaped quotes cost a quadratic scan (64 KiB took 19.5 s) when a regex
+        skipped strings. The scan is one pass over the characters, so a 1 MiB one is handed to the decoder,
+        which refuses it as unparsable, well inside the bound (a quadratic scan would take over an hour)."""
+        path = self._write('{"v": "' + '\\"' * (1 << 19))
+        started = monotonic()
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Failed to parse JSON in "):
+            load_package(path)
+        self.assertLess(monotonic() - started, 10.0)
+        started = monotonic()
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Failed to parse symbol map JSON "):
+            enhancement_package.load_symbol_map(path)
+        self.assertLess(monotonic() - started, 10.0)
+
+    def test_nesting_after_an_escaped_string_is_still_refused(self) -> None:
+        """A string holding an escaped backslash and an escaped quote ends where JSON says, so nesting after
+        it is counted (a scan whose escape flag stuck on would read the rest as string and let 20000 levels
+        reach the decoder)."""
+        head = json.dumps({"v": 'a\\b"c\\'})
+        self.assertIn("\\\\", head)
+        self.assertIn('\\"', head)
+        path = self._write(head[:-1] + ', "w": ' + "[" * 20000 + "]" * 20000 + "}")
+        with self.assertRaisesRegex(EnhancementPackageError, "nests JSON arrays or objects deeper than 64 levels"):
+            load_package(path)
+
+    def test_brackets_after_an_escape_inside_a_string_do_not_count(self) -> None:
+        text = json.dumps({"v": 'q"' + "[" * 500 + "\\" + "{" * 500 + '"' + "[" * 500, "w": [1]})
+        self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
+
+    def test_brackets_inside_strings_do_not_count(self) -> None:
+        text = json.dumps({"v": "[" * 500 + '\\"' + "{" * 500, "w": ["a]"]})
+        self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
 
 
 class TestEnhancementDataTransforms(unittest.TestCase):
@@ -3617,9 +3692,9 @@ class TestEnhancementDataTransforms(unittest.TestCase):
                     _validate_data_files([self._csv_entry(csv, [cell])])
 
     def test_a_deep_or_long_data_file_format_or_cell_type_is_refused_by_its_type_name(self) -> None:
-        """A list nested 20000 deep, or one of 5000 elements, as a data file format or a cell type is
+        """A list nested 50 deep, or one of 5000 elements, as a data file format or a cell type is
         refused by name through load_and_validate_package(), with a short message that names the
-        type and does not echo the value (a repr of the deep list raises RecursionError)."""
+        type and does not echo the value."""
         csv = b"V\n5\n"
         pkg: dict[str, Any] = {
             "schema_version": 1, "id": "synth.data", "display_name": "Synthetic data", "version": "1.0.0",
@@ -3838,8 +3913,8 @@ class TestEnhancementPhysicsAndOffsetTransforms(unittest.TestCase):
         bad["sites"][0]["operand"] = "f64_low"
         with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.operand: Unknown operand 'f64_low'; "):
             validate_package(bad)
-        # A list nested 20000 deep (its repr raises RecursionError) or 5000 long is refused by its type
-        # name through load_and_validate_package(), with a short message that does not echo it.
+        # A list nested 50 deep or 5000 long is refused by its type name through
+        # load_and_validate_package(), with a short message that does not echo it.
         for raw_name, raw in _RAW_LISTS.items():
             with self.subTest(operand=raw_name):
                 bad = copy.deepcopy(pkg)
@@ -10698,7 +10773,7 @@ class TestFormatVersion2(unittest.TestCase):
 
     def test_a_version_2_data_file_format_of_another_json_type_is_refused_by_name(self) -> None:
         """A version 2 data file format is checked for its type before it is looked up or quoted, so a list
-        nested 20000 deep (its repr raises RecursionError) or of 5000 elements gets a short named refusal."""
+        nested 50 deep or of 5000 elements gets a short named refusal."""
         pkg = self._towers()
         pkg["data_files"] = [
             {"id": "stage", "path": "USRDIR/STAGE/S01.BIN", "sha256": "3" * 64, "format": "binary",

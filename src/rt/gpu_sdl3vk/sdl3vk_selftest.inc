@@ -1604,6 +1604,48 @@ static int sdl3vk_text_keys_selftest(void) {
         }
     }
 
+    /* Enter (#4003): a physical keyboard's Enter types the highlighted key (ENTER), as before;
+     * while the system screen keyboard is shown (Android's soft keyboard, which sends its Enter
+     * or Done as SDLK_RETURN), Enter and keypad Enter finish the field (DONE). Its HIDDEN event
+     * gives the physical meaning back. Through the real poll, with SDL's own keyboard events. */
+    {
+        static const struct { int shown; SDL_Keycode key; SDL_Scancode sc; int want; } enters[] = {
+            { 0, SDLK_RETURN,   SDL_SCANCODE_RETURN,   SDL3VK_KEY_ENTER },
+            { 0, SDLK_KP_ENTER, SDL_SCANCODE_KP_ENTER, SDL3VK_KEY_ENTER },
+            { 1, SDLK_RETURN,   SDL_SCANCODE_RETURN,   SDL3VK_KEY_DONE },
+            { 1, SDLK_KP_ENTER, SDL_SCANCODE_KP_ENTER, SDL3VK_KEY_DONE },
+            { 1, SDLK_TAB,      SDL_SCANCODE_TAB,      SDL3VK_KEY_TAB },
+            { 0, SDLK_RETURN,   SDL_SCANCODE_RETURN,   SDL3VK_KEY_ENTER },
+        };
+        Sdl3VkKeyEvent kev[8];
+        sdl3vk_set_text_claim(1);
+        for (size_t t = 0; t < sizeof enters / sizeof enters[0]; t++) {
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.type = enters[t].shown ? SDL_EVENT_SCREEN_KEYBOARD_SHOWN
+                                      : SDL_EVENT_SCREEN_KEYBOARD_HIDDEN;
+            SDL_PushEvent(&ev);
+            SDL_zero(ev);
+            ev.type = SDL_EVENT_KEY_DOWN;
+            ev.key.key = enters[t].key;
+            ev.key.scancode = enters[t].sc;
+            ev.key.down = true;
+            SDL_PushEvent(&ev);
+            ev.type = SDL_EVENT_KEY_UP;
+            ev.key.down = false;
+            SDL_PushEvent(&ev);
+            (void)mbtn_test_sample(&lx, &ly);
+            const int n = sdl3vk_take_key_events(kev, 8);
+            TKEY_CHECK(n == 1 && kev[0].key == enters[t].want,
+                       "Enter case %u (screen keyboard %s) queued %d key(s), first %d (want %d)",
+                       (unsigned)t, enters[t].shown ? "shown" : "hidden", n,
+                       n > 0 ? kev[0].key : -1, enters[t].want);
+        }
+        sdl3vk_set_text_claim(0);
+        (void)mbtn_test_sample(&lx, &ly);
+        s_screen_keyboard_shown = 0;
+    }
+
     s_key_state_fn = NULL;
     memset(s_text_keys, 0, sizeof s_text_keys);
     s_key_head = 0;

@@ -447,6 +447,38 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+# A package or symbol map nests a few levels. The decoder recurses once per level, so a file nested past
+# this is refused by name before it is decoded, whatever the interpreter's recursion limit or C stack.
+MAX_JSON_NESTING = 64
+
+
+def _check_json_nesting(text: str, label: str) -> None:
+    """Refuse JSON text whose arrays and objects nest deeper than MAX_JSON_NESTING, without recursion.
+
+    One pass over the characters with an in-string flag, an escape flag and a depth counter, so the work is
+    linear in the text's length whatever it holds (an unterminated string just ends the scan)."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_NESTING:
+                raise EnhancementPackageError(
+                    f"{label} nests JSON arrays or objects deeper than {MAX_JSON_NESTING} levels")
+        elif char in "]}":
+            depth -= 1
+
+
 def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
     """Load an enhancement package JSON file."""
     package_path = Path(path)
@@ -459,9 +491,11 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
         raise EnhancementPackageError(f"Package file not found: {package_path}")
     try:
         with package_path.open("r", encoding="utf-8") as f:
-            data = json.load(f, object_pairs_hook=(
-                _unique_package_members if reject_duplicate_keys else None
-            ))
+            text = f.read()
+        _check_json_nesting(text, f"Package JSON {package_path}")
+        data = json.loads(text, object_pairs_hook=(
+            _unique_package_members if reject_duplicate_keys else None
+        ))
     except UnicodeDecodeError as exc:
         raise EnhancementPackageError(f"Package JSON is not valid UTF-8 in {package_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -2208,7 +2242,9 @@ def load_symbol_map_with_digest(path: Path | str) -> tuple[dict[str, int], str]:
 
 def _parse_symbol_map(sym_path: Path, data: bytes) -> dict[str, int]:
     try:
-        raw = json.loads(data.decode("utf-8"))
+        text = data.decode("utf-8")
+        _check_json_nesting(text, f"Symbol map JSON {sym_path}")
+        raw = json.loads(text)
     except json.JSONDecodeError as exc:
         raise EnhancementPackageError(f"Failed to parse symbol map JSON {sym_path}: {exc}") from exc
     if not isinstance(raw, dict):

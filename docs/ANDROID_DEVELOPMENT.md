@@ -374,9 +374,11 @@ id> --target android` (the default when nk_cli itself runs on Android). The pack
 
 ### Import a PC package for a disc in the library
 
-Build the stock arm64 package on your PC using your own disc. Transfer these two
-folders from the PC's Nakagawa data folder to the app's external
-`files/package-import/` folder, preserving the directory names:
+Build the stock arm64 package on your PC using your own disc, as the next section describes.
+The build writes an export folder, `exports/android/<disc-id>/` in the PC's Nakagawa data
+folder. Transfer the two folders inside it to the app's external
+`files/package-import/` folder, preserving the directory names. Do not copy the PC's own
+`packages/<disc-id>/` folder: that package is built for the PC, not for the app.
 
 - `packages/<disc-id>/`, including the completion manifest and the modules it lists.
 - `title-input-identities/<disc-id>/`, including `title-input-identity.json`.
@@ -443,7 +445,11 @@ command names no NDK or APK.
 
 The route is Experimental and unmeasured on a device: a source-owned test title builds through
 it on Windows, and its library passes the same ELF, dependency and symbol check as the CI
-showcase libraries; no retail title has been played from an export on a phone yet. That check
+showcase libraries; no retail title has been played from an unchanged export on a device yet. The one
+device run recorded so far came before [#4100](https://github.com/Jstar269/Nakagawa-Recomp/pull/4100)
+added `title-manifest.json` to the export, and reached gameplay only after the app's own profile for the
+disc was replaced by hand ([#4068](https://github.com/Jstar269/Nakagawa-Recomp/issues/4068)). No device
+has run an export made since. That check
 runs locally with the NDK installed as above and the APK named:
 
 ```bash
@@ -458,9 +464,12 @@ For the default app ID on the primary Android user, a PC with USB debugging can 
 ```bash
 inbox=/sdcard/Android/data/io.github.jstar269.nakagawa/files/package-import
 adb shell mkdir -p "$inbox/packages" "$inbox/title-input-identities"
-adb push "<pc-data>/packages/<disc-id>" "$inbox/packages/"
-adb push "<pc-data>/title-input-identities/<disc-id>" "$inbox/title-input-identities/"
+adb push "<pc-data>/exports/android/<disc-id>/packages/<disc-id>" "$inbox/packages/"
+adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" "$inbox/title-input-identities/"
 ```
+
+`<pc-data>` is the PC's Nakagawa data folder. Both folders come from the export, not from the PC's own
+`packages/` and `title-input-identities/` folders beside it.
 
 Open the matching disc's title card and tap **Import and play**. The launcher
 copies the listed files into private staging and checks them against the
@@ -542,7 +551,12 @@ A physical arm64 phone (Android 10 or later) can run the debug APK. Two routes:
 
 The debug APK is signed with a throwaway key, a different one for every build. To install a
 newer APK from another build, uninstall the old one first. Uninstalling deletes the app's
-`Nakagawa/` folder, which holds nothing yet that you would miss.
+`Nakagawa/` folder, and with it every disc, package, setting and save you added
+([Storage](#storage)). Android's backup and device-to-device transfer do not copy them, because the
+app turns both off ([Backup](#what-the-device-and-the-stores-read)). Android asks at uninstall
+whether to keep the app's data, but no one has tested whether an APK signed with another key can
+then use it, and no way to back up and restore the app's files has been tested, so do not count on
+either. If the app holds a save or a setup you want to keep, do not uninstall it.
 
 ### Route A: install the CI build, no PC
 
@@ -593,9 +607,15 @@ needs route B.
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
   then do it once more. Before the presenter replaced a lost surface, the demo in the emulator
   kept running unseen and did not draw again after returning. With that change (the Lifecycle
-  row below) the picture should come back, but no emulator or device has run it yet. Report
-  whether the picture comes back after each return.
+  row below) the picture comes back in the emulator, after Home and a return and after screen off
+  and on. No physical device has run it yet. Report whether the picture comes back after each return.
 - The same rotate, fold and background steps on the launcher.
+- **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
+  system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
+  should finish with that name, as OK does. A keyboard plugged in keeps Enter for typing the
+  highlighted key, and Tab finishes. While the system keyboard is open, the window should move up
+  so the game keyboard's bottom row (OK) and the controls line stay above it. Report whether both
+  happen.
 - **Back.** While the demo runs, press Back or swipe in from a side edge: the pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
@@ -847,7 +867,7 @@ holding the import lock can refuse another disc import until its call returns or
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); not yet measured with a retail title on a device. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
-| Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
+| Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
 | Input | Touch controls are not built; SDL gamepads reach the runtime's ordinary input path. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
 | Devices | The APK has run only in the emulator. The native test set has run on one physical arm64 device, an Android 16 handheld with a Snapdragon 7 Gen 4-class SoC ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
