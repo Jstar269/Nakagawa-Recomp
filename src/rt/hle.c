@@ -33,6 +33,7 @@
  */
 
 #include "hle_internal.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -4760,6 +4761,16 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
         boundary[at] = '\0';
     } else {
         snprintf(boundary + at, sizeof(boundary) - at, "0x%08x", nid);
+    }
+    if (nk_shared_output_relayed_env()) {
+        /* The launcher relays this process's output (#3750): the line goes to stderr, in
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
+        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                boundary, 308u);
+        fflush(stderr);
+        return;
     }
     FILE *events = fopen(path, "ab");
     if (!events) return;

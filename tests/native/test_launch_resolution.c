@@ -28,6 +28,7 @@
 #include "nk_pbp_homebrew.h"
 #include "nk_psp_keystore.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 #include "nk_title_manifest.h"
 #include "nk_types.h"
 #include "native_test_isolation.h"
@@ -42,9 +43,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <utime.h>
@@ -52,12 +55,17 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <direct.h>
+#include <process.h>
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
+#include <psapi.h>
 #include <wchar.h>
 #define test_rmdir _rmdir
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #define test_rmdir rmdir
@@ -301,6 +309,8 @@ static const char *probe_env_utf8(const char *name, char *out, size_t cap) {
 #endif
 }
 
+static bool relay_test_write_output(void);
+
 static int write_launch_environment_probe(void) {
     const char *report_path = getenv("NK_LAUNCH_TEST_REPORT_FILE");
     if (!report_path || !*report_path) return 2;
@@ -435,6 +445,8 @@ static int write_launch_environment_probe(void) {
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
+    /* The game's output (#3750), when the test asks for it. */
+    if (!relay_test_write_output()) ok = 0;
     /* Subtest 21 sets NK_LAUNCH_TEST_DIE so the probe ends without an exit status the wait can
      * tell from a timeout's: killed by a signal on POSIX, exit code 0xFFFFFFFF on Windows. */
     if (getenv("NK_LAUNCH_TEST_DIE") != NULL) {
@@ -1060,8 +1072,10 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(nk_launch_runtime_reads_cheat_choices(session.executable_path));
         assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
         assert(rename(session.executable_path, kept) == 0);
+        /* It relays its output (#3750), so the start reaches the cheats check. */
         write_file(session.executable_path,
-                   "a runtime from before the panel: it names SR_CHEATS_FILE and SR_CHEATS_CHOICE, never the choices");
+                   "a runtime from before the panel: it names SR_CHEATS_FILE and SR_CHEATS_CHOICE, never the choices"
+                   " (" NK_OUTPUT_RELAY_VERSION ")");
         assert(nk_launch_runtime_reads_cheats(session.executable_path));
         assert(!nk_launch_runtime_reads_cheat_choices(session.executable_path));
         assert(nk_launch_start(&session) != NK_OK);
@@ -1159,7 +1173,9 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(nk_launch_runtime_reads_cheats(session.executable_path));
         assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
         assert(rename(session.executable_path, kept) == 0);
-        write_file(session.executable_path, "an older runtime: it names SR_CHEATS_FIL and SR_CHEATS, never the file's variable");
+        /* It relays its output (#3750), so the start reaches the cheats check. */
+        write_file(session.executable_path, "an older runtime: it names SR_CHEATS_FIL and SR_CHEATS, never the file's variable"
+                   " (" NK_OUTPUT_RELAY_VERSION ")");
         assert(!nk_launch_runtime_reads_cheats(session.executable_path));
         assert(nk_launch_start(&session) != NK_OK);
         assert(strstr(session.last_error, "built before cheats existed") != NULL &&
@@ -2500,6 +2516,880 @@ static void test_project_font_root(const char *base, char sep) {
     remove_dir_utf8(bundled_font);
     remove_dir_utf8(bundled);
     remove_dir_utf8(asset);
+}
+
+/* ---- The game's output, bounded (#3750) ----
+ *
+ * The probe child (--image) writes N bytes of a known pattern to its stdout when
+ * NK_LAUNCH_TEST_OUTPUT_BYTES is set: 64-byte lines, or, with NK_LAUNCH_TEST_OUTPUT_NO_NEWLINE,
+ * one line with no end. With NK_LAUNCH_TEST_OUTPUT_EVENTS_AT it writes
+ * NK_LAUNCH_TEST_OUTPUT_EVENTS BOOT_EVENT lines (the last of them a named stop) to its stderr
+ * once that many pattern bytes are out, as a runtime writes its events. The launcher's real
+ * relay reads all of it through the pipe the start made. Nothing here is stored but the run
+ * file the relay keeps. */
+
+#define RELAY_TEST_LINE 64u
+#define RELAY_TEST_STOP_LINE \
+    "BOOT_EVENT phase=stop reason=semantic-boundary boundary=probe-flood-stop issue=3750"
+
+static unsigned char relay_test_pattern_byte(uint64_t at, bool no_newline) {
+    if (no_newline) return 'x';
+    if (at % RELAY_TEST_LINE == RELAY_TEST_LINE - 1u) return '\n';
+    return (unsigned char)('a' + (unsigned)((at / RELAY_TEST_LINE + at % RELAY_TEST_LINE) % 26u));
+}
+
+static void relay_test_pattern(uint64_t at, unsigned char *out, size_t length, bool no_newline) {
+    for (size_t i = 0u; i < length; i++) out[i] = relay_test_pattern_byte(at + i, no_newline);
+}
+
+/* The cut hand-off's edge (NK_LAUNCH_TEST_OUTPUT_EDGE): the pattern, with numbered BOOT_EVENT
+ * lines on both sides of RELAY_EDGE_AT, where the kept tail starts. The run is cut on the read
+ * that would take the file past NK_LAUNCH_RUN_LOG_MAX_BYTES, which starts less than
+ * NK_LAUNCH_OUTPUT_READ_BYTES below it, so the tail's first candidate byte lies in
+ * (RELAY_EDGE_AT - NK_LAUNCH_OUTPUT_READ_BYTES, RELAY_EDGE_AT]. One line of that length ends
+ * at RELAY_EDGE_AT, so no line starts in that range, its end is within the line search of
+ * every candidate, and the tail starts at RELAY_EDGE_AT however the pipe's reads fell:
+ *
+ *   events 1..RELAY_EDGE_BELOW   the long line   events RELAY_EDGE_BELOW+1.. (the tail's first)
+ *                                                 ^ RELAY_EDGE_AT
+ *
+ * The last NK_LAUNCH_RUN_LOG_GAP_EVENTS events before the cut include the tail's, so the cut
+ * keeps NK_LAUNCH_RUN_LOG_GAP_EVENTS - RELAY_EDGE_ABOVE of those below the edge after its
+ * marker and counts the rest as left out; the tail's events stay in the tail only. */
+#define RELAY_EDGE_AT ((uint64_t)NK_LAUNCH_RUN_LOG_MAX_BYTES - NK_LAUNCH_RUN_LOG_TAIL_BYTES)
+#define RELAY_EDGE_LONG ((uint64_t)NK_LAUNCH_OUTPUT_READ_BYTES)
+#define RELAY_EDGE_BELOW 70u
+#define RELAY_EDGE_ABOVE 3u
+#define RELAY_EDGE_EVENTS_AT (RELAY_EDGE_AT - RELAY_EDGE_LONG - RELAY_EDGE_BELOW * RELAY_TEST_LINE)
+#define RELAY_EDGE_END (RELAY_EDGE_AT + RELAY_EDGE_ABOVE * RELAY_TEST_LINE)
+/* One cut only: the file reaches the bound again only some MiB later. */
+#define RELAY_EDGE_BYTES ((uint64_t)NK_LAUNCH_RUN_LOG_MAX_BYTES + 1024u * 1024u)
+#define RELAY_EDGE_PREFIX "BOOT_EVENT phase=probe-edge n="
+typedef char relay_edge_layout_holds[
+    (NK_LAUNCH_OUTPUT_READ_BYTES <= NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES &&
+     RELAY_EDGE_ABOVE < NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
+     RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE > NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
+     RELAY_EDGE_EVENTS_AT > NK_LAUNCH_RUN_LOG_HEAD_BYTES &&
+     RELAY_EDGE_EVENTS_AT % RELAY_TEST_LINE == 0u) ? 1 : -1];
+
+/* Event n of the edge run, one pattern line long. */
+static void relay_edge_line(unsigned n, unsigned char out[RELAY_TEST_LINE]) {
+    char text[RELAY_TEST_LINE];
+    int length = snprintf(text, sizeof(text), RELAY_EDGE_PREFIX "%u ", n);
+    assert(length > 0 && (size_t)length < RELAY_TEST_LINE);
+    memset(out, '.', RELAY_TEST_LINE - 1u);
+    memcpy(out, text, (size_t)length);
+    out[RELAY_TEST_LINE - 1u] = '\n';
+}
+
+static void relay_edge_fill(uint64_t at, unsigned char *out, size_t length) {
+    unsigned char line[RELAY_TEST_LINE];
+    for (size_t i = 0u; i < length; i++, at++) {
+        bool below = at >= RELAY_EDGE_EVENTS_AT && at < RELAY_EDGE_AT - RELAY_EDGE_LONG;
+        if (below || (at >= RELAY_EDGE_AT && at < RELAY_EDGE_END)) {
+            uint64_t index = below ? (at - RELAY_EDGE_EVENTS_AT) / RELAY_TEST_LINE
+                                   : RELAY_EDGE_BELOW + (at - RELAY_EDGE_AT) / RELAY_TEST_LINE;
+            relay_edge_line((unsigned)index + 1u, line);
+            out[i] = line[at % RELAY_TEST_LINE];
+        } else if (at >= RELAY_EDGE_AT - RELAY_EDGE_LONG && at < RELAY_EDGE_AT) {
+            out[i] = at == RELAY_EDGE_AT - 1u ? '\n' : 'y';
+        } else {
+            out[i] = relay_test_pattern_byte(at, false);
+        }
+    }
+}
+
+/* The probe's part when the launcher stops reading first (NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED):
+   it writes until a write fails, which only the launcher closing the pipe ends, writes that
+   write's errno to result_path, and ends normally. */
+static bool relay_test_write_until_closed(const char *result_path) {
+    static const char line[] = "probe output while the launcher reads it\n";
+    int error = 0;
+    for (;;) {
+#if defined(_WIN32) || defined(_WIN64)
+        int wrote = _write(1, line, (unsigned)(sizeof(line) - 1u));
+#else
+        ssize_t wrote = write(STDOUT_FILENO, line, sizeof(line) - 1u);
+#endif
+        if (wrote > 0) continue;
+        if (wrote < 0 && errno == EINTR) continue;
+        error = wrote < 0 ? errno : 0;
+        break;
+    }
+    FILE *file = fopen(result_path, "wb");
+    if (!file) return false;
+    bool ok = fprintf(file, "%d", error) > 0;
+    if (fclose(file) != 0) ok = false;
+    return ok;
+}
+
+static uint64_t relay_test_env_u64(const char *name) {
+    const char *value = getenv(name);
+    return value && *value ? (uint64_t)strtoull(value, NULL, 10) : 0u;
+}
+
+/* The probe's part: the pattern, and the events at their place. Returns false on a failed
+   write. */
+/* A boot event as the runtime writes it (nk_shared_boot_event_vwrite, which gui.c and driver.c
+   call): to stderr, and only there when the launcher relays the output. */
+static void relay_test_runtime_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+/* A process the probe leaves behind, holding its output open (NK_LAUNCH_TEST_OUTPUT_HOLDER
+   names the file that gets its process ID): it sleeps, then ends. False when it could not be
+   started. */
+static bool relay_test_leave_holder(const char *pid_path) {
+    FILE *pid_file = fopen(pid_path, "wb");
+    if (!pid_file) return false;
+    bool ok;
+#if defined(_WIN32) || defined(_WIN64)
+    /* Started with the probe's own standard handles, which are the output pipe's write end,
+       as a program a game starts inherits them. Its mode comes on its command line, so it does
+       not depend on how the C runtime passes environment changes on. */
+    wchar_t self[NK_MAX_PATH];
+    wchar_t command[NK_MAX_PATH + 32];
+    DWORD length = GetModuleFileNameW(NULL, self, NK_MAX_PATH);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION started;
+    memset(&startup, 0, sizeof(startup));
+    memset(&started, 0, sizeof(started));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = out;
+    startup.hStdError = err;
+    ok = length > 0u && length < NK_MAX_PATH &&
+         SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+         SetHandleInformation(err, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+         _snwprintf(command, NK_MAX_PATH + 32, L"\"%ls\" --output-holder", self) > 0 &&
+         CreateProcessW(self, command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startup,
+                        &started);
+    if (ok) {
+        ok = fprintf(pid_file, "%lu", (unsigned long)started.dwProcessId) > 0;
+        CloseHandle(started.hThread);
+        CloseHandle(started.hProcess);
+    }
+#else
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child == 0) {
+        /* Holds the inherited stdout and stderr, which are the pipe's write end. */
+        sleep(30);
+        _exit(0);
+    }
+    ok = child > 0 && fprintf(pid_file, "%ld", (long)child) > 0;
+#endif
+    if (fclose(pid_file) != 0) ok = false;
+    return ok;
+}
+
+static bool relay_test_write_output(void) {
+    /* What the runtime's main does first (driver.c). */
+    nk_shared_output_relay_prepare();
+    const char *holder = getenv("NK_LAUNCH_TEST_OUTPUT_HOLDER");
+    if (holder && *holder && !relay_test_leave_holder(holder)) return false;
+    const char *until_closed = getenv("NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED");
+    if (until_closed && *until_closed) return relay_test_write_until_closed(until_closed);
+    const char *bytes_text = getenv("NK_LAUNCH_TEST_OUTPUT_BYTES");
+    if (!bytes_text || !*bytes_text) return true;
+#if defined(_WIN32) || defined(_WIN64)
+    /* Byte for byte as the test counts them: the CRT would write "\r\n" for each "\n". */
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    (void)_setmode(_fileno(stderr), _O_BINARY);
+#endif
+    uint64_t total = relay_test_env_u64("NK_LAUNCH_TEST_OUTPUT_BYTES");
+    bool no_newline = getenv("NK_LAUNCH_TEST_OUTPUT_NO_NEWLINE") != NULL;
+    bool edge = getenv("NK_LAUNCH_TEST_OUTPUT_EDGE") != NULL;
+    bool events = getenv("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT") != NULL;
+    uint64_t events_at = relay_test_env_u64("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT");
+    uint64_t event_count = relay_test_env_u64("NK_LAUNCH_TEST_OUTPUT_EVENTS");
+    static unsigned char block[65536];
+    for (uint64_t at = 0u; at < total || (events && at == events_at);) {
+        if (events && at == events_at) {
+            if (fflush(stdout) != 0) return false;
+            /* Through the runtime's writer, as a game's events reach the launcher. */
+            for (uint64_t n = 1u; n <= event_count; n++) {
+                if (n == event_count) {
+                    relay_test_runtime_event("%s", RELAY_TEST_STOP_LINE);
+                } else {
+                    relay_test_runtime_event("BOOT_EVENT phase=probe-flood n=%llu",
+                                             (unsigned long long)n);
+                }
+            }
+            if (ferror(stderr)) return false;
+            events = false;
+            continue;
+        }
+        uint64_t end = total;
+        if (events && events_at > at && events_at < end) end = events_at;
+        size_t piece = end - at > sizeof(block) ? sizeof(block) : (size_t)(end - at);
+        if (edge)
+            relay_edge_fill(at, block, piece);
+        else
+            relay_test_pattern(at, block, piece, no_newline);
+        if (fwrite(block, 1u, piece, stdout) != piece) return false;
+        at += piece;
+    }
+    return fflush(stdout) == 0;
+}
+
+typedef struct {
+    unsigned lines;
+    unsigned probe_events;
+    unsigned edge_events;
+    bool stop_seen;
+} RelayTestLines;
+
+static void relay_test_take_line(void *context, const char *line, size_t length) {
+    RelayTestLines *seen = (RelayTestLines *)context;
+    assert(strlen(line) == length);
+    seen->lines++;
+    if (strncmp(line, "BOOT_EVENT phase=probe-flood n=", 31u) == 0) seen->probe_events++;
+    /* The edge run's events, each once and in order. */
+    if (strncmp(line, RELAY_EDGE_PREFIX, sizeof(RELAY_EDGE_PREFIX) - 1u) == 0) {
+        assert(strtoul(line + sizeof(RELAY_EDGE_PREFIX) - 1u, NULL, 10) ==
+               (unsigned long)seen->edge_events + 1u);
+        seen->edge_events++;
+    }
+    if (strcmp(line, RELAY_TEST_STOP_LINE) == 0) seen->stop_seen = true;
+}
+
+static uint64_t relay_test_file_size(const char *path) {
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    assert(nk_fseek64(file, 0, SEEK_END) == 0);
+    int64_t size = nk_ftell64(file);
+    assert(size >= 0);
+    assert(fclose(file) == 0);
+    return (uint64_t)size;
+}
+
+/* The file's bytes [file_at, file_at + length) are the pattern's [stream_at, ...). */
+static void relay_test_assert_pattern(FILE *file, uint64_t file_at, uint64_t stream_at,
+                                      uint64_t length, bool no_newline) {
+    static unsigned char got[65536];
+    static unsigned char want[65536];
+    assert(nk_fseek64(file, (int64_t)file_at, SEEK_SET) == 0);
+    while (length > 0u) {
+        size_t piece = length > sizeof(got) ? sizeof(got) : (size_t)length;
+        assert(fread(got, 1u, piece, file) == piece);
+        relay_test_pattern(stream_at, want, piece, no_newline);
+        assert(memcmp(got, want, piece) == 0);
+        stream_at += piece;
+        length -= piece;
+    }
+}
+
+/* The peak memory this process has used. */
+static uint64_t relay_test_peak_memory(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    PROCESS_MEMORY_COUNTERS counters;
+    memset(&counters, 0, sizeof(counters));
+    assert(GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)));
+    return (uint64_t)counters.PeakWorkingSetSize;
+#else
+    struct rusage usage;
+    assert(getrusage(RUSAGE_SELF, &usage) == 0);
+#if defined(__APPLE__)
+    return (uint64_t)usage.ru_maxrss;
+#else
+    return (uint64_t)usage.ru_maxrss * 1024u;
+#endif
+#endif
+}
+
+typedef struct {
+    NkLaunchOutputReport report;
+    RelayTestLines lines;
+    uint64_t file_size;
+} RelayTestRun;
+
+/* One run of the probe through nk_launch_start, its output relayed into run_path. */
+static void relay_test_run(NkLaunchSession *session, const char *run_path, uint64_t bytes,
+                           bool no_newline, int64_t events_at, unsigned events,
+                           RelayTestRun *out) {
+    char text[32];
+    memset(out, 0, sizeof(*out));
+    (void)remove(run_path);
+    copy_field(session->boot_event_file_path, sizeof(session->boot_event_file_path), run_path);
+    snprintf(text, sizeof(text), "%llu", (unsigned long long)bytes);
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", text);
+    if (no_newline)
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_NO_NEWLINE", "1");
+    else
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_NO_NEWLINE", NULL, false);
+    if (events_at >= 0) {
+        snprintf(text, sizeof(text), "%lld", (long long)events_at);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", text);
+        snprintf(text, sizeof(text), "%u", events);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", text);
+    } else {
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", NULL, false);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", NULL, false);
+    }
+    assert(nk_launch_start(session) == NK_OK);
+    assert(session->output_relay != NULL);
+    assert(nk_launch_wait(session, -1) == 0);
+    nk_launch_output_finish(session, relay_test_take_line, &out->lines, 10000u, &out->report);
+    assert(session->output_relay == NULL);
+    nk_launch_stop(session);
+    assert(out->report.relayed && out->report.reached_end);
+    assert(out->report.write_error == 0 && out->report.read_error == 0);
+    if (events_at < 0) assert(out->report.output_bytes == bytes);
+    out->file_size = relay_test_file_size(run_path);
+    assert(out->report.file_bytes == out->file_size);
+    assert(out->file_size <= NK_LAUNCH_RUN_LOG_MAX_BYTES);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", NULL, false);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_NO_NEWLINE", NULL, false);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", NULL, false);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", NULL, false);
+}
+
+/* A cut file: the head, then the marker, the kept event lines and the latest bytes. Checks the
+   marker's numbers against the report, the head and (for a plain pattern) the tail against the
+   pattern. Returns the file offset where the kept event lines start; *gap_end is where the tail
+   starts. */
+static uint64_t relay_test_assert_cut(const char *run_path, const RelayTestRun *run,
+                                      bool no_newline, bool plain, uint64_t *gap_end,
+                                      unsigned *kept_events) {
+    static const char marker_start[] = "[nakagawa] OUTPUT_CUT: ";
+    FILE *file = fopen(run_path, "rb");
+    assert(file != NULL);
+    /* The pattern's lines end at every 64th byte, so the head ends at a line end. */
+    uint64_t head = NK_LAUNCH_RUN_LOG_HEAD_BYTES;
+    relay_test_assert_pattern(file, 0u, 0u, head, no_newline);
+    char marker[1024];
+    assert(nk_fseek64(file, (int64_t)head, SEEK_SET) == 0);
+    /* A head that ends inside a line gets a line end of its own before the marker. */
+    if (no_newline) assert(fgetc(file) == '\n');
+    assert(fgets(marker, sizeof(marker), file) != NULL);
+    assert(strncmp(marker, marker_start, sizeof(marker_start) - 1u) == 0);
+    unsigned long long left_out = strtoull(marker + sizeof(marker_start) - 1u, NULL, 10);
+    assert(left_out == run->report.left_out_bytes && left_out > 0u);
+    assert(strstr(marker, "within 16 MiB") != NULL);
+    unsigned kept = 0u;
+    unsigned long long more = 0u;
+    const char *kept_text = strstr(marker, "The ");
+    assert(kept_text && sscanf(kept_text, "The %u BOOT_EVENT lines", &kept) == 1);
+    const char *more_text = strstr(marker, "were kept; ");
+    assert(more_text && sscanf(more_text, "were kept; %llu more", &more) == 1);
+    assert(more == run->report.left_out_events);
+    uint64_t gap_start = (uint64_t)nk_ftell64(file);
+    for (unsigned i = 0u; i < kept; i++) {
+        char line[NK_LAUNCH_OUTPUT_LINE_MAX + 2u];
+        assert(fgets(line, sizeof(line), file) != NULL);
+        assert(strncmp(line, "BOOT_EVENT ", 11u) == 0);
+    }
+    *gap_end = (uint64_t)nk_ftell64(file);
+    *kept_events = kept;
+    uint64_t tail = run->file_size - *gap_end;
+    /* What is kept and what was left out add up to everything the game wrote. */
+    if (plain) {
+        assert(head + left_out + tail == run->report.output_bytes);
+        relay_test_assert_pattern(file, *gap_end, head + left_out, tail, no_newline);
+        assert(tail >= NK_LAUNCH_RUN_LOG_TAIL_BYTES - RELAY_TEST_LINE);
+    }
+    assert(fclose(file) == 0);
+    return gap_start;
+}
+
+static bool relay_test_file_holds(const char *path, const char *needle, uint64_t *count);
+
+/* The file's bytes [file_at, file_at + length) are the edge run's [stream_at, ...). */
+static void relay_edge_assert_bytes(FILE *file, uint64_t file_at, uint64_t stream_at,
+                                    uint64_t length) {
+    static unsigned char got[65536];
+    static unsigned char want[65536];
+    assert(nk_fseek64(file, (int64_t)file_at, SEEK_SET) == 0);
+    while (length > 0u) {
+        size_t piece = length > sizeof(got) ? sizeof(got) : (size_t)length;
+        assert(fread(got, 1u, piece, file) == piece);
+        relay_edge_fill(stream_at, want, piece);
+        assert(memcmp(got, want, piece) == 0);
+        stream_at += piece;
+        length -= piece;
+    }
+}
+
+/* The edge run's file: what the reader received, what the marker says, which events follow it
+   and where the tail starts (see relay_edge_fill). */
+static void relay_test_assert_edge(const char *run_path, const RelayTestRun *run) {
+    const unsigned total = RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE;
+    const unsigned want_kept = NK_LAUNCH_RUN_LOG_GAP_EVENTS - RELAY_EDGE_ABOVE;
+    const unsigned first_kept = RELAY_EDGE_BELOW - want_kept + 1u;
+    uint64_t gap_end = 0u;
+    unsigned kept = 0u;
+    uint64_t count = 0u;
+
+    /* The reader got every event once, in order, wherever the file keeps it. */
+    assert(run->lines.lines == total && run->lines.edge_events == total);
+    assert(run->report.dropped_lines == 0u);
+
+    uint64_t gap_start = relay_test_assert_cut(run_path, run, false, false, &gap_end, &kept);
+    assert(relay_test_file_holds(run_path, "[nakagawa] OUTPUT_CUT: ", &count) && count == 1u);
+    /* The marker: the bytes between the head and the edge were left out; it keeps the events
+       below the edge that the last NK_LAUNCH_RUN_LOG_GAP_EVENTS hold and counts the others;
+       the tail's own events are neither. */
+    assert(run->report.left_out_bytes == RELAY_EDGE_AT - NK_LAUNCH_RUN_LOG_HEAD_BYTES);
+    assert(kept == want_kept);
+    assert(run->report.left_out_events == RELAY_EDGE_BELOW - want_kept);
+    assert(kept + run->report.left_out_events + RELAY_EDGE_ABOVE == total);
+
+    FILE *file = fopen(run_path, "rb");
+    assert(file != NULL);
+    /* When the cut came, the run had written less than one read past the bound, so the tail
+       it kept was the last NK_LAUNCH_RUN_LOG_TAIL_BYTES from the first line start: at least
+       NK_LAUNCH_RUN_LOG_TAIL_BYTES - NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES of them. */
+    {
+        char marker[1024];
+        unsigned long long written = 0u;
+        assert(nk_fseek64(file, (int64_t)NK_LAUNCH_RUN_LOG_HEAD_BYTES, SEEK_SET) == 0);
+        assert(fgets(marker, sizeof(marker), file) != NULL);
+        const char *written_text = strstr(marker, "had written ");
+        assert(written_text && sscanf(written_text, "had written %llu bytes", &written) == 1);
+        assert(written > (unsigned long long)NK_LAUNCH_RUN_LOG_MAX_BYTES -
+                             NK_LAUNCH_OUTPUT_READ_BYTES &&
+               written <= NK_LAUNCH_RUN_LOG_MAX_BYTES);
+        assert(written - RELAY_EDGE_AT <= NK_LAUNCH_RUN_LOG_TAIL_BYTES);
+        assert(written - RELAY_EDGE_AT >=
+               NK_LAUNCH_RUN_LOG_TAIL_BYTES - NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES);
+    }
+    /* After the marker: the events just below the edge, whole and in order, then the tail
+       from the edge's first byte, which is the first event above it, to the end. */
+    for (unsigned n = first_kept; n <= RELAY_EDGE_BELOW; n++) {
+        unsigned char want[RELAY_TEST_LINE];
+        unsigned char got[RELAY_TEST_LINE];
+        relay_edge_line(n, want);
+        assert(nk_fseek64(file, (int64_t)(gap_start + (uint64_t)(n - first_kept) *
+                                                          RELAY_TEST_LINE),
+                          SEEK_SET) == 0);
+        assert(fread(got, 1u, sizeof(got), file) == sizeof(got));
+        assert(memcmp(got, want, sizeof(got)) == 0);
+    }
+    assert(gap_end == gap_start + (uint64_t)want_kept * RELAY_TEST_LINE);
+    assert(run->file_size - gap_end == RELAY_EDGE_BYTES - RELAY_EDGE_AT);
+    relay_edge_assert_bytes(file, gap_end, RELAY_EDGE_AT, run->file_size - gap_end);
+
+    /* Each event is in the file once at most: those left out not at all, the others once. */
+    unsigned seen[RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE + 1u];
+    memset(seen, 0, sizeof(seen));
+    char line[NK_LAUNCH_OUTPUT_LINE_MAX + 2u];
+    assert(nk_fseek64(file, 0, SEEK_SET) == 0);
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, RELAY_EDGE_PREFIX, sizeof(RELAY_EDGE_PREFIX) - 1u) != 0) continue;
+        unsigned long n = strtoul(line + sizeof(RELAY_EDGE_PREFIX) - 1u, NULL, 10);
+        assert(n >= 1u && n <= total);
+        seen[n]++;
+    }
+    for (unsigned n = 1u; n <= total; n++) assert(seen[n] == (n < first_kept ? 0u : 1u));
+    assert(fclose(file) == 0);
+}
+
+static bool relay_test_file_holds(const char *path, const char *needle, uint64_t *count) {
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    char line[2048];
+    *count = 0u;
+    while (fgets(line, sizeof(line), file)) {
+        if (strstr(line, needle)) ++*count;
+    }
+    assert(fclose(file) == 0);
+    return *count > 0u;
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+static bool relay_test_file_link(const char *link_path, const char *target) {
+    return symlink(target, link_path) == 0;
+}
+
+static bool relay_test_is_link(const char *path) {
+    struct stat info;
+    return lstat(path, &info) == 0 && S_ISLNK(info.st_mode);
+}
+#else
+static bool relay_test_is_link(const char *path) {
+    WCHAR wide[NK_MAX_PATH];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NK_MAX_PATH) <= 0) return false;
+    DWORD attributes = GetFileAttributesW(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+static bool relay_test_file_link(const char *link_path, const char *target) {
+    WCHAR wide_link[NK_MAX_PATH];
+    WCHAR wide_target[NK_MAX_PATH];
+    if (MultiByteToWideChar(CP_UTF8, 0, link_path, -1, wide_link, NK_MAX_PATH) <= 0 ||
+        MultiByteToWideChar(CP_UTF8, 0, target, -1, wide_target, NK_MAX_PATH) <= 0)
+        return false;
+    /* Needs Developer Mode or the right to make links; without them the leg is NOT_RUN. */
+    return CreateSymbolicLinkW(wide_link, wide_target, 0x2u /* ALLOW_UNPRIVILEGED_CREATE */) != 0;
+}
+#endif
+
+static bool relay_test_exists(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    fclose(file);
+    return true;
+}
+
+/* A later start removes what an ended launcher left in the cache folder, never a file a live
+   launcher holds, never through a link (#3750). */
+static void test_left_behind_run_files(const char *root, char sep, int dead_pid) {
+    char dir[NK_MAX_PATH];
+    char path[NK_MAX_PATH + 64];
+    char held_path[NK_MAX_PATH + 64];
+    char own_path[NK_MAX_PATH + 64];
+    char other_path[NK_MAX_PATH + 64];
+    char target[NK_MAX_PATH + 64];
+    char link_path[NK_MAX_PATH + 64];
+    char folder_path[NK_MAX_PATH + 64];
+    char folder_link[NK_MAX_PATH + 64];
+    char companion[NK_MAX_PATH + 64];
+    int own = (int)nk_platform_process_id();
+    unsigned removed = 0u, in_use = 0u, failed = 0u;
+    snprintf(dir, sizeof(dir), "%s%cleft-behind", root, sep);
+    assert(nk_platform_mkdir_p(dir));
+    assert(!nk_platform_process_id_running(dead_pid));
+    assert(nk_platform_process_id_running(own));
+    snprintf(path, sizeof(path), "%s%cplayer-boot-%d-1.events", dir, sep, dead_pid);
+    snprintf(companion, sizeof(companion), "%s%cplayer-boot-%d-1.events.online-off", dir, sep,
+             dead_pid);
+    snprintf(held_path, sizeof(held_path), "%s%cplayer-boot-%d-2.events", dir, sep, dead_pid);
+    snprintf(own_path, sizeof(own_path), "%s%cplayer-boot-%d-3.events", dir, sep, own);
+    snprintf(other_path, sizeof(other_path), "%s%cplayer-boot-%d-4.events.kept", dir, sep,
+             dead_pid);
+    snprintf(target, sizeof(target), "%s%clink-target.txt", root, sep);
+    snprintf(link_path, sizeof(link_path), "%s%cplayer-boot-%d-5.events", dir, sep, dead_pid);
+    snprintf(folder_path, sizeof(folder_path), "%s%clink-folder", root, sep);
+    snprintf(folder_link, sizeof(folder_link), "%s%cplayer-boot-%d-6.events", dir, sep,
+             dead_pid);
+    write_file(path, "left by a launcher that was ended\n");
+    write_file(companion, "");
+    write_file(held_path, "held by a launcher that still runs\n");
+    write_file(own_path, "this launcher's own run\n");
+    write_file(other_path, "not a run file\n");
+    write_file(target, "a file a link leads to\n");
+    assert(nk_platform_mkdir_p(folder_path));
+    bool file_link = relay_test_file_link(link_path, target);
+    bool folder_linked = make_folder_link(folder_link, folder_path);
+    if (!file_link || !folder_linked) {
+        s_link_legs_not_run++;
+        printf("[LAUNCH_TEST] NOT_RUN left-behind run file %s link: this host cannot make it\n",
+               !file_link ? "file" : "folder");
+    }
+    /* The relay's own open is what holds a live run's file. */
+    FILE *held = nk_platform_run_file_open(held_path);
+    assert(held != NULL);
+
+    assert(nk_launch_remove_left_behind_run_files(dir, own, &removed, &in_use, &failed));
+    assert(removed == 2u && in_use == 1u && failed == 0u);
+    assert(!relay_test_exists(path) && !relay_test_exists(companion));
+    assert(relay_test_exists(held_path));
+    assert(relay_test_exists(own_path));
+    assert(relay_test_exists(other_path));
+    assert(relay_test_exists(target));
+    if (file_link) {
+        /* The link is left, and what it leads to is untouched. */
+        assert(relay_test_is_link(link_path));
+        assert_file_text(target, "a file a link leads to\n");
+    }
+    if (folder_linked) assert(nk_platform_dir_exists(folder_path));
+
+    /* Once the holder lets go, the next start removes it. */
+    assert(fclose(held) == 0);
+    assert(nk_launch_remove_left_behind_run_files(dir, own, &removed, &in_use, &failed));
+    assert(removed == 1u && in_use == 0u && failed == 0u);
+    assert(!relay_test_exists(held_path));
+    assert(!nk_launch_remove_left_behind_run_files("", own, &removed, &in_use, &failed));
+
+    if (file_link) assert(remove(link_path) == 0);
+    /* The folder link itself, never what it leads to: a junction is removed as a folder, a
+       POSIX symbolic link as a file. */
+#if defined(_WIN32) || defined(_WIN64)
+    if (folder_linked) assert(test_rmdir(folder_link) == 0);
+#else
+    if (folder_linked) assert(unlink(folder_link) == 0);
+#endif
+    assert(remove(own_path) == 0 && remove(other_path) == 0 && remove(target) == 0);
+    assert(test_rmdir(folder_path) == 0);
+    assert(test_rmdir(dir) == 0);
+}
+
+static void test_bounded_game_output(const char *test_executable, const char *base, char sep) {
+    printf("[LAUNCH_TEST] The game's output, bounded (#3750)\n");
+    fflush(stdout);
+    char root[800];
+    char runtime_dir[900];
+    char runtime_path[1000];
+    char image_path[1000];
+    char stage_root[900];
+    char staged_eboot[1000];
+    char staged_xbdata[1000];
+    char report_path[1000];
+    char run_path[1000];
+    char absolute_test_executable[1000];
+
+    snprintf(root, sizeof(root), "%s%coutput_relay_env", base, sep);
+    snprintf(runtime_dir, sizeof(runtime_dir), "%s%cbuild%cdisplay-smoke", root, sep, sep);
+#if defined(_WIN32) || defined(_WIN64)
+    snprintf(runtime_path, sizeof(runtime_path), "%s%cdisplay-smoke.exe", runtime_dir, sep);
+#else
+    snprintf(runtime_path, sizeof(runtime_path), "%s%cdisplay-smoke", runtime_dir, sep);
+#endif
+    snprintf(image_path, sizeof(image_path), "%s%cdisplay-smoke_image.bin", runtime_dir, sep);
+    snprintf(stage_root, sizeof(stage_root), "%s%cprepared", root, sep);
+    snprintf(staged_eboot, sizeof(staged_eboot), "%s%cEBOOT.BIN", stage_root, sep);
+    snprintf(staged_xbdata, sizeof(staged_xbdata), "%s%cxbdata", stage_root, sep);
+    snprintf(report_path, sizeof(report_path), "%s%creport.txt", root, sep);
+    snprintf(run_path, sizeof(run_path), "%s%cplayer-boot-run.events", root, sep);
+
+    assert(nk_platform_mkdir_p(root));
+    assert(nk_platform_mkdir_p(runtime_dir));
+    assert(nk_platform_mkdir_p(staged_xbdata));
+    assert(nk_platform_absolute_path(test_executable, absolute_test_executable,
+                                     sizeof(absolute_test_executable)));
+    copy_executable(absolute_test_executable, runtime_path);
+    write_file(image_path, "synthetic image");
+    write_valid_elf(staged_eboot, 0x08810000u, 0x08810000u);
+
+    NkGameEntry game;
+    make_game(&game, "");
+    snprintf(game.disc_id, sizeof(game.disc_id), "TEST00006");
+    snprintf(game.title_id, sizeof(game.title_id), "display-smoke-v1");
+    make_catalog_data_root(stage_root, game.title_id);
+    assert(strlen(stage_root) < sizeof(game.prepared_root));
+    memcpy(game.prepared_root, stage_root, strlen(stage_root) + 1);
+    game.assets_staged = true;
+
+    bool had_report;
+    char *old_report = capture_environment_value("NK_LAUNCH_TEST_REPORT_FILE", &had_report);
+    set_environment_value("NK_LAUNCH_TEST_REPORT_FILE", report_path);
+
+    NkLaunchSession session;
+    RelayTestRun run;
+    assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+    assert(nk_platform_can_relay_game_output());
+    assert(nk_launch_runtime_relays_output(session.executable_path));
+
+    /* Under the bound, and exactly at it: the file is the output, byte for byte. */
+    relay_test_run(&session, run_path, 100000u, false, -1, 0u, &run);
+    assert(run.file_size == 100000u && run.report.left_out_bytes == 0u);
+    {
+        FILE *file = fopen(run_path, "rb");
+        assert(file != NULL);
+        relay_test_assert_pattern(file, 0u, 0u, run.file_size, false);
+        assert(fclose(file) == 0);
+    }
+    /* The runtime is told to write its events to stderr only. */
+    {
+        char *observed = read_text_file(report_path);
+        assert(observed != NULL);
+        free(observed);
+    }
+    relay_test_run(&session, run_path, NK_LAUNCH_RUN_LOG_MAX_BYTES, false, -1, 0u, &run);
+    assert(run.file_size == NK_LAUNCH_RUN_LOG_MAX_BYTES && run.report.left_out_bytes == 0u);
+    {
+        FILE *file = fopen(run_path, "rb");
+        assert(file != NULL);
+        relay_test_assert_pattern(file, 0u, 0u, run.file_size, false);
+        assert(fclose(file) == 0);
+    }
+    uint64_t gap_end = 0u;
+    unsigned kept = 0u;
+    uint64_t count = 0u;
+
+    /* One byte over: the head, one marker, and the latest bytes. */
+    relay_test_run(&session, run_path, NK_LAUNCH_RUN_LOG_MAX_BYTES + 1u, false, -1, 0u, &run);
+    (void)relay_test_assert_cut(run_path, &run, false, true, &gap_end, &kept);
+    assert(kept == 0u && run.report.left_out_events == 0u);
+    assert(relay_test_file_holds(run_path, "[nakagawa] OUTPUT_CUT: ", &count) && count == 1u);
+
+    /* Far over: hundreds of MiB pass through, the file stays within the bound and this
+       process's memory does not grow with them. */
+    uint64_t peak_before = relay_test_peak_memory();
+    relay_test_run(&session, run_path, (uint64_t)320u * 1024u * 1024u, false, -1, 0u, &run);
+    uint64_t peak_after = relay_test_peak_memory();
+    (void)relay_test_assert_cut(run_path, &run, false, true, &gap_end, &kept);
+    assert(relay_test_file_holds(run_path, "[nakagawa] OUTPUT_CUT: ", &count) && count == 1u);
+    printf("[LAUNCH_TEST] 320 MiB of output: file %llu bytes, peak memory %llu -> %llu bytes\n",
+           (unsigned long long)run.file_size, (unsigned long long)peak_before,
+           (unsigned long long)peak_after);
+    assert(peak_after <= peak_before + 8u * 1024u * 1024u);
+
+    /* A flood with no line end: the same bound, the head cut inside the line. */
+    relay_test_run(&session, run_path, (uint64_t)40u * 1024u * 1024u, true, -1, 0u, &run);
+    (void)relay_test_assert_cut(run_path, &run, true, true, &gap_end, &kept);
+    assert(run.lines.lines == 0u);
+
+    /* Events inside a flood with no line end: each starts a line of its own, so none is
+       swallowed by the endless line before it, and each reaches the reader. */
+    relay_test_run(&session, run_path, (uint64_t)40u * 1024u * 1024u, true,
+                   (int64_t)20 * 1024 * 1024 + 7, 100u, &run);
+    assert(run.lines.stop_seen && run.lines.probe_events == 99u && run.lines.lines == 100u);
+    assert(run.report.dropped_lines == 0u);
+    (void)relay_test_assert_cut(run_path, &run, true, false, &gap_end, &kept);
+    assert(kept == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+
+    /* A process the game left running still holds the pipe after the game exits: the final
+       read waits only as long as it is given, says the output did not reach its end, and
+       keeps what arrived. */
+    {
+        char pid_path[1000 + 16];
+        snprintf(pid_path, sizeof(pid_path), "%s%cholder.pid", root, sep);
+        (void)remove(pid_path);
+        (void)remove(run_path);
+        copy_field(session.boot_event_file_path, sizeof(session.boot_event_file_path), run_path);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_HOLDER", pid_path);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", "4096");
+        assert(nk_launch_start(&session) == NK_OK);
+        assert(nk_launch_wait(&session, -1) == 0);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_HOLDER", NULL, false);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", NULL, false);
+        char *pid_text = read_text_file(pid_path);
+        assert(pid_text != NULL);
+        long holder_pid = strtol(pid_text, NULL, 10);
+        free(pid_text);
+        assert(holder_pid > 0 && nk_platform_process_id_running((int)holder_pid));
+        NkLaunchOutputReport report;
+        RelayTestLines lines;
+        memset(&lines, 0, sizeof(lines));
+        time_t started = time(NULL);
+        nk_launch_output_finish(&session, relay_test_take_line, &lines, 500u, &report);
+        assert(time(NULL) - started <= 5);
+        assert(session.output_relay == NULL);
+        assert(report.relayed && !report.reached_end && report.read_error == 0);
+        assert(report.write_error == 0 && report.output_bytes == 4096u);
+        assert(relay_test_file_size(run_path) == 4096u);
+#if defined(_WIN32) || defined(_WIN64)
+        /* The game's job ends what it left running when the launcher lets the game go. */
+        assert(nk_platform_process_id_running((int)holder_pid));
+        nk_launch_stop(&session);
+        assert(test_child_exited((int)holder_pid, 10000u));
+#else
+        assert(kill((pid_t)holder_pid, SIGKILL) == 0);
+        nk_launch_stop(&session);
+#endif
+        assert(remove(pid_path) == 0);
+    }
+
+    /* Events in the part left out: every one reaches the reader, the named stop included;
+       the file keeps the latest NK_LAUNCH_RUN_LOG_GAP_EVENTS of them after the marker and
+       counts the rest. */
+    relay_test_run(&session, run_path, (uint64_t)64u * 1024u * 1024u, false,
+                   (int64_t)20 * 1024 * 1024, 100u, &run);
+    assert(run.lines.stop_seen && run.lines.probe_events == 99u && run.lines.lines == 100u);
+    assert(run.report.dropped_lines == 0u);
+    (void)relay_test_assert_cut(run_path, &run, false, false, &gap_end, &kept);
+    assert(kept == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+    assert(run.report.left_out_events == 100u - NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+    assert(relay_test_file_holds(run_path, RELAY_TEST_STOP_LINE, &count) && count == 1u);
+    assert(!relay_test_file_holds(run_path, "BOOT_EVENT phase=probe-flood n=36\n", &count));
+    assert(relay_test_file_holds(run_path, "BOOT_EVENT phase=probe-flood n=37\n", &count));
+
+    /* The cut hand-off's edge: an event that starts the kept tail stays in the tail only, the
+       one after it too, and the ones just below it follow the marker, each once. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_EDGE", "1");
+    relay_test_run(&session, run_path, RELAY_EDGE_BYTES, false, -1, 0u, &run);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EDGE", NULL, false);
+    relay_test_assert_edge(run_path, &run);
+
+    /* The launcher stops reading while the game still writes (it ended, or its final read
+       gave up on a process that held the pipe): the game's next write fails and the game goes
+       on to its normal end, as it did when it wrote the file itself. On POSIX that write is
+       EPIPE because the runtime ignores SIGPIPE when relayed
+       (nk_shared_output_relay_prepare); the signal would end the game instead. */
+    {
+        char result_path[1000 + 16];
+        snprintf(result_path, sizeof(result_path), "%s%cclosed-early.txt", root, sep);
+        (void)remove(result_path);
+        (void)remove(run_path);
+        copy_field(session.boot_event_file_path, sizeof(session.boot_event_file_path), run_path);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED", result_path);
+        assert(nk_launch_start(&session) == NK_OK);
+        NkLaunchOutputReport report;
+        nk_launch_output_finish(&session, NULL, NULL, 0u, &report);
+        assert(report.relayed && !report.reached_end);
+        assert(report.read_error == 0 && report.write_error == 0);
+        int code = nk_launch_wait(&session, -1);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_UNTIL_CLOSED", NULL, false);
+        char *result = read_text_file(result_path);
+        printf("[LAUNCH_TEST] reader closed first: the game exited %d after a write failed "
+               "with errno %s\n", code, result ? result : "<none>");
+        fflush(stdout);
+        assert(code == 0);
+        assert(result != NULL);
+#if defined(_WIN32) || defined(_WIN64)
+        assert(atoi(result) != 0);
+#else
+        assert(atoi(result) == EPIPE);
+#endif
+        free(result);
+        nk_launch_stop(&session);
+        assert(remove(result_path) == 0);
+    }
+
+    /* A package whose runtime predates the relay is refused by name, before anything is
+       started or written: no run file, and the package as it was. */
+    {
+        char kept_runtime[1000 + 8];
+        assert(snprintf(kept_runtime, sizeof(kept_runtime), "%s.kept", session.executable_path) <
+               (int)sizeof(kept_runtime));
+        (void)remove(run_path);
+        assert(rename(session.executable_path, kept_runtime) == 0);
+        write_file(session.executable_path,
+                   "an older runtime: it knows SR_BOOT_EVENT_FILE and nakagawa-output-relay-0");
+        assert(!nk_launch_runtime_relays_output(session.executable_path));
+        assert(nk_launch_start(&session) == NK_ERROR_INVALID_EXECUTABLE);
+        assert(session.output_relay_refused && session.output_relay == NULL);
+        assert(!session.is_running);
+        assert(strstr(session.last_error, "Rebuild the package to play it") != NULL &&
+               strstr(session.last_error, "your saves are not changed") != NULL);
+        assert(!relay_test_exists(run_path));
+        assert_file_text(session.executable_path,
+                         "an older runtime: it knows SR_BOOT_EVENT_FILE and nakagawa-output-relay-0");
+        /* Without a run file there is nothing to relay, and nothing is refused. */
+        session.boot_event_file_path[0] = '\0';
+        assert(nk_launch_start(&session) != NK_ERROR_INVALID_EXECUTABLE ||
+               !session.output_relay_refused);
+        nk_launch_stop(&session);
+        assert(remove(session.executable_path) == 0);
+        assert(rename(kept_runtime, session.executable_path) == 0);
+    }
+
+    /* The run before this one ended; its process ID is one no live launcher has. */
+    relay_test_run(&session, run_path, 10u, false, -1, 0u, &run);
+    int dead_pid = session.process.process_id;
+    if (dead_pid <= 0) dead_pid = 0x7ffffff0;
+    (void)remove(run_path);
+    test_left_behind_run_files(root, sep, dead_pid);
+
+    restore_environment_value("NK_LAUNCH_TEST_REPORT_FILE", old_report, had_report);
+    free(old_report);
+    remove(report_path);
+    remove(runtime_path);
+    remove(image_path);
+    remove(staged_eboot);
+    {
+        char stage_memstick[1000];
+        snprintf(stage_memstick, sizeof(stage_memstick), "%s%cmemstick", stage_root, sep);
+        test_rmdir(stage_memstick);
+    }
+    test_rmdir(staged_xbdata);
+    test_rmdir(stage_root);
+    test_rmdir(runtime_dir);
+    {
+        char build_dir[900];
+        snprintf(build_dir, sizeof(build_dir), "%s%cbuild", root, sep);
+        test_rmdir(build_dir);
+    }
+    test_rmdir(root);
 }
 
 static void test_launch_stop_functionality(const char *test_executable, const char *base, char sep) {
@@ -7869,6 +8759,14 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return write_launch_environment_probe();
     }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The process relay_test_leave_holder leaves behind: it holds the output pipe it
+       inherited until it is ended. */
+    if (argc > 1 && strcmp(argv[1], "--output-holder") == 0) {
+        Sleep(30000);
+        return 0;
+    }
+#endif
 
     native_test_create_root("launch-resolution");
     native_test_isolate_user_data_roots();
@@ -8917,6 +9815,7 @@ int main(int argc, char **argv) {
     printf("[LAUNCH_TEST] Subtest 21: skipped on Android (needs the app's TitleActivity)\n");
 #else
     test_launch_stop_functionality(argv[0], base, sep);
+    test_bounded_game_output(argv[0], base, sep);
 #endif
 
     test_keep_run_log(base, sep);
