@@ -101,7 +101,8 @@ enum {
  * state it fills (SR_GUI_INPUT_PATH) run against the sdl3vk and runtime stubs in the selftest
  * block at the end of this file; each stub the test does not expect to be called fails it. So do
  * smooth motion's show pass and what gui_present does for Ace Mode after its presents, against a
- * stubbed renderer.
+ * stubbed renderer. Upscaler startup and its registered passes run against the FSR API boundary
+ * too, so a missing refusal callback cannot leave the preset silently selected (#2150).
  * The presenters themselves need guest memory, the scheduler, perf telemetry and the Vulkan
  * backend, so they stay out of that binary: a pacing regression must not depend on a stubbed
  * presenter. */
@@ -1022,6 +1023,12 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
  * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
  * Civati's, with the calls renamed). */
 static void sr_gui_feed_keyboard(void) {
+    /* A system screen keyboard (Android's) leaves the in-window keyboard's OK row and controls
+     * line in view (#4003); a dialog asks for nothing. Read as the claim starts. */
+    if (sr_osk_overlay_active())
+        sdl3vk_set_text_area_rows(OSK_PAINT_OK_ROW_TOP, PSP_H);
+    else
+        sdl3vk_set_text_area_rows(0, 0);
     sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
@@ -1032,7 +1039,8 @@ static void sr_gui_feed_keyboard(void) {
             case SDL3VK_KEY_DOWN:   sr_dialog_ui_key(MSGDIALOG_KEY_DOWN); break;
             case SDL3VK_KEY_LEFT:   sr_dialog_ui_key(MSGDIALOG_KEY_LEFT); break;
             case SDL3VK_KEY_RIGHT:  sr_dialog_ui_key(MSGDIALOG_KEY_RIGHT); break;
-            case SDL3VK_KEY_ENTER:  sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
+            case SDL3VK_KEY_ENTER:
+            case SDL3VK_KEY_DONE:   sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
             case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
             case SDL3VK_KEY_TEXT:
                 if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
@@ -1052,6 +1060,9 @@ static void sr_gui_feed_keyboard(void) {
         case SDL3VK_KEY_ENTER:     sr_osk_overlay_key(OSK_KEY_SELECT); break;
         case SDL3VK_KEY_ESCAPE:    sr_osk_overlay_key(OSK_KEY_CANCEL); break;
         case SDL3VK_KEY_TAB:       sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
+        /* The system screen keyboard's Enter finishes the field (#4003): the guest's OSK gets
+         * the text as if OK were chosen. */
+        case SDL3VK_KEY_DONE:      sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
         case SDL3VK_KEY_BACKSPACE: sr_osk_overlay_key(OSK_KEY_BACKSPACE); break;
         case SDL3VK_KEY_TEXT:      sr_osk_overlay_type(ev[i].codepoint); break;
         default: break;
@@ -1607,9 +1618,8 @@ static void gui_ace_ui_done(int presented, int terminal) {
 }
 #endif /* SR_SDL3VK */
 
-#ifndef SR_GUI_PRESENT_SELFTEST
-#if defined(SR_SDL3VK) || defined(_WIN32)
 #ifdef SR_SDL3VK
+#ifndef SR_GUI_PRESENT_SELFTEST
 static void gui_ace_ui_off(const char *why) {
     char reason[200];
     snprintf(reason, sizeof(reason), "the in-game UI is unavailable: %s", why);
@@ -1767,6 +1777,7 @@ static void gui_wide_release(void) {
     ge_wide_set_cull(0);
     s_wide_on = 0;
 }
+#endif /* !SR_GUI_PRESENT_SELFTEST */
 
 static unsigned long long s_fsr1_presents;  /* presents the upscaler made, said at shutdown */
 
@@ -1917,6 +1928,11 @@ static void *gui_record_upscale_pass(void *cmd, void *src, int w, int h, int out
  * Anime4K's CNN stages then FSR 1, whatever SR_PRESENT_UPSCALE says. Both are presentation only:
  * the guest's frame, the decoded movie, guest VRAM and captures are untouched. Both are off by
  * default. */
+static void gui_fsr1_record_refused(bool image_limit) {
+    sr_gui_boot_event("%s", nk_fsr1_refusal_event(image_limit ? NK_FSR1_REFUSAL_IMAGE_LIMIT
+                                                           : NK_FSR1_REFUSAL_IMAGE_ALLOCATION));
+}
+
 static void gui_upscale_init(void) {
     const char *value = getenv("SR_PRESENT_UPSCALE");
     int mode = fsr1_parse_mode(value);
@@ -1935,6 +1951,7 @@ static void gui_upscale_init(void) {
     if (mode == 1) {
         bool queue_lacks_compute;
         s_fsr1 = gui_fsr1_make(error, sizeof(error), &queue_lacks_compute);
+        fsr1_set_record_refusal(s_fsr1, gui_fsr1_record_refused);
         if (!s_fsr1) {
             fprintf(stderr, "sdl3vk: FSR 1 upscaling is unavailable (%s); the window scales as before\n",
                     error[0] ? error : "no Vulkan device");
@@ -1999,6 +2016,7 @@ static void gui_upscale_release(void) {
     s_fsr1 = NULL;
 }
 
+#ifndef SR_GUI_PRESENT_SELFTEST
 static void gui_ace_smooth_release(void) {
     if (s_ace_smooth) {
         sdl3vk_set_show_pass(NULL);
@@ -2024,10 +2042,10 @@ static void gui_ace_ui_release(void) {
     nk_overlay_fonts_destroy(s_ace_fonts);
     s_ace_fonts = NULL;
 }
+#endif /* !SR_GUI_PRESENT_SELFTEST */
 #endif /* SR_SDL3VK */
 
-#endif
-
+#ifndef SR_GUI_PRESENT_SELFTEST
 /* Releases what gui_init set up: called by the driver once the scheduler has returned, and at
  * process exit for a run that ends any other way (sceKernelExitGame's exit()). The SR_PERF
  * summary is written first, while the GPU GE it samples still exists; each step clears what it
@@ -4069,8 +4087,33 @@ const NkInputProfile *sdl3vk_get_input_profile(void) { return s_stub_profile; }
  * what the test sets. */
 static uint64_t s_stub_now_ns;
 uint64_t sched_host_now_ns(void) { return s_stub_now_ns; }
-void sdl3vk_set_text_claim(int on) { if (on) selftest_unexpected("sdl3vk_set_text_claim(1)"); }
-int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) { (void)out; (void)max; return 0; }
+/* The keyboard hand-off (sr_gui_feed_keyboard): only the test that opens a keyboard or a dialog
+ * expects the claim, queues keys and reads what the keyboard and the dialog were given. */
+static int      s_stub_osk_active;
+static int      s_stub_text_claim_expected;
+static int      s_stub_text_claim;
+static int      s_stub_text_rows[2];
+static Sdl3VkKeyEvent s_stub_keys[8];
+static int      s_stub_key_count;
+static int      s_stub_keys_expected;
+static int      s_stub_osk_keys[8];
+static int      s_stub_osk_key_count;
+static int      s_stub_dialog_keys[8];
+static int      s_stub_dialog_key_count;
+void sdl3vk_set_text_claim(int on) {
+    if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
+    s_stub_text_claim = on;
+}
+void sdl3vk_set_text_area_rows(int y0, int y1) {
+    s_stub_text_rows[0] = y0;
+    s_stub_text_rows[1] = y1;
+}
+int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
+    int n = s_stub_key_count < max ? s_stub_key_count : max;
+    for (int i = 0; i < n; i++) out[i] = s_stub_keys[i];
+    s_stub_key_count = 0;
+    return n;
+}
 /* The presenter's latched pause request, taken once; a request passed on to the scheduler is
  * expected only by the test that sets one. */
 static int s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
@@ -4082,8 +4125,14 @@ int sdl3vk_take_pause_request(void) {
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
-void sr_dialog_ui_key(MsgDialogKey key) { (void)key; selftest_unexpected("sr_dialog_ui_key"); }
-void sr_osk_overlay_key(OskKey key) { (void)key; selftest_unexpected("sr_osk_overlay_key"); }
+void sr_dialog_ui_key(MsgDialogKey key) {
+    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
+    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
+}
+void sr_osk_overlay_key(OskKey key) {
+    if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
+    s_stub_osk_keys[s_stub_osk_key_count++] = (int)key;
+}
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
     if (!s_stub_sched_pause_expected) selftest_unexpected("sched_pause_request");
@@ -5530,7 +5579,11 @@ static int s_stub_msg_active;
 static int s_stub_list_active;
 static unsigned s_stub_dialog_draw_fails;
 static unsigned s_stub_dialog_draw_oks;
+#ifdef SR_SDL3VK
+int sr_osk_overlay_active(void) { return s_stub_osk_active; }
+#else
 int sr_osk_overlay_active(void) { return 0; }
+#endif
 int sr_dialog_ui_active(void) { return s_stub_msg_active || s_stub_list_active; }
 void sr_dialog_ui_abandon(const char *why) {
     (void)why;
@@ -5589,6 +5642,46 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
     *dialog_drawn = s_stub_ace_ui_record_result;
     return s_stub_ace_ui_record_result;
+}
+
+/* ---- the system screen keyboard's Enter (#4003): sr_gui_feed_keyboard as the presenter calls
+ * it. With the in-window keyboard open, a physical Enter types the highlighted key (SELECT), and
+ * the screen keyboard's Enter (DONE) and Tab answer with the text (CONFIRM), the same confirm
+ * Start gives, so the guest's OSK gets its text; the keyboard's OK row and controls line are the
+ * rows kept above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
+static void selftest_screen_keyboard_enter_finishes(void) {
+    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB };
+    s_stub_osk_active = 1;
+    s_stub_text_claim_expected = 1;
+    s_stub_keys_expected = 1;
+    s_stub_key_count = 0;
+    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u };
+    s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 1);
+    assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
+    assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
+    assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
+    assert(s_stub_osk_keys[0] == OSK_KEY_SELECT);
+    assert(s_stub_osk_keys[1] == OSK_KEY_CONFIRM);
+    assert(s_stub_osk_keys[2] == OSK_KEY_CONFIRM);
+
+    s_stub_osk_active = 0;
+    s_stub_msg_active = 1;
+    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DONE, 0u };
+    s_stub_key_count = 1;
+    s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 1);
+    assert(s_stub_text_rows[0] == 0 && s_stub_text_rows[1] == 0);
+    assert(s_stub_osk_key_count == 0 && s_stub_dialog_key_count == 1);
+    assert(s_stub_dialog_keys[0] == MSGDIALOG_KEY_SELECT);
+
+    s_stub_msg_active = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 0);
+    s_stub_keys_expected = 0;
+    s_stub_text_claim_expected = 0;
 }
 #endif
 
@@ -5742,6 +5835,140 @@ static int selftest_count_lines(const char *path, const char *line) {
     return n;
 }
 
+/* The FSR API boundary for gui_upscale_init and the two callbacks it installs in the
+ * presenter. fsr1-selftest separately runs the real Vulkan allocation/size failure paths;
+ * this stand-in only delivers their callback and checks which GUI instance owns it. */
+struct Fsr1Pass { void (*refused)(bool image_limit); unsigned records; };
+static Fsr1Pass s_stub_fsr[4];
+static unsigned s_stub_fsr_makes;
+static int s_stub_fsr_result;  /* 0 succeeds, 1 reports the image limit, 2 reports allocation */
+static Sdl3VkUpscalePass s_stub_upscale, s_stub_record_upscale;
+
+int sdl3vk_get_vk(Sdl3VkInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->get_instance_proc_addr = (void *)(uintptr_t)1;
+    out->instance = out->physical = out->device = (void *)(uintptr_t)1;
+    return 1;
+}
+void sdl3vk_set_upscale_pass(Sdl3VkUpscalePass pass) { s_stub_upscale = pass; }
+void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) { s_stub_record_upscale = pass; }
+void sr_movie_set_tracking(int on) { (void)on; }
+#if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
+void sr_flight_set_present_upscale(const char *mode) { (void)mode; }
+#endif
+int fsr1_parse_mode(const char *value) {
+    assert(!value || strcmp(value, "off") == 0 || strcmp(value, "fsr1") == 0);
+    return value && strcmp(value, "fsr1") == 0;
+}
+Fsr1Pass *fsr1_create(const Fsr1Init *init, char *error, size_t cap, bool *no_compute) {
+    (void)error; (void)cap;
+    assert(init && init->get_instance_proc_addr && init->instance && init->physical_device &&
+           init->device && s_stub_fsr_makes < sizeof(s_stub_fsr) / sizeof(s_stub_fsr[0]));
+    if (no_compute) *no_compute = false;
+    Fsr1Pass *pass = &s_stub_fsr[s_stub_fsr_makes++];
+    memset(pass, 0, sizeof(*pass));
+    return pass;
+}
+void fsr1_destroy(Fsr1Pass *pass) { if (pass) memset(pass, 0, sizeof(*pass)); }
+void fsr1_set_record_refusal(Fsr1Pass *pass, void (*report)(bool image_limit)) {
+    if (pass) pass->refused = report;
+}
+VkImage fsr1_record(Fsr1Pass *pass, VkCommandBuffer cmd, VkImage src, int w, int h, int out_w,
+                    int out_h, float sharpness) {
+    (void)cmd; (void)sharpness;
+    assert(pass && src && w > 0 && h > 0 && out_w > w && out_h > h);
+    pass->records++;
+    if (!s_stub_fsr_result) return src;
+    if (pass->refused) pass->refused(s_stub_fsr_result == 1);
+    return VK_NULL_HANDLE;
+}
+int anime4k_parse_movie_mode(const char *value) {
+    assert(!value || strcmp(value, "off") == 0 || strcmp(value, "fsr1") == 0);
+    return value && strcmp(value, "fsr1") == 0 ? MOVIE_UPSCALE_FSR1 : MOVIE_UPSCALE_OFF;
+}
+Anime4kPass *anime4k_create(const Anime4kInit *init, char *error, size_t cap) {
+    (void)init; (void)error; (void)cap;
+    selftest_unexpected("anime4k_create");
+    return NULL;
+}
+void anime4k_destroy(Anime4kPass *pass) { assert(!pass); }
+int anime4k_stages_for(int w, int h, int out_w, int out_h) {
+    (void)w; (void)h; (void)out_w; (void)out_h;
+    selftest_unexpected("anime4k_stages_for");
+    return 0;
+}
+VkImage anime4k_record(Anime4kPass *pass, VkCommandBuffer cmd, VkImage src, int w, int h, int stages) {
+    (void)pass; (void)cmd; (void)src; (void)w; (void)h; (void)stages;
+    selftest_unexpected("anime4k_record");
+    return VK_NULL_HANDLE;
+}
+
+static void selftest_upscale_refusal_wiring(const char *self) {
+    static const char limit[] =
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit\n";
+    static const char allocation[] =
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.upscale.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+    selftest_dialog_env("SR_MOVIE_UPSCALE", NULL);
+    selftest_dialog_env("SR_PRESENT_UPSCALE", NULL);
+    s_stub_fsr_makes = 0u;
+    s_stub_fsr_result = 0;
+
+    /* Off creates no pass and installs no callbacks. The supported window pass also
+     * reports no refusal; it must be the production callback registered during init. */
+    gui_upscale_init();
+    assert(!s_stub_upscale && !s_stub_record_upscale && s_stub_fsr_makes == 0u);
+    assert(selftest_count_lines(path, limit) == 0 && selftest_count_lines(path, allocation) == 0);
+    selftest_dialog_env("SR_PRESENT_UPSCALE", "fsr1");
+    gui_upscale_init();
+    assert(s_stub_fsr_makes == 1u && s_stub_upscale && s_stub_record_upscale);
+    void *src = (void *)(uintptr_t)1;
+    assert(s_stub_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_GE, NULL) == src);
+    assert(s_fsr1->records == 1u);
+    assert(selftest_count_lines(path, limit) == 0 && selftest_count_lines(path, allocation) == 0);
+
+    /* Both late failure reasons go through the real registered GUI callback and boot
+     * event writer. Removing fsr1_set_record_refusal from init must fail these checks. */
+    s_stub_fsr_result = 1;
+    assert(!s_stub_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_GE, NULL));
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 0);
+    s_stub_fsr_result = 2;
+    assert(!s_stub_upscale(NULL, src, 480, 272, 1000, 566, SDL3VK_FRAME_GE, NULL));
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 1);
+
+    /* Recording has its own pass and reports no window-preset refusal. A later supported
+     * window frame remains usable; the note describes the earlier affected frames. */
+    assert(!s_stub_record_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_GE, NULL));
+    assert(s_stub_fsr_makes == 2u && s_fsr1_rec && s_fsr1_rec != s_fsr1 &&
+           s_fsr1_rec->records == 1u && !s_fsr1_rec->refused);
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 1);
+    s_stub_fsr_result = 0;
+    assert(s_stub_upscale(NULL, src, 480, 272, 1200, 680, SDL3VK_FRAME_GE, NULL) == src);
+    gui_upscale_release();
+    assert(!s_stub_upscale && !s_stub_record_upscale && !s_fsr1 && !s_fsr1_rec);
+
+    /* A separately requested movie upscaler never claims that the window preset failed. */
+    selftest_dialog_env("SR_PRESENT_UPSCALE", NULL);
+    selftest_dialog_env("SR_MOVIE_UPSCALE", "fsr1");
+    s_stub_fsr_makes = 0u;
+    gui_upscale_init();
+    assert(!s_fsr1 && s_movie.fsr1 && !s_movie.fsr1->refused);
+    s_stub_fsr_result = 1;
+    assert(!s_stub_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_MOVIE, NULL));
+    assert(!s_stub_record_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_MOVIE, NULL));
+    assert(s_movie_rec.fsr1 && !s_movie_rec.fsr1->refused);
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 1);
+    gui_upscale_release();
+    selftest_dialog_env("SR_MOVIE_UPSCALE", NULL);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    printf("gui-present-selftest: FSR refusal wiring OK (off, supported, size, allocation, "
+           "recording, movie)\n");
+}
+
 /* #3741: a renderer that turns terminal (the graphics device was lost) is a named, visible
  * stop, not a frozen picture over a game that keeps running. The first present that finds it
  * writes the stop event the player names the run's end by, in the exact shape its reader takes
@@ -5809,6 +6036,10 @@ int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 #ifdef SR_SDL3VK
+    if (argc == 2 && strcmp(argv[1], "--upscale-refusal") == 0) {
+        selftest_upscale_refusal_wiring(argv[0]);
+        return 0;
+    }
     selftest_auto_load_host_poll_veto();
 #endif
     s_present_cap = present_cap_from_value(NULL);
@@ -5847,6 +6078,7 @@ int main(int argc, char **argv) {
     selftest_gdi_notice(argv[0]);
 #endif
 #ifdef SR_SDL3VK
+    selftest_upscale_refusal_wiring(argv[0]);
     selftest_display_busy_frames();
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
@@ -5858,6 +6090,7 @@ int main(int argc, char **argv) {
     selftest_render_path_features();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
+    selftest_screen_keyboard_enter_finishes();
 #endif
     return 0;
 }

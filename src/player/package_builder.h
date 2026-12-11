@@ -342,8 +342,10 @@ PackageBundleStatus package_builder_check_bundled_prerequisites(
     char *error, size_t error_size);
 
 /* Check the bundle beside install_root against the manifest next to cli_path,
- * then resolve its gcc, mingw32-make and CPython 3.15 (the bounded version
- * probe). INVALID carries a PREREQUISITE_BUNDLE_INVALID message in out->error. */
+ * then resolve its gcc, mingw32-make, Vulkan header and loader import library
+ * (msys64/ucrt64/include/vulkan/vulkan.h, msys64/ucrt64/lib/libvulkan-1.dll.a) and
+ * CPython 3.15 (the bounded version probe). INVALID carries a
+ * PREREQUISITE_BUNDLE_INVALID message naming the missing file in out->error. */
 PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_root,
                                                           const char *cli_path,
                                                           PackageBundledTools *out);
@@ -557,7 +559,11 @@ bool package_builder_compose_build_path(const char *toolchain_bin, const char *p
                                         char *out, size_t out_size);
 
 /* Start the package build as a child process with nk_platform_spawn_tool (on
- * Android only a tool in the app's native library folder can start). */
+ * Android only a tool in the app's native library folder can start). With
+ * session->prerequisites_root set (a verified release bundle), the child's
+ * VULKAN_SDK is the bundle's msys64/ucrt64 prefix and VK_SDK_PATH is removed, so
+ * the build never uses an installed Vulkan SDK (#4199); otherwise both are
+ * inherited unchanged. */
 NkResult package_builder_start(
     PackageBuildSession *session,
     const char *python_path,

@@ -1268,6 +1268,82 @@ class ErrorCodeSourceTests(unittest.TestCase):
         self.assertEqual(repeated, [], "codes with more than one row in k_error_badges")
 
 
+def _c_code(relative: str) -> str:
+    """A C source with its comments blanked, so a call named only in a comment does not count."""
+    text = (ROOT / relative).read_text(encoding="utf-8")
+    return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.DOTALL)
+
+
+def _c_function_body(code: str, name: str) -> str:
+    """The body of the C function `name` defined at the start of a line in `code`."""
+    found = re.search(r"^[A-Za-z][^;{}\n]*\b" + re.escape(name) + r"\([^)]*\)\s*\{\n(.*?)^\}",
+                      code, re.MULTILINE | re.DOTALL)
+    if found is None:
+        raise AssertionError(f"no definition of {name} found")
+    return found.group(1)
+
+
+class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
+    """#3937: two pieces of wiring no harness reaches. The UI tests run the launcher without an
+    interactive window, where its pace is left as it is, and no test opens the runtime's pause
+    menu with the display's sleep rule attached. These pins read the sources, so removing either
+    call fails here. The rules themselves are tested elsewhere: player_launcher_pace in
+    test_player_state.c (#3740), and sdl3vk_set_play_paused in the sdl3vk selftest (#3750)."""
+
+    def assert_has(self, body: str, pattern: str, message: str) -> None:
+        """Fails with `message` alone: the function's whole body would bury it."""
+        if re.search(pattern, body) is None:
+            self.fail(message)
+
+    def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
+        main = _c_code("src/player/main.c")
+        loop = _c_function_body(main, "main")
+        loop = loop[loop.index("while (run.running"):]
+        for step in ("player_frame_events(&run);", "player_frame_render(&run);"):
+            self.assertIn(step, loop, f"the launcher's loop no longer calls {step}")
+        pace = _c_function_body(main, "player_run_pace")
+        self.assert_has(pace, r"return player_launcher_pace\(run->interactive_window, seen, focused,"
+                              r"\s*run->app\.is_game_running, ui_wait_ms\);",
+                        "player_run_pace no longer asks player_launcher_pace")
+        events = _c_function_body(main, "player_frame_events")
+        self.assert_has(events, r"SDL_WaitEventTimeout\(\s*&event,\s*\(Sint32\)"
+                                r"player_run_pace\(run, ui_wait_ms\)\.wait_ms\)",
+                        "the loop's wait no longer follows the pace")
+        self.assertEqual(events.count("SDL_WaitEventTimeout("), 1,
+                         "the loop waits somewhere the pace does not set")
+        render = _c_function_body(main, "player_frame_render")
+        self.assert_has(render, r"if \(player_run_pace\(run, 0u\)\.draw\)\s*"
+                                r"player_render_active_ui\(",
+                        "the loop no longer skips the draw when the pace says not to draw")
+        self.assertEqual(render.count("player_render_active_ui("), 1,
+                         "the loop draws somewhere the pace does not gate")
+
+    def test_the_pause_menu_lets_the_display_sleep_while_it_is_open(self) -> None:
+        gui = _c_code("src/rt/gui.c")
+        enter = _c_function_body(gui, "gui_pause_enter")
+        self.assert_has(enter, r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
+                        "opening the pause menu no longer lets the display sleep")
+        # The setter only runs if the entry guard lets a closed menu through.
+        self.assert_has(enter, r"if \(!s_sdl3 \|\| s_pause_open\) return;\s*"
+                               r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
+                        "opening a closed pause menu no longer reaches the play-paused setter")
+        leave = _c_function_body(gui, "gui_pause_leave")
+        self.assert_has(leave, r"s_pause_open = 0;\s*sdl3vk_set_play_paused\(0\);",
+                        "closing the pause menu no longer keeps the display awake")
+        # The exit guard lets an open menu through, and nothing else returns before the setter.
+        self.assert_has(leave, r"\A\s*#ifdef SR_SDL3VK\s+if \(!s_sdl3 \|\| !s_pause_open\) return;",
+                        "closing an open pause menu no longer reaches the play-paused setter")
+        self.assertEqual(leave[:leave.index("sdl3vk_set_play_paused(0);")].count("return"), 1,
+                         "closing the pause menu can return before the play-paused setter")
+        callers = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "src").rglob("*.c")
+                         if path.name != "sdl3vk.c" and
+                         "sdl3vk_set_play_paused(" in _c_code(path.relative_to(ROOT).as_posix()))
+        self.assertEqual(callers, ["src/rt/gui.c"],
+                         "the play-paused state is set outside the pause menu")
+        self.assertEqual(gui.count("sdl3vk_set_play_paused("), 2,
+                         "gui.c sets the play-paused state outside enter and leave")
+
+
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
 
@@ -3641,6 +3717,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
         self.assertIn("[PLAYER_UI_TEST] pick_taken what=fonts main_thread=1", stdout)
         self.assertNotIn("main_thread=0", stdout)
+
+    def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
+        """#4031: Android's picker answers Choose font files with several content://
+        documents, and the launcher imported only the first. The regression build answers
+        the picker with three (PICK_FILES), through the launcher's own callback, queue and
+        import worker.
+
+        A desktop cannot open a content:// document, so each of the three is reported as
+        not imported, by name, and nothing is imported: that every one is reported is the
+        check. Failing before: one line, for the first document only."""
+        documents = ("ltn0.pgf", "jpn0.pgf", "kr0.pgf")
+        picked = "|".join(f"content://com.example/document/primary%3AFonts%2F{name}"
+                          for name in documents)
+        run = self.run_player(
+            "psp-fonts",
+            ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             f"PICK_FILES={picked}", "WAIT_MS=2000"))
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assert_next_ui_active(stdout)
+        self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+        reported = re.findall(r"^\[PLAYER\] FONT_NOT_IMPORTED: (\S+): not imported: "
+                              r"Nakagawa could not open the picked file", stderr, re.MULTILINE)
+        self.assertEqual(reported, list(documents), stderr)
 
     def test_settings_factory_reset_asks_then_moves_the_data_aside(self) -> None:
         """Owner 2026-10-29: Factory reset asks first, with Keep everything focused.

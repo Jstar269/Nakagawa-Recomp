@@ -108,6 +108,11 @@ static int s_link_legs_not_run;
    any such leg makes the run end in SKIP (exit 77), never a pass. */
 static int s_path_limit_legs_not_run;
 
+/* Non-Bring In fixture legs this host could not run because a scratch path under `base`
+   passes the file-path limit (#3859). The gate in main() names them before any fixture is
+   made and the run ends in SKIP (exit 77), never an assert on a scratch folder. */
+static int s_fixture_path_legs_not_run;
+
 /* A folder link at link_path leading to target: a symlink on POSIX, a junction (which needs
    no rights) on Windows. False where the host cannot make one. */
 static bool make_folder_link(const char *link_path, const char *target) {
@@ -6826,8 +6831,36 @@ static void test_platform_path_is_device_table(void) {
         { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
         { "\\\\server\\share\\NUL", true, "UNC final NUL" },
         { "\\\\server\\share\\dir\\COM1.bin", true, "UNC final COM1.bin" },
-        /* Intermediate reserved name is NOT a final component */
-        { "C:\\CON\\sub", false, "intermediate CON is not final component" },
+        /* A reserved name in any component, not only the last (#3631) */
+        { "C:\\CON\\sub", true, "middle CON after a drive" },
+        { "C:\\games\\NUL\\disc.iso", true, "middle NUL" },
+        { "NUL\\disc.iso", true, "first component NUL" },
+        { "aux/disc.iso", true, "first component lowercase aux, forward slash" },
+        { "\\PRN\\disc.iso", true, "rooted first component PRN" },
+        { "C:NUL\\disc.iso", true, "drive-relative first component NUL" },
+        { "C:/games\\aux.txt/disc.iso", true, "middle aux.txt, mixed separators" },
+        { "C:\\games\\LPT1. \\disc.iso", true, "middle LPT1 with trailing dot and space" },
+        { "C:\\games\\COM9  \\disc.iso", true, "middle COM9 with trailing spaces" },
+        { "C:\\games\\CON .tar.gz\\disc.iso", true, "middle CON with space and extension" },
+        { "C:\\games\\CONIN$\\disc.iso", true, "middle CONIN$" },
+        { "C:\\games\\lpt" UTF8_SUP3 "\\disc.iso", true, "middle lpt superscript three" },
+        { "C:\\games\\\\NUL\\\\disc.iso", true, "middle NUL between doubled separators" },
+        { "C:\\games\\NUL\\disc.iso:stream", true, "middle NUL, stream colon on the last" },
+        { "C:\\a\\b\\c\\COM1\\d\\e\\disc.iso", true, "deep middle COM1" },
+        { "\\\\?\\C:\\NUL\\disc.iso", true, "extended drive middle NUL" },
+        { "//?/C:/games/con/disc.iso", true, "forward-slash extended middle con" },
+        { "\\\\?\\UNC\\server\\share\\CON\\disc.iso", true, "extended UNC middle CON" },
+        { "\\\\server\\share\\COM1\\disc.iso", true, "UNC middle COM1" },
+        { "\\\\server\\AUX\\disc.iso", true, "UNC share named AUX" },
+        { "\\\\NUL\\share\\disc.iso", true, "UNC server named NUL" },
+        /* ... while names that only contain or resemble one stay ordinary in any position */
+        { "C:\\CONSOLE\\COM10\\aux_data\\disc.iso", false, "middle look-alikes" },
+        { "C:\\nulled\\LPT0\\.aux\\CON foo\\disc.iso", false, "more middle look-alikes" },
+        { "CONSOLE\\disc.iso", false, "first component CONSOLE" },
+        { "C:COM10\\disc.iso", false, "drive-relative first component COM10" },
+        { "\\\\?\\C:\\aux_data\\disc.iso", false, "extended drive middle aux_data" },
+        { "\\\\server\\share\\COM10\\disc.iso", false, "UNC middle COM10" },
+        { "\\\\nulserver\\conshare\\disc.iso", false, "UNC server and share look-alikes" },
         /* Ordinary names sharing prefix, leading dot/space, or space-separated */
         { "C:\\CONSOLE\\x", false, "ordinary CONSOLE dir" },
         { "C:\\NULL\\x", false, "ordinary NULL dir" },
@@ -6876,7 +6909,9 @@ static void test_platform_path_is_device_table(void) {
         { "CON", false, "POSIX returns false for CON" },
         { "NUL", false, "POSIX returns false for NUL" },
         { "/dev/null", false, "POSIX returns false for /dev/null" },
-        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" }
+        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" },
+        { "/dir/CON/disc.iso", false, "POSIX returns false for a middle CON" },
+        { "NUL/disc.iso", false, "POSIX returns false for a first-component NUL" }
     };
 #endif
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -7243,6 +7278,82 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     remove_folder_link(folder_link);
 }
 
+/* `length` characters of a folder path under `base`, in components of at most 50 characters,
+   so no single component passes a host's name limit. The only caller keeps it inside
+   NATIVE_TEST_PATH_MAX - 64, so the test helpers can walk and remove what it makes. */
+static void path_padded_to(const char *base, size_t length, char *out, size_t cap) {
+    const char sep = nk_platform_path_separator();
+    size_t used = strlen(base);
+    assert(cap > length + 1u && length > used + 1u);
+    memcpy(out, base, used);
+    while (length - used > 61u) {
+        out[used++] = sep;
+        memset(out + used, 'p', 50u);
+        used += 50u;
+    }
+    out[used++] = sep;
+    memset(out + used, 'q', length - used);
+    out[length] = '\0';
+}
+
+/* #3859: the fixture gate in main() asks nk_platform_path_exceeds_limit whether the deepest
+   scratch path it predicts can be made. Pin that answer to the host itself: the longest
+   folder path the predicate accepts is one the host really makes, and the first one it
+   refuses is one the host really refuses. A predicate with an off-by-one boundary, or one
+   that always answers the same way, fails here, so the gate can neither skip a leg that
+   fits nor run a leg this host cannot.
+
+   The boundary is measured, not spelled: its length is MAX_PATH on Windows without the
+   long-path opt-in and PATH_MAX on POSIX. The physical half stays inside the range the
+   test helpers can walk: on POSIX nk_platform_mkdir_p copies the path into a 1024-byte
+   buffer and native_test_remove_tree walks one of NATIVE_TEST_PATH_MAX (1024) bytes, so a
+   host whose own limit is above that range cannot be measured by making a path at it. */
+static void test_fixture_path_limit_is_real(const char *base) {
+    const size_t reach = NATIVE_TEST_PATH_MAX - 64u;
+    char path[8200 + 16];
+    size_t low = strlen(base) + 2u, high = reach;
+    assert(high > low);
+    path_padded_to(base, low, path, sizeof(path));
+    /* The gate in main() has already stopped the run, before this base was made, if the host
+       refuses a path this deep under it, so a base that is almost at the limit is not here. */
+    assert(!nk_platform_path_exceeds_limit(path, true));
+    path_padded_to(base, high, path, sizeof(path));
+    if (!nk_platform_path_exceeds_limit(path, true)) {
+        /* The host's limit is past the longest path this check may make. Make that one, so a
+           predicate that refuses a length the host really takes is still caught, and say
+           which length was not measured. */
+        assert(nk_platform_mkdir_p(path));
+        assert(native_test_remove_tree(path));
+        printf("[LAUNCH_TEST] READY the path-limit check: this host accepts a %lu-character "
+               "folder path past the longest this check may make, and makes it; its own limit "
+               "is longer than the fixture helpers can walk (#3859)\n",
+               (unsigned long)high);
+        return;
+    }
+    while (low + 1u < high) {
+        const size_t mid = low + (high - low) / 2u;
+        path_padded_to(base, mid, path, sizeof(path));
+        if (nk_platform_path_exceeds_limit(path, true)) high = mid;
+        else low = mid;
+    }
+    path_padded_to(base, low, path, sizeof(path));
+    if (nk_platform_path_exceeds_limit(path, true) || !nk_platform_mkdir_p(path)) {
+        fprintf(stderr, "the path limit at %lu characters: the predicate or the host refused "
+                "the last path it accepts\n", (unsigned long)low);
+        assert(0);
+    }
+    assert(native_test_remove_tree(path));
+    path_padded_to(base, high, path, sizeof(path));
+    if (!nk_platform_path_exceeds_limit(path, true) || nk_platform_mkdir_p(path)) {
+        fprintf(stderr, "the path limit at %lu characters: the predicate or the host accepted "
+                "the first path it refuses\n", (unsigned long)high);
+        assert(0);
+    }
+    printf("[LAUNCH_TEST] READY the path-limit check: %lu characters is the longest folder "
+           "path this host makes, and %lu the first it refuses (#3859)\n",
+           (unsigned long)low, (unsigned long)high);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -7268,7 +7379,45 @@ int main(int argc, char **argv) {
     char sep = nk_platform_path_separator();
     char base[600];
     snprintf(base, sizeof(base), "%s%claunch_resolution_tests", cache_dir, sep);
+    /* Fixture path gate (#3859): the legs below build scratch trees under `base` and drive the
+       production move and Bring In code under saves folders there. A Bring In leg that has a
+       named SKIP of its own (memstick_bring_in_skip_leg, #3854) is not counted here: it
+       reports itself and the run ends in exit 77. What this gate predicts is the deepest path
+       of a leg that has none, and so asserts on a scratch folder where the host refuses it:
+       the completion receipt of the left-by-choice fixture, "memstick-leave-out" (19
+       characters), saves + ".nakagawa-migration/bring-in/test09999/" + 64 hex characters +
+       ".json" (saves + 109, so base + 128). The whole-save collision journal (70 characters
+       under base) and the planner's fixture file (54 under its root) are shorter, and every
+       folder here is shorter than the file in it, so the file is what a host's limit reaches
+       first. If the host refuses it, do not assert on a scratch folder: name the SKIP and stop
+       before any fixture, base itself included: a base the host cannot make is the same
+       refusal, named before it is asserted on. Counting a leg that skips itself would skip a
+       suite this host runs. */
+    {
+        static const char k_deepest_suffix[] =
+            "/memstick-leave-out/.nakagawa-migration/bring-in/test09999/"
+            "0000000000000000000000000000000000000000000000000000000000000000.json";
+        char deepest[NK_MAX_PATH * 2];
+        const int written = snprintf(deepest, sizeof(deepest), "%s%s", base, k_deepest_suffix);
+        const bool named = written > 0 && (size_t)written < sizeof(deepest) &&
+                           (size_t)written < NK_MAX_PATH;
+        if (!named || nk_platform_path_exceeds_limit(deepest, false)) {
+            ++s_fixture_path_legs_not_run;
+            printf("[LAUNCH_TEST] SKIP launch-resolution fixture legs: the deepest scratch "
+                   "path they need is the file %lu characters (%s), and this host's file-path "
+                   "limit refuses it (#3859). Rerun with a shorter TEMP or TMPDIR to run "
+                   "them\n",
+                   (unsigned long)strlen(deepest), deepest);
+            native_test_assert_real_config_untouched();
+            printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
+                   "NOT_RUN because their paths pass this host's file-path limit; each is "
+                   "named above (#3859)\n",
+                   s_fixture_path_legs_not_run);
+            return 77;
+        }
+    }
     assert(nk_platform_mkdir_p(base));
+    test_fixture_path_limit_is_real(base);
     test_homebrew_folder_named_as_picked(base);
     test_project_font_root(base, sep);
     test_memstick_layout(base, sep);

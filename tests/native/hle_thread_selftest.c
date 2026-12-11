@@ -20646,6 +20646,93 @@ static uint32_t sdt_run_listload(const char *save) {
     return sr_savedata_execute(SDT_PARAM);
 }
 
+/* The NKHEAP save's DATA.BIN, "PLAIN", is in the data buffer and dataSize says 5. */
+static int sdt_loaded_plain(void) {
+    return !memcmp(sdt_loaded(), "PLAIN", 5u) && MEM_R32(SDT_PARAM + 0x7cu) == 5u;
+}
+
+/* #4163: a host that cannot allocate the memory to read a save's PARAM.SFO. A heap with no large
+ * block left (a New 3DS late in a game) still loads a save whose PARAM.SFO is small, and a host
+ * with no memory at all fails each mode as its own access error, never as a damaged save (which
+ * a game may offer to overwrite), and leaves the save exactly as it is. */
+extern void sr_savedata_test_alloc_limit(size_t largest);
+extern void sr_savedata_test_alloc_expect(size_t bytes);
+extern size_t sr_savedata_test_alloc_last(void);
+extern unsigned sr_savedata_test_alloc_unexpected(void);
+static void test_savedata_host_out_of_memory_reading_sfo(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_sfo_nomem";
+    char *old = sdt_root_begin(root);
+    char path[600], text[64];
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    expect(sdt_plant_sfo(root, "NKHEAPSLOT", 0u) && sdt_plant(root, "NKHEAPSLOT", "DATA.BIN", "PLAIN"),
+           "an unencrypted save can be planted");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKHEAPSLOT/DATA.BIN", root);
+
+    /* A heap whose largest block is exactly the PARAM.SFO's size, as on a fragmented heap: the
+     * read needs a buffer of the file's own size, not one byte more. */
+    char sfo[600];
+    snprintf(sfo, sizeof(sfo), "%s/PSP/SAVEDATA/NKHEAPSLOT/PARAM.SFO", root);
+    const long sfo_bytes = hle_test_host_file_size(sfo);
+    expect(sfo_bytes > 1 && sfo_bytes < 64 * 1024, "the planted PARAM.SFO has a small, known size");
+    /* Any request of another size is refused before a byte is read into it, and recorded. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
+    sr_savedata_test_alloc_limit(sfo_bytes > 1 ? (size_t)sfo_bytes : 0u);
+    expect(sdt_run(2u /* LOAD */, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
+           "a load needs no PARAM.SFO buffer larger than the file");
+    expect(sdt_run(16u /* READDATA */, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
+           "a READDATA needs no PARAM.SFO buffer larger than the file");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "a PARAM.SFO read asks the host for exactly the file's size");
+
+    /* One byte less than the file: the whole file must be read, so this host has no memory for it. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
+    sr_savedata_test_alloc_limit(sfo_bytes > 1 ? (size_t)sfo_bytes - 1u : 0u);
+    expect(sdt_run(2u, "NKHEAP", "SLOT") == 0x80110305u && MEM_R8(SDT_BUF) == 0xeeu,
+           "a load never reads the PARAM.SFO into a buffer smaller than the file");
+    expect(sdt_run(16u, "NKHEAP", "SLOT") == 0x80110321u && MEM_R8(SDT_BUF) == 0xeeu,
+           "a READDATA never reads the PARAM.SFO into a buffer smaller than the file");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "a PARAM.SFO read one byte short of memory still asks for exactly the file's size");
+
+    /* No memory at all. The expected size stays armed through every savedata call below, the
+     * recovery LOAD included, so a wrong-size request is refused before any read on every path. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
+    sr_savedata_test_alloc_limit(0u);
+    expect(sdt_run(2u, "NKHEAP", "SLOT") == 0x80110305u && MEM_R8(SDT_BUF) == 0xeeu &&
+               MEM_R32(SDT_PARAM + 0x7cu) == 0x40u,
+           "a load whose PARAM.SFO the host has no memory to read is an access error, not "
+           "LOAD_DATA_BROKEN, and writes nothing to the request");
+    expect(sdt_run(16u, "NKHEAP", "SLOT") == 0x80110321u && MEM_R8(SDT_BUF) == 0xeeu,
+           "a READDATA in the same case reports the RW family's access error");
+    sdt_param(2u, "NKHEAP", "SLOT", "");
+    MEM_W32(SDT_PARAM + 0x7cu, 0x40u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0x80110305u && MEM_R32(SDT_PARAM + 0x7cu) == 0x40u,
+           "a load with no data file never succeeds without the save's PARAM.SFO strings");
+    sdt_param(3u /* SAVE */, "NKHEAP", "SLOT", "DATA.BIN");
+    fd_guest_copy(SDT_BUF, "OVER", 4u);
+    MEM_W32(SDT_PARAM + 0x7cu, 4u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0x80110385u && sdt_read(path, text, sizeof(text)) &&
+               !strcmp(text, "PLAIN"),
+           "a SAVE whose existing PARAM.SFO the host cannot read is an access error and keeps the save");
+    sdt_param(10u /* DELETE */, "NKHEAP", "SLOT", "");
+    expect(sr_savedata_execute(SDT_PARAM) == 0x80110345u && nk_platform_file_exists(path),
+           "a DELETE in the same case is an access error and deletes nothing");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "a PARAM.SFO read with no memory at all still asks for exactly the file's size");
+
+    /* Recovery: memory again, the expected size still armed. */
+    sr_savedata_test_alloc_expect(sfo_bytes > 1 ? (size_t)sfo_bytes : 1u);
+    sr_savedata_test_alloc_limit(SIZE_MAX);
+    expect(sdt_run(2u, "NKHEAP", "SLOT") == 0u && sdt_loaded_plain(),
+           "the save loads again once the host has memory");
+    expect(sr_savedata_test_alloc_last() == (size_t)sfo_bytes && sr_savedata_test_alloc_unexpected() == 0u,
+           "the recovery load's PARAM.SFO read asks for exactly the file's size");
+    /* The guard is disarmed only after the last savedata call of this test. */
+    sr_savedata_test_alloc_expect(0u);
+    sdt_root_end(root, old);
+}
+
 /* A dangling link at `path` (a junction on Windows, a symlink on POSIX) to NKMISSINGTARGET in the
  * same directory, which does not exist. Returns 0 when this host cannot make one. */
 static int sdt_dangling_link(const char *path) {
@@ -47694,7 +47781,8 @@ static const GeGpuHooks s_mirror_xfer_hooks = {
  * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
  * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
  * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
- * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+ * what scalar loads there read. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's transfers doing both
+ * on a PSP-3000, 32-bit, RAM to VRAM and VRAM to RAM. */
 static void test_ge_block_transfer_vram_mirror(void) {
     const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
     reset_fixture();
@@ -80576,6 +80664,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
+    test_savedata_host_out_of_memory_reading_sfo();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
     test_savedata_commit_faults();

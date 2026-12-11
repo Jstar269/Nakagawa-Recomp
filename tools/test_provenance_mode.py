@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import ast
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -464,16 +465,69 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+#: The base repository ``ForkCheckTest.setUp`` builds, copied before any test changed it, and its
+#: commit. Later tests start from a copy: building it runs four git processes, a copy runs one.
+#: The module cleanup that removes its directory also forgets it.
+_FORK_BASE: tuple[Path, str] | None = None
+
+
+def _run_as_two_suites(test_names: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``test_names`` as two successive unittest suites in one new interpreter.
+
+    Each suite run ends with this module's cleanups, as a second suite in the same process
+    sees them. The exit status is the number of the first run that did not pass, or 0.
+    """
+    script = (
+        "import sys, unittest\n"
+        "for run in (1, 2):\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])\n"
+        "    result = unittest.TextTestRunner(stream=sys.stderr).run(suite)\n"
+        "    if not result.wasSuccessful() or result.skipped or result.testsRun != len(sys.argv) - 1:\n"
+        "        sys.exit(run)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script, *test_names],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+
+
+class ForkBaseTemplateRerunTest(unittest.TestCase):
+    def test_a_second_suite_in_the_same_process_builds_a_new_base(self) -> None:
+        """A cached base never outlives the module cleanup that removes its directory."""
+        run = _run_as_two_suites(["tools.test_provenance_mode.ForkCheckTest.test_a_removed_rule_is_a_rules_change"])
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+
+
 class ForkCheckTest(unittest.TestCase):
     def setUp(self) -> None:
+        global _FORK_BASE
         self.scratch = tempfile.TemporaryDirectory(prefix="nk-fork-check-")
         self.repo = Path(self.scratch.name)
+        if _FORK_BASE is not None:
+            template, self.base = _FORK_BASE
+            shutil.copytree(template, self.repo, dirs_exist_ok=True)
+            # The copies have new file times, so the index is refreshed as a fresh build's would be.
+            _git(self.repo, "update-index", "-q", "--refresh")
+            return
         _git(self.repo, "init", "--quiet", "--initial-branch=main")
         self._write_profile(["README.md"])
         (self.repo / "README.md").write_text("fork\n", encoding="utf-8")
         _git(self.repo, "add", "-A")
         _git(self.repo, "commit", "--quiet", "-m", "base")
         self.base = _git(self.repo, "rev-parse", "HEAD")
+        store = tempfile.TemporaryDirectory(prefix="nk-fork-base-")
+
+        def forget_and_remove() -> None:
+            # Forget the template with its directory, so a later run in the same process
+            # builds a new base instead of copying a removed path.
+            global _FORK_BASE
+            _FORK_BASE = None
+            store.cleanup()
+
+        unittest.addModuleCleanup(forget_and_remove)
+        template = Path(store.name) / "fork"
+        shutil.copytree(self.repo, template)
+        _FORK_BASE = (template, self.base)
 
     def tearDown(self) -> None:
         self.scratch.cleanup()
@@ -984,8 +1038,7 @@ class ForkCheckTest(unittest.TestCase):
         self.assertLess(len(names), pm.SELF_ADMITTED_MAX_PATHS)
         blob = subprocess.run(["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"], input=b"long\n",
                               capture_output=True, check=True).stdout.decode("ascii").strip()
-        for name in names:
-            _git(self.repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+        self._index_files(blob, names)
         self._write_profile(["README.md", *names])
         _git(self.repo, "add", pm.POLICY)
         _git(self.repo, "commit", "--quiet", "-m", "long names")
@@ -999,12 +1052,17 @@ class ForkCheckTest(unittest.TestCase):
         _git(self.repo, "reset", "--quiet", "--hard", self.base)
         blob = subprocess.run(["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"], input=b"named\n",
                               capture_output=True, check=True).stdout.decode("ascii").strip()
-        for name in names:
-            _git(self.repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+        self._index_files(blob, names)
         self._write_profile(["README.md", *names])
         _git(self.repo, "add", pm.POLICY)
         _git(self.repo, "commit", "--quiet", "-m", "names")
         return _git(self.repo, "rev-parse", "HEAD")
+
+    def _index_files(self, blob: str, names: list[str]) -> None:
+        """Add ``blob`` to the index at each of ``names`` with one git process, not one per name."""
+        records = "".join(f"100644 {blob}\t{name}\n" for name in names)
+        subprocess.run(["git", "-C", str(self.repo), "update-index", "--index-info"], check=True,
+                       capture_output=True, input=records.encode("utf-8"))
 
     def test_the_name_limits_are_exact(self) -> None:
         # At most SELF_ADMITTED_MAX_PATHS paths and SELF_ADMITTED_MAX_CHARS characters of names: the limit
