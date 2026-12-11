@@ -6,6 +6,7 @@
 Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy; the full change list and
 release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
 For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
+The evidence the release must publish has its own unfilled form, the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md).
 
 ## Player stability policy
 
