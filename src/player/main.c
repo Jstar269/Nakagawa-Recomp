@@ -2725,7 +2725,21 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_open_factory_reset(app);
             break;
         /* The event loop runs the reset: it owns the background jobs. */
-        case PLAYER_UI_SETTINGS_FACTORY_RESET: app->request_factory_reset = true; break;
+        case PLAYER_UI_SETTINGS_FACTORY_RESET:
+            app->request_factory_reset = true;
+            app->request_factory_reset_delete = false;
+            app->request_factory_reset_delete_logs_discs = false;
+            break;
+        case PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE:
+            app->request_factory_reset = true;
+            app->request_factory_reset_delete = true;
+            app->request_factory_reset_delete_logs_discs = false;
+            break;
+        case PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL:
+            app->request_factory_reset = true;
+            app->request_factory_reset_delete = true;
+            app->request_factory_reset_delete_logs_discs = true;
+            break;
         case PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE: player_app_set_view(app, VIEW_BUILD_CACHE); break;
         case PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES:
             player_app_toggle_share_system_libraries(app);
@@ -8999,7 +9013,11 @@ static void player_frame_render(PlayerRun *run) {
         app->launch_without_pack[0] = '\0';
     }
     if (app->request_factory_reset) {
+        bool deleting = app->request_factory_reset_delete;
+        bool delete_logs_discs = app->request_factory_reset_delete_logs_discs;
         app->request_factory_reset = false;
+        app->request_factory_reset_delete = false;
+        app->request_factory_reset_delete_logs_discs = false;
         /* Cancelled, never joined here; a batch still writing its last PNG
            holds the cache mutex, and the reset waits for it like any worker. */
         player_cover_art_retire(&run->cover_art);
@@ -9013,10 +9031,16 @@ static void player_frame_render(PlayerRun *run) {
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */
             player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                                 "Nakagawa Recomp is still checking or setting up a "
-                                 "game, or writing a problem report. Wait a moment, "
-                                 "then reset again. Nothing was moved.",
+                                 deleting
+                                     ? "Nakagawa Recomp is still checking or setting up a "
+                                       "game, or writing a problem report. Wait a moment, "
+                                       "then reset again. Nothing was deleted."
+                                     : "Nakagawa Recomp is still checking or setting up a "
+                                       "game, or writing a problem report. Wait a moment, "
+                                       "then reset again. Nothing was moved.",
                                  "Back to settings", VIEW_SETTINGS);
+        } else if (deleting) {
+            (void)player_app_factory_reset_delete(app, delete_logs_discs);
         } else {
             char stamp[32];
             time_t now = time(NULL);

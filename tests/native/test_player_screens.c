@@ -391,7 +391,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
-               FLOW_SETTINGS_PRESET,
+               FLOW_SETTINGS_PRESET, FLOW_SETTINGS_FACTORY_RESET, FLOW_SETTINGS_FACTORY_RESET_DELETE,
                FLOW_CONTROLLER,
                FLOW_CONTROLLER_GAME, FLOW_CONTROLLER_KEYS,
                FLOW_CALIBRATE_REST, FLOW_CALIBRATE_EXTREMES, FLOW_CALIBRATE_RESULT,
@@ -577,6 +577,11 @@ static bool g_flow_settings_narrow_open = false;
 static bool g_flow_fonts_guide_open = false;
 static bool g_flow_fonts_details_open = false;
 static bool g_flow_report_details_open = false;
+static bool g_flow_reset_without_backup = false;
+static bool g_flow_reset_step2 = false;
+static bool g_flow_reset_delete_logs_and_discs = false;
+static bool g_flow_reset_empty = false;
+static NkHostKind g_flow_reset_host = NK_HOST_WINDOWS;
 
 static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     PlayerUiSettingsModel settings;
@@ -594,6 +599,13 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.fonts_guide_open = g_flow_fonts_guide_open;
     settings.fonts_details_open = g_flow_fonts_details_open;
     settings.report_details_open = g_flow_report_details_open;
+    settings.reset_without_backup =
+        g_flow_reset_without_backup || which == FLOW_SETTINGS_FACTORY_RESET_DELETE;
+    settings.reset_without_backup_out = &g_flow_reset_without_backup;
+    settings.reset_step2 = g_flow_reset_step2 || which == FLOW_SETTINGS_FACTORY_RESET_DELETE;
+    settings.reset_step2_out = &g_flow_reset_step2;
+    settings.reset_delete_logs_and_discs = g_flow_reset_delete_logs_and_discs;
+    settings.reset_delete_logs_and_discs_out = &g_flow_reset_delete_logs_and_discs;
     if (which == FLOW_SETTINGS_FONTS) settings.font_own_count = 3u;
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
@@ -619,6 +631,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
+        : which == FLOW_SETTINGS_FACTORY_RESET || which == FLOW_SETTINGS_FACTORY_RESET_DELETE
+            ? PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
     /* Settings > Enhanced (#2055): the library's default Enhanced (Authentic for its off
@@ -885,6 +899,13 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.font_message_kind = PLAYER_UI_NOTE_DONE;
         settings.font_summary = "3 of the 18 PSP fonts are your PSP's originals; the rest show a "
                                 "stand-in that looks different.";
+    }
+    if (which == FLOW_SETTINGS_FACTORY_RESET || which == FLOW_SETTINGS_FACTORY_RESET_DELETE) {
+        settings.host = g_flow_reset_host;
+        if (!g_flow_reset_empty) {
+            settings.reset_folders[settings.reset_folder_count++] = "~/AppData/Roaming/Nakagawa";
+            settings.reset_folders[settings.reset_folder_count++] = "~/AppData/Local/Nakagawa";
+        }
     }
     settings.tools[0] = k_settings_tools[0];
     settings.tools[1] = k_settings_tools[1];
@@ -3152,6 +3173,139 @@ static void test_diagnostic_report_hides_file_list_until_expanded(void) {
               strstr(dump, "HIDE FILE LIST") != NULL,
           "expanding What's inside reveals the file list");
     g_flow_report_details_open = false;
+}
+
+static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUi *ui;
+    NkUiEvent ev;
+    PlayerUiAction act;
+
+    g_flow_reset_without_backup = false;
+    g_flow_reset_step2 = false;
+    g_flow_reset_delete_logs_and_discs = false;
+    g_flow_reset_empty = false;
+    g_flow_reset_host = NK_HOST_WINDOWS;
+
+    /* Step 1: default choice is Keep a backup (recommended); focus is Keep everything;
+       Delete files is unreachable on Step 1. */
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create UI for factory reset flow");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+        (void)nk_ui_end(ui);
+    }
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_BACK,
+          "factory reset step 1 defaults focus to Keep everything");
+    (void)nk_ui_dump(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"Reset Nakagawa?\"") != NULL &&
+              dump_text_says(dump, "Nakagawa closes after the reset; open it again to start setup.") &&
+              strstr(dump, "KEEP A BACKUP (RECOMMENDED)") != NULL &&
+              strstr(dump, "RESET WITHOUT A BACKUP") != NULL &&
+              strstr(dump, "RESET WITH BACKUP") != NULL &&
+              strstr(dump, "DELETE FILES") == NULL &&
+              dump_text_says(dump, "To undo, close Nakagawa and rename each folder back."),
+          "step 1 shows Reset Nakagawa?, close-and-reopen lead, both choices, and desktop undo line");
+
+    /* Select Reset without a backup -> primary danger CTA becomes Continue to delete. */
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE);
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NK_UI_EV_ACTIVATE;
+    ev.down = true;
+    nk_ui_push_event(ui, &ev);
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    (void)nk_ui_dump(ui, dump, sizeof(dump));
+    CHECK(g_flow_reset_without_backup && !g_flow_reset_step2 &&
+              strstr(dump, "CONTINUE TO DELETE") != NULL &&
+              strstr(dump, "DELETE FILES") == NULL,
+          "choosing Reset without a backup switches action to Continue to delete without deleting yet");
+
+    /* Activate Continue to delete -> opens Step 2 with safe default focus on Cancel. */
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET);
+    nk_ui_push_event(ui, &ev);
+    nk_ui_begin(ui, 0.0);
+    act = draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    CHECK(act.kind == PLAYER_UI_ACTION_NONE && g_flow_reset_step2,
+          "Continue to delete opens step 2 without emitting delete action");
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL,
+          "step 2 defaults focus to Cancel, never Delete files");
+    (void)nk_ui_dump(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"Delete these files without a backup?\"") != NULL &&
+              dump_text_says(dump, "Your saves are deleted too. This can't be undone.") &&
+              strstr(dump, "ALSO DELETE LOGS AND IMPORTED DISC IMAGES: OFF") != NULL &&
+              dump_text_says(dump, "Original disc images outside Nakagawa's folders stay where they are.") &&
+              strstr(dump, "\"CANCEL\"") != NULL &&
+              strstr(dump, "\"DELETE FILES\"") != NULL,
+          "step 2 warns about saves, defaults logs/discs toggle Off, and shows Cancel + Delete files");
+
+    /* Confirming Delete files with toggle OFF emits PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE. */
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE);
+    nk_ui_push_event(ui, &ev);
+    nk_ui_begin(ui, 0.0);
+    act = draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+              (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE,
+          "Delete files with toggle Off emits FACTORY_RESET_DELETE (keeps logs and imported discs)");
+
+    /* Toggle logs/discs ON -> Delete files emits PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL. */
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_LOGS_DISCS);
+    nk_ui_push_event(ui, &ev);
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    CHECK(g_flow_reset_delete_logs_and_discs, "toggling logs/discs checkbox turns it On");
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE);
+    nk_ui_push_event(ui, &ev);
+    nk_ui_begin(ui, 0.0);
+    act = draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    (void)nk_ui_end(ui);
+    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+              (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL,
+          "Delete files with toggle On emits FACTORY_RESET_DELETE_ALL");
+
+    nk_ui_destroy(ui);
+
+    /* Non-desktop host omits the rename-folder undo line; narrow 960x540 fits both steps. */
+    g_flow_reset_without_backup = false;
+    g_flow_reset_step2 = false;
+    g_flow_reset_delete_logs_and_discs = false;
+    g_flow_reset_host = NK_HOST_ANDROID;
+    CHECK(dump_flow_case(FLOW_SETTINGS_FACTORY_RESET, dump, sizeof(dump)) &&
+              !dump_text_says(dump, "rename each folder back"),
+          "non-desktop host omits desktop folder-rename undo line");
+    g_flow_reset_host = NK_HOST_WINDOWS;
+    CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_RESET, 960, 540, NULL, 0u) &&
+              flow_case_fits(FLOW_SETTINGS_FACTORY_RESET_DELETE, 960, 540, NULL, 0u),
+          "factory reset step 1 and step 2 both fit 960x540");
+
+    /* Empty user data state shows only Back. */
+    g_flow_reset_empty = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_FACTORY_RESET, dump, sizeof(dump)) &&
+              dump_text_says(dump, "Nothing to reset yet. Nakagawa has no user data on this device.") &&
+              strstr(dump, "RESET WITH BACKUP") == NULL,
+          "empty user data state hides reset actions");
+    g_flow_reset_empty = false;
+    g_flow_reset_without_backup = false;
+    g_flow_reset_step2 = false;
+    g_flow_reset_delete_logs_and_discs = false;
 }
 
 /* While the compile stage counts its parts, the build card's bar is filled to the
@@ -11410,6 +11564,9 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_REPORT, "settings-report", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_FONTS, "settings-psp-fonts", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_REMOVE, "settings-remove-tools", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_FACTORY_RESET, "settings-factory-reset", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_FACTORY_RESET_DELETE, "settings-factory-reset-delete",
+             PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL},
             {FLOW_SETTINGS_BUILD_CACHE, "settings-build-cache",
              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES},
             {FLOW_SETTINGS_UPDATES, "settings-updates", PLAYER_UI_ID_UPDATE_DOWNLOAD},
@@ -15286,6 +15443,7 @@ int main(int argc, char **argv) {
     test_build_cache_shows_three_size_slots_and_cover_verb_tracks_setting();
     test_psp_fonts_expanded_list_never_truncates_japanese_or_korean();
     test_diagnostic_report_hides_file_list_until_expanded();
+    test_factory_reset_two_choices_and_safe_delete_focus();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

@@ -736,6 +736,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,  /* the release page, in the browser */
     PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET, /* the factory reset check */
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
+    PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE,     /* permanently delete user data (keep logs & imported discs) */
+    PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL, /* permanently delete user data, logs, and imported discs */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
@@ -1083,9 +1085,15 @@ typedef struct {
     size_t font_line_count;
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
-    /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
+    /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside or delete */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
+    bool reset_without_backup;
+    bool *reset_without_backup_out;
+    bool reset_step2;
+    bool *reset_step2_out;
+    bool reset_delete_logs_and_discs;
+    bool *reset_delete_logs_and_discs_out;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
     unsigned font_own_count;
     bool fonts_all_own;
@@ -1600,6 +1608,11 @@ enum {
     PLAYER_UI_ID_SETTINGS_FONTS_GUIDE = 0x45CAu,      /* PSP fonts: Copy guide */
     PLAYER_UI_ID_SETTINGS_FONTS_FILES = 0x45CBu,      /* PSP fonts: Font files (N of 18) */
     PLAYER_UI_ID_REPORT_DETAILS = 0x45CCu,            /* Diagnostic report: What's inside (N) */
+    PLAYER_UI_ID_SETTINGS_RESET_CHOICE_BACKUP = 0x45CDu,    /* Factory reset step 1: Keep a backup */
+    PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE = 0x45CEu,    /* Factory reset step 1: Reset without a backup */
+    PLAYER_UI_ID_SETTINGS_RESET_DELETE_LOGS_DISCS = 0x45CFu,/* Factory reset step 2: Also delete logs & imports */
+    PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE = 0x45D0u,   /* Factory reset step 2: Delete files (danger) */
+    PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL = 0x45D1u,    /* Factory reset step 2: Cancel (primary/default) */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
