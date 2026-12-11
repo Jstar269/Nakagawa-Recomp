@@ -9230,9 +9230,16 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python) {
     if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT) return;
     app->prerequisite_cancel_sent = false;
+    app->prerequisites.work_phase = PACKAGE_PREREQ_PHASE_DOWNLOADING;
     app->prerequisites.phase = bootstrap_python
         ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
     app->active_view = VIEW_PREREQ_PROGRESS;
+}
+
+void player_app_prereq_set_work_phase(PlayerApp *app, PackagePrereqPhase phase) {
+    if (!app || (app->prerequisites.phase != PLAYER_PREREQ_BOOTSTRAP &&
+                 app->prerequisites.phase != PLAYER_PREREQ_DOWNLOAD)) return;
+    app->prerequisites.work_phase = phase;
 }
 
 void player_app_prereq_update_progress(PlayerApp *app, const char *item,

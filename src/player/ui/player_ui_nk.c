@@ -375,7 +375,10 @@ struct PlayerUiNk {
     char queue_follow_disc[MAX_DISC_ID_LEN];
     NkUiId queue_follow_base;
     bool queue_follow_back;
-    char build_queue_line[96];   /* the build card's "2 more games wait..." */
+    char build_queue_line[96];   /* the build card's "Up next: 2 more games" */
+    bool prereq_details_open;
+    bool disc_details_open;
+    bool build_details_open;
     /* After a removal the library focuses the tile that took its place. */
     bool library_focus_pending;
     size_t library_focus_index;
@@ -883,7 +886,12 @@ static const char *player_ui_resolution_word(int scale) {
    library is an error; anything else still to do is a warning (#1302). */
 static uint32_t player_ui_check_rgba(const NkUiTheme *theme, const PlayerPreflightCheck *check) {
     if (check->status == PREFLIGHT_OK) return theme->ready;
-    return player_preflight_check_blocks(check) ? theme->error : theme->warning;
+    if (player_preflight_check_blocks(check)) return theme->error;
+    if ((strcmp(check->code, "RUNTIME_PACKAGE") == 0 && check->status == PREFLIGHT_MISSING) ||
+        strcmp(check->code, "DATA_ROOT") == 0) {
+        return theme->muted;
+    }
+    return theme->warning;
 }
 
 static void player_ui_check_row(PlayerUiCheckRow *row, const NkUiTheme *theme,
@@ -1129,16 +1137,26 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
             printf("[PLAYER_UI_TEST] next_ui_disc_row status=%s tone=%s label=%s message=%s\n",
                    model.checks[i].status,
                    model.checks[i].rgba == theme->error ? "error"
-                       : model.checks[i].rgba == theme->ready ? "ready" : "warning",
+                       : model.checks[i].rgba == theme->ready ? "ready"
+                       : model.checks[i].rgba == theme->muted ? "neutral" : "warning",
                    model.checks[i].name, model.checks[i].message);
         }
         fflush(stdout);
     }
 #endif
+    model.details_open = player->disc_details_open;
     model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
-    return player_ui_screen_disc(player->ui, &model);
+    {
+        PlayerUiAction act = player_ui_screen_disc(player->ui, &model);
+        if (act.kind == PLAYER_UI_ACTION_DISC &&
+            (PlayerUiDiscOp)act.primary == PLAYER_UI_DISC_TOGGLE_DETAILS) {
+            player->disc_details_open = !player->disc_details_open;
+            act.kind = PLAYER_UI_ACTION_NONE;
+        }
+        return act;
+    }
 }
 
 /* PlayerUiUpdateStep follows PlayerUpdatePhase value for value. */
@@ -2248,6 +2266,10 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                      queue->entries[list[at]].disc_id);
             player->queue_follow_base = op == PLAYER_UI_QUEUE_EARLIER
                 ? PLAYER_UI_ID_QUEUE_UP_BASE : PLAYER_UI_ID_QUEUE_DOWN_BASE;
+        } else if (op == PLAYER_UI_QUEUE_SEE_BUILD) {
+            if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_QUEUE) {
+                (void)nk_ui_router_pop(player->router);
+            }
         } else if (op == PLAYER_UI_QUEUE_REMOVE && at < total) {
             /* The next game's Remove takes the focus, or the one before. */
             size_t next = at + 1u < total ? at + 1u : at > 0u ? at - 1u : total;
@@ -2289,6 +2311,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         int first = count > 4 ? count - 4 : 0;
         memset(&model, 0, sizeof(model));
         if (build->title_name[0] != '\0') {
+            model.game_name = build->title_name;
             snprintf(player->flow_title, sizeof(player->flow_title), NK_UI_STR(ADAPTER_FLOW_TITLE_WITH_STATUS),
                      build->title_name, build->disc_id);
         } else {
@@ -2296,7 +2319,9 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                      build->disc_id);
         }
         model.title_line = player->flow_title;
+        model.disc_id = build->disc_id[0] != '\0' ? build->disc_id : NULL;
         model.built = build->is_complete && !build->is_failed;
+        model.details_open = player->build_details_open;
         player->build_built = model.built ? 1 : 0;
         switch (build->current_stage) {
             case PACKAGE_BUILD_STAGE_EXTRACT: model.stage = 1; break;
@@ -2333,7 +2358,14 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
-        return player_ui_screen_build(player->ui, &model);
+        {
+            PlayerUiAction act = player_ui_screen_build(player->ui, &model);
+            if (act.kind == PLAYER_UI_ACTION_BUILD_TOGGLE_DETAILS) {
+                player->build_details_open = !player->build_details_open;
+                act.kind = PLAYER_UI_ACTION_NONE;
+            }
+            return act;
+        }
     }
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) {
         const PlayerPrerequisiteState *pre = &app->prerequisites;
@@ -2350,6 +2382,12 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
             player->prereq_items[i].bytes = (unsigned long long)item->size_bytes;
         }
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
+        model.phase = pre->work_phase == PACKAGE_PREREQ_PHASE_CHECKING
+            ? PLAYER_UI_PREREQ_PHASE_CHECKING
+            : pre->work_phase == PACKAGE_PREREQ_PHASE_INSTALLING
+                ? PLAYER_UI_PREREQ_PHASE_INSTALLING
+                : PLAYER_UI_PREREQ_PHASE_DOWNLOADING;
+        model.details_open = player->prereq_details_open;
         model.items = player->prereq_items;
         model.item_count = count;
         model.total_bytes = (unsigned long long)pre->total_bytes;
@@ -2360,7 +2398,14 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.total_received_bytes = (unsigned long long)pre->total_received_bytes;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
-        return player_ui_screen_prereq(player->ui, &model);
+        {
+            PlayerUiAction act = player_ui_screen_prereq(player->ui, &model);
+            if (act.kind == PLAYER_UI_ACTION_PREREQ_TOGGLE_DETAILS) {
+                player->prereq_details_open = !player->prereq_details_open;
+                act.kind = PLAYER_UI_ACTION_NONE;
+            }
+            return act;
+        }
     }
     if (app->active_view == VIEW_ERROR) {
         const ErrorState *error = &app->last_error;
@@ -2444,13 +2489,12 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_BUILDING_PACKAGE:
                 /* CANCEL BUILD is never the default focus, so a stray Enter or
-                   South cannot stop a build; a move reaches it. A finished
-                   build focuses BACK TO LIBRARY. */
-                if (app->build_session.is_complete && !app->build_session.is_failed) {
-                    focus = PLAYER_UI_ID_BUILD_ACTION;
-                }
+                   South cannot stop a build; a move reaches it. A running build
+                   focuses BUILD DETAILS; a finished build focuses BACK TO LIBRARY. */
+                focus = (app->build_session.is_complete && !app->build_session.is_failed)
+                    ? PLAYER_UI_ID_BUILD_ACTION : PLAYER_UI_ID_BUILD_DETAILS;
                 break;
-            case VIEW_PREREQ_CONSENT: focus = PLAYER_UI_ID_PREREQ_ACCEPT; break;
+            case VIEW_PREREQ_CONSENT: focus = PLAYER_UI_ID_PREREQ_CANCEL; break;
             case VIEW_PREREQ_PROGRESS: focus = PLAYER_UI_ID_PREREQ_CANCEL; break;
             /* The error card draws its own buttons (scr_error.c), never the
                disc card's: its recovery action has the focus. */
@@ -2600,6 +2644,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         player->library_focus_index = (size_t)app->selected_game_index;
     } else if (player->pre_flow_focus != 0u) {
         nk_ui_focus(player->ui, player->pre_flow_focus);
+    }
+    if (screen != player->flow_screen) {
+        player->prereq_details_open = false;
+        player->disc_details_open = false;
+        player->build_details_open = false;
     }
     player->flow_screen = screen;
 }

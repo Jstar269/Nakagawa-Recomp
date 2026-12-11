@@ -112,8 +112,10 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SETTINGS,
     PLAYER_UI_ACTION_CANCEL_BUILD,     /* stop the running build, back to the library */
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
+    PLAYER_UI_ACTION_BUILD_TOGGLE_DETAILS, /* show or hide the build's raw output log */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
+    PLAYER_UI_ACTION_PREREQ_TOGGLE_DETAILS, /* show or hide build-tool manifest / item details */
     PLAYER_UI_ACTION_ERROR_RECOVER,    /* the error card's recovery action */
     PLAYER_UI_ACTION_ERROR_RETRY,      /* Restart game / Try again (ErrorState.retry) */
     PLAYER_UI_ACTION_ERROR_COPY,       /* put the problem report on the clipboard */
@@ -202,7 +204,8 @@ typedef enum {
     PLAYER_UI_QUEUE_RESUME,     /* a paused queue goes on */
     PLAYER_UI_QUEUE_PAGE_BACK,  /* the queue's earlier page */
     PLAYER_UI_QUEUE_PAGE_NEXT,  /* the queue's next page */
-    PLAYER_UI_QUEUE_PAUSE       /* Pause: the build that runs finishes, then the queue waits */
+    PLAYER_UI_QUEUE_PAUSE,      /* Pause: the build that runs finishes, then the queue waits */
+    PLAYER_UI_QUEUE_SEE_BUILD   /* open the live build card for the active build */
 } PlayerUiQueueOp;
 
 /* What an Add to Steam dialog control asks for (PLAYER_UI_ACTION_STEAM). Back is
@@ -612,7 +615,8 @@ typedef enum {
     PLAYER_UI_DISC_BACK,            /* back to the library, nothing added */
     PLAYER_UI_DISC_CHOOSE_ANOTHER,  /* open the file picker */
     PLAYER_UI_DISC_CHECK_AGAIN,     /* check the same disc again, with no new import */
-    PLAYER_UI_DISC_OPEN_FOLDER      /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_OPEN_FOLDER,     /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_TOGGLE_DETAILS   /* expand or collapse the disc check rows */
 } PlayerUiDiscOp;
 
 #define PLAYER_UI_DISC_CHECKS 10u
@@ -637,6 +641,8 @@ typedef struct {
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
+    /* Check details expanded on a supported or untested disc card. */
+    bool details_open;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -1202,9 +1208,13 @@ typedef struct {
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
-    const char *title_line;        /* "Game name (DISC-ID)" */
+    const char *title_line;        /* fallback when game_name is NULL */
+    const char *game_name;         /* game name for "Building %s" */
+    const char *disc_id;           /* disc ID shown in the muted eyebrow tag */
     int stage;
     bool built;                    /* written; being checked before PLAY */
+    bool validated;                /* written and checked: "Build complete" */
+    bool details_open;             /* raw output log expanded */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
     /* "Build speed: Balanced. 6 parts at a time, ..." while building, or NULL */
@@ -1214,10 +1224,16 @@ typedef struct {
     const char *lines[4];          /* the last output lines, oldest first */
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
-    const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    const char *queue_line;        /* "Up next: 2 more games", or NULL */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
+
+typedef enum {
+    PLAYER_UI_PREREQ_PHASE_DOWNLOADING = 0,
+    PLAYER_UI_PREREQ_PHASE_CHECKING,
+    PLAYER_UI_PREREQ_PHASE_INSTALLING
+} PlayerUiPrereqPhase;
 
 typedef struct {
     const char *name;
@@ -1227,10 +1243,12 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    PlayerUiPrereqPhase phase;
+    bool details_open;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1335,8 +1353,10 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
+    PLAYER_UI_ID_BUILD_DETAILS = 0x4002u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
+    PLAYER_UI_ID_PREREQ_DETAILS = 0x4103u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
     PLAYER_UI_ID_ERROR_RETRY = 0x4202u,
     PLAYER_UI_ID_ERROR_COPY = 0x4203u,
@@ -1414,6 +1434,7 @@ enum {
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
+    PLAYER_UI_ID_DISC_DETAILS = 0x4804u,
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */
@@ -1465,6 +1486,7 @@ enum {
     PLAYER_UI_ID_QUEUE_PAUSE = 0x4A03u,               /* one button: Pause, or Resume */
     PLAYER_UI_ID_QUEUE_PAGE_BACK = 0x4A04u,
     PLAYER_UI_ID_QUEUE_PAGE_NEXT = 0x4A05u,
+    PLAYER_UI_ID_QUEUE_SEE_BUILD = 0x4A06u,
     PLAYER_UI_ID_QUEUE_UP_BASE = 0x4A10u,             /* + the row on this page */
     PLAYER_UI_ID_QUEUE_DOWN_BASE = 0x4A20u,           /* + the row on this page */
     PLAYER_UI_ID_QUEUE_REMOVE_BASE = 0x4A30u,         /* + the row on this page */

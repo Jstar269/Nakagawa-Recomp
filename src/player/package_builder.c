@@ -1697,6 +1697,7 @@ NkResult package_builder_start_prerequisite_fetch(
     session->item_total_bytes = 0;
     session->total_received_bytes = 0;
     session->total_bytes = 0;
+    session->prereq_phase = PACKAGE_PREREQ_PHASE_DOWNLOADING;
     session->prerequisite_install_complete = false;
     session->output_line_count = 0;
     session->output_line_head = 0;
@@ -1869,11 +1870,44 @@ bool package_builder_parse_progress_line(
         out_event->item_total_bytes = (uint64_t)expected;
         out_event->total_received_bytes = (uint64_t)total_received;
         out_event->total_bytes = (uint64_t)total;
+        out_event->has_prereq_bytes = true;
+        out_event->has_prereq_phase = true;
+        out_event->prereq_phase = PACKAGE_PREREQ_PHASE_DOWNLOADING;
         snprintf(out_event->stage, sizeof(out_event->stage), "preflight");
         snprintf(out_event->status, sizeof(out_event->status), "RUNNING");
         snprintf(out_event->message, sizeof(out_event->message),
                  "Downloading %s (%llu / %llu bytes)", item_id,
                  (unsigned long long)received, (unsigned long long)expected);
+        out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
+        out_event->status_enum = PACKAGE_PROGRESS_STATUS_RUNNING;
+        nk_json_free(root);
+        return true;
+    }
+    if (event_name && strcmp(event_name, "prereq-phase") == 0) {
+        NkJsonNode *n_phase = nk_json_obj_get(root, "phase");
+        NkJsonNode *n_item = nk_json_obj_get(root, "item_id");
+        const char *phase_name = nk_json_get_string(n_phase);
+        const char *item_id = nk_json_get_string(n_item);
+        if (!phase_name) {
+            nk_json_free(root);
+            return false;
+        }
+        if (strcmp(phase_name, "downloading") == 0) {
+            out_event->prereq_phase = PACKAGE_PREREQ_PHASE_DOWNLOADING;
+        } else if (strcmp(phase_name, "checking") == 0) {
+            out_event->prereq_phase = PACKAGE_PREREQ_PHASE_CHECKING;
+        } else if (strcmp(phase_name, "installing") == 0) {
+            out_event->prereq_phase = PACKAGE_PREREQ_PHASE_INSTALLING;
+        } else {
+            nk_json_free(root);
+            return false;
+        }
+        out_event->has_prereq_phase = true;
+        if (item_id && item_id[0]) {
+            safe_str_copy(out_event->item_id, sizeof(out_event->item_id), item_id);
+        }
+        snprintf(out_event->stage, sizeof(out_event->stage), "preflight");
+        snprintf(out_event->status, sizeof(out_event->status), "RUNNING");
         out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
         out_event->status_enum = PACKAGE_PROGRESS_STATUS_RUNNING;
         nk_json_free(root);
@@ -2093,12 +2127,17 @@ void package_builder_apply_event(
     if (event->message[0]) {
         safe_str_copy(session->current_message, sizeof(session->current_message), event->message);
     }
+    if (event->has_prereq_phase) {
+        session->prereq_phase = event->prereq_phase;
+    }
     if (event->item_id[0]) {
         safe_str_copy(session->current_item_id, sizeof(session->current_item_id), event->item_id);
-        session->item_received_bytes = event->item_received_bytes;
-        session->item_total_bytes = event->item_total_bytes;
-        session->total_received_bytes = event->total_received_bytes;
-        session->total_bytes = event->total_bytes;
+        if (event->has_prereq_bytes) {
+            session->item_received_bytes = event->item_received_bytes;
+            session->item_total_bytes = event->item_total_bytes;
+            session->total_received_bytes = event->total_received_bytes;
+            session->total_bytes = event->total_bytes;
+        }
     }
     if (event->error_code[0]) safe_str_copy(session->failure_code, sizeof(session->failure_code), event->error_code);
     if (event->speed[0]) safe_str_copy(session->speed_line, sizeof(session->speed_line), event->speed);

@@ -503,11 +503,14 @@ static PlayerUiInputGuide guide_fixture(void) {
     return guide;
 }
 
+static bool g_disc_details_open = false;
+
 static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
     PlayerUiDiscModel disc;
     const PlayerUiCheckRow *rows = k_disc_rows_ready;
     size_t count = sizeof(k_disc_rows_ready) / sizeof(k_disc_rows_ready[0]);
     memset(&disc, 0, sizeof(disc));
+    disc.details_open = g_disc_details_open;
     disc.title_name = "Synthetic Showcase Scene";
     disc.disc_id = "TEST00007";
     disc.iso_path = "C:/synthetic/Showcase/TEST00007.iso";
@@ -1659,8 +1662,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             {"Synthetic Showcase Scene with a Long Name That Has to Be Cut Short",
              "Building 40%", 0u, true, false, false},
             {"Synthetic Showcase Breakout", "Next", 1u, false, false, true},
-            {"Synthetic Experimental Fixture", "Waiting", 2u, false, true, true},
-            {"Synthetic Untested Fixture", "Waiting", 3u, false, true, true}
+            {"Synthetic Experimental Fixture", "Queued", 2u, false, true, true},
+            {"Synthetic Untested Fixture", "Queued", 3u, false, true, true}
         };
         PlayerUiQueueRow page[PLAYER_UI_QUEUE_ROW_CAP];
         PlayerUiQueueModel queue;
@@ -1793,6 +1796,8 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         PlayerUiBuildModel build;
         memset(&build, 0, sizeof(build));
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
+        build.game_name = "Synthetic Showcase Scene";
+        build.disc_id = "TEST00007";
         build.stage = which == FLOW_BUILT ? 4 : 2;
         build.built = which == FLOW_BUILT;
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
@@ -1945,6 +1950,7 @@ static bool dump_row_x_extent(const char *dump, NkUiId id, int *out_x0, int *out
 static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int height,
                                             NkUi **out_ui);
 static bool dump_flow_case(FlowCase which, char *dump, size_t cap);
+static PlayerUiAction activate_queue_button(NkUiId id, const PlayerUiQueueModel *model);
 
 /* The draw command of the text element `id` in `draw`, or NULL when it draws none. */
 static const NkUiDrawCmd *text_element_cmd(const NkUiDrawList *draw, NkUiId id) {
@@ -1972,9 +1978,9 @@ static void test_prereq_progress_title_is_the_heading(void) {
     const NkUiDrawList *draw = flow_case_layout(FLOW_PROGRESS, 1280, 800, &ui);
     const NkUiDrawCmd *title = text_element_cmd(draw, FLOW_ID_TITLE);
     const NkUiDrawCmd *eyebrow = text_element_cmd(draw, FLOW_ID_EYEBROW);
-    const NkUiDrawCmd *details = text_element_cmd(draw, FLOW_ID_DETAILS);
+    const NkUiDrawCmd *total = text_element_cmd(draw, FLOW_ID_TOTAL);
     const NkUiDrawCmd *note = text_element_cmd(draw, FLOW_ID_NOTICE);
-    CHECK(text_run_is(title, NK_UI_STR(PREREQ_INSTALLING_HEADING)),
+    CHECK(text_run_is(title, NK_UI_STR(PREREQ_DOWNLOADING_HEADING)),
           "the download card's title is the heading");
     CHECK(title == NULL || !text_run_is(title, NK_UI_STR(PREREQ_INSTALLING_NOTE)),
           "the reassurance sentence is not the title");
@@ -1983,9 +1989,9 @@ static void test_prereq_progress_title_is_the_heading(void) {
     CHECK(note == NULL || (title != NULL && ((const NkUiTextRun *)note->custom)->size_px <
                                               ((const NkUiTextRun *)title->custom)->size_px),
           "the reassurance line is smaller than the title");
-    CHECK(note == NULL || (details != NULL && note->bounds[1] > details->bounds[1]),
+    CHECK(note == NULL || (total != NULL && note->bounds[1] > total->bounds[1]),
           "the reassurance line sits below the byte counts");
-    CHECK(eyebrow == NULL || !text_run_is(eyebrow, NK_UI_STR(PREREQ_INSTALLING_HEADING)),
+    CHECK(eyebrow == NULL || !text_run_is(eyebrow, NK_UI_STR(PREREQ_DOWNLOADING_HEADING)),
           "the eyebrow does not repeat the title");
     nk_ui_destroy(ui);
 
@@ -2088,6 +2094,362 @@ static void test_love_moment_toast_is_heading_not_title(void) {
         CHECK(run->size_px == heading.size_px && run->size_px < title.size_px,
               "love moment toast uses heading role rather than title role");
     }
+    nk_ui_destroy(ui);
+}
+
+static void test_prereq_consent_hides_manifest_until_details_open(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiPrereqModel pre;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&pre, 0, sizeof(pre));
+    pre.items = k_prereqs;
+    pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
+    pre.total_bytes = 53481472ull;
+    pre.logical_width = 1280.0f;
+    pre.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create prereq consent UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_prereq(ui, &pre);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "BUILD TOOLS") != NULL, "consent card shows Build tools eyebrow");
+    CHECK(strstr(dump, "to download.") != NULL && strstr(dump, "components") == NULL &&
+              strstr(dump, "COMPONENTS") == NULL,
+          "consent card shows total size without 'components'");
+    CHECK(strstr(dump, "DOWNLOAD DETAILS (3)") != NULL,
+          "consent card offers Download details (3)");
+    CHECK(strstr(dump, "synthetic-compiler") == NULL,
+          "consent card hides raw manifest rows until Download details is opened");
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_PREREQ_CANCEL,
+          "consent card defaults focus to Cancel");
+    nk_ui_destroy(ui);
+
+    pre.details_open = true;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create expanded prereq consent UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_prereq(ui, &pre);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "HIDE DETAILS") != NULL && strstr(dump, "synthetic-compiler") != NULL,
+          "expanded consent card shows Hide details and the manifest rows");
+    nk_ui_destroy(ui);
+}
+
+static void test_prereq_progress_three_phases(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { PlayerUiPrereqPhase phase; const char *heading; } cases[] = {
+        {PLAYER_UI_PREREQ_PHASE_DOWNLOADING, NK_UI_EN_PREREQ_DOWNLOADING_HEADING},
+        {PLAYER_UI_PREREQ_PHASE_CHECKING, NK_UI_EN_PREREQ_CHECKING_HEADING},
+        {PLAYER_UI_PREREQ_PHASE_INSTALLING, NK_UI_EN_PREREQ_INSTALLING_FILES_HEADING}
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PlayerUiPrereqModel pre;
+        NkUi *ui = screen_ui_create(&config);
+        const NkUiDrawList *draw = NULL;
+        const NkUiDrawCmd *title;
+        CHECK(ui != NULL, "create prereq phase UI");
+        if (ui == NULL) return;
+        memset(&pre, 0, sizeof(pre));
+        pre.in_progress = true;
+        pre.phase = cases[i].phase;
+        pre.items = k_prereqs;
+        pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
+        pre.total_bytes = 53481472ull;
+        pre.total_received_bytes = 20971520ull;
+        pre.current_item = "synthetic-compiler";
+        pre.item_received_bytes = 20971520ull;
+        pre.item_total_bytes = 52428800ull;
+        pre.logical_width = 1280.0f;
+        pre.logical_height = 800.0f;
+        set_test_viewport(ui, 1280, 800);
+        for (int f = 0; f < 2; ++f) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_prereq(ui, &pre);
+            draw = end_frame(ui);
+        }
+        title = text_element_cmd(draw, FLOW_ID_TITLE);
+        CHECK(text_run_is(title, cases[i].heading),
+              "prereq progress title matches the active phase");
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "synthetic-compiler") == NULL,
+              "prereq progress hides current package name until Download details is opened");
+        CHECK(strstr(dump, "CANCEL DOWNLOAD") != NULL && strstr(dump, "DOWNLOAD DETAILS") != NULL,
+              "prereq progress offers Cancel download and Download details");
+        nk_ui_destroy(ui);
+    }
+    /* Expanded details shows the current item and byte count. */
+    {
+        PlayerUiPrereqModel pre;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create expanded prereq progress UI");
+        if (ui == NULL) return;
+        memset(&pre, 0, sizeof(pre));
+        pre.in_progress = true;
+        pre.phase = PLAYER_UI_PREREQ_PHASE_DOWNLOADING;
+        pre.details_open = true;
+        pre.total_bytes = 53481472ull;
+        pre.total_received_bytes = 20971520ull;
+        pre.current_item = "synthetic-compiler";
+        pre.item_received_bytes = 20971520ull;
+        pre.item_total_bytes = 52428800ull;
+        pre.logical_width = 1280.0f;
+        pre.logical_height = 800.0f;
+        set_test_viewport(ui, 1280, 800);
+        for (int f = 0; f < 2; ++f) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_prereq(ui, &pre);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "synthetic-compiler") != NULL && strstr(dump, "HIDE DETAILS") != NULL,
+              "expanded prereq progress reveals current item details");
+        nk_ui_destroy(ui);
+    }
+}
+
+static void test_disc_supported_collapses_check_table(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiDiscModel disc;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&disc, 0, sizeof(disc));
+    disc.kind = PLAYER_UI_DISC_SUPPORTED;
+    disc.title_name = "Synthetic Showcase Scene";
+    disc.disc_id = "TEST00007";
+    memcpy(disc.checks, k_disc_rows_ready, sizeof(k_disc_rows_ready));
+    disc.check_count = sizeof(k_disc_rows_ready) / sizeof(k_disc_rows_ready[0]);
+    disc.logical_width = 1280.0f;
+    disc.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create collapsed disc card UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_disc(ui, &disc);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHECK DETAILS") != NULL, "supported disc offers Check details");
+    CHECK(strstr(dump, "\"Game build\"") == NULL,
+          "supported disc collapses the check table until Check details is opened");
+    nk_ui_destroy(ui);
+
+    disc.details_open = true;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create expanded disc card UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_disc(ui, &disc);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "HIDE DETAILS") != NULL && strstr(dump, "\"Game build\"") != NULL,
+          "expanded supported disc shows Hide details and the check table");
+    nk_ui_destroy(ui);
+
+    /* Checking state shows Add game eyebrow and hides raw host ISO path. */
+    CHECK(dump_flow_case(FLOW_DISC_CHECKING, dump, sizeof(dump)), "dump disc checking card");
+    CHECK(strstr(dump, "ADD GAME") != NULL, "disc checking card uses Add game pill");
+    CHECK(strstr(dump, "TEST00007.iso") == NULL,
+          "disc checking card omits raw host ISO path");
+    CHECK(strstr(dump, "Nothing is uploaded.") != NULL,
+          "disc checking card keeps privacy note visible");
+}
+
+static void test_build_card_hides_log_and_formats_mmss(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiBuildModel build;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&build, 0, sizeof(build));
+    build.game_name = "Synthetic Showcase Scene";
+    build.disc_id = "TEST00007";
+    build.stage = 2;
+    build.fraction = 0.25f;
+    build.message = "Compiling part 4 of 12";
+    build.elapsed_ms = 83400u;
+    build.lines[0] = "[compile] 1204 of 3311 functions";
+    build.line_count = 1u;
+    build.logical_width = 1280.0f;
+    build.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create build card UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_build(ui, &build);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"Building Synthetic Showcase Scene\"") != NULL,
+          "build card leads with Building <game>");
+    CHECK(strstr(dump, "\"TEST00007\"") != NULL && strstr(dump, "BUILDING THE PACKAGE") == NULL,
+          "build card shows disc ID tag and retires 'Building the package'");
+    CHECK(strstr(dump, "\"1:23\"") != NULL && strstr(dump, "83.4 s") == NULL,
+          "build card formats elapsed time as m:ss");
+    CHECK(strstr(dump, "BUILD DETAILS") != NULL &&
+              strstr(dump, "[compile] 1204 of 3311 functions") == NULL,
+          "build card collapses raw output log behind Build details");
+    nk_ui_destroy(ui);
+
+    build.details_open = true;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create expanded build card UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_build(ui, &build);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "HIDE DETAILS") != NULL &&
+              strstr(dump, "[compile] 1204 of 3311 functions") != NULL,
+          "expanded build card reveals the output log");
+    nk_ui_destroy(ui);
+}
+
+static void test_build_written_does_not_claim_complete_while_checking(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiBuildModel build;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&build, 0, sizeof(build));
+    build.game_name = "Synthetic Showcase Scene";
+    build.disc_id = "TEST00007";
+    build.stage = 4;
+    build.built = true;
+    build.validated = false;
+    build.elapsed_ms = 83400u;
+    build.logical_width = 1280.0f;
+    build.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create checking-build UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_build(ui, &build);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "BUILD COMPLETE") == NULL &&
+              strstr(dump, "\"" NK_UI_EN_BUILD_CHECKING_TITLE "\"") != NULL,
+          "written unvalidated build says Checking your build rather than BUILD COMPLETE");
+    CHECK(strstr(dump, "Package written") == NULL,
+          "checking detail retires the word package");
+    nk_ui_destroy(ui);
+
+    build.validated = true;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create validated-build UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_build(ui, &build);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"Build complete\"") != NULL,
+          "validated build shows Build complete");
+    nk_ui_destroy(ui);
+}
+
+static void test_queue_active_row_has_see_build(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const PlayerUiQueueRow rows[2] = {
+        {"Synthetic Showcase Scene", "Building 40%", 4u, true, false, false},
+        {"Synthetic Showcase Breakout", "Next", 5u, false, false, true}
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiQueueModel queue;
+    PlayerUiAction act;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&queue, 0, sizeof(queue));
+    queue.rows = rows;
+    queue.row_count = 2u;
+    queue.total = 2u;
+    queue.building = true;
+    queue.logical_width = 1280.0f;
+    queue.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create queue UI for See build");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_queue(ui, &queue);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"SEE BUILD\"") != NULL,
+          "active build row offers See build");
+    CHECK(strstr(dump, "\"PAUSE AFTER THIS BUILD\"") != NULL,
+          "running queue with an active build offers Pause after this build");
+    nk_ui_destroy(ui);
+
+    act = activate_queue_button(PLAYER_UI_ID_QUEUE_SEE_BUILD, &queue);
+    CHECK(act.kind == PLAYER_UI_ACTION_QUEUE &&
+              (PlayerUiQueueOp)act.primary == PLAYER_UI_QUEUE_SEE_BUILD,
+          "See build returns PLAYER_UI_QUEUE_SEE_BUILD");
+
+    /* Empty queue headline has no period. */
+    memset(&queue, 0, sizeof(queue));
+    queue.logical_width = 1280.0f;
+    queue.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create empty queue UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_queue(ui, &queue);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"No games queued\"") != NULL,
+          "empty queue headline reads No games queued");
     nk_ui_destroy(ui);
 }
 
@@ -3921,6 +4283,7 @@ static void test_disc_cards(void) {
         CHECK(disc_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
     }
+    g_disc_details_open = true;
     for (size_t i = 0u; i < sizeof(offered) / sizeof(offered[0]); ++i) {
         const PlayerUiCheckRow *rows = offered[i] == FLOW_DISC_FONTS ? k_disc_rows_fonts
                                                                      : k_disc_rows_ready;
@@ -3944,6 +4307,7 @@ static void test_disc_cards(void) {
               strstr(dump, "\"SOME MISSING\"") != NULL &&
               strstr(dump, "import your own fonts") != NULL && strstr(dump, "jpn0") == NULL,
           "missing PSP fonts are a plain warning, with no font file names");
+    g_disc_details_open = false;
     CHECK(dump_flow_case(FLOW_DISC_UNTESTED, dump, sizeof(dump)) &&
               strstr(dump, "No test results yet") != NULL,
           "an untested disc says so in plain words");
@@ -3974,9 +4338,11 @@ static void test_disc_cards(void) {
             CHECK(flow_case_fits(fit[i], 960, 540, dump, sizeof(dump)),
                   "the game-found card fits the 960 x 540 minimum window");
         }
+        g_disc_details_open = true;
         CHECK(flow_case_fits(FLOW_DISC_FONTS, 960, 540, dump, sizeof(dump)) &&
                   strstr(dump, "\"ADD TO LIBRARY\"") != NULL && strstr(dump, "\"Sound\"") != NULL,
               "every row and Add to library are on screen at 960 x 540");
+        g_disc_details_open = false;
         CHECK(flow_case_fits(FLOW_DISC_BLOCKED, 960, 540, dump, sizeof(dump)) &&
                   strstr(dump, "open the disc again.\"") != NULL,
               "a blocked disc's reason, with its folder, is whole at 960 x 540");
@@ -10317,7 +10683,7 @@ static int capture_screens(const char *directory) {
         static const struct { FlowCase which; const char *name; NkUiId focus; } flows[] = {
             {FLOW_BUILD, "flow-build-running", PLAYER_UI_ID_BUILD_ACTION},
             {FLOW_BUILT, "flow-build-written", PLAYER_UI_ID_BUILD_ACTION},
-            {FLOW_CONSENT, "flow-prereq-consent", PLAYER_UI_ID_PREREQ_ACCEPT},
+            {FLOW_CONSENT, "flow-prereq-consent", PLAYER_UI_ID_PREREQ_CANCEL},
             {FLOW_PROGRESS, "flow-prereq-progress", PLAYER_UI_ID_PREREQ_CANCEL},
             {FLOW_ERROR, "flow-error", PLAYER_UI_ID_ERROR_RECOVER},
             {FLOW_PAGE_QUEUE, "flow-build-queue", PLAYER_UI_ID_QUEUE_PAUSE},
@@ -10574,6 +10940,8 @@ static void test_default_focus_lands_on_the_main_action(void) {
         NkUiEvent move;
         memset(&build, 0, sizeof(build));
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
+        build.game_name = "Synthetic Showcase Scene";
+        build.disc_id = "TEST00007";
         build.stage = 2;
         build.fraction = -1.0f;
         build.message = "Compiling the translated game for this PC.";
@@ -10585,17 +10953,18 @@ static void test_default_focus_lands_on_the_main_action(void) {
             (void)player_ui_screen_build(ui, &build);
             (void)end_frame(ui);
         }
-        CHECK(nk_ui_focused(ui) != PLAYER_UI_ID_BUILD_ACTION,
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_DETAILS &&
+                  nk_ui_focused(ui) != PLAYER_UI_ID_BUILD_ACTION,
               "CANCEL BUILD is never the default focus");
         memset(&move, 0, sizeof(move));
         move.type = NK_UI_EV_NAV;
-        move.dir = NK_UI_DIR_DOWN;
+        move.dir = NK_UI_DIR_LEFT;
         nk_ui_push_event(ui, &move);
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_build(ui, &build);
         (void)end_frame(ui);
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_ACTION,
-              "a move from no focus reaches CANCEL BUILD");
+              "a move from Build details reaches CANCEL BUILD");
         build.built = true;
         nk_ui_focus(ui, 0u);
         for (int frame = 0; frame < 2; ++frame) {
@@ -12475,7 +12844,7 @@ static void test_build_queue_screens(void) {
     static const PlayerUiQueueRow rows[3] = {
         {"Synthetic Showcase Scene", "Building 40%", 4u, true, false, false},
         {"Synthetic Showcase Breakout", "Next", 5u, false, false, true},
-        {"Synthetic Experimental Fixture", "Waiting", 6u, false, true, false}
+        {"Synthetic Experimental Fixture", "Queued", 6u, false, true, false}
     };
     NkUiConfig config;
     NkUi *ui;
@@ -12515,14 +12884,14 @@ static void test_build_queue_screens(void) {
     (void)snprintf(expect, sizeof(expect), "%08X \"BUILDING 40%%\"",
                    (unsigned)theme->accent_dark);
     CHECK(strstr(dump, expect) != NULL, "the one building shows its progress in brand blue");
-    CHECK(strstr(dump, "\"NEXT\"") != NULL && strstr(dump, "\"WAITING\"") != NULL,
+    CHECK(strstr(dump, "\"NEXT\"") != NULL && strstr(dump, "\"QUEUED\"") != NULL,
           "each game that waits says whether it is next");
     CHECK(strstr(dump, "Builds one game at a time in this order.") != NULL,
           "the queue says it builds one game at a time");
-    CHECK(strstr(dump, "\"PAGE\"") == NULL && strstr(dump, "\"RESUME\"") == NULL &&
+    CHECK(strstr(dump, "\"PAGE\"") == NULL && strstr(dump, "\"RESUME QUEUE\"") == NULL &&
               strstr(dump, "\"LATER GAMES\"") == NULL,
           "one page and a running queue need no pager and no Resume");
-    CHECK(strstr(dump, "\"PAUSE\"") != NULL, "a running queue offers Pause");
+    CHECK(strstr(dump, "\"PAUSE QUEUE\"") != NULL, "a running queue offers Pause queue");
     CHECK(dump_text_says(dump, "One build at a time, so this PC stays usable.") == false &&
               strstr(dump, "stays usable") == NULL,
           "a running queue has no footer repeating what the card above it says");
@@ -12550,8 +12919,8 @@ static void test_build_queue_screens(void) {
           "a paused queue says the current build finishes first");
     CHECK(strstr(dump, "Pauses after this build. Choose Resume to start the next game.") == NULL,
           "a paused queue has no footer repeating the card lead");
-    CHECK(strstr(dump, "\"RESUME\"") != NULL && strstr(dump, "\"PAUSE\"") == NULL,
-          "a paused queue's one button is Resume");
+    CHECK(strstr(dump, "\"RESUME QUEUE\"") != NULL && strstr(dump, "\"PAUSE QUEUE\"") == NULL,
+          "a paused queue's one button is Resume queue");
     nk_ui_destroy(ui);
     CHECK(queue_op_is(activate_queue_button(PLAYER_UI_ID_QUEUE_PAUSE, &queue),
                       PLAYER_UI_QUEUE_RESUME, 0u), "Resume goes on with a paused queue");
@@ -12600,7 +12969,7 @@ static void test_build_queue_screens(void) {
     (void)snprintf(expect, sizeof(expect), "%08X \"Couldn't start a build.",
                    (unsigned)theme->warning);
     CHECK(strstr(dump, expect) != NULL, "a paused queue says why, in the warning colour");
-    CHECK(strstr(dump, "\"RESUME\"") != NULL, "a paused queue offers Resume");
+    CHECK(strstr(dump, "\"RESUME QUEUE\"") != NULL, "a paused queue offers Resume queue");
     nk_ui_destroy(ui);
     {
         NkUiRouter *router = nk_ui_router_create();
@@ -12716,6 +13085,8 @@ static void test_build_queue_screens(void) {
         PlayerUiBuildModel build;
         memset(&build, 0, sizeof(build));
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
+        build.game_name = "Synthetic Showcase Scene";
+        build.disc_id = "TEST00007";
         build.stage = 2;
         build.fraction = 0.25f;
         build.message = "Compiling part 4 of 12";
@@ -14187,6 +14558,12 @@ int main(int argc, char **argv) {
     test_build_queue_has_no_repeating_footer();
     test_disc_checking_does_not_repeat_title_in_pill();
     test_love_moment_toast_is_heading_not_title();
+    test_prereq_consent_hides_manifest_until_details_open();
+    test_prereq_progress_three_phases();
+    test_disc_supported_collapses_check_table();
+    test_build_card_hides_log_and_formats_mmss();
+    test_build_written_does_not_claim_complete_while_checking();
+    test_queue_active_row_has_see_build();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

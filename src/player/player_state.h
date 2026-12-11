@@ -653,6 +653,7 @@ typedef struct {
     uint64_t item_received_bytes;
     uint64_t item_total_bytes;
     char current_item[96];
+    PackagePrereqPhase work_phase;
     char error_code[48];
     char error_message[512];
     bool cancel_requested;
@@ -3177,6 +3178,7 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
                                        uint64_t item_total,
                                        uint64_t total_received,
                                        uint64_t total_bytes);
+void player_app_prereq_set_work_phase(PlayerApp *app, PackagePrereqPhase phase);
 void player_app_prereq_complete(PlayerApp *app);
 void player_app_prereq_fail(PlayerApp *app, const char *code,
                             const char *message);

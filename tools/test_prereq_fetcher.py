@@ -479,6 +479,30 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "install-failed")
         self.assertEqual(events[-1]["code"], "PREREQUISITE_INSTALL_FAILED")
 
+    def test_main_emits_downloading_checking_and_installing_phases(self) -> None:
+        item = self.item()
+        item["archive_format"] = "none"
+        item["install_subdir"] = "msys64"
+        manifest = self.root / "manifest-phases.json"
+        manifest.write_text(json.dumps({"artifacts": [item]}), encoding="utf-8")
+        progress = self.root / "progress-phases.jsonl"
+        data_root = self.root / "data-phases"
+
+        def install_allow_http(*args, **kwargs):
+            kwargs["allow_http"] = True
+            return install_items(*args, **kwargs)
+
+        with patch("nk_core.prereq_fetcher.install_items", side_effect=install_allow_http):
+            status = fetcher_main([
+                "--manifest", str(manifest), "--data-root", str(data_root),
+                "--progress-file", str(progress),
+            ])
+
+        self.assertEqual(status, 0)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+        phases = [e["phase"] for e in events if e.get("event") == "prereq-phase"]
+        self.assertEqual(phases, ["downloading", "checking", "installing"])
+
     def test_valid_cached_archive_reports_completed_progress_without_network(self) -> None:
         item = self.item()
         destination = download_verified_item(item, self.root / "payload.zip", allow_http=True)

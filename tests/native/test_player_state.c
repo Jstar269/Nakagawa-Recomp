@@ -30047,6 +30047,33 @@ int main(int argc, char **argv) {
         assert(strcmp(capp->prerequisites.current_item, "cpython-embed-amd64") == 0);
         assert(capp->prerequisites.item_received_bytes == 64);
         assert(capp->prerequisites.total_received_bytes == 64);
+        {
+            /* Three-phase prerequisite progress events preserve byte counts across phases. */
+            PackageBuildSession ps;
+            PackageProgressEvent ev;
+            const char *dl = "{\"event\":\"download-progress\",\"item_id\":\"tool\",\"received_bytes\":64,\"expected_bytes\":128,\"total_received_bytes\":64,\"total_bytes\":256}";
+            const char *ck = "{\"event\":\"prereq-phase\",\"phase\":\"checking\",\"item_id\":\"tool\"}";
+            const char *inst = "{\"event\":\"prereq-phase\",\"phase\":\"installing\",\"item_id\":\"tool\"}";
+            memset(&ps, 0, sizeof(ps));
+            assert(package_builder_parse_progress_line(dl, strlen(dl), &ev));
+            package_builder_apply_event(&ps, &ev);
+            assert(ps.prereq_phase == PACKAGE_PREREQ_PHASE_DOWNLOADING);
+            assert(ps.total_received_bytes == 64);
+            player_app_prereq_set_work_phase(capp, ps.prereq_phase);
+            assert(capp->prerequisites.work_phase == PACKAGE_PREREQ_PHASE_DOWNLOADING);
+            assert(package_builder_parse_progress_line(ck, strlen(ck), &ev));
+            package_builder_apply_event(&ps, &ev);
+            assert(ps.prereq_phase == PACKAGE_PREREQ_PHASE_CHECKING);
+            assert(ps.total_received_bytes == 64);
+            player_app_prereq_set_work_phase(capp, ps.prereq_phase);
+            assert(capp->prerequisites.work_phase == PACKAGE_PREREQ_PHASE_CHECKING);
+            assert(package_builder_parse_progress_line(inst, strlen(inst), &ev));
+            package_builder_apply_event(&ps, &ev);
+            assert(ps.prereq_phase == PACKAGE_PREREQ_PHASE_INSTALLING);
+            assert(ps.total_received_bytes == 64);
+            player_app_prereq_set_work_phase(capp, ps.prereq_phase);
+            assert(capp->prerequisites.work_phase == PACKAGE_PREREQ_PHASE_INSTALLING);
+        }
         player_app_prereq_cancel(capp);
         assert(capp->prerequisites.cancel_requested);
         assert(capp->active_view == VIEW_PREREQ_PROGRESS);

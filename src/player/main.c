@@ -2935,6 +2935,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             (void)player_app_build_queue_resume(app);
         } else if (op == PLAYER_UI_QUEUE_PAUSE) {
             (void)player_app_build_queue_pause(app);
+        } else if (op == PLAYER_UI_QUEUE_SEE_BUILD) {
+            if (app->build_session.is_building) {
+                player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+            }
         } else if (action->title_index < (size_t)app->game_count) {
             int index = (int)action->title_index;
             const char *disc_id = app->games[index].disc_id;
@@ -5627,6 +5631,7 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
             player_prerequisite_display_name(app, app->build_session.current_item_id),
             app->build_session.item_received_bytes, app->build_session.item_total_bytes,
             app->build_session.total_received_bytes, app->build_session.total_bytes);
+        player_app_prereq_set_work_phase(app, app->build_session.prereq_phase);
         if (!app->build_session.is_building) {
             app->prerequisite_fetcher_started = false;
             if (app->prerequisites.cancel_requested || app->build_session.is_cancelled ||
