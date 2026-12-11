@@ -666,7 +666,7 @@ Steps:
    .\prereqs\python\python.exe -c "import runpy, sys; sys.path.insert(0, 'source'); sys.argv = ['prereq_fetcher', '--manifest', 'source/assets/prereq_manifest.json', '--verify-bundle', 'prereqs']; runpy.run_module('tools.nk_core.prereq_fetcher', run_name='__main__')"
    ```
 
-6. Start `%USERPROFILE%\Nakagawa\bin\nakagawa_player.exe` from Explorer. Releases are not Authenticode-signed, so a SmartScreen or antivirus prompt is possible: record its exact text for [#1284](https://github.com/Jstar269/nakagawa-recomp/issues/1284), allow it, and continue. It is not a download prompt.
+6. Start `%USERPROFILE%\Nakagawa\bin\nakagawa_player.exe` from Explorer. Releases are not Authenticode-signed, so a SmartScreen warning is possible: record its exact text for [#1284](https://github.com/Jstar269/nakagawa-recomp/issues/1284), check the download as the release notes describe, and continue only when those checks pass. An antivirus detection or quarantine is a separate result, not something to allow: stop, record the exact detection and treat it as a failure to investigate. Neither is a download prompt.
 7. Click **START SETUP WIZARD** and add your game image. The player decrypts an encrypted executable itself, on this PC ([Encrypted executables](SETUP.md#encrypted-executables)). If the game card names a file it could not decrypt, record the card's text.
 8. Select **BUILD PACKAGE**. Pass: no consent card and no download prompt appear, and the build completes. A `PREREQUISITE_BUNDLE_INVALID` card names the damaged file: record the name, it is a failure. Any build-tool consent card is a failure.
 9. Select **Play**. Pass: the title reaches its first interactive screen and accepts input.

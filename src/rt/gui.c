@@ -1023,6 +1023,12 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
  * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
  * Civati's, with the calls renamed). */
 static void sr_gui_feed_keyboard(void) {
+    /* A system screen keyboard (Android's) leaves the in-window keyboard's OK row and controls
+     * line in view (#4003); a dialog asks for nothing. Read as the claim starts. */
+    if (sr_osk_overlay_active())
+        sdl3vk_set_text_area_rows(OSK_PAINT_OK_ROW_TOP, PSP_H);
+    else
+        sdl3vk_set_text_area_rows(0, 0);
     sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
@@ -1033,7 +1039,8 @@ static void sr_gui_feed_keyboard(void) {
             case SDL3VK_KEY_DOWN:   sr_dialog_ui_key(MSGDIALOG_KEY_DOWN); break;
             case SDL3VK_KEY_LEFT:   sr_dialog_ui_key(MSGDIALOG_KEY_LEFT); break;
             case SDL3VK_KEY_RIGHT:  sr_dialog_ui_key(MSGDIALOG_KEY_RIGHT); break;
-            case SDL3VK_KEY_ENTER:  sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
+            case SDL3VK_KEY_ENTER:
+            case SDL3VK_KEY_DONE:   sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
             case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
             case SDL3VK_KEY_TEXT:
                 if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
@@ -1053,6 +1060,9 @@ static void sr_gui_feed_keyboard(void) {
         case SDL3VK_KEY_ENTER:     sr_osk_overlay_key(OSK_KEY_SELECT); break;
         case SDL3VK_KEY_ESCAPE:    sr_osk_overlay_key(OSK_KEY_CANCEL); break;
         case SDL3VK_KEY_TAB:       sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
+        /* The system screen keyboard's Enter finishes the field (#4003): the guest's OSK gets
+         * the text as if OK were chosen. */
+        case SDL3VK_KEY_DONE:      sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
         case SDL3VK_KEY_BACKSPACE: sr_osk_overlay_key(OSK_KEY_BACKSPACE); break;
         case SDL3VK_KEY_TEXT:      sr_osk_overlay_type(ev[i].codepoint); break;
         default: break;
@@ -4094,8 +4104,33 @@ const NkInputProfile *sdl3vk_get_input_profile(void) { return s_stub_profile; }
  * what the test sets. */
 static uint64_t s_stub_now_ns;
 uint64_t sched_host_now_ns(void) { return s_stub_now_ns; }
-void sdl3vk_set_text_claim(int on) { if (on) selftest_unexpected("sdl3vk_set_text_claim(1)"); }
-int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) { (void)out; (void)max; return 0; }
+/* The keyboard hand-off (sr_gui_feed_keyboard): only the test that opens a keyboard or a dialog
+ * expects the claim, queues keys and reads what the keyboard and the dialog were given. */
+static int      s_stub_osk_active;
+static int      s_stub_text_claim_expected;
+static int      s_stub_text_claim;
+static int      s_stub_text_rows[2];
+static Sdl3VkKeyEvent s_stub_keys[8];
+static int      s_stub_key_count;
+static int      s_stub_keys_expected;
+static int      s_stub_osk_keys[8];
+static int      s_stub_osk_key_count;
+static int      s_stub_dialog_keys[8];
+static int      s_stub_dialog_key_count;
+void sdl3vk_set_text_claim(int on) {
+    if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
+    s_stub_text_claim = on;
+}
+void sdl3vk_set_text_area_rows(int y0, int y1) {
+    s_stub_text_rows[0] = y0;
+    s_stub_text_rows[1] = y1;
+}
+int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
+    int n = s_stub_key_count < max ? s_stub_key_count : max;
+    for (int i = 0; i < n; i++) out[i] = s_stub_keys[i];
+    s_stub_key_count = 0;
+    return n;
+}
 /* The presenter's latched pause request, taken once; a request passed on to the scheduler is
  * expected only by the test that sets one. */
 static int s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
@@ -4107,8 +4142,14 @@ int sdl3vk_take_pause_request(void) {
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
-void sr_dialog_ui_key(MsgDialogKey key) { (void)key; selftest_unexpected("sr_dialog_ui_key"); }
-void sr_osk_overlay_key(OskKey key) { (void)key; selftest_unexpected("sr_osk_overlay_key"); }
+void sr_dialog_ui_key(MsgDialogKey key) {
+    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
+    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
+}
+void sr_osk_overlay_key(OskKey key) {
+    if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
+    s_stub_osk_keys[s_stub_osk_key_count++] = (int)key;
+}
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
     if (!s_stub_sched_pause_expected) selftest_unexpected("sched_pause_request");
@@ -5555,7 +5596,11 @@ static int s_stub_msg_active;
 static int s_stub_list_active;
 static unsigned s_stub_dialog_draw_fails;
 static unsigned s_stub_dialog_draw_oks;
+#ifdef SR_SDL3VK
+int sr_osk_overlay_active(void) { return s_stub_osk_active; }
+#else
 int sr_osk_overlay_active(void) { return 0; }
+#endif
 int sr_dialog_ui_active(void) { return s_stub_msg_active || s_stub_list_active; }
 void sr_dialog_ui_abandon(const char *why) {
     (void)why;
@@ -5620,6 +5665,46 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
     *dialog_drawn = s_stub_ace_ui_record_result;
     return s_stub_ace_ui_record_result;
+}
+
+/* ---- the system screen keyboard's Enter (#4003): sr_gui_feed_keyboard as the presenter calls
+ * it. With the in-window keyboard open, a physical Enter types the highlighted key (SELECT), and
+ * the screen keyboard's Enter (DONE) and Tab answer with the text (CONFIRM), the same confirm
+ * Start gives, so the guest's OSK gets its text; the keyboard's OK row and controls line are the
+ * rows kept above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
+static void selftest_screen_keyboard_enter_finishes(void) {
+    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB };
+    s_stub_osk_active = 1;
+    s_stub_text_claim_expected = 1;
+    s_stub_keys_expected = 1;
+    s_stub_key_count = 0;
+    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u };
+    s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 1);
+    assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
+    assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
+    assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
+    assert(s_stub_osk_keys[0] == OSK_KEY_SELECT);
+    assert(s_stub_osk_keys[1] == OSK_KEY_CONFIRM);
+    assert(s_stub_osk_keys[2] == OSK_KEY_CONFIRM);
+
+    s_stub_osk_active = 0;
+    s_stub_msg_active = 1;
+    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DONE, 0u };
+    s_stub_key_count = 1;
+    s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 1);
+    assert(s_stub_text_rows[0] == 0 && s_stub_text_rows[1] == 0);
+    assert(s_stub_osk_key_count == 0 && s_stub_dialog_key_count == 1);
+    assert(s_stub_dialog_keys[0] == MSGDIALOG_KEY_SELECT);
+
+    s_stub_msg_active = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 0);
+    s_stub_keys_expected = 0;
+    s_stub_text_claim_expected = 0;
 }
 #endif
 
@@ -6028,6 +6113,7 @@ int main(int argc, char **argv) {
     selftest_render_path_features();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
+    selftest_screen_keyboard_enter_finishes();
 #endif
     return 0;
 }

@@ -1857,9 +1857,20 @@ static void key_queue_push(int key, uint32_t codepoint) {
     s_key_count++;
 }
 
+/* Whether the system's screen keyboard is up (#4003): SDL's SHOWN and HIDDEN events, which
+ * Android sends as its soft keyboard comes and goes. A desktop has none. */
+static int            s_screen_keyboard_shown;
+
+static int screen_keyboard_shown(void) {
+    return s_screen_keyboard_shown || (s_win && SDL_ScreenKeyboardShown(s_win));
+}
+
 /* The editing keys the keyboard uses. Auto-repeat is kept for the movement and backspace
- * keys, as on a real keyboard; typing is not repeated. */
-static int text_entry_key(SDL_Keycode k, int *repeats) {
+ * keys, as on a real keyboard; typing is not repeated. Enter on a physical keyboard types the
+ * highlighted key, as Cross does; the system screen keyboard's Enter (Android's soft keyboard
+ * sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished", so it is DONE (#4003):
+ * a touch-only player has no other way to answer, and the grid's own OK row is under it. */
+static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
     *repeats = 0;
     switch (k) {
     case SDLK_UP:        *repeats = 1; return SDL3VK_KEY_UP;
@@ -1868,7 +1879,7 @@ static int text_entry_key(SDL_Keycode k, int *repeats) {
     case SDLK_RIGHT:     *repeats = 1; return SDL3VK_KEY_RIGHT;
     case SDLK_BACKSPACE: *repeats = 1; return SDL3VK_KEY_BACKSPACE;
     case SDLK_RETURN:
-    case SDLK_KP_ENTER:  return SDL3VK_KEY_ENTER;
+    case SDLK_KP_ENTER:  return screen_keyboard ? SDL3VK_KEY_DONE : SDL3VK_KEY_ENTER;
     case SDLK_ESCAPE:    return SDL3VK_KEY_ESCAPE;
     case SDLK_TAB:       return SDL3VK_KEY_TAB;
     default:             return SDL3VK_KEY_NONE;
@@ -2195,6 +2206,8 @@ static void poll_input_on_this_stack(void *arg) {
             s_surface_proven = 1;
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+        case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
+        case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
 #if defined(__ANDROID__)
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             if (s_win && ev.window.windowID == SDL_GetWindowID(s_win)) s_swapchain_resize_pending = 1;
@@ -2276,7 +2289,7 @@ static void poll_input_on_this_stack(void *arg) {
             }
             if (s_text_claim) {
                 int repeats;
-                int key = text_entry_key(ev.key.key, &repeats);
+                int key = text_entry_key(ev.key.key, screen_keyboard_shown(), &repeats);
                 if (key != SDL3VK_KEY_NONE && (!ev.key.repeat || repeats))
                     key_queue_push(key, 0);
             }
@@ -2569,9 +2582,61 @@ int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
 /* Android shows and hides its system keyboard through Java, so the switch goes through the
  * thread stack as event pumping does (poll_input). The keyboard and the system dialogs claim the
  * text input from the guest's VBLANK, on a guest coroutine. */
+static int s_text_area_y0, s_text_area_y1;   /* frame rows kept above a screen keyboard */
+
+int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
+                          int *x, int *y, int *w, int *h) {
+    if (!plan || plan->w <= 0 || plan->h <= 0 || !(pixels_per_point > 0.0f)) return 0;
+    if (y0 < 0) y0 = 0;
+    if (y1 > PSP_H) y1 = PSP_H;
+    if (y1 <= y0) return 0;
+    /* Frame rows to swapchain pixels by the picture's own scale, then to window points. */
+    const float top = (float)plan->y + (float)y0 * (float)plan->h / (float)PSP_H;
+    const float bottom = (float)plan->y + (float)y1 * (float)plan->h / (float)PSP_H;
+    const int rx = (int)floorf((float)plan->x / pixels_per_point);
+    const int ry = (int)floorf(top / pixels_per_point);
+    const int rr = (int)ceilf((float)(plan->x + plan->w) / pixels_per_point);
+    const int rb = (int)ceilf(bottom / pixels_per_point);
+    if (x) *x = rx;
+    if (y) *y = ry;
+    if (w) *w = rr - rx;
+    if (h) *h = rb - ry;
+    return 1;
+}
+
+void sdl3vk_set_text_area_rows(int y0, int y1) {
+    s_text_area_y0 = y0;
+    s_text_area_y1 = y1;
+}
+
+/* SDL hands the text input area to Android when the screen keyboard is shown, which pans the
+ * window so the area stays above it; set it first. No area set leaves SDL's default. */
+static void set_text_input_area(void) {
+    SDL_Rect area;
+    int pw = 0, ph = 0, ww = 0, wh = 0;
+    if (s_text_area_y1 <= s_text_area_y0) {
+        (void)SDL_SetTextInputArea(s_win, NULL, 0);
+        return;
+    }
+    if (!SDL_GetWindowSizeInPixels(s_win, &pw, &ph) || !SDL_GetWindowSize(s_win, &ww, &wh) ||
+        pw <= 0 || ph <= 0 || ww <= 0)
+        return;
+    const int dw = s_swap_ext.width ? (int)s_swap_ext.width : pw;
+    const int dh = s_swap_ext.height ? (int)s_swap_ext.height : ph;
+    const Sdl3VkPresentPlan plan = sdl3vk_present_plan(s_scaling, PSP_W, PSP_H, dw, dh,
+                                                       (int)s_max_image_dim);
+    if (sdl3vk_text_area_rect(&plan, (float)pw / (float)ww, s_text_area_y0, s_text_area_y1,
+                              &area.x, &area.y, &area.w, &area.h))
+        (void)SDL_SetTextInputArea(s_win, &area, 0);
+}
+
 static void set_text_input_on_this_stack(void *arg) {
-    if (*(const int *)arg) SDL_StartTextInput(s_win);
-    else SDL_StopTextInput(s_win);
+    if (*(const int *)arg) {
+        set_text_input_area();
+        SDL_StartTextInput(s_win);
+    } else {
+        SDL_StopTextInput(s_win);
+    }
 }
 
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued

@@ -524,8 +524,8 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
              "tools.test_third_party_notices"),
     "src/core/": ("tools.test_dispatch_fatal_policy",),
     "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy"),
-    "src/rt/*.c": ("tools.test_perf_attribution",),
-    "src/rt/*.h": ("tools.test_perf_attribution",),
+    "src/rt/*.c": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
+    "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
@@ -558,6 +558,9 @@ TREE_READER_HOSTED_ONLY: dict[str, str] = {
         "runs itself (c_gate); 42 s hosted"),
     "tools.test_cpu_lle": "rglobs src/**/*.c for a few of its tests; 12 s hosted",
     "tools.test_enhancement_package": "globs src/rt/*.c for a few of its tests; 8.5 s hosted",
+    "tools.test_native_driver_hardening": (
+        "globs src/rt/*.[ch] in its TestRuntimeSetjmp class (in TREE_READER_TESTS); the rest compiles and runs "
+        "the native driver (~29 s locally); 3.5 s hosted"),
     "tools.test_native_host_backends": "rglobs src/rt for a few of its tests; 39 s hosted",
     "tools.test_nk_core": "globs src/player/*.c and src/player/ui/*.c for a few of its tests; 6.7 s hosted",
     "tools.test_prereq_fetcher": (
@@ -1133,6 +1136,9 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
             "TestPackageBuilderPythonProbe": "compiles the package builder's Python probe (not reviewed; "
                                              "seconds)",
+            "TestObjectCacheSeed": "keys a real gcc preprocess and checks the object-cache seed and the "
+                                   "player build's job share (not reviewed; seconds)",
+            "Refusal": "not a test case: the result holder of the module's assert_refuses helper",
         },
         drop={},
         document_drop={
