@@ -153,8 +153,9 @@ class RedactionTests(unittest.TestCase):
                 self.assertEqual(rb._newest([vanished, present]), [present])
 
     def test_unrelated_text_is_unchanged(self) -> None:
+        # A drive path is a local path, so it is replaced (#4327); the other lines stay.
         text = "[PLAYER] boot ok\nD:/Games/psp/game.iso\n/opt/nakagawa/bin\n"
-        self.assertEqual(rb.redact_text(text, IDENTITY), text)
+        self.assertEqual(rb.redact_text(text, IDENTITY), "[PLAYER] boot ok\n<path>\n/opt/nakagawa/bin\n")
 
     def test_environment_identity_reads_the_account(self) -> None:
         env = {"USERPROFILE": f"C:\\{USERS}\\Zed", "HOME": f"/{HOMEDIR}/zed", "USERNAME": "Zed", "USER": "zed",
@@ -193,6 +194,48 @@ class RedactionTests(unittest.TestCase):
         scrubbed = rb._scrub_json({"accounts": [{"name": "ok", "password": marker}]})
         self.assertEqual(scrubbed, {"accounts": [{"name": "ok", "password": "<removed>"}]})
         self.assertNotIn(marker, json.dumps(scrubbed))
+
+
+class OutsideProfilePathTests(unittest.TestCase):
+    """A path outside the profile folder (a drive, a UNC share, a WSL drive mount) is replaced by
+    ``<path>`` to the end of its line, as a profile folder is; other text stays (#4327)."""
+
+    def test_drive_unc_and_mount_paths_are_replaced(self) -> None:
+        cases = {
+            "D:\\Games\\SyntheticTitle\\EBOOT.PBP": "<path>",
+            "D:/Games/SyntheticTitle/EBOOT.PBP": "<path>",
+            "d:\\\\Games\\\\SyntheticTitle\\\\x": "<path>",                 # JSON-escaped
+            "\\\\\\\\NASBOX\\\\media\\\\games": "<path>",                  # JSON-escaped UNC share
+            "\\\\NASBOX\\media\\games\\x.iso": "<path>",
+            "\\\\?\\D:\\Games\\x": "<path>",
+            "file:///D:/Games/x": "<path>",
+            "/mnt/d/Games/SyntheticTitle/x": "<path>",
+            "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>, then done",
+            "[Errno 2] No such file or directory: 'D:\\Games\\x.py'":
+                "[Errno 2] No such file or directory: '<path>'",
+            "D:\\Program Files (x86)\\Games\\x": "<path>",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, rb.Identity()), expected)
+
+    def test_a_posix_home_of_another_account_is_a_home_folder(self) -> None:
+        out = rb.redact_text(f"/{HOMEDIR}/otheruser/games/x and /{USERS}/otheruser/y", IDENTITY)
+        self.assertEqual(out, "~/games/x and ~/y")
+        self.assertNotIn("otheruser", out)
+
+    def test_other_text_and_the_disc_id_stay_readable(self) -> None:
+        keep = [
+            "nk_doctor printed nothing (exit 1): ModuleNotFoundError: No module named 'nk_core'",
+            "disc ULUS10591 region NA, 2.5/3 frames at 60 fps",
+            "src/player/main.c:2389 and tools/nk_cli.py:4991",
+            "time 12:30:44, a note: ok, a/b and /usr/lib/x",
+            "https://example.invalid/page and file:/x",
+            f"C:\\{USERS}\\Public\\Documents",          # a generic profile folder keeps its shape
+        ]
+        for text in keep:
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), text)
 
 
 class ExclusionTests(unittest.TestCase):
@@ -685,6 +728,21 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Title name: Title for <user>", about_out)
         self.assertIn("GPU on <host>", about_out)
         self.assertNotIn(HOST.lower(), about_out.lower())
+
+    def test_doctor_output_drive_and_unc_paths_never_reach_nk_doctor_txt(self) -> None:
+        """A drive or UNC path in what nk_doctor prints (#4327) is replaced in nk_doctor.txt."""
+        doctor_text = ('{"checks": [{"name": "toolchain", "detail": "D:\\\\Games\\\\SyntheticTitle\\\\x.iso"}],'
+                       ' "share": "\\\\\\\\NASBOX\\\\media"}')
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: doctor_text, gpu=lambda: ["GPU"], memory=lambda: None,
+        )
+        doctor_out = next(e for e in plan.entries if e.arcname == "nk_doctor.txt").data.decode("utf-8")
+        for needle in ("syntheticTitle", "nasbox", "games"):
+            self.assertNotIn(needle.lower(), doctor_out.lower())
+        self.assertIn('"detail": "<path>"', doctor_out)
+        self.assertIn('"share": "<path>"', doctor_out)
+        self.assertIn('"name": "toolchain"', doctor_out)
 
     def test_write_bundle_clamps_pre_1980_timestamp_and_compresses_entries(self) -> None:
         """write_bundle must clamp pre-1980 clocks to 1980 and store entries with ZIP_DEFLATED."""
