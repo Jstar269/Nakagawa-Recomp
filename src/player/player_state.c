@@ -6175,6 +6175,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
+    {"PACKAGE_REBUILD_REQUIRED", "Rebuild needed"},
     {"LIBRARY_WRITE_FAILED", "Library not saved"},
     {"FOLDER_OPEN_FAILED", "Folder not opened"},
     {"LINK_OPEN_FAILED", "Link not opened"},
