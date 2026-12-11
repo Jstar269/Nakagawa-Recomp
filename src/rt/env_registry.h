@@ -185,6 +185,7 @@
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
     X("SR_MISS_SEEDS", "path", "unset (no file written)", "perf.c", "File to which the run's distinct dispatch-miss targets are written at exit, one guest address per line, for tools/miss_seeds.py.") \
+    X("SR_MMCSS", "string", "empty or 1 (on)", "sched.c", "Windows, paced runs: empty or 1 puts the scheduler thread in the MMCSS task Games while the game runs; 0 or any other value keeps it out.") \
     X("SR_MODULE_DIR", "path", "place_game_here/EXTRACTED/decrypted", "hle_kernel_module.c,hle_thread_selftest.c", "Directory holding the decrypted guest modules the runtime loads.") \
     X("SR_MOVIE_UPSCALE", "string", "off", "gui.c", "Movie upscaler for movie frames (CPU-presented, or GE frames showing a decoded movie): off, fsr1 or anime4k (Anime4K CNN x2, then FSR 1); presentation only.") \
     X("SR_MPEGAV", "flag-presence", "off", "hle.c", "Enables MPEG/PSMF audio-video sync logging (also enabled by SR_MPEGLOG).") \
