@@ -1349,7 +1349,7 @@ static void expect(int ok, const char *scenario, const char *what) {
  * whose power is infinite. Two cases also read g_ge_specular_skips, the power calls avoided (the
  * output alone cannot show a skip that never happens): light 0 with a black specular beside light
  * 1 with a white one, where each vertex avoids light 0's power call and makes light 1's (3), and
- * a black material at coefficient 0, where no path calls a power, so none is avoided (0). The
+ * a black material at coefficients 0 and -1, where no path calls a power, so none is avoided (0). The
  * infinite normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
  * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
  * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
@@ -1468,6 +1468,8 @@ static void test_ge_specular_skip(void) {
           { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, 3, 1, 0xFFFFFFu },
         { "black-material-coef0", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
           { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f, 1, 128, 0, 0, 0, 0, 0u },
+        { "black-material-coef-negative", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, -1.0f, 1, 128, 0, 0, 0, 0, 0u },
         { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
           { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1, 0, 0u },
     };
