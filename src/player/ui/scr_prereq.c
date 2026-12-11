@@ -88,8 +88,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
         scr_flow_end(ui, "", prompts_consent, 3u);
         return result;
     }
-    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(PREREQ_INSTALLING_HEADING), theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(PREREQ_INSTALLING_NOTE),
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(PREREQ_INSTALLING_HEADING),
                     NK_UI_TYPE_TITLE, theme->paper);
     (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_CURRENT_ITEM_FORMAT),
                    safe_text(model->current_item, NK_UI_STR(PREREQ_STARTING_DOWNLOAD)));
@@ -106,6 +105,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     scr_flow_bytes(b, sizeof(b), model->item_total_bytes);
     (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_PROGRESS_ITEM_FORMAT), a, b);
     nk_ui_text_role(ui, FLOW_ID_DETAILS, text, NK_UI_TYPE_DATA, theme->dim);
+    nk_ui_text_role(ui, FLOW_ID_NOTICE, NK_UI_STR(PREREQ_INSTALLING_NOTE), NK_UI_TYPE_DATA, theme->dim);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {

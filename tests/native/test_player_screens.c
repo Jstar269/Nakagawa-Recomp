@@ -1944,6 +1944,53 @@ static bool dump_row_x_extent(const char *dump, NkUiId id, int *out_x0, int *out
     return false;
 }
 
+static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int height,
+                                            NkUi **out_ui);
+
+/* The draw command of the text element `id` in `draw`, or NULL when it draws none. */
+static const NkUiDrawCmd *text_element_cmd(const NkUiDrawList *draw, NkUiId id) {
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        if (draw->cmd[i].kind == NK_UI_DRAW_TEXT && draw->cmd[i].element_id == id &&
+            draw->cmd[i].custom != NULL) {
+            return &draw->cmd[i];
+        }
+    }
+    return NULL;
+}
+
+/* Whether a text run's bytes are exactly `text`. */
+static bool text_run_is(const NkUiDrawCmd *cmd, const char *text) {
+    const NkUiTextRun *run = cmd != NULL ? (const NkUiTextRun *)cmd->custom : NULL;
+    return run != NULL && run->text != NULL && run->length == strlen(text) &&
+           memcmp(run->text, text, run->length) == 0;
+}
+
+/* While the build tools download runs, the card's title is its heading (what is happening),
+   the reassurance sentence is a smaller line under the byte counts, and the eyebrow does not
+   repeat the heading. */
+static void test_prereq_progress_title_is_the_heading(void) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(FLOW_PROGRESS, 1280, 800, &ui);
+    const NkUiDrawCmd *title = text_element_cmd(draw, FLOW_ID_TITLE);
+    const NkUiDrawCmd *eyebrow = text_element_cmd(draw, FLOW_ID_EYEBROW);
+    const NkUiDrawCmd *details = text_element_cmd(draw, FLOW_ID_DETAILS);
+    const NkUiDrawCmd *note = text_element_cmd(draw, FLOW_ID_NOTICE);
+    CHECK(text_run_is(title, NK_UI_STR(PREREQ_INSTALLING_HEADING)),
+          "the download card's title is the heading");
+    CHECK(title == NULL || !text_run_is(title, NK_UI_STR(PREREQ_INSTALLING_NOTE)),
+          "the reassurance sentence is not the title");
+    CHECK(note != NULL && text_run_is(note, NK_UI_STR(PREREQ_INSTALLING_NOTE)),
+          "the reassurance sentence is drawn as its own line");
+    CHECK(note == NULL || (title != NULL && ((const NkUiTextRun *)note->custom)->size_px <
+                                              ((const NkUiTextRun *)title->custom)->size_px),
+          "the reassurance line is smaller than the title");
+    CHECK(note == NULL || (details != NULL && note->bounds[1] > details->bounds[1]),
+          "the reassurance line sits below the byte counts");
+    CHECK(eyebrow == NULL || !text_run_is(eyebrow, NK_UI_STR(PREREQ_INSTALLING_HEADING)),
+          "the eyebrow does not repeat the title");
+    nk_ui_destroy(ui);
+}
+
 /* While the compile stage counts its parts, the build card's bar is filled to the
    compiled share instead of sweeping. */
 static void test_build_bar_shows_compiled_parts(void) {
@@ -14036,6 +14083,7 @@ int main(int argc, char **argv) {
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_bar_shows_compiled_parts();
+    test_prereq_progress_title_is_the_heading();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
