@@ -3153,7 +3153,14 @@ static const HleSwRow k_hle_sw_rows[] = {
 };
 #define HLE_SW_ROWS (sizeof(k_hle_sw_rows) / sizeof(k_hle_sw_rows[0]))
 
-static volatile uint32_t s_sw_row;        /* rows written so far, in table order */
+typedef struct HleSwResult {
+    const char *status;
+    uint32_t result;
+    uint32_t out[HLE_SW_CELL_WORDS];
+} HleSwResult;
+
+static volatile HleSwResult s_sw_results[HLE_SW_ROWS];
+static volatile uint32_t s_sw_row;        /* complete results staged in table order */
 static volatile int s_sw_common_loaded;
 static volatile int s_sw_adhoc_loaded;
 static volatile int s_sw_net_inited;
@@ -3165,12 +3172,34 @@ static volatile uint32_t s_sw_event_count;
 static volatile uint32_t s_sw_events[2][3];
 static struct productStruct s_sw_product;
 
-/* The next row of the table, with its word count. */
+/* A worker may be terminated at any time. Publish the cursor only after all volatile
+   stores to the row so the supervisor can replace an interrupted row with SKIP. */
 static void hle_sw_row(const char *status, uint32_t result, const uint32_t *out)
 {
-    const HleSwRow *row = &k_hle_sw_rows[s_sw_row];
-    s_sw_row++;
-    hle_record(row->case_id, status, result, out, row->words);
+    const uint32_t index = s_sw_row;
+    volatile HleSwResult *record = &s_sw_results[index];
+    record->status = status;
+    record->result = result;
+    for (uint32_t i = 0; i < k_hle_sw_rows[index].words; i++) {
+        record->out[i] = out[i];
+    }
+    s_sw_row = index + 1u;
+}
+
+/* Only the supervisor emits records, after the worker has ended or been terminated. */
+static void hle_sw_flush(uint32_t begin)
+{
+    for (uint32_t index = begin; index < s_sw_row; index++) {
+        const HleSwRow *row = &k_hle_sw_rows[index];
+        const volatile HleSwResult *record = &s_sw_results[index];
+        const char *status = record->status;
+        const uint32_t result = record->result;
+        uint32_t out[HLE_SW_CELL_WORDS];
+        for (uint32_t i = 0; i < row->words; i++) {
+            out[i] = record->out[i];
+        }
+        hle_record(row->case_id, status, result, out, row->words);
+    }
 }
 
 /* Rows up to (not including) `end` that no worker wrote. */
@@ -3419,10 +3448,12 @@ static int hle_run(void)
     const int measured = hle_sw_run_worker("nk_sw_measure", hle_sw_measure_thread,
                                            HLE_SW_MEASURE_WAIT_US, &dog[0]);
     hle_sw_skip_to(HLE_SW_MEASURE_ROWS, measured ? HLE_SW_SKIP_SETUP : HLE_SW_SKIP_WATCHDOG);
+    hle_sw_flush(0u);
     const int torn_down = hle_sw_run_worker("nk_sw_teardown", hle_sw_teardown_thread,
                                             HLE_SW_TEARDOWN_WAIT_US, &dog[2]);
     hle_sw_skip_to((uint32_t)HLE_SW_ROWS - 1u, HLE_SW_SKIP_WATCHDOG);
     hle_sw_row((measured && torn_down) ? "PASS" : "FAIL", dog[0] | dog[2], dog);
+    hle_sw_flush(HLE_SW_MEASURE_ROWS);
     return measured && torn_down;
 }
 

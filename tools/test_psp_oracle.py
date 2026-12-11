@@ -17683,6 +17683,117 @@ class HleUtilityNoneProbeTests(unittest.TestCase):
         self.assertNotIn("InitStart(", section)
 
 
+_ADHOC_SWITCH_HOST_STUBS = r"""
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned SceSize;
+typedef unsigned SceUInt;
+typedef int SceUID;
+typedef int (*SceKernelThreadEntry)(SceSize, void *);
+struct productStruct { int type; char product[9]; };
+#define THREAD_ATTR_USER 1
+#define PSP_NET_MODULE_COMMON 1
+#define PSP_NET_MODULE_ADHOC 2
+#define HLE_MAX_WORDS 24u
+#define HLE_SENTINEL 0xA5A5A5A5u
+
+static int worker, worker_active;
+static const char *scenario;
+static SceKernelThreadEntry entry;
+static jmp_buf watchdog;
+static unsigned remaining_us, now;
+
+/* Synthetic time, advanced at PSP call boundaries on the worker. */
+static void work(unsigned us)
+{
+    if (us > remaining_us) longjmp(watchdog, 1);
+    remaining_us -= us;
+    now += us;
+}
+static int sceKernelCreateThread(const char *name, SceKernelThreadEntry fn, int priority,
+                                 int stack, int attr, void *options)
+{
+    (void)name; (void)priority; (void)stack; (void)attr; (void)options;
+    entry = fn;
+    return ++worker;
+}
+static int sceKernelStartThread(int id, int size, void *arg)
+{
+    (void)id; (void)size; (void)arg;
+    return 0;
+}
+static int sceKernelWaitThreadEnd(int id, unsigned *timeout)
+{
+    (void)id;
+    remaining_us = *timeout;
+    worker_active = 1;
+    if (setjmp(watchdog) != 0) {
+        worker_active = 0;
+        return -1;
+    }
+    const int rc = entry(0, NULL);
+    worker_active = 0;
+    return rc;
+}
+static int sceKernelDeleteThread(int id) { (void)id; return 0; }
+static int sceKernelTerminateDeleteThread(int id) { printf("terminated %d\n", id); return 0; }
+static uint32_t sceKernelGetSystemTimeLow(void) { return now; }
+static int sceDisplayWaitVblankStart(void) { work(16666u); return 0; }
+static int sceWlanGetSwitchState(void) { return 1; }
+static int sceWlanDevIsPowerOn(void)
+{
+    if (worker == 2 && strcmp(scenario, "teardown-timeout") == 0) longjmp(watchdog, 1);
+    return 0;
+}
+static void hle_step(const char *step) { (void)step; }
+static void hle_record(const char *id, const char *status, uint32_t result,
+                       const uint32_t *out, uint32_t count)
+{
+    /* Reproduce watchdog interruption at the old first worker-side write boundary. */
+    if (worker_active && strcmp(scenario, "record-timeout") == 0 &&
+        strcmp(id, "adhocsw-switch-begin") == 0) longjmp(watchdog, 1);
+    printf("row %s %s %08x", id, status, (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) printf(" %08x", (unsigned)out[i]);
+    putchar('\n');
+}
+static int sceUtilityLoadNetModule(int id)
+{
+    if (strcmp(scenario, "record-timeout") == 0) longjmp(watchdog, 1);
+    return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
+}
+static int sceNetInit(int a, int b, int c, int d, int e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 0;
+}
+static int sceNetAdhocInit(void) { return 0; }
+static int sceNetAdhocctlInit(int a, int b, struct productStruct *p)
+{
+    (void)a; (void)b; (void)p;
+    return 0;
+}
+static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
+{
+    (void)fn; (void)arg;
+    return 3;
+}
+static int sceNetAdhocctlGetState(int *state) { *state = 0; return 0; }
+static int sceNetAdhocctlCreate(const char *name) { (void)name; return 0; }
+static int sceNetAdhocctlConnect(const char *name) { (void)name; return 0; }
+static int sceNetAdhocctlDisconnect(void) { return 0; }
+static int sceNetAdhocctlScan(void) { return 0; }
+static int sceNetAdhocctlGetScanInfo(int *n, void *data) { (void)data; *n = 0; return 0; }
+static int sceNetAdhocctlDelHandler(int id) { (void)id; work(1000000u); return 0; }
+static int sceNetAdhocctlTerm(void) { work(1000000u); return 0; }
+static int sceNetAdhocTerm(void) { work(1000000u); return 0; }
+static int sceNetTerm(void) { work(1000000u); return 0; }
+static int sceUtilityUnloadNetModule(int id) { (void)id; work(1000000u); return 0; }
+"""
+
+
 class HleAdhocctlSwitchProbeTests(unittest.TestCase):
     """CASE=hle-adhocctl-switch (204, PSP-HLE-ADHOCCTL-SWITCH-001): #4084's ad hoc control calls
     with the WLAN switch as the run finds it. It may run with nobody at the console, so the
@@ -17706,6 +17817,60 @@ class HleAdhocctlSwitchProbeTests(unittest.TestCase):
     def _function(self, signature: str) -> str:
         body = self.section[self.section.index(signature):]
         return body[:body.index("\n}\n")]
+
+    def test_worker_watchdogs_keep_complete_transcripts(self) -> None:
+        compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no host C compiler for the ad hoc probe")
+        case = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1],
+                      flags=re.MULTILINE)
+        main = r"""
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    scenario = argv[1];
+    const int ok = hle_run();
+    printf("complete %d\n", ok);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "adhoc_switch.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(_ADHOC_SWITCH_HOST_STUBS + case + main, encoding="utf-8")
+            build = subprocess.run(
+                [compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(source), "-o", str(exe)], capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            for scenario, terminated, skipped, watchdog in (
+                ("normal", [], (), (0, 12, 0, 14)),
+                ("failed-load", [], range(2, 12), (0, 2, 0, 14)),
+                ("record-timeout", ["terminated 1"], range(1, 12), (0xFFFFFFFF, 1, 0, 14)),
+                ("teardown-timeout", ["terminated 2"], (13,), (0, 12, 0xFFFFFFFF, 13)),
+            ):
+                with self.subTest(scenario=scenario):
+                    result = subprocess.run([str(exe), scenario], capture_output=True, text=True,
+                                            check=False, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    lines = result.stdout.splitlines()
+                    rows = [line.split()[1:] for line in lines if line.startswith("row ")]
+                    self.assertEqual([(row[0], len(row) - 3) for row in rows],
+                                     list(parse_golden.HLE_ADHOCCTL_SWITCH_ROWS))
+                    self.assertEqual([line for line in lines if line.startswith("terminated ")],
+                                     terminated)
+                    skip_reason = "00000001" if scenario == "failed-load" else "00000002"
+                    for index, row in enumerate(rows[:-1]):
+                        if index in skipped:
+                            self.assertEqual(row[1:], ["SKIP", skip_reason] +
+                                             ["00000000"] * (len(row) - 3))
+                        else:
+                            self.assertEqual(row[1], "PASS")
+                    self.assertEqual(rows[0][2:], ["00000001", "00000001", "00000000"])
+                    if scenario == "failed-load":
+                        self.assertEqual(rows[-3][3:], ["a5a5a5a5"] * 5 + ["00000000"])
+                    self.assertEqual(rows[-1][1], "FAIL" if terminated else "PASS")
+                    self.assertEqual(tuple(int(word, 16) for word in rows[-1][3:]), watchdog)
+                    self.assertEqual(lines[-1], f"complete {int(not terminated)}")
 
     def test_route_and_registry(self) -> None:
         self.assertIn("else ifeq ($(CASE),hle-adhocctl-switch)\nCASE_ID = 204\n", self.makefile)
