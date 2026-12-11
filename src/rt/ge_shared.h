@@ -263,6 +263,42 @@ static inline int ge_vtx_finite(const GeVtx *v) {
     return isfinite(v->x) && isfinite(v->y) && isfinite(v->z) && isfinite(v->rw);
 }
 
+/* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
+static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
+
+/* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
+ * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
+ * (#1300). The corners `a` and `b` (either order) are snapped to the 28.4 grid as raster_tri snaps
+ * a triangle's vertices. A pixel k is covered when its centre lies in [lo, hi): a centre on the
+ * first edge is covered and one on the last is not, the top-left rule raster_tri applies. The
+ * texture coordinate runs linearly from the low corner's (`ca` or `cb`) to the high corner's, and
+ * the pixel samples it at its centre (PSP-GE-SAMPLE-001), so a corner off the pixel grid moves both
+ * the covered pixels and where each one samples. *first and *end bound the covered pixels
+ * [first, end), and *c_first and *c_end are the coordinate at those two pixel edges; a corner on
+ * a whole pixel keeps its own coordinate exactly, so a sprite with integer corners draws as it did
+ * when the corners were truncated.
+ *
+ * Evidence: PSP-GE-SAMPLE-001 measured integer rectangles only (a sprite and a triangle pair over
+ * the same rectangle gave the same pixels). The sub-pixel case is not PSP-measured; it treats a
+ * sprite as that triangle pair, and the reference it matches is PPSSPP's software renderer
+ * (v1.20.4-3761-gda92d72d81) on Hot Shots Tennis's dialog text, reference evidence only. */
+static inline void ge_sprite_axis(float a, float b, float ca, float cb,
+                                  int *first, int *end, float *c_first, float *c_end) {
+    const float lo = a <= b ? a : b, hi = a <= b ? b : a;
+    const float clo = a <= b ? ca : cb, chi = a <= b ? cb : ca;
+    const long long lo16 = (long long)floorf(lo * 16.0f + 0.375f);
+    const long long hi16 = (long long)floorf(hi * 16.0f + 0.375f);
+    /* ceil(e - 0.5) in sixteenths: the first pixel whose centre is at or past edge e */
+    const long long f = (lo16 + 7) >= 0 ? (lo16 + 7) / 16 : -((-(lo16 + 7) + 15) / 16);
+    const long long e = (hi16 + 7) >= 0 ? (hi16 + 7) / 16 : -((-(hi16 + 7) + 15) / 16);
+    *first = (int)f;
+    *end = (int)(e > f ? e : f);
+    const float slo = (float)lo16 * (1.0f / 16.0f), shi = (float)hi16 * (1.0f / 16.0f);
+    const float slope = hi16 > lo16 ? (chi - clo) / (shi - slo) : 0.0f;
+    *c_first = (float)*first == slo ? clo : clo + ((float)*first - slo) * slope;
+    *c_end = (float)*end == shi ? chi : clo + ((float)*end - slo) * slope;
+}
+
 /* ---- Which pixels a line segment draws (#3340) ----
  * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond
  * |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 before its end: the exit point lies on the segment, past
