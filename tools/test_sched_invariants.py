@@ -37,6 +37,7 @@ early warning, never as the safety argument.
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
 from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
+from scratch_dir import TemporaryDirectory  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHED = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
@@ -365,6 +367,38 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
                                                      if symbol != "lc_note_destroy"
                                                      else "static int " + symbol) < guard_end,
                             symbol + " is defined outside the SR_CORO_LIFECYCLE_TEST guard")
+
+    def test_effective_compile_flags_for_hle_and_ordinary_coroutines(self):
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("no make on this host")
+        for target, instrumented in (
+            ("hle-thread-selftest-build", True),
+            ("hle-title-selftest-one", True),
+            ("coro-selftest", False),
+        ):
+            with self.subTest(target=target), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
+                # Ask Make to resolve inherited flags in the real recipes. The
+                # marker identifies compiler invocations without running a compiler.
+                result = subprocess.run(
+                    [make, "--no-print-directory", "-n", "CC=nk-probe-cc", "GAME_NAME=ci",
+                     f"BUILD_ROOT={Path(scratch).as_posix()}", target],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-4000:])
+                commands = [
+                    line.split() for line in result.stdout.replace("\\\n", " ").splitlines()
+                    if line.startswith("nk-probe-cc ")
+                ]
+                harness = ("tests/native/hle_thread_selftest.c" if instrumented
+                           else "tests/native/sr_coro_selftest.c")
+                for source in (harness, "src/rt/sr_coro.c"):
+                    compiles = [words for words in commands if source in words]
+                    self.assertEqual(len(compiles), 1, f"{target}: expected one compile of {source}")
+                    define = "-DSR_CORO_LIFECYCLE_TEST"
+                    has_define = any(word == define or word.startswith(define + "=") for word in compiles[0])
+                    self.assertEqual(has_define, instrumented,
+                                     f"{target}: unexpected {define} state compiling {source}")
 
 
 class StackAllocationTests(unittest.TestCase):
