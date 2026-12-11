@@ -572,6 +572,9 @@ static const char *const k_settings_tools[] = {
     "synthetic-headers 0.9 \xC2\xB7 licence not yet reviewed"
 };
 
+static PlayerUiSettingsCategory g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
+static bool g_flow_settings_narrow_open = false;
+
 static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     PlayerUiSettingsModel settings;
     /* The game page's "Library (...)" values: player_ui_screen_settings reads them at the
@@ -583,6 +586,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         NK_UI_STR(ADAPTER_MODE_ENHANCED), NK_UI_STR(ADAPTER_MODE_ACE)
     };
     memset(&settings, 0, sizeof(settings));
+    settings.category = g_flow_settings_category;
+    settings.narrow_category_open = g_flow_settings_narrow_open;
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
@@ -1951,6 +1956,7 @@ static bool dump_row_x_extent(const char *dump, NkUiId id, int *out_x0, int *out
 static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int height,
                                             NkUi **out_ui);
 static bool dump_flow_case(FlowCase which, char *dump, size_t cap);
+static bool flow_case_fits(FlowCase which, int width, int height, char *dump, size_t cap);
 static PlayerUiAction activate_queue_button(NkUiId id, const PlayerUiQueueModel *model);
 static PlayerUiAction activate_title_button(NkUiId id, const PlayerUiTitleModel *model);
 
@@ -2822,6 +2828,81 @@ static void test_about_date_uses_written_month_and_unified_trademark(void) {
               cred_r.y >= lic_r.y + lic_r.h - 1.0f,
           "narrow 960x540 About stacks Credits card below License card");
     nk_ui_destroy(ui);
+}
+
+static void test_settings_rail_fits_1280x800_and_960x540_without_clipping(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { int w; int h; int pct; } cases[] = {
+        {1280, 800, 100}, {960, 540, 150}
+    };
+    int saved_pct = g_flow_text_size_pct;
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw;
+        g_flow_text_size_pct = cases[c].pct;
+        draw = flow_case_layout(FLOW_SETTINGS, cases[c].w, cases[c].h, &ui);
+        CHECK(draw != NULL && ui != NULL, "render Settings home rail");
+        if (ui != NULL) {
+            for (unsigned i = 0u; i < 8u; ++i) {
+                NkUiRect r;
+                bool ok = nk_ui_element_rect(ui, (NkUiId)(0x45C0u + i), &r) &&
+                          r.x >= 0.0f && r.y >= 0.0f &&
+                          r.x + r.w <= (float)cases[c].w + 1.0f &&
+                          r.y + r.h <= (float)cases[c].h + 1.0f;
+                CHECK(ok, "each of the 8 Settings rail categories fits inside the viewport");
+            }
+            CHECK(!nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_DONE, NULL),
+                  "Settings home removes Done button");
+            CHECK(!nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_NOTICES, NULL),
+                  "Settings home removes duplicate Third-party notices button");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved_pct;
+    CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
+              strstr(dump, "\"DISPLAY\"") != NULL && strstr(dump, "\"SUPPORT\"") != NULL,
+          "Settings home shows Display through Support categories");
+}
+
+static void test_settings_online_omits_developer_and_yellow_banner(void) {
+    static char dump[CASE_DUMP_CAP];
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)),
+          "dump Settings > Online");
+    CHECK(strstr(dump, "\"Online\"") != NULL &&
+              strstr(dump, "Online and developer") == NULL,
+          "Online page headline is Online, not Online and developer");
+    CHECK(dump_text_says(dump, "Online features are off by default.") &&
+              !dump_text_says(dump, "Turn on online features in Settings."),
+          "Online page replaces misleading banner with off-by-default fact");
+    CHECK(strstr(dump, "DEVELOPER MODE") == NULL &&
+              strstr(dump, "NICKNAME") == NULL &&
+              strstr(dump, "CHEATS") == NULL &&
+              strstr(dump, "CHEAT DATABASE") == NULL,
+          "Online page omits Developer mode, Nickname, Cheats, and Cheat database");
+}
+
+static void test_settings_online_rows_do_not_truncate(void) {
+    static char dump[CASE_DUMP_CAP];
+    int saved_pct = g_flow_text_size_pct;
+    g_flow_text_size_pct = 125;
+    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\xE2\x80\xA6") == NULL,
+          "Settings > Online draws zero truncated ellipses at 960x540 125%");
+    g_flow_text_size_pct = saved_pct;
+}
+
+static void test_settings_consent_headlines_ask_decision(void) {
+    static char dump[CASE_DUMP_CAP];
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_PLAY_CARD, dump, sizeof(dump)) &&
+              strstr(dump, "\"Turn on online play?\"") != NULL,
+          "Online play consent card asks Turn on online play?");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ACHIEVEMENTS_CARD, dump, sizeof(dump)) &&
+              strstr(dump, "\"Turn on RetroAchievements?\"") != NULL,
+          "RetroAchievements consent card asks Turn on RetroAchievements?");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, dump, sizeof(dump)) &&
+              dump_text_says(dump, "username and token") &&
+              !dump_text_says(dump, "keeps only the token"),
+          "RetroAchievements sign-in accurately states username and token are saved");
 }
 
 /* While the compile stage counts its parts, the build card's bar is filled to the
@@ -5311,176 +5392,177 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
 
 static void test_settings_pages(void) {
     static char dump[CASE_DUMP_CAP];
-    static const struct { FlowCase which; NkUiId id; PlayerUiSettingsOp op; const char *what; }
-        cases[] = {
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION,
-         "the resolution button cycles the scale"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VSYNC, PLAYER_UI_SETTINGS_TOGGLE_VSYNC,
-         "the VSync button toggles VSync"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_FULLSCREEN, PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN,
-         "the fullscreen button toggles game fullscreen"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_SETTINGS_CYCLE_SCALING,
-         "the scaling button cycles the scaling"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_SETTINGS_VOLUME_DOWN,
-         "minus lowers the volume"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_UP, PLAYER_UI_SETTINGS_VOLUME_UP,
-         "plus raises the volume"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, PLAYER_UI_SETTINGS_TOGGLE_UI_SOUNDS,
-         "the menu sounds button toggles them"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC,
-         PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, "the launcher music button toggles it"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
-         PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN, "minus lowers the music volume"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
-         "plus raises the music volume"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC,
-         "the game page music button toggles the page's clip"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY,
-         PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY, "Accessibility opens its page"},
-        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE,
-         PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, "the interface size button steps the size"},
-        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_TEXT_SIZE,
-         PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE, "the text size button steps the text size"},
-        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_HIGH_CONTRAST,
-         PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST, "the high contrast button steps its choice"},
-        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_REDUCE_MOTION,
-         PLAYER_UI_SETTINGS_CYCLE_REDUCE_MOTION, "the reduce motion button steps its choice"},
-        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back leaves Accessibility"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_SETTINGS_OPEN_ACE,
-         "the one Play mode row opens Settings > Enhanced"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
-         PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN, "minus lowers the automatic save backup count"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP,
-         PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, "plus raises the automatic save backup count"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER,
-         PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER, "Open data folder shows the data folder"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_LOGS, PLAYER_UI_SETTINGS_OPEN_LOGS,
-         "Open logs shows the logs folder"},
-        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_SETTINGS_ACE_MODE, PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE,
-         "the page's play mode row steps it"},
-        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_SETTINGS_PRESET, PLAYER_UI_SETTINGS_CYCLE_PRESET,
-         "the graphics preset row, on Settings > Enhanced now, steps the preset"},
-        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Done leaves Enhanced"},
-        {FLOW_SETTINGS_ACE_OFF, PLAYER_UI_ID_SETTINGS_ACE_MODE, PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE,
-         "with the library Authentic its play mode row still steps it"},
-        {FLOW_SETTINGS_ACE_OFF, PLAYER_UI_ID_SETTINGS_PRESET, PLAYER_UI_SETTINGS_CYCLE_PRESET,
-         "with the library Authentic the graphics preset row still steps the preset"},
-        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_ACE_MODE,
-         PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
-        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
-         PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
-        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Done leaves a game's Enhanced page"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
+    static const struct {
+        FlowCase which;
+        PlayerUiSettingsCategory cat;
+        NkUiId id;
+        PlayerUiSettingsOp op;
+        const char *what;
+    } cases[] = {
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_RESOLUTION,
+         PLAYER_UI_SETTINGS_CYCLE_RESOLUTION, "the resolution button cycles the scale"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_VSYNC,
+         PLAYER_UI_SETTINGS_TOGGLE_VSYNC, "the VSync button toggles VSync"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_FULLSCREEN,
+         PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN, "the fullscreen button toggles game fullscreen"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_SCALING,
+         PLAYER_UI_SETTINGS_CYCLE_SCALING, "the scaling button cycles the scaling"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
          PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN, "the launcher fullscreen button toggles it"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_CONTROLLER, PLAYER_UI_SETTINGS_OPEN_CONTROLLER,
-         "Controller settings opens the controller screen"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_SETTINGS_DONE,
-         "Done saves and closes Settings"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CHECK_UPDATES,
-         "Check for updates opens Updates and asks GitHub"},
-        {FLOW_SETTINGS_UPDATES, PLAYER_UI_ID_UPDATE_DOWNLOAD, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE,
-         "Download fetches the newer version only when pressed"},
-        {FLOW_SETTINGS_UPDATES, PLAYER_UI_ID_UPDATE_PAGE, PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,
-         "Open release page opens it"},
-        {FLOW_SETTINGS_UPDATES, PLAYER_UI_ID_UPDATE_AT_START,
-         PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START, "the check-at-start switch toggles it"},
-        {FLOW_SETTINGS_UPDATES, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back leaves Updates"},
-        {FLOW_SETTINGS_UPDATE_FAILED, PLAYER_UI_ID_UPDATE_CHECK, PLAYER_UI_SETTINGS_CHECK_UPDATES,
-         "Check again asks GitHub again, only when pressed"},
-        {FLOW_SETTINGS_UPDATE_NO_KEY, PLAYER_UI_ID_UPDATE_PAGE,
-         PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,
-         "without a signing key, Open release page is what Updates offers"},
-        {FLOW_SETTINGS_UPDATE_REFUSED, PLAYER_UI_ID_UPDATE_PAGE,
-         PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,
-         "a refused download still offers its release page"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN,
+         PLAYER_UI_SETTINGS_VOLUME_DOWN, "minus lowers the volume"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_VOLUME_UP,
+         PLAYER_UI_SETTINGS_VOLUME_UP, "plus raises the volume"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_UI_SOUNDS,
+         PLAYER_UI_SETTINGS_TOGGLE_UI_SOUNDS, "the menu sounds button toggles them"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC,
+         PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, "the launcher music button toggles it"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
+         PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN, "minus lowers the music volume"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP,
+         PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP, "plus raises the music volume"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SOUND, PLAYER_UI_ID_SETTINGS_GAME_MUSIC,
+         PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, "the game page music button toggles the page's clip"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_CONTROLS, PLAYER_UI_ID_SETTINGS_CONTROLLER,
+         PLAYER_UI_SETTINGS_OPEN_CONTROLLER, "Controller settings opens the controller screen"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY,
+         PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY, "Accessibility opens its page"},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE,
+         PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, "the interface size button steps the size"},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_TEXT_SIZE,
+         PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE, "the text size button steps the text size"},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_HIGH_CONTRAST,
+         PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST, "the high contrast button steps its choice"},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_REDUCE_MOTION,
+         PLAYER_UI_SETTINGS_CYCLE_REDUCE_MOTION, "the reduce motion button steps its choice"},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back leaves Accessibility"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS, PLAYER_UI_ID_SETTINGS_ACE_OPEN,
+         PLAYER_UI_SETTINGS_OPEN_ACE, "the one Play mode row opens Settings > Enhanced"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS, PLAYER_UI_ID_SETTINGS_CHEATS,
+         PLAYER_UI_SETTINGS_TOGGLE_CHEATS, "the Cheats switch toggles it"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS, PLAYER_UI_ID_SETTINGS_CHEAT_DB,
+         PLAYER_UI_SETTINGS_OPEN_CHEAT_DB, "Cheat database opens its page"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS, PLAYER_UI_ID_SETTINGS_NICKNAME,
+         PLAYER_UI_SETTINGS_EDIT_NICKNAME, "Nickname opens the nickname editor"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
+         PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN, "minus lowers the automatic save backup count"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP,
+         PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, "plus raises the automatic save backup count"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_STORAGE, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER,
+         PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER, "Open data folder shows the data folder"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_STORAGE, PLAYER_UI_ID_SETTINGS_OPEN_LOGS,
+         PLAYER_UI_SETTINGS_OPEN_LOGS, "Open logs shows the logs folder"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_STORAGE, PLAYER_UI_ID_SETTINGS_BUILD_CACHE,
+         PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE, "Build tools and cache opens its page"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_STORAGE, PLAYER_UI_ID_SETTINGS_FONTS,
+         PLAYER_UI_SETTINGS_OPEN_FONTS, "PSP fonts opens its page"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_STORAGE, PLAYER_UI_ID_SETTINGS_FACTORY_RESET,
+         PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET, "Factory reset opens its check"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SUPPORT, PLAYER_UI_ID_SETTINGS_UPDATES,
+         PLAYER_UI_SETTINGS_CHECK_UPDATES, "Check for updates opens Updates and asks GitHub"},
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SUPPORT, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
-        {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
-         "Create the report writes the ZIP, only when pressed"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_OPEN_ONLINE,
-         "Online and developer opens its page"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_NOTICES, PLAYER_UI_SETTINGS_OPEN_NOTICES,
-         "Third-party notices opens its page"},
-        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE,
-         "Build tools and cache opens its page"},
-        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
-         PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES, "the share switch toggles library sharing"},
-        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
-         PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,
-         "the build speed button steps Background, Balanced, Fastest"},
-        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-         PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES, "Clear shared library cache clears it"},
-        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-         PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS, "Remove build tools asks first"},
-        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back returns to Settings from build tools and cache"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_DEVELOPER,
+        {FLOW_SETTINGS, PLAYER_UI_SETTINGS_CAT_SUPPORT, PLAYER_UI_ID_SETTINGS_DEVELOPER,
          PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER, "the developer switch toggles developer mode"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
-         PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG, "developer mode offers the developer log"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back returns to Settings"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_DISCORD, PLAYER_UI_SETTINGS_TOGGLE_DISCORD,
-         "the Discord status switch toggles it"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+        {FLOW_SETTINGS_ACE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ACE_MODE,
+         PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "the page's play mode row steps it"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_PRESET,
+         PLAYER_UI_SETTINGS_CYCLE_PRESET, "the graphics preset row, on Settings > Enhanced now, steps the preset"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Done leaves Enhanced"},
+        {FLOW_SETTINGS_ACE_OFF, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ACE_MODE,
+         PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "with the library Authentic its play mode row still steps it"},
+        {FLOW_SETTINGS_ACE_OFF, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_PRESET,
+         PLAYER_UI_SETTINGS_CYCLE_PRESET, "with the library Authentic the graphics preset row still steps the preset"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ACE_MODE,
+         PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
+         PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Done leaves a game's Enhanced page"},
+        {FLOW_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_UPDATE_DOWNLOAD,
+         PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE, "Download fetches the newer version only when pressed"},
+        {FLOW_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_UPDATE_PAGE,
+         PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE, "Open release page opens it"},
+        {FLOW_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_UPDATE_AT_START,
+         PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START, "the check-at-start switch toggles it"},
+        {FLOW_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back leaves Updates"},
+        {FLOW_SETTINGS_UPDATE_FAILED, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_UPDATE_CHECK,
+         PLAYER_UI_SETTINGS_CHECK_UPDATES, "Check again asks GitHub again, only when pressed"},
+        {FLOW_SETTINGS_UPDATE_NO_KEY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_UPDATE_PAGE,
+         PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE, "without a signing key, Open release page is what Updates offers"},
+        {FLOW_SETTINGS_UPDATE_REFUSED, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_UPDATE_PAGE,
+         PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE, "a refused download still offers its release page"},
+        {FLOW_SETTINGS_REPORT, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_REPORT_CREATE,
+         PLAYER_UI_SETTINGS_CREATE_REPORT, "Create the report writes the ZIP, only when pressed"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
+         PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES, "the share switch toggles library sharing"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
+         PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED, "the build speed button steps Background, Balanced, Fastest"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+         PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES, "Clear shared library cache clears it"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+         PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS, "Remove build tools asks first"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back returns to Settings from build tools and cache"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back returns to Settings"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_DISCORD,
+         PLAYER_UI_SETTINGS_TOGGLE_DISCORD, "the Discord status switch toggles it"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
          PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY, "Online play opens its page"},
-        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE,
+        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE,
          PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY, "the Online play switch asks for its card"},
-        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PRESET,
+        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PRESET,
          PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY_SERVERS, "Server opens the picker"},
-        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
+        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
          PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT, "Port offset opens its editor"},
-        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_CONSOLE_ID,
+        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_CONSOLE_ID,
          PLAYER_UI_SETTINGS_NEW_CONSOLE_ID, "New console ID asks for a new one"},
-        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back returns to Online and developer"},
-        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back returns to Online"},
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
          PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON, "the card's TURN ON turns it on"},
-        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
          PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW, "the card's NOT NOW changes nothing"},
-        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER,
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER,
          PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER, "the card's CHANGE SERVER opens the picker"},
-        {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_ID_ACHIEVEMENTS_AGREE,
-         PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE,
-         "RetroAchievements' card's AGREE AND TURN ON turns it on"},
-        {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW,
+        {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ACHIEVEMENTS_AGREE,
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE, "RetroAchievements' card's AGREE AND TURN ON turns it on"},
+        {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW, "RetroAchievements' card's NOT NOW changes nothing"},
-        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_USERNAME,
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ACHIEVEMENTS_USERNAME,
          PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, "the sign-in form's Username opens its editor"},
-        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_PASSWORD,
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ACHIEVEMENTS_PASSWORD,
          PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, "the sign-in form's Password opens its editor"},
-        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN,
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT, "the filled sign-in form's SIGN IN signs in"},
-        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL,
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, "the sign-in form's CANCEL leaves it"},
-        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 2u,
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 2u,
          PLAYER_UI_SETTINGS_PICK_ONLINE_PLAY_SERVER, "a picker row picks its server"},
-        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER,
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER,
          PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_SERVER, "Other server opens the editor"},
-        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
          PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT, "the picker's Port offset opens its editor"},
-        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_ONLINE_PLAY_REFRESH,
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_ONLINE_PLAY_REFRESH,
          PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS, "Refresh list downloads it again"},
-        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back leaves the picker"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_COVER_ART, PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,
-         "the Download cover art switch toggles it"},
-        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_CHEATS, PLAYER_UI_SETTINGS_TOGGLE_CHEATS,
-         "the Cheats switch toggles it"},
-        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back leaves the picker"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_COVER_ART,
+         PLAYER_UI_SETTINGS_TOGGLE_COVER_ART, "the Download cover art switch toggles it"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
          PLAYER_UI_SETTINGS_REFRESH_COVER_ART, "Refresh cover art clears the cover cache"},
-        {FLOW_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS,
+        {FLOW_SETTINGS_NOTICES, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS,
          PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS, "Open licence texts opens the folder"},
-        {FLOW_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
-         "Back leaves the notices"},
-        {FLOW_SETTINGS_REMOVE, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
+        {FLOW_SETTINGS_NOTICES, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_BACK, "Back leaves the notices"},
+        {FLOW_SETTINGS_REMOVE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
          PLAYER_UI_SETTINGS_REMOVE_TOOLS, "Remove tools removes them"},
-        {FLOW_SETTINGS_REMOVE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_KEEP_TOOLS,
-         "Keep them leaves the tools alone and returns to build tools and cache"}
+        {FLOW_SETTINGS_REMOVE, PLAYER_UI_SETTINGS_CAT_DISPLAY, PLAYER_UI_ID_SETTINGS_BACK,
+         PLAYER_UI_SETTINGS_KEEP_TOOLS, "Keep them leaves the tools alone and returns to build tools and cache"}
     };
     static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_NOTICES,
                                      FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE,
@@ -5490,20 +5572,24 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        g_flow_settings_category = cases[i].cat;
         CHECK(settings_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
     }
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
     CHECK(activate_flow_button(PLAYER_UI_ID_TAB_LIBRARY, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_OPEN_LIBRARY,
           "the LIBRARY tab on Settings opens the library");
     CHECK(activate_flow_button(PLAYER_UI_ID_TAB_SETTINGS, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_OPEN_SETTINGS,
-          "the SETTINGS tab on Settings closes it, as Start and Done do");
+          "the SETTINGS tab on Settings closes it, as Start does");
+    g_flow_settings_narrow_open = true;
     CHECK(flow_case_fits(FLOW_SETTINGS_REFRESH, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "Your display runs at 144 Hz") != NULL &&
               dump_text_says(dump, "A refresh rate near a multiple of 60 Hz may help") &&
-              strstr(dump, "\"DONE\"") != NULL,
-          "Settings on a 144 Hz display shows the refresh-rate advisory and still fits");
+              strstr(dump, "\"VSync\"") != NULL,
+          "Settings Display on a 144 Hz display shows the refresh-rate advisory under VSync and still fits");
+    g_flow_settings_narrow_open = false;
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
               strstr(dump, "Your display runs at") == NULL,
           "Settings on a 60 Hz display shows no refresh-rate advisory");
@@ -5594,9 +5680,14 @@ static void test_settings_pages(void) {
               PLAYER_UI_ACTION_OPEN_ABOUT,
           "the ABOUT tab on Settings opens About");
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
-              strstr(dump, "\"2X (960X544)\"") != NULL && strstr(dump, "\"80%\"") != NULL &&
+              strstr(dump, "\"2X (960X544)\"") != NULL &&
               strstr(dump, "apply the next time a game starts") != NULL,
-          "Settings shows each value on the button that changes it");
+          "Settings Display shows each value on the button that changes it");
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_SOUND;
+    CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
+              strstr(dump, "\"80%\"") != NULL,
+          "Settings Sound shows volume on its level row");
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
     CHECK(flow_case_fits(FLOW_SETTINGS_ACCESSIBILITY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"INTERFACE: 125%\"") != NULL &&
               strstr(dump, "\"TEXT SIZE: LARGER\"") != NULL &&
@@ -5943,12 +6034,14 @@ static void test_settings_pages(void) {
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS;
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
               strstr(dump, "Ace Mode") == NULL &&
               strstr(dump, "\"ENHANCED: OPTIONS\"") != NULL &&
               activate_flow_button(PLAYER_UI_ID_SETTINGS_ACE, FLOW_SETTINGS).kind ==
                   PLAYER_UI_ACTION_NONE,
-          "Settings shows one Play mode row that opens Settings > Enhanced");
+          "Settings Game defaults shows one Play mode row that opens Settings > Enhanced");
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
     CHECK(dump_flow_case(FLOW_SETTINGS_ACE, dump, sizeof(dump)) &&
               strstr(dump, "Enhanced adds modern touches") != NULL,
           "Settings > Enhanced says what Enhanced is");
@@ -5974,14 +6067,14 @@ static void test_settings_pages(void) {
        developer page offer no switch, News or Reports button. #4259: their one line tells the
        player to turn on online features in Settings, never that none are built. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              strstr(dump, "Turn on online features in Settings.") != NULL &&
+              strstr(dump, "Online features are off by default.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL && strstr(dump, "NEWS:") == NULL &&
-              strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
+              strstr(dump, "REPORTS:") == NULL &&
               strstr(dump, "\"ONLINE PLAY: ") != NULL &&
               activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
                   PLAYER_UI_ACTION_NONE,
-          "Online and developer shows one plain line instead of an inert online switch");
+          "Online shows off-by-default fact instead of an inert online switch");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
@@ -6022,26 +6115,22 @@ static void test_settings_pages(void) {
        a build that cannot; and a stored On there keeps its row so it can be turned off. */
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"DISCORD STATUS: OFF\"") != NULL &&
-              strstr(dump, "through the Discord app on this") != NULL &&
+              dump_text_says(dump, "Shows your game in the local Discord app.") &&
               strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
               strstr(dump, "thumbnails.libretro.com") != NULL,
-          "Online and developer offers Discord status and opt-in cover art, off by default");
+          "Online offers Discord status and opt-in cover art, off by default");
     {
-        /* Focus reaches every active row in order, including Cheat database. */
+        /* Focus reaches every active Online row in order, then Back. */
         static const NkUiId expected_order[] = {
-            PLAYER_UI_ID_SETTINGS_DEVELOPER,
-            PLAYER_UI_ID_SETTINGS_DISCORD,
-            PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
-            PLAYER_UI_ID_SETTINGS_CHEATS,
-            PLAYER_UI_ID_SETTINGS_CHEAT_DB,
-            PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
+            PLAYER_UI_ID_SETTINGS_DISCORD,
+            PLAYER_UI_ID_SETTINGS_BACK
         };
         NkUi *ui = NULL;
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
         CHECK(ui != NULL && nk_ui_focused(ui) == expected_order[0],
-              "Online and developer starts focus on Developer mode");
+              "Online starts focus on Online play");
         for (size_t step = 1u;
              ui != NULL && step < sizeof(expected_order) / sizeof(expected_order[0]); ++step) {
             push_nav(ui, NK_UI_DIR_DOWN);
@@ -6049,49 +6138,35 @@ static void test_settings_pages(void) {
             (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
             (void)nk_ui_end(ui);
             CHECK(nk_ui_focused(ui) == expected_order[step],
-                  "Down reaches every enabled Online and developer control in order");
+                  "Down reaches every enabled Online control in order");
         }
-        if (ui != NULL) {
-            push_nav(ui, NK_UI_DIR_LEFT);
-            nk_ui_begin(ui, 0.0);
-            (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
-            (void)nk_ui_end(ui);
-            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_BACK,
-                  "Left from Developer log reaches Back on Online and developer");
-            nk_ui_destroy(ui);
-        }
+        if (ui != NULL) nk_ui_destroy(ui);
     }
     {
-        /* Optional and standard rows fit together and keep distinct focusable controls. */
+        /* Optional and standard Online rows fit together and keep distinct focusable controls. */
         NkUiConfig config;
         NkUiTextBackend text = screen_test_text_backend();
         PlayerUiSettingsModel six;
         const NkUiDrawList *draw = NULL;
         static const NkUiId full_order[] = {
             PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-            PLAYER_UI_ID_SETTINGS_DEVELOPER,
-            PLAYER_UI_ID_SETTINGS_DISCORD,
-            PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
-            PLAYER_UI_ID_SETTINGS_CHEATS,
-            PLAYER_UI_ID_SETTINGS_CHEAT_DB,
-            PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
+            PLAYER_UI_ID_SETTINGS_DISCORD,
+            PLAYER_UI_ID_SETTINGS_BACK
         };
         memset(&config, 0, sizeof(config));
         config.host = NK_UI_HOST_LAUNCHER;
         config.text = &text;
         NkUi *ui = screen_ui_create(&config);
-        CHECK(ui != NULL, "create UI for the populated Online and developer layout");
+        CHECK(ui != NULL, "create UI for the populated Online layout");
         if (ui != NULL) {
             set_test_viewport(ui, 1280, 800);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
             six.online_mode = true;
-            six.developer_mode = true;
             six.discord_available = true;
             six.discord_presence = true;
-            six.nickname = "Player";
             six.online_play = true;
             six.online_play_row_value = "On (socom.cc)";
             six.download_cover_art = true;
@@ -6106,11 +6181,11 @@ static void test_settings_pages(void) {
                       strstr(dump, "\"ONLINE MODE: ON\"") != NULL &&
                       strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
-                      strstr(dump, "\"CHEAT DATABASE: OPEN\"") != NULL,
-                  "the optional and standard Online and developer rows fit together");
+                      strstr(dump, "\"DISCORD STATUS: ON\"") != NULL,
+                  "the optional and standard Online rows fit together");
             for (size_t step = 0u; step < sizeof(full_order) / sizeof(full_order[0]); ++step) {
                 CHECK(nk_ui_focused(ui) == full_order[step],
-                      "the populated Online and developer layout visits every control in order");
+                      "the populated Online layout visits every control in order");
                 if (step + 1u < sizeof(full_order) / sizeof(full_order[0])) {
                     push_nav(ui, NK_UI_DIR_DOWN);
                     nk_ui_begin(ui, 0.0);
@@ -6118,12 +6193,6 @@ static void test_settings_pages(void) {
                     (void)nk_ui_end(ui);
                 }
             }
-            push_nav(ui, NK_UI_DIR_LEFT);
-            nk_ui_begin(ui, 0.0);
-            (void)player_ui_screen_settings(ui, &six);
-            (void)nk_ui_end(ui);
-            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_BACK,
-                  "Left from Developer log reaches Back in the populated layout");
             nk_ui_destroy(ui);
         }
     }
@@ -6277,9 +6346,10 @@ static void test_settings_pages(void) {
               "each Settings page fits the 960 x 540 minimum window");
     }
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "\"DONE\"") != NULL &&
-              strstr(dump, "\"BUILD TOOLS AND CACHE\"") != NULL,
-          "Done and every Settings button are on screen at 960 x 540");
+              strstr(dump, "\"DISPLAY\"") != NULL &&
+              strstr(dump, "\"STORAGE\"") != NULL &&
+              strstr(dump, "\"SUPPORT\"") != NULL,
+          "every Settings category is on screen at 960 x 540");
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"REUSE COMPILED LIBRARIES: ON\"") != NULL &&
               strstr(dump, "\"REMOVE BUILD TOOLS\"") != NULL &&
@@ -6298,9 +6368,13 @@ static void test_settings_pages(void) {
                                              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
                                              "Reuses each compiled library"),
           "Settings > Build cache keeps the Share libraries sentence beside its button at design size");
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_SUPPORT;
+    g_flow_settings_narrow_open = true;
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"CHECK FOR UPDATES\"") != NULL,
-          "Settings has CHECK FOR UPDATES at 960 x 540");
+          "Settings Support has CHECK FOR UPDATES at 960 x 540");
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
+    g_flow_settings_narrow_open = false;
     CHECK(flow_case_fits(FLOW_SETTINGS_UPDATES, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "Version 0.1.0 is out.") != NULL &&
               strstr(dump, "0.1.0 (pre-release, 2026-11-04)") != NULL &&
@@ -6332,12 +6406,14 @@ static void test_settings_pages(void) {
    PSP fonts and shows every slot's status, with the plain hint. */
 static void test_psp_fonts_page(void) {
     static char dump[CASE_DUMP_CAP];
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
     CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_FONTS, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_SETTINGS &&
               (PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_FONTS,
                                                        FLOW_SETTINGS).primary ==
               PLAYER_UI_SETTINGS_OPEN_FONTS,
-          "Settings opens PSP fonts");
+          "Settings Storage opens PSP fonts");
+    g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
     CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_PSP_FONTS,
                                                    FLOW_SETTINGS_FONTS).primary ==
               PLAYER_UI_SETTINGS_PSP_FONTS,
@@ -6759,7 +6835,6 @@ static void test_controller_mouse_aim(void) {
     }
     CHECK(dump_flow_case(FLOW_CONTROLLER_AIM, dump, sizeof(dump)) &&
               strstr(dump, "MOUSE AIMING \xC2\xB7 CONTROLLER DEFAULTS") != NULL &&
-              strstr(dump, "\"Aim with the mouse\"") != NULL &&
               strstr(dump, "\"Mouse aim\"") != NULL && strstr(dump, "\"Speed 100%\"") != NULL &&
               strstr(dump, "\"Smoothing 0%\"") != NULL &&
               strstr(dump, "\"Invert left and right\"") != NULL &&
@@ -6850,7 +6925,7 @@ static void test_controller_mouse_aim(void) {
                 bool on = aim_pages[p] == FLOW_CONTROLLER_AIM_ON;
                 const char *const words[] = {
                     /* "starts." ends the lead: its three lines are not cut short. */
-                    "Aim with the mouse", "Uses the mouse to move the PSP stick", "starts.", "Mouse aim",
+                    "Mouse aim", "Uses the mouse to move the PSP stick", "starts.",
                     on ? "Speed 1000%" : "Speed 100%", on ? "Smoothing 95%" : "Smoothing 0%",
                     "Invert left and right", "Invert up and down", "DONE",
                     on ? "CUSTOM FOR TEST00005" : "CONTROLLER DEFAULTS"
@@ -9578,8 +9653,6 @@ static void test_online_page_on_state_and_lead(void) {
     static const char k_long_host[] =
         "weekend-league-relay-for-players-who-meet-every-friday-and-sund."
         "the-longest-host-name-this-player-accepts-for-own-serve.example";
-    static const char k_warning[] =
-        "RetroAchievements stays off until you turn it on and agree to what is sent.";
     for (int pass = 0; pass < 2; ++pass) {
         NkUiConfig config;
         NkUiTextBackend text = screen_test_text_backend();
@@ -9618,7 +9691,8 @@ static void test_online_page_on_state_and_lead(void) {
             CHECK(strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "ON: SOCOM") == NULL,
                   "Online play's button names its server in parentheses, one colon");
-            CHECK(dump_says(dump, k_warning), "the RetroAchievements warning shows while it is off");
+            CHECK(dump_says(dump, "Online features are off by default."),
+                  "Online page shows the off-by-default lead");
         } else {
             CHECK(strstr(dump, "\"ONLINE PLAY: ON\"") != NULL,
                   "a host too wide for the button leaves it reading ONLINE PLAY: ON");
@@ -9639,8 +9713,8 @@ static void test_online_page_on_state_and_lead(void) {
                       "that host shows whole in the row's sentence, and nothing ends in an "
                       "ellipsis");
             }
-            CHECK(!dump_says(dump, k_warning),
-                  "the RetroAchievements warning is gone once it is on");
+            CHECK(dump_says(dump, "Online features are off by default."),
+                  "Online page keeps the calm off-by-default lead");
         }
         {
             const uint32_t accent = nk_ui_theme(ui)->accent_dark;
@@ -11068,7 +11142,7 @@ static int capture_screens(const char *directory) {
             {FLOW_WIZ_GUIDED, "wizard-needs-files", PLAYER_UI_ID_WIZARD_PRIMARY},
             {FLOW_DISC_UNSUPPORTED, "disc-unsupported", PLAYER_UI_ID_DISC_PRIMARY},
             {FLOW_SETTINGS, "settings", PLAYER_UI_ID_SETTINGS_RESOLUTION},
-            {FLOW_SETTINGS_ONLINE, "settings-online", PLAYER_UI_ID_SETTINGS_DEVELOPER},
+            {FLOW_SETTINGS_ONLINE, "settings-online", PLAYER_UI_ID_SETTINGS_ONLINE_PLAY},
             {FLOW_SETTINGS_ONLINE_PLAY, "settings-online-play",
              PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE},
             {FLOW_SETTINGS_ONLINE_PLAY_CARD, "settings-online-play-card",
@@ -14502,6 +14576,8 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     if (ui == NULL) return false;
     set_test_viewport(ui, 1280, 800);
     memset(&settings, 0, sizeof(settings));
+    settings.category = g_flow_settings_category;
+    settings.narrow_category_open = g_flow_settings_narrow_open;
     settings.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
     settings.current_version = "0.0.5";
     settings.update_step = step;
@@ -14947,6 +15023,10 @@ int main(int argc, char **argv) {
     test_title_narrow_960x540_stacks_above_fold();
     test_cheats_singular_plural_and_empty_copy();
     test_about_date_uses_written_month_and_unified_trademark();
+    test_settings_rail_fits_1280x800_and_960x540_without_clipping();
+    test_settings_online_omits_developer_and_yellow_banner();
+    test_settings_online_rows_do_not_truncate();
+    test_settings_consent_headlines_ask_decision();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

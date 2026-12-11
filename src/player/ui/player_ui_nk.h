@@ -883,8 +883,26 @@ typedef enum {
     PLAYER_UI_UPDATE_FAILED
 } PlayerUiUpdateStep;
 
+typedef enum {
+    PLAYER_UI_SETTINGS_CAT_DISPLAY = 0,
+    PLAYER_UI_SETTINGS_CAT_SOUND,
+    PLAYER_UI_SETTINGS_CAT_CONTROLS,
+    PLAYER_UI_SETTINGS_CAT_ACCESSIBILITY,
+    PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS,
+    PLAYER_UI_SETTINGS_CAT_ONLINE,
+    PLAYER_UI_SETTINGS_CAT_STORAGE,
+    PLAYER_UI_SETTINGS_CAT_SUPPORT,
+    PLAYER_UI_SETTINGS_CAT_COUNT
+} PlayerUiSettingsCategory;
+
 typedef struct {
     PlayerUiSettingsPage page;
+    PlayerUiSettingsCategory category;
+    PlayerUiSettingsCategory *category_chosen;
+    bool narrow_category_open;
+    bool *narrow_category_open_out;
+    const char *data_root_line;
+    const char *credential_store_name;
     /* Main page: the current value of each control, in words */
     const char *resolution;         /* "2x (960x544)" */
     const char *pacing;             /* "PSP timing" */
@@ -1558,6 +1576,8 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN = 0x45B2u,      /* its SIGN IN */
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
+    PLAYER_UI_ID_SETTINGS_CAT_BASE = 0x45C0u,         /* + category (0..7) in Settings rail */
+    PLAYER_UI_ID_SETTINGS_CAT_BACK = 0x45C8u,         /* narrow drill-in Back to category list */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,

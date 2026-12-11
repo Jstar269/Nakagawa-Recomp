@@ -128,6 +128,8 @@ struct PlayerUiNk {
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
+    PlayerUiSettingsCategory settings_category;
+    bool settings_narrow_open;
     /* The art rest: the card focus rests on and since when, and the game whose
        picture is behind the library (SIZE_MAX: none) and when it stopped being
        shown, so it is kept while it fades out. */
@@ -1866,15 +1868,28 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
+    model.category = player->settings_category;
+    model.narrow_category_open = player->settings_narrow_open;
+    model.data_root_line = player->data_root_line;
+    model.credential_store_name = model.host == NK_HOST_WINDOWS
+        ? NK_UI_STR(SETTINGS_CREDENTIAL_STORE_WINDOWS)
+        : NK_UI_STR(SETTINGS_CREDENTIAL_STORE_GENERIC);
     {
-        /* The tab is the page's session state: the screen hands a chosen one back here, apart
-           from the frame's action. */
+        /* The tab and Settings category are session UI state: the screen hands chosen values
+           back here, apart from the frame's action. */
         int chosen_tab = -1;
+        PlayerUiSettingsCategory chosen_cat = PLAYER_UI_SETTINGS_CAT_COUNT;
+        bool narrow_open = player->settings_narrow_open;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
+        model.category_chosen = &chosen_cat;
+        model.narrow_category_open_out = &narrow_open;
         action = player_ui_screen_settings(player->ui, &model);
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
             player->enhanced_tab = chosen_tab;
+        if (chosen_cat >= 0 && chosen_cat < PLAYER_UI_SETTINGS_CAT_COUNT)
+            player->settings_category = chosen_cat;
+        player->settings_narrow_open = narrow_open;
         return action;
     }
 }
@@ -2508,24 +2523,44 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_EXPERIMENTAL_TITLE:
             case VIEW_UNSUPPORTED_TITLE: focus = PLAYER_UI_ID_DISC_PRIMARY; break;
             case VIEW_SETTINGS:
-                /* Back from one of its pages, focus the button that opened it. */
-                focus = player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
-                    : player->last_view == VIEW_ACCESSIBILITY_SETTINGS
-                        ? PLAYER_UI_ID_SETTINGS_ACCESSIBILITY
-                    : player->last_view == VIEW_ACE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ACE_OPEN
-                    : player->last_view == VIEW_PREREQ_ABOUT ? PLAYER_UI_ID_SETTINGS_NOTICES
-                    : player->last_view == VIEW_BUILD_CACHE ||
-                            player->last_view == VIEW_CONFIRM_REMOVE_TOOLS
-                        ? PLAYER_UI_ID_SETTINGS_BUILD_CACHE
-                    : player->last_view == VIEW_PSP_FONTS ? PLAYER_UI_ID_SETTINGS_FONTS
-                    : player->last_view == VIEW_UPDATES ? PLAYER_UI_ID_SETTINGS_UPDATES
-                    : player->last_view == VIEW_PROBLEM_REPORT
-                        ? PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT
-                    : player->last_view == VIEW_CONFIRM_FACTORY_RESET
-                        ? PLAYER_UI_ID_SETTINGS_FACTORY_RESET
-                    : player->last_view == VIEW_CONTROLLER_SETTINGS
-                        ? PLAYER_UI_ID_SETTINGS_CONTROLLER
-                        : PLAYER_UI_ID_SETTINGS_RESOLUTION;
+                /* Back from one of its pages, restore the category and button that opened it. */
+                if (player->last_view == VIEW_ONLINE_SETTINGS ||
+                    player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_ONLINE;
+                    focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+                } else if (player->last_view == VIEW_ACCESSIBILITY_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_ACCESSIBILITY;
+                    focus = PLAYER_UI_ID_SETTINGS_ACCESSIBILITY;
+                } else if (player->last_view == VIEW_ACE_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS;
+                    focus = PLAYER_UI_ID_SETTINGS_ACE_OPEN;
+                } else if (player->last_view == VIEW_CHEAT_DB ||
+                           player->last_view == VIEW_CHEAT_DB_BUSY) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS;
+                    focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+                } else if (player->last_view == VIEW_BUILD_CACHE ||
+                           player->last_view == VIEW_CONFIRM_REMOVE_TOOLS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
+                    focus = PLAYER_UI_ID_SETTINGS_BUILD_CACHE;
+                } else if (player->last_view == VIEW_PSP_FONTS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
+                    focus = PLAYER_UI_ID_SETTINGS_FONTS;
+                } else if (player->last_view == VIEW_CONFIRM_FACTORY_RESET) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
+                    focus = PLAYER_UI_ID_SETTINGS_FACTORY_RESET;
+                } else if (player->last_view == VIEW_UPDATES) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_SUPPORT;
+                    focus = PLAYER_UI_ID_SETTINGS_UPDATES;
+                } else if (player->last_view == VIEW_PROBLEM_REPORT) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_SUPPORT;
+                    focus = PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT;
+                } else if (player->last_view == VIEW_CONTROLLER_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_CONTROLS;
+                    focus = PLAYER_UI_ID_SETTINGS_CONTROLLER;
+                } else {
+                    player->settings_narrow_open = false;
+                    focus = PLAYER_UI_ID_SETTINGS_RESOLUTION;
+                }
                 break;
             case VIEW_CONTROLLER_SETTINGS: {
                 /* Each calibration step is a screen of its own; the mapping
@@ -2583,17 +2618,12 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* The Online mode switch is drawn only while online mode is stored
-                   On (scr_settings.c); otherwise Developer mode is the first row.
-                   Coming back from the Online play page returns to its row. */
+                /* Online mode shows only while stored On; otherwise Online play is first. */
                 if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
-                } else if (player->last_view == VIEW_CHEAT_DB ||
-                           player->last_view == VIEW_CHEAT_DB_BUSY) {
-                    focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
                 } else {
                     focus = app->settings.online_mode ? PLAYER_UI_ID_SETTINGS_ONLINE_MODE
-                                                      : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                                                      : PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 }
                 break;
             case VIEW_CHEAT_DB:
