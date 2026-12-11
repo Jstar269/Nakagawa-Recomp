@@ -4737,23 +4737,6 @@ static float player_prepare_build_fraction(const PackageBuildSession *session) {
    nothing for a long time). */
 #define PLAYER_PREPARE_HEARTBEAT_MS 30000u
 
-/* The same package age check as the launcher's "built by an older Nakagawa" prompt, run
-   here once for this game, so a new release builds its game again. Nothing is shown or saved. */
-static bool player_prepare_package_outdated(PlayerApp *app, const GameRecord *game) {
-    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
-    if (!scan) return false;
-    bool outdated = false;
-    if (player_app_outdated_scan_begin(app, scan)) {
-        player_outdated_scan_run(scan);
-        for (int i = 0; i < scan->count; i++) {
-            if (scan->outdated[i] && strcmp(scan->disc_ids[i], game->disc_id) == 0) outdated = true;
-        }
-        app->outdated.scan_running = false;
-    }
-    free(scan);
-    return outdated;
-}
-
 /* One package of --prepare: the one app->games[index] selects now (its authentic package, or
  * the Ace build its enhancement_package_id names), built through the same session as BUILD
  * PACKAGE while this thread waits for its child, and counted only once it validates. A package
@@ -4862,11 +4845,12 @@ static int player_prepare_build(PlayerApp *app) {
     char selected[sizeof(game->enhancement_package_id)];
     snprintf(selected, sizeof(selected), "%s", game->enhancement_package_id);
     const bool selected_hook_only = game->enhancement_hook_only;
-    const bool outdated = player_prepare_package_outdated(app, game);
     const float authentic_span = selected[0] ? 0.40f : 0.80f;
 
     game->enhancement_package_id[0] = '\0';
     game->enhancement_hook_only = false;
+    /* Each of the two packages is kept or built again on its own age (#4325). */
+    bool outdated = player_app_selected_package_outdated(app, game);
     int code = player_prepare_build_package(app, index, outdated, 0.20f, authentic_span,
                                             "the game", "Already built: the game");
     if (code == 0 && selected[0]) {
@@ -4874,6 +4858,7 @@ static int player_prepare_build(PlayerApp *app) {
         snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s",
                  selected);
         game->enhancement_hook_only = selected_hook_only;
+        outdated = player_app_selected_package_outdated(app, game);
         code = player_prepare_build_package(app, index, outdated, 0.20f + authentic_span, 0.40f,
                                             "its Ace build", "Already built: its Ace build");
     }
