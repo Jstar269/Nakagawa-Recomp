@@ -824,22 +824,27 @@ int sdl3vk_pause_input_selftest(void) {
     desc.name = "Nakagawa pause selftest pad";
     /* A real controller plugged into the PC is not the test's to read (#4322). Only the pads this
      * check attaches are opened for its duration: a pad opened before it started is closed, and
-     * the pad filter refuses any other. The stand-in below is a virtual pad that is not the
+     * the pad filter refuses any other. The stand-in is a virtual pad that is not the
      * test's own, attached before the test's pad and connected for the whole check, as a
      * controller the player has plugged in would be. */
-    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
-    s_pad_filter_on = 1;
-    s_pad_filter_count = 0;
     SDL_VirtualJoystickDesc extra_desc = desc;
     extra_desc.name = "Nakagawa pause selftest stand-in for a real pad";
     SDL_JoystickID extra_id = SDL_AttachVirtualJoystick(&extra_desc);
+    if (!extra_id) {
+        fprintf(stderr, "pause_input_selftest: stand-in gamepad unavailable: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        return 0;
+    }
+    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
     if (id) pause_test_allow_pad(id);
     if (!joy) {
         fprintf(stderr, "pause_input_selftest: virtual gamepad unavailable: %s\n", SDL_GetError());
         if (id) SDL_DetachVirtualJoystick(id);
-        if (extra_id) SDL_DetachVirtualJoystick(extra_id);
+        SDL_DetachVirtualJoystick(extra_id);
         s_pad_filter_on = 0;
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         return 0;
@@ -1023,7 +1028,7 @@ int sdl3vk_pause_input_selftest(void) {
                 "returning to foreground left window minimized");
 
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
-    if (extra_id) SDL_DetachVirtualJoystick(extra_id);
+    SDL_DetachVirtualJoystick(extra_id);
     s_pad_filter_on = 0;
     s_pad_filter_count = 0;
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
