@@ -16983,8 +16983,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         PlayerRebuildEntry *entry = &queue->entries[active];
         if (app->build_session.is_building) {
             /* The build the queue asked for, possibly started again after the
-               tool download: adopt its session. */
+               tool download: adopt its session. The download itself runs in
+               the session the queue's start made, with the title's disc ID,
+               and is not the build (#4309). */
             if (queue->build_generation == 0 &&
+                !player_app_build_session_is_prerequisite_fetch(app) &&
                 strcmp(app->build_session.disc_id, entry->disc_id) == 0) {
                 queue->build_generation = app->build_session.session_generation;
             }

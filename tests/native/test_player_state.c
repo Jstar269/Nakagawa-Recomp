@@ -3992,6 +3992,30 @@ static int player_state_package_builder_child(int argc, char **argv) {
     return 93;
 }
 
+/* The build tools' fetcher as package_builder_start_prerequisite_fetch starts it. It puts
+   the two tools a build looks for into the data root and reports the install complete; in
+   "cancelled" mode it stops before either, as a fetcher told to cancel does. */
+static int player_state_prerequisite_fetcher_child(void) {
+    const char *data_root = getenv("NK_PREREQ_DATA_ROOT");
+    const char *progress_path = getenv("NK_PREREQ_PROGRESS_FILE");
+    const char *mode = getenv("NAKAGAWA_TEST_PREREQ_FETCH_MODE");
+    if (!data_root || !data_root[0] || !progress_path || !progress_path[0]) return 99;
+    if (mode && strcmp(mode, "cancelled") == 0) return 1;
+    static const char *const tools[] = { "gcc.exe", "mingw32-make.exe" };
+    char sep = nk_platform_path_separator();
+    char bin[NK_MAX_PATH];
+    int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin", data_root,
+                     sep, sep, sep, sep);
+    if (n < 0 || (size_t)n >= sizeof(bin) || !nk_platform_mkdir_p(bin)) return 99;
+    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
+        char tool[NK_MAX_PATH + 32];
+        snprintf(tool, sizeof(tool), "%s%c%s", bin, sep, tools[i]);
+        write_text_file(tool, "fixture\n");
+    }
+    write_text_file(progress_path, "{\"event\": \"install-complete\"}\n");
+    return 0;
+}
+
 static void append_test_text_file(const char *path, const char *text) {
     FILE *file = fopen(path, "ab");
     assert(file != NULL);
@@ -5744,6 +5768,238 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     printf("[PLAYER_STATE_TEST] a newer build queue file stays untouched PASS\n");
 }
 
+/* One queue step on a PC with no build tools: none on PATH and, on Windows, none in the
+   data root. PATH comes back before any child starts. */
+static void queue_step_without_build_tools(PlayerApp *app, const char *user_root) {
+    bool had_path = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+#if defined(_WIN32) || defined(_WIN64)
+    static const char *const tools[] = { "gcc.exe", "mingw32-make.exe" };
+    char sep = nk_platform_path_separator();
+    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
+        char tool[NATIVE_TEST_PATH_MAX + 192];
+        snprintf(tool, sizeof(tool), "%s%cprerequisites%cmsys64%cucrt64%cbin%c%s", user_root,
+                 sep, sep, sep, sep, sep, tools[i]);
+        if (nk_platform_file_exists(tool)) assert(nk_remove_utf8(tool) == 0);
+    }
+#else
+    (void)user_root;
+#endif
+    nk_ps_set_env("PATH", "");
+    player_app_rebuild_queue_step(app);
+    restore_environment_value("PATH", saved_path, had_path);
+    free(saved_path);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* DOWNLOAD on the consent card, then what main.c's player_update_prerequisite_operation
+   does with it, to the fetcher's exit. The queue steps once while the fetcher runs, as it
+   does every frame. The fetcher is this binary (player_state_prerequisite_fetcher_child). */
+static void queue_run_tool_download(PlayerApp *app, const char *user_root, bool cancel) {
+    char python[NK_MAX_PATH];
+    char cli[NK_MAX_PATH];
+    char logs[NK_MAX_PATH];
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD);
+    assert(package_builder_find_python_in_root(app->install_root, user_root, python,
+                                               sizeof(python)));
+    assert(package_builder_find_cli(app->install_root, cli, sizeof(cli)));
+    assert(player_app_logs_dir(logs, sizeof(logs)));
+    nk_ps_set_env("NAKAGAWA_TEST_PREREQ_FETCH_MODE", cancel ? "cancelled" : NULL);
+    app->prerequisite_session_generation = app->build_session.session_generation;
+    assert(package_builder_start_prerequisite_fetch(&app->build_session, python, cli, user_root,
+                                                    logs, false) == NK_OK);
+    app->prerequisite_fetcher_started = true;
+    assert(app->build_session.is_building);
+    player_app_rebuild_queue_step(app);
+    if (cancel) {
+        player_app_prereq_cancel(app);
+        package_builder_request_prerequisite_cancel(&app->build_session,
+                                                    app->build_session.cancel_file_path);
+    }
+    poll_player_package_build_to_terminal(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PREREQ_FETCH_MODE", NULL);
+    app->prerequisite_fetcher_started = false;
+    if (cancel) {
+        assert(app->prerequisites.cancel_requested);
+        player_app_prereq_finish_cancel(app);
+    } else {
+        assert(app->build_session.prerequisite_install_complete);
+        assert(!app->build_session.is_failed && !app->build_session.is_complete);
+        player_app_prereq_complete(app);
+    }
+}
+#endif
+
+/* #4309: a queued build that first has to download the build tools. The download runs in
+ * the build session the queue's start made, and the queue took it for the build: the build
+ * that followed was never the queue's, so the queue paused after that one game, and a
+ * download cancelled part-way left it showing a build for good. A build that cannot start,
+ * and a cancelled download, still pause the queue. The calls between the queue's steps are
+ * main.c's, in its order. On entry nothing is queued and the four games are
+ * test_build_queue's. */
+static void test_build_queue_tool_download(PlayerApp *app, const char *user_root) {
+    char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char second_iso[NATIVE_TEST_PATH_MAX + 128];
+    char queue_path[MAX_PATH_LEN];
+    char reason[2048];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    GameRecord *second = &app->games[3];
+
+    assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+    assert(!queue->active && !nk_platform_file_exists(queue_path));
+    /* Two games to build, neither with a package: ULUS99998, and ULUS99995, which gets a
+       disc image. */
+    static const char *const discs[] = { "ULUS99998", "ULUS99995" };
+    for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+        snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
+        if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+    }
+    int iso_length = snprintf(second_iso, sizeof(second_iso), "%s%cqueue-second.iso", user_root,
+                              sep);
+    assert(iso_length > 0 && (size_t)iso_length < sizeof(second->iso_path));
+    write_player_package_preflight_iso(second_iso, second->disc_id, second->title_name, false);
+    memcpy(second->iso_path, second_iso, (size_t)iso_length + 1u);
+    second->iso_size_bytes = (uint64_t)nk_platform_get_file_size(second_iso);
+    second->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    second->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    write_experimental_profile_fixture(user_root, second->disc_id, second->title_id,
+                                       second->selected_executable, FIXTURE_SHA256);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_MISSING);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    assert(player_app_build_queue_add(app, 0));
+    assert(player_app_build_queue_add(app, 3));
+    assert(queue->active && queue->count == 2);
+    assert(queue->entries[0].kind == PLAYER_QUEUE_BUILD &&
+           queue->entries[1].kind == PLAYER_QUEUE_BUILD);
+
+    /* No tools, and none to be had: the fixture tree lists no download, and off Windows
+       there is none. The card says why, and the queue waits for Resume. */
+    queue_step_without_build_tools(app, user_root);
+    assert(!app->build_session.is_building && app->active_view == VIEW_ERROR);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(strcmp(app->last_error.error_code, "PREREQUISITE_MANIFEST_INVALID") == 0);
+#else
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+#endif
+    assert(queue->active && queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    assert(player_app_build_queue_resume(app));
+    printf("[PLAYER_STATE_TEST] a queued build that cannot start pauses the queue PASS\n");
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* Only Windows has the download. Its consent card opens for the first game, and the
+       queue waits behind it. */
+    write_tree_file(app->install_root, "assets/prereq_manifest.json",
+        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
+        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
+        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+    queue_step_without_build_tools(app, user_root);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
+    assert(strcmp(app->prerequisites.disc_id, "ULUS99998") == 0);
+    assert(!app->build_session.is_building && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && !queue->paused);
+
+    /* CANCEL on the card: the build never ran, so the queue waits for Resume. */
+    player_app_prereq_cancel(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->paused && !app->build_session.is_building);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(player_app_build_queue_resume(app));
+
+    /* CANCEL while it downloads: the same. */
+    queue_step_without_build_tools(app, user_root);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    queue_run_tool_download(app, user_root, true);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+    assert(!player_app_apply_build_outcome(app));
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->paused && !app->build_session.is_building);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(player_app_build_queue_resume(app));
+    printf("[PLAYER_STATE_TEST] a cancelled tool download pauses the build queue PASS\n");
+
+    /* DOWNLOAD: the tools install, and main.c starts the build the card was for. */
+    queue_step_without_build_tools(app, user_root);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    queue_run_tool_download(app, user_root, false);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    assert(!player_app_build_session_is_prerequisite_fetch(app));
+#else
+    player_app_rebuild_queue_step(app);
+#endif
+    assert(app->build_session.is_building);
+    assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    assert(!player_app_apply_build_outcome(app));
+    player_app_rebuild_queue_step(app);                            /* one build at a time */
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING && !queue->paused);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* The check main.c runs after a build; its outcome reaches the queue for the queue's
+       own build only. */
+    player_app_runtime_package_cache_invalidate(app);
+    bool first_ok = player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                                        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    assert(first_ok);
+    if (player_app_rebuild_queue_owns_build(app)) {
+        player_app_rebuild_queue_build_checked(app, first_ok);
+    }
+    /* The second game starts by itself. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    app->active_view = VIEW_LIBRARY;
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
+    assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* The synthetic child wrote no package for it, so its check fails; the queue ends. */
+    player_app_runtime_package_cache_invalidate(app);
+    bool second_ok = player_app_validate_runtime_package(app, second, NULL, reason,
+                                                         sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    assert(!second_ok);
+    player_app_rebuild_queue_build_checked(app, second_ok);
+    assert(queue->entries[1].state == PLAYER_REBUILD_FAILED);
+    assert(!queue->active && !nk_platform_file_exists(queue_path));
+    printf("[PLAYER_STATE_TEST] the build queue goes on to the next game after a tool "
+           "download PASS\n");
+
+#if defined(_WIN32) || defined(_WIN64)
+    snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
+    assert(nk_remove_utf8(path) == 0);
+#endif
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    memset(queue, 0, sizeof(*queue));
+    assert(nk_remove_utf8(second_iso) == 0);
+}
+
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
  * experimental title with a valid package and a disc in place; install_root
@@ -6020,6 +6276,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
 
     memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
     test_build_queue(app, user_root);
+    test_build_queue_tool_download(app, user_root);
 
     app->game_count = 1;
     memset(&app->outdated, 0, sizeof(app->outdated));
@@ -21200,6 +21457,9 @@ int main(int argc, char **argv) {
                 fprintf(starts, "%s\n", argv[0]);
                 fclose(starts);
             }
+        }
+        if (strstr(argv[2], "tools.nk_core.prereq_fetcher") != NULL) {
+            return player_state_prerequisite_fetcher_child();
         }
         static const char python_probe[] =
             "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
