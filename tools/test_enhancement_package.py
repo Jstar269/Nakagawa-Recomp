@@ -9934,6 +9934,10 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "        wait_permitted = 1; site(s);\n"
                 "        printf(\"%u %u %u\\n\", waits, skips, s->r[2]); return 0;\n"
                 "    }\n"
+                "    if (argc == 4 && strcmp(argv[3], \"negative\") == 0) {\n"
+                "        counter = UINT32_MAX; site(s);\n"
+                "        printf(\"%u %u\\n\", waits, skips); return 0;\n"
+                "    }\n"
                 "    unsigned updates = 0, ahead = 0;\n"
                 "    while (vblanks < 600u) {\n"
                 "        nk_enhancement_updates++;\n"
@@ -10005,6 +10009,16 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                     out = _run([str(tested), "1", "1", mode], check=True, capture_output=True, text=True).stdout
                     self.assertEqual([int(v) for v in out.split()], expected)
 
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_wait_skip_preserves_compare_signedness(self) -> None:
+        for opcode, expected in ((0x0A, [1, 0]), (0x0B, [0, 1])):
+            with self.subTest(opcode=opcode), tempfile.TemporaryDirectory() as tmp_dir:
+                self._put(self.loader + self.CMP_OFFSET, (opcode << 26) | (_TF_LOOP[2] & 0x03FFFFFF))
+                self.elf = bytes(self.data)
+                tested, _ = self._pacing_exe(Path(tmp_dir))
+                out = _run([str(tested), "1", "1", "negative"], check=True, capture_output=True, text=True).stdout
+                self.assertEqual([int(v) for v in out.split()], expected)
+
     def test_package_refusals(self) -> None:
         def refused(pkg: dict[str, Any]) -> str:
             with self.assertRaises(enhancement_package.EnhancementPackageError) as ctx:
@@ -10034,9 +10048,11 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
             (self.loader + 20, 0x24020005, "is not loaded by an lw from an absolute address"),
             # False does not leave the loop forward.
             (self.loader + 28, 0x1420FFF7, "is not a forward beq"),
+            # Even at the original forward target, bne exits on true instead of false.
+            (self.loader + 28, 0x14200003, "is not a forward beq"),
         ]
         for addr, word, message in cases:
-            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp_dir:
+            with self.subTest(word=f"0x{word:08x}", message=message), tempfile.TemporaryDirectory() as tmp_dir:
                 saved = bytes(self.data)
                 self._put(addr, word)
                 self.elf = bytes(self.data)
