@@ -715,7 +715,8 @@ class InstalledCopyGapTests(unittest.TestCase):
     def about_for(self, **kwargs: object) -> str:
         plan = rb.build_plan(self.fx.inputs(**kwargs), IDENTITY, self.staged, now=NOW, doctor=no_doctor,
                              gpu=no_gpu, memory=lambda: 16 * 1024 ** 3)
-        return next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
+        data: bytes = next(e for e in plan.entries if e.arcname == "about.txt").data
+        return data.decode("utf-8")
 
     def test_about_names_the_build_commit_and_the_region_of_the_disc_id(self) -> None:
         """about.txt takes the commit the player was built from, and the region the disc id states."""
