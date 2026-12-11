@@ -669,6 +669,55 @@ def _longjmp_through_a_computed_call() -> tuple[int, ...]:
     return words
 
 
+# _eh_return_into_a_landing_pad: F's try, its landing pad L, T (__cxa_throw), U (the unwinder).
+_EH_F, _EH_L, _EH_DONE, _EH_T = 0x1010, 0x1028, 0x102C, 0x1038
+
+
+def _eh_return_into_a_landing_pad(*, computed_call: bool = False,
+                                  seeded: bool = True) -> tuple[int, tuple[int, ...]]:
+    """A throw caught in F: U returns into F's landing pad L through GCC's eh_return epilogue.
+
+    F lowers $sp by 0x40 and calls T; T lowers it by 0x20 and calls U. U lowers it by 0x30,
+    installs L as its own return address, sets a0 = 7 (the exception data) and loads the
+    adjustment 0x20 (T's frame) from memory into v1, then runs eh_return's epilogue:
+    `lw ra; addiu sp, 0x30; jr ra; addu sp, sp, v1`. L lands on F's live frame, sets
+    v0 = a0 + 0x100 and runs F's epilogue: natively v0 = 0x107, v1 = the harness $sp. The
+    word after F's `jal T` (v0 = 0xde0) runs only if T returns. L is the word after F's `j DONE`
+    delay slot, so discovery registers it as a body of its own either way. With ``seeded``, U
+    builds L as a constant (lui/ori); without it, U reads F's return address from T's frame and
+    adds the pad's offset, as the unwinder does from the call-site table. With
+    ``computed_call``, T calls U through `jalr $t9`. Returns (U's address, words).
+    """
+    t_body = ([_addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),
+               _lui(_T9, 0), _ori(_T9, _T9, 0), _jalr(_T9), _NOP]
+              if computed_call else
+              [_addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP), _jal(0), _NOP])
+    u = _EH_T + 4 * (len(t_body) + 3)
+    if computed_call:
+        t_body[3] = _ori(_T9, _T9, u)
+    else:
+        t_body[2] = _jal(u)
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x40), _sw(_RA, 0x3C, _SP),        # 0x1010 F (the try)
+        _jal(_EH_T), _NOP,                                   # 0x1018 the throw
+        _j(_EH_DONE), _addiu(_V0, 0, 0x0DE0),                # 0x1020 only if T returned
+        _addiu(_V0, _A0, 0x100),                             # 0x1028 L: the landing pad
+        _lw(_RA, 0x3C, _SP), _jr(_RA), _addiu(_SP, _SP, 0x40),  # 0x102c DONE
+        *t_body,                                             # 0x1038 T
+        _lw(_RA, 0x1C, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _addiu(_SP, _SP, -0x30), _sw(_RA, 0x2C, _SP),        # U
+        *([_lui(_T8, 0), _ori(_T8, _T8, _EH_L)] if seeded else
+          [_lw(_T8, 0x30 + 0x1C, _SP), _addiu(_T8, _T8, _EH_L - 0x1020)]),
+        _sw(_T8, 0x2C, _SP),                                 # L as U's return address
+        _addiu(_T9, 0, 0x20), _sw(_T9, 0x10, _SP),           # the adjustment, in memory
+        _addiu(_A0, 0, 7), _lw(_V1, 0x10, _SP),
+        _lw(_RA, 0x2C, _SP), _addiu(_SP, _SP, 0x30),
+        _jr(_RA), _addu(_SP, _SP, _V1),                      # eh_return's epilogue
+        *([_jal(u), _NOP] if computed_call else []),         # never run: makes U an entry
+    ])
+    return u, words
+
+
 # _inline_call_into_a_piece: H's `jal K` (K unregistered, so the interpreter runs it inline),
 # K's `j P` (P native) and P's return into the rest of H, at H's resume after `jal K`.
 _INLINE_H, _INLINE_K, _INLINE_P = 0x1030, 0x1050, 0x1058
@@ -3112,6 +3161,59 @@ class GeneratedCallDepthTests(unittest.TestCase):
             "J2-no-live-frame-continuation", _longjmp_into_live_frame(), (0,),
             {"recomp.c": ("    if (returned->call_sp > sp) return 0;", "    return 0;")},
             lambda r: "AOT_RETURN_TARGET_MISMATCH" in r[0][1] and r[0][2].get("v0") != 0x107,
+        )
+
+    # --- eh_return: a C++ throw returns into a landing pad of a live frame (#3576) ----
+
+    def test_an_eh_return_lands_in_the_catching_frame(self):
+        # U's eh_return epilogue returns into F's landing pad L on F's live frame, and F
+        # returns to the harness with its frame released. Before (#3576): discovery registers
+        # L as a body of its own (the word after F's `j DONE` delay slot), the live-frame
+        # continuation's interpreter handed off to it at once, and L's exit restored the $sp
+        # it was entered at, F's frame, over the one F's epilogue had released: the harness
+        # came back with $sp 0x40 too low.
+        omit = lambda addr: (f"--omit-aot=0x{addr:08x}",)
+        cases = []
+        for seeded in (True, False):
+            for computed in (False, True):
+                u, words = _eh_return_into_a_landing_pad(computed_call=computed, seeded=seeded)
+                cases.append((f"seeded={seeded} computed={computed}", words, ()))
+        u, words = _eh_return_into_a_landing_pad()
+        cases += [("U interpreted", words, omit(u)),
+                  ("T interpreted", words, omit(_EH_T)),
+                  ("F interpreted", words, omit(_EH_F))]
+        u, words = _eh_return_into_a_landing_pad(seeded=False)
+        cases += [("T interpreted, unseeded", words, omit(_EH_T)),
+                  ("census, unseeded", words, ("--stack-census",))]
+        for name, words, args in cases:
+            with self.subTest(name):
+                generated, results = self._probe(words, (0,), codegen_args=args, timeout=30)
+                rc, output, fields = results[0]
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 0x107, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                self.assertGreater(fields.get("unwinds", 0), 0, output)
+                if not args:
+                    self.assertIn(f"sr_register(0x{_EH_L:08x}u", generated,
+                                  "the landing pad is no longer a body of its own")
+
+    def test_eh_return_mutants_fail_for_their_semantic(self):
+        u, words = _eh_return_into_a_landing_pad()
+        pad = " " * 49
+        owed = ("const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc,\n"
+                f"{pad}.entry_sp = boundary->call_sp,\n"
+                f"{pad}.owes_entry_sp = 1u }};")
+        # E1: the continuation owes nothing, as before #3576: L's exit leaves F's frame.
+        self._assert_mutant_fails(
+            "E1-continuation-owes-no-sp", words, (0,),
+            {"recomp.c": (owed, "const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc };")},
+            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
+        )
+        # E2: the continuation owes the $sp the guest restored (F's frame), not the call's.
+        self._assert_mutant_fails(
+            "E2-continuation-owes-the-resume-sp", words, (0,),
+            {"recomp.c": (".entry_sp = boundary->call_sp,", ".entry_sp = boundary->resume_sp,")},
+            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
         )
 
     def test_an_interpreted_longjmp_reaches_the_setjmp_frame(self):
