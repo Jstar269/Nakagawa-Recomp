@@ -3,7 +3,7 @@
 Status: step 1 of the implementation order is built (the switches, the wizard step and the developer log panel).
 The update check is built too, as its own opt-in feature outside online mode (see
 [Update check](#update-check)), as are [Discord status](#discord-status) and
-[RetroAchievements](#retroachievements), each with its own opt-in; news and reports are not. The player is offline unless the user asks
+[RetroAchievements](#retroachievements), each with its own opt-in. News and sending a report from inside the player are not built; the report links that open a browser are ([Reports](#reports)). The player is offline unless the user asks
 ([`SETUP.md`](SETUP.md#network-use)). This page is the contract the implementation follows. The launcher gets an update check, a reporting system and a news feed, all behind an
 **online mode** that the setup wizard asks about, and a **developer mode** that shows a developer log for
 diagnosing new issues.
@@ -24,10 +24,12 @@ diagnosing new issues.
   update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
-- **Offline stays complete.** Every feature works without online mode except news and reports. A network failure is
+- **Offline stays complete.** Every feature works without online mode except news and sending a report from inside the player, and
+  neither is built yet. The report links that open a browser, and the local problem report, need no online mode. A network failure is
   shown once, quietly, and never blocks the library or a game.
 - **Games stay offline.** Online mode is a launcher feature. The PSP network services a game calls stay fail-closed
-  whatever this setting says.
+  whatever this setting says. Only the separate opt-in [Online play](#online-play) feature connects a game's ad hoc
+  networking, and only to the server its card names.
 
 ## Setup wizard step: "Online and developer options"
 
