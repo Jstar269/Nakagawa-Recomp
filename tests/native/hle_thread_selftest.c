@@ -353,6 +353,8 @@ extern uint64_t sr_hle_test_audio_wait_total_us(void);
 extern void sr_hle_test_audio_refusal_note_reset(void);
 extern void sr_hle_test_audio_lead_reset(void);
 extern uint32_t sr_hle_test_audio_late_wake_us(void);
+extern uint32_t sr_hle_test_audio_late_wake_max_us(void);
+extern unsigned long sr_hle_test_audio_late_beyond(uint32_t ch);
 extern void sr_hle_test_audio_lead_feed(uint32_t vbl, int ch, int queued);
 extern unsigned long sr_hle_test_audio_lead_window(int *peak, uint32_t *peak_ch,
                                                    unsigned long *noqueue, long *last_ms);
@@ -646,6 +648,9 @@ static uint64_t s_audio_sim_us, s_audio_sim_next_pull_us;
 static unsigned long s_audio_sim_pulls;
 static uint64_t s_audio_sim_pushed_frames;
 static uint32_t s_audio_sim_late_us;          /* every guest wait ends this much late */
+static uint32_t s_audio_sim_stall_us;         /* and every s_audio_sim_stall_every-th this much later still */
+static uint32_t s_audio_sim_stall_every;
+static uint32_t s_audio_sim_waits;
 static unsigned long s_audio_silence_calls;   /* sr_audio_push_silence, device or not */
 static uint64_t s_audio_silence_frames;
 
@@ -721,6 +726,18 @@ int sr_audio_host_pull_frames(void) {
     return s_audio_sim_reported_pull >= 0 ? s_audio_sim_reported_pull : s_audio_sim_pull;
 }
 
+/* A blocking output's wait as the scheduler ends it on a loaded host: the guest clock and the
+ * device both move on by the wait, every wait ends s_audio_sim_late_us late, and every
+ * s_audio_sim_stall_every-th one s_audio_sim_stall_us later still, as when the scheduler's host
+ * thread was busy with host work (a GE list, a present) when the wait came due. */
+static void audio_sim_wait_on_a_busy_host(uint32_t us) {
+    uint32_t step = us;
+    if (s_audio_sim_stall_every && ++s_audio_sim_waits % s_audio_sim_stall_every == 0u)
+        step += s_audio_sim_stall_us;
+    s_vtime_us += (uint64_t)step + s_audio_sim_late_us;
+    audio_sim_advance(step);
+}
+
 static int s_audio_load_queue_silent = 1;
 static int s_audio_load_handoff[9];
 static int s_audio_load_pending_sound;
@@ -782,6 +799,9 @@ static void audio_fixture_reset(void) {
     s_audio_sim_pulls = 0u;
     s_audio_sim_pushed_frames = 0u;
     s_audio_sim_late_us = 0u;
+    s_audio_sim_stall_us = 0u;
+    s_audio_sim_stall_every = 0u;
+    s_audio_sim_waits = 0u;
     s_audio_silence_calls = 0u;
     s_audio_silence_frames = 0u;
 }
@@ -24244,6 +24264,103 @@ static void test_audio_host_hold_is_in_the_psmf_lead(void) {
     sr_hle_test_audio_reset();
     audio_fixture_reset();
     reset_fixture();
+}
+
+/* audio_sim_begin on a busy host: the guest clock follows device time, and one wait in `every` ends
+ * `stall_us` late (audio_sim_wait_on_a_busy_host). */
+static void audio_sim_begin_busy(AudioSimApi api, uint32_t frames, int pull, uint32_t stall_us, uint32_t every,
+                                 AudioSimRun *r) {
+    audio_sim_begin(api, frames, pull, -1, 0u, r);
+    s_vtime_us = 1000u;
+    s_audio_sim_stall_us = stall_us;
+    s_audio_sim_stall_every = every;
+    s_audio_sim_waits = 0u;
+    sr_hle_test_audio_wait_hook(audio_sim_wait_on_a_busy_host);
+}
+
+static uint32_t audio_sim_us_to_frames(uint32_t us) {
+    return (uint32_t)(((uint64_t)us * 44100u + 999999u) / 1000000u);
+}
+
+/* A wait that ends later than a display period (#2361). The scheduler's host thread does host work
+ * no boundary interrupts (a GE list decoded on the CPU, a GPU wait, a present), and a blocking output
+ * due meanwhile resumes after it. Hot Shots Tennis's slot-8 channel (768 frames against 441-frame
+ * WASAPI pulls) kept no hold, so its queue lasted about 25 ms past a wake, and Warship Gunner 2
+ * Portable's 256-frame one held one display period. Every wait 40 to 60 ms late then ran the device
+ * dry. The PSP's own outputs never wait on host work, so its channel never runs dry there.
+ *
+ * The hold now covers the late wakes the channel was measured to have: the first one, before any
+ * was seen, may still run it dry, and no later one does. The guest is still shown at most its two
+ * periods, and its outputs still wait out what they hand over: the host queue stays within one pull,
+ * the lateness covered and one period.
+ *
+ * MUTANT: audio_late_wake_frames returns one display period (the constant W) -- every stall runs the
+ *   channel dry.
+ * MUTANT: audio_wait notes no lateness -- the same. */
+static void test_audio_host_hold_covers_measured_late_wakes(void) {
+    static const struct { AudioSimApi api; uint32_t frames; int pull; uint32_t stall_us; } cases[] = {
+        { AUDIO_SIM_SRC, 768u, 441, 40000u },
+        { AUDIO_SIM_OUTPUT2, 768u, 441, 60000u },
+        { AUDIO_SIM_REGULAR, 256u, 441, 40000u },
+        { AUDIO_SIM_REGULAR, 256u, 1024, 50000u },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        AudioSimRun r;
+        audio_sim_begin_busy(cases[i].api, cases[i].frames, cases[i].pull, cases[i].stall_us, 50u, &r);
+        const int ch = audio_sim_channel();
+        while (s_audio_sim_waits < 50u + 4u) audio_sim_outputs(1u, &r);
+        const unsigned long first = s_audio_sim_short[ch];
+        audio_sim_outputs(3000u, &r);
+        expect(s_audio_sim_waits >= 20u * 50u, "the run had twenty late wakes and more");
+        expect(s_audio_sim_short[ch] == first, "after the first late wake, no later one ran the channel dry");
+        expect(first >= 1u, "the first, before any was measured, ran it dry: the stall outlasts the queue");
+        expect(r.max_rest <= 2u * cases[i].frames, "the guest is still shown at most its two periods");
+        expect((uint32_t)s_audio_sim_q[ch] <= (uint32_t)cases[i].pull +
+                   audio_sim_us_to_frames(cases[i].stall_us) + cases[i].frames,
+               "and its outputs wait out what they hand over: the host queue holds a pull, the lateness "
+               "and a period at most");
+        audio_sim_end();
+    }
+}
+
+/* A hold raised for late wakes is given back once they stop: after two windows with none, the guest
+ * of a 768-frame channel against 441-frame pulls again sees the host's whole queue, which plays
+ * down to its two periods with no pull short on the way.
+ *
+ * MUTANT: audio_late_note never moves to a new window -- the queue stays raised. */
+static void test_audio_host_hold_returns_when_late_wakes_stop(void) {
+    AudioSimRun r;
+    audio_sim_begin_busy(AUDIO_SIM_SRC, 768u, 441, 40000u, 50u, &r);
+    audio_sim_outputs(1000u, &r);
+    expect(r.max_host > 2 * 768, "with late wakes the host holds more than the guest's two periods");
+    const unsigned long dry = s_audio_sim_short[8];
+    s_audio_sim_stall_every = 0u;
+    audio_sim_outputs(1000u, &r);   /* 17 s of 768-frame periods */
+    expect(s_audio_sim_short[8] == dry, "giving the hold back runs no pull short");
+    AudioSimRun after;
+    memset(&after, 0, sizeof(after));
+    after.rest_was_host = 1;
+    audio_sim_outputs(200u, &after);
+    expect(after.max_host <= 2 * 768 && after.rest_was_host,
+           "two windows later the guest sees the whole queue again, two periods at most");
+    audio_sim_end();
+}
+
+/* A wake later than AUDIO_LATE_WAKE_MAX_US is a stall no queue a listener would accept covers: it is
+ * counted, the hold stops at the bound, and the device plays dry, visibly.
+ *
+ * MUTANT: audio_late_note keeps the whole lateness -- the host queue grows past the bound. */
+static void test_audio_host_hold_stops_at_its_bound(void) {
+    AudioSimRun r;
+    const uint32_t max_us = sr_hle_test_audio_late_wake_max_us();
+    audio_sim_begin_busy(AUDIO_SIM_SRC, 768u, 441, 3u * max_us, 50u, &r);
+    audio_sim_outputs(2000u, &r);
+    expect(sr_hle_test_audio_late_beyond(8u) >= 20u, "every wake past the bound is counted");
+    expect(s_audio_sim_short[8] >= 20u, "and each runs the channel dry: it is not hidden");
+    expect((uint32_t)r.max_host <= 441u + audio_sim_us_to_frames(max_us),
+           "the host queue the guest leaves holds a pull and the bound at most");
+    expect(r.max_rest <= 2u * 768u, "the guest is shown at most its two periods");
+    audio_sim_end();
 }
 
 static uint64_t selftest_guest_u64(uint32_t addr) {
@@ -80724,6 +80841,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_host_hold_is_off_under_the_deterministic_clock();
     test_audio_host_hold_stays_out_of_fast_forward();
     test_audio_host_hold_is_in_the_psmf_lead();
+    test_audio_host_hold_covers_measured_late_wakes();
+    test_audio_host_hold_returns_when_late_wakes_stop();
+    test_audio_host_hold_stops_at_its_bound();
     test_audio_output_telemetry_counts_guest_frames();
     test_audio_queue_drains_in_guest_time_under_the_deterministic_clock();
     test_audio_guest_view_is_the_same_with_and_without_a_host_device();
