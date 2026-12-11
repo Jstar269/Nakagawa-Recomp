@@ -4074,6 +4074,7 @@ typedef struct {
     uint64_t accepted, dropped, skipped;
     uint64_t first_ns, last_ns;        /* first and last accepted present */
     uint64_t worst_gap_ns;             /* longest accepted-to-accepted gap, stall excluded */
+    uint64_t min_gap_ns;               /* shortest such gap, 0 when there was none: a burst */
     uint64_t stall_gap_ns;             /* across the injected stall, 0 when none */
     uint64_t recovery_gap_ns;          /* the first gap after the stall, 0 when none */
     uint64_t post_first_ns, post_last_ns, post_accepted;   /* after the stall */
@@ -4118,8 +4119,9 @@ static void pacing_bench_run(const PacingBenchCase *c, PacingBenchResult *out) {
                 if (!out->recovery_gap_ns) out->recovery_gap_ns = gap;
                 out->post_accepted++;
                 out->post_last_ns = now;
-            } else if (gap > out->worst_gap_ns) {
-                out->worst_gap_ns = gap;
+            } else {
+                if (gap > out->worst_gap_ns) out->worst_gap_ns = gap;
+                if (!out->min_gap_ns || gap < out->min_gap_ns) out->min_gap_ns = gap;
             }
         }
         prev = now;
@@ -4140,16 +4142,16 @@ static int selftest_pacing_bench(void) {
         PacingBenchResult r;
         pacing_bench_run(c, &r);
         printf("PACING_BENCH case=%s flips=%llu accepted=%llu dropped=%llu skipped=%llu "
-               "rate=%.4f rate_after_stall=%.4f worst_gap_ms=%.3f stall_gap_ms=%.3f "
-               "recovery_gap_ms=%.3f cap_hz=%.4f\n",
+               "rate=%.4f rate_after_stall=%.4f worst_gap_ms=%.3f min_gap_ms=%.3f "
+               "stall_gap_ms=%.3f recovery_gap_ms=%.3f cap_hz=%.4f\n",
                c->name, (unsigned long long)c->frames,
                (unsigned long long)r.accepted, (unsigned long long)r.dropped,
                (unsigned long long)r.skipped,
                pacing_bench_rate(r.accepted, r.first_ns, r.last_ns),
                r.recovery_gap_ns
                    ? pacing_bench_rate(r.post_accepted, r.post_first_ns, r.post_last_ns) : 0.0,
-               (double)r.worst_gap_ns / 1e6, (double)r.stall_gap_ns / 1e6,
-               (double)r.recovery_gap_ns / 1e6, 1e9 / cap_ns);
+               (double)r.worst_gap_ns / 1e6, (double)r.min_gap_ns / 1e6,
+               (double)r.stall_gap_ns / 1e6, (double)r.recovery_gap_ns / 1e6, 1e9 / cap_ns);
     }
     return 0;
 }
