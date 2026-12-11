@@ -7279,12 +7279,20 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_problem_report_page_previews_then_writes_one_local_bundle(self) -> None:
         """#1849: the Problem report page lists every file with a size, Create writes the
-        ZIP on this PC, and the page then shows where it went."""
+        ZIP on this PC, and the page then shows where it went. The installed CLI has
+        no Git metadata, so the source commit must come from the running player (#4316)."""
         # The GPU probe in the report tool takes up to ~10 s on a hosted runner, so the waits are long.
         # The report tool refuses a data folder inside the repository, where the
         # sandbox lies, so the regression build writes under a folder outside it.
         with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
-            env = {**self.CLI_INSTALL_ROOT, "NK_UI_TEST_REPORT_DATA_ROOT": tmp}
+            install = Path(tmp) / "install"
+            shutil.copytree(ROOT / "tools", install / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+            version = self.run_player_args(Path(tmp), "--version")
+            self.assertEqual(version.returncode, 0, version.stderr)
+            commit = re.search(r"\(commit ([0-9a-f]+)\)", version.stdout)
+            expected_commit = commit.group(1) if commit else "unknown"
+            env = {"NK_INSTALL_ROOT": str(install), "NK_UI_TEST_REPORT_DATA_ROOT": tmp,
+                   "GIT_CEILING_DIRECTORIES": tmp}
             # Wait for the previewed phase (2), press Create, then wait for done (4); 6 is
             # the no-Python page, which ends either wait and skips the test below.
             run = self.next_ui_run(
@@ -7313,6 +7321,8 @@ class NativePlayerUiTests(unittest.TestCase):
             with zipfile.ZipFile(written) as bundle:
                 self.assertIn("about.txt", bundle.namelist())
                 self.assertEqual(sorted(bundle.namelist()), sorted(names[-len(bundle.namelist()):]))
+                about = bundle.read("about.txt").decode("utf-8").splitlines()
+                self.assertIn(f"Source commit: {expected_commit}", about)
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "problem_report")
