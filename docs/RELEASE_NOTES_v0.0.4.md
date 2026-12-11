@@ -503,8 +503,10 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 If something goes wrong in the player (`bin\nakagawa_player.exe`), note what you did and what the screen said.
 Testers who want a full pass/fail run can follow [`SMOKE_TEST.md`](SMOKE_TEST.md).
 
-Send smoke test results and bug reports with the
-[Smoke Test Report issue template](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=smoke_test_report.yml).
+Send the result of a [`SMOKE_TEST.md`](SMOKE_TEST.md) run with the
+[Smoke Test Report issue template](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=smoke_test_report.yml),
+and a bug you met in ordinary use with the
+[bug report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=bug_report.yml).
 To tell us how far a game gets, post in
 [Compatibility reports](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports), and
 for questions, ask in [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help).
