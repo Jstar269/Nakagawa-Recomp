@@ -2603,24 +2603,32 @@ int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
  * text input from the guest's VBLANK, on a guest coroutine. */
 static int s_text_area_y0, s_text_area_y1;   /* frame rows kept above a screen keyboard */
 
-int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
-                          int *x, int *y, int *w, int *h) {
-    if (!plan || plan->w <= 0 || plan->h <= 0 || !(pixels_per_point > 0.0f)) return 0;
+static int text_area_rect_scaled(const Sdl3VkPresentPlan *plan, double image_w, double image_h,
+                                 SDL_Point window, int y0, int y1, int *x, int *y, int *w, int *h) {
+    if (!plan || plan->w <= 0 || plan->h <= 0 || !(image_w > 0.0) || !(image_h > 0.0))
+        return 0;
     if (y0 < 0) y0 = 0;
     if (y1 > PSP_H) y1 = PSP_H;
     if (y1 <= y0) return 0;
-    /* Frame rows to swapchain pixels by the picture's own scale, then to window points. */
-    const float top = (float)plan->y + (float)y0 * (float)plan->h / (float)PSP_H;
-    const float bottom = (float)plan->y + (float)y1 * (float)plan->h / (float)PSP_H;
-    const int rx = (int)floorf((float)plan->x / pixels_per_point);
-    const int ry = (int)floorf(top / pixels_per_point);
-    const int rr = (int)ceilf((float)(plan->x + plan->w) / pixels_per_point);
-    const int rb = (int)ceilf(bottom / pixels_per_point);
+    /* Frame rows to swapchain pixels by the picture's own scale, then map each axis to
+     * window points before rounding the rectangle outward. */
+    const double top = plan->y + (double)y0 * plan->h / PSP_H;
+    const double bottom = plan->y + (double)y1 * plan->h / PSP_H;
+    const int rx = (int)floor((double)plan->x * window.x / image_w);
+    const int ry = (int)floor(top * window.y / image_h);
+    const int rr = (int)ceil(((double)plan->x + plan->w) * window.x / image_w);
+    const int rb = (int)ceil(bottom * window.y / image_h);
     if (x) *x = rx;
     if (y) *y = ry;
     if (w) *w = rr - rx;
     if (h) *h = rb - ry;
     return 1;
+}
+
+int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
+                          int *x, int *y, int *w, int *h) {
+    return text_area_rect_scaled(plan, pixels_per_point, pixels_per_point, (SDL_Point){ 1, 1 },
+                                 y0, y1, x, y, w, h);
 }
 
 void sdl3vk_set_text_area_rows(int y0, int y1) {
@@ -2638,13 +2646,13 @@ static void set_text_input_area(void) {
         return;
     }
     if (!SDL_GetWindowSizeInPixels(s_win, &pw, &ph) || !SDL_GetWindowSize(s_win, &ww, &wh) ||
-        pw <= 0 || ph <= 0 || ww <= 0)
+        pw <= 0 || ph <= 0 || ww <= 0 || wh <= 0)
         return;
     const int dw = s_swap_ext.width ? (int)s_swap_ext.width : pw;
     const int dh = s_swap_ext.height ? (int)s_swap_ext.height : ph;
     /* The picture's real place, clear of a display cutout (#4038), so the area is where it is drawn. */
     const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, dw, dh);
-    if (sdl3vk_text_area_rect(&plan, (float)pw / (float)ww, s_text_area_y0, s_text_area_y1,
+    if (text_area_rect_scaled(&plan, dw, dh, (SDL_Point){ ww, wh }, s_text_area_y0, s_text_area_y1,
                               &area.x, &area.y, &area.w, &area.h))
         (void)SDL_SetTextInputArea(s_win, &area, 0);
 }

@@ -203,6 +203,9 @@ static int sdl3vk_cutout_selftest(void) {
         }
         s_scaling = SDL3VK_SCALING_SHARP;
         if (!cutout_test_text_area(1280, 720, (SDL_Rect){ 41, 587, 1239, 124 })) ok = 0;
+        if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 41, 586, 1239, 125 })) ok = 0;
+        /* Only the horizontal extent changes here. */
+        if (!cutout_test_text_area(1920, 720, (SDL_Rect){ 216, 592, 848, 128 })) ok = 0;
     }
     if (win) SDL_DestroyWindow(win);
     s_scaling = saved_scaling;
