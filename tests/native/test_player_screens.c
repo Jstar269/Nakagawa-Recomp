@@ -2453,6 +2453,123 @@ static void test_queue_active_row_has_see_build(void) {
     nk_ui_destroy(ui);
 }
 
+static void test_library_empty_has_single_add_game_button(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiLibraryModel library;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&library, 0, sizeof(library));
+    library.logical_width = 1280.0f;
+    library.logical_height = 800.0f;
+    library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create empty library UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &library);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_ADD,
+          "empty library focuses Add game");
+    CHECK(strstr(dump, "\"ADD GAME\"") != NULL &&
+              strstr(dump, "START SETUP WIZARD") == NULL &&
+              strstr(dump, "CHOOSE A DISC IMAGE") == NULL,
+          "empty library collapses setup wizard and choose disc into Add game");
+    nk_ui_destroy(ui);
+}
+
+static void test_library_populated_header_has_add_game_and_games_count(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiLibraryModel library;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&library, 0, sizeof(library));
+    library.titles = k_titles;
+    library.title_count = 3u;
+    library.logical_width = 1280.0f;
+    library.logical_height = 800.0f;
+    library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create populated library UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &library);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"ADD GAME\"") != NULL && strstr(dump, "\"SEARCH\"") != NULL,
+          "populated library header has persistent Add game and Search");
+    CHECK(strstr(dump, "\"3 games\"") != NULL && strstr(dump, "3 titles") == NULL,
+          "populated library counts games rather than titles");
+    nk_ui_destroy(ui);
+}
+
+static void test_library_tiles_omit_art_placeholder_and_disc_id(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiLibraryModel library;
+    PlayerUiTitle dupes[2];
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&library, 0, sizeof(library));
+    library.titles = k_titles;
+    library.title_count = 3u;
+    library.logical_width = 1280.0f;
+    library.logical_height = 800.0f;
+    library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create tile library UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &library);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "ART FROM YOUR DISC") == NULL,
+          "coverless tiles draw a quiet disc silhouette instead of ART FROM YOUR DISC");
+    CHECK(strstr(dump, "\"TEST00007\"") == NULL,
+          "normal library tiles hide raw disc IDs");
+    nk_ui_destroy(ui);
+
+    /* Duplicate game names show disc IDs to disambiguate them. */
+    dupes[0] = k_titles[0];
+    dupes[1] = k_titles[1];
+    dupes[1].title = dupes[0].title;
+    library.titles = dupes;
+    library.title_count = 2u;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create duplicate-name library UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &library);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"TEST00007\"") != NULL,
+          "tiles sharing a name keep their disc IDs to tell them apart");
+    nk_ui_destroy(ui);
+}
+
 /* While the compile stage counts its parts, the build card's bar is filled to the
    compiled share instead of sweeping. */
 static void test_build_bar_shows_compiled_parts(void) {
@@ -2815,10 +2932,10 @@ static void test_library_find_box(void) {
     model.logical_width = 1280.0f;
     model.logical_height = 800.0f;
     dump = library_frame_dump(ui, &model, NULL);
-    CHECK(strstr(dump, "\"FIND\"") != NULL && strstr(dump, "Type a name") == NULL,
-          "the library offers FIND, with the box closed");
+    CHECK(strstr(dump, "\"SEARCH\"") != NULL && strstr(dump, "Type a name") == NULL,
+          "the library offers SEARCH, with the box closed");
     action = library_activate(ui, &model, PLAYER_UI_ID_LIBRARY_FIND);
-    CHECK(action.kind == PLAYER_UI_ACTION_FIND_OPEN, "FIND opens the box");
+    CHECK(action.kind == PLAYER_UI_ACTION_FIND_OPEN, "SEARCH opens the box");
 
     model.find_open = true;
     model.find_query = typed;
@@ -2829,9 +2946,9 @@ static void test_library_find_box(void) {
     model.page_size = player_ui_library_page_size_finding(1280.0f, 800.0f, &model.columns);
     dump = library_frame_dump(ui, &model, NULL);
     CHECK(strstr(dump, "Type a name or disc ID") != NULL &&
-              strstr(dump, "\"3 of 7 titles\"") != NULL && strstr(dump, "\"DONE\"") != NULL &&
+              strstr(dump, "\"3 of 7 games\"") != NULL && strstr(dump, "\"DONE\"") != NULL &&
               strstr(dump, "\"q\"") != NULL && strstr(dump, "\"DELETE\"") != NULL &&
-              strstr(dump, "\"CLEAR\"") != NULL && strstr(dump, "\"FIND\"") == NULL &&
+              strstr(dump, "\"CLEAR\"") != NULL && strstr(dump, "\"SEARCH\"") == NULL &&
               strstr(dump, "Add a disc image") == NULL,
           "the open box shows what to type, the count, DONE, the keyboard and Clear, and no "
           "add card");
@@ -2860,7 +2977,7 @@ static void test_library_find_box(void) {
     (void)snprintf(typed, sizeof(typed), "zzz");
     dump = library_frame_dump(ui, &model, NULL);
     CHECK(strstr(dump, "No games match \\\"zzz\\\".") != NULL &&
-              strstr(dump, "\"0 of 7 titles\"") != NULL &&
+              strstr(dump, "\"0 of 7 games\"") != NULL &&
               strstr(dump, "Add your first game") == NULL,
           "no match says so, and is not the empty library");
     nk_ui_destroy(ui);
@@ -3042,8 +3159,8 @@ static void test_library_demos(void) {
                                                              &model.columns);
     (void)library_frame_dump(ui, &model, NULL);
     dump = library_frame_dump(ui, &model, NULL);
-    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD,
-          "with only demos, START SETUP WIZARD is the default focus");
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_ADD,
+          "with only demos, ADD GAME is the default focus");
     CHECK(strstr(dump, "\"Add your first game\"") != NULL &&
               strstr(dump, "\"No games yet\"") != NULL,
           "with only demos, the Library still says there are no games yet");
@@ -3086,8 +3203,7 @@ static void test_library_demos(void) {
     }
     push_nav(ui, NK_UI_DIR_UP);
     (void)library_frame_dump(ui, &model, NULL);
-    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD ||
-              nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_ADD,
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_ADD,
           "Up from a demo returns to the first-start card");
 
     /* With games: the grid holds only the games and the add card, and the
@@ -3101,7 +3217,7 @@ static void test_library_demos(void) {
     dump = library_frame_dump(ui, &model, NULL);
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_ITEM(1u),
           "the first game, not a demo, is the default focus");
-    CHECK(strstr(dump, "\"2 titles\"") != NULL,
+    CHECK(strstr(dump, "\"2 games\"") != NULL,
           "the count names the user's games only");
     CHECK(strstr(dump, "\"Add your first game\"") == NULL &&
               strstr(dump, "\"TRY A DEMO\"") != NULL,
@@ -9898,9 +10014,6 @@ static void test_screen_actions(void) {
     action = activate_library_button(PLAYER_UI_ID_LIBRARY_EMPTY_ADD, &library);
     CHECK(action.kind == PLAYER_UI_ACTION_ADD_DISC,
           "empty Library action requests a PSP disc image");
-    action = activate_library_button(PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, &library);
-    CHECK(action.kind == PLAYER_UI_ACTION_START_WIZARD,
-          "the empty Library's main action starts the setup wizard");
     /* #1281: the top bar opens About, and Settings has a visible tab there. */
     action = activate_library_button(PLAYER_UI_ID_TAB_SETTINGS, &library);
     CHECK(action.kind == PLAYER_UI_ACTION_OPEN_SETTINGS,
@@ -9945,8 +10058,8 @@ static void test_screen_actions(void) {
                 (void)player_ui_screen_library(ui, &library);
                 (void)end_frame(ui);
             }
-            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD,
-                  "the empty Library focuses START SETUP WIZARD by default");
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_EMPTY_ADD,
+                  "the empty Library focuses ADD GAME by default");
             nk_ui_destroy(ui);
         }
     }
@@ -13641,9 +13754,9 @@ static void test_library_touch_prompts(void) {
     frame = library_frame_dump(ui, &library, NULL);
     CHECK(strstr(frame, "\"TOUCH\"") != NULL && strstr(frame, "KEYBOARD AND MOUSE") == NULL,
           "touch: the chip says TOUCH");
-    CHECK(strstr(frame, "\"FIND\"") != NULL && strstr(frame, "\"SETTINGS\"") != NULL &&
+    CHECK(strstr(frame, "\"SEARCH\"") != NULL && strstr(frame, "\"SETTINGS\"") != NULL &&
               strstr(frame, "\"MOVE\"") == NULL,
-          "touch: FIND and SETTINGS are offered, MOVE is not");
+          "touch: SEARCH and SETTINGS are offered, MOVE is not");
     CHECK(!nk_ui_element_rect(ui, nk_ui_child_id(settings_prompt, 1u), &settings),
           "touch: no key glyph");
     CHECK(nk_ui_element_rect(ui, settings_prompt, &settings) && settings.y > 700.0f &&
@@ -14564,6 +14677,9 @@ int main(int argc, char **argv) {
     test_build_card_hides_log_and_formats_mmss();
     test_build_written_does_not_claim_complete_while_checking();
     test_queue_active_row_has_see_build();
+    test_library_empty_has_single_add_game_button();
+    test_library_populated_header_has_add_game_and_games_count();
+    test_library_tiles_omit_art_placeholder_and_disc_id();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

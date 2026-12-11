@@ -4279,9 +4279,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                      (int)(rebuild.fraction * 100.0f + 0.5f));
             out->library_status = player->rebuild_word[index];
         } else if (queued) {
-            snprintf(player->rebuild_word[index], sizeof(player->rebuild_word[index]),
-                     NK_UI_STR(ADAPTER_LIBRARY_ACTIVITY_PLACE), rebuild.word,
-                     rebuild.queue_place, rebuild.queue_total);
+            bool is_next = rebuild.queue_place == 1 ||
+                (rebuild.queue_place == 2 && app->build_session.is_building);
+            snprintf(player->rebuild_word[index], sizeof(player->rebuild_word[index]), "%s",
+                     is_next ? NK_UI_STR(ADAPTER_QUEUE_NEXT)
+                             : NK_UI_STR(ADAPTER_QUEUE_WAITING));
             out->library_status = player->rebuild_word[index];
         } else {
             out->library_status = rebuild.word;

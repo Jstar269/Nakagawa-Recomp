@@ -563,7 +563,7 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
         float h = area_h * scale;
         float w = h * picture->view_w / picture->view_h;
         nk_ui_shapes(ui, nk_ui_child_id(id, 1u), nk_ui_fixed(w), nk_ui_fixed(h), picture);
-    } else {
+    } else if (placeholder != NULL && placeholder[0] != '\0') {
         NkUiLayout box = nk_ui_row(nk_ui_fit(), nk_ui_fixed(54.0f), 0.0f);
         NkUiStyle style = nk_ui_fill(0u, theme->placeholder, 6.0f);
         nk_ui_pad(&box, 0.0f, 14.0f, 0.0f, 14.0f);
@@ -572,6 +572,17 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
                             theme->dim);
             nk_ui_end_container(ui);
         }
+    } else {
+        static const NkUiShape silhouette[] = {
+            {NK_UI_SHAPE_CIRCLE, 0x38465BFFu, 0.0f, 0u, {32.0f, 32.0f, 22.0f}},
+            {NK_UI_SHAPE_CIRCLE, 0x161D28FFu, 0.0f, 0u, {32.0f, 32.0f, 18.0f}},
+            {NK_UI_SHAPE_CIRCLE, 0x38465BFFu, 0.0f, 0u, {32.0f, 32.0f, 5.5f}}
+        };
+        static const NkUiShapeArt disc_art = {0.0f, 0.0f, 64.0f, 64.0f, silhouette, 3u};
+        float side = area_h * 0.52f;
+        if (side > 56.0f) side = 56.0f;
+        if (side < 24.0f) side = 24.0f;
+        nk_ui_shapes(ui, nk_ui_child_id(id, 2u), nk_ui_fixed(side), nk_ui_fixed(side), &disc_art);
     }
     nk_ui_end_container(ui);
 }
@@ -658,7 +669,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                           art_h - NK_UI_SPACE_2 * 2.0f -
                               nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT, NK_UI_TYPE_MICRO),
                           0.82f,
-                          NK_UI_STR(SHARED_DISC_ART_BADGE));
+                          NULL);
         nk_ui_end_container(ui);
     }
 

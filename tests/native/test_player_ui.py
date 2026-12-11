@@ -2660,16 +2660,22 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotEqual(code.value, 259, "the hung child is still running")
 
     def test_empty_library_wizard_picker_and_font_confirmation(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        empty = self.run_player("empty", ("KEY_RETURN",))
+        empty_frames = empty["frames"]
+        assert isinstance(empty_frames, list)
+        self.assertEqual(empty_frames[0]["view"], "library")
+        self.assertEqual(empty_frames[1]["picker"], "1",
+                         "empty library's single Add game button opens the disc picker directly")
+
+        run = self.run_player("wizard", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertEqual(frames[0]["view"], "library")
-        self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[3]["online_mode"], "0", "CONTINUE moves on with both off")
-        self.assertEqual(frames[4]["picker"], "1")
+        self.assertEqual(frames[0]["view"], "wizard")
+        self.assertEqual(frames[0]["wizard_step"], "welcome")
+        self.assertEqual(frames[1]["wizard_step"], "online_options")
+        self.assertEqual(frames[2]["wizard_step"], "select_game")
+        self.assertEqual(frames[2]["online_mode"], "0", "CONTINUE moves on with both off")
+        self.assertEqual(frames[3]["picker"], "1")
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
         fonts = self.run_player("wizard4", ("KEY_RETURN",))

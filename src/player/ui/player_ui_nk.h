@@ -1351,6 +1351,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND = 0x1007u,          /* FIND in the heading */
     PLAYER_UI_ID_LIBRARY_FIND_DONE = 0x1008u,     /* the find box keyboard's Done */
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
+    PLAYER_UI_ID_LIBRARY_HEADER_ADD = 0x100Au,    /* ADD GAME in the populated library header */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
     PLAYER_UI_ID_BUILD_DETAILS = 0x4002u,

@@ -26,6 +26,7 @@
 #define LIBRARY_ID_COUNT_TEXT LIBRARY_ID(0x000123u)
 #define LIBRARY_ID_HEAD_SPACER LIBRARY_ID(0x000024u)
 #define LIBRARY_ID_PAGER LIBRARY_ID(0x000025u)
+#define LIBRARY_ID_HEAD_CONTROLS LIBRARY_ID(0x000028u)
 #define LIBRARY_ID_PAGE_LABEL LIBRARY_ID(0x000007u)
 #define LIBRARY_ID_GRID LIBRARY_ID(0x000030u)
 #define LIBRARY_ID_ROW_BASE LIBRARY_ID(0x000100u)
@@ -431,8 +432,7 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         nk_ui_text_role(ui, LIBRARY_ID_EMPTY_TITLE, NK_UI_STR(LIBRARY_EMPTY_TITLE),
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, LIBRARY_ID_EMPTY_TEXT,
-                        pc ? NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP)
-                           : NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP_DEVICE),
+                        NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP),
                         NK_UI_TYPE_BODY, theme->muted);
         {
             NkUiLayout actions = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -440,13 +440,8 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
             actions.align_y = NK_UI_ALIGN_CENTER;
             actions.padding_top = NK_UI_SPACE_2;
             if (nk_ui_begin_container(ui, LIBRARY_ID_EMPTY_ACTIONS, &actions, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, NK_UI_STR(LIBRARY_START_SETUP),
+                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(LIBRARY_ADD_GAME),
                                  NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE)) {
-                    result = action(PLAYER_UI_ACTION_START_WIZARD, 0u, PLAYER_UI_PRIMARY_NONE);
-                }
-                /* Not a default: START SETUP WIZARD is the one default action. */
-                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(LIBRARY_CHOOSE_DISC),
-                                 NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
                     result = action(PLAYER_UI_ACTION_ADD_DISC, 0u, PLAYER_UI_PRIMARY_NONE);
                 }
                 nk_ui_end_container(ui);
@@ -589,9 +584,7 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
             if (nk_ui_begin_container(ui, LIBRARY_ID_DEMOS_LABEL, &label, NULL)) {
                 NkUiTextStyle lead = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                 nk_ui_eyebrow(ui, LIBRARY_ID_DEMOS_EYEBROW,
-                              player_ui_host_is_pc(model->host)
-                                  ? NK_UI_STR(LIBRARY_DEMOS_HEADING)
-                                  : NK_UI_STR(LIBRARY_DEMOS_HEADING_DEVICE));
+                              NK_UI_STR(LIBRARY_DEMOS_HEADING));
                 nk_ui_text(ui, LIBRARY_ID_DEMOS_LEAD,
                            nk_ui_text_clamp(ui,
                                             NK_UI_STR(LIBRARY_DEMOS_HELP),
@@ -620,18 +613,15 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
 /* Whether the heading row holds the LIBRARY heading beside everything else it
    shows (count, FIND, SORT, the update notice, the rebuild line and the pager)
    in `room` across. */
-static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
-                                 const char *count_text, bool has_games, size_t page_count,
-                                 float room) {
-    NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_DISPLAY, 0u);
+static float library_heading_controls_width(NkUi *ui, const PlayerUiLibraryModel *model,
+                                            bool has_games, size_t page_count) {
     NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
     NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
     uint32_t small = NK_UI_BUTTON_SMALL;
-    /* The heading, the count and the spacer, with the gaps after them. */
-    float used = nk_ui_text_width(ui, NK_UI_STR(LIBRARY_HEADING), &heading) + NK_UI_SPACE_4 +
-                 nk_ui_text_width(ui, count_text, &caption) + NK_UI_SPACE_4;
+    float used = 0.0f;
     if (has_games && !model->find_open) {
-        used += NK_UI_SPACE_4 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_FIND), small);
+        used += NK_UI_SPACE_4 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_ADD_GAME), small) +
+                NK_UI_SPACE_4 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_SEARCH), small);
     }
     if (has_games && model->sort_label != NULL) {
         char sort[64];
@@ -664,6 +654,160 @@ static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
                                  &label) +
                 NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_NEXT), small);
     }
+    return used;
+}
+
+static void library_heading_controls(NkUi *ui, const PlayerUiLibraryModel *model,
+                                     const NkUiTheme *theme, bool has_games, size_t page_count,
+                                     bool wrap_flow, float room, PlayerUiAction *result) {
+    NkUiFlowRow flow;
+    uint32_t small = NK_UI_BUTTON_SMALL;
+    NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
+    NkUiTextStyle label_s = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
+    if (wrap_flow) {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+        row.align_y = NK_UI_ALIGN_CENTER;
+        if (!nk_ui_flow_begin(ui, &flow, LIBRARY_ID_HEAD_CONTROLS, &row, room)) return;
+    }
+    if (has_games && !model->find_open) {
+        if (wrap_flow) nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(LIBRARY_ADD_GAME), small));
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_HEADER_ADD, NK_UI_STR(LIBRARY_ADD_GAME),
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            *result = action(PLAYER_UI_ACTION_ADD_DISC, 0u, PLAYER_UI_PRIMARY_NONE);
+        }
+        if (wrap_flow) nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(LIBRARY_SEARCH), small));
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_FIND, NK_UI_STR(LIBRARY_SEARCH),
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            *result = action(PLAYER_UI_ACTION_FIND_OPEN, 0u, PLAYER_UI_PRIMARY_NONE);
+        }
+    }
+    if (has_games && model->sort_label != NULL) {
+        char sort[64];
+        (void)snprintf(sort, sizeof(sort), NK_UI_STR(LIBRARY_SORT_FORMAT), model->sort_label);
+        if (wrap_flow) nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, sort, small));
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_SORT, sort,
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            *result = action(PLAYER_UI_ACTION_CYCLE_SORT, 0u, PLAYER_UI_PRIMARY_NONE);
+        }
+    }
+    if (model->update_notice != NULL) {
+        if (wrap_flow) nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, model->update_notice, small));
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE, model->update_notice,
+                         NK_UI_BUTTON_SMALL)) {
+            result->kind = PLAYER_UI_ACTION_SETTINGS;
+            result->primary = (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_UPDATES;
+        }
+    }
+    if (model->verify_notice != NULL && model->verify_notice[0] != '\0') {
+        NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                        NK_UI_SPACE_3);
+        notice.align_y = NK_UI_ALIGN_CENTER;
+        caption.wrap = false;
+        if (wrap_flow) {
+            nk_ui_flow_item(ui, &flow, nk_ui_text_width(ui, model->verify_notice, &caption) +
+                NK_UI_SPACE_3 + nk_ui_button_width(ui, model->verify_offers_cancel
+                    ? NK_UI_STR(LIBRARY_CANCEL) : NK_UI_STR(LIBRARY_HIDE), small));
+        }
+        if (nk_ui_begin_container(ui, LIBRARY_ID_VERIFY, &notice, NULL)) {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
+                                            model->verify_offers_cancel ? theme->muted
+                                                                        : theme->warning);
+            text.wrap = false;
+            nk_ui_text(ui, LIBRARY_ID_VERIFY_TEXT, model->verify_notice, &text);
+            if (model->verify_offers_cancel) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_DISC_VERIFY_CANCEL, NK_UI_STR(LIBRARY_CANCEL),
+                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result->kind = PLAYER_UI_ACTION_DISC_VERIFY;
+                    result->primary = (PlayerUiPrimaryAction)PLAYER_UI_DISC_VERIFY_CANCEL;
+                }
+            } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_VERIFY_HIDE, NK_UI_STR(LIBRARY_HIDE),
+                                    NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                result->kind = PLAYER_UI_ACTION_DISC_VERIFY;
+                result->primary = (PlayerUiPrimaryAction)PLAYER_UI_DISC_VERIFY_HIDE;
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    if (model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0') {
+        NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                        NK_UI_SPACE_3);
+        notice.align_y = NK_UI_ALIGN_CENTER;
+        caption.wrap = false;
+        if (wrap_flow) {
+            float nw = nk_ui_text_width(ui, model->rebuild_notice, &caption);
+            if (model->rebuild_notice_offers_all) {
+                nw += 2.0f * NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_REBUILD_ALL), small) +
+                      nk_ui_button_width(ui, NK_UI_STR(LIBRARY_HIDE), small);
+            }
+            if (model->rebuild_notice_offers_queue) {
+                nw += NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_QUEUE), small);
+            }
+            nk_ui_flow_item(ui, &flow, nw);
+        }
+        if (nk_ui_begin_container(ui, LIBRARY_ID_REBUILD, &notice, NULL)) {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->warning);
+            text.wrap = false;
+            nk_ui_text(ui, LIBRARY_ID_REBUILD_TEXT, model->rebuild_notice, &text);
+            if (model->rebuild_notice_offers_all) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_ALL, NK_UI_STR(LIBRARY_REBUILD_ALL),
+                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result->kind = PLAYER_UI_ACTION_REBUILD;
+                    result->primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_ALL;
+                }
+                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE, NK_UI_STR(LIBRARY_HIDE),
+                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result->kind = PLAYER_UI_ACTION_REBUILD;
+                    result->primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_HIDE_BANNER;
+                }
+            }
+            if (model->rebuild_notice_offers_queue) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_QUEUE, NK_UI_STR(LIBRARY_QUEUE),
+                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result->kind = PLAYER_UI_ACTION_QUEUE;
+                    result->primary = (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_OPEN;
+                }
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    if (page_count > 1u) {
+        NkUiLayout pager = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                       NK_UI_SPACE_3);
+        const char *page_text = nk_ui_caps(ui, safe_text(model->page_label, NK_UI_STR(LIBRARY_MORE_TITLES)));
+        pager.align_y = NK_UI_ALIGN_CENTER;
+        if (wrap_flow) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(LIBRARY_PREVIOUS), small) +
+                NK_UI_SPACE_3 + nk_ui_text_width(ui, page_text, &label_s) +
+                NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_NEXT), small));
+        }
+        if (nk_ui_begin_container(ui, LIBRARY_ID_PAGER, &pager, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_PAGE_PREVIOUS, NK_UI_STR(LIBRARY_PREVIOUS),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
+                             (model->page_index == 0u ? NK_UI_BUTTON_DISABLED : 0u))) {
+                *result = action(PLAYER_UI_ACTION_PAGE_PREVIOUS, 0u, PLAYER_UI_PRIMARY_NONE);
+            }
+            nk_ui_text_role(ui, LIBRARY_ID_PAGE_LABEL, page_text,
+                            NK_UI_TYPE_LABEL_S, theme->muted);
+            if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_PAGE_NEXT, NK_UI_STR(LIBRARY_NEXT),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
+                             (model->page_index + 1u >= page_count
+                                  ? NK_UI_BUTTON_DISABLED : 0u))) {
+                *result = action(PLAYER_UI_ACTION_PAGE_NEXT, 0u, PLAYER_UI_PRIMARY_NONE);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    if (wrap_flow) nk_ui_flow_end(ui, &flow);
+}
+
+static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
+                                 const char *count_text, bool has_games, size_t page_count,
+                                 float room) {
+    NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_DISPLAY, 0u);
+    NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
+    float used = nk_ui_text_width(ui, NK_UI_STR(LIBRARY_HEADING), &heading) + NK_UI_SPACE_4 +
+                 nk_ui_text_width(ui, count_text, &caption) + NK_UI_SPACE_4 +
+                 library_heading_controls_width(ui, model, has_games, page_count);
     return used <= room;
 }
 
@@ -751,137 +895,45 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         } else {
             (void)snprintf(count_text, sizeof(count_text), NK_UI_STR(LIBRARY_NO_GAMES));
         }
-        /* Heading row: the screen name, its count, and the pager when needed. */
-        layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
-        layout.align_y = NK_UI_ALIGN_END;
-        if (nk_ui_begin_container(ui, LIBRARY_ID_HEAD, &layout, NULL)) {
-            /* The LIBRARY tab names the page too, so when the row's controls and
-               the heading do not fit across it (a larger text size), the heading
-               is left out, as Settings leaves its own out of a short window. */
-            if (library_heading_fits(ui, model, count_text, has_games, page_count,
-                                     width - 2.0f * gutter)) {
-                nk_ui_text_role(ui, LIBRARY_ID_HEADING, NK_UI_STR(LIBRARY_HEADING), NK_UI_TYPE_DISPLAY,
-                                theme->paper);
-            }
-            {
-                NkUiLayout count_box = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(),
-                                                   sizing_fit(), 0.0f);
-                count_box.padding_bottom = 3.0f;
-                if (nk_ui_begin_container(ui, LIBRARY_ID_COUNT, &count_box, NULL)) {
-                    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
-                    text.wrap = false;
-                    nk_ui_text(ui, LIBRARY_ID_COUNT_TEXT, count_text, &text);
-                    nk_ui_end_container(ui);
+        /* Heading row: the screen name, its count, and the controls/pager when they fit on one row;
+           when larger text scales push the controls past the row width, wrap them cleanly below. */
+        {
+            float head_room = width - 2.0f * gutter;
+            NkUiTextStyle caption_m = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
+            float controls_w = library_heading_controls_width(ui, model, has_games, page_count);
+            bool heading_fits = library_heading_fits(ui, model, count_text, has_games, page_count,
+                                                     head_room);
+            bool controls_inline = heading_fits ||
+                (nk_ui_text_width(ui, count_text, &caption_m) + NK_UI_SPACE_4 + controls_w <= head_room);
+            layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
+            layout.align_y = NK_UI_ALIGN_END;
+            if (nk_ui_begin_container(ui, LIBRARY_ID_HEAD, &layout, NULL)) {
+                if (heading_fits || !controls_inline) {
+                    nk_ui_text_role(ui, LIBRARY_ID_HEADING, NK_UI_STR(LIBRARY_HEADING), NK_UI_TYPE_DISPLAY,
+                                    theme->paper);
                 }
-            }
-            nk_ui_spacer(ui, LIBRARY_ID_HEAD_SPACER, sizing_grow(), sizing_fixed(1.0f));
-            if (has_games && !model->find_open &&
-                nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_FIND, NK_UI_STR(LIBRARY_FIND),
-                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                result = action(PLAYER_UI_ACTION_FIND_OPEN, 0u, PLAYER_UI_PRIMARY_NONE);
-            }
-            if (has_games && model->sort_label != NULL) {
-                char sort[64];
-                (void)snprintf(sort, sizeof(sort), NK_UI_STR(LIBRARY_SORT_FORMAT), model->sort_label);
-                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_SORT, sort,
-                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                    result = action(PLAYER_UI_ACTION_CYCLE_SORT, 0u, PLAYER_UI_PRIMARY_NONE);
+                {
+                    NkUiLayout count_box = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(),
+                                                       sizing_fit(), 0.0f);
+                    count_box.padding_bottom = 3.0f;
+                    if (nk_ui_begin_container(ui, LIBRARY_ID_COUNT, &count_box, NULL)) {
+                        NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+                        text.wrap = false;
+                        nk_ui_text(ui, LIBRARY_ID_COUNT_TEXT, count_text, &text);
+                        nk_ui_end_container(ui);
+                    }
                 }
-            }
-            /* The check at start found a newer version: one quiet button, never a
-               screen of its own. */
-            if (model->update_notice != NULL &&
-                nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE, model->update_notice,
-                             NK_UI_BUTTON_SMALL)) {
-                result.kind = PLAYER_UI_ACTION_SETTINGS;
-                result.primary = (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_UPDATES;
-            }
-            /* An added image's disc check: its progress with Cancel, or one
-               that could not finish with Hide. Never the default focus: that
-               stays on the first card. */
-            if (model->verify_notice != NULL && model->verify_notice[0] != '\0') {
-                NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                                NK_UI_SPACE_3);
-                notice.align_y = NK_UI_ALIGN_CENTER;
-                if (nk_ui_begin_container(ui, LIBRARY_ID_VERIFY, &notice, NULL)) {
-                    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                                    model->verify_offers_cancel ? theme->muted
-                                                                                : theme->warning);
-                    text.wrap = false;
-                    nk_ui_text(ui, LIBRARY_ID_VERIFY_TEXT, model->verify_notice, &text);
-                    if (model->verify_offers_cancel) {
-                        if (nk_ui_button(ui, PLAYER_UI_ID_DISC_VERIFY_CANCEL, NK_UI_STR(LIBRARY_CANCEL),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_DISC_VERIFY;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_DISC_VERIFY_CANCEL;
-                        }
-                    } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_VERIFY_HIDE, NK_UI_STR(LIBRARY_HIDE),
-                                            NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                        result.kind = PLAYER_UI_ACTION_DISC_VERIFY;
-                        result.primary = (PlayerUiPrimaryAction)PLAYER_UI_DISC_VERIFY_HIDE;
-                    }
-                    nk_ui_end_container(ui);
+                if (controls_inline) {
+                    nk_ui_spacer(ui, LIBRARY_ID_HEAD_SPACER, sizing_grow(), sizing_fixed(1.0f));
+                    library_heading_controls(ui, model, theme, has_games, page_count, false,
+                                             head_room, &result);
                 }
+                nk_ui_end_container(ui);
             }
-            /* Games an older Nakagawa built: one line with Rebuild all and
-               Hide, or the build queue's count while it runs, with Queue,
-               which opens it. Never the default focus: that stays on the
-               first card. */
-            if (model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0') {
-                NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                                NK_UI_SPACE_3);
-                notice.align_y = NK_UI_ALIGN_CENTER;
-                if (nk_ui_begin_container(ui, LIBRARY_ID_REBUILD, &notice, NULL)) {
-                    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->warning);
-                    text.wrap = false;
-                    nk_ui_text(ui, LIBRARY_ID_REBUILD_TEXT, model->rebuild_notice, &text);
-                    if (model->rebuild_notice_offers_all) {
-                        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_ALL, NK_UI_STR(LIBRARY_REBUILD_ALL),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_REBUILD;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_ALL;
-                        }
-                        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE, NK_UI_STR(LIBRARY_HIDE),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_REBUILD;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_HIDE_BANNER;
-                        }
-                    }
-                    if (model->rebuild_notice_offers_queue) {
-                        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_QUEUE, NK_UI_STR(LIBRARY_QUEUE),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_QUEUE;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_OPEN;
-                        }
-                    }
-                    nk_ui_end_container(ui);
-                }
+            if (!controls_inline) {
+                library_heading_controls(ui, model, theme, has_games, page_count, true,
+                                         head_room, &result);
             }
-            if (page_count > 1u) {
-                NkUiLayout pager = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                               NK_UI_SPACE_3);
-                pager.align_y = NK_UI_ALIGN_CENTER;
-                if (nk_ui_begin_container(ui, LIBRARY_ID_PAGER, &pager, NULL)) {
-                    /* Neither is the screen's default focus: that is the
-                       first card. */
-                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_PAGE_PREVIOUS, NK_UI_STR(LIBRARY_PREVIOUS),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
-                                     (model->page_index == 0u ? NK_UI_BUTTON_DISABLED : 0u))) {
-                        result = action(PLAYER_UI_ACTION_PAGE_PREVIOUS, 0u, PLAYER_UI_PRIMARY_NONE);
-                    }
-                    nk_ui_text_role(ui, LIBRARY_ID_PAGE_LABEL,
-                                    nk_ui_caps(ui, safe_text(model->page_label, NK_UI_STR(LIBRARY_MORE_TITLES))),
-                                    NK_UI_TYPE_LABEL_S, theme->muted);
-                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_PAGE_NEXT, NK_UI_STR(LIBRARY_NEXT),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
-                                     (model->page_index + 1u >= page_count
-                                          ? NK_UI_BUTTON_DISABLED : 0u))) {
-                        result = action(PLAYER_UI_ACTION_PAGE_NEXT, 0u, PLAYER_UI_PRIMARY_NONE);
-                    }
-                    nk_ui_end_container(ui);
-                }
-            }
-            nk_ui_end_container(ui);
         }
 
         /* A library.json a newer Nakagawa saved is kept as it is, not shown as an
@@ -948,9 +1000,21 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                         if (index < model->title_count) {
                             const PlayerUiTitle *title = &model->titles[index];
                             NkUiTileSpec tile;
+                            bool show_disc_id = model->find_open;
+                            if (!show_disc_id && title->title != NULL && title->title[0] != '\0') {
+                                for (size_t other = 0u; other < model->title_count; ++other) {
+                                    if (other == index || model->titles[other].is_demo) continue;
+                                    if (model->titles[other].title != NULL &&
+                                        strcmp(model->titles[other].title, title->title) == 0) {
+                                        show_disc_id = true;
+                                        break;
+                                    }
+                                }
+                            }
                             memset(&tile, 0, sizeof(tile));
                             tile.title = safe_text(title->title, NK_UI_STR(LIBRARY_UNTITLED_GAME));
-                            tile.disc_id = title->disc_id;
+                            tile.art_key = title->disc_id;
+                            tile.disc_id = show_disc_id ? title->disc_id : NULL;
                             tile.status_marker = title->status_marker;
                             tile.status_word = safe_text(title->library_status, "");
                             tile.status_rgba = title->status_rgba;
