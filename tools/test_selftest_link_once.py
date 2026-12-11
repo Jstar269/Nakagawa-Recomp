@@ -46,7 +46,7 @@ STUB = textwrap.dedent(
             handle.write("stub")
         if out.endswith(".exe") and os.environ.get("NK_STUB_EXE") and "-c" not in args:
             import shutil
-            shutil.copyfile(os.environ["NK_STUB_EXE"], out)
+            shutil.copy(os.environ["NK_STUB_EXE"], out)
     if "-MF" in args:
         target = args[args.index("-MT") + 1]
         dep = args[args.index("-MF") + 1]
@@ -251,13 +251,16 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
     # Every target that runs a selftest executable this scheme links, with the files it needs to run, and
     # the build folder its executable lands in (relative to the build root) and the stale name to seed there.
     TARGETS = (
-        ("hle-thread-selftest", (), "hle_thread_selftest.exe", "standin-ran"),
-        ("hle-title-selftest-one", (), "hle_thread_selftest.exe", "standin-ran --title-config"),
+        ("hle-thread-selftest", (), "hle_thread_selftest.exe", ("standin-ran",)),
+        ("hle-title-selftest-one", (), "hle_thread_selftest.exe", ("standin-ran --title-config",)),
         ("hle-title-selftest-one", ("HLE_TITLE_CONFIG=fixture-a", "HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json"),
-         "hle_title_production_selftest_fixture-a.exe", "standin-ran --title-config"),
-        ("aot-return-boundary-thread-selftest", (), "hle_thread_selftest.exe", "standin-ran --aot-return-boundary"),
-        ("hle-thread-compact-selftest", (), "lite-compact/ci/hle_thread_selftest.exe", "standin-ran --compact-exit-dump"),
+         "hle_title_production_selftest_fixture-a.exe", ("standin-ran --title-config",)),
+        ("aot-return-boundary-thread-selftest", (), "hle_thread_selftest.exe",
+         ("standin-ran --aot-return-boundary", "standin-ran --resume-describe")),
+        ("hle-thread-compact-selftest", (), "lite-compact/ci/hle_thread_selftest.exe",
+         ("standin-ran", "standin-ran --compact-partition-bounds", "standin-ran --compact-exit-dump")),
     )
+
     @staticmethod
     def _decoys(tree: Path, exe: str) -> dict[Path, bytes]:
         """Create the files a cleanup by pattern would take beside the executable of one target, and return each
@@ -319,7 +322,9 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
                 for run in (1, 2):
                     done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=600)
                     self.assertEqual(done.returncode, 0, f"run {run}: {done.stdout}{done.stderr}")
-                    self.assertIn(expected, done.stdout, f"run {run}: the executable's own output is the proof it ran")
+                    ran = [line for line in done.stdout.splitlines() if line.startswith("standin-ran")]
+                    self.assertEqual(ran, list(expected),
+                                     f"run {run}: the executable's own output is the proof of every mode that ran, in order")
                     gone = [str(entry.relative_to(tree)) for entry, data in decoys.items()
                             if not entry.is_file() or entry.read_bytes() != data]
                     self.assertEqual(gone, [], f"run {run}: a file the recipes did not write was deleted or changed")
@@ -346,6 +351,39 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         if shutil.which("sh", path=path):
             raise unittest.SkipTest("make's own folder carries a sh, so there is no shell-less run to test")
         self._run_every_target("nosh", path)
+
+    def test_the_executable_runs_from_a_checkout_whose_path_has_a_space(self) -> None:
+        """The build's own ``nk_run`` (the helper lines taken from ``mk/build_common.mk``), run by real make from a
+        directory with a space in its name with a build folder inside it: the recipe must start the executable (the
+        absolute path would be split at the space), with a ``.cmd`` decoy beside it, with and without sh on Windows."""
+        if self.standin is None:
+            raise unittest.SkipTest("no gcc to build a stand-in executable")
+        text = (ROOT / "mk" / "build_common.mk").read_text(encoding="utf-8")
+        helpers = [line for line in text.splitlines() if line.startswith(("nk_empty :=", "nk_space :=", "nk_run ="))]
+        self.assertEqual(len(helpers), 3)
+        folder = self.tmp / "a checkout with space"
+        (folder / "build").mkdir(parents=True, exist_ok=True)
+        shutil.copy(self.standin, folder / "build" / "x.exe")
+        (folder / "build" / "x.exe.cmd").write_text("@echo not the executable\r\n", encoding="utf-8")
+        (folder / "Makefile").write_text(
+            "\n".join([f"PYTHON = {Path(sys.executable).as_posix()}", *helpers, "run:","\t$(call nk_run,build/x.exe) one", "\t$(call nk_run,build/x.exe)", ""]),
+            encoding="utf-8",
+        )
+        paths: list[str | None] = [None]
+        if os.name == "nt":
+            system = Path(os.environ["SystemRoot"]) / "System32"
+            no_sh = os.pathsep.join(dict.fromkeys(
+                [str(Path(self.make).parent), str(system), str(system.parent)]))
+            if not shutil.which("sh", path=no_sh):
+                paths.append(no_sh)
+        for path in paths:
+            with self.subTest(path="inherited" if path is None else "no sh"):
+                env = {**os.environ, **({} if path is None else {"PATH": path})}
+                done = subprocess.run([self.make, "-s", "-C", str(folder), "run"], capture_output=True, text=True,
+                                      env=env, timeout=120)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("standin-ran")],
+                                 ["standin-ran one", "standin-ran"])
 
     def test_a_linker_map_on_stdout_does_not_break_a_real_link(self) -> None:
         """A real compile and link with ``-Wl,-M`` (the map goes to stdout, after the dependency rules) through
