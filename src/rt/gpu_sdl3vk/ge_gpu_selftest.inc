@@ -1025,7 +1025,9 @@ typedef struct RawSpriteVtx {
  * the interpolation code: it names the complete texel sequence from the screen-space
  * minimum corner. UV is linear between the vertex on each edge and every pixel samples
  * it at its centre (PSP-GE-SAMPLE-001), so a pixel shows texel floor(u at x + 0.5):
- * reverse-x-scaled's first pixel reads 8 - 0.5 * 2 = 7. */
+ * reverse-x-scaled's first pixel reads 8 - 0.5 * 2 = 7. A corner off the pixel grid covers the
+ * pixels whose centres lie inside it (#1300): reverse-x-subpixel's corners 10.75 .. 14.75 cover
+ * pixels 11 .. 14, and pixel 11 reads 14.75 - 11.5 = 3.25, texel 3. */
 static const SpriteExpected k_sprite_expected[] = {
     { "normal",               { 10.0f,  10.0f, 0.0f, 0.0f }, { 14.0f,  14.0f, 4.0f, 4.0f },
       10,  10, 4, 4, 0, 0,  1,  1 },
@@ -1044,7 +1046,7 @@ static const SpriteExpected k_sprite_expected[] = {
     { "reverse-x-scaled",     { 14.0f,  70.0f, 0.0f, 0.0f }, { 10.0f,  74.0f, 8.0f, 4.0f },
       10,  70, 4, 4, 7, 0, -2,  1 },
     { "reverse-x-subpixel",   { 14.75f, 80.75f, 0.0f, 0.0f }, { 10.75f, 84.75f, 4.0f, 4.0f },
-      10,  80, 4, 4, 3, 0, -1,  1 },
+      11,  81, 4, 4, 3, 0, -1,  1 },
     { "reverse-x-far-edge",   { 38.0f,  90.0f, 0.0f, 0.0f }, { 30.0f,  92.0f, 8.0f, 2.0f },
       30,  90, 8, 2, 7, 0, -1,  1 },
     { "one-high-reverse-y",   { 40.0f, 101.0f, 1.0f, 2.0f }, { 44.0f, 100.0f, 5.0f, 3.0f },
