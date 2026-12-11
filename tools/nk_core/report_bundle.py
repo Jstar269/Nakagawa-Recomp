@@ -408,14 +408,14 @@ def settings_files(config_dir: Path) -> list[Path]:
     return sorted(p for p in config_dir.glob("*.json") if p.is_file())
 
 
-def run_doctor(project_root: Path, timeout: float = 90.0) -> str:
-    """``tools/nk_doctor.py --json`` output, or a line saying why there is none."""
+def run_doctor(project_root: Path, timeout: float = 90.0, *, include_failure_detail: bool = False) -> str:
+    """Run ``tools/nk_doctor.py --json``. Raw failure details are for local diagnostics only."""
     script = project_root / "tools" / "nk_doctor.py"
     if not script.is_file():
         return "nk_doctor is not installed beside this player; no results."
     # The player runs this Python as an embeddable distribution, which does not put the script's
     # folder on sys.path, so nk_doctor could not import its own modules (#4316). The folder is
-    # added here, and the error text is kept so a failure says what it was.
+    # added here.
     launcher = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; "
                 "runpy.run_path(sys.argv[0], run_name='__main__')")
     try:
@@ -423,12 +423,20 @@ def run_doctor(project_root: Path, timeout: float = 90.0) -> str:
                               capture_output=True, encoding="utf-8", errors="replace",
                               timeout=timeout, cwd=str(project_root), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"nk_doctor could not run: {exc}"
+        if include_failure_detail:
+            return f"nk_doctor could not run: {exc}"
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "nk_doctor timed out."
+        return "nk_doctor could not run."
     text = done.stdout.strip()
     if text:
         return text
-    reason = next((line.strip() for line in reversed(done.stderr.splitlines()) if line.strip()), "")
-    return f"nk_doctor printed nothing (exit {done.returncode})" + (f": {reason}" if reason else "") + "."
+    status = f"nk_doctor printed nothing (exit {done.returncode})"
+    if include_failure_detail:
+        reason = next((line.strip() for line in reversed(done.stderr.splitlines()) if line.strip()), "")
+        if reason:
+            status += f": {reason}"
+    return status + "."
 
 
 #: The region a disc id states, named as the player's disc check names it (tools/nk_core/iso_inspect.py).

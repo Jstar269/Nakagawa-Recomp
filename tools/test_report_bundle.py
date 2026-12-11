@@ -758,8 +758,21 @@ class InstalledCopyGapTests(unittest.TestCase):
         (root / "tools").mkdir(parents=True)
         (root / "tools" / "nk_doctor.py").write_text(
             "import sys\nsys.exit('the check could not start')\n", encoding="utf-8")
-        self.assertEqual(rb.run_doctor(root),
+        self.assertEqual(rb.run_doctor(root, include_failure_detail=True),
                          "nk_doctor printed nothing (exit 1): the check could not start.")
+
+    def test_doctor_failure_does_not_export_stderr(self) -> None:
+        private_path = r"Q:\SyntheticLibrary\example.iso"
+        diagnostic = f"Cannot open {private_path}"
+        (self.staged / "tools" / "nk_doctor.py").write_text(
+            f"import sys\nsys.exit({diagnostic!r})\n", encoding="utf-8")
+        plan = rb.build_plan(self.fx.inputs(), IDENTITY, self.staged, now=NOW,
+                             gpu=no_gpu, memory=lambda: None)
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            doctor = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertNotIn(private_path, doctor)
+        self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
 
 
 class NoNetworkTests(unittest.TestCase):
