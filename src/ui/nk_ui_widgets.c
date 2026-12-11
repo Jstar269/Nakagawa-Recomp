@@ -573,13 +573,16 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
             nk_ui_end_container(ui);
         }
     } else {
-        static const NkUiShape silhouette[] = {
-            {NK_UI_SHAPE_CIRCLE, 0x38465BFFu, 0.0f, 0u, {32.0f, 32.0f, 22.0f}},
-            {NK_UI_SHAPE_CIRCLE, 0x161D28FFu, 0.0f, 0u, {32.0f, 32.0f, 18.0f}},
-            {NK_UI_SHAPE_CIRCLE, 0x38465BFFu, 0.0f, 0u, {32.0f, 32.0f, 5.5f}}
+        static NkUiShape silhouette[3] = {
+            {NK_UI_SHAPE_CIRCLE, 0u, 0.0f, 0u, {32.0f, 32.0f, 22.0f}},
+            {NK_UI_SHAPE_CIRCLE, 0u, 0.0f, 0u, {32.0f, 32.0f, 18.0f}},
+            {NK_UI_SHAPE_CIRCLE, 0u, 0.0f, 0u, {32.0f, 32.0f, 5.5f}}
         };
         static const NkUiShapeArt disc_art = {0.0f, 0.0f, 64.0f, 64.0f, silhouette, 3u};
         float side = area_h * 0.52f;
+        silhouette[0].rgba = theme->line;
+        silhouette[1].rgba = theme->surface;
+        silhouette[2].rgba = theme->line;
         if (side > 56.0f) side = 56.0f;
         if (side < 24.0f) side = 24.0f;
         nk_ui_shapes(ui, nk_ui_child_id(id, 2u), nk_ui_fixed(side), nk_ui_fixed(side), &disc_art);

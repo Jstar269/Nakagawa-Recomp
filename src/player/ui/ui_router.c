@@ -117,8 +117,10 @@ NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router) {
    the host's gmtime or time zone. */
 bool player_ui_build_date(long long epoch, char *out, size_t cap) {
     static const char *const k_months[12] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        NK_UI_STR(SHARED_MONTH_JAN), NK_UI_STR(SHARED_MONTH_FEB), NK_UI_STR(SHARED_MONTH_MAR),
+        NK_UI_STR(SHARED_MONTH_APR), NK_UI_STR(SHARED_MONTH_MAY), NK_UI_STR(SHARED_MONTH_JUN),
+        NK_UI_STR(SHARED_MONTH_JUL), NK_UI_STR(SHARED_MONTH_AUG), NK_UI_STR(SHARED_MONTH_SEP),
+        NK_UI_STR(SHARED_MONTH_OCT), NK_UI_STR(SHARED_MONTH_NOV), NK_UI_STR(SHARED_MONTH_DEC)
     };
     long long z;
     long long era;

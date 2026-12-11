@@ -30,6 +30,7 @@
 #define SET_ID_ACTIONS SET_ID(0x000026u)
 #define SET_ID_RAIL SET_ID(0x000027u)
 #define SET_ID_RAIL_ROW SET_ID(0x000028u) /* +0..3 for narrow 2x4 grid */
+#define SET_ID_RAIL_ROW_SPAN 4u
 #define SET_ID_PANEL SET_ID(0x00002Cu)
 #define SET_ID_PANEL_HEAD SET_ID(0x00002Du)
 #define SET_ID_PROMPTS SET_ID(0x000040u)
@@ -4002,13 +4003,16 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                NK_UI_SPACE_2);
                     NkUiId base = (NkUiId)(SET_ID_TEXT + 0x400u + (NkUiId)(idx * 4u));
                     if (strncmp(raw, "Japanese", 8u) == 0) {
-                        (void)snprintf(left, sizeof(left), "Japanese \xC2\xB7 jpn0.pgf");
+                        (void)snprintf(left, sizeof(left), "%s",
+                                       NK_UI_STR(SETTINGS_FONTS_SLOT_JAPANESE));
                     } else if (strncmp(raw, "Korean", 6u) == 0) {
-                        (void)snprintf(left, sizeof(left), "Korean \xC2\xB7 kr0.pgf");
+                        (void)snprintf(left, sizeof(left), "%s",
+                                       NK_UI_STR(SETTINGS_FONTS_SLOT_KOREAN));
                     } else if (strncmp(raw, "Latin ", 6u) == 0) {
                         int n = 0;
                         if (sscanf(raw + 6, "%d", &n) == 1 && n >= 1 && n <= 16) {
-                            (void)snprintf(left, sizeof(left), "Latin %d \xC2\xB7 ltn%d.pgf", n, n - 1);
+                            (void)snprintf(left, sizeof(left),
+                                           NK_UI_STR(SETTINGS_FONTS_SLOT_LATIN_FORMAT), n, n - 1);
                         } else {
                             (void)snprintf(left, sizeof(left), "%s", raw);
                         }

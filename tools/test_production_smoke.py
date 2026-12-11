@@ -6421,15 +6421,22 @@ class TestProductStatusCopy(unittest.TestCase):
         self._assert_ui_copy(
             notices, r"\bnk_ui_text_role\(ui,\s*FLOW_ID_LEAD,", "SETTINGS_NOTICES_LICENCE_SUMMARY",
             "Nakagawa Recomp is free software under the GNU GPL version 3. Its own "
-            "code also allows later versions; see LICENSE and NOTICE.md. Not "
-            "affiliated with or endorsed by Sony Interactive Entertainment; "
-            "PlayStation and PSP are its trademarks.", english,
+            "code also allows later versions; see LICENSE and NOTICE.md.", english,
+        )
+        trademark = (
+            "Not affiliated with or endorsed by Sony Interactive Entertainment. "
+            "PlayStation and PSP are trademarks of Sony Interactive Entertainment. "
+            "No game data is included."
+        )
+        self._assert_ui_copy(
+            notices, r"\bnk_ui_text_role\(ui,\s*SET_ID_TEXT \+ 0xF0u,", "SHARED_TRADEMARK_NOTICE",
+            trademark, english,
         )
         about = launcher_c_source(ROOT / "src/player/ui/scr_about.c")
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LEAD,", "ABOUT_INTRO",
-            "A PSP static recompiler: your own game, recompiled to run natively. Your games "
-            "stay on this device, and Nakagawa only goes online when you say yes.", english,
+            "PSP games you own, recompiled to run natively on this device. Your games "
+            "stay here, and Nakagawa goes online only when you say yes.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
@@ -6442,9 +6449,8 @@ class TestProductStatusCopy(unittest.TestCase):
             english,
         )
         self._assert_ui_copy(
-            about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_NOTICE,", "ABOUT_TRADEMARK_NOTICE",
-            "Not affiliated with or endorsed by Sony Interactive Entertainment. "
-            "PSP is a trademark of its owner. No game data is included.", english,
+            about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_NOTICE,", "SHARED_TRADEMARK_NOTICE",
+            trademark, english,
         )
 
     def test_wizard_states_the_open_boundaries(self):
@@ -6470,7 +6476,7 @@ class TestProductStatusCopy(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertNotIn("never uploads", english[key])
                 self.assertNotIn("only the build tools", english[key])
-                self.assertIn("only goes online when you say yes", english[key])
+                self.assertRegex(english[key], r"(only goes online|goes online only) when you say yes")
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)
         self.assertNotIn("or create runtime packages", wizard_copy)

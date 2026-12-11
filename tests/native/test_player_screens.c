@@ -2804,7 +2804,7 @@ static void test_about_date_uses_written_month_and_unified_trademark(void) {
     memset(&about, 0, sizeof(about));
     about.version_line = version;
     about.build_commit = "0123abc";
-    about.data_root_line = "Data folder: C:\\Users\\Example\\AppData\\Roaming\\Nakagawa";
+    about.data_root_line = "Data folder: ~/AppData/Roaming/Nakagawa";
     about.logical_width = 1280.0f;
     about.logical_height = 800.0f;
     ui = screen_ui_create(&config);
@@ -2824,7 +2824,6 @@ static void test_about_date_uses_written_month_and_unified_trademark(void) {
               strstr(dump, "THIRD-PARTY NOTICES") == NULL,
           "About button reads Licenses and notices");
     CHECK(strcmp(NK_UI_STR(SHARED_TRADEMARK_NOTICE), trademark) == 0 &&
-              strcmp(NK_UI_STR(ABOUT_TRADEMARK_NOTICE), trademark) == 0 &&
               dump_text_says(dump, trademark),
           "About shows the unified Sony/PlayStation/PSP trademark line");
     CHECK(strstr(dump, "Carries PPSSPP lineage") == NULL &&
@@ -13065,7 +13064,8 @@ static void test_build_for_android_dialog(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
-        CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "package-import") &&
+        CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "Android/data/") &&
+                  flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "import/") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
