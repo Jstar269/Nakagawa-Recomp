@@ -1750,12 +1750,14 @@ static bool unit_tree_fits(const char *path, const char *relative, const char *u
  * loser was already kept, with a misleading DESTINATION_CONFLICT or IO, or published a
  * copy whose deepest file no later verification could open. A folder made in place is
  * held to the creation limit; a published folder arrives by rename and must stay
- * listable. */
+ * listable. A single file (NK_MEMSTICK_UNIT_FILE, a loose file of a full legacy move) is
+ * copied to <scratch>/contents and published as a file, so it has no tree to walk. */
 static NkMemstickCollisionResult unit_check_publish_lengths(const NkMemstickPaths *paths,
                                                             const char *source,
                                                             const char *slot,
                                                             const char *relative,
-                                                            const char *name, bool keep) {
+                                                            const char *name, bool keep,
+                                                            NkMemstickUnitKind kind) {
     char scratch[NK_MAX_PATH], parent[NK_MAX_PATH], next[NK_MAX_PATH], target[NK_MAX_PATH];
     const char *store = keep ? paths->kept_copies : paths->staging;
     bool named = layout_join(paths->migration, UNIT_SCRATCH_NAME_SHAPE, scratch) &&
@@ -1776,6 +1778,12 @@ static NkMemstickCollisionResult unit_check_publish_lengths(const NkMemstickPath
         if (*relative) ++relative;
     }
     named = named && layout_join(parent, name, target);
+    if (kind == NK_MEMSTICK_UNIT_FILE) {
+        if (!named || !unit_fits(scratch, NULL, true) || !unit_fits(scratch, "contents", false) ||
+            !unit_fits(parent, NULL, true) || !unit_fits(target, NULL, false))
+            return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+        return NK_MEMSTICK_COLLISION_COPIED;
+    }
     /* An unreadable source is reported before any length; the walk is the same either way. */
     bool tree_fits = true;
     if (!unit_tree_fits(source, "", named ? scratch : NULL, named ? target : NULL, &tree_fits))
@@ -1833,10 +1841,10 @@ NkMemstickCollisionResult nk_memstick_copy_save_collision(const char *saves_root
        would leave a half-done collision behind. */
     NkMemstickCollisionResult fit = identical ? NK_MEMSTICK_COLLISION_COPIED
         : unit_check_publish_lengths(&paths, loser, loser_slot, "PSP/SAVEDATA", loser_name,
-                                     true);
+                                     true, NK_MEMSTICK_UNIT_TREE);
     if (fit == NK_MEMSTICK_COLLISION_COPIED)
         fit = unit_check_publish_lengths(&paths, winner, winner_slot, "PSP/SAVEDATA", winner_name,
-                                         false);
+                                         false, NK_MEMSTICK_UNIT_TREE);
     if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
     if (!identical) {
         NkMemstickCollisionResult kept_result = unit_publish_to_layout(&paths, loser, lose_digest,
@@ -2346,6 +2354,25 @@ static bool plan_source_matches(const NkMemstickPaths *paths, const NkMemstickPl
     return plan_unit_source(paths, row, path) && unit_matches_kind(path, row->digest, row->kind);
 }
 
+/* Every folder and file the group plan->units[first, end) would create or publish, each
+ * version in its scratch copy and at Memory Stick.moving/<parent>/<name> or Kept copies/
+ * <slot>/<parent>/<name>, fits the platform limit. A deduplicated row writes nothing. */
+static NkMemstickCollisionResult move_check_group_lengths(const NkMemstickPaths *paths,
+                                                          const NkMemstickSavePlan *plan,
+                                                          size_t first, size_t end) {
+    for (size_t i = first; i < end; ++i) {
+        const NkMemstickPlanUnit *row = &plan->units[i];
+        if (row->decision == NK_MEMSTICK_PLAN_DEDUPLICATE) continue;
+        char source[NK_MAX_PATH];
+        if (!plan_unit_source(paths, row, source)) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+        NkMemstickCollisionResult fit = unit_check_publish_lengths(
+            paths, source, row->slot, row->parent, row->name,
+            row->decision == NK_MEMSTICK_PLAN_KEEP, row->kind);
+        if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
+    }
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
 NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
                                                       const NkMemstickSavePlan *plan,
                                                       size_t first_unit) {
@@ -2378,6 +2405,11 @@ NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
         }
         if (!plan_source_matches(&paths, row, source)) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
     }
+    /* Every version of the group must fit before any is written: a kept alternate with no
+       staged winner would stop the move part-way with a misleading DESTINATION_CONFLICT or
+       IO, and a copy past NK_MAX_PATH could not be verified later. */
+    NkMemstickCollisionResult fit = move_check_group_lengths(&paths, plan, first_unit, end);
+    if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
 
     /* Publish recoverable alternates before the staged winner. Repetition uses the
        same destinations, fingerprints and no-clobber checks as the two-source copy. */
@@ -2816,6 +2848,45 @@ static bool move_matches_output(const NkMemstickPaths *paths, const NkMemstickPl
                            false, output) && unit_matches_kind(output, unit->digest, unit->kind);
 }
 
+/* Every path the first move would create, named before its journal is written: the journal
+ * (.nakagawa-migration/psp-savedata with plan.json, progress.json, promotion.json and the
+ * scratch folder each record is written through, the deepest of them, saves + 62), the
+ * records of the moved sources (.nakagawa-migration/<slot>.json, through a scratch folder in
+ * .nakagawa-migration) and every version of every group (move_check_group_lengths). Without
+ * it a long saves folder (a long TEMP, or a deep install on Windows without long paths)
+ * stopped the move part-way, named MIGRATION_PLAN_IO, MIGRATION_COPY_INCOMPLETE or
+ * MIGRATION_DESTINATION_CONFLICT, after the journal or some outputs were written. */
+static NkMemstickCollisionResult move_check_lengths(const NkMemstickPaths *paths,
+                                                    const NkMemstickSavePlan *plan) {
+    static const char *const journal_files[] = {SAVEDATA_MOVE_PLAN, SAVEDATA_MOVE_PROGRESS,
+                                                SAVEDATA_MOVE_PROMOTION};
+    char directory[NK_MAX_PATH], scratch[NK_MAX_PATH], sources_scratch[NK_MAX_PATH];
+    if (!layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, directory) ||
+        !layout_join(directory, UNIT_SCRATCH_NAME_SHAPE, scratch) ||
+        !layout_join(paths->migration, UNIT_SCRATCH_NAME_SHAPE, sources_scratch) ||
+        !unit_fits(directory, NULL, true) || !unit_fits(scratch, NULL, true) ||
+        !unit_fits(scratch, "record", false) || !unit_fits(sources_scratch, NULL, true) ||
+        !unit_fits(sources_scratch, "record", false))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    for (size_t i = 0; i < sizeof(journal_files) / sizeof(journal_files[0]); ++i) {
+        if (!unit_fits(directory, journal_files[i], false))
+            return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    }
+    for (size_t i = 0; i < plan->source_count; ++i) {
+        if (plan->sources[i].status != NK_MEMSTICK_PLAN_SOURCE_READABLE) continue;
+        char file[NK_MAX_PATH];
+        int n = snprintf(file, sizeof(file), "%s.json", plan->sources[i].slot);
+        if (n <= 0 || (size_t)n >= sizeof(file) || !unit_fits(paths->migration, file, false))
+            return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    }
+    for (size_t first = 0; first < plan->unit_count; first = move_group_end(plan, first)) {
+        NkMemstickCollisionResult fit = move_check_group_lengths(paths, plan, first,
+                                                                 move_group_end(plan, first));
+        if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
+    }
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
 NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root,
                                                           const NkMemstickSavePlan *plan) {
     if (!move_plan_valid(plan)) return NK_MEMSTICK_COLLISION_INVALID;
@@ -2848,6 +2919,7 @@ NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root
                 result = NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
             } else {
                 result = move_match_inventory(&paths, plan);
+                if (result == NK_MEMSTICK_COLLISION_COPIED) result = move_check_lengths(&paths, plan);
                 if (result == NK_MEMSTICK_COLLISION_COPIED) {
                     result = unit_ensure_layout_directory(paths.saves, paths.migration) &&
                              unit_ensure_layout_directory(paths.migration, directory)
@@ -3048,7 +3120,8 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
             const char *name = result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
                 ? "MIGRATION_SOURCE_CHANGING" : result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT
                 ? "MIGRATION_DESTINATION_CONFLICT" : result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED
-                ? "MIGRATION_JOURNAL_DAMAGED" : "MIGRATION_COPY_INCOMPLETE";
+                ? "MIGRATION_JOURNAL_DAMAGED" : result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+                ? "MIGRATION_PATH_TOO_LONG" : "MIGRATION_COPY_INCOMPLETE";
             layout_error(err, err_size, "%s", name);
             return false;
         }
@@ -3146,6 +3219,17 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
             layout_error(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
         } else {
             if (!move_preflight_space(&paths, initial, err, err_size)) goto done;
+            /* Named before the first record is written, so a saves folder too deep for this
+               move leaves nothing behind. nk_memstick_savedata_move_begin checks again. */
+            NkMemstickCollisionResult fit = move_check_lengths(&paths, initial);
+            if (fit != NK_MEMSTICK_COLLISION_COPIED) {
+                layout_error(err, err_size, "SAVES_NOT_MOVED: %s",
+                             fit == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+                                 ? "MIGRATION_PATH_TOO_LONG"
+                             : fit == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
+                                 ? "MIGRATION_SOURCE_CHANGING" : "MIGRATION_SOURCE_UNREADABLE");
+                goto done;
+            }
             if (read == NK_MEMSTICK_LAYOUT_ABSENT) {
                 if (!written_by ||
                     !nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_MOVING, written_by)) {
@@ -3167,7 +3251,9 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
                              : journal == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE
                                  ? "MIGRATION_SOURCE_UNREADABLE"
                              : journal == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED
-                                 ? "MIGRATION_JOURNAL_DAMAGED" : "MIGRATION_PLAN_IO");
+                                 ? "MIGRATION_JOURNAL_DAMAGED"
+                             : journal == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+                                 ? "MIGRATION_PATH_TOO_LONG" : "MIGRATION_PLAN_IO");
             }
         }
     }
