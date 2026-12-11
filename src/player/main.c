@@ -5110,6 +5110,7 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             player_app_stop_game(app);
             return 7;
         }
+        player_app_finish_game_output(app);
         app->is_game_running = false;
         if (child_code == NK_LAUNCH_EXIT_ACCEPTANCE_REACHED) {
             printf("[PLAYER] HEADLESS_ACCEPTANCE status=PASS presented_frames=%u child_exit=%d\n",
@@ -5143,11 +5144,13 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             player_app_stop_game(app);
             return 7;
         }
+        player_app_finish_game_output(app);
         app->is_game_running = false;
         printf("[PLAYER] Headless launch child exited with code %d.\n", headless_code);
         return headless_code;
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
+    player_app_finish_game_output(app);
     app->is_game_running = false;
     printf("[PLAYER] %s child exited with code %d.\n", route, child_code);
     return child_code < 0 ? 6 : child_code;
@@ -8322,6 +8325,7 @@ static int player_capture_screenshot(PlayerRun *run) {
                 int code = nk_launch_wait(&app->launch_session, 0);
                 printf("[PLAYER] Child process exited with code %d\n", code);
             }
+            player_app_finish_game_output(app);
             app->is_game_running = false;
         }
 

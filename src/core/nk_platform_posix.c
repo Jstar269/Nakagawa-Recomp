@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1254,6 +1255,7 @@ static bool posix_child_spawn(
     const char * const *envp,
     const char *working_directory,
     const char *output_log_path,
+    int relay_fd,
     NkProcessPriority priority,
     int inherited_lock_fd,
     NkProcessHandle *out_process
@@ -1261,8 +1263,11 @@ static bool posix_child_spawn(
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
 
-    int output_fd = -1;
-    if (output_log_path && output_log_path[0]) {
+    /* relay_fd, when not -1, is the write end of a relayed game's output pipe
+       (nk_platform_spawn_relayed_process), used in place of output_log_path; the caller keeps
+       and closes it. */
+    int output_fd = relay_fd;
+    if (relay_fd < 0 && output_log_path && output_log_path[0]) {
         output_fd = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (output_fd < 0) {
             out_process->spawn_error = errno;
@@ -1273,14 +1278,14 @@ static bool posix_child_spawn(
     int status_pipe[2];
     if (posix_status_pipe(status_pipe) != 0) {
         out_process->spawn_error = errno;
-        if (output_fd >= 0) close(output_fd);
+        if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
         return false;
     }
 
     pid_t pid = fork();
     if (pid < 0) {
         out_process->spawn_error = errno;
-        if (output_fd >= 0) close(output_fd);
+        if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
         close(status_pipe[0]);
         close(status_pipe[1]);
         return false;
@@ -1364,7 +1369,7 @@ static bool posix_child_spawn(
     }
 
     close(status_pipe[1]);
-    if (output_fd >= 0) close(output_fd);
+    if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
 
     /* Parent process: close race by setting child's process group */
     (void)setpgid(pid, pid);
@@ -1608,7 +1613,7 @@ bool nk_platform_path_is_tool_in_dir(const char *dir, const char *path) {
 bool nk_platform_spawn_process(const char *executable_path, const char * const *argv,
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
 }
 
@@ -1617,7 +1622,7 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const char *working_directory, const char *output_log_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process) {
     if (!lock || !lock->held || lock->fd < 0) return false;
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
 }
 
@@ -1632,7 +1637,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            const char *output_log_path,
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              priority, -1, out_process);
 }
 
@@ -1640,7 +1645,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
 }
 
@@ -1648,7 +1653,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              priority, -1, out_process);
 }
 
@@ -1749,7 +1754,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         out_process->spawn_error = EACCES;
         return false;
     }
-    if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                            priority, -1, out_process)) {
         return false;
     }
@@ -2626,6 +2631,263 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep) {
     if (!numbered_log_path(path, 1u, to, sizeof(to))) return false;
     if (rename(path, to) != 0 && errno != ENOENT) ok = false;
     return ok;
+}
+
+/* ---- A game's output through its launcher (#3750) ---------------------------------------- */
+
+struct NkOutputPipe {
+    int read_fd;
+};
+
+#if !defined(__ANDROID__)
+bool nk_platform_can_relay_game_output(void) {
+    return true;
+}
+
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process) {
+    if (out_pipe) *out_pipe = NULL;
+    if (!executable_path || !out_pipe || !out_process) return false;
+    memset(out_process, 0, sizeof(*out_process));
+    if (lock && (!lock->held || lock->fd < 0)) return false;
+    NkOutputPipe *pipe_ends = (NkOutputPipe *)calloc(1u, sizeof(*pipe_ends));
+    if (!pipe_ends) {
+        out_process->spawn_error = ENOMEM;
+        return false;
+    }
+    /* Both ends close on exec: the child gets the write end only as its stdout and stderr
+       (dup2 clears the flag on those), so no other program the launcher starts holds it. */
+    int fds[2];
+    if (posix_status_pipe(fds) != 0) {
+        out_process->spawn_error = errno;
+        free(pipe_ends);
+        return false;
+    }
+    bool ok = posix_child_spawn(executable_path, argv, envp, working_directory, NULL, fds[1],
+                                NK_PROCESS_PRIORITY_NORMAL, lock ? lock->fd : -1, out_process);
+    close(fds[1]);
+    if (!ok) {
+        close(fds[0]);
+        free(pipe_ends);
+        return false;
+    }
+    pipe_ends->read_fd = fds[0];
+    *out_pipe = pipe_ends;
+    return true;
+}
+#else
+/* A title is an app process of its own here, which writes its run log itself. */
+bool nk_platform_can_relay_game_output(void) {
+    return false;
+}
+
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process) {
+    (void)executable_path;
+    (void)argv;
+    (void)envp;
+    (void)working_directory;
+    (void)lock;
+    if (out_pipe) *out_pipe = NULL;
+    if (out_process) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = ENOTSUP;
+    }
+    return false;
+}
+#endif
+
+long nk_platform_output_pipe_read(NkOutputPipe *pipe_ends, void *buffer, size_t capacity,
+                                  unsigned timeout_ms, int *os_error) {
+    if (os_error) *os_error = 0;
+    if (!pipe_ends || pipe_ends->read_fd < 0 || !buffer || capacity == 0u) {
+        if (os_error) *os_error = EINVAL;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    struct pollfd ready;
+    memset(&ready, 0, sizeof(ready));
+    ready.fd = pipe_ends->read_fd;
+    ready.events = POLLIN;
+    int timeout = timeout_ms > (unsigned)INT_MAX ? INT_MAX : (int)timeout_ms;
+    int polled = poll(&ready, 1u, timeout);
+    if (polled == 0) return NK_OUTPUT_PIPE_TIMEOUT;
+    if (polled < 0) {
+        if (errno == EINTR) return NK_OUTPUT_PIPE_TIMEOUT;
+        if (os_error) *os_error = errno;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    size_t want = capacity > (size_t)LONG_MAX ? (size_t)LONG_MAX : capacity;
+    ssize_t got;
+    do {
+        got = read(pipe_ends->read_fd, buffer, want);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return NK_OUTPUT_PIPE_TIMEOUT;
+        if (os_error) *os_error = errno;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    return (long)got;
+}
+
+void nk_platform_output_pipe_close(NkOutputPipe *pipe_ends) {
+    if (!pipe_ends) return;
+    if (pipe_ends->read_fd >= 0) close(pipe_ends->read_fd);
+    free(pipe_ends);
+}
+
+struct NkThread {
+    pthread_t thread;
+    void (*fn)(void *argument);
+    void *argument;
+};
+
+static void *posix_thread_main(void *parameter) {
+    NkThread *thread = (NkThread *)parameter;
+    thread->fn(thread->argument);
+    return NULL;
+}
+
+bool nk_platform_thread_start(NkThread **out_thread, void (*fn)(void *argument), void *argument) {
+    if (!out_thread) return false;
+    *out_thread = NULL;
+    if (!fn) return false;
+    NkThread *thread = (NkThread *)calloc(1u, sizeof(*thread));
+    if (!thread) return false;
+    thread->fn = fn;
+    thread->argument = argument;
+    if (pthread_create(&thread->thread, NULL, posix_thread_main, thread) != 0) {
+        free(thread);
+        return false;
+    }
+    *out_thread = thread;
+    return true;
+}
+
+void nk_platform_thread_join(NkThread *thread) {
+    if (!thread) return;
+    (void)pthread_join(thread->thread, NULL);
+    free(thread);
+}
+
+struct NkMutex {
+    pthread_mutex_t mutex;
+};
+
+NkMutex *nk_platform_mutex_create(void) {
+    NkMutex *mutex = (NkMutex *)calloc(1u, sizeof(*mutex));
+    if (mutex && pthread_mutex_init(&mutex->mutex, NULL) != 0) {
+        free(mutex);
+        mutex = NULL;
+    }
+    return mutex;
+}
+
+void nk_platform_mutex_lock(NkMutex *mutex) {
+    (void)pthread_mutex_lock(&mutex->mutex);
+}
+
+void nk_platform_mutex_unlock(NkMutex *mutex) {
+    (void)pthread_mutex_unlock(&mutex->mutex);
+}
+
+void nk_platform_mutex_destroy(NkMutex *mutex) {
+    if (!mutex) return;
+    (void)pthread_mutex_destroy(&mutex->mutex);
+    free(mutex);
+}
+
+void nk_platform_sleep_ms(unsigned ms) {
+    struct timespec wait;
+    wait.tv_sec = (time_t)(ms / 1000u);
+    wait.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&wait, &wait) != 0 && errno == EINTR) {
+    }
+}
+
+FILE *nk_platform_run_file_open(const char *path) {
+    if (!path || !path[0]) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    struct stat st;
+    /* The lock is what tells a later launcher's clean-up that this file is in use. */
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno != 0 ? errno : EINVAL;
+        if (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode)) saved = EINVAL;
+        close(fd);
+        errno = saved;
+        return NULL;
+    }
+    FILE *file = fdopen(fd, "r+b");
+    if (!file) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    return file;
+}
+
+bool nk_platform_file_truncate(FILE *file, uint64_t size) {
+    if (!file || size > (uint64_t)INT64_MAX || fflush(file) != 0) return false;
+    return ftruncate(fileno(file), (off_t)size) == 0;
+}
+
+bool nk_platform_process_id_running(int process_id) {
+    if (process_id <= 0) return false;
+    if (kill((pid_t)process_id, 0) == 0) return true;
+    return errno == EPERM;
+}
+
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
+    if (!path || !path[0]) {
+        errno = EINVAL;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    struct stat named;
+    if (lstat(path, &named) != 0) {
+        return errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    }
+    if (!S_ISREG(named.st_mode)) return NK_LEFT_BEHIND_NOT_PLAIN;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return NK_LEFT_BEHIND_GONE;
+        if (errno == ELOOP) return NK_LEFT_BEHIND_NOT_PLAIN;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) ||
+        opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
+        close(fd);
+        return NK_LEFT_BEHIND_NOT_PLAIN;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno;
+        close(fd);
+        if (saved == EWOULDBLOCK || saved == EAGAIN) return NK_LEFT_BEHIND_HELD;
+        errno = saved;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    /* Holding the lock, unlink the name only while it still names the file checked. */
+    NkLeftBehindResult result = NK_LEFT_BEHIND_REMOVED;
+    struct stat again;
+    if (lstat(path, &again) != 0) {
+        result = errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    } else if (again.st_dev != opened.st_dev || again.st_ino != opened.st_ino ||
+               !S_ISREG(again.st_mode)) {
+        result = NK_LEFT_BEHIND_NOT_PLAIN;
+    } else if (unlink(path) != 0) {
+        result = errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    }
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return result;
 }
 
 #endif /* !_WIN32 */

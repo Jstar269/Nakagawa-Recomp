@@ -1669,12 +1669,16 @@ bool nk_platform_title_holds_launch_lock(void) {
     return true;
 }
 
-bool nk_platform_spawn_process_at_priority(
+/* The spawn itself. relay_write, when not NULL, is the inheritable write end of a relayed
+   game's output pipe (nk_platform_spawn_relayed_process): the child's stdout and stderr, in
+   place of output_log_path. The caller keeps and closes it. */
+static bool win32_spawn_child(
     const char *executable_path,
     const char * const *argv,
     const char * const *envp,
     const char *working_directory,
     const char *output_log_path,
+    HANDLE relay_write,
     NkProcessPriority priority,
     NkProcessHandle *out_process
 ) {
@@ -1740,7 +1744,9 @@ bool nk_platform_spawn_process_at_priority(
     }
 
     HANDLE h_output = h_null;
-    if (output_log_path && output_log_path[0]) {
+    if (relay_write) {
+        h_output = relay_write;
+    } else if (output_log_path && output_log_path[0]) {
         WCHAR wlog[32768];
         if (!utf8_to_wide(output_log_path, wlog,
                           sizeof(wlog) / sizeof(WCHAR))) {
@@ -1768,7 +1774,7 @@ bool nk_platform_spawn_process_at_priority(
     SIZE_T attribute_list_size = 0;
     (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_list_size);
     if (attribute_list_size == 0) {
-        if (h_output != h_null) CloseHandle(h_output);
+        if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
         CloseHandle(h_null);
         free(wenv_block);
         return false;
@@ -1779,7 +1785,7 @@ bool nk_platform_spawn_process_at_priority(
         !InitializeProcThreadAttributeList(attribute_list, 1, 0,
                                            &attribute_list_size)) {
         free(attribute_list);
-        if (h_output != h_null) CloseHandle(h_output);
+        if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
         CloseHandle(h_null);
         free(wenv_block);
         return false;
@@ -1791,7 +1797,7 @@ bool nk_platform_spawn_process_at_priority(
                                    NULL, NULL)) {
         DeleteProcThreadAttributeList(attribute_list);
         free(attribute_list);
-        if (h_output != h_null) CloseHandle(h_output);
+        if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
         CloseHandle(h_null);
         free(wenv_block);
         return false;
@@ -1839,7 +1845,7 @@ bool nk_platform_spawn_process_at_priority(
 
     DeleteProcThreadAttributeList(attribute_list);
     free(attribute_list);
-    if (h_output != h_null) CloseHandle(h_output);
+    if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
     CloseHandle(h_null);
 
     if (wenv_block) {
@@ -1895,6 +1901,19 @@ bool nk_platform_spawn_process_at_priority(
     out_process->process_id = (int)pi.dwProcessId;
     out_process->is_active = true;
     return true;
+}
+
+bool nk_platform_spawn_process_at_priority(
+    const char *executable_path,
+    const char * const *argv,
+    const char * const *envp,
+    const char *working_directory,
+    const char *output_log_path,
+    NkProcessPriority priority,
+    NkProcessHandle *out_process
+) {
+    return win32_spawn_child(executable_path, argv, envp, working_directory, output_log_path,
+                             NULL, priority, out_process);
 }
 
 #ifndef ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
@@ -2654,5 +2673,297 @@ bool nk_platform_host_startup(const char *log_tag) {
 }
 
 void nk_platform_host_shutdown(void) {}
+
+/* ---- A game's output through its launcher (#3750) ---------------------------------------- */
+
+bool nk_platform_can_relay_game_output(void) {
+    return true;
+}
+
+/* An overlapped named pipe: the launcher's end can be read with a timeout, which an anonymous
+   pipe cannot. The child's end is an ordinary synchronous handle, as a CRT expects. */
+struct NkOutputPipe {
+    HANDLE read_end;
+    HANDLE event;
+};
+
+static volatile LONG s_output_pipe_serial;
+
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process) {
+    if (out_pipe) *out_pipe = NULL;
+    if (!executable_path || !out_pipe || !out_process) return false;
+    memset(out_process, 0, sizeof(*out_process));
+    if (lock && !lock->held) return false;
+    NkOutputPipe *pipe = (NkOutputPipe *)calloc(1u, sizeof(*pipe));
+    if (!pipe) {
+        out_process->spawn_error = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    WCHAR name[128];
+    _snwprintf(name, sizeof(name) / sizeof(name[0]),
+               L"\\\\.\\pipe\\nakagawa-game-output-%lu-%ld-%llu",
+               (unsigned long)GetCurrentProcessId(),
+               (long)InterlockedIncrement(&s_output_pipe_serial),
+               (unsigned long long)GetTickCount64());
+    name[sizeof(name) / sizeof(name[0]) - 1u] = L'\0';
+    /* One instance, local clients only, created first by this process: no other process can
+       open it in place of the child, and a name another process took fails here. */
+    pipe->read_end = CreateNamedPipeW(name,
+                                      PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED |
+                                          FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+                                          PIPE_REJECT_REMOTE_CLIENTS,
+                                      1u, 0u, 65536u, 0u, NULL);
+    if (pipe->read_end == INVALID_HANDLE_VALUE) {
+        out_process->spawn_error = (int)GetLastError();
+        free(pipe);
+        return false;
+    }
+    pipe->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SECURITY_ATTRIBUTES inherit;
+    memset(&inherit, 0, sizeof(inherit));
+    inherit.nLength = sizeof(inherit);
+    inherit.bInheritHandle = TRUE;
+    HANDLE write_end = pipe->event
+        ? CreateFileW(name, GENERIC_WRITE, 0u, &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                      NULL)
+        : INVALID_HANDLE_VALUE;
+    if (write_end == INVALID_HANDLE_VALUE) {
+        out_process->spawn_error = (int)GetLastError();
+        nk_platform_output_pipe_close(pipe);
+        return false;
+    }
+    /* The child end is open, so the pipe is already connected: the call only confirms it. */
+    if (!ConnectNamedPipe(pipe->read_end, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+        out_process->spawn_error = (int)GetLastError();
+        CloseHandle(write_end);
+        nk_platform_output_pipe_close(pipe);
+        return false;
+    }
+    bool ok = win32_spawn_child(executable_path, argv, envp, working_directory, NULL, write_end,
+                                NK_PROCESS_PRIORITY_NORMAL, out_process);
+    /* Only the child keeps a write end: the read sees end of file once it and the processes
+       it started (all in its job) have closed theirs. */
+    CloseHandle(write_end);
+    if (!ok) {
+        int error = out_process->spawn_error;
+        nk_platform_output_pipe_close(pipe);
+        out_process->spawn_error = error;
+        return false;
+    }
+    *out_pipe = pipe;
+    return true;
+}
+
+long nk_platform_output_pipe_read(NkOutputPipe *pipe, void *buffer, size_t capacity,
+                                  unsigned timeout_ms, int *os_error) {
+    if (os_error) *os_error = 0;
+    if (!pipe || !buffer || capacity == 0u) {
+        if (os_error) *os_error = ERROR_INVALID_PARAMETER;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    DWORD want = capacity > 0x40000000u ? 0x40000000u : (DWORD)capacity;
+    OVERLAPPED overlapped;
+    memset(&overlapped, 0, sizeof(overlapped));
+    overlapped.hEvent = pipe->event;
+    ResetEvent(pipe->event);
+    DWORD got = 0;
+    if (!ReadFile(pipe->read_end, buffer, want, &got, &overlapped)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_BROKEN_PIPE) return 0;
+        if (error != ERROR_IO_PENDING) {
+            if (os_error) *os_error = (int)error;
+            return NK_OUTPUT_PIPE_ERROR;
+        }
+        DWORD waited = WaitForSingleObject(pipe->event, timeout_ms);
+        if (waited != WAIT_OBJECT_0) {
+            /* Nothing yet: cancel the read, then take what it may still have finished with. */
+            (void)CancelIoEx(pipe->read_end, &overlapped);
+        }
+        if (!GetOverlappedResult(pipe->read_end, &overlapped, &got, TRUE)) {
+            error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) return 0;
+            if (error == ERROR_OPERATION_ABORTED) return NK_OUTPUT_PIPE_TIMEOUT;
+            if (os_error) *os_error = (int)error;
+            return NK_OUTPUT_PIPE_ERROR;
+        }
+    }
+    /* A byte pipe completes a read only with data; zero bytes is no data yet. */
+    return got > 0u ? (long)got : NK_OUTPUT_PIPE_TIMEOUT;
+}
+
+void nk_platform_output_pipe_close(NkOutputPipe *pipe) {
+    if (!pipe) return;
+    if (pipe->read_end && pipe->read_end != INVALID_HANDLE_VALUE) CloseHandle(pipe->read_end);
+    if (pipe->event) CloseHandle(pipe->event);
+    free(pipe);
+}
+
+struct NkThread {
+    HANDLE handle;
+    void (*fn)(void *argument);
+    void *argument;
+};
+
+static DWORD WINAPI win32_thread_main(LPVOID parameter) {
+    NkThread *thread = (NkThread *)parameter;
+    thread->fn(thread->argument);
+    return 0u;
+}
+
+bool nk_platform_thread_start(NkThread **out_thread, void (*fn)(void *argument), void *argument) {
+    if (!out_thread) return false;
+    *out_thread = NULL;
+    if (!fn) return false;
+    NkThread *thread = (NkThread *)calloc(1u, sizeof(*thread));
+    if (!thread) return false;
+    thread->fn = fn;
+    thread->argument = argument;
+    thread->handle = CreateThread(NULL, 0u, win32_thread_main, thread, 0u, NULL);
+    if (!thread->handle) {
+        free(thread);
+        return false;
+    }
+    *out_thread = thread;
+    return true;
+}
+
+void nk_platform_thread_join(NkThread *thread) {
+    if (!thread) return;
+    (void)WaitForSingleObject(thread->handle, INFINITE);
+    CloseHandle(thread->handle);
+    free(thread);
+}
+
+struct NkMutex {
+    CRITICAL_SECTION section;
+};
+
+NkMutex *nk_platform_mutex_create(void) {
+    NkMutex *mutex = (NkMutex *)calloc(1u, sizeof(*mutex));
+    if (mutex) InitializeCriticalSection(&mutex->section);
+    return mutex;
+}
+
+void nk_platform_mutex_lock(NkMutex *mutex) {
+    EnterCriticalSection(&mutex->section);
+}
+
+void nk_platform_mutex_unlock(NkMutex *mutex) {
+    LeaveCriticalSection(&mutex->section);
+}
+
+void nk_platform_mutex_destroy(NkMutex *mutex) {
+    if (!mutex) return;
+    DeleteCriticalSection(&mutex->section);
+    free(mutex);
+}
+
+void nk_platform_sleep_ms(unsigned ms) {
+    Sleep((DWORD)ms);
+}
+
+FILE *nk_platform_run_file_open(const char *path) {
+    WCHAR wpath[32768];
+    if (!path || !path[0] || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    /* Read and write sharing, never delete sharing: a later launcher's clean-up
+       (nk_platform_remove_left_behind_file) cannot open it for deletion while this is open. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        DWORD error = GetLastError();
+        CloseHandle(handle);
+        SetLastError(error != ERROR_SUCCESS ? error : ERROR_CANT_ACCESS_FILE);
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDWR | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        SetLastError(ERROR_TOO_MANY_OPEN_FILES);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "r+b");
+    if (!file) {
+        _close(fd);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    return file;
+}
+
+bool nk_platform_file_truncate(FILE *file, uint64_t size) {
+    if (!file || size > (uint64_t)INT64_MAX || fflush(file) != 0) return false;
+    return _chsize_s(_fileno(file), (__int64)size) == 0;
+}
+
+bool nk_platform_process_id_running(int process_id) {
+    if (process_id <= 0) return false;
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)process_id);
+    if (!process) {
+        /* A process that exists but refuses this caller is still running. */
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD waited = WaitForSingleObject(process, 0u);
+    CloseHandle(process);
+    return waited == WAIT_TIMEOUT;
+}
+
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
+    WCHAR wpath[32768];
+    if (!path || !path[0] || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    /* The link itself, never its target, and no folder (no FILE_FLAG_BACKUP_SEMANTICS). */
+    HANDLE handle = CreateFileW(wpath, DELETE | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_SHARING_VIOLATION) return NK_LEFT_BEHIND_HELD;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return NK_LEFT_BEHIND_GONE;
+        if (error == ERROR_ACCESS_DENIED) {
+            DWORD attributes = GetFileAttributesW(wpath);
+            if (attributes != INVALID_FILE_ATTRIBUTES &&
+                (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+                return NK_LEFT_BEHIND_NOT_PLAIN;
+            SetLastError(error);
+        }
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) {
+        DWORD error = GetLastError();
+        CloseHandle(handle);
+        SetLastError(error);
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    if ((tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        CloseHandle(handle);
+        return NK_LEFT_BEHIND_NOT_PLAIN;
+    }
+    FILE_DISPOSITION_INFO disposition;
+    disposition.DeleteFile = TRUE;
+    BOOL removed = SetFileInformationByHandle(handle, FileDispositionInfo, &disposition,
+                                              sizeof(disposition));
+    DWORD error = removed ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (!removed) {
+        SetLastError(error);
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    return NK_LEFT_BEHIND_REMOVED;
+}
 
 #endif /* _WIN32 */

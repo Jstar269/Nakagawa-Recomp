@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -1109,7 +1110,15 @@ static uint32_t hle_libfont_startup_stop(const char *reason) {
                     "supported yet on this route; refusing to synthesize readiness, so the run "
                     "stops at %s\n", reason, HLE_LIBFONT_STARTUP_BOUNDARY);
     const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (path && path[0]) {
+    if (nk_shared_output_relayed_env()) {
+        /* The launcher relays this process's output (#3750): the line goes to stderr, in
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
+        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
+        fflush(stderr);
+    } else if (path && path[0]) {
         FILE *events = fopen(path, "ab");
         if (events) {
             fprintf(events,
