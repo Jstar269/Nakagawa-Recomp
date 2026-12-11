@@ -10075,6 +10075,17 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
         self.assertIn("no sw $zero clears the counter", output)
         self.assertFalse(files)
 
+    def test_exit_cannot_clear_counter_through_clobbered_base(self) -> None:
+        self._put(self.loader + 48, 0x24420004)  # addiu v0, v0, 4 after the exit's lui
+        self._put(self.loader + 52, _TF_LOOP[-1])  # sw zero now clears the adjacent word
+        self.elf = bytes(self.data)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rc, output, files = self._codegen(Path(tmp_dir), "clobber", self.tf_package(), self.symbols())
+        self.assertEqual(rc, 1, output)
+        self.assertIn("no sw $zero clears the counter", output)
+        self.assertFalse(files)
+
 
 class TestAcePartsSoftShadows(_AcePartsFixture):
     """ace_parts.soft_shadows and its alpha_edge_soften transform (ENHANCEMENT_CONTRACT.md sections
