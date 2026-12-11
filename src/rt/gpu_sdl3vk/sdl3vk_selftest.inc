@@ -816,6 +816,12 @@ int sdl3vk_pause_input_selftest(void) {
     desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
     desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
     desc.name = "Nakagawa pause selftest pad";
+    /* A real controller plugged into the PC is not the test's to read (#4322). This virtual
+     * stand-in for one is attached before the test's own pad and stays connected for the whole
+     * check, as a controller the player has plugged in would. */
+    SDL_VirtualJoystickDesc extra_desc = desc;
+    extra_desc.name = "Nakagawa pause selftest stand-in for a real pad";
+    SDL_JoystickID extra_id = SDL_AttachVirtualJoystick(&extra_desc);
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
     if (!joy) {
