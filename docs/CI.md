@@ -626,14 +626,18 @@ pixel's coordinate moved one pixel across the line (on both sides of it and on i
 256-texel-wide texture, the line drawn from either end, the texture function applied after the
 coverage, and the game's state on a target textured from itself. It also holds every pixel of long
 exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: flat shading keeps
-the coverage alpha. `ge-aa-line-mutants` compiles `src/rt/ge.c`
-thirteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
+the coverage alpha. It checks which pixels lines and line strips draw against the
+diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
+leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
+segments both leave is drawn twice. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
 3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
 pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage
 applied after the texture function, 10: the distance to the line measured in float32 instead of on
 the 1/16-pixel grid, 11: u scaled by the texture's height, 12: the side of a reversed line flipped,
-13: the coverage applied before flat shading picks the alpha) and requires each to fail with its
-own message.
+13: the coverage applied before flat shading picks the alpha, 14: a segment that ends on a pixel's
+diamond counted as leaving it before its end, 15: `(int) len` pixels stepped from the first vertex's)
+and requires each to fail with its own message.
 
 ### Ubuntu packages and mirror outages
 

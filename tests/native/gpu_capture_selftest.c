@@ -377,6 +377,28 @@ int main(void) {
         assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));
         p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 0, 700, 0, 400 }, 4096);
         assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));
+        /* The rows a system screen keyboard must leave in view (#4003), as a window rectangle:
+         * frame rows 224 to 272 of a 2400x1080 landscape picture (1905x1080 at x 247) are
+         * window rows 889 to 1080 across the picture; at two pixels per point, half of that,
+         * rounded outward. Nothing for an empty band, an empty plan or no scale. */
+        {
+            int rx = -1, ry = -1, rw = -1, rh = -1;
+            p = sdl3vk_present_plan(SHARP, 480, 272, 2400, 1080, 4096);
+            assert(PLAN_IS(p, 247, 0, 1905, 1080, 4, 0));
+            assert(sdl3vk_text_area_rect(&p, 1.0f, 224, 272, &rx, &ry, &rw, &rh));
+            assert(rx == 247 && ry == 889 && rw == 1905 && rh == 191);
+            assert(sdl3vk_text_area_rect(&p, 2.0f, 224, 272, &rx, &ry, &rw, &rh));
+            assert(rx == 123 && ry == 444 && rw == 953 && rh == 96);
+            assert(sdl3vk_text_area_rect(&p, 1.0f, 224, 400, &rx, &ry, &rw, &rh));
+            assert(ry == 889 && rh == 191);   /* the band ends at the frame's bottom */
+            rx = ry = rw = rh = -1;
+            assert(!sdl3vk_text_area_rect(&p, 1.0f, 100, 100, &rx, &ry, &rw, &rh));
+            assert(!sdl3vk_text_area_rect(&p, 0.0f, 224, 272, &rx, &ry, &rw, &rh));
+            assert(!sdl3vk_text_area_rect(NULL, 1.0f, 224, 272, &rx, &ry, &rw, &rh));
+            p = sdl3vk_present_plan(SHARP, 0, 0, 2400, 1080, 4096);
+            assert(!sdl3vk_text_area_rect(&p, 1.0f, 224, 272, &rx, &ry, &rw, &rh));
+            assert(rx == -1 && ry == -1 && rw == -1 && rh == -1);
+        }
 #undef PLAN_IS
     }
     /* Fullscreen (#4001): Settings > Fullscreen chooses on a desktop; Android is always

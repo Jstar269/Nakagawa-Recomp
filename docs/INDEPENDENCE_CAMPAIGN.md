@@ -344,8 +344,9 @@ replacement by an LLE path that makes the component unnecessary ·
   imports (three recorded LOCAL DELTAs). Validate against the records of AMD's unmodified host code
   and the pass selftest's cells.
 - **G21 Media Engine boundary → evidence, not rewrite.** The handlers sit beneath a title's own
-  `mpeg.prx` in place of the Media Engine, whose image is firmware the project never runs, so the
-  boundary stays HLE. It stays labelled `derived-translated` with the JPCSP and uOFW notices; its
+  `mpeg.prx` in place of the Media Engine, whose image is firmware the project does not run, so the
+  boundary stays HLE. Running the user's own Media Engine image is allowed by `AGENTS.md` section 5
+  but is not planned for the first firmware slice (#4143). It stays labelled `derived-translated` with the JPCSP and uOFW notices; its
   synthetic context words are replaced by PSP measurements (W-LLE-1), and the synthetic fixtures in
   `videocodec-selftest` validate the decode and conversion paths.
 - **G22 OpenXR API headers → evidence, not rewrite.** Khronos's public API declarations,

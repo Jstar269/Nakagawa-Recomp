@@ -9059,19 +9059,25 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(python_size > 0);
     write_bundle_state_file(prereqs, gcc_rel, "gcc\n");
     write_bundle_state_file(prereqs, make_rel, "make\n");
+    /* The Vulkan header and import library a bundle build compiles against (#4199). */
+    const char *vulkan_header_rel = "msys64/ucrt64/include/vulkan/vulkan.h";
+    const char *vulkan_lib_rel = "msys64/ucrt64/lib/libvulkan-1.dll.a";
+    write_bundle_state_file(prereqs, vulkan_header_rel, "vk\n");
+    write_bundle_state_file(prereqs, vulkan_lib_rel, "lib\n");
     char inventory[NATIVE_TEST_PATH_MAX * 2];
     snprintf(inventory, sizeof(inventory),
-             "%064d %lld %s\n%064d 4 %s\n%064d 5 %s\n",
-             0, (long long)python_size, python_rel, 0, gcc_rel, 0, make_rel);
+             "%064d %lld %s\n%064d 4 %s\n%064d 5 %s\n%064d 3 %s\n%064d 4 %s\n",
+             0, (long long)python_size, python_rel, 0, gcc_rel, 0, make_rel,
+             0, vulkan_header_rel, 0, vulkan_lib_rel);
     write_bundle_state_file(prereqs, "bundle-inventory.txt", inventory);
     char record[1024];
     snprintf(record, sizeof(record),
              "{\"schema_version\": 1, \"bundle\": {\"schema_version\": 1, "
-             "\"inventory\": \"bundle-inventory.txt\", \"file_count\": 3, \"unpacked_bytes\": %lld},\n"
+             "\"inventory\": \"bundle-inventory.txt\", \"file_count\": 5, \"unpacked_bytes\": %lld},\n"
              " \"installed\": {\"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
              "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
              "  \"license\": \"PSF-2.0\", \"notices\": []}}}\n",
-             (long long)python_size + 9);
+             (long long)python_size + 16);
     write_bundle_state_file(prereqs, "installed.json", record);
 
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -16050,6 +16056,102 @@ static void test_play_mode_upscale_settings(void) {
     printf("[PLAYER_STATE_TEST] sharper enlarging is read, resolved, saved and exported PASSED\n");
 }
 
+/* Choosing and loading a texture-pack folder use the same host path policy (#1880). A device
+ * is refused before the pack reader sees it; an ordinary folder keeps its spelling. This calls
+ * the player entry points, not the path helper alone. */
+static void test_texture_pack_path_choice(const char *folder, bool refused, bool readable,
+                                          const char *settings_path) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    FILE *settings = nk_fopen_utf8(settings_path, "wb");
+    assert(settings);
+    assert(fputs("{\"schema_version\":2,\"texture_packs\":{\"TEST95001\":\"", settings) >= 0);
+    for (const char *c = folder; *c; c++) {
+        if (*c == '\\' || *c == '"') assert(fputc('\\', settings) != EOF);
+        assert(fputc((unsigned char)*c, settings) != EOF);
+    }
+    assert(fputs("\"}}", settings) >= 0 && fclose(settings) == 0);
+    assert(player_app_load_settings(app, settings_path) == NK_OK);
+    const char *kept = player_settings_title_pack(&app->settings, "TEST95001");
+    if (refused) {
+        assert(kept == NULL && app->settings.title_pack_count == 0);
+        assert(strstr(app->settings_notice, "1 texture pack choice") != NULL);
+    } else {
+        assert(kept && strcmp(kept, folder) == 0 && app->settings.title_pack_count == 1);
+        assert(app->settings_notice[0] == '\0');
+    }
+    if (refused || readable) {
+        PlayerTexturePackInfo pack;
+        assert(player_texture_pack_inspect(folder, NULL, &pack) == !refused);
+        assert(pack.ok == !refused);
+        app->game_count = 1;
+        snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST95001");
+        assert(player_app_set_title_pack(app, 0, folder) == !refused);
+        if (refused) {
+            assert(strcmp(pack.error, "the folder's path names a Windows device") == 0);
+            assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0);
+            assert(strstr(app->last_error.message, pack.error) != NULL);
+            assert(player_settings_title_pack(&app->settings, "TEST95001") == NULL);
+            assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == -1);
+        } else {
+            assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == 1);
+            assert(player_app_save_settings(app, settings_path) == NK_OK);
+            memset(app, 0, sizeof(*app));
+            assert(player_app_load_settings(app, settings_path) == NK_OK);
+            kept = player_settings_title_pack(&app->settings, "TEST95001");
+            assert(kept && strcmp(kept, folder) == 0 && app->settings_notice[0] == '\0');
+        }
+    }
+    free(app);
+}
+
+static void test_texture_pack_path_rules(void) {
+    char settings_path[NK_MAX_PATH];
+    snprintf(settings_path, sizeof(settings_path), "%s%ctexture-pack-paths.json",
+             native_test_get_root(), nk_platform_path_separator());
+#if defined(_WIN32) || defined(_WIN64)
+    static const char *const devices[] = {
+        "\\\\.\\pipe\\nakagawa-texpack-test", "//./COM1", "\\??\\C:\\packs",
+        "\\\\?\\GLOBALROOT\\Device\\NakagawaTexpackTest", "\\\\?\\COM1",
+        "C:\\packs\\NUL", "C:\\packs\\cOn .png", "C:\\packs\\LPT1:",
+        "C:\\packs\\" "COM\xc2\xb9", "\\\\?\\C:\\packs\\NUL",
+        /* A reserved name in a middle component is refused too, not only in the last one: no
+           Win32 folder can have that name, so the pack reader never sees the path. */
+        "C:\\packs\\NUL\\HD pack", "C:/packs/con.txt/HD pack", "C:\\packs\\COM1 \\HD pack",
+        "\\\\?\\C:\\packs\\LPT1\\HD pack", "\\\\server\\share\\AUX\\pack"
+    };
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
+        test_texture_pack_path_choice(devices[i], true, false, settings_path);
+    /* Loading settings checks syntax only: it must keep supported extended-length filesystem
+       forms without looking up an unavailable drive or contacting a UNC server. */
+    static const char *const folders[] = {
+        "C:\\", "C:\\packs\\CONSOLE", "C:\\packs\\COM10", "C:/packs/HD pack",
+        "\\\\server\\share\\pack", "\\\\?\\C:\\packs\\HD pack",
+        "\\\\?\\UNC\\server\\share\\pack", "//?/C:/packs/HD pack",
+        "C:\\packs\\CONSOLE\\HD pack", "C:\\packs\\COM10\\HD pack"
+    };
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++)
+        test_texture_pack_path_choice(folders[i], false, false, settings_path);
+    puts("TEXTURE_PACK_PATHS PASS: Windows devices, a reserved name in any component included, "
+         "refused by inspect, choose and settings load; "
+         "ordinary and extended-length filesystem choices retained");
+#else
+    /* These are real POSIX folders and packs, not merely names accepted by a predicate. */
+    static const char *const leaves[] = {"NUL", "CON.txt", "COM\xc2\xb9", "C:\\packs", "\\\\?\\pack",
+                                           "AUX/HD pack"};
+    for (size_t i = 0; i < sizeof(leaves) / sizeof(leaves[0]); i++) {
+        char folder[NK_MAX_PATH], ini[NK_MAX_PATH];
+        int n = snprintf(folder, sizeof(folder), "%s/%s", native_test_get_root(), leaves[i]);
+        assert(n > 0 && (size_t)n < sizeof(folder) && nk_platform_mkdir_p(folder));
+        n = snprintf(ini, sizeof(ini), "%s/textures.ini", folder);
+        assert(n > 0 && (size_t)n < sizeof(ini));
+        write_text_file(ini, "[options]\nhash = quick\n");
+        test_texture_pack_path_choice(folder, false, true, settings_path);
+    }
+    puts("TEXTURE_PACK_PATHS PASS: POSIX folders with device-like names read, chosen and saved unchanged");
+#endif
+}
+
 /* A title's texture pack (docs/ENHANCEMENT_CONTRACT.md 10.12, 11.3.4): chosen on its page, read as
  * the runtime reads it before it is stored, kept in settings.json by disc ID, carried on the launch
  * line as texpack=on with its folder in NkRuntimeConfig.texpack_dir, refused whole when it does not
@@ -21141,6 +21243,12 @@ int main(int argc, char **argv) {
         test_graphics_preset_fsr1_refusal();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--texture-pack-paths") == 0) {
+        native_test_create_root("texture-pack-paths");
+        native_test_isolate_user_data_roots();
+        test_texture_pack_path_rules();
+        return 0;
+    }
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "--preset-twin-refusal") == 0) {
         native_test_create_root("preset-twin-refusal");
         test_graphics_preset_twin_refusal(argc == 3 ? argv[2] : NULL);
@@ -21297,6 +21405,7 @@ int main(int argc, char **argv) {
     test_play_mode_line_room();
     test_play_mode_upscale_settings();
     test_play_mode_texpack_settings();
+    test_texture_pack_path_rules();
     test_play_mode_texscale_settings();
     test_play_mode_depth_settings();
     test_play_mode_title_page();
@@ -23558,6 +23667,18 @@ int main(int argc, char **argv) {
         assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
                                                     "Connect your PSP by USB") != NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
+           and send the user to Choose font files; every PC keeps the USB route. */
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "this device") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "Choose font files") !=
+               NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "PC") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "USB") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS), "by USB") != NULL);
+        assert(strcmp(psp_app->wizard.font_message,
+                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */

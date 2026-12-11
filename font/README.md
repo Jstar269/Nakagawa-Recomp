@@ -75,8 +75,8 @@ against the PSP's 214 and 185, and the copyright lines of Kurulin Fusion's title
 
 ## Without your PSP's fonts: what changes
 
-You don't need a PSP to play. Without its fonts, every game still starts and still draws its text, with the fonts
-above standing in. **Settings > PSP fonts** says how many of the PSP's 18 fonts are your own and which ones are
+You don't need a PSP to play. Missing PSP fonts never stop a game from starting: the fonts above stand in, and the
+game draws its text with them. **Settings > PSP fonts** says how many of the PSP's 18 fonts are your own and which ones are
 stand-ins, and the player's checks before a game starts say the same. These fonts, and the open replacement fonts
 other programs ship in place of a PSP's, are recognised even when imported, so they are never counted as your own
 ([docs/SETUP.md](../docs/SETUP.md#what-the-user-supplies)). In Authentic, a game's page says in one line that its
@@ -95,8 +95,9 @@ What stays the same:
   all 6,355 kanji of JIS X 0208 levels 1 and 2, every character of JIS X 0213 and of 23 further Unicode blocks (kana,
   radicals, kanji outside JIS, enclosed and squared characters, symbols, box drawing) that Noto Sans JP or M PLUS 1p
   draws: 15,631 characters. The Korean stand-in has all 11,172 Hangul syllables.
-- **Sizes and line lengths.** Each Latin stand-in has its PSP font's family, style and nominal size, and a sentence
-  or a menu line in any of the 16 Latin faces comes out within 3 % of its width on a PSP. Digits in the sans-serif
+- **Sizes and line lengths.** Each Latin stand-in has its PSP font's family, style and nominal size, and the two
+  test lines measured below (one sentence and one menu line) come out within 3 % of their width on a PSP in each of
+  the 16 Latin faces. Other text can differ more. Digits in the sans-serif
   faces all have the PSP's width. Japanese kana and kanji are 18 pixels wide, as on a PSP, and Hangul syllables
   18.3 pixels on average against the PSP's 18.4.
 
@@ -132,15 +133,15 @@ Measured on 2026-11-04 at `9ea3cc410` by reading each of the 18 fonts of one PSP
 stand-in that serves it through the player's own font reader (`src/rt/pgf_public.c`), with the stand-ins built by
 `tools/ttf2pgf.py` with the Makefile's settings. Widths are the sum of the characters' advances, without spaces.
 "Sentence" is `The quick brown fox jumps over the lazy dog.`; "menu line" is `NEW GAME  CONTINUE  OPTIONS  0123456789`.
-The "Now" columns compare the stand-ins of that date with those recorded PSP widths (#2005); the "Before" columns are
-the measurement of the earlier stand-ins. Since 2026-11-19 the stand-ins' characters follow the public rule above
-(#1300): the Japanese stand-in lacks 47 of the 9,773 instead of the "Now" column's 2,202, and among the characters
+The "2026-11-04" columns compare the stand-ins of that date with those recorded PSP widths (#2005); the "Earlier" columns are
+the measurement of the stand-ins before them. Since 2026-11-19 the stand-ins' characters follow the public rule above
+(#1300): the Japanese stand-in lacks 47 of the 9,773 instead of the "2026-11-04" column's 2,202, and among the characters
 it gained is the trade mark sign `™` that games write in "Memory Stick™"; the Latin stand-ins lack 6 of 322. The faces
 retuned on 2026-11-19 (`ltn0`, `ltn4`, `ltn8` and `ltn12`, now Geist, and `ltn6`, `ltn10` and `ltn14`) keep every
 sentence and menu line within 3 % of those recorded widths (`tools/test_ttf2pgf.py`); their per-class numbers in the
 table predate that change.
 
-| PSP fonts | Before: characters lacking | Before: width against the PSP font | Now: characters lacking | Now: width against the PSP font |
+| PSP fonts | Earlier: characters lacking | Earlier: width against the PSP font | 2026-11-04: characters lacking | 2026-11-04: width against the PSP font |
 | --- | --- | --- | --- | --- |
 | `ltn0` to `ltn7` (larger Latin size) | 111 of 322: 95 Cyrillic letters; the symbols `№ ∆ ∙ √ ∞ ≈ ≠ ≤ ≥`; `ƒ ˆ ˜` and four combining accents (U+0301, U+0306, U+0308, U+0338) | One face for all eight. Sans-serif regular (`ltn0`): sentence −2.0 %, menu line −7.3 %. Serif faces (odd numbers): sentence +6.0 % to +13.8 %. Sans-serif bold (`ltn4`, `ltn6`): sentence −6.2 %, menu line −9.3 %. Capitals average 1.05 px narrower and digits 1.91 px narrower. | None | A face per font. Every sentence and menu line within 3 %: sans-serif regular and italic −1.7 % and +2.9 %, serif −2.1 % to +2.8 %, sans-serif bold and bold italic +0.4 % and −0.3 %. In `ltn0`, small letters average 0.27 px narrower and capitals 0.28 px wider; digits have the PSP's width. |
 | `ltn8` to `ltn15` (smaller Latin size) | The same 111 of 322 | Sans-serif regular (`ltn8`): sentence −0.2 %, menu line −5.5 %. Serif faces: sentence +7.9 % to +15.9 %. Sans-serif bold (`ltn12`, `ltn14`): sentence −4.5 %, menu line −7.5 %. | None | Every sentence and menu line within 3 %: sans-serif regular and italic −1.1 % and +2.8 %, serif −2.0 % to +2.8 %, sans-serif bold and bold italic +0.2 % and −0.2 %. In `ltn8`, small letters average 0.14 px narrower and capitals 0.17 px wider; digits have the PSP's width. |

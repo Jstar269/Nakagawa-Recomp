@@ -3,6 +3,8 @@
 Status: CURRENT. This guide explains what the native player needs to play a PSP
 game you own, what it does for you, and its current limits.
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 ## Status of retail games
 
 Nakagawa Recomp never downloads games, keys, firmware or fonts. You bring your own.
@@ -47,17 +49,21 @@ Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the ga
 
 Before you add a game, you can check that Nakagawa runs on your PC. When the
 showcase demos come with your copy of the player, the library lists them in
-their own **Test this PC** row, apart from your games. Play one to check that
-graphics, sound and controls work ([`SHOWCASE.md`](SHOWCASE.md)).
+their own **Test this PC** row, apart from your games. On Windows,
+[Your first game](FIRST_GAME.md) checks the download and tests the demos, with
+the keyboard and controller controls; [`SHOWCASE.md`](SHOWCASE.md) has the demos' own detail.
 
-What to expect: adding an ISO identifies the disc and shows a checklist of what
-will and won't work. **BUILD PACKAGE** recompiles the game while you watch, and
-**PLAY** starts it once the package checks out. For most retail discs the
+What to expect: for the Windows walkthrough, use [Your first game](FIRST_GAME.md).
+Adding an image identifies the disc and prepares it; the
+[compatibility record](COMPATIBILITY.md), not a successful import alone, says
+how far a game is known to run. **BUILD PACKAGE** recompiles the game while you
+watch, and **PLAY** starts it once the package checks out. For most retail discs the
 player first decrypts the game's program from your own disc, on your PC. Building needs a
 C toolchain (Python, GCC and GNU Make). The release ZIP carries the exact versions
 it needs. A player built from source can download them after you agree once, or
-you can install them yourself ([`SETUP.md`](SETUP.md)). For most titles the build
-stops at a named limit ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+you can install them yourself ([`SETUP.md`](SETUP.md)). Many games still stop at a
+named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
+[#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 
 ## What the player does automatically
 
@@ -169,11 +175,12 @@ before BUILD PACKAGE), it decrypts the disc's encrypted `EBOOT.BIN` and
 encrypted modules on your PC, the way PPSSPP does, with the public game key
 tables it carries. Each decrypted file goes into the per-title folder below
 only after it checks out as a valid PSP program. Nothing is downloaded or
-uploaded, and nothing leaves your PC. Nakagawa never reads a key file, and it
-is built to refuse PSP system software: it refuses those files by tag, by form
+uploaded, and nothing leaves your PC. Nakagawa never reads a key file, and for
+now it is built to refuse PSP system software: it refuses those files by tag, by form
 and, in a disc image, by path, and carries no key for the kernel, VSH,
 updater, Media Engine or system-menu tags on its refusal list
-([how](SETUP.md#encrypted-executables)). The library files a game ships in its own folder on the disc
+([how](SETUP.md#encrypted-executables)). Using your own firmware on your PC is planned
+([Your own firmware](SETUP.md#your-own-firmware)). The library files a game ships in its own folder on the disc
 (`libfont.prx`, `psmf.prx` and the like) are part of the game and are decrypted
 with it; the same file from anywhere but your disc image is refused. You only
 need to put files there yourself when a file can't be decrypted.
@@ -340,11 +347,19 @@ ships no pack and downloads none: a pack is a folder you made yourself or got fr
 the layout PSP emulators use (a `textures.ini` and PNG files named for the textures they replace). A folder that
 holds a `textures.zip` is read from that ZIP.
 
+Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
+absence of regressions with a real game and pack have not been measured.
+
 1. Put the pack's folder anywhere on your PC.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
    `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
    it lists, and **Texture pack** turns on for that game.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
+
+Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as
+`NUL` anywhere in them are refused before the pack is read; supported extended-length drive and network-share folder paths remain usable.
+On POSIX, those device-like names remain ordinary folder names. A saved device-path choice is skipped when
+settings load, with a notice counting the skipped choices.
 
 Nakagawa reads the pack's list (the folder or ZIP and its `textures.ini`) when you choose it and again each time
 the game starts. If it cannot read that list (the folder or ZIP has gone, a file in its place is not an ordinary
@@ -383,7 +398,8 @@ what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
 ## Making a texture pack from your own game
 
 Nakagawa can save the textures your game draws, so you can enlarge them with an upscaler of your choice and play
-with the result as a texture pack. Nakagawa ships no textures and no upscaler, and the files stay on your PC.
+with the result as a texture pack. Nakagawa ships no texture pack and no tool that enlarges the saved
+files (its own texture scaling works while the game draws and writes no files), and the files stay on your PC.
 
 1. Start the game in Enhanced or Ace. Open the pause menu (Esc, F1 or the controller's Guide button), choose
    **Settings**, and turn **Dump textures** on.
@@ -396,10 +412,25 @@ with the result as a texture pack. Nakagawa ships no textures and no upscaler, a
    again the next time the game starts, and only this switch starts it: a game started from the library never dumps
    on its own, whatever your environment variables say. The row shows how many files are saved, and says why when the dump stops: the run
    wrote as much as it may, or a file could not be written (a full disk, for example). Movies, and pictures that
-   change every frame, are not saved. A file already in the folder is never replaced.
-3. Enlarge the PNG files with your upscaler, 2 to 6 times their size (the same on both sides), keeping each file's
-   name. Delete the files you don't want to change.
+   change every frame, are not saved. A file already in the folder is kept, with one exception: when the game
+   changes one of the smaller copies of a texture it stores at several sizes (a mip level), the dump replaces the
+   file it wrote for that copy. A file you edited, or one another program saved, is never replaced. To be safe,
+   turn **Dump textures** off and copy the folder before you edit its files.
+3. Enlarge the PNG files with your upscaler, a whole number from 2 to 6 times their size (the same on both sides),
+   with no side over 2048 pixels, keeping each file's name: a 512-pixel side can grow 4 times at most. A texture
+   the game stores at several sizes is saved but not replaced yet, so enlarging its files changes nothing
+   ([the limits](ENHANCEMENT_CONTRACT.md#1012-texture-replacement)). Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
+
+Dumping uses the texture scaler's workers and shares queue space and host memory with scaled, replacement and
+soft-shadow copies. Busy dumping can delay those images appearing as well as make the game run less smoothly;
+the game draws the original texture until its copy is ready. This contention has no measured bound for v0.1.0.
+
+At an ordinary exit, Nakagawa waits up to 10 seconds for files it handed to the workers. If they have not
+finished, the `TEX_DUMP: exit` log line's `writing=` count says how many remain, and a nearby note explains the
+timeout. **The dump can be incomplete even after an ordinary exit**, and temporary files may remain. A stop
+on another thread does not wait; a crash or forced termination cannot finish the queued writes. Allow time
+for files to finish before copying or editing the dump.
 
 The folder holds a `textures.ini` that tells Nakagawa how the files are named and which game they are for; leave
 it there. Keep the pack to
@@ -407,8 +438,11 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa never fakes what it can't do: it doesn't pretend that something
-unsupported, missing or not built yet worked. When a game needs something
+Nakagawa is built not to fake what it can't do: it doesn't pretend that
+something unsupported, missing or not built yet worked. One known exception is
+the PSP's sound reverb (SAS effect): a game that turns it on gets success, but
+no reverb is played and nothing is logged
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something
 Nakagawa doesn't support, it usually stops and names the missing piece, but
 not always: some games end without naming a cause, and some keep running on
 a black screen.
@@ -439,8 +473,8 @@ a black screen.
   ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist
   reports `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with the reason and names
   the game's folder. An unencrypted `BOOT.BIN` on the disc, or a valid
-  `EBOOT.elf` already in that folder, is used as it is. PGD/amctrl protection is
-  not supported.
+  `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files are
+  not supported; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is.
 - **No package built yet:** if a game has been identified and set up but there
   is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
   checklist marks `RUNTIME_PACKAGE` as missing and the card offers
