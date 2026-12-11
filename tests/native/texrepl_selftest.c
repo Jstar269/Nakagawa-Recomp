@@ -605,7 +605,8 @@ static void test_texture_hash(void) {
      * not, and the texture of that size then hashes whole. */
     make_pack(dir, sizeof(dir), "texrepl_pack_range_limit");
     pack_path(path, sizeof(path), "texrepl_pack_range_limit", "textures.ini");
-    write_text(path, "[options]\nhash = xxh32\n[hashranges]\n08804000,1024,16 = 1024,8\n08804000,16,1025 = 16,16\n");
+    write_text(path, "[options]\nhash = xxh32\n[hashranges]\n08804000,1024,16 = 1024,8\n08804000,16,1024 = 16,8\n"
+                    "08804000,16,1025 = 16,16\n08804000,1025,16 = 16,16\n");
     p = nk_texrepl_open(dir, 0, err, sizeof(err));
     CHECK(p != NULL, "open: %s", err);
     if (!p) return;
@@ -617,6 +618,14 @@ static void test_texture_hash(void) {
         uint32_t ht = nk_texrepl_hash_texture(p, tall, sizeof(tall), 0x08804000u, 16, 16, 1025, 3, 0);
         CHECK(ht == nk_texrepl_xxh32(tall, sizeof(tall), 0xBACD7814u), "a source 1025 high was read (%08x)", ht);
         CHECK(has_diag(p, "source larger than 1024x1024"), "a source 1025 high was not reported");
+        /* Both limits are the same edge, 1024 inclusive: a source exactly 1024 high is read as one exactly
+         * 1024 wide is, and one 1025 wide is refused as one 1025 high is. */
+        uint32_t hh = nk_texrepl_hash_texture(p, tall, 16u * 1024u * 4u, 0x08804000u, 16, 16, 1024, 3, 0);
+        CHECK(hh == nk_texrepl_xxh32(tall, 16 * 8 * 4, 0xBACD7814u), "a source 1024 high was not read (%08x)", hh);
+        static uint8_t wide[1025 * 16 * 4];
+        for (size_t i = 0; i < sizeof(wide); i++) wide[i] = (uint8_t)(i * 7 + 3);
+        uint32_t hx = nk_texrepl_hash_texture(p, wide, sizeof(wide), 0x08804000u, 1025, 1025, 16, 3, 0);
+        CHECK(hx == nk_texrepl_xxh32(wide, sizeof(wide), 0xBACD7814u), "a source 1025 wide was read (%08x)", hx);
     }
     nk_texrepl_close(p);
 
