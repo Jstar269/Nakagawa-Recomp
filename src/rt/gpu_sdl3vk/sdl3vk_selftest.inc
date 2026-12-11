@@ -835,7 +835,16 @@ int sdl3vk_pause_input_selftest(void) {
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         return 0;
     }
-    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    /* Exercise the already-open controller case even when the host has no gamepad. */
+    if (!s_pad) s_pad = SDL_OpenGamepad(extra_id);
+    if (!s_pad) {
+        fprintf(stderr, "pause_input_selftest: could not open the stand-in gamepad: %s\n", SDL_GetError());
+        SDL_DetachVirtualJoystick(extra_id);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        return 0;
+    }
+    SDL_CloseGamepad(s_pad);
+    s_pad = NULL;
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
@@ -856,6 +865,8 @@ int sdl3vk_pause_input_selftest(void) {
 
     (void)pause_test_sample();
     PAUSE_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
+                "the first selftest pad did not replace the pre-open gamepad");
     PAUSE_CHECK(cross && circle && cross != circle, "default mapping lacks cross/circle");
     (void)sdl3vk_take_pause_request();
     (void)sdl3vk_take_pad_pulses();
