@@ -2634,6 +2634,9 @@ static int coherence_run_uv_edge_clamp(void) {
         /* No 1x pixel centre lies in this x span. At 2x and 4x both primitives draw it. */
         { 140.0625f, 140.4375f, 70.3125f, 82.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "strip-thin", 0 },
         { 140.0625f, 140.4375f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-thin", 1 },
+        /* A short y span exercises the other axis with x still covering guest pixel centres. */
+        { 160.3125f, 172.875f, 70.0625f, 70.4375f, 0x101u, 0.0f, 11.0f, 0.0f, 12.0f, "strip-short", 0 },
+        { 160.3125f, 172.875f, 90.0625f, 90.4375f, 0x101u, 0.0f, 11.0f, 0.0f, 12.0f, "sprite-short", 1 },
     };
     const int nfrac = (int)(sizeof(fcells) / sizeof(fcells[0]));
     const int y0 = 40, n = 12;
