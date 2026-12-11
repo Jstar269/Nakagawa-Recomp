@@ -34,10 +34,11 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa never
-  uploads anything, and downloads only the build tools you approve.") appears on the setup wizard's Welcome step
-  and on About, and nowhere else: not in prompt-bar corners, not on the Add card, not in page footers. A screen
-  that asks for consent (the build-tool download) says exactly what it fetches, from where, and how big it is.
+- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa only
+  goes online when you say yes, and it tells you first what it will send or download.")
+  appears on the setup wizard's Welcome step and on About, and nowhere else: not in prompt-bar corners, not on the
+  Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
+  fetches, from where, and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
   waves, the palette and the seasonal arc are the project's own.
 - **No key-file UI anywhere.** The player decrypts the user's own disc with built-in tables (#1494) and reads no key
@@ -640,7 +641,9 @@ saves stayed. Each of these writes holds the stick lock and stops at once with
 
 ### Add to Steam (built)
 
-ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). It finds Steam and its accounts on
+ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). The title page shows it only on
+Windows and Linux, the hosts that find Steam by themselves (`nk_steam_host_supported`); on Android and macOS it is
+not offered (#4002). It finds Steam and its accounts on
 this PC when it opens and writes nothing until ADD TO STEAM is chosen. The eyebrow is ADD TO STEAM with an
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Adds a shortcut to your
 Steam library that starts this game directly, for Steam Input and Big Picture. Nakagawa changes only Steam's list
@@ -905,6 +908,16 @@ CUSTOM. Going CUSTOM by any edit keeps what the pages showed: the parts the pres
 game keeps the preset, since the game's own value wins over it. A settings file from v0.0.2 with a preset chosen keeps
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
+The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
+failures name the missing compute queue or failed startup; later image-limit or allocation failures
+say affected frames used normal scaling, since another size can still work. Full 32-bit colour
+failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
+allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
+fallback) and say native colour is used; a reason this launcher does not know still says Full
+32-bit colour could not be used. When both fail, both complete messages appear as
+paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
+edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
+Authentic mode suppress a refusal note for an unrequested part.
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
 page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout below remains a design that is not built:
 

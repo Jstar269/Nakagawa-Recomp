@@ -172,8 +172,11 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
-    PLAYER_UI_ACTION_ANDROID            /* a Build for Android dialog control; .primary carries
+    PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
                                            the op (PlayerUiAndroidOp) */
+    PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
+                                               not a PC: Choose font files, which opens
+                                               Settings > PSP fonts and its font picker (#4034) */
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -631,6 +634,9 @@ typedef struct {
     /* Blocked: the files the disc needs (#308). With files, the card offers
        Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* Not every PSP font is the user's own: a card that offers Add to library has one
+       line pointing to Settings, PSP fonts (#4031). */
+    bool fonts_hint;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -1048,6 +1054,9 @@ typedef struct {
     double display_refresh_hz;
     float logical_width;
     float logical_height;
+    /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
+       and offers Get fonts from my PSP only on a PC (#4031). */
+    NkHostKind host;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.
@@ -1361,6 +1370,8 @@ enum {
     PLAYER_UI_ID_TITLE_RENDER_NOTICE_HIDE = 0x200Du, /* the render notice's Hide (#2151) */
     PLAYER_UI_ID_TITLE_FONT_NOTE_GET = 0x200Eu,      /* the font note's Get fonts from my PSP */
     PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE = 0x200Fu,     /* the font note's Hide */
+    PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE = 0x2010u,   /* the font note's Choose font files, on a
+                                                        device that is not a PC (#4034) */
     PLAYER_UI_ID_REMOVE_CANCEL = 0x4401u,
     PLAYER_UI_ID_REMOVE_CONFIRM = 0x4402u,
     PLAYER_UI_ID_REMOVE_SAVES = 0x4403u,

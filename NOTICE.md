@@ -48,7 +48,10 @@ We aim to respond promptly and will remove material where appropriate.
   KIRK-ENGINE (GPL-3.0-or-later), and carry no key for the kernel, VSH,
   updater, Media Engine or system-menu tags on Nakagawa's refusal list;
   Nakagawa decrypts a game the user owns, locally, and refuses firmware by tag,
-  by form and, in a disc image, by path. The
+  by form and, in a disc image, by path. That is the code until the firmware
+  route that #4143 tracks lands; the project's rules also allow the user's own
+  firmware to be decrypted locally, as PPSSPP 2.0 does (`AGENTS.md` section 5).
+  The
   PSN UMD image reader is adapted from the same PPSSPP revision:
   `nk_psp_amctrl.*` from `ext/libkirk/amctrl.c` (written by tpu, shipped with
   no notice of its own; conveyed as GPL-3.0-or-later), `nk_psp_lzrc.*` from

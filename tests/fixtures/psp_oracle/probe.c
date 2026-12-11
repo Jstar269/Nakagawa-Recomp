@@ -159,6 +159,9 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_MPEG_YCBCR 151
 /* #1296: the SimpleADSR envelope, its height read once per grain; see run_sas_adsr. */
 #define PSP_ORACLE_CASE_SAS_ADSR 152
+/* #3703: plain AT3 tracks built in RAM from synthetic non-silent frames, swept over fact delays and
+   sample counts; see run_at3_synth_sweep. */
+#define PSP_ORACLE_CASE_AT3_SYNTH_SWEEP 177
 /* #2135, #2054: SAS voice and WithMix volumes, pitch over VAG block ends and in PCM; see run_sas_mix. */
 #define PSP_ORACLE_CASE_SAS_MIX 155
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
@@ -404,6 +407,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/thread_k0_block_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_DELAY_SWEEP
 #define PROBE_HOST0_LOG "host0:/at3_delay_sweep_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP
+#define PROBE_HOST0_LOG "host0:/at3_synth_sweep_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_MPEG_YCBCR
 #define PROBE_HOST0_LOG "host0:/mpeg_ycbcr_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_INIT
@@ -11671,6 +11676,255 @@ static void run_at3_delay_sweep(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP
+#include <pspatrac3.h>
+#include <psputility_avmodules.h>
+/* #3703: what sceAtracSetData, the sound-sample and position queries and every sceAtracDecodeData
+   call return for plain AT3 tracks whose fact delay is 1855 or more, and which decoded samples come
+   out. No game data: each track is built in RAM, a 76-byte RIFF/WAVE header (format 0x0270, two
+   channels, 44100 Hz, 304-byte frames, one sound unit per channel, frame factor 1), an 8-byte fact
+   chunk with the cell's sample count and delay, and the cell's frames, each two synthetic non-silent
+   units from at3_synth_unit (tags 3f + 1 and 3f + 2; tests/native/atrac3p_bridge_selftest.c decodes
+   the same frames through the vendored decoder). Per cell: sceAtracGetAtracID, sceAtracSetData over the
+   whole track, GetSoundSample, GetRemainFrame, GetNextDecodePosition and GetNextSample, then decode
+   calls until the end flag or an error (at most AT3Y_CALLS). Each call's record holds its counts, an
+   FNV-1a hash and the peak of its samples, and 32 samples of each channel, one every 32 frames from
+   the call's first, so an offline comparison with the host decoder's output places them. Every call
+   is preceded by a durable step marker. Ends in the normal teardown. */
+#define AT3Y_HEADER 76u
+#define AT3Y_FRAME 304u
+#define AT3Y_MAX_FRAMES 8u
+#define AT3Y_CALLS 10
+static unsigned char s_at3y_track[AT3Y_HEADER + AT3Y_MAX_FRAMES * AT3Y_FRAME] __attribute__((aligned(64)));
+static short s_at3y_pcm[2 * 1024] __attribute__((aligned(64)));
+
+struct at3y_cell {
+    uint32_t frames;
+    uint32_t samples;
+    uint32_t delay;
+};
+
+/* Delays from 0 to 3072 over 8 frames; then, for each delay #3703 names (1855, 1914, 1978, 1979),
+   the fit boundary (samples + delay + 69 = frames x 1024) and one sample past it, the shapes the
+   2026-12-04 run measured with silent frames; and 3000 at its boundary. */
+static const struct at3y_cell k_at3y_cells[] = {
+    {8u, 4096u, 0u}, {8u, 4096u, 955u}, {8u, 4096u, 1024u}, {8u, 4096u, 1387u},
+    {8u, 4096u, 1855u}, {8u, 4096u, 1914u}, {8u, 4096u, 1978u}, {8u, 4096u, 1979u},
+    {8u, 4096u, 2000u}, {8u, 4096u, 2047u}, {8u, 4096u, 2048u}, {8u, 4096u, 3000u},
+    {8u, 4096u, 3072u}, {4u, 2172u, 1855u}, {4u, 2173u, 1855u}, {3u, 1089u, 1914u},
+    {3u, 1090u, 1914u}, {4u, 2049u, 1978u}, {4u, 2050u, 1978u}, {4u, 2048u, 1979u},
+    {4u, 2049u, 1979u}, {5u, 2051u, 3000u},
+};
+
+/* at3-synth (#3703), the same text in tests/native/atrac3p_bridge_selftest.c and
+ * tests/fixtures/psp_oracle/probe.c (tools/test_psp_oracle.py compares them): one channel's sound
+ * unit of a plain (not joint-stereo) ATRAC3 frame that decodes to a non-silent, project-authored
+ * signal. Bits, most significant first: unit id 0x28 (6); coded QMF bands minus one, 0 (2); band
+ * 0's gain points, 0 (3); tonal components, 0 (5); coded subbands minus one, 0 (5); coding mode 1,
+ * constant-length codes (1); subband 0's selector 7, 6-bit signed mantissas (3); its scale-factor
+ * index AT3_SYNTH_SF (6); the mantissas of spectral lines 0 to 7, 6 bits each. Every later bit is
+ * 0. `tag` picks the lines: line tag % 8 holds 12 + tag % 19, negated when tag / 8 is odd, and line
+ * (tag % 8) ^ 4 holds 6, so neighbouring tags give different signals. */
+#define AT3_SYNTH_SF 51u
+static void at3_synth_put(uint8_t *unit, uint32_t *bit, uint32_t value, uint32_t width)
+{
+    for (uint32_t i = 0; i < width; i++) {
+        if ((value >> (width - 1u - i)) & 1u) {
+            unit[*bit >> 3] |= (uint8_t)(0x80u >> (*bit & 7u));
+        }
+        (*bit)++;
+    }
+}
+
+static void at3_synth_unit(uint8_t *unit, uint32_t bytes, uint32_t tag)
+{
+    int32_t m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int32_t amp = (int32_t)(12u + tag % 19u);
+    m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
+    m[(tag % 8u) ^ 4u] = 6;
+    uint32_t bit = 0;
+    memset(unit, 0, bytes);
+    at3_synth_put(unit, &bit, 0x28u, 6u);
+    at3_synth_put(unit, &bit, 0u, 2u);
+    at3_synth_put(unit, &bit, 0u, 3u);
+    at3_synth_put(unit, &bit, 0u, 5u);
+    at3_synth_put(unit, &bit, 0u, 5u);
+    at3_synth_put(unit, &bit, 1u, 1u);
+    at3_synth_put(unit, &bit, 7u, 3u);
+    at3_synth_put(unit, &bit, AT3_SYNTH_SF, 6u);
+    for (uint32_t i = 0; i < 8u; i++) {
+        at3_synth_put(unit, &bit, (uint32_t)m[i] & 0x3fu, 6u);
+    }
+}
+/* at3-synth end */
+
+static void at3y_put16(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+}
+
+static void at3y_put32(unsigned char *p, uint32_t v)
+{
+    at3y_put16(p, v & 0xffffu);
+    at3y_put16(p + 2, v >> 16);
+}
+
+static uint32_t at3y_build(const struct at3y_cell *c)
+{
+    const uint32_t bytes = AT3Y_HEADER + c->frames * AT3Y_FRAME;
+    unsigned char *h = s_at3y_track;
+    memset(h, 0, sizeof(s_at3y_track));
+    memcpy(h, "RIFF", 4);
+    at3y_put32(h + 4, bytes - 8u);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    at3y_put32(h + 16, 32u);
+    at3y_put16(h + 20, 0x0270u);
+    at3y_put16(h + 22, 2u);
+    at3y_put32(h + 24, 44100u);
+    at3y_put32(h + 28, 13230u);
+    at3y_put16(h + 32, AT3Y_FRAME);
+    at3y_put16(h + 36, 14u);          /* cbSize */
+    at3y_put16(h + 38, 1u);           /* extension version */
+    at3y_put32(h + 40, 4096u);        /* 2 channels x 1024 x 16 bits */
+    at3y_put16(h + 48, 1u);           /* frame factor; the two mode words stay 0: a unit per channel */
+    memcpy(h + 52, "fact", 4);
+    at3y_put32(h + 56, 8u);
+    at3y_put32(h + 60, c->samples);
+    at3y_put32(h + 64, c->delay);
+    memcpy(h + 68, "data", 4);
+    at3y_put32(h + 72, c->frames * AT3Y_FRAME);
+    for (uint32_t f = 0; f < c->frames; f++) {
+        unsigned char *frame = h + AT3Y_HEADER + f * AT3Y_FRAME;
+        at3_synth_unit(frame, AT3Y_FRAME / 2u, 3u * f + 1u);
+        at3_synth_unit(frame + AT3Y_FRAME / 2u, AT3Y_FRAME / 2u, 3u * f + 2u);
+    }
+    return bytes;
+}
+
+static void at3y_line(int emulated, const char *text)
+{
+    probe_emit_durable(emulated, text, strlen(text));
+}
+
+static void at3y_call_line(int emulated, const char *cell, int call, int rc, int samples, int end_flag,
+                           int remain, int rc_pos, uint32_t pos, int rc_next, int next)
+{
+    uint32_t hash = 2166136261u, peak = 0;
+    const int count = samples > 0 && samples <= 1024 ? samples * 2 : 0;
+    for (int i = 0; i < count; i++) {
+        const uint16_t v = (uint16_t)s_at3y_pcm[i];
+        hash = (hash ^ (v & 0xffu)) * 16777619u;
+        hash = (hash ^ (v >> 8)) * 16777619u;
+        const uint32_t mag = (v & 0x8000u) ? (uint32_t)(0x10000u - v) : v;
+        if (mag > peak) peak = mag;
+    }
+    char left[32 * 4 + 1], right[32 * 4 + 1];
+    for (int k = 0; k < 32; k++) {
+        (void)snprintf(left + 4 * k, 5, "%04x", (unsigned int)(uint16_t)s_at3y_pcm[2 * 32 * k]);
+        (void)snprintf(right + 4 * k, 5, "%04x", (unsigned int)(uint16_t)s_at3y_pcm[2 * 32 * k + 1]);
+    }
+    char line[640];
+    (void)snprintf(line, sizeof(line),
+                   "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-003 case_id=at3y-%s-call%d status=RC "
+                   "result=0x%08x samples=%d end=%d remain=%d fnv=0x%08x peak=%u rc_pos=0x%08x pos=%u "
+                   "rc_next=0x%08x next=%d l32=%s r32=%s\n",
+                   cell, call, (unsigned int)rc, samples, end_flag, remain, (unsigned int)hash,
+                   (unsigned int)peak, (unsigned int)rc_pos, (unsigned int)pos, (unsigned int)rc_next, next,
+                   left, right);
+    at3y_line(emulated, line);
+}
+
+static void at3y_one(int emulated, const struct at3y_cell *c)
+{
+    char cell[40], step[64], line[400];
+    (void)snprintf(cell, sizeof(cell), "f%u-s%u-d%u", (unsigned int)c->frames, (unsigned int)c->samples,
+                   (unsigned int)c->delay);
+    const uint32_t bytes = at3y_build(c);
+    (void)snprintf(step, sizeof(step), "%s-get-atracid", cell);
+    probe_step(emulated, "at3-synth-sweep", step);
+    const int id = sceAtracGetAtracID(PSP_ATRAC_AT3);
+    if (id < 0) {
+        (void)snprintf(line, sizeof(line),
+                       "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-003 case_id=at3y-%s-setup status=RC "
+                       "result=0x%08x stage=get-atracid\n", cell, (unsigned int)id);
+        at3y_line(emulated, line);
+        return;
+    }
+    (void)snprintf(step, sizeof(step), "%s-set-data", cell);
+    probe_step(emulated, "at3-synth-sweep", step);
+    /* The track is written by the CPU: push it out of the data cache before the library reads it. */
+    sceKernelDcacheWritebackInvalidateAll();
+    const int set_rc = sceAtracSetData(id, s_at3y_track, bytes);
+    int end_sample = -1, loop_start = -1, loop_end = -1, remain = -1, next0 = -1;
+    const int rc_sound = sceAtracGetSoundSample(id, &end_sample, &loop_start, &loop_end);
+    const int rc_remain = sceAtracGetRemainFrame(id, &remain);
+    u32 pos0 = 0xffffffffu;
+    const int rc_pos0 = sceAtracGetNextDecodePosition(id, &pos0);
+    const int rc_next0 = sceAtracGetNextSample(id, &next0);
+    (void)snprintf(line, sizeof(line),
+                   "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-003 case_id=at3y-%s-setup status=RC "
+                   "result=0x%08x bytes=%u rc_sound=0x%08x end=%d loop_start=%d loop_end=%d "
+                   "rc_remain=0x%08x remain=%d rc_pos=0x%08x pos=%u rc_next=0x%08x next=%d\n",
+                   cell, (unsigned int)set_rc, (unsigned int)bytes, (unsigned int)rc_sound, end_sample,
+                   loop_start, loop_end, (unsigned int)rc_remain, remain, (unsigned int)rc_pos0,
+                   (unsigned int)pos0, (unsigned int)rc_next0, next0);
+    at3y_line(emulated, line);
+    for (int call = 0; set_rc == 0 && call < AT3Y_CALLS; call++) {
+        int samples = -1, end_flag = -1, rem = -1, next = -1;
+        u32 pos = 0xffffffffu;
+        memset(s_at3y_pcm, 0, sizeof(s_at3y_pcm));
+        (void)snprintf(step, sizeof(step), "%s-decode%d", cell, call);
+        probe_step(emulated, "at3-synth-sweep", step);
+        const int rc = sceAtracDecodeData(id, (u16 *)s_at3y_pcm, &samples, &end_flag, &rem);
+        const int rc_pos = sceAtracGetNextDecodePosition(id, &pos);
+        const int rc_next = sceAtracGetNextSample(id, &next);
+        at3y_call_line(emulated, cell, call, rc, samples, end_flag, rem, rc_pos, pos, rc_next, next);
+        if (rc != 0 || end_flag != 0) {
+            break;
+        }
+    }
+    (void)snprintf(step, sizeof(step), "%s-release", cell);
+    probe_step(emulated, "at3-synth-sweep", step);
+    const int rel = sceAtracReleaseAtracID(id);
+    (void)snprintf(line, sizeof(line),
+                   "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-003 case_id=at3y-%s-release status=RC "
+                   "result=0x%08x\n", cell, (unsigned int)rel);
+    at3y_line(emulated, line);
+}
+
+static void run_at3_synth_sweep(int emulated)
+{
+    char line[200];
+    /* The AV modules load in a game's context; in the XMB context the load is refused and the ATRAC
+       calls reach the library the system menu keeps loaded (2026-12-04), so the sweep runs either way
+       and the load results are recorded. */
+    probe_step(emulated, "at3-synth-sweep", "load-avcodec");
+    const int avcodec_rc = sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "at3-synth-sweep", "load-atrac3plus");
+    const int atrac_rc = sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    (void)snprintf(line, sizeof(line),
+                   "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-003 case_id=at3y-load status=RC "
+                   "result=0x%08x avcodec=0x%08x atrac3plus=0x%08x\n",
+                   (unsigned int)avcodec_rc, (unsigned int)avcodec_rc, (unsigned int)atrac_rc);
+    at3y_line(emulated, line);
+    for (size_t i = 0; i < sizeof(k_at3y_cells) / sizeof(k_at3y_cells[0]); i++) {
+        at3y_one(emulated, &k_at3y_cells[i]);
+    }
+    if (atrac_rc == 0) {
+        probe_step(emulated, "at3-synth-sweep", "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (avcodec_rc == 0) {
+        probe_step(emulated, "at3-synth-sweep", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "at3-synth-sweep", "park");
+    /* Normal teardown: parks until PSPLink modstop. Returning from main would drop PSPLink to the XMB. */
+    probe_teardown(emulated);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_MPEG_YCBCR
 #include <pspmpeg.h>
 #include <psputility_avmodules.h>
@@ -15316,6 +15570,8 @@ int main(int argc, char *argv[]) {
     run_sas_init(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_DELAY_SWEEP
     run_at3_delay_sweep(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP
+    run_at3_synth_sweep(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_MPEG_YCBCR
     run_mpeg_ycbcr(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ADSR

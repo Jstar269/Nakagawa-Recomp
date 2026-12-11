@@ -108,6 +108,11 @@ static int s_link_legs_not_run;
    any such leg makes the run end in SKIP (exit 77), never a pass. */
 static int s_path_limit_legs_not_run;
 
+/* Non-Bring In fixture legs this host could not run because a scratch path under `base`
+   passes the file-path limit (#3859). The gate in main() names them before any fixture is
+   made and the run ends in SKIP (exit 77), never an assert on a scratch folder. */
+static int s_fixture_path_legs_not_run;
+
 /* A folder link at link_path leading to target: a symlink on POSIX, a junction (which needs
    no rights) on Windows. False where the host cannot make one. */
 static bool make_folder_link(const char *link_path, const char *target) {
@@ -4645,7 +4650,11 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
                                         bool keep, bool wide, bool fits) {
     const char sep = nk_platform_path_separator();
     char root[NK_MAX_PATH], path[NK_MAX_PATH];
-    memstick_fixture_path(root, base, name);
+    /* Bring In measures the saves folder's real path (nk_platform_real_path resolves a
+       symlink, or a short 8.3 name on Windows), so the padding starts from that one (#3929). */
+    memstick_fixture_path(path, base, name);
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_platform_real_path(path, root, sizeof(root)));
     size_t used = strlen(root);
     if (used + 2u > length) {
         ++s_path_limit_legs_not_run;
@@ -4796,6 +4805,108 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
            receipts, is refused before any Bring In; there is no over leg to run here. */
         memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
     }
+}
+
+/* #3929: Bring In checks every folder of a unit, at every depth, before it writes. The unit
+   B-STAGE holds DATA.BIN, PARAM.SFO and a folder n with one short file, N.BIN, and a chain of
+   folders below n. The deepest folder's path in the unit's scratch copy,
+   <saves>/.nakagawa-migration/unit-<16>/n/.../<deepest>, is saves + 43 + the chain's length,
+   longer than its published path, so it binds. It holds no file: on POSIX a file below a
+   folder is held to the same limit and would cross first, and the test is that the folder
+   check, not a file check, refuses it. The limit is 247 characters for a new folder on
+   Windows without long paths and NK_MAX_PATH - 1, 511, elsewhere. At the limit the same
+   Bring In completes and publishes the folder; one character past it, Bring In names
+   BRING_IN_PATH_TOO_LONG and writes nothing. */
+static void memstick_bring_in_nested_at_length(const char *base, const char *name,
+                                               size_t deepest, bool fits) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], path[NK_MAX_PATH], chain[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(path, base, name);
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_platform_real_path(path, root, sizeof(root)));
+    size_t used = strlen(root) + 43u;
+    /* The chain is n, then folders of at most 200 characters; it needs n and one more. */
+    if (used + 3u > deepest) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a %lu-character "
+               "nested folder cannot be built below it (#3929). Rerun with a shorter TEMP or "
+               "TMPDIR\n", name, (unsigned long)strlen(root), (unsigned long)deepest);
+        return;
+    }
+    size_t length = 0u;
+    chain[length++] = 'n';
+    while (used + length < deepest) {
+        size_t run = deepest - used - length - 1u;
+        if (run > 200u) run = 200u;
+        /* Leave the last folder at least one character. */
+        if (deepest - used - length - 1u - run == 1u) --run;
+        chain[length++] = sep;
+        memset(chain + length, 'd', run);
+        length += run;
+    }
+    chain[length] = '\0';
+    assert(used + length == deepest);
+
+    const char *slot = "TEST00003";
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_bring_test_write(root, slot, "B-STAGE", "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-OTHER", "ANEW", "AM02");
+    char unit[NK_MAX_PATH];
+    memstick_fixture_path(unit, root, "TEST00003/PSP/SAVEDATA/B-STAGE");
+    memstick_fixture_path(folder, unit, "n");
+    assert(nk_platform_mkdir_p(folder));
+    memstick_fixture_path(path, folder, "N.BIN");
+    write_file_utf8(path, "NNNN");
+    memstick_fixture_path(folder, unit, chain);
+    assert(nk_platform_mkdir_p(folder));
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "B-STAGE") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    char published[NK_MAX_PATH];
+    int written = snprintf(published, sizeof(published), "%s%cPSP%cSAVEDATA%cB-STAGE",
+                           paths.stick, sep, sep, sep);
+    assert(written > 0 && (size_t)written < sizeof(published));
+
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, &offer);
+    if (got != (fits ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_PATH_TOO_LONG))
+        fprintf(stderr, "Bring In with a %lu-character nested folder: %s, expected %s\n",
+                (unsigned long)deepest, nk_memstick_bring_in_result_code(got),
+                fits ? "BRING_IN_COPIED" : "BRING_IN_PATH_TOO_LONG");
+    if (!fits) {
+        assert(got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(got), "BRING_IN_PATH_TOO_LONG"));
+        assert(nk_platform_path_missing(paths.kept_copies));
+        memstick_fixture_path(path, paths.migration, "bring-in");
+        assert(nk_platform_path_missing(path));
+        assert(nk_platform_path_missing(published));
+    } else {
+        assert(got == NK_MEMSTICK_COLLISION_COPIED);
+        memstick_fixture_path(folder, published, "n");
+        memstick_fixture_path(path, folder, "N.BIN");
+        assert_file_text(path, "NNNN");
+        memstick_fixture_path(path, published, chain);
+        assert(nk_platform_dir_exists(path));
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!offer.name[0]);
+    }
+    memstick_fixture_path(path, unit, "DATA.BIN");
+    assert_file_text(path, "AOLD");
+}
+
+static void test_memstick_bring_in_checks_nested_folders(const char *base) {
+    puts("[LAUNCH_TEST] Bring In checks a nested folder's own length before writing (#3929)");
+    char probe[301];
+    memset(probe, 'a', 300u);
+    probe[300] = '\0';
+    const size_t deepest = nk_platform_path_exceeds_limit(probe, true) ? 247u : NK_MAX_PATH - 1u;
+    memstick_bring_in_nested_at_length(base, "ms-nested-fit", deepest, true);
+    memstick_bring_in_nested_at_length(base, "ms-nested-over", deepest + 1u, false);
 }
 
 static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
@@ -6720,8 +6831,36 @@ static void test_platform_path_is_device_table(void) {
         { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
         { "\\\\server\\share\\NUL", true, "UNC final NUL" },
         { "\\\\server\\share\\dir\\COM1.bin", true, "UNC final COM1.bin" },
-        /* Intermediate reserved name is NOT a final component */
-        { "C:\\CON\\sub", false, "intermediate CON is not final component" },
+        /* A reserved name in any component, not only the last (#3631) */
+        { "C:\\CON\\sub", true, "middle CON after a drive" },
+        { "C:\\games\\NUL\\disc.iso", true, "middle NUL" },
+        { "NUL\\disc.iso", true, "first component NUL" },
+        { "aux/disc.iso", true, "first component lowercase aux, forward slash" },
+        { "\\PRN\\disc.iso", true, "rooted first component PRN" },
+        { "C:NUL\\disc.iso", true, "drive-relative first component NUL" },
+        { "C:/games\\aux.txt/disc.iso", true, "middle aux.txt, mixed separators" },
+        { "C:\\games\\LPT1. \\disc.iso", true, "middle LPT1 with trailing dot and space" },
+        { "C:\\games\\COM9  \\disc.iso", true, "middle COM9 with trailing spaces" },
+        { "C:\\games\\CON .tar.gz\\disc.iso", true, "middle CON with space and extension" },
+        { "C:\\games\\CONIN$\\disc.iso", true, "middle CONIN$" },
+        { "C:\\games\\lpt" UTF8_SUP3 "\\disc.iso", true, "middle lpt superscript three" },
+        { "C:\\games\\\\NUL\\\\disc.iso", true, "middle NUL between doubled separators" },
+        { "C:\\games\\NUL\\disc.iso:stream", true, "middle NUL, stream colon on the last" },
+        { "C:\\a\\b\\c\\COM1\\d\\e\\disc.iso", true, "deep middle COM1" },
+        { "\\\\?\\C:\\NUL\\disc.iso", true, "extended drive middle NUL" },
+        { "//?/C:/games/con/disc.iso", true, "forward-slash extended middle con" },
+        { "\\\\?\\UNC\\server\\share\\CON\\disc.iso", true, "extended UNC middle CON" },
+        { "\\\\server\\share\\COM1\\disc.iso", true, "UNC middle COM1" },
+        { "\\\\server\\AUX\\disc.iso", true, "UNC share named AUX" },
+        { "\\\\NUL\\share\\disc.iso", true, "UNC server named NUL" },
+        /* ... while names that only contain or resemble one stay ordinary in any position */
+        { "C:\\CONSOLE\\COM10\\aux_data\\disc.iso", false, "middle look-alikes" },
+        { "C:\\nulled\\LPT0\\.aux\\CON foo\\disc.iso", false, "more middle look-alikes" },
+        { "CONSOLE\\disc.iso", false, "first component CONSOLE" },
+        { "C:COM10\\disc.iso", false, "drive-relative first component COM10" },
+        { "\\\\?\\C:\\aux_data\\disc.iso", false, "extended drive middle aux_data" },
+        { "\\\\server\\share\\COM10\\disc.iso", false, "UNC middle COM10" },
+        { "\\\\nulserver\\conshare\\disc.iso", false, "UNC server and share look-alikes" },
         /* Ordinary names sharing prefix, leading dot/space, or space-separated */
         { "C:\\CONSOLE\\x", false, "ordinary CONSOLE dir" },
         { "C:\\NULL\\x", false, "ordinary NULL dir" },
@@ -6770,7 +6909,9 @@ static void test_platform_path_is_device_table(void) {
         { "CON", false, "POSIX returns false for CON" },
         { "NUL", false, "POSIX returns false for NUL" },
         { "/dev/null", false, "POSIX returns false for /dev/null" },
-        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" }
+        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" },
+        { "/dir/CON/disc.iso", false, "POSIX returns false for a middle CON" },
+        { "NUL/disc.iso", false, "POSIX returns false for a first-component NUL" }
     };
 #endif
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -7137,6 +7278,82 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     remove_folder_link(folder_link);
 }
 
+/* `length` characters of a folder path under `base`, in components of at most 50 characters,
+   so no single component passes a host's name limit. The only caller keeps it inside
+   NATIVE_TEST_PATH_MAX - 64, so the test helpers can walk and remove what it makes. */
+static void path_padded_to(const char *base, size_t length, char *out, size_t cap) {
+    const char sep = nk_platform_path_separator();
+    size_t used = strlen(base);
+    assert(cap > length + 1u && length > used + 1u);
+    memcpy(out, base, used);
+    while (length - used > 61u) {
+        out[used++] = sep;
+        memset(out + used, 'p', 50u);
+        used += 50u;
+    }
+    out[used++] = sep;
+    memset(out + used, 'q', length - used);
+    out[length] = '\0';
+}
+
+/* #3859: the fixture gate in main() asks nk_platform_path_exceeds_limit whether the deepest
+   scratch path it predicts can be made. Pin that answer to the host itself: the longest
+   folder path the predicate accepts is one the host really makes, and the first one it
+   refuses is one the host really refuses. A predicate with an off-by-one boundary, or one
+   that always answers the same way, fails here, so the gate can neither skip a leg that
+   fits nor run a leg this host cannot.
+
+   The boundary is measured, not spelled: its length is MAX_PATH on Windows without the
+   long-path opt-in and PATH_MAX on POSIX. The physical half stays inside the range the
+   test helpers can walk: on POSIX nk_platform_mkdir_p copies the path into a 1024-byte
+   buffer and native_test_remove_tree walks one of NATIVE_TEST_PATH_MAX (1024) bytes, so a
+   host whose own limit is above that range cannot be measured by making a path at it. */
+static void test_fixture_path_limit_is_real(const char *base) {
+    const size_t reach = NATIVE_TEST_PATH_MAX - 64u;
+    char path[8200 + 16];
+    size_t low = strlen(base) + 2u, high = reach;
+    assert(high > low);
+    path_padded_to(base, low, path, sizeof(path));
+    /* The gate in main() has already stopped the run, before this base was made, if the host
+       refuses a path this deep under it, so a base that is almost at the limit is not here. */
+    assert(!nk_platform_path_exceeds_limit(path, true));
+    path_padded_to(base, high, path, sizeof(path));
+    if (!nk_platform_path_exceeds_limit(path, true)) {
+        /* The host's limit is past the longest path this check may make. Make that one, so a
+           predicate that refuses a length the host really takes is still caught, and say
+           which length was not measured. */
+        assert(nk_platform_mkdir_p(path));
+        assert(native_test_remove_tree(path));
+        printf("[LAUNCH_TEST] READY the path-limit check: this host accepts a %lu-character "
+               "folder path past the longest this check may make, and makes it; its own limit "
+               "is longer than the fixture helpers can walk (#3859)\n",
+               (unsigned long)high);
+        return;
+    }
+    while (low + 1u < high) {
+        const size_t mid = low + (high - low) / 2u;
+        path_padded_to(base, mid, path, sizeof(path));
+        if (nk_platform_path_exceeds_limit(path, true)) high = mid;
+        else low = mid;
+    }
+    path_padded_to(base, low, path, sizeof(path));
+    if (nk_platform_path_exceeds_limit(path, true) || !nk_platform_mkdir_p(path)) {
+        fprintf(stderr, "the path limit at %lu characters: the predicate or the host refused "
+                "the last path it accepts\n", (unsigned long)low);
+        assert(0);
+    }
+    assert(native_test_remove_tree(path));
+    path_padded_to(base, high, path, sizeof(path));
+    if (!nk_platform_path_exceeds_limit(path, true) || nk_platform_mkdir_p(path)) {
+        fprintf(stderr, "the path limit at %lu characters: the predicate or the host accepted "
+                "the first path it refuses\n", (unsigned long)high);
+        assert(0);
+    }
+    printf("[LAUNCH_TEST] READY the path-limit check: %lu characters is the longest folder "
+           "path this host makes, and %lu the first it refuses (#3859)\n",
+           (unsigned long)low, (unsigned long)high);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -7162,7 +7379,45 @@ int main(int argc, char **argv) {
     char sep = nk_platform_path_separator();
     char base[600];
     snprintf(base, sizeof(base), "%s%claunch_resolution_tests", cache_dir, sep);
+    /* Fixture path gate (#3859): the legs below build scratch trees under `base` and drive the
+       production move and Bring In code under saves folders there. A Bring In leg that has a
+       named SKIP of its own (memstick_bring_in_skip_leg, #3854) is not counted here: it
+       reports itself and the run ends in exit 77. What this gate predicts is the deepest path
+       of a leg that has none, and so asserts on a scratch folder where the host refuses it:
+       the completion receipt of the left-by-choice fixture, "memstick-leave-out" (19
+       characters), saves + ".nakagawa-migration/bring-in/test09999/" + 64 hex characters +
+       ".json" (saves + 109, so base + 128). The whole-save collision journal (70 characters
+       under base) and the planner's fixture file (54 under its root) are shorter, and every
+       folder here is shorter than the file in it, so the file is what a host's limit reaches
+       first. If the host refuses it, do not assert on a scratch folder: name the SKIP and stop
+       before any fixture, base itself included: a base the host cannot make is the same
+       refusal, named before it is asserted on. Counting a leg that skips itself would skip a
+       suite this host runs. */
+    {
+        static const char k_deepest_suffix[] =
+            "/memstick-leave-out/.nakagawa-migration/bring-in/test09999/"
+            "0000000000000000000000000000000000000000000000000000000000000000.json";
+        char deepest[NK_MAX_PATH * 2];
+        const int written = snprintf(deepest, sizeof(deepest), "%s%s", base, k_deepest_suffix);
+        const bool named = written > 0 && (size_t)written < sizeof(deepest) &&
+                           (size_t)written < NK_MAX_PATH;
+        if (!named || nk_platform_path_exceeds_limit(deepest, false)) {
+            ++s_fixture_path_legs_not_run;
+            printf("[LAUNCH_TEST] SKIP launch-resolution fixture legs: the deepest scratch "
+                   "path they need is the file %lu characters (%s), and this host's file-path "
+                   "limit refuses it (#3859). Rerun with a shorter TEMP or TMPDIR to run "
+                   "them\n",
+                   (unsigned long)strlen(deepest), deepest);
+            native_test_assert_real_config_untouched();
+            printf("SKIP launch_resolution_test (exit 77): %d fixture leg group(s) were "
+                   "NOT_RUN because their paths pass this host's file-path limit; each is "
+                   "named above (#3859)\n",
+                   s_fixture_path_legs_not_run);
+            return 77;
+        }
+    }
     assert(nk_platform_mkdir_p(base));
+    test_fixture_path_limit_is_real(base);
     test_homebrew_folder_named_as_picked(base);
     test_project_font_root(base, sep);
     test_memstick_layout(base, sep);
@@ -7176,6 +7431,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_names_a_too_long_path(base);
+    test_memstick_bring_in_checks_nested_folders(base);
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);

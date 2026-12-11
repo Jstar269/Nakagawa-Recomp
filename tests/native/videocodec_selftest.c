@@ -54,6 +54,9 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 void sr_video_frame_note(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
 
 #include "hle_videocodec.c"   /* the boundary under test (white-box, same TU) */
+#ifdef SR_H264_FFMPEG
+#include "h264_ffmpeg_sub/nk_h264_api.h"   /* the linked subset's licence accessors */
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1528,6 +1531,60 @@ static void test_drain_behind_pictureless_units(void) {
     sr_h264_destroy(dec);
 }
 
+/* ---- the vendored H.264 subset stays an LGPL configuration (#3916) ----------------------- */
+
+/* Why a licence/configuration pair is not the LGPL build PROVENANCE.md and NOTICE.md describe,
+ * or NULL when it is. The subset's configuration string is a label, not configure's flags, so a
+ * re-vendor that copied an upstream configure line in would carry the options checked here. */
+static const char *vc_h264_licence_problem(const char *license, const char *configuration, int gpl_enabled) {
+    static const char *const refused[] = { "--enable-gpl", "--enable-nonfree", "--enable-version3" };
+    if (!license || strcmp(license, "LGPL version 2.1 or later") != 0)
+        return "licence is not \"LGPL version 2.1 or later\"";
+    if (gpl_enabled)
+        return "CONFIG_GPL is set";
+    if (!configuration)
+        return "no configuration string";
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
+        if (strstr(configuration, refused[i]))
+            return refused[i];
+    return NULL;
+}
+
+static void test_h264_subset_licence(void) {
+    const char *why;
+    /* The checker itself: the LGPL pair passes; a GPL licence and each refused option fail by name. */
+    CHECK(vc_h264_licence_problem("LGPL version 2.1 or later", "nakagawa-h264-subset", 0) == NULL,
+          "h264 licence: the LGPL fixture is accepted");
+    why = vc_h264_licence_problem("GPL version 2 or later", "nakagawa-h264-subset", 0);
+    CHECK(why && strstr(why, "licence"), "h264 licence: a GPL licence string is refused as the licence");
+    why = vc_h264_licence_problem("nonfree and unredistributable", "nakagawa-h264-subset", 0);
+    CHECK(why && strstr(why, "licence"), "h264 licence: a nonfree licence string is refused as the licence");
+    why = vc_h264_licence_problem("LGPL version 2.1 or later", "--disable-everything --enable-nonfree", 0);
+    CHECK(why && strcmp(why, "--enable-nonfree") == 0,
+          "h264 licence: a nonfree configuration string is refused as --enable-nonfree");
+    why = vc_h264_licence_problem("LGPL version 2.1 or later", "--enable-gpl --enable-decoder=h264", 0);
+    CHECK(why && strcmp(why, "--enable-gpl") == 0,
+          "h264 licence: a GPL configuration string is refused as --enable-gpl");
+    why = vc_h264_licence_problem("LGPL version 2.1 or later", "--enable-version3", 0);
+    CHECK(why && strcmp(why, "--enable-version3") == 0,
+          "h264 licence: a version3 configuration string is refused as --enable-version3");
+    why = vc_h264_licence_problem("LGPL version 2.1 or later", "nakagawa-h264-subset", 1);
+    CHECK(why && strcmp(why, "CONFIG_GPL is set") == 0, "h264 licence: CONFIG_GPL 1 is refused by name");
+    why = vc_h264_licence_problem("LGPL version 2.1 or later", NULL, 0);
+    CHECK(why && strcmp(why, "no configuration string") == 0,
+          "h264 licence: a missing configuration string is refused by name");
+#ifdef SR_H264_FFMPEG
+    /* The subset this build links, read through its own API layer. */
+    why = vc_h264_licence_problem(nk_h264_license(), nk_h264_configuration(), nk_h264_gpl_enabled());
+    if (why)
+        fprintf(stderr, "FAIL: h264 licence: the linked subset reports licence \"%s\", configuration \"%s\", "
+                        "CONFIG_GPL %d: %s\n",
+                nk_h264_license() ? nk_h264_license() : "(null)",
+                nk_h264_configuration() ? nk_h264_configuration() : "(null)", nk_h264_gpl_enabled(), why);
+    CHECK(why == NULL, "h264 licence: the linked H.264 subset is an LGPL-2.1-or-later configuration");
+#endif
+}
+
 int main(void) {
     sr_mem_init();
     test_registration();
@@ -1545,6 +1602,7 @@ int main(void) {
     test_band_room();
     test_long_stream();
     test_drain_behind_pictureless_units();
+    test_h264_subset_licence();
     if (failures) {
         fprintf(stderr, "videocodec selftest: FAILED (%d of %d checks)\n", failures, checks);
         return 1;

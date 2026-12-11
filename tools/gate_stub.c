@@ -262,6 +262,9 @@ void     sr_cheats_run_end(void) {}
 /* The gate has no patch drawing: driver.c asks for tess=2..4, the stub keeps the PSP's division (1)
  * and ace_finish reports the feature as never run. */
 int      ge_patch_tess_init(int factor) { (void)factor; return 1; }
+/* The gate has no software renderer, so no twin allocation for driver.c's refusal report (#2150)
+ * to hear about: the registration is kept and never called. */
+void     ge_set_twin_refusal_report(void (*report)(void)) { (void)report; }
 
 /* --- Extracted-data preparation stub (hle.c seam; the gate never scans) --- */
 int sr_host_data_prepare(void) { return 4; /* SR_DATA_STATE_DISABLED */ }
