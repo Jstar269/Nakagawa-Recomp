@@ -6158,12 +6158,24 @@ static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *co
 /* Rasterise a sprite (axis-aligned rect from two corner vertices). Used by both modes;
  * persp=1 recovers UV from the over-w storage and depth-tests with the second vertex's z.
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
+static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
+
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (vtx_nonfinite(p0, p1, NULL)) return;
     const int wing = s_wing != NULL;
     if (s_ge_timing_model && !wing) ge_time_sprite(p0, p1);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
+    /* Once per run, the first through-mode sprite whose corners lie off the pixel grid names the
+     * rule both renderers apply to it (ge_sprite_axis). */
+    if (!persp && !wing && !s_sprite_subpixel_noted &&
+        (p0->x != floorf(p0->x) || p1->x != floorf(p1->x) ||
+         p0->y != floorf(p0->y) || p1->y != floorf(p1->y))) {
+        s_sprite_subpixel_noted = 1;
+        fprintf(stderr, "GE: through-mode sprite with sub-pixel corners: pixel centres inside its "
+                "28.4 corners are covered and sampled there (#1300; not PSP-measured, matches "
+                "PPSSPP's software renderer)\n");
+    }
     if (s_gpu && s_gpu->sprite && !wing) {
         uint64_t profile_started = ge_cpu_profile_begin();
         int handled = s_gpu->sprite(p0, p1, persp);
@@ -6174,6 +6186,13 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
 
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
     int ya=(int)fminf(p0->y,p1->y), yb=(int)fmaxf(p0->y,p1->y);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners and samples from
+     * them (ge_sprite_axis, #1300); a transform-mode sprite keeps the truncated corners. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &xa, &xb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &ya, &yb, &thru_v[0], &thru_v[1]);
+    }
 
     if (ge.clear) {
         /* Clear-mode: bit 10 clears depth (to the sprite's z), bits 8/9 colour/alpha. */
@@ -6218,11 +6237,15 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     /* The texture coordinate is linear across the rectangle and each pixel samples it at
      * its centre (PSP-GE-SAMPLE-001, the rule sample_level_f documents): u runs from the
      * u of the vertex on the left edge to the u of the vertex on the right edge, whichever
-     * endpoint each is, and likewise v. Use the same floored rectangle span as the GPU hook;
-     * carrying the discarded subpixel fraction into UV would make the software and Vulkan
-     * paths disagree for otherwise identical sprites. */
+     * endpoint each is, and likewise v. A through-mode sprite takes its rectangle and edge
+     * coordinates from ge_sprite_axis, as the GPU hook does, so both paths cover and sample
+     * the same pixels; a transform-mode one keeps the truncated corners. */
     float u_left = (p0->x <= p1->x) ? u0 : u1, u_right = (p0->x <= p1->x) ? u1 : u0;
     float v_top = (p0->y <= p1->y) ? v0 : v1, v_bottom = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) {   /* the coordinates at the covered pixels' edges (ge_sprite_axis) */
+        u_left = thru_u[0]; u_right = thru_u[1];
+        v_top = thru_v[0]; v_bottom = thru_v[1];
+    }
     float u_dir = (xb > xa) ? (u_right - u_left) / (float)(xb - xa) : 0.0f;
     float v_dir = (yb > ya) ? (v_bottom - v_top) / (float)(yb - ya) : 0.0f;
     float u_start = u_left + 0.5f * u_dir;

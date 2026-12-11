@@ -9993,7 +9993,34 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
+     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
+     * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
+     * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
+     * pixel is covered and sampled where it lies, as a strip's are. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    int frac = 0;
+    float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        int ixa, ixb, iya, iyb;
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
+        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
+        const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
+        const GeVtx *pv[2] = { p0, p1 };
+        qx[0] = ge_sprite_snap(pv[xl]->x); qx[1] = ge_sprite_snap(pv[1 - xl]->x);
+        qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
+        qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
+        qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
+        frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
+    }
+    /* The draw can cover device samples even when an axis spans no guest pixel centre.
+     * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
+    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
+    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
+    if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
+    const int guest_span = xb > xa && yb > ya;
+    if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
@@ -10013,8 +10040,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
     float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
-    if (hm_level0_candidate(&b) &&
+    if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))
         hm_level0_apply(&b);
@@ -10034,7 +10062,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
-    if (s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
+    if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
         sprite_nearest_axis(&ua, &ub, xb - xa);
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
@@ -10051,16 +10079,17 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    put_vert(xa, ya, z, 1.0f, ua, va, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xb, yb, z, 1.0f, ub, vb, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        if (s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
+        if (!frac && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
             sprite_nearest_axis(&tua, &tub, xb - xa);
             sprite_nearest_axis(&tva, &tvb, yb - ya);
         }
@@ -10069,6 +10098,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
             uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
         }
+        if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
@@ -10080,9 +10110,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     if (!s_wing_dst) {
-        movie_note_write(s_cur, movie, 1, xa, ya, xb, yb);
+        movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
-        if (g_ace_hud_on) ace_hud_draw(&b, xa, ya, xb, yb);
+        if (g_ace_hud_on) ace_hud_draw(&b, sx0, sy0, sx1, sy1);
     }
     return cpu_profile_hook_leave(1);
 }
