@@ -6040,6 +6040,8 @@ static void test_play_during_package_selection_change(PlayerApp *app, const char
     app->outdated.reminder_visible = false;
     app->request_launch = false;
     assert(!player_app_game_is_outdated(app, game)); /* Ace result was discarded */
+    assert(player_app_outdated_count(app) == 1 &&
+           "The library count must include only the other outdated game");
 
     snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
     player_app_runtime_package_cache_invalidate(app);
