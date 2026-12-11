@@ -316,7 +316,11 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
  * version. A retry verifies any output before completing a confirmed intent.
  * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
  * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
- * pass the platform limit; nothing is written. */
+ * pass the platform limit; nothing is written. The offer above reports the same code
+ * when the journal folder, the intent or the receipt path itself cannot be named (with a
+ * nine-character slot such as TEST00003, a saves folder of NK_MAX_PATH - 109 or longer where
+ * the host limit is NK_MAX_PATH; a longer slot, which the journal folder carries, moves the
+ * threshold in by its extra characters). */
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);

@@ -4706,7 +4706,28 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
     assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
     nk_memstick_layout_free(&layout);
-    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    /* The legs from NK_MAX_PATH - 109 up (#3862): the receipt (saves + 109), and further out
+       the intent (saves + 51), cannot be named at all, so the offer itself reports PATH_TOO_LONG
+       and writes nothing; no Bring In runs. These legs run only where the host limit is
+       NK_MAX_PATH (the probe above chose it). */
+    NkMemstickCollisionResult offer_got =
+        nk_memstick_savedata_bring_in_offer(root, slot, &offer);
+    if (!fits && length + 109u >= NK_MAX_PATH) {
+        if (offer_got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
+            fprintf(stderr,
+                    "offer with a %lu-character saves folder: %s, expected "
+                    "BRING_IN_PATH_TOO_LONG\n",
+                    (unsigned long)length, nk_memstick_bring_in_result_code(offer_got));
+        assert(offer_got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(offer_got), "BRING_IN_PATH_TOO_LONG"));
+        char source[NK_MAX_PATH];
+        written = snprintf(source, sizeof(source), "TEST00003/PSP/SAVEDATA/%s/DATA.BIN", unit);
+        assert(written > 0 && (size_t)written < sizeof(source));
+        memstick_fixture_path(path, root, source);
+        assert_file_text(path, "AOLD");
+        return;
+    }
+    assert(offer_got == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, unit) &&
            offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
     char published[NK_MAX_PATH];
@@ -4775,6 +4796,40 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     assert_file_text(path, "ANEW");
 }
 
+/* #3862: a Bring In journal folder that can be named but is not a plain folder is damage, not a
+   path past the limit. A regular file where bring-in/<slot> belongs makes the offer, and a
+   Bring In of an offer made before it, report BRING_IN_JOURNAL_DAMAGED on every host, so the
+   offer's PATH_TOO_LONG answer above is held to names that do not fit. */
+static void test_memstick_bring_in_damaged_journal_is_not_a_long_path(const char *base) {
+    puts("[LAUNCH_TEST] Bring In names a journal folder that is a file as damaged, not too long (#3862)");
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    const char *slot = "TEST00004";
+    memstick_fixture_path(root, base, "ms-damaged-journal");
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_bring_test_write(root, slot, "B-STAGE", "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-OTHER", "ANEW", "AM02");
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "B-STAGE"));
+    const NkMemstickPlanUnit made = offer;
+    memstick_fixture_path(path, paths.migration, "bring-in");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(path, paths.migration, "bring-in/test00004");
+    write_file_utf8(path, "not a folder");
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in_offer(root, slot, &offer);
+    if (got != NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED)
+        fprintf(stderr, "offer over a journal that is a file: %s, expected BRING_IN_JOURNAL_DAMAGED\n",
+                nk_memstick_bring_in_result_code(got));
+    assert(got == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED);
+    assert(nk_memstick_savedata_bring_in(root, slot, &made) == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED);
+    assert_file_text(path, "not a folder");
+}
+
 static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
     puts("[LAUNCH_TEST] Bring In names a retained copy past the path limit before writing (#3854)");
     char probe[301];
@@ -4795,15 +4850,29 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
         /* The deepest file is the longest in UTF-16 units, not in UTF-8 bytes. */
         memstick_bring_in_at_length(base, "ms-wide-fit", 146u, false, true, true);
         memstick_bring_in_at_length(base, "ms-wide-over", 147u, false, true, false);
+        /* The offer's own name boundary (#3862) needs a saves folder of NK_MAX_PATH - 109
+           characters, far past this host's file-path limit: no saves folder that long can
+           exist here, so the boundary cannot be reached and there is no leg to run. It is not
+           a NOT_RUN. Here a receipt that does not fit the host is named by Bring In's own
+           check (the ms-stage-over leg above), and the boundary itself is run by the hosts
+           whose limit is NK_MAX_PATH. */
     } else {
         /* Every path here is held to NK_MAX_PATH, 511 characters. */
         memstick_bring_in_at_length(base, "ms-limit-fit", NK_MAX_PATH - 127u, true, false, true);
         memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, true, false,
                                     false);
         /* A STAGE unit's receipt, saves + 109, is the longest path that still fits. One
-           character longer, the receipt cannot be named at all, so the offer, which reads
-           receipts, is refused before any Bring In; there is no over leg to run here. */
+           character longer, the receipt cannot be named at all (#3862): the offer itself
+           must report BRING_IN_PATH_TOO_LONG and write nothing. */
         memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
+        memstick_bring_in_at_length(base, "ms-stage-over", NK_MAX_PATH - 109u, false, false,
+                                    false);
+        /* Further out, the intent (saves + 51) cannot be named either: the offer reports the
+           same code, not a damaged journal. A KEEP unit's receipt is as long as a STAGE unit's,
+           so the same holds for it. */
+        memstick_bring_in_at_length(base, "ms-limit-far", NK_MAX_PATH - 90u, true, false, false);
+        memstick_bring_in_at_length(base, "ms-intent-over", NK_MAX_PATH - 51u, false, false,
+                                    false);
     }
 }
 
@@ -7431,6 +7500,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_names_a_too_long_path(base);
+    test_memstick_bring_in_damaged_journal_is_not_a_long_path(base);
     test_memstick_bring_in_checks_nested_folders(base);
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
