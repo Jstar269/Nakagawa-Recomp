@@ -197,7 +197,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_WIZARD_DROP_DISC_HINT_DEVICE "Choose a disc image below."
 #define NK_UI_EN_WIZARD_DISC_BADGE_NEEDS_FILES "Needs files"
 #define NK_UI_EN_WIZARD_DISC_BADGE_BLOCKED "Can't play yet"
-#define NK_UI_EN_WIZARD_DISC_BADGE_RECORDED "Supported"
+#define NK_UI_EN_WIZARD_DISC_BADGE_RECORDED "Tested"
 #define NK_UI_EN_WIZARD_DISC_BADGE_EXPERIMENTAL "Compatibility unknown"
 #define NK_UI_EN_WIZARD_DISC_BADGE_KNOWN "Known game"
 #define NK_UI_EN_WIZARD_DISC_BADGE_UNKNOWN "Not recognized"
