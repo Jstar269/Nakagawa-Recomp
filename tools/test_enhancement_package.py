@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import codegen
 import codegen_llvm
 import enhancement_package
+import hle_sources
 import lowering_plan
 from enhancement_package import (
     AOT_ENHANCEMENT_PACKAGE_EPOCH,
@@ -9873,9 +9874,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
         self.assertIn(call, tested)                      # toggle off, the Authentic call runs
         callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", call)
         assert callee is not None, call
-        display = (ROOT / "src" / "rt" / "hle_display.c").read_text(encoding="utf-8")
-        skip_helper = re.search(r"^int sr_enhancement_wait_skip\([^)]*\) \{\n.*?^}", display, re.M | re.S)
-        assert skip_helper is not None, "production wait-skip helper not found"
+        skip_helper = hle_sources.function_text("int sr_enhancement_wait_skip(")
         exes = []
         for name, statement in (("tf", tested), ("authentic", stock)):
             harness = tmp / f"pacing_{name}.c"
@@ -9910,7 +9909,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "    dispatch_guest = NULL;\n"
                 "    if (nested) site(nested);\n"
                 "}\n"
-                f"{skip_helper.group()}\n"
+                f"{skip_helper}\n"
                 f"static void site(CpuState *s) {{\n{statement}\n}}\n"
                 "/* argv: toggle, the loop's bound (1: the 60 Hz compare, 2: stock), then the cost of each\n"
                 " * update in us, repeated. Prints updates, waits, skips and 1 when an update ever began\n"
