@@ -952,11 +952,12 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 
 /* The words on L, R, Select and Start, each centred in its zone: a layer over the whole window
  * whose padding puts a box of the zone's size where the zone is. They are the overlay's label
- * type (NK_UI_TYPE_LABEL) a quarter larger, its tracking with it, since at that type's own size
- * they were small for their zones (the owner's look review, #4211); every case the selftest
- * draws, the smallest included, keeps them inside their zones with room to spare. */
+ * type (NK_UI_TYPE_LABEL) at size_px logical px, its tracking scaled with it (the owner's look
+ * reviews, #4211); every case the selftest draws, the smallest included, keeps them inside
+ * their zones with room to spare. */
 static void touch_pad_label(NkUi *ui, const NkTouchZone *q, int zone, const char *words,
-                            uint32_t rgba, float logical_w, float logical_h, float density) {
+                            uint32_t rgba, int size_px, float logical_w, float logical_h,
+                            float density) {
     NkUiLayout layer = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIXED, logical_w),
                               sizing(NK_UI_SIZE_FIXED, logical_h), 0.0f);
     layer.padding_left = q->x / density;
@@ -969,8 +970,8 @@ static void touch_pad_label(NkUi *ui, const NkTouchZone *q, int zone, const char
     if (!nk_ui_begin_overlay(ui, id, &layer, NULL, 4)) return;
     if (nk_ui_begin_container(ui, id + 1u, &box, NULL)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL, rgba);
-        const float grow = (float)ACE_UI_TOUCH_PAD_LABEL_PX / (float)text.size_px;
-        text.size_px = ACE_UI_TOUCH_PAD_LABEL_PX;
+        const float grow = (float)size_px / (float)text.size_px;
+        text.size_px = size_px;
         text.letter_spacing *= grow;
         text.wrap = false;
         nk_ui_text(ui, id + 2u, words, &text);
@@ -1014,7 +1015,14 @@ static void touch_pad_layout(NkUi *ui, const AceUiFrame *f, const NkUiScale *sca
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
         const NkTouchZone *q = &z[labels[i].zone];
         const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK;
-        touch_pad_label(ui, q, labels[i].zone, labels[i].words, ink, scale->logical_w,
+        /* L and R, single letters in a large button, are sized from it; Select and Start keep
+         * the label size. */
+        int size_px = ACE_UI_TOUCH_PAD_LABEL_PX;
+        if (labels[i].zone == NK_TOUCH_ZONE_L || labels[i].zone == NK_TOUCH_ZONE_R) {
+            const int shoulder_px = (int)(ACE_UI_TOUCH_PAD_SHOULDER_TYPE * q->h / density + 0.5f);
+            if (shoulder_px > size_px) size_px = shoulder_px;
+        }
+        touch_pad_label(ui, q, labels[i].zone, labels[i].words, ink, size_px, scale->logical_w,
                         scale->logical_h, density);
     }
 }

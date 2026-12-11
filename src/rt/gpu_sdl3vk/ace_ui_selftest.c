@@ -1052,9 +1052,10 @@ static bool touch_label_raster(void *user, int font, int px, uint32_t glyph,
     return p->inner->raster(p->inner->user, font, px, glyph, out);
 }
 
-/* The words' fit, laid out by `text` for case c: each is set at a quarter more than the
- * overlay's label type (NK_UI_TYPE_LABEL), within 1.2 and 1.3 times it at the case's density,
- * and lies inside its zone with at least a twentieth of the zone's width and of its height
+/* The words' fit, laid out by `text` for case c: L and R are set at 0.36 to 0.44 of their
+ * button's height (the owner asked for about 40 %); Select and Start at a quarter more than the
+ * overlay's label type (NK_UI_TYPE_LABEL), within 1.2 and 1.3 times it at the case's density;
+ * and each lies inside its zone with at least a twentieth of the zone's width and of its height
  * spare on each side. `report` prints each word's size and room. */
 static void touch_pad_label_fit(const NkUiTextBackend *text, const TouchPadCase *c,
                                 const char *what, int report) {
@@ -1080,9 +1081,15 @@ static void touch_pad_label_fit(const NkUiTextBackend *text, const TouchPadCase 
         const NkTouchZone *q = &z[k_touch_label_zones[i]];
         int words[4] = {0, 0, 0, 0};
         const NkUiId id = ACE_UI_ID_TOUCH_PAD_LABEL + (NkUiId)(4 * k_touch_label_zones[i]) + 2u;
-        CHECK(probe.px[i] >= (int)(1.2f * label_px) && probe.px[i] <= (int)(1.3f * label_px + 0.5f),
-              "%s: %s is set at %d px, expected a quarter more than the label type's %.1f px",
-              what, k_touch_label_words[i], probe.px[i], (double)label_px);
+        if (i < 2)
+            CHECK((float)probe.px[i] >= 0.36f * q->h && (float)probe.px[i] <= 0.44f * q->h,
+                  "%s: %s is set at %d px, expected about 40 %% of its %.1f px high button",
+                  what, k_touch_label_words[i], probe.px[i], (double)q->h);
+        else
+            CHECK(probe.px[i] >= (int)(1.2f * label_px) &&
+                      probe.px[i] <= (int)(1.3f * label_px + 0.5f),
+                  "%s: %s is set at %d px, expected a quarter more than the label type's %.1f px",
+                  what, k_touch_label_words[i], probe.px[i], (double)label_px);
         CHECK(element_bounds(list, id, words), "%s: %s has no words", what, k_touch_label_words[i]);
         const float mx = 0.05f * q->w, my = 0.05f * q->h;
         const float left = (float)words[0] - q->x, right = q->x + q->w - (float)words[2];

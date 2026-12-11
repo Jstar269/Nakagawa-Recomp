@@ -145,9 +145,12 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
  * (ACE_UI_TOUCH_PAD_SHAPES is enough); 0 for no view. */
 #define ACE_UI_TOUCH_PAD_SHAPES 96u
 size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_t max);
-/* The type size, in logical px, of the words on L, R, Select and Start: the overlay's label
- * type (NK_UI_TYPE_LABEL, 12) a quarter larger. */
+/* The type size, in logical px, of the words on Select and Start: the overlay's label type
+ * (NK_UI_TYPE_LABEL, 12) a quarter larger. L and R, single letters in a large button, are set
+ * at this fraction of their button's height (the owner's look review), rounded to a whole
+ * logical px and never below ACE_UI_TOUCH_PAD_LABEL_PX. */
 #define ACE_UI_TOUCH_PAD_LABEL_PX 15
+#define ACE_UI_TOUCH_PAD_SHOULDER_TYPE 0.40f
 
 /* Element ids, in the overlay's family (nk_overlay.h) above its pages' range. */
 #define ACE_UI_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x00A000u + (offset))

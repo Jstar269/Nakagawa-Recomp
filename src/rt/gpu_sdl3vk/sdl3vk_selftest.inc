@@ -1668,7 +1668,8 @@ static int sdl3vk_text_keys_selftest(void) {
  * than one poll is a press; a finger that stays down holds its button until its UP; a stick
  * finger moves the stick and a cancel centres it; a focus loss, the background, the overlay
  * and the on-screen keyboard each let go of every finger; under SR_PADSCRIPT no finger
- * reaches the game; and while a controller is connected no finger does either (#4211). No
+ * reaches the game; and while a game controller is connected no finger does either, while a
+ * keyboard or a TV remote that SDL opens as a gamepad leaves touch on (#4211). No
  * window is open, so the mapping takes the PSP screen's shape. */
 #define TOUCH_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "touch_controls_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
@@ -1948,14 +1949,11 @@ static int sdl3vk_touch_controls_selftest(void) {
         s_app_background = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0, "the pad shows in the background");
         s_app_background = 0;
-        {
-            /* A stand-in for an open controller: only its presence is read. */
-            SDL_Gamepad *pad = s_pad;
-            s_pad = (SDL_Gamepad *)&sink;
-            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
-                        "the pad shows with a controller open");
-            s_pad = pad;
-        }
+        /* An open game controller (the virtual ones below take the real path). */
+        s_touch_pad_yields = 1;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                    "the pad shows with a controller open");
+        s_touch_pad_yields = 0;
         s_touch_routed = 0;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with the touch routing off");
@@ -2031,9 +2029,64 @@ static int sdl3vk_touch_controls_selftest(void) {
         seen = mbtn_test_sample(&lx, &ly);
         TOUCH_CHECK(seen & cross, "a tap on Cross right after the controller disconnected was not "
                     "seen (0x%x)", seen);
-        for (SDL_FingerID f = 30; f <= 33; f++)
+        for (SDL_FingerID f = 30; f <= 34; f++)
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, f, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
+
+        /* A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad
+         * with buttons and a D-pad but no stick and no hat: it is opened, and the touch pad
+         * stays, drawn and pressed, a finger held as it connects still held. A D-pad pad with a
+         * hat and no stick is a game controller and takes over. */
+        {
+            SDL_VirtualJoystickDesc remote;
+            SDL_INIT_INTERFACE(&remote);
+            remote.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            remote.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+            remote.button_mask = (1u << SDL_GAMEPAD_BUTTON_SOUTH) | (1u << SDL_GAMEPAD_BUTTON_BACK) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_UP) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+            remote.name = "Nakagawa touch selftest remote";
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 40, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            const SDL_JoystickID rid = SDL_AttachVirtualJoystick(&remote);
+            TOUCH_CHECK(rid != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(s_pad != NULL, "the virtual remote was not opened as a gamepad");
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & cross, "a finger held on Cross as a remote connected was let go "
+                        "(0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 41, circle_x, circle_y);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 41, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & circle, "with a remote connected a tap on Circle was not seen (0x%x)",
+                        seen);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "the pad hides with a remote connected");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 40, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            if (rid) SDL_DetachVirtualJoystick(rid);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+
+            SDL_VirtualJoystickDesc hat_pad = remote;
+            hat_pad.nhats = 1;
+            hat_pad.name = "Nakagawa touch selftest hat pad";
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 42, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            const SDL_JoystickID hid = SDL_AttachVirtualJoystick(&hat_pad);
+            TOUCH_CHECK(hid != 0, "the virtual hat pad is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(s_pad != NULL && (seen & cross) == 0 &&
+                            sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                        "a D-pad pad with a hat did not take over from the touch pad (0x%x)", seen);
+            if (hid) SDL_DetachVirtualJoystick(hid);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 42, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+        }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
 
