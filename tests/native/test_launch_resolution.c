@@ -4022,6 +4022,89 @@ static void memstick_move_long_slot_at_length(const char *base, const char *name
     nk_memstick_save_plan_free(&plan);
 }
 
+/* A loose file at a slot's root, as a full legacy move finds it: <slot>/<name> is staged as
+   Memory Stick.moving/<name>, the saves folder plus 21 + the name, which is ten characters
+   deeper than its source <slot>/<name> (plus 11 + the name) for a nine-character slot. So a
+   source the host can still read can name a staged file past its file-path limit, and only
+   the loose file's own destination check can refuse it before the move writes anything. Every
+   other path the move names (its scratch copy, plus 50; the journal's record, plus 62) stays
+   inside the limit at these lengths. `length` is the staged file's length. */
+#define MEMSTICK_LOOSE_NAME_LENGTH 100u
+static void memstick_loose_file_at_length(const char *base, const char *name, size_t length,
+                                          bool fits) {
+    const char sep = nk_platform_path_separator();
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], loose[MEMSTICK_LOOSE_NAME_LENGTH + 1u];
+    char source[NK_MAX_PATH], error[512];
+    memset(loose, 'L', MEMSTICK_LOOSE_NAME_LENGTH - 4u);
+    memcpy(loose + MEMSTICK_LOOSE_NAME_LENGTH - 4u, ".BIN", 5u);
+    const size_t saves_length = length - 21u - MEMSTICK_LOOSE_NAME_LENGTH;
+    memstick_fixture_path(saves, base, name);
+    size_t used = strlen(saves);
+    if (used + 2u > saves_length) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a "
+               "%lu-character saves folder cannot be built here. Rerun with a shorter TEMP or "
+               "TMPDIR\n", name, (unsigned long)used, (unsigned long)saves_length);
+        return;
+    }
+    while (saves_length - used > 61u) {
+        saves[used++] = sep;
+        memset(saves + used, 'p', 50u);
+        used += 50u;
+        saves[used] = '\0';
+    }
+    saves[used++] = sep;
+    memset(saves + used, 'q', saves_length - used);
+    saves[saves_length] = '\0';
+    assert(nk_platform_mkdir_p(saves));
+    memstick_fixture_path(path, saves, "TEST06001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(source, path, loose);
+    assert(!nk_platform_path_exceeds_limit(source, false));
+    write_file_utf8(source, "loose save");
+
+    NkMemstickPaths paths;
+    NkMemstickSavePlan plan;
+    NkFileLock lock;
+    size_t staged = 0u;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(memstick_relative_fits(paths.staging, loose, false, &staged) == fits);
+    assert(staged == length);
+    assert(memstick_relative_fits(paths.migration, "psp-savedata/unit-0000000000000000/record",
+                                  false, NULL) &&
+           memstick_relative_fits(paths.migration, "unit-0000000000000000/contents", false, NULL));
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(plan.unit_count == 1u && plan.complete_legacy_scope &&
+           plan.units[0].kind == NK_MEMSTICK_UNIT_FILE &&
+           plan.units[0].decision == NK_MEMSTICK_PLAN_STAGE &&
+           strcmp(plan.units[0].name, loose) == 0);
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    snprintf(error, sizeof(error), "unset");
+    NkMemstickSharedResult got = nk_memstick_prepare_shared(saves, &plan, "test", error,
+                                                            sizeof(error));
+    if (fits) {
+        if (got != NK_MEMSTICK_SHARED_READY)
+            fprintf(stderr, "loose file staged at %lu characters: result %d, \"%s\"\n",
+                    (unsigned long)length, (int)got, error);
+        assert(got == NK_MEMSTICK_SHARED_READY);
+        memstick_fixture_path(path, paths.stick, loose);
+        assert_file_text(path, "loose save");
+    } else {
+        if (got != NK_MEMSTICK_SHARED_REFUSED ||
+            strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") != 0)
+            fprintf(stderr, "loose file staged at %lu characters: result %d, \"%s\", expected "
+                    "REFUSED, SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG\n",
+                    (unsigned long)length, (int)got, error);
+        assert(got == NK_MEMSTICK_SHARED_REFUSED);
+        assert(strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") == 0);
+        assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.migration) &&
+               nk_platform_path_missing(paths.staging) && nk_platform_path_missing(paths.stick));
+    }
+    assert_file_text(source, "loose save");
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+}
+
 static void test_memstick_first_move_names_a_too_long_path(const char *base) {
     puts("[LAUNCH_TEST] First move names a journal or copy past the path limit before writing");
     char probe[301];
@@ -4035,6 +4118,10 @@ static void test_memstick_first_move_names_a_too_long_path(const char *base) {
         memstick_move_at_length(base, "ms-move-over", 193u, false, false);
         memstick_move_at_length(base, "ms-move-deep-fit", 174u, true, true);
         memstick_move_at_length(base, "ms-move-deep-over", 175u, true, false);
+        /* A loose file staged at exactly 259 characters, then at 260 from a 250-character
+           source. */
+        memstick_loose_file_at_length(base, "ms-loose-fit", 259u, true);
+        memstick_loose_file_at_length(base, "ms-loose-over", 260u, false);
         /* No leg for a long slot here: its save folder, <slot>/PSP/SAVEDATA/A (the saves folder
            plus 76), reaches the 247-character folder limit before the slot's record
            <slot>.json (plus 86) reaches the 259-character file limit, so the save could not be
@@ -4047,6 +4134,8 @@ static void test_memstick_first_move_names_a_too_long_path(const char *base) {
         memstick_move_at_length(base, "ms-move-deep-over", NK_MAX_PATH - 85u, true, false);
         memstick_move_long_slot_at_length(base, "ms-move-slot-fit", NK_MAX_PATH - 87u, true);
         memstick_move_long_slot_at_length(base, "ms-move-slot-over", NK_MAX_PATH - 86u, false);
+        memstick_loose_file_at_length(base, "ms-loose-fit", NK_MAX_PATH - 1u, true);
+        memstick_loose_file_at_length(base, "ms-loose-over", NK_MAX_PATH, false);
     }
 }
 
