@@ -5260,8 +5260,9 @@ void ge_pow_selftest_mul(const uint32_t a[2], const uint32_t b[2], uint32_t out[
  * SR_GE_SPECULAR_SKIP_MUTANT (ge-specular-skip-mutants only; never in a product build)
  * breaks the skip: 1 also skips a power above 1, which can be infinite, 2, 4 and 5 leave the
  * green, blue or red channel untested, 3 tests the specular colour register where
- * MATERIALUPDATE takes the vertex colour, and 6 never skips (the output stays right; only
- * g_ge_specular_skips shows the work). */
+ * MATERIALUPDATE takes the vertex colour, 6 never skips (the output stays right; only
+ * g_ge_specular_skips shows the work), and 7 counts a skipped term whose coefficient is not
+ * positive, where the stock path calls no power either. */
 #ifndef SR_GE_SPECULAR_SKIP_MUTANT
 #define SR_GE_SPECULAR_SKIP_MUTANT 0
 #endif
@@ -5362,7 +5363,11 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
                  * infinite and the term NaN, which fails the vertex closed (CVtx::nf). */
                 if (ndh > 0.0f) {
                     if (specular_power_bounded(ndh) && light_specular_black(l, msr, msg, msb)) {
+#if SR_GE_SPECULAR_SKIP_MUTANT == 7
                         g_ge_specular_skips++;
+#else
+                        if (ge.spec_coef > 0.0f) g_ge_specular_skips++;
+#endif
                     } else {
                         float s = ge.spec_coef > 0.0f ? ge_light_pow(ndh, ge.spec_coef) : ndh;
                         r += att*l->scol[0]*msr*s;

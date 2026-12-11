@@ -1345,9 +1345,12 @@ static void expect(int ok, const char *scenario, const char *what) {
  * finite. One lit triangle per case through the production T&L, its lit vertex colours read at
  * a backend stand-in: a red-only, a green-only and a blue-only material specular (the skip must
  * test every channel), the specular colour from the vertex (MATERIALUPDATE bit 2) over a black
- * register, a black material specular beside a lit diffuse colour, whose three powers must be
- * skipped (g_ge_specular_skips: the output alone cannot show a skip that never happens), and a
- * black specular term whose power is infinite. That last normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
+ * register, a black material specular beside a lit diffuse colour, and a black specular term
+ * whose power is infinite. Two cases also read g_ge_specular_skips, the power calls avoided (the
+ * output alone cannot show a skip that never happens): light 0 with a black specular beside light
+ * 1 with a white one, where each vertex avoids light 0's power call and makes light 1's (3), and
+ * a black material at coefficient 0, where no path calls a power, so none is avoided (0). The
+ * infinite normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
  * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
  * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
  * and the vertex non-finite: the triangle must stay dropped. ge-specular-skip-mutants requires
@@ -1369,7 +1372,9 @@ typedef struct {
     float normal[3], light[3], coef;
     int drawn;          /* 0: the triangle must be dropped as non-finite */
     int r, g, b;        /* the lit colour of every vertex when drawn */
-    int skips;          /* the specular powers the draw must skip, or -1: not checked */
+    int skips;          /* the power calls the draw must avoid, or -1: not checked */
+    int light1;         /* 1: light 1 on too, directional along +z, specular light1_specular */
+    uint32_t light1_specular;
 } SpecCase;
 
 static void spec_run(const SpecCase *k) {
@@ -1378,10 +1383,13 @@ static void spec_run(const SpecCase *k) {
     W(0x1D, 0);                                        /* no culling */
     W(0x50, 1);                                        /* gouraud */
     W(0x17, 1);                                        /* LIGHTINGENABLE */
-    W(0x18, 1); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);    /* light 0 only */
+    W(0x18, 1); W(0x19, (uint32_t)k->light1); W(0x1A, 0); W(0x1B, 0);  /* light 0, maybe 1 */
     W(0x5F, 1);                                        /* light 0 directional, diffuse + specular */
     W(0x63, f24(k->light[0])); W(0x64, f24(k->light[1])); W(0x65, f24(k->light[2]));
     W(0x8F, 0); W(0x90, 0xFFFFFF); W(0x91, k->light_specular);
+    W(0x60, 1);                                        /* light 1 directional, diffuse + specular */
+    W(0x66, f24(0.0f)); W(0x67, f24(0.0f)); W(0x68, f24(1.0f));
+    W(0x92, 0); W(0x93, 0); W(0x94, k->light1_specular);
     W(0x53, k->mat_update);
     W(0x54, 0);                                        /* emissive */
     W(0x56, k->mat_diffuse);                           /* also sets the ambient register */
@@ -1438,7 +1446,8 @@ static void spec_run(const SpecCase *k) {
     if (k->skips >= 0 && g_ge_specular_skips - skips_before != (unsigned long)k->skips) {
         fprintf(stderr, "specular_skip[%s]: %lu specular powers skipped, want %d\n", k->name,
                 g_ge_specular_skips - skips_before, k->skips);
-        expect(0, scenario, "a black specular term's power was computed");
+        expect(0, scenario, k->skips > 0 ? "a black specular term's power was computed"
+                                         : "a power call no path makes was counted as avoided");
     }
 }
 
@@ -1446,17 +1455,21 @@ static void test_ge_specular_skip(void) {
     const float t = ldexpf(1.0f + ldexpf(1.0f, -10), -72);
     const SpecCase cases[] = {
         { "red-material", 0u, 0x000000u, 0x0000FFu, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 0, 0, -1 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 0, 0, -1, 0, 0u },
         { "green-material", 0u, 0x000000u, 0x00FF00u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0, -1 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0, -1, 0, 0u },
         { "blue-material", 0u, 0x000000u, 0xFF0000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 0, 255, -1 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 0, 255, -1, 0, 0u },
         { "vertex-colour", 4u, 0x000000u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, -1 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, -1, 0, 0u },
         { "black-material", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0, 3 },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0, -1, 0, 0u },
+        { "mixed-lights", 0u, 0x000000u, 0xFFFFFFu, 0x000000u, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, 3, 1, 0xFFFFFFu },
+        { "black-material-coef0", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f, 1, 128, 0, 0, 0, 0, 0u },
         { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1 },
+          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1, 0, 0u },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
 }
