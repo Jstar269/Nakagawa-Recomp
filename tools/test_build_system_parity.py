@@ -1176,6 +1176,27 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
         self.assertLessEqual(_COUNTED_MUTANT_TARGETS, set(checked),
                              "make help no longer states a count this check reads for these targets")
 
+    def test_make_help_reports_both_ge_line_and_specular_mutant_counts(self) -> None:
+        """The public help must retain the line and specular counts when their table rows merge."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is required to read public help")
+        proc = subprocess.run(
+            [make, "--no-print-directory", "help"], cwd=ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        recipes = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
+        help_entries = re.findall(r"(?m)^[ \t]*(\S+) - (.*)$", proc.stdout)
+        for target in ("ge-aa-line-mutants", "ge-specular-skip-mutants"):
+            with self.subTest(target=target):
+                descriptions = [description for name, description in help_entries if name == target]
+                self.assertEqual(len(descriptions), 1, f"make help must list {target} once")
+                variants = _recipe_variant_count(recipes, target)
+                self.assertIsNotNone(variants, f"{target} needs a mutant loop")
+                self.assertEqual(
+                    _help_counts(descriptions[0]), [variants], f"make help count for {target} differs from its recipe"
+                )
+
     def test_help_counts_read_whole_count_words(self) -> None:
         """A hyphenated count is the whole number, not its last word (review of #3706: ``twenty-eight
         broken`` read as eight), and a count this table cannot read fails instead of passing."""
