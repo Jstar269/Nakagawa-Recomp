@@ -11087,17 +11087,23 @@ static void test_net_apctl_lifecycle_without_network(void) {
                net_call(NID_APCTL_INIT, 0x1ffu, 0x30u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                sr_hle_test_unmodelled_stops() == stops + 10u,
            "Apctl: a priority above 0x77 or a stack below 0x200 stops by name");
+    expect(net_call(NID_APCTL_INIT, 0x1600u, 0x07u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 11u,
+           "Apctl: a priority below 0x08 stops by name");
+    expect(net_call(NID_APCTL_INIT, 0x1600u, 0x08u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: the minimum priority 0x08 can initialize and terminate");
     expect(net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_UNLOAD_NET, NET_INET, 0, 0, 0, 0) == 0u &&
                net_call(NID_UNLOAD_NET, NET_COMMON, 0, 0, 0, 0) == 0u,
            "Apctl: the resolver, Inet and core Net tear down after Apctl Term");
     expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 11u,
+               sr_hle_test_unmodelled_stops() == stops + 12u,
            "Apctl: Term after Inet is gone stops by name");
     expect(resolver_test_start_inet_stack() &&
                net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 12u,
+               sr_hle_test_unmodelled_stops() == stops + 13u,
            "Apctl: Init in a later Inet lifetime stops by name (#4323)");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() && net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
