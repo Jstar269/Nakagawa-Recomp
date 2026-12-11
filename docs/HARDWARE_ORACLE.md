@@ -1333,9 +1333,11 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Texture row pitch.* A linear texture's row is a whole number of 16-byte lines: the buffer width in bytes
     rounded down to a multiple of 16, and at least one line. A CLUT4 texture with buffer width 16 or 48 reads its
     rows 16 bytes apart; buffer width 64 reads them 32 bytes apart.
-  - *Lines.* The major axis is stepped one pixel at a time from the first endpoint's pixel, for the integer part
-    of the longer extent, so the last endpoint's pixel is left out; the minor coordinate is the line's value at
-    the centre of each major-axis pixel, truncated, in either direction.
+  - *Lines.* The major axis is stepped one pixel at a time; the minor coordinate is the line's value at the
+    centre of each major-axis pixel, truncated, in either direction. Which pixels are drawn was refined by
+    the measurements on #3340: a segment draws each pixel whose diamond it leaves (`ge_line_span` in
+    `src/rt/ge_shared.h`), so only its first and last major-axis pixels can drop out, and a segment of length 0
+    draws nothing. These cells' pixel sets are those of that rule.
   - *Clear mode* still dithers and still honours the pixel masks.
   - The software GE already matched every other cell: alpha, colour, stencil and depth tests and every stencil
     operation (8888, 4444, 5551), the texture functions with and without RGBA and colour doubling, 5650, 5551,
