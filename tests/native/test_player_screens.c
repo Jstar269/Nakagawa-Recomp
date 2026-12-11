@@ -2905,6 +2905,123 @@ static void test_settings_consent_headlines_ask_decision(void) {
           "RetroAchievements sign-in accurately states username and token are saved");
 }
 
+static void test_notices_opens_on_summary_and_wraps_compound_licenses(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char *const k_compound_tools[] = {
+        "mingw-w64-ucrt-x86_64-gcc 14.2.0 \xC2\xB7 GPL-3.0-or-later WITH GCC-exception-3.1 AND LGPL-3.0-or-later",
+        "mingw-w64-ucrt-x86_64-binutils 2.43 \xC2\xB7 GPL-3.0-or-later",
+        "mingw-w64-ucrt-x86_64-headers 12.0 \xC2\xB7 ZPL-2.1 AND MIT"
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+    model.tools[0] = k_compound_tools[0];
+    model.tools[1] = k_compound_tools[1];
+    model.tools[2] = k_compound_tools[2];
+    model.tool_count = 3u;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create Notices summary UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"Licenses and notices\"") != NULL &&
+              strstr(dump, "Build tools on this device (3)") != NULL &&
+              strstr(dump, "SEE ALL 3 TOOLS") != NULL &&
+              strstr(dump, "mingw-w64-ucrt-x86_64-gcc") == NULL,
+          "Notices opens on summary with tool count and collapses full list behind See all");
+    nk_ui_destroy(ui);
+
+    /* Expanded full tool list wraps complete compound AND/WITH licenses with zero ellipsis. */
+    model.notices_all_open = true;
+    model.logical_width = 960.0f;
+    model.logical_height = 540.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create expanded Notices UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 960, 540);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "HIDE TOOL LIST") != NULL &&
+              dump_text_says(dump, "GPL-3.0-or-later WITH GCC-exception-3.1 AND LGPL-3.0-or-later") &&
+              strstr(dump, "\xE2\x80\xA6") == NULL,
+          "expanded Notices wraps full compound SPDX expressions with zero truncation");
+    nk_ui_destroy(ui);
+}
+
+static void test_build_cache_shows_three_size_slots_and_cover_verb_tracks_setting(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE;
+    model.share_system_libraries = true;
+    model.build_speed = "Balanced";
+    model.build_speed_sentence = "Uses half your processors.";
+    model.cover_art_cache_size = "1.4 MB";
+    model.download_cover_art = false;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create Build tools and cache UI (cover art off)");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "ON THIS DEVICE") != NULL &&
+              strstr(dump, "Compiled library cache") != NULL &&
+              strstr(dump, "Build tools") != NULL &&
+              strstr(dump, "Cover art cache") != NULL &&
+              strstr(dump, "1.4 MB") != NULL &&
+              strstr(dump, "\"CLEAR\"") != NULL &&
+              strstr(dump, "\"REMOVE\"") != NULL &&
+              strstr(dump, "CLEAR AND REFRESH") == NULL &&
+              strstr(dump, "CLEAR SHARED LIBRARY CACHE") == NULL,
+          "Build tools and cache shows 3 aligned storage rows with Clear when cover art is off");
+    nk_ui_destroy(ui);
+
+    model.download_cover_art = true;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create Build tools and cache UI (cover art on)");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"CLEAR AND REFRESH\"") != NULL &&
+              strstr(dump, "LICENSES AND NOTICES") != NULL,
+          "Build tools and cache uses Clear and refresh when Download cover art is on");
+    nk_ui_destroy(ui);
+}
+
 /* While the compile stage counts its parts, the build card's bar is filled to the
    compiled share instead of sweeping. */
 static void test_build_bar_shows_compiled_parts(void) {
@@ -6317,10 +6434,11 @@ static void test_settings_pages(void) {
               strstr(dump, "GET FONTS FROM MY PSP") == NULL,
           "without the font note text the game's page has no font note");
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
-              strstr(dump, "synthetic-compiler 14.2") != NULL &&
-              strstr(dump, "GNU GPL version 3.") != NULL &&
-              strstr(dump, "also allows later versions;") != NULL,
-          "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
+              strstr(dump, "Build tools on this device (2)") != NULL &&
+              strstr(dump, "SEE ALL 2 TOOLS") != NULL &&
+              dump_text_says(dump, "GNU GPL version 3.") &&
+              dump_text_says(dump, "also allows later versions;"),
+          "the notices summarize the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
     /* The About page's licence card (maintainer decision 2026-11-19): the program is GNU GPL
        version 3, since two included parts are version 3 only; Nakagawa's own code also
@@ -6352,11 +6470,14 @@ static void test_settings_pages(void) {
           "every Settings category is on screen at 960 x 540");
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"REUSE COMPILED LIBRARIES: ON\"") != NULL &&
-              strstr(dump, "\"REMOVE BUILD TOOLS\"") != NULL &&
-              strstr(dump, "Cover art cache: 1.4 MB") != NULL &&
-              strstr(dump, "\"REFRESH COVER ART\"") != NULL &&
+              strstr(dump, "Compiled library cache") != NULL &&
+              strstr(dump, "Build tools") != NULL &&
+              strstr(dump, "Cover art cache") != NULL &&
+              strstr(dump, "1.4 MB") != NULL &&
+              strstr(dump, "\"CLEAR\"") != NULL &&
+              strstr(dump, "\"REMOVE\"") != NULL &&
               strstr(dump, "Shared library cache cleared.") != NULL,
-          "build tools and cache shows the switch, tool removal, cover cache size, refresh, and clear notice");
+          "build tools and cache shows Build and On this device rows, sizes, actions, and clear notice");
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"BUILD SPEED: BACKGROUND\"") != NULL,
           "build tools and cache shows the build speed at 960 x 540");
@@ -15027,6 +15148,8 @@ int main(int argc, char **argv) {
     test_settings_online_omits_developer_and_yellow_banner();
     test_settings_online_rows_do_not_truncate();
     test_settings_consent_headlines_ask_decision();
+    test_notices_opens_on_summary_and_wraps_compound_licenses();
+    test_build_cache_shows_three_size_slots_and_cover_verb_tracks_setting();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

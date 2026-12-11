@@ -130,6 +130,7 @@ struct PlayerUiNk {
     int enhanced_tab;       /* session UI state; never serialized with player settings */
     PlayerUiSettingsCategory settings_category;
     bool settings_narrow_open;
+    bool settings_notices_all_open;
     /* The art rest: the card focus rests on and since when, and the game whose
        picture is behind the library (SIZE_MAX: none) and when it stopped being
        shown, so it is kept while it fades out. */
@@ -1870,6 +1871,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.logical_height = scale.logical_h;
     model.category = player->settings_category;
     model.narrow_category_open = player->settings_narrow_open;
+    model.notices_all_open = player->settings_notices_all_open;
     model.data_root_line = player->data_root_line;
     model.credential_store_name = model.host == NK_HOST_WINDOWS
         ? NK_UI_STR(SETTINGS_CREDENTIAL_STORE_WINDOWS)
@@ -1880,16 +1882,19 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         int chosen_tab = -1;
         PlayerUiSettingsCategory chosen_cat = PLAYER_UI_SETTINGS_CAT_COUNT;
         bool narrow_open = player->settings_narrow_open;
+        bool notices_open = player->settings_notices_all_open;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
         model.category_chosen = &chosen_cat;
         model.narrow_category_open_out = &narrow_open;
+        model.notices_all_open_out = &notices_open;
         action = player_ui_screen_settings(player->ui, &model);
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
             player->enhanced_tab = chosen_tab;
         if (chosen_cat >= 0 && chosen_cat < PLAYER_UI_SETTINGS_CAT_COUNT)
             player->settings_category = chosen_cat;
         player->settings_narrow_open = narrow_open;
+        player->settings_notices_all_open = notices_open;
         return action;
     }
 }

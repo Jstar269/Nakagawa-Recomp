@@ -3481,65 +3481,208 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_ACE:
         settings_ace(ui, model, inner, height, result);
         break;
-    case PLAYER_UI_SETTINGS_PAGE_NOTICES:
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES), NK_UI_TYPE_TITLE,
+    case PLAYER_UI_SETTINGS_PAGE_NOTICES: {
+        size_t tool_count = model->tool_count < PLAYER_UI_SETTINGS_TOOLS
+            ? model->tool_count : PLAYER_UI_SETTINGS_TOOLS;
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SHARED_NAV_ABOUT), theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LICENSES_TITLE), NK_UI_TYPE_TITLE,
                         theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_LEAD,
+                        NK_UI_STR(SETTINGS_NOTICES_LICENCE_SUMMARY),
+                        NK_UI_TYPE_BODY_S, theme->paper);
         if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
-            for (size_t i = 0u; i < model->tool_count && i < PLAYER_UI_SETTINGS_TOOLS; ++i) {
-                nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xA0u + (NkUiId)i),
-                           nk_ui_text_clamp(ui, safe_text(model->tools[i], ""), &data,
-                                            inner - 32.0f, 1), &data);
-            }
-            if (model->tool_count == 0u) {
+            if (tool_count == 0u) {
                 nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu,
                                 NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
                                 NK_UI_TYPE_BODY_S, theme->muted);
+            } else {
+                char heading[96];
+                struct { char lic[32]; size_t count; } tallies[PLAYER_UI_SETTINGS_TOOLS];
+                size_t tally_count = 0u;
+                size_t other_count = 0u;
+                if (tool_count == 1u) {
+                    (void)snprintf(heading, sizeof(heading), "%s",
+                                   NK_UI_STR(SETTINGS_NOTICES_TOOLS_SINGLE));
+                } else {
+                    (void)snprintf(heading, sizeof(heading),
+                                   NK_UI_STR(SETTINGS_NOTICES_TOOLS_COUNT_FORMAT), tool_count);
+                }
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Eu, nk_ui_frame_text(ui, heading),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                for (size_t i = 0u; i < tool_count; ++i) {
+                    const char *entry = safe_text(model->tools[i], "");
+                    const char *sep = strstr(entry, " \xC2\xB7 ");
+                    const char *lic = sep != NULL ? sep + 4 : entry;
+                    bool compound = strstr(lic, " AND ") != NULL || strstr(lic, " OR ") != NULL ||
+                                    strstr(lic, " WITH ") != NULL || strlen(lic) >= 28u ||
+                                    lic[0] == '\0';
+                    if (compound) {
+                        ++other_count;
+                    } else {
+                        size_t found = tally_count;
+                        for (size_t t = 0u; t < tally_count; ++t) {
+                            if (strcmp(tallies[t].lic, lic) == 0) {
+                                found = t;
+                                break;
+                            }
+                        }
+                        if (found < tally_count) {
+                            ++tallies[found].count;
+                        } else if (tally_count < PLAYER_UI_SETTINGS_TOOLS) {
+                            (void)snprintf(tallies[tally_count].lic,
+                                           sizeof(tallies[tally_count].lic), "%s", lic);
+                            tallies[tally_count].count = 1u;
+                            ++tally_count;
+                        } else {
+                            ++other_count;
+                        }
+                    }
+                }
+                /* Sort tallies descending by count, emit up to 3 simple chips and fold any
+                   remaining / compound expressions into Compound / other. */
+                for (size_t i = 0u; i < tally_count; ++i) {
+                    for (size_t j = i + 1u; j < tally_count; ++j) {
+                        if (tallies[j].count > tallies[i].count) {
+                            char tmp_lic[32];
+                            size_t tmp_n = tallies[i].count;
+                            memcpy(tmp_lic, tallies[i].lic, sizeof(tmp_lic));
+                            memcpy(tallies[i].lic, tallies[j].lic, sizeof(tmp_lic));
+                            tallies[i].count = tallies[j].count;
+                            memcpy(tallies[j].lic, tmp_lic, sizeof(tmp_lic));
+                            tallies[j].count = tmp_n;
+                        }
+                    }
+                }
+                {
+                    size_t shown_chips = tally_count < 3u ? tally_count : 3u;
+                    NkUiFlowRow chips_flow;
+                    NkUiLayout chip_row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                                      NK_UI_SPACE_2);
+                    for (size_t i = shown_chips; i < tally_count; ++i) {
+                        other_count += tallies[i].count;
+                    }
+                    if (nk_ui_flow_begin(ui, &chips_flow, SET_ID_TEXT + 0x9Du, &chip_row,
+                                         inner - 32.0f)) {
+                        for (size_t i = 0u; i < shown_chips; ++i) {
+                            char chip[64];
+                            (void)snprintf(chip, sizeof(chip),
+                                           NK_UI_STR(SETTINGS_NOTICES_CHIP_FORMAT),
+                                           tallies[i].lic, tallies[i].count);
+                            nk_ui_flow_item(ui, &chips_flow, 160.0f);
+                            nk_ui_tag(ui, (NkUiId)(SET_ID_TEXT + 0x90u + (NkUiId)i),
+                                      nk_ui_frame_text(ui, chip));
+                        }
+                        if (other_count > 0u) {
+                            char other[64];
+                            (void)snprintf(other, sizeof(other),
+                                           NK_UI_STR(SETTINGS_NOTICES_OTHER_COUNT_FORMAT),
+                                           other_count);
+                            nk_ui_flow_item(ui, &chips_flow, 180.0f);
+                            nk_ui_tag(ui, SET_ID_TEXT + 0x95u, nk_ui_frame_text(ui, other));
+                        }
+                        nk_ui_flow_end(ui, &chips_flow);
+                    }
+                }
+                if (model->notices_all_open) {
+                    NkUiLayout list = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                                  NK_UI_SPACE_2);
+                    NkUiTextStyle lic_style = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+                    list.height.max = 200.0f;
+                    list.scroll = true;
+                    list.padding_top = NK_UI_SPACE_2;
+                    if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x9Cu, &list, NULL)) {
+                        for (size_t i = 0u; i < tool_count; ++i) {
+                            const char *entry = safe_text(model->tools[i], "");
+                            const char *sep = strstr(entry, " \xC2\xB7 ");
+                            if (sep != NULL) {
+                                char name_ver[160];
+                                size_t nlen = (size_t)(sep - entry);
+                                if (nlen >= sizeof(name_ver)) nlen = sizeof(name_ver) - 1u;
+                                memcpy(name_ver, entry, nlen);
+                                name_ver[nlen] = '\0';
+                                nk_ui_text_role(ui, (NkUiId)(SET_ID_TEXT + 0x100u + (NkUiId)(i * 2u)),
+                                                nk_ui_frame_text(ui, name_ver),
+                                                NK_UI_TYPE_BODY_S, theme->paper);
+                                nk_ui_text_role(ui, (NkUiId)(SET_ID_TEXT + 0x101u + (NkUiId)(i * 2u)),
+                                                nk_ui_text_break(ui, sep + 4, &lic_style,
+                                                                 inner - 48.0f),
+                                                NK_UI_TYPE_CAPTION, theme->muted);
+                            } else {
+                                nk_ui_text_role(ui, (NkUiId)(SET_ID_TEXT + 0x100u + (NkUiId)(i * 2u)),
+                                                nk_ui_text_break(ui, entry, &lic_style,
+                                                                 inner - 48.0f),
+                                                NK_UI_TYPE_BODY_S, theme->paper);
+                            }
+                        }
+                        nk_ui_end_container(ui);
+                    }
+                }
             }
             nk_ui_end_container(ui);
         }
-        nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        NK_UI_STR(SETTINGS_NOTICES_LICENCE_SUMMARY),
-                        NK_UI_TYPE_CAPTION, theme->muted);
-        nk_ui_text_role(ui, SET_ID_TEXT + 0xF0u,
-                        NK_UI_STR(SHARED_TRADEMARK_NOTICE),
-                        NK_UI_TYPE_CAPTION, theme->muted);
         {
+            NkUiFlowRow act_flow;
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+            if (nk_ui_flow_begin(ui, &act_flow, FLOW_ID_ACTIONS, &row, inner)) {
+                if (tool_count > 0u) {
+                    char toggle_label[64];
+                    if (model->notices_all_open) {
+                        (void)snprintf(toggle_label, sizeof(toggle_label), "%s",
+                                       NK_UI_STR(SETTINGS_NOTICES_HIDE_ALL));
+                    } else if (tool_count == 1u) {
+                        (void)snprintf(toggle_label, sizeof(toggle_label), "%s",
+                                       NK_UI_STR(SETTINGS_NOTICES_SEE_ALL_SINGLE));
+                    } else {
+                        (void)snprintf(toggle_label, sizeof(toggle_label),
+                                       NK_UI_STR(SETTINGS_NOTICES_SEE_ALL_FORMAT), tool_count);
+                    }
+                    nk_ui_flow_item(ui, &act_flow, nk_ui_button_width(ui, toggle_label, 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_NOTICES_TOGGLE,
+                                     nk_ui_frame_text(ui, toggle_label), 0u)) {
+                        if (model->notices_all_open_out != NULL) {
+                            *model->notices_all_open_out = !model->notices_all_open;
+                        }
+                    }
+                    nk_ui_flow_item(ui, &act_flow,
+                                    nk_ui_button_width(ui, NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS), 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS,
+                                     NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS), 0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS);
+                    }
+                }
+                nk_ui_flow_item(ui, &act_flow,
+                                nk_ui_button_width(ui, NK_UI_STR(SETTINGS_BACK),
+                                                   NK_UI_BUTTON_PRIMARY));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                 NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
-                if (model->tool_count > 0u &&
-                    nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS, NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS);
-                }
-                nk_ui_end_container(ui);
+                nk_ui_flow_end(ui, &act_flow);
             }
         }
+        nk_ui_text_role(ui, SET_ID_TEXT + 0xF0u,
+                        NK_UI_STR(SHARED_TRADEMARK_NOTICE),
+                        NK_UI_TYPE_CAPTION, theme->muted);
         break;
-    case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE:
-        /* #1306: the shared library switch, its clear button and tool removal. */
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
+    }
+    case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE: {
+        /* #1306: Build group + On this device aligned 3-row storage box. */
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_CAT_STORAGE), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_CACHE), NK_UI_TYPE_TITLE,
                         theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD,
                         NK_UI_STR(SETTINGS_BUILD_CACHE_LEAD),
                         NK_UI_TYPE_BODY_S, theme->muted);
+        nk_ui_eyebrow(ui, SET_ID_TEXT + 0xC9u, NK_UI_STR(SETTINGS_BUILD_CACHE_GROUP_BUILD));
         if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
             const WizardRow rows[] = {
                 {NK_UI_STR(SETTINGS_SHARE_LIBRARIES), settings_on_off(model->share_system_libraries),
                  NK_UI_STR(SETTINGS_BUILD_CACHE_SHARE_LIBRARIES_EXPLANATION)},
                 {NK_UI_STR(SETTINGS_BUILD_SPEED), safe_text(model->build_speed, NK_UI_STR(SETTINGS_BALANCED)),
                  safe_text(model->build_speed_sentence, "")}
             };
-            /* The two buttons line up on one column at every text size. */
             WizardColumn column = scr_wizard_column(ui, rows, sizeof(rows) / sizeof(rows[0]),
                                                     inner - 32.0f, false);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, SET_ID_TEXT + 0xC0u,
@@ -3547,61 +3690,97 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                               model->share_system_libraries, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES);
             }
-            /* How much of the PC a game build takes: Background keeps a game smooth. */
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_BUILD_SPEED, SET_ID_TEXT + 0xC4u,
                                  rows[1].name, rows[1].value, rows[1].sentence, false,
                                  inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED);
             }
-            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xC8u, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-                                 NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE), NK_UI_BUTTON_SMALL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS),
-                                 NK_UI_BUTTON_SMALL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
+            nk_ui_end_container(ui);
+        }
+        nk_ui_eyebrow(ui, SET_ID_TEXT + 0xCAu, NK_UI_STR(SETTINGS_BUILD_CACHE_GROUP_STORAGE));
+        {
+            NkUiLayout sbox = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                          NK_UI_SPACE_2);
+            NkUiStyle sstyle;
+            memset(&sstyle, 0, sizeof(sstyle));
+            sstyle.fill_rgba = theme->surface;
+            sstyle.border_rgba = theme->line_strong;
+            sstyle.border_width = NK_UI_BORDER_HAIRLINE;
+            sstyle.corner_radius = NK_UI_RADIUS_CONTROL;
+            sbox.padding_top = sbox.padding_bottom = NK_UI_SPACE_3;
+            sbox.padding_left = sbox.padding_right = NK_UI_SPACE_4;
+            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xCBu, &sbox, &sstyle)) {
+                const struct {
+                    const char *name;
+                    const char *size;
+                    NkUiId btn_id;
+                    const char *verb;
+                    PlayerUiSettingsOp op;
+                } storage_rows[3] = {
+                    {NK_UI_STR(SETTINGS_STORAGE_COMPILED_CACHE),
+                     safe_text(model->shared_library_cache_size, NK_UI_STR(SETTINGS_SIZE_UNKNOWN)),
+                     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES, NK_UI_STR(SETTINGS_ACTION_CLEAR),
+                     PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES},
+                    {NK_UI_STR(SETTINGS_STORAGE_BUILD_TOOLS),
+                     safe_text(model->build_tools_size, NK_UI_STR(SETTINGS_SIZE_UNKNOWN)),
+                     PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, NK_UI_STR(SETTINGS_ACTION_REMOVE),
+                     PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS},
+                    {NK_UI_STR(SETTINGS_STORAGE_COVER_ART),
+                     safe_text(model->cover_art_cache_size, NK_UI_STR(SETTINGS_SIZE_UNKNOWN)),
+                     PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+                     model->download_cover_art ? NK_UI_STR(SETTINGS_ACTION_CLEAR_AND_REFRESH)
+                                               : NK_UI_STR(SETTINGS_ACTION_CLEAR),
+                     PLAYER_UI_SETTINGS_REFRESH_COVER_ART}
+                };
+                for (size_t i = 0u; i < 3u; ++i) {
+                    NkUiLayout srow = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                                  NK_UI_SPACE_3);
+                    NkUiId base = (NkUiId)(SET_ID_TEXT + 0xD0u + (NkUiId)(i * 4u));
+                    srow.align_y = NK_UI_ALIGN_CENTER;
+                    if (nk_ui_begin_container(ui, base, &srow, NULL)) {
+                        nk_ui_text_role(ui, base + 1u, storage_rows[i].name, NK_UI_TYPE_BODY_S,
+                                        theme->paper);
+                        nk_ui_spacer(ui, base + 2u, sizing_grow(), sizing_fixed(1.0f));
+                        nk_ui_text_role(ui, base + 3u, storage_rows[i].size, NK_UI_TYPE_DATA,
+                                        theme->muted);
+                        if (nk_ui_button(ui, storage_rows[i].btn_id, storage_rows[i].verb,
+                                         NK_UI_BUTTON_SMALL)) {
+                            *result = settings_op(storage_rows[i].op);
+                        }
+                        nk_ui_end_container(ui);
+                    }
                 }
                 nk_ui_end_container(ui);
             }
-            {
-                char cache_line[96];
-                NkUiLayout cache_row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                                   NK_UI_SPACE_3);
-                cache_row.align_y = NK_UI_ALIGN_CENTER;
-                (void)snprintf(cache_line, sizeof(cache_line), NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
-                               safe_text(model->cover_art_cache_size, NK_UI_STR(SETTINGS_EMPTY_CACHE_SIZE)));
-                if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xCDu, &cache_row, NULL)) {
-                    NkUiTextStyle label_style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
-                    nk_ui_text(ui, SET_ID_TEXT + 0xCEu, nk_ui_frame_text(ui, cache_line),
-                               &label_style);
-                    nk_ui_spacer(ui, SET_ID_TEXT + 0xCFu, sizing_grow(), sizing_fixed(1.0f));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
-                                     NK_UI_STR(SETTINGS_REFRESH_COVER_ART), NK_UI_BUTTON_SMALL)) {
-                        *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
-                    }
-                    nk_ui_end_container(ui);
-                }
-            }
-            if (model->notice != NULL && model->notice[0] != '\0') {
-                NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
-                nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
-                           nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 2), &text);
-            }
-            nk_ui_end_container(ui);
+        }
+        if (model->notice != NULL && model->notice[0] != '\0') {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+            nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
+                       nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 2), &text);
         }
         {
+            NkUiFlowRow act_flow;
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+            if (nk_ui_flow_begin(ui, &act_flow, FLOW_ID_ACTIONS, &row, inner)) {
+                nk_ui_flow_item(ui, &act_flow,
+                                nk_ui_button_width(ui, NK_UI_STR(ABOUT_NOTICES), 0u));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_NOTICES, NK_UI_STR(ABOUT_NOTICES), 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_NOTICES);
+                }
+                nk_ui_flow_item(ui, &act_flow,
+                                nk_ui_button_width(ui, NK_UI_STR(SETTINGS_BACK),
+                                                   NK_UI_BUTTON_PRIMARY));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                 NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
-                nk_ui_end_container(ui);
+                nk_ui_flow_end(ui, &act_flow);
             }
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_UPDATES:
         settings_updates(ui, model, inner, result);
         break;

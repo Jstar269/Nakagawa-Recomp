@@ -867,7 +867,7 @@ typedef enum {
     PLAYER_UI_REPORT_NO_PYTHON
 } PlayerUiReportStep;
 
-#define PLAYER_UI_SETTINGS_TOOLS 16u
+#define PLAYER_UI_SETTINGS_TOOLS 64u
 #define PLAYER_UI_RESET_FOLDERS 5u   /* PLAYER_FACTORY_RESET_FOLDERS */
 
 /* Where Check for updates is, in the order of player_state's PlayerUpdatePhase. */
@@ -997,6 +997,10 @@ typedef struct {
        under Settings > Build tools and cache. */
     bool download_cover_art;
     const char *cover_art_cache_size;
+    const char *shared_library_cache_size;
+    const char *build_tools_size;
+    bool notices_all_open;
+    bool *notices_all_open_out;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
@@ -1578,6 +1582,7 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
     PLAYER_UI_ID_SETTINGS_CAT_BASE = 0x45C0u,         /* + category (0..7) in Settings rail */
     PLAYER_UI_ID_SETTINGS_CAT_BACK = 0x45C8u,         /* narrow drill-in Back to category list */
+    PLAYER_UI_ID_SETTINGS_NOTICES_TOGGLE = 0x45C9u,   /* Licenses and notices: See all / Hide */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
