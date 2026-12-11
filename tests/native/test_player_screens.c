@@ -574,6 +574,9 @@ static const char *const k_settings_tools[] = {
 
 static PlayerUiSettingsCategory g_flow_settings_category = PLAYER_UI_SETTINGS_CAT_DISPLAY;
 static bool g_flow_settings_narrow_open = false;
+static bool g_flow_fonts_guide_open = false;
+static bool g_flow_fonts_details_open = false;
+static bool g_flow_report_details_open = false;
 
 static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     PlayerUiSettingsModel settings;
@@ -588,6 +591,10 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     memset(&settings, 0, sizeof(settings));
     settings.category = g_flow_settings_category;
     settings.narrow_category_open = g_flow_settings_narrow_open;
+    settings.fonts_guide_open = g_flow_fonts_guide_open;
+    settings.fonts_details_open = g_flow_fonts_details_open;
+    settings.report_details_open = g_flow_report_details_open;
+    if (which == FLOW_SETTINGS_FONTS) settings.font_own_count = 3u;
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
@@ -3020,6 +3027,131 @@ static void test_build_cache_shows_three_size_slots_and_cover_verb_tracks_settin
               strstr(dump, "LICENSES AND NOTICES") != NULL,
           "Build tools and cache uses Clear and refresh when Download cover art is on");
     nk_ui_destroy(ui);
+}
+
+static void test_psp_fonts_expanded_list_never_truncates_japanese_or_korean(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char *const k_font_lines[18] = {
+        "Japanese: using stand-in font (about 2,200 rare characters missing)",
+        "Latin 1 (ltn0.pgf): your PSP's font",
+        "Latin 2 (ltn1.pgf): your PSP's font",
+        "Latin 3 (ltn2.pgf): your PSP's font",
+        "Latin 4 (ltn3.pgf): using stand-in font",
+        "Latin 5 (ltn4.pgf): using stand-in font",
+        "Latin 6 (ltn5.pgf): using stand-in font",
+        "Latin 7 (ltn6.pgf): using stand-in font",
+        "Latin 8 (ltn7.pgf): using stand-in font",
+        "Latin 9 (ltn8.pgf): using stand-in font",
+        "Latin 10 (ltn9.pgf): using stand-in font",
+        "Latin 11 (ltn10.pgf): using stand-in font",
+        "Latin 12 (ltn11.pgf): using stand-in font",
+        "Latin 13 (ltn12.pgf): using stand-in font",
+        "Latin 14 (ltn13.pgf): using stand-in font",
+        "Latin 15 (ltn14.pgf): using stand-in font",
+        "Latin 16 (ltn15.pgf): using stand-in font",
+        "Korean: using stand-in font (512 rare characters missing)"
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_FONTS;
+    model.host = NK_HOST_WINDOWS;
+    for (size_t i = 0u; i < 18u; ++i) model.font_lines[i] = k_font_lines[i];
+    model.font_line_count = 18u;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    /* Collapsed by default: shows Other ways + Font files toggle, hides 18-row list and
+       hides Remove imported fonts when 0 imported. */
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create PSP fonts collapsed UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "OTHER WAYS") != NULL &&
+              strstr(dump, "COPY GUIDE") != NULL &&
+              strstr(dump, "FONT FILES (") != NULL &&
+              strstr(dump, "jpn0.pgf") == NULL &&
+              !nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, NULL),
+          "PSP fonts collapses 18-row list, offers Copy guide, and hides Remove when 0 imported");
+    nk_ui_destroy(ui);
+
+    /* Expanded 1-column Font files list at 1280x800 (100%) and 960x540 (150%): zero ellipsis. */
+    model.font_own_count = 3u;
+    model.fonts_details_open = true;
+    {
+        static const struct { int w; int h; int pct; } sizes[] = {{1280, 800, 100}, {960, 540, 150}};
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            NkUiViewport vp = {sizes[s].w, sizes[s].h, 1.0f, 100, sizes[s].pct, 0.0f, 0.0f};
+            model.logical_width = (float)sizes[s].w;
+            model.logical_height = (float)sizes[s].h;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create expanded PSP fonts UI");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &vp);
+            bool seen_jp = false, seen_kr = false, seen_l16 = false;
+            bool seen_orig = false, seen_sub = false, any_ell = false;
+            double clk = 0.0;
+            for (int step = 0; step < 30; ++step) {
+                if (step > 0) {
+                    NkUiEvent wheel;
+                    memset(&wheel, 0, sizeof(wheel));
+                    wheel.type = NK_UI_EV_WHEEL;
+                    wheel.x = (float)sizes[s].w * 0.5f;
+                    wheel.y = (float)sizes[s].h * 0.5f;
+                    wheel.dir = NK_UI_DIR_DOWN;
+                    wheel.down = true;
+                    nk_ui_push_event(ui, &wheel);
+                }
+                for (int f = 0; f < 2; ++f) {
+                    clk += 0.05;
+                    nk_ui_begin(ui, clk);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                }
+                (void)dump_frame(ui, dump, sizeof(dump));
+                if (strstr(dump, "Japanese \xC2\xB7 jpn0.pgf") != NULL) seen_jp = true;
+                if (strstr(dump, "Korean \xC2\xB7 kr0.pgf") != NULL) seen_kr = true;
+                if (strstr(dump, "Latin 16 \xC2\xB7 ltn15.pgf") != NULL) seen_l16 = true;
+                if (strstr(dump, "Original") != NULL) seen_orig = true;
+                if (strstr(dump, "Substitute") != NULL) seen_sub = true;
+                if (strstr(dump, "\xE2\x80\xA6") != NULL) any_ell = true;
+            }
+            CHECK(seen_jp && seen_kr && seen_l16 && seen_orig && seen_sub && !any_ell,
+                  "expanded PSP fonts renders all 18 rows with zero truncation at 1280x800 and 960x540 150%");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
+static void test_diagnostic_report_hides_file_list_until_expanded(void) {
+    static char dump[CASE_DUMP_CAP];
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)),
+          "dump Diagnostic report");
+    CHECK(strstr(dump, "\"Diagnostic report\"") != NULL &&
+              strstr(dump, "\"Problem report\"") == NULL,
+          "report page is renamed to Diagnostic report");
+    CHECK(dump_text_says(dump, "Recognized user names and paths are redacted") &&
+              strstr(dump, "\"CREATE REPORT\"") != NULL &&
+              strstr(dump, "WHAT'S INSIDE (") != NULL &&
+              strstr(dump, "about.txt") == NULL,
+          "Diagnostic report uses accurate redaction wording, Create report, and hides file list until expanded");
+    g_flow_report_details_open = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+              strstr(dump, "about.txt  (1 KB)") != NULL &&
+              strstr(dump, "nk_doctor.txt  (2 KB)") != NULL &&
+              strstr(dump, "HIDE FILE LIST") != NULL,
+          "expanding What's inside reveals the file list");
+    g_flow_report_details_open = false;
 }
 
 /* While the compile stage counts its parts, the build card's bar is filled to the
@@ -5816,15 +5948,17 @@ static void test_settings_pages(void) {
               strstr(dump, "Animations in Windows: on.\"") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "Accessibility shows each choice and, uncut, what Automatic follows now");
+    g_flow_report_details_open = true;
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "about.txt  (1 KB)") != NULL &&
               strstr(dump, "nk_doctor.txt  (2 KB)") != NULL &&
               strstr(dump, "Nothing is uploaded") != NULL &&
-              strstr(dump, "\"CREATE THE REPORT\"") != NULL,
-          "Problem report lists every file with its size and says nothing is uploaded");
+              strstr(dump, "\"CREATE REPORT\"") != NULL,
+          "Diagnostic report lists every file when expanded and says nothing is uploaded");
+    g_flow_report_details_open = false;
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT_NO_PYTHON, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "python tools/nk_cli.py report --title TEST00001") != NULL &&
-              strstr(dump, "\"CREATE THE REPORT\"") == NULL,
+              strstr(dump, "\"CREATE REPORT\"") == NULL,
           "without Python the Problem report page gives the command and offers no Create");
     /* Settings > Enhanced (#2055): the graphics preset and the play mode above six category
        tabs, the active tab's parts one row each with all of a part's values, and one panel
@@ -6547,22 +6681,20 @@ static void test_psp_fonts_page(void) {
                                                    FLOW_SETTINGS_FONTS).primary ==
               PLAYER_UI_SETTINGS_REMOVE_FONTS,
           "Remove imported fonts removes them");
+    g_flow_fonts_guide_open = true;
+    g_flow_fonts_details_open = true;
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
               strstr(dump, "Optional.") != NULL && strstr(dump, "flash0:/font") != NULL &&
-              /* The dump holds one run per wrapped line, so each phrase is short
-                 enough to stay on one line. */
               dump_text_says(dump, "Copying the fonts from your PSP") &&
-              /* #2005: what a player without the PSP's fonts sees, before they decide.
-                 The Latin stand-ins have the PSP's Cyrillic letters; only rare Japanese
-                 and Korean characters are missing. */
-              strstr(dump, "Cyrillic") == NULL && strstr(dump, "rarely used characters") != NULL &&
-              strstr(dump, "Japanese and Korean fonts") != NULL &&
-              strstr(dump, "narrower") != NULL &&
-              strstr(dump, "Japanese: synthetic fallback") != NULL &&
-              strstr(dump, "Korean: synthetic fallback") != NULL &&
-              strstr(dump, "Latin 16: synthetic fallback") != NULL &&
+              strstr(dump, "Cyrillic") == NULL &&
+              dump_text_says(dump, "rare Japanese and Korean characters") &&
+              strstr(dump, "Japanese \xC2\xB7 jpn0.pgf") != NULL &&
+              strstr(dump, "Korean \xC2\xB7 kr0.pgf") != NULL &&
+              strstr(dump, "Latin 1 \xC2\xB7 ltn0.pgf") != NULL &&
               strstr(dump, "Imported 3 fonts") != NULL,
           "the page says the fonts are optional, how to copy them, and every slot's status");
+    g_flow_fonts_guide_open = false;
+    g_flow_fonts_details_open = false;
 }
 
 static bool controller_op_is(PlayerUiAction action, PlayerUiControllerOp op, size_t control) {
@@ -14112,7 +14244,8 @@ static void test_host_words_on_android(void) {
           "a PC's ready package says this device too: no line is bound to a PC");
 
     /* #4031: Settings, PSP fonts. A device copies the .pgf files to itself and chooses them;
-       Get fonts from my PSP, which looks for a PSP among a PC's drives, is a PC's. */
+       Get fonts from my PSP, which looks for a PSP on connected USB devices, is a PC's. */
+    g_flow_fonts_guide_open = true;
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS_DEVICE, dump, sizeof(dump)) &&
               strstr(dump, "Download") != NULL && strstr(dump, "indexed") != NULL &&
               strstr(dump, "storage") != NULL && strstr(dump, "flash0:/font") != NULL &&
@@ -14128,6 +14261,7 @@ static void test_host_words_on_android(void) {
               strstr(dump, "\"CHOOSE FONT FILES\"") != NULL &&
               strstr(dump, "Download") == NULL && strstr(dump, "indexed") == NULL,
           "a PC's PSP fonts keeps its USB route and its folder on this PC");
+    g_flow_fonts_guide_open = false;
     nk_ui_destroy(ui);
 
     /* The page's primary button is its main way in: Choose font files on a device, which
@@ -15150,6 +15284,8 @@ int main(int argc, char **argv) {
     test_settings_consent_headlines_ask_decision();
     test_notices_opens_on_summary_and_wraps_compound_licenses();
     test_build_cache_shows_three_size_slots_and_cover_verb_tracks_setting();
+    test_psp_fonts_expanded_list_never_truncates_japanese_or_korean();
+    test_diagnostic_report_hides_file_list_until_expanded();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

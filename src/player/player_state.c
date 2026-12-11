@@ -15302,7 +15302,7 @@ const char *player_psp_fonts_not_found_text(NkHostKind host) {
                "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
                "PSP\", describes, then pick them with Choose font files.";
     }
-    return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
+    return "No PSP fonts found on connected USB devices. Connect your PSP by USB as "
            "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
 }
 
@@ -15327,7 +15327,7 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
     psp_font_source_words(folder, source, sizeof(source));
     snprintf(outcome, sizeof(outcome), "%s", app->wizard.font_message);
     snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "From %s%s: %.400s",
-             source, found > 1 ? ", the first of several drives with PSP fonts" : "", outcome);
+             source, found > 1 ? ", the first of several devices with PSP fonts" : "", outcome);
     return imported;
 }
 

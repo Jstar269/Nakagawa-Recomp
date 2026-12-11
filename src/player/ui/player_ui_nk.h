@@ -584,7 +584,14 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    unsigned font_own_count;
     bool fonts_all_own;
+    bool fonts_details_open;
+    bool *fonts_details_open_out;
+    bool fonts_guide_open;
+    bool *fonts_guide_open_out;
+    bool report_details_open;
+    bool *report_details_open_out;
     /* Ready */
     bool runtime_ready;
     const char *summary_line;
@@ -1080,7 +1087,14 @@ typedef struct {
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    unsigned font_own_count;
     bool fonts_all_own;
+    bool fonts_details_open;
+    bool *fonts_details_open_out;
+    bool fonts_guide_open;
+    bool *fonts_guide_open_out;
+    bool report_details_open;
+    bool *report_details_open_out;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
     double display_refresh_hz;
     float logical_width;
@@ -1583,6 +1597,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_CAT_BASE = 0x45C0u,         /* + category (0..7) in Settings rail */
     PLAYER_UI_ID_SETTINGS_CAT_BACK = 0x45C8u,         /* narrow drill-in Back to category list */
     PLAYER_UI_ID_SETTINGS_NOTICES_TOGGLE = 0x45C9u,   /* Licenses and notices: See all / Hide */
+    PLAYER_UI_ID_SETTINGS_FONTS_GUIDE = 0x45CAu,      /* PSP fonts: Copy guide */
+    PLAYER_UI_ID_SETTINGS_FONTS_FILES = 0x45CBu,      /* PSP fonts: Font files (N of 18) */
+    PLAYER_UI_ID_REPORT_DETAILS = 0x45CCu,            /* Diagnostic report: What's inside (N) */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,

@@ -131,6 +131,9 @@ struct PlayerUiNk {
     PlayerUiSettingsCategory settings_category;
     bool settings_narrow_open;
     bool settings_notices_all_open;
+    bool settings_fonts_details_open;
+    bool settings_fonts_guide_open;
+    bool settings_report_details_open;
     /* The art rest: the card focus rests on and since when, and the game whose
        picture is behind the library (SIZE_MAX: none) and when it stopped being
        shown, so it is kept while it fades out. */
@@ -1049,6 +1052,8 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_summary = app->wizard.font_summary;
+            model.font_own_count = app->wizard.font_own_count > 0
+                ? (unsigned)app->wizard.font_own_count : 0u;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
         case WIZARD_STEP_READY_LAUNCH:
@@ -1540,6 +1545,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_summary = app->wizard.font_summary;
+            model.font_own_count = app->wizard.font_own_count > 0
+                ? (unsigned)app->wizard.font_own_count : 0u;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
         case VIEW_SETTINGS:
@@ -1872,6 +1879,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.category = player->settings_category;
     model.narrow_category_open = player->settings_narrow_open;
     model.notices_all_open = player->settings_notices_all_open;
+    model.fonts_details_open = player->settings_fonts_details_open;
+    model.fonts_guide_open = player->settings_fonts_guide_open;
+    model.report_details_open = player->settings_report_details_open;
     model.data_root_line = player->data_root_line;
     model.credential_store_name = model.host == NK_HOST_WINDOWS
         ? NK_UI_STR(SETTINGS_CREDENTIAL_STORE_WINDOWS)
@@ -1883,11 +1893,17 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         PlayerUiSettingsCategory chosen_cat = PLAYER_UI_SETTINGS_CAT_COUNT;
         bool narrow_open = player->settings_narrow_open;
         bool notices_open = player->settings_notices_all_open;
+        bool fonts_details = player->settings_fonts_details_open;
+        bool fonts_guide = player->settings_fonts_guide_open;
+        bool report_details = player->settings_report_details_open;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
         model.category_chosen = &chosen_cat;
         model.narrow_category_open_out = &narrow_open;
         model.notices_all_open_out = &notices_open;
+        model.fonts_details_open_out = &fonts_details;
+        model.fonts_guide_open_out = &fonts_guide;
+        model.report_details_open_out = &report_details;
         action = player_ui_screen_settings(player->ui, &model);
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
             player->enhanced_tab = chosen_tab;
@@ -1895,6 +1911,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             player->settings_category = chosen_cat;
         player->settings_narrow_open = narrow_open;
         player->settings_notices_all_open = notices_open;
+        player->settings_fonts_details_open = fonts_details;
+        player->settings_fonts_guide_open = fonts_guide;
+        player->settings_report_details_open = report_details;
         return action;
     }
 }

@@ -24295,7 +24295,7 @@ int main(int argc, char **argv) {
                       "None of the 18 PSP fonts is your PSP's original yet") != NULL);
 
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 2) == false);
-        assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
+        assert(strstr(psp_app->wizard.font_message, "No PSP fonts found on connected USB devices. "
                                                     "Connect your PSP by USB") != NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
         /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
@@ -24315,8 +24315,8 @@ int main(int argc, char **argv) {
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 4));
         assert(strncmp(psp_app->wizard.font_message,
-                       "From your PSP's Memory Stick (drive2), the first of several drives with "
-                       "PSP fonts: Imported 3 PSP font file(s)", 110) == 0);
+                       "From your PSP's Memory Stick (drive2), the first of several devices with "
+                       "PSP fonts: Imported 3 PSP font file(s)", 111) == 0);
         assert(strstr(psp_app->wizard.font_message, psp_test) == NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_DONE);
         /* Japanese, Korean and Latin index 1 (ltn0.pgf) are the user's own; the other fifteen
@@ -24376,7 +24376,7 @@ int main(int argc, char **argv) {
         }
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots + 2, 1));
         assert(strstr(psp_app->wizard.font_message, "Imported 18 PSP font file(s)") != NULL);
-        assert(strstr(psp_app->wizard.font_message, "several drives") == NULL);
+        assert(strstr(psp_app->wizard.font_message, "several devices") == NULL);
         assert(psp_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(strcmp(psp_app->wizard.font_summary, "All 18 PSP fonts are your PSP's originals.") == 0);
 
