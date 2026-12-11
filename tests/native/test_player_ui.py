@@ -4894,7 +4894,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
-    ACHIEVEMENTS_CHEATS_REASON = "Cheats are on, and a changed game earns nothing."
+    ACHIEVEMENTS_CHEATS_REASON = "Achievements are off for this session because cheats are on."
     ACHIEVEMENTS_TIMING_REASON = "60 FPS game logic changes the game's speed, so it earns nothing."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
@@ -7170,7 +7170,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertTrue(title_frames, run["stdout"])
                 self.assertEqual(
                     title_frames[-1]["next_primary_label"],
-                    "disabled:BUILD_PACKAGE",
+                    "disabled:BUILD_GAME",
                     run["stdout"],
                 )
                 self.assertEqual(title_frames[-1]["package_building"], "0")
@@ -7821,7 +7821,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         last = frames[-1]
         self.assertEqual(last["selected_package_status"], "2", shown["stdout"])
-        self.assertEqual(last["next_primary_label"], "REBUILD_PACKAGE")
+        self.assertEqual(last["next_primary_label"], "REBUILD_GAME")
         self.assertEqual(last["next_detail"], self.INCOMPATIBLE_REASON)
         run = self.run_player(
             "ready",

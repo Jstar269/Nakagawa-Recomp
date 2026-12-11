@@ -28,6 +28,8 @@
 #include "backend/nk_ui_sdlr.h"
 #endif
 
+static bool dump_text_says(const char *dump, const char *sentence);
+
 #define DUMP_CAP 1048576u
 #define CASE_DUMP_CAP 131072u
 /* Settings > Enhanced's own ids (scr_settings.c): a part's value as a pointer target, a
@@ -956,7 +958,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.bindings[0] = k_pad_bindings_override;
     }
     pad.capturing = -1;
-    pad.scope = "global mapping";
+    pad.scope = "Controller defaults";
     pad.deadzone = "Dead zone 24%";
     pad.trigger = "Triggers at 49%";
     /* Mouse aiming (#1791) as a new profile has it: off, at the default speed. */
@@ -970,7 +972,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.live_count = 4u;
     if (which == FLOW_CONTROLLER_GAME) {
         /* One game's own mapping, a control waiting for a press, and a conflict. */
-        pad.scope = "TEST00005 only";
+        pad.scope = "Custom for TEST00005";
         pad.scope_title = true;
         pad.offer_scope = true;
         pad.capturing = 10;
@@ -981,7 +983,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     } else if (which == FLOW_CONTROLLER_KEYS) {
         /* The keyboard keys of a game's own mapping, with Start waiting for a key. */
         pad.keyboard = true;
-        pad.scope = "TEST00005 only";
+        pad.scope = "Custom for TEST00005";
         pad.scope_title = true;
         pad.offer_scope = true;
         pad.capturing = 1;
@@ -995,7 +997,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         /* A game's own mapping with every row at its widest: the top speed and smoothing
            (NK_AIM_SENSITIVITY_MAX, NK_AIM_SMOOTHING_MAX) and both directions inverted. */
         pad.keyboard = true;
-        pad.scope = "TEST00005 only";
+        pad.scope = "Custom for TEST00005";
         pad.scope_title = true;
         pad.aim = "Mouse aim: On";
         pad.aim_on = true;
@@ -2133,7 +2135,7 @@ static bool build_library_golden(char *out, size_t cap, size_t *used) {
         return false;
     }
     set_still_prefs(ui, NK_UI_PROMPT_NEUTRAL);
-    /* The demos that come with Nakagawa sit under TEST THIS PC: under the
+    /* The demos that come with Nakagawa sit under TRY A DEMO: under the
        first-start card while there are no games, under the grid once there are. */
     nk_ui_focus(ui, 0u);
     model.titles = k_demo_only_titles;
@@ -2536,12 +2538,12 @@ static void test_library_demos(void) {
     CHECK(strstr(dump, "\"Add your first game\"") != NULL &&
               strstr(dump, "\"No games yet\"") != NULL,
           "with only demos, the Library still says there are no games yet");
-    CHECK(strstr(dump, "\"TEST THIS PC\"") != NULL &&
+    CHECK(strstr(dump, "\"TRY A DEMO\"") != NULL &&
               strstr(dump, "\"Synthetic Breakout Demo\"") != NULL &&
               strstr(dump, "\"Synthetic Scene Demo\"") != NULL,
-          "the first-start screen lists the demos under TEST THIS PC");
-    CHECK(strstr(dump, "Play a demo that comes with Nakagawa") != NULL,
-          "TEST THIS PC says what the demos are for");
+          "the first-start screen lists the demos under TRY A DEMO");
+    CHECK(strstr(dump, "Demos that come with Nakagawa") != NULL,
+          "TRY A DEMO says what the demos are for");
     CHECK(strstr(dump, "SHOWCASE DEMO") == NULL && strstr(dump, "showcase demo") == NULL,
           "the count line no longer counts showcase demos as titles");
     CHECK(strstr(dump, "newer Nakagawa") == NULL,
@@ -2553,7 +2555,7 @@ static void test_library_demos(void) {
     (void)library_frame_dump(ui, &model, NULL);
     dump = library_frame_dump(ui, &model, NULL);
     CHECK(strstr(dump, "saved by a newer Nakagawa") != NULL &&
-              strstr(dump, "\"TEST THIS PC\"") != NULL,
+              strstr(dump, "\"TRY A DEMO\"") != NULL,
           "the Library names a library a newer Nakagawa saved, above the demos");
     model.library_notice = NULL;
     (void)library_frame_dump(ui, &model, NULL);
@@ -2580,7 +2582,7 @@ static void test_library_demos(void) {
           "Up from a demo returns to the first-start card");
 
     /* With games: the grid holds only the games and the add card, and the
-       demos follow under TEST THIS PC. */
+       demos follow under TRY A DEMO. */
     nk_ui_focus(ui, 0u);
     model.titles = k_demo_titles;
     model.title_count = demo_count;
@@ -2593,7 +2595,7 @@ static void test_library_demos(void) {
     CHECK(strstr(dump, "\"2 titles\"") != NULL,
           "the count names the user's games only");
     CHECK(strstr(dump, "\"Add your first game\"") == NULL &&
-              strstr(dump, "\"TEST THIS PC\"") != NULL,
+              strstr(dump, "\"TRY A DEMO\"") != NULL,
           "with games, the demos sit under the grid");
     push_nav(ui, NK_UI_DIR_RIGHT);
     (void)library_frame_dump(ui, &model, NULL);
@@ -3127,8 +3129,8 @@ static void test_plain_cards(void) {
           "the card says the report stays on this computer");
     /* Report this game: a known cause says so and links its issue, and the
        report steps back to a small button; an unknown one leads with it. */
-    CHECK(strstr(dump, "This is a known issue (#308).") != NULL &&
-              strstr(dump, "\"VIEW ISSUE #308 ON GITHUB\"") != NULL &&
+    CHECK(strstr(dump, "Known issue #308") != NULL &&
+              strstr(dump, "\"VIEW ISSUE #308\"") != NULL &&
               strstr(dump, "\"REPORT THIS GAME\"") != NULL &&
               strstr(dump, "\"SEE EXISTING REPORTS\"") != NULL,
           "a known stop names its issue next to Report this game and the existing reports");
@@ -3161,7 +3163,7 @@ static void test_plain_cards(void) {
     CHECK(dump_flow_case(FLOW_WIZ_BLOCKED, dump, sizeof(dump)) &&
               strstr(dump, "ADD TO LIBRARY") == NULL &&
               strstr(dump, "EBOOT.BIN is encrypted") != NULL &&
-              strstr(dump, "can't be played") != NULL,
+              strstr(dump, "can't play this game") != NULL,
           "a disc this version cannot use says why, with no Add to library");
     CHECK(dump_flow_case(FLOW_WIZ_BAD_DISC, dump, sizeof(dump)) &&
               strstr(dump, "This file isn't a PSP disc image.") != NULL &&
@@ -3796,7 +3798,7 @@ static void test_disc_cards(void) {
               strstr(dump, "import your own fonts") != NULL && strstr(dump, "jpn0") == NULL,
           "missing PSP fonts are a plain warning, with no font file names");
     CHECK(dump_flow_case(FLOW_DISC_UNTESTED, dump, sizeof(dump)) &&
-              strstr(dump, "Not tested with this game yet") != NULL,
+              strstr(dump, "No test results yet") != NULL,
           "an untested disc says so in plain words");
     /* #4031: adding a game points to Settings, PSP fonts while a font is not the user's own;
        a disc that is not added, or one whose fonts are all the user's own, does not. */
@@ -3812,7 +3814,7 @@ static void test_disc_cards(void) {
     CHECK(dump_flow_case(FLOW_DISC_BLOCKED, dump, sizeof(dump)) &&
               strstr(dump, "ADD TO LIBRARY") == NULL &&
               strstr(dump, "couldn't decrypt the game's program") != NULL &&
-              strstr(dump, "can't be played") != NULL,
+              strstr(dump, "can't play this game") != NULL,
           "a disc this version cannot use says why, with no Add to library");
     CHECK(dump_flow_case(FLOW_DISC_UNSUPPORTED, dump, sizeof(dump)) &&
               strstr(dump, "\"PSP game\"") != NULL && strstr(dump, "ADD TO LIBRARY") == NULL &&
@@ -4616,7 +4618,7 @@ static void test_settings_pages(void) {
           "the SETTINGS tab on Settings closes it, as Start and Done do");
     CHECK(flow_case_fits(FLOW_SETTINGS_REFRESH, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "Your display runs at 144 Hz") != NULL &&
-              strstr(dump, "set it to 60, 120 or 180 Hz") != NULL &&
+              dump_text_says(dump, "A refresh rate near a multiple of 60 Hz may help") &&
               strstr(dump, "\"DONE\"") != NULL,
           "Settings on a 144 Hz display shows the refresh-rate advisory and still fits");
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
@@ -4627,7 +4629,7 @@ static void test_settings_pages(void) {
     /* The preset's row is on Settings > Enhanced, and its note is there with it (review of
        #2644, D4): the main page keeps its own line even when the model carries a note. */
     CHECK(strstr(dump, "is used in Enhanced and Ace") == NULL &&
-              strstr(dump, "Changes are saved as you make them") != NULL,
+              strstr(dump, "Game settings apply the next time a game starts") != NULL,
           "the main Settings page shows its own line, not the note of a row it does not have");
     CHECK(strstr(dump, "\"GRAPHICS PRESET: ULTRA\"") == NULL && strstr(dump, "\"ULTRA\"") == NULL,
           "the main Settings page has no Graphics preset row");
@@ -4702,7 +4704,7 @@ static void test_settings_pages(void) {
     g_enhanced_focus_id = 0u;
     g_enhanced_preset_note = NULL;
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
-              strstr(dump, "Changes are saved as you make them") != NULL &&
+              strstr(dump, "Game settings apply the next time a game starts") != NULL &&
               strstr(dump, "is used in Enhanced and Ace") == NULL,
           "with Custom the notice line is the page's own");
     CHECK(activate_flow_button(PLAYER_UI_ID_TAB_ABOUT, FLOW_SETTINGS).kind ==
@@ -4710,7 +4712,7 @@ static void test_settings_pages(void) {
           "the ABOUT tab on Settings opens About");
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
               strstr(dump, "\"2X (960X544)\"") != NULL && strstr(dump, "\"80%\"") != NULL &&
-              strstr(dump, "saved as you make them") != NULL,
+              strstr(dump, "apply the next time a game starts") != NULL,
           "Settings shows each value on the button that changes it");
     CHECK(flow_case_fits(FLOW_SETTINGS_ACCESSIBILITY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"INTERFACE: 125%\"") != NULL &&
@@ -5100,7 +5102,7 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
-              strstr(dump, "your PC's hardware address") != NULL &&
+              strstr(dump, "your device's hardware address") != NULL &&
               strstr(dump, "\"PORT OFFSET: 10000\"") != NULL &&
               strstr(dump, "\"NEW CONSOLE ID\"") != NULL &&
               player_ui_server_accepts(':', NULL) && !player_ui_server_accepts(' ', NULL) &&
@@ -5396,7 +5398,7 @@ static void test_settings_pages(void) {
               strstr(dump, "\"BUILD TOOLS AND CACHE\"") != NULL,
           "Done and every Settings button are on screen at 960 x 540");
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "\"SHARE LIBRARIES: ON\"") != NULL &&
+              strstr(dump, "\"REUSE COMPILED LIBRARIES: ON\"") != NULL &&
               strstr(dump, "\"REMOVE BUILD TOOLS\"") != NULL &&
               strstr(dump, "Cover art cache: 1.4 MB") != NULL &&
               strstr(dump, "\"REFRESH COVER ART\"") != NULL &&
@@ -5411,7 +5413,7 @@ static void test_settings_pages(void) {
           "Settings > Build cache keeps the Build speed sentence beside its button");
     CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_BUILD_CACHE,
                                              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
-                                             "Builds keep each compiled library"),
+                                             "Reuses each compiled library"),
           "Settings > Build cache keeps the Share libraries sentence beside its button at design size");
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"CHECK FOR UPDATES\"") != NULL,
@@ -5469,8 +5471,7 @@ static void test_psp_fonts_page(void) {
               strstr(dump, "Optional.") != NULL && strstr(dump, "flash0:/font") != NULL &&
               /* The dump holds one run per wrapped line, so each phrase is short
                  enough to stay on one line. */
-              strstr(dump, "Copying the") != NULL &&
-              strstr(dump, "fonts from your PSP") != NULL &&
+              dump_text_says(dump, "Copying the fonts from your PSP") &&
               /* #2005: what a player without the PSP's fonts sees, before they decide.
                  The Latin stand-ins have the PSP's Cyrillic letters; only rare Japanese
                  and Korean characters are missing. */
@@ -5570,17 +5571,17 @@ static void test_controller_and_developer_log_pages(void) {
               flow_case_shows(FLOW_DEVLOG, 1280, 800, "LAYOUT INSPECTOR: OFF"),
           "the layout inspector button says it is off and turns it on");
     CHECK(dump_flow_case(FLOW_CONTROLLER, dump, sizeof(dump)) &&
-              strstr(dump, "\"BUTTONS \xC2\xB7 GLOBAL MAPPING\"") != NULL &&
+              strstr(dump, "\"BUTTONS \xC2\xB7 CONTROLLER DEFAULTS\"") != NULL &&
               strstr(dump, "\"Cross\"") != NULL && strstr(dump, "\"A (CROSS)\"") != NULL &&
               strstr(dump, "\"Dead zone 24%\"") != NULL && strstr(dump, "\"LEFT STICK\"") != NULL &&
               strstr(dump, "SAVE PROFILE") == NULL,
           "the mapping names each control beside its binding, the stick it reads and the "
           "mapping it edits, with no Save step");
     CHECK(dump_flow_case(FLOW_CONTROLLER_GAME, dump, sizeof(dump)) &&
-              strstr(dump, "TEST00005 ONLY") != NULL &&
+              strstr(dump, "CUSTOM FOR TEST00005") != NULL &&
               strstr(dump, "\"PRESS A BUTTON…\"") != NULL &&
               strstr(dump, "Conflict: Y (Triangle)") != NULL &&
-              strstr(dump, "\"USE THE GLOBAL MAPPING\"") != NULL,
+              strstr(dump, "\"USE CONTROLLER DEFAULTS\"") != NULL,
           "a game's own mapping is named, with the waiting control and the conflict");
     CHECK(dump_flow_case(FLOW_DEVLOG, dump, sizeof(dump)) &&
               strstr(dump, "\"Copied 256 lines.\"") != NULL,
@@ -5590,7 +5591,7 @@ static void test_controller_and_developer_log_pages(void) {
           "the log opens on its newest lines, the oldest scrolled out of view");
     CHECK(devlog_pages(), "Page Up and Page Down scroll the log a box at a time");
     CHECK(dump_flow_case(FLOW_DEVLOG_EMPTY, dump, sizeof(dump)) &&
-              strstr(dump, "\"Nothing logged yet.\"") != NULL,
+              strstr(dump, "\"No log entries yet.\"") != NULL,
           "an empty log says so");
     for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
         CHECK(flow_case_fits(pages[i], 960, 540, dump, sizeof(dump)),
@@ -5599,8 +5600,8 @@ static void test_controller_and_developer_log_pages(void) {
               "each controller and developer log page fits 1280 x 800");
     }
     CHECK(flow_case_fits(FLOW_CONTROLLER_GAME, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "\"Hold\"") != NULL && strstr(dump, "\"LIVE INPUT\"") != NULL &&
-              strstr(dump, "\"USE THE GLOBAL MAPPING\"") != NULL,
+              strstr(dump, "\"Hold\"") != NULL && strstr(dump, "\"TEST CONTROLLER\"") != NULL &&
+              strstr(dump, "\"USE CONTROLLER DEFAULTS\"") != NULL,
           "every control, the live input and the mapping choice are on screen at 960 x 540");
     CHECK(flow_case_fits(FLOW_DEVLOG, 960, 540, dump, sizeof(dump)) &&
               flow_case_shows(FLOW_DEVLOG, 960, 540, "[255] [runtime]") &&
@@ -5730,7 +5731,7 @@ static void test_controller_keyboard_page(void) {
         CHECK(strstr(dump, quoted) != NULL, "every PSP control shows its keyboard key");
     }
     CHECK(strstr(dump, "\"PRESS A KEY…\"") != NULL &&
-              strstr(dump, "\"KEYS \xC2\xB7 TEST00005 ONLY\"") != NULL,
+              strstr(dump, "\"KEYS \xC2\xB7 CUSTOM FOR TEST00005\"") != NULL,
           "the control waiting for a key says so, and the mapping being edited is named");
     CHECK(strstr(dump, "Esc or F1 pauses the game.") != NULL &&
               strstr(dump, "\"Dead zone 24%\"") == NULL &&
@@ -5846,7 +5847,7 @@ static void test_controller_mouse_aim(void) {
               dump_has_element(dump, PLAYER_UI_ID_CONTROLLER_AIM_OPEN, "TEXT", "MOUSE AIM: ON",
                                NULL, NULL) &&
               strstr(dump, "\"MOUSE AIM: OFF\"") == NULL &&
-              strstr(dump, "\"KEYS \xC2\xB7 GLOBAL MAPPING\"") != NULL,
+              strstr(dump, "\"KEYS \xC2\xB7 CONTROLLER DEFAULTS\"") != NULL,
           "with aiming on the button says so");
     CHECK(dump_flow_case(FLOW_CONTROLLER, dump, sizeof(dump)) &&
               strstr(dump, "MOUSE AIM") == NULL,
@@ -5874,7 +5875,7 @@ static void test_controller_mouse_aim(void) {
               "the LIBRARY tab on the mouse aiming settings opens the library");
     }
     CHECK(dump_flow_case(FLOW_CONTROLLER_AIM, dump, sizeof(dump)) &&
-              strstr(dump, "MOUSE AIMING \xC2\xB7 GLOBAL MAPPING") != NULL &&
+              strstr(dump, "MOUSE AIMING \xC2\xB7 CONTROLLER DEFAULTS") != NULL &&
               strstr(dump, "\"Aim with the mouse\"") != NULL &&
               strstr(dump, "\"Mouse aim\"") != NULL && strstr(dump, "\"Speed 100%\"") != NULL &&
               strstr(dump, "\"Smoothing 0%\"") != NULL &&
@@ -5889,10 +5890,10 @@ static void test_controller_mouse_aim(void) {
               dump_has_element(dump, PLAYER_UI_ID_CONTROLLER_AIM_DONE, "TEXT", "DONE", NULL,
                                NULL) &&
               strstr(dump, "starts.\"") != NULL && strstr(dump, "\"ON\"") == NULL &&
-              strstr(dump, "\"BACK TO THE KEYS\"") != NULL,
+              strstr(dump, "\"BACK TO KEYBOARD\"") != NULL,
           "the settings name the mapping and show each setting off, at its default");
     CHECK(dump_flow_case(FLOW_CONTROLLER_AIM_ON, dump, sizeof(dump)) &&
-              strstr(dump, "MOUSE AIMING \xC2\xB7 TEST00005 ONLY") != NULL &&
+              strstr(dump, "MOUSE AIMING \xC2\xB7 CUSTOM FOR TEST00005") != NULL &&
               strstr(dump, "\"Speed 1000%\"") != NULL &&
               strstr(dump, "\"Smoothing 95%\"") != NULL &&
               dump_has_element(dump, PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE, "TEXT", "ON", NULL,
@@ -5966,10 +5967,10 @@ static void test_controller_mouse_aim(void) {
                 bool on = aim_pages[p] == FLOW_CONTROLLER_AIM_ON;
                 const char *const words[] = {
                     /* "starts." ends the lead: its three lines are not cut short. */
-                    "Aim with the mouse", "In a game, the mouse", "starts.", "Mouse aim",
+                    "Aim with the mouse", "Uses the mouse to move the PSP stick", "starts.", "Mouse aim",
                     on ? "Speed 1000%" : "Speed 100%", on ? "Smoothing 95%" : "Smoothing 0%",
                     "Invert left and right", "Invert up and down", "DONE",
-                    on ? "TEST00005 ONLY" : "GLOBAL MAPPING"
+                    on ? "CUSTOM FOR TEST00005" : "CONTROLLER DEFAULTS"
                 };
                 (void)snprintf(message, sizeof(message),
                                "the mouse aiming settings (%s) fit a %d x %d window at %d%% text "
@@ -10202,6 +10203,8 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, "settings-online-play-servers",
              PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE},
             {FLOW_SETTINGS_NOTICES, "settings-notices", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_REPORT, "settings-report", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_FONTS, "settings-psp-fonts", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_REMOVE, "settings-remove-tools", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_BUILD_CACHE, "settings-build-cache",
              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES},
@@ -10931,7 +10934,7 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Your saves for this game will be deleted too.") != NULL,
+    CHECK(strstr(dump, "This also deletes this game's saves.") != NULL,
           "a ticked box says the saves go too");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
@@ -11117,7 +11120,7 @@ static void test_saves_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL &&
-              strstr(dump, "BACK UP SAVES") != NULL && strstr(dump, "ADD A SAVE") != NULL &&
+              strstr(dump, "BACK UP SAVES") != NULL && strstr(dump, "IMPORT SAVE") != NULL &&
               strstr(dump, "OPEN SAVE FOLDER") != NULL,
           "the dialog names the game and offers back up, add and the folder");
     CHECK(strstr(dump, "BACKUPS 1-2 OF 2, NEWEST FIRST") != NULL &&
@@ -11193,7 +11196,7 @@ static void test_saves_dialog(void) {
     (void)player_ui_screen_saves(ui, &saves);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "A save named ULUS99999DATA00 is already here. Replace it?") != NULL &&
+    CHECK(strstr(dump, "Replace the existing save ULUS99999DATA00?") != NULL &&
               strstr(dump, "\"REPLACE\"") != NULL,
           "a save of the same name asks before it is replaced");
     /* #2744: on the shared Memory Stick a save whose name is not the game's asks first. */
@@ -11203,7 +11206,7 @@ static void test_saves_dialog(void) {
     (void)player_ui_screen_saves(ui, &saves);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "FOREIGN001 does not start with this game's ID") != NULL &&
+    CHECK(strstr(dump, "FOREIGN001 doesn't start with this game's disc ID") != NULL &&
               strstr(dump, "\"ADD ANYWAY\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
           "a save named for another game asks before it goes on the shared stick, and holds the card");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
@@ -11384,10 +11387,10 @@ static void test_add_to_steam_dialog(void) {
               strstr(dump, "nakagawa_player.exe --launch-title=TEST00005") != NULL &&
               strstr(dump, "Synthetic Player One") != NULL,
           "the dialog names the game, what the shortcut starts and the one account");
-    CHECK(strstr(dump, "after saving a copy of it, and downloads nothing") != NULL &&
-              strstr(dump, "Exit Steam first") != NULL,
+    CHECK(strstr(dump, "backs up the list first, and downloads nothing") != NULL &&
+              strstr(dump, "Quit Steam first") != NULL,
           "it says what changes, the backup, no download, and that Steam must be closed");
-    CHECK(strstr(dump, "WHICH STEAM ACCOUNT?") == NULL && strstr(dump, "portable copy") == NULL,
+    CHECK(strstr(dump, "SELECTED:") == NULL && strstr(dump, "portable copy") == NULL,
           "one account asks no question; an installed copy has no portable note");
     action = activate_steam_button(PLAYER_UI_ID_STEAM_ADD, &steam);
     CHECK(steam_op(action) == PLAYER_UI_STEAM_ADD && action.title_index == 3u,
@@ -11404,9 +11407,9 @@ static void test_add_to_steam_dialog(void) {
     (void)player_ui_screen_steam(ui, &steam);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "WHICH STEAM ACCOUNT?") != NULL &&
-              strstr(dump, "CHOSEN: SYNTHETIC PLAYER TWO") != NULL &&
-              strstr(dump, "CHOSEN: SYNTHETIC PLAYER ONE") == NULL,
+    CHECK(strstr(dump, "STEAM ACCOUNT") != NULL &&
+              strstr(dump, "SELECTED: SYNTHETIC PLAYER TWO") != NULL &&
+              strstr(dump, "SELECTED: SYNTHETIC PLAYER ONE") == NULL,
           "several accounts are a choice, and the chosen one says so in words");
     CHECK(strstr(dump, "portable copy") != NULL && strstr(dump, "already in this Steam") != NULL,
           "a portable copy says moving the folder needs Add to Steam again; the result shows");
@@ -11423,7 +11426,7 @@ static void test_add_to_steam_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Steam wasn't found") != NULL &&
-              strstr(dump, "WHICH STEAM ACCOUNT?") == NULL,
+              strstr(dump, "STEAM ACCOUNT") == NULL,
           "without Steam the dialog says so and offers no account");
     action = activate_steam_button(PLAYER_UI_ID_STEAM_ADD, &steam);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "without Steam there is no Add to Steam");
@@ -11546,8 +11549,8 @@ static void test_build_for_android_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL &&
-              strstr(dump, "Nakagawa sends nothing anywhere") != NULL &&
-              strstr(dump, "Enhanced and Ace aren't in it") != NULL,
+              dump_text_says(dump, "doesn't upload your game") &&
+              dump_text_says(dump, "no Enhanced or Ace"),
           "the dialog names the game, says nothing is sent and that it is the original game");
     /* Review of #3996: a needed build tools download comes first, after its consent card, so
        the dialog never says nothing downloads. */
@@ -11555,7 +11558,7 @@ static void test_build_for_android_dialog(void) {
               strstr(dump, "downloads the Android NDK") != NULL &&
               strstr(dump, "downloads nothing") == NULL,
           "the dialog says it asks before a build tools download and never downloads the NDK");
-    CHECK(strstr(dump, "None chosen.") != NULL, "with no APK the dialog says to choose one");
+    CHECK(strstr(dump, "No APK chosen.") != NULL, "with no APK the dialog says to choose one");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_CHOOSE,
           "with no APK, Choose APK has the focus");
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
@@ -11571,7 +11574,7 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "nakagawa-android-arm64.apk") != NULL && strstr(dump, "None chosen.") == NULL,
+    CHECK(strstr(dump, "nakagawa-android-arm64.apk") != NULL && strstr(dump, "No APK chosen.") == NULL,
           "the APK chosen shows by its file name");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BUILD,
           "with an APK, Build has the focus");
@@ -11593,7 +11596,7 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Another image of this game") != NULL &&
+    CHECK(strstr(dump, "Another copy of this game") != NULL &&
               strstr(dump, "replaces it") != NULL,
           "another image's export in the same folder: the dialog says Build replaces it");
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
@@ -11604,7 +11607,7 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Another image of this game") == NULL,
+    CHECK(strstr(dump, "Another copy of this game") == NULL,
           "with no other image's export there is nothing to replace");
 
     android.stage = PLAYER_UI_ANDROID_BUILDING;
@@ -11615,8 +11618,8 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Building for Android: Compiling the game (3 of 9 parts)") != NULL &&
-              strstr(dump, "the build goes on") != NULL,
+    CHECK(strstr(dump, "Building for Android \xC2\xB7 Compiling the game (3 of 9 parts)") != NULL &&
+              strstr(dump, "the build continues") != NULL,
           "while it builds the dialog says what it is doing and that Back doesn't stop it");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BACK,
           "while it builds, Back has the focus, not Stop build");
@@ -11631,7 +11634,7 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "ANDROID PACKAGE READY") != NULL &&
+    CHECK(strstr(dump, "READY TO TRANSFER") != NULL &&
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
@@ -11642,10 +11645,10 @@ static void test_build_for_android_dialog(void) {
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
         /* Review of #3996: once built the result card leads, before the APK and the buttons. */
-        const char *ready = strstr(dump, "ANDROID PACKAGE READY");
-        const char *choose = strstr(dump, "CHOOSE APK");
+        const char *ready = strstr(dump, "READY TO TRANSFER");
+        const char *choose = strstr(dump, "CHOOSE NAKAGAWA APK");
         CHECK(ready != NULL && choose != NULL && ready < choose &&
-                  strstr(dump, "Nakagawa sends nothing anywhere") == NULL,
+                  !dump_text_says(dump, "doesn't upload your game"),
               "once built the result card leads the dialog");
     }
     action = activate_android_button(PLAYER_UI_ID_ANDROID_OPEN_FOLDER, &android);
@@ -11658,7 +11661,7 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "The Android package wasn't built: the APK has no libSDL3.so") != NULL &&
+    CHECK(strstr(dump, "Couldn't build for Android: the APK has no libSDL3.so") != NULL &&
               strstr(dump, "build_TEST00005_android.log") != NULL,
           "a failure says what the build said and where its log is");
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
@@ -11670,17 +11673,16 @@ static void test_build_for_android_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Android NDK needed") != NULL &&
-              strstr(dump, "30.0.16248370 where") != NULL &&
-              strstr(dump, "Android Studio installs it") != NULL &&
-              strstr(dump, "open Android Studio") != NULL &&
-              strstr(dump, "tick NDK (Side by") != NULL,
+              dump_text_says(dump, "30.0.16248370 where Android Studio installs it") &&
+              dump_text_says(dump, "Open Android Studio") &&
+              dump_text_says(dump, "select NDK (Side by side)"),
           "without the NDK one screen names the version, where it is looked for and how to "
           "install it");
     /* Review of #3996: nk_cli.py takes the NDK that ANDROID_NDK_HOME names at any version, so
        the screen doesn't say another version won't do. */
     CHECK(strstr(dump, "won't do") == NULL,
           "the NDK screen claims no version rule the build doesn't apply");
-    CHECK(strstr(dump, "CHOOSE APK") == NULL && strstr(dump, "None chosen.") == NULL,
+    CHECK(strstr(dump, "CHOOSE NAKAGAWA APK") == NULL && strstr(dump, "No APK chosen.") == NULL,
           "the NDK screen is about the NDK alone");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_CHECK_AGAIN,
           "the NDK screen gives Check again the focus");
@@ -11720,7 +11722,7 @@ static void test_build_for_android_dialog(void) {
                 CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                       "package-import") &&
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
-                                          "OPEN FOLDER"),
+                                          "OPEN EXPORT FOLDER"),
                       message);
             }
         }
@@ -12048,7 +12050,7 @@ static void test_stop_game_asks_first(void) {
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_STOP_KEEP,
           "Keep playing has the first focus, never Stop game");
     CHECK(strstr(dump, "\"Stop Synthetic Showcase Scene?\"") != NULL &&
-              strstr(dump, "anything since its last save is lost") != NULL,
+              strstr(dump, "You'll lose any unsaved progress") != NULL,
           "the dialog names the game and says what stopping loses");
     (void)snprintf(expect, sizeof(expect), "%08X \"STOP GAME\"", (unsigned)theme->error);
     CHECK(strstr(dump, expect) != NULL, "Stop game is the danger button");
@@ -12368,14 +12370,15 @@ static void test_build_queue_screens(void) {
     CHECK(strstr(dump, expect) != NULL, "the one building shows its progress in brand blue");
     CHECK(strstr(dump, "\"NEXT\"") != NULL && strstr(dump, "\"WAITING\"") != NULL,
           "each game that waits says whether it is next");
-    CHECK(strstr(dump, "One game builds at a time, in this order.") != NULL,
+    CHECK(strstr(dump, "Builds one game at a time in this order.") != NULL,
           "the queue says it builds one game at a time");
     CHECK(strstr(dump, "\"PAGE\"") == NULL && strstr(dump, "\"RESUME\"") == NULL &&
               strstr(dump, "\"LATER GAMES\"") == NULL,
           "one page and a running queue need no pager and no Resume");
     CHECK(strstr(dump, "\"PAUSE\"") != NULL, "a running queue offers Pause");
-    CHECK(strstr(dump, "One build at a time, so this PC stays usable.") != NULL,
-          "a running queue's hint says one build runs at a time");
+    CHECK(dump_text_says(dump, "One build at a time, so this PC stays usable.") == false &&
+              strstr(dump, "stays usable") == NULL,
+          "a running queue has no footer repeating what the card above it says");
     nk_ui_destroy(ui);
     CHECK(queue_op_is(activate_queue_button(PLAYER_UI_ID_QUEUE_PAUSE, &queue),
                       PLAYER_UI_QUEUE_PAUSE, 0u), "Pause pauses a running queue");
@@ -12394,11 +12397,11 @@ static void test_build_queue_screens(void) {
         (void)end_frame(ui);
     }
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "\"Paused: 3 games in the queue\"") != NULL,
+    CHECK(strstr(dump, "\"Paused \xC2\xB7 3 games in the queue\"") != NULL,
           "a paused queue says so in its title");
-    CHECK(strstr(dump, "The current build finishes, then the queue waits.") != NULL,
+    CHECK(strstr(dump, "The current build finishes, then the queue pauses.") != NULL,
           "a paused queue says the current build finishes first");
-    CHECK(strstr(dump, "Paused after this build. Resume starts the next game.") != NULL,
+    CHECK(strstr(dump, "Pauses after this build. Choose Resume to start the next game.") != NULL,
           "a paused queue's hint says so");
     CHECK(strstr(dump, "\"RESUME\"") != NULL && strstr(dump, "\"PAUSE\"") == NULL,
           "a paused queue's one button is Resume");
@@ -12445,9 +12448,9 @@ static void test_build_queue_screens(void) {
         (void)end_frame(ui);
     }
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "\"GAMES 5-7 OF 9, IN BUILD ORDER\"") != NULL,
+    CHECK(strstr(dump, "\"GAMES 5\xE2\x80\x93" "7 OF 9, IN BUILD ORDER\"") != NULL,
           "a page names which games it shows");
-    (void)snprintf(expect, sizeof(expect), "%08X \"A build could not start.",
+    (void)snprintf(expect, sizeof(expect), "%08X \"Couldn't start a build.",
                    (unsigned)theme->warning);
     CHECK(strstr(dump, expect) != NULL, "a paused queue says why, in the warning colour");
     CHECK(strstr(dump, "\"RESUME\"") != NULL, "a paused queue offers Resume");
@@ -12953,17 +12956,17 @@ static void test_host_words_on_android(void) {
                                                                &library.columns);
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this PC.") != NULL &&
-              strstr(frame, "Or drop an .iso onto this window.") != NULL &&
-              strstr(frame, "\"TEST THIS PC\"") != NULL,
+    CHECK(dump_text_says(frame, "copies its files here.") &&
+              dump_text_says(frame, "Or drop a disc image here.") &&
+              strstr(frame, "\"TRY A DEMO\"") != NULL,
           "a PC's empty library says this PC and offers the drop");
     library.host = NK_HOST_ANDROID;
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this device.") != NULL &&
+    CHECK(dump_text_says(frame, "copies its files here.") &&
               strstr(frame, "this PC") == NULL && strstr(frame, "THIS PC") == NULL &&
-              strstr(frame, "drop an .iso") == NULL && strstr(frame, "this window") == NULL &&
-              strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
+              strstr(frame, "drop a disc image") == NULL && strstr(frame, "this window") == NULL &&
+              strstr(frame, "\"TRY A DEMO\"") != NULL,
           "on Android the empty library says this device and offers no drop");
 
     for (step = 0; step <= 2; step += 2) { /* welcome, then choose a disc */
@@ -12983,7 +12986,7 @@ static void test_host_words_on_android(void) {
             CHECK(strstr(dump, "copies its files to this device") != NULL &&
                       strstr(dump, "Your games stay on this device.") != NULL &&
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
-                      strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
+                      strstr(dump, "Touch, controller, or keyboard and mouse") != NULL,
                   "on Android the welcome step names the device and its inputs");
         } else {
             CHECK(strstr(dump, "\"Choose a disc image below.\"") != NULL,
@@ -12994,8 +12997,8 @@ static void test_host_words_on_android(void) {
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
-                              strstr(dump, "Keyboard and mouse, or a controller") != NULL
+        CHECK(step == 0 ? strstr(dump, "Your games stay on this device.") != NULL &&
+                              strstr(dump, "Controller, or keyboard and mouse") != NULL
                         : strstr(dump, "or drop an .iso file onto this window.") != NULL,
               "a PC's wizard keeps its words");
     }
@@ -13017,8 +13020,9 @@ static void test_host_words_on_android(void) {
     (void)player_ui_screen_title(ui, &title);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Built for this PC and ready to play.") != NULL,
-          "a PC's ready package is built for this PC");
+    CHECK(strstr(dump, "Built for this device and ready to play.") != NULL &&
+              strstr(dump, "this PC") == NULL,
+          "a PC's ready package says this device too: no line is bound to a PC");
 
     /* #4031: Settings, PSP fonts. A device copies the .pgf files to itself and chooses them;
        Get fonts from my PSP, which looks for a PSP among a PC's drives, is a PC's. */
@@ -13812,12 +13816,12 @@ static void test_achievements_card_and_sign_in(void) {
         "Every two minutes while a game runs, its Rich Presence text: what the game's "
         "achievement set says you are doing.",
         "this player's name and version, your operating system and the rcheevos version.",
-        "downloaded from " NK_ACH_BADGE_HOST ", the only other host.",
-        "Those requests send no username, token or console ID",
-        "The pictures are kept on this PC until you sign out.",
-        "Hardcore is not available. Achievements are off while cheats are on or with 60 FPS game "
-        "logic.",
-        "Nakagawa never sends your game files, your saves, the game's memory",
+        "download from " NK_ACH_BADGE_HOST ", the only other host.",
+        "Those requests send no username, token, or console ID",
+        "Pictures stay on this device until you sign out.",
+        "Casual Mode only (Hardcore isn't available). Achievements are off while cheats or 60 FPS "
+        "game logic are on.",
+        "Achievements don't send your game files, saves or game memory.",
         "RetroAchievements stays off until you choose AGREE AND TURN ON."
     };
     /* Whole on one screen at 1920 x 1080, so the dump holds every line; at smaller windows the
@@ -13837,7 +13841,7 @@ static void test_achievements_card_and_sign_in(void) {
     /* The last word of each of the card's long lines, which no wrap splits (flow_case_text_whole
        looks for 8 at most). */
     static const char *const card_ends[] = {
-        "Manager.", "play.", "doing.", "version.", "out.", "logic.", "PC.", "Achievements."
+        "Manager.", "play.", "doing.", "version.", "out.", "are on.", "above.", "Achievements."
     };
     for (int pct = 100; pct <= 150; pct += 50) {
         const int saved = g_flow_text_size_pct;

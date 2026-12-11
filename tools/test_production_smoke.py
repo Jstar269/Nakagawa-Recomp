@@ -6429,7 +6429,7 @@ class TestProductStatusCopy(unittest.TestCase):
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LEAD,", "ABOUT_INTRO",
             "A PSP static recompiler: your own game, recompiled to run natively. Your games "
-            "stay on this PC, and Nakagawa only goes online when you say yes.", english,
+            "stay on this device, and Nakagawa only goes online when you say yes.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
@@ -6438,7 +6438,7 @@ class TestProductStatusCopy(unittest.TestCase):
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000202u,", "ABOUT_LICENCE_SUMMARY",
             "Free software. Nakagawa's own code also allows later GPL versions; two "
-            "included parts are version 3 only. Third-party parts keep their own licences.",
+            "included parts are version 3 only. Third-party parts keep their own licenses.",
             english,
         )
         self._assert_ui_copy(
@@ -6450,19 +6450,19 @@ class TestProductStatusCopy(unittest.TestCase):
     def test_wizard_states_the_open_boundaries(self):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         english = launcher_english_catalog(ROOT)
-        # The note names the host: "this PC" on a desktop, "this device" on Android.
+        # One line for every host ("this device"). "firmware is refused" is cut on the owner's
+        # firmware policy: the refusal belongs only to the Add game disc check (#4307).
         self.assertEqual(
             english["WIZARD_PRIVACY_NOTE"],
-            '"Your games stay on this PC. Nakagawa only goes online when you say yes, and it '
-            'tells you first what it will send or download. Your disc is decrypted right '
-            'here, and firmware is refused."',
+            '"Your games stay on this device. Nakagawa only goes online when you say yes, and '
+            'tells you first what it will send or download. Your disc is decrypted right here."',
         )
         self._assert_ui_copy(
             wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
             "Your games stay on this device. Nakagawa only goes online when you say yes, "
-            "and it tells you first what it will send or download. Your disc is decrypted "
-            "right here, and firmware is refused.", english,
+            "and tells you first what it will send or download. Your disc is decrypted "
+            "right here.", english,
         )
         # The opt-in network features upload and download more than build tools (docs/SETUP.md,
         # "Network use"), so the privacy promise names what holds in every configuration (#4089).

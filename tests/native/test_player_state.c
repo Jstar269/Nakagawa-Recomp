@@ -3618,9 +3618,9 @@ static void test_disc_check_after_add(void) {
            player_disc_tier_note(NK_DISC_TIER_NOT_CHECKED) == NULL);
     /* A hash mismatch names no cause: a damaged dump and a changed copy look
        alike, and the note says how to tell (#1731 review S2). */
-    assert(strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "A damaged dump does that as well "
-                                                                "as a changed copy") != NULL &&
-           strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "dump the disc again") != NULL &&
+    assert(strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "A damaged image or a changed "
+                                                                "copy both do this") != NULL &&
+           strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "make a fresh image") != NULL &&
            strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "fan translation") == NULL);
 
     /* The retail disc: its own card beside the translation, which becomes
@@ -15665,7 +15665,7 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     assert(expected_len > 0 && (size_t)expected_len < sizeof(expected));
 #else
     const char *expected =
-        "Ultra stays selected. Full 32-bit colour is off: this GPU cannot copy its colour and depth buffers. This session uses native colour.";
+        "Ultra stays selected. Full 32-bit color is off: this GPU can't copy its color and depth buffers. This session uses native color.";
 #endif
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
@@ -26924,11 +26924,11 @@ int main(int argc, char **argv) {
             assert(player_launch_achievements_block(&block_work) == NULL);
             block_work.settings.cheats = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
-                   strstr(player_launch_achievements_block(&block_work), "Cheats are on") != NULL);
+                   strstr(player_launch_achievements_block(&block_work), "because cheats are on") != NULL);
             block_work.settings.cheats = false;
             block_work.cheats_session = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
-                   strstr(player_launch_achievements_block(&block_work), "Cheats are on") != NULL);
+                   strstr(player_launch_achievements_block(&block_work), "because cheats are on") != NULL);
             block_work.cheats_session = false;
             snprintf(block_work.game.enhancement_package_id,
                      sizeof(block_work.game.enhancement_package_id), "%s", "synthetic-cull");
@@ -29405,7 +29405,7 @@ int main(int argc, char **argv) {
                 if (f == 1u) {
                     assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
                     assert(strstr(text, "Vulkan is running on the CPU") != NULL);
-                    assert(strstr(text, "precise shader maths") != NULL);
+                    assert(strstr(text, "precise shader math") != NULL);
                 } else {
                     assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
                     assert(strcmp(heading, "Graphics features unavailable") == 0);
