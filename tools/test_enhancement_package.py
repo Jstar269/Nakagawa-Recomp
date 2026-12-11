@@ -9873,6 +9873,9 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
         self.assertIn(call, tested)                      # toggle off, the Authentic call runs
         callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", call)
         assert callee is not None, call
+        display = (ROOT / "src" / "rt" / "hle_display.c").read_text(encoding="utf-8")
+        skip_helper = re.search(r"^int sr_enhancement_wait_skip\([^)]*\) \{\n.*?^}", display, re.M | re.S)
+        assert skip_helper is not None, "production wait-skip helper not found"
         exes = []
         for name, statement in (("tf", tested), ("authentic", stock)):
             harness = tmp / f"pacing_{name}.c"
@@ -9884,22 +9887,30 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "#define sr_aot_return_boundary_end(s) 0\n"
                 "#undef MEM_R32\n#define MEM_R32(a) guest_word(a)\n"
                 "#define PERIOD 16683ull\n"
-                "static int on;\n"
+                "static int on, wait_permitted = 1;\n"
                 "int nk_enhancement_on(void) { return on; }\n"
                 "uint32_t nk_enhancement_updates;\n"
                 "static unsigned long long now, next_vblank = PERIOD, vblanks;\n"
                 "static uint32_t counter;\n"
                 "static unsigned waits, skips;\n"
+                "static CpuState *dispatch_guest;\n"
+                "static void site(CpuState *s);\n"
                 f"static uint32_t guest_word(uint32_t a) {{ if (a != 0x{_TF_COUNTER:08x}u) abort(); return counter; }}\n"
                 "/* The VBLANK handler counts each VBLANK start the clock passes. */\n"
                 "static void advance(unsigned long long t) {\n"
                 "    while (next_vblank <= t) { counter++; vblanks++; next_vblank += PERIOD; }\n"
                 "    now = t;\n"
                 "}\n"
-                f"static void {callee.group(1)}(CpuState *s) {{ (void)s; waits++; advance(next_vblank); }}\n"
-                "int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc) {\n"
-                "    (void)site; (void)pc; skips++; s->r[2] = 0u; return 1;\n"
+                f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
+                "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "void sched_delay_current_dispatching(uint64_t usec) {\n"
+                "    if (usec != 1u) abort();\n"
+                "    skips++;\n"
+                "    CpuState *nested = dispatch_guest;\n"
+                "    dispatch_guest = NULL;\n"
+                "    if (nested) site(nested);\n"
                 "}\n"
+                f"{skip_helper.group()}\n"
                 f"static void site(CpuState *s) {{\n{statement}\n}}\n"
                 "/* argv: toggle, the loop's bound (1: the 60 Hz compare, 2: stock), then the cost of each\n"
                 " * update in us, repeated. Prints updates, waits, skips and 1 when an update ever began\n"
@@ -9911,6 +9922,17 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "    if (argc == 4 && strcmp(argv[3], \"twice\") == 0) {\n"
                 "        counter = 1u; nk_enhancement_updates = 1u; site(s); site(s);\n"
                 "        printf(\"%u %u\\n\", waits, skips); return 0;\n"
+                "    }\n"
+                "    if (argc == 4 && strcmp(argv[3], \"reenter\") == 0) {\n"
+                "        CpuState nested = {0};\n"
+                "        counter = 1u; dispatch_guest = &nested; site(s);\n"
+                "        printf(\"%u %u %u %u\\n\", waits, skips, s->r[2], nested.r[2]); return 0;\n"
+                "    }\n"
+                "    if (argc == 4 && strcmp(argv[3], \"refuse\") == 0) {\n"
+                "        counter = 1u; wait_permitted = 0; site(s);\n"
+                "        printf(\"%u %u %u \", waits, skips, s->r[2]);\n"
+                "        wait_permitted = 1; site(s);\n"
+                "        printf(\"%u %u %u\\n\", waits, skips, s->r[2]); return 0;\n"
                 "    }\n"
                 "    unsigned updates = 0, ahead = 0;\n"
                 "    while (vblanks < 600u) {\n"
@@ -9973,6 +9995,15 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
             # A second visit in the same logic update waits, whatever the counter says.
             self.assertEqual(run(tested, "1", "1", "twice"), [1, 1])
             self.assertEqual(run(authentic, "1", "1", "twice"), [2, 0])
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_wait_skip_reserves_update_at_dispatch_and_releases_on_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tested, _ = self._pacing_exe(Path(tmp_dir))
+            for mode, expected in (("reenter", [1, 1, 0, 7]), ("refuse", [1, 0, 7, 1, 1, 0])):
+                with self.subTest(mode=mode):
+                    out = _run([str(tested), "1", "1", mode], check=True, capture_output=True, text=True).stdout
+                    self.assertEqual([int(v) for v in out.split()], expected)
 
     def test_package_refusals(self) -> None:
         def refused(pkg: dict[str, Any]) -> str:

@@ -5215,8 +5215,14 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
         out.append("      if (nk_enhancement_on()) { static uint32_t _nk_tf_update; static unsigned char _nk_tf_seen;")
         out.append(f"        {_guest_word_read('_nk_count', _counter, addr, bool(lle_cpu))}")
         out.append(f"        if ({_count}{_jal_rw['bound']}u && !(_nk_tf_seen && _nk_tf_update == nk_enhancement_updates)) {{")
+        # The helper can dispatch another guest before returning. Reserve the current update
+        # before that dispatch. A refusal returns without dispatching and leaves the stock call.
+        out.append("          uint32_t _nk_tf_previous_update = _nk_tf_update;")
+        out.append("          unsigned char _nk_tf_previous_seen = _nk_tf_seen;")
+        out.append("          _nk_tf_update = nk_enhancement_updates; _nk_tf_seen = 1u;")
         out.append(f'          _nk_skip = sr_enhancement_wait_skip(s, "{_site_id}", {G(addr)});')
-        out.append("          if (_nk_skip) { _nk_tf_seen = 1u; _nk_tf_update = nk_enhancement_updates; } } }")
+        out.append("          if (!_nk_skip) { _nk_tf_update = _nk_tf_previous_update; _nk_tf_seen = _nk_tf_previous_seen; }")
+        out.append("        } }")
         out.append("      if (!_nk_skip) {")
         out.extend(_call_stmt.split("\n"))
         out.append("      } }")
