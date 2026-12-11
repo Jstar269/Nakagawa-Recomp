@@ -10975,6 +10975,7 @@ static void test_net_apctl_lifecycle_without_network(void) {
         NET_COMMON = 1u, NET_INET = 3u,
         HANDLER_A = FIXTURE_LOW_RAM(0x00242000u), HANDLER_B = FIXTURE_LOW_RAM(0x00242040u),
         HANDLER_C = FIXTURE_LOW_RAM(0x00242080u),
+        UNMAPPED_HANDLER = 0x0c000000u,
     };
     extern void sr_hle_test_partition_reset(void);
     extern uint32_t sr_hle_test_net_pool_uid(void);
@@ -11058,6 +11059,9 @@ static void test_net_apctl_lifecycle_without_network(void) {
                sr_hle_test_unmodelled_stops() == stops + 6u,
            "Apctl: a second handler is added; with two in, the same function again (as recorded), "
            "NULL and a third function return 0x80410a0f");
+    expect(net_call(NID_APCTL_ADD, UNMAPPED_HANDLER, 0, 0, 0, 0) == 0x80410a0fu &&
+               sr_hle_test_unmodelled_stops() == stops + 6u,
+           "Apctl: a full table takes precedence over an unmapped handler");
     expect(net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0x80410a09u &&
                net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 0u,
@@ -11099,6 +11103,18 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(resolver_test_start_inet_stack() && net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
                net_call(NID_APCTL_ADD, HANDLER_B, 0, 0, 0, 0) == 0u,
            "Apctl: a new program starts with Apctl and its handlers cleared");
+    const uint32_t stops_before_unmapped = sr_hle_test_unmodelled_stops();
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t add_unmapped = net_call(NID_APCTL_ADD, UNMAPPED_HANDLER, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(add_unmapped == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops_before_unmapped + 1u && capturing &&
+               apctl_capture_contains(log, "UNSUPPORTED_IMPORT: sceNetApctlAddHandler with unmapped handler"),
+           "Apctl: an unmapped handler with a free id stops by name");
+    expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0x80410a09u &&
+               net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 1u,
+           "Apctl: rejecting an unmapped handler leaves id 1 available");
     sr_hle_loadexec_reset_guest_state();
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();

@@ -441,7 +441,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again",
             "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0",
         ],
-        "limitation": "the handler is kept only for its id and is never called, because no access point connects; the id values and 0x80410a0f for any other function once two are added are PPSSPP-derived and log once; a NULL handler or one already added while an id is free, and AddHandler outside an initialized Apctl, stop by name",
+        "limitation": "the handler is kept only for its id and is never called, because no access point connects; the id values and 0x80410a0f for any other function once two are added are PPSSPP-derived and log once; a NULL, unmapped or already-added handler while an id is free, and AddHandler outside an initialized Apctl, stop by name",
     },
     "h_NetApctlDelHandler": {
         "status": "partial",

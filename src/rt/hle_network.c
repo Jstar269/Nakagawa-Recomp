@@ -287,7 +287,7 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
  * id from the two-handler limit up). Each derived cell
  * and each modelled error is noted once per run. Every other cell stops by name: Apctl outside
  * that stack, Term before an Init in this Inet lifetime, Init in a later Inet lifetime, Term with
- * handlers still added, a NULL handler or one already added while an id is free, and Inet's Term
+ * handlers still added, a NULL, unmapped or already-added handler while an id is free, and Inet's Term
  * while Apctl is initialized. */
 enum {
     NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_IDS, NET_APCTL_NOTE_FULL,
@@ -372,6 +372,9 @@ static uint32_t h_NetApctlAddHandler(CpuState *s) {
     if (handler == 0u)
         return hle_unmodelled_stop("sceNetApctlAddHandler", "with a NULL handler and a free id "
                                    "(UNMEASURED)");
+    if (!sr_inrange(handler))
+        return hle_unmodelled_stop("sceNetApctlAddHandler", "with unmapped handler 0x%08x and a free id "
+                                   "(UNMEASURED)", handler);
     net_apctl_note(NET_APCTL_NOTE_IDS, "PPSSPP-derived, not PSP-measured: sceNetApctlAddHandler (NID "
                                        "0x8abadd51) gives the lowest free handler id, from 0");
     s_netapctl_handler[free_id] = handler;
