@@ -732,6 +732,15 @@ class InstalledCopyGapTests(unittest.TestCase):
     def test_a_missing_build_commit_without_git_stays_unknown(self) -> None:
         self.assertIn("Source commit: unknown\n", self.about_for(build_commit=""))
 
+    def test_the_player_hands_the_report_the_commit_its_about_page_shows(self) -> None:
+        """Source-shape check (the repo's pattern for main.c, which has no unit seam): the player's report
+        thread passes NK_PLAYER_BUILD_COMMIT, the macro the About page shows, as --build-commit."""
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        start = main.index("static int SDLCALL player_report_thread_main(")
+        body = main[start:main.index("\n}\n", start)]
+        self.assertIn('argv[argc++] = "--build-commit";\n'
+                      "        argv[argc++] = NK_PLAYER_BUILD_COMMIT;\n", body)
+
     def test_run_doctor_starts_when_the_script_folder_is_not_on_the_path(self) -> None:
         """The player's embeddable Python does not put the script's folder on sys.path (PYTHONSAFEPATH
         models that): nk_doctor must still import its own modules beside it."""
