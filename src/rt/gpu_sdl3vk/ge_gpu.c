@@ -10014,7 +10014,13 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
         frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
     }
-    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);
+    /* The draw can cover device samples even when an axis spans no guest pixel centre.
+     * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
+    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
+    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
+    if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
+    const int guest_span = xb > xa && yb > ya;
+    if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
@@ -10036,7 +10042,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
     if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
-    if (hm_level0_candidate(&b) &&
+    if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))
         hm_level0_apply(&b);
@@ -10073,8 +10079,6 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    /* The quad: the covered pixels' edges, or for a corner off the grid the snapped corners. */
-    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb, sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
     if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
     put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
     put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
@@ -10106,9 +10110,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     if (!s_wing_dst) {
-        movie_note_write(s_cur, movie, 1, xa, ya, xb, yb);
+        movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
-        if (g_ace_hud_on) ace_hud_draw(&b, xa, ya, xb, yb);
+        if (g_ace_hud_on) ace_hud_draw(&b, sx0, sy0, sx1, sy1);
     }
     return cpu_profile_hook_leave(1);
 }
