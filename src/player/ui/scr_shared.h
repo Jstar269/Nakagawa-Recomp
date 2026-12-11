@@ -148,7 +148,7 @@ typedef struct {
 /* The online options are not built yet, so the wizard and Settings say so in one
    line where the Online mode switch and its News and Reports buttons were (#2007).
    The stored online_mode setting is unchanged; docs/ONLINE_FEATURES.md has the plan. */
-#define SCR_ONLINE_NOT_BUILT_LINE NK_UI_STR(SHARED_ONLINE_NOT_BUILT)
+#define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
 /* A user whose stored online_mode is On still gets the switch, with what it does now, so
