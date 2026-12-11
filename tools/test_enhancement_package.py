@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import codegen
 import codegen_llvm
 import enhancement_package
+import hle_sources
 import lowering_plan
 from enhancement_package import (
     AOT_ENHANCEMENT_PACKAGE_EPOCH,
@@ -9873,6 +9874,292 @@ class TestAcePartsLoad(_AcePartsFixture):
 def _synthetic_texture_digest(label: str) -> str:
     """A stand-in for a keyed texture digest: 64 lowercase hex digits no texture produced."""
     return hashlib.sha256(b"synthetic soft-shadow texture " + label.encode("ascii")).hexdigest()
+
+
+_TF_COUNTER = 0x08814000    # the synthetic wait loop's VBLANK counter (a word in main RAM)
+_TF_LOOP = [
+    # The loader's words from +16, where the import calls of the fixture were: the wait loop
+    # do { sceDisplayWaitVblankStart(); } while (counter < 2); counter = 0; with its jal at +8.
+    0x3C020881,   # +16 lui   v0, 0x0881
+    0x8C424000,   # +20 lw    v0, 0x4000(v0)      the counter
+    0x2C410002,   # +24 sltiu at, v0, 2           the vblank_wait_2_to_1 site
+    0x10200003,   # +28 beq   at, zero, +44       false leaves the loop
+    0x00000000,   # +32 nop
+    0x1000FFF8,   # +36 b     +8                  back to the wait
+    0x00000000,   # +40 nop
+    0x3C020881,   # +44 lui   v0, 0x0881
+    0xAC404000,   # +48 sw    zero, 0x4000(v0)    the counter's clear
+]
+
+
+class TestVblankWaitTestFirst(_AcePartsFixture):
+    """vblank_wait_test_first (ENHANCEMENT_CONTRACT.md section 9.2): the title's flip wait is a
+    do-while, so an update that overruns a VBLANK waited a whole extra period. With the transform the
+    loop's compare is tested before the wait: a late update starts at once, and still at most one
+    update runs per VBLANK. Every fixture is synthetic (tools/import_fixtures.build_text_stub_run_elf)."""
+
+    WAIT_OFFSET = 8
+    CMP_OFFSET = 24
+
+    def setUp(self) -> None:
+        import import_fixtures
+
+        self.data_off = int(import_fixtures.DATA_FILE_OFF)
+        raw, stubs = import_fixtures.build_text_stub_run_elf(
+            nids=[_ACE_WAIT_NID] + [_ACE_OTHER_NID + i for i in range(5)],
+            library="sceDisplay", late_callee=True)
+        self.data = bytearray(raw)
+        self.stub_wait, self.stub_other = stubs[0], stubs[1]
+        self.loader = _ACE_BASE + 8
+        self.callee = stubs[-1] + 8
+        for i, word in enumerate(_TF_LOOP):
+            self._put(self.loader + 16 + 4 * i, word)
+        self.elf = bytes(self.data)
+
+    def tf_package(self, **site_changes: Any) -> dict[str, Any]:
+        pkg = self.package(ace=False)
+        pkg["capabilities"] = ["count_x2", "vblank_wait_2_to_1", "vblank_wait_test_first"]
+        tested = {"id": "SYNTH_WAIT_FIRST", "function": "synth_loader", "insn_offset": self.WAIT_OFFSET,
+                  "stock_digest": self._digest("synth_loader", self.WAIT_OFFSET),
+                  "transform": "vblank_wait_test_first", "counter_site": "SYNTH_WAIT_CMP"}
+        tested.update(site_changes)
+        pkg["sites"] += [
+            {"id": "SYNTH_WAIT_CMP", "function": "synth_loader", "insn_offset": self.CMP_OFFSET,
+             "stock_digest": self._digest("synth_loader", self.CMP_OFFSET), "transform": "vblank_wait_2_to_1"},
+            tested,
+        ]
+        return pkg
+
+    def site_statement(self, tmp: Path, name: str, pkg: dict[str, Any] | None) -> str:
+        rc, output, files = self._codegen(tmp, name, pkg, self.symbols() if pkg is not None else None)
+        self.assertEqual(rc, 0, output)
+        lines = "\n".join(files.values()).splitlines()
+        site = self.loader + self.WAIT_OFFSET
+        at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{site:08x}u" in line)
+        end = next(i for i in range(at + 1, len(lines)) if f"sr_begin(s, 0x{site + 8:08x}u" in lines[i])
+        return "\n".join(lines[at:end])
+
+    def _pacing_exe(self, tmp: Path) -> tuple[Path, Path]:
+        """Compile the site's generated statement, with the package and without it (Authentic), into
+        a fake-clock pacing harness: VBLANKs every 16683 us raise the loop's counter, the wait call
+        blocks to the next VBLANK, and each logic update costs the time its argument gives."""
+        tested = self.site_statement(tmp, "tf", self.tf_package())
+        stock = self.site_statement(tmp, "authentic", None)
+        call = stock.splitlines()[-1]
+        self.assertIn(call, tested)                      # toggle off, the Authentic call runs
+        callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", call)
+        assert callee is not None, call
+        skip_helper = hle_sources.function_text("int sr_enhancement_wait_skip(")
+        exes = []
+        for name, statement in (("tf", tested), ("authentic", stock)):
+            harness = tmp / f"pacing_{name}.c"
+            harness.write_text(
+                "#include \"recomp.h\"\n"
+                "#include <stdio.h>\n#include <stdlib.h>\n"
+                "#undef SR_TAIL_DRAIN\n#define SR_TAIL_DRAIN(s) ((void)0)\n"
+                "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n"
+                "#define sr_aot_return_boundary_end(s) 0\n"
+                "#undef MEM_R32\n#define MEM_R32(a) guest_word(a)\n"
+                "#define PERIOD 16683ull\n"
+                "static int on, wait_permitted = 1;\n"
+                "int nk_enhancement_on(void) { return on; }\n"
+                "uint32_t nk_enhancement_updates;\n"
+                "static unsigned long long now, next_vblank = PERIOD, vblanks;\n"
+                "static uint32_t counter;\n"
+                "static unsigned waits, skips;\n"
+                "static CpuState *dispatch_guest;\n"
+                "static void site(CpuState *s);\n"
+                f"static uint32_t guest_word(uint32_t a) {{ if (a != 0x{_TF_COUNTER:08x}u) abort(); return counter; }}\n"
+                "/* The VBLANK handler counts each VBLANK start the clock passes. */\n"
+                "static void advance(unsigned long long t) {\n"
+                "    while (next_vblank <= t) { counter++; vblanks++; next_vblank += PERIOD; }\n"
+                "    now = t;\n"
+                "}\n"
+                f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
+                "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "void sched_delay_current_dispatching(uint64_t usec) {\n"
+                "    if (usec != 1u) abort();\n"
+                "    skips++;\n"
+                "    CpuState *nested = dispatch_guest;\n"
+                "    dispatch_guest = NULL;\n"
+                "    if (nested) site(nested);\n"
+                "}\n"
+                f"{skip_helper}\n"
+                f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                "/* argv: toggle, the loop's bound (1: the 60 Hz compare, 2: stock), then the cost of each\n"
+                " * update in us, repeated. Prints updates, waits, skips and 1 when an update ever began\n"
+                " * before a VBLANK of its own had come (more than one update per VBLANK). */\n"
+                "int main(int argc, char **argv) {\n"
+                "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                "    on = atoi(argv[1]);\n"
+                "    uint32_t bound = (uint32_t)atoi(argv[2]);\n"
+                "    if (argc == 4 && strcmp(argv[3], \"twice\") == 0) {\n"
+                "        counter = 1u; nk_enhancement_updates = 1u; site(s); site(s);\n"
+                "        printf(\"%u %u\\n\", waits, skips); return 0;\n"
+                "    }\n"
+                "    if (argc == 4 && strcmp(argv[3], \"reenter\") == 0) {\n"
+                "        CpuState nested = {0};\n"
+                "        counter = 1u; dispatch_guest = &nested; site(s);\n"
+                "        printf(\"%u %u %u %u\\n\", waits, skips, s->r[2], nested.r[2]); return 0;\n"
+                "    }\n"
+                "    if (argc == 4 && strcmp(argv[3], \"refuse\") == 0) {\n"
+                "        counter = 1u; wait_permitted = 0; site(s);\n"
+                "        printf(\"%u %u %u \", waits, skips, s->r[2]);\n"
+                "        wait_permitted = 1; site(s);\n"
+                "        printf(\"%u %u %u\\n\", waits, skips, s->r[2]); return 0;\n"
+                "    }\n"
+                "    if (argc == 4 && strcmp(argv[3], \"negative\") == 0) {\n"
+                "        counter = UINT32_MAX; site(s);\n"
+                "        printf(\"%u %u\\n\", waits, skips); return 0;\n"
+                "    }\n"
+                "    unsigned updates = 0, ahead = 0;\n"
+                "    while (vblanks < 600u) {\n"
+                "        nk_enhancement_updates++;\n"
+                "        advance(now + strtoull(argv[3 + updates % (unsigned)(argc - 3)], NULL, 10));\n"
+                "        do { site(s); } while (counter < bound);\n"
+                "        counter = 0u;\n"
+                "        updates++;\n"
+                "        if (updates > vblanks) ahead = 1;\n"
+                "    }\n"
+                "    printf(\"%u %u %u %u\\n\", updates, waits, skips, ahead);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            exe = tmp / f"pacing_{name}.exe"
+            assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+            built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                          "-Wno-misleading-indentation", "-Wno-unused-variable",
+                          f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness)],
+                         capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            exes.append(exe)
+        return exes[0], exes[1]
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_a_late_update_starts_at_once_and_never_more_than_one_per_vblank(self) -> None:
+        """Fake-clock pacing over 600 VBLANKs (10 s at 59.94 Hz). Before this transform, the 60 Hz
+        loop (bound 1) with the stock wait call drops to one update per two VBLANKs as soon as an
+        update overruns a period; with it, a late update starts at once."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tested, authentic = self._pacing_exe(Path(tmp_dir))
+
+            def run(exe: Path, *args: str) -> list[int]:
+                out = _run([str(exe), *args], check=True, capture_output=True, text=True).stdout
+                return [int(v) for v in out.split()]
+
+            # Every update fits a period: one per VBLANK, before and after; nothing is skipped.
+            self.assertEqual(run(authentic, "1", "1", "10000")[0], 600)
+            self.assertEqual(run(tested, "1", "1", "10000"), [600, 600, 0, 0])
+            # Every update takes 17 ms, 0.3 ms over a period. Before: two VBLANKs each, 30/s.
+            self.assertEqual(run(authentic, "1", "1", "17000")[0], 300)
+            updates, waits, skips, ahead = run(tested, "1", "1", "17000")
+            self.assertEqual(ahead, 0)                    # never more than one update per VBLANK
+            self.assertGreaterEqual(updates, 588)         # 600 * 16683 / 17000 = 588.8
+            self.assertEqual(skips + waits, updates)      # one wait or one skip per update
+            # 3 % of updates overrun (20 ms; the rest 10 ms). Before: each costs a whole extra period.
+            mixed = ["20000"] + ["10000"] * 32
+            before = run(authentic, "1", "1", *mixed)[0]
+            updates, _waits, skips, ahead = run(tested, "1", "1", *mixed)
+            self.assertLess(before, 583)
+            self.assertGreaterEqual(updates, 598)
+            self.assertEqual(ahead, 0)
+            self.assertGreater(skips, 0)
+            # Toggle off (stock bound 2), the site is the Authentic call: same updates, waits, no skip.
+            for costs in (["10000"], ["17000"], mixed):
+                with self.subTest(costs=costs[:2]):
+                    self.assertEqual(run(tested, "0", "2", *costs), run(authentic, "0", "2", *costs))
+                    self.assertEqual(run(tested, "0", "2", *costs)[2], 0)
+            # A second visit in the same logic update waits, whatever the counter says.
+            self.assertEqual(run(tested, "1", "1", "twice"), [1, 1])
+            self.assertEqual(run(authentic, "1", "1", "twice"), [2, 0])
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_wait_skip_reserves_update_at_dispatch_and_releases_on_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tested, _ = self._pacing_exe(Path(tmp_dir))
+            for mode, expected in (("reenter", [1, 1, 0, 7]), ("refuse", [1, 0, 7, 1, 1, 0])):
+                with self.subTest(mode=mode):
+                    out = _run([str(tested), "1", "1", mode], check=True, capture_output=True, text=True).stdout
+                    self.assertEqual([int(v) for v in out.split()], expected)
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_wait_skip_preserves_compare_signedness(self) -> None:
+        for opcode, expected in ((0x0A, [1, 0]), (0x0B, [0, 1])):
+            with self.subTest(opcode=opcode), tempfile.TemporaryDirectory() as tmp_dir:
+                self._put(self.loader + self.CMP_OFFSET, (opcode << 26) | (_TF_LOOP[2] & 0x03FFFFFF))
+                self.elf = bytes(self.data)
+                tested, _ = self._pacing_exe(Path(tmp_dir))
+                out = _run([str(tested), "1", "1", "negative"], check=True, capture_output=True, text=True).stdout
+                self.assertEqual([int(v) for v in out.split()], expected)
+
+    def test_package_refusals(self) -> None:
+        def refused(pkg: dict[str, Any]) -> str:
+            with self.assertRaises(enhancement_package.EnhancementPackageError) as ctx:
+                enhancement_package.validate_package(pkg)
+            return str(ctx.exception)
+
+        self.assertIn("vblank_wait_test_first needs counter_site", refused(self.tf_package(counter_site=None)))
+        self.assertIn("must name a vblank_wait_2_to_1 site", refused(self.tf_package(counter_site="SYNTH_COUNT")))
+        self.assertIn("must name a vblank_wait_2_to_1 site", refused(self.tf_package(counter_site="NO_SUCH")))
+        no_boundary = self.tf_package()
+        del no_boundary["update_boundary"]
+        self.assertIn("vblank_wait_test_first site must declare update_boundary", refused(no_boundary))
+        other = self.tf_package()
+        other["sites"][1]["counter_site"] = "SYNTH_WAIT_CMP"
+        self.assertIn("counter_site belongs only to vblank_wait_test_first", refused(other))
+
+    def test_resolver_and_codegen_refusals(self) -> None:
+        cases = [
+            # The jal reaches another import: codegen refuses (it owns the import table).
+            (self.loader + 8, 0x0C000000 | ((self.stub_other >> 2) & 0x03FFFFFF),
+             "vblank_wait_test_first needs a jal to the sceDisplayWaitVblankStart import stub"),
+            # The loop never clears its counter.
+            (self.loader + 48, 0, "no sw $zero clears the counter"),
+            # Nothing branches back to the wait: not a wait loop.
+            (self.loader + 36, 0, "so it is not a wait loop"),
+            # The compare's register is not the loaded counter.
+            (self.loader + 20, 0x24020005, "is not loaded by an lw from an absolute address"),
+            # False does not leave the loop forward.
+            (self.loader + 28, 0x1420FFF7, "is not a forward beq"),
+            # Even at the original forward target, bne exits on true instead of false.
+            (self.loader + 28, 0x14200003, "is not a forward beq"),
+        ]
+        for addr, word, message in cases:
+            with self.subTest(word=f"0x{word:08x}", message=message), tempfile.TemporaryDirectory() as tmp_dir:
+                saved = bytes(self.data)
+                self._put(addr, word)
+                self.elf = bytes(self.data)
+                try:
+                    rc, output, _files = self._codegen(Path(tmp_dir), "refused", self.tf_package(), self.symbols())
+                finally:
+                    self.data = bytearray(saved)
+                    self.elf = saved
+                self.assertEqual(rc, 1, output)
+                self.assertIn(message, output)
+
+    def test_exit_branch_cannot_bypass_counter_clear(self) -> None:
+        self._put(self.loader + 44, 0x10000002)  # b +56
+        self._put(self.loader + 48, _TF_LOOP[-2])  # lui in the delay slot
+        self._put(self.loader + 52, _TF_LOOP[-1])  # sw zero on the skipped path
+        self.elf = bytes(self.data)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rc, output, files = self._codegen(Path(tmp_dir), "bypass", self.tf_package(), self.symbols())
+        self.assertEqual(rc, 1, output)
+        self.assertIn("no sw $zero clears the counter", output)
+        self.assertFalse(files)
+
+    def test_exit_cannot_clear_counter_through_clobbered_base(self) -> None:
+        self._put(self.loader + 48, 0x24420004)  # addiu v0, v0, 4 after the exit's lui
+        self._put(self.loader + 52, _TF_LOOP[-1])  # sw zero now clears the adjacent word
+        self.elf = bytes(self.data)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rc, output, files = self._codegen(Path(tmp_dir), "clobber", self.tf_package(), self.symbols())
+        self.assertEqual(rc, 1, output)
+        self.assertIn("no sw $zero clears the counter", output)
+        self.assertFalse(files)
 
 
 class TestAcePartsSoftShadows(_AcePartsFixture):
