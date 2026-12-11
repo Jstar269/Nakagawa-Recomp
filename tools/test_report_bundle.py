@@ -699,6 +699,59 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
 
 
+class InstalledCopyGapTests(unittest.TestCase):
+    """#4316: a report from an installed copy (no .git, no --region) and nk_doctor under embeddable Python."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.fx = Fixture(self.base)
+        # The staged layout: a folder with tools/ and no .git, as tools/stage_install.py exports it.
+        self.staged = self.base / "staged"
+        (self.staged / "tools").mkdir(parents=True)
+        (self.staged / "tools" / "nk_cli.py").write_text("# staged\n", encoding="utf-8")
+
+    def about_for(self, **kwargs: object) -> str:
+        plan = rb.build_plan(self.fx.inputs(**kwargs), IDENTITY, self.staged, now=NOW, doctor=no_doctor,
+                             gpu=no_gpu, memory=lambda: 16 * 1024 ** 3)
+        return next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
+
+    def test_about_names_the_build_commit_and_the_region_of_the_disc_id(self) -> None:
+        """about.txt takes the commit the player was built from, and the region the disc id states."""
+        about = self.about_for(title_id="ULUS10041", region="", build_commit="0123abc")
+        self.assertIn("Source commit: 0123abc\n", about)
+        self.assertIn("Region: NA\n", about)
+
+    def test_a_region_given_by_the_caller_wins_over_the_disc_id(self) -> None:
+        self.assertIn("Region: EU\n", self.about_for(title_id="ULUS10041", region="EU"))
+
+    def test_an_unlisted_disc_id_region_stays_unknown(self) -> None:
+        self.assertIn("Region: unknown\n", self.about_for(title_id="TEST00001", region=""))
+
+    def test_a_missing_build_commit_without_git_stays_unknown(self) -> None:
+        self.assertIn("Source commit: unknown\n", self.about_for(build_commit=""))
+
+    def test_run_doctor_starts_when_the_script_folder_is_not_on_the_path(self) -> None:
+        """The player's embeddable Python does not put the script's folder on sys.path (PYTHONSAFEPATH
+        models that): nk_doctor must still import its own modules beside it."""
+        root = self.base / "doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "doctor_helper_4316.py").write_text("ANSWER = '{\"ok\": true}'\n", encoding="utf-8")
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import doctor_helper_4316\nprint(doctor_helper_4316.ANSWER)\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONSAFEPATH": "1"}):
+            self.assertEqual(rb.run_doctor(root), '{"ok": true}')
+
+    def test_run_doctor_says_why_it_printed_nothing(self) -> None:
+        root = self.base / "crash-doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import sys\nsys.exit('the check could not start')\n", encoding="utf-8")
+        self.assertEqual(rb.run_doctor(root),
+                         "nk_doctor printed nothing (exit 1): the check could not start.")
+
+
 class NoNetworkTests(unittest.TestCase):
     def test_module_imports_no_network_library(self) -> None:
         tree = ast.parse((ROOT / "tools" / "nk_core" / "report_bundle.py").read_text(encoding="utf-8"))

@@ -288,6 +288,8 @@ class ReportInputs:
     title_name: str = ""
     region: str = ""
     flight_recorder: Path | None = None
+    #: The source commit the player was built from (its About page shows it); "" when unknown.
+    build_commit: str = ""
 
 
 def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
@@ -304,6 +306,8 @@ def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
 
 
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+#: The build commit the player's About page shows: a short or full hex object id.
+_COMMIT_OK = re.compile(r"^[0-9a-f]{4,64}$")
 
 
 def _slug(text: str, fallback: str) -> str:
@@ -409,13 +413,36 @@ def run_doctor(project_root: Path, timeout: float = 90.0) -> str:
     script = project_root / "tools" / "nk_doctor.py"
     if not script.is_file():
         return "nk_doctor is not installed beside this player; no results."
+    # The player runs this Python as an embeddable distribution, which does not put the script's
+    # folder on sys.path, so nk_doctor could not import its own modules (#4316). The folder is
+    # added here, and the error text is kept so a failure says what it was.
+    launcher = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')")
     try:
-        done = subprocess.run([sys.executable, str(script), "--json"], capture_output=True,
-                              text=True, timeout=timeout, cwd=str(project_root), check=False)
+        done = subprocess.run([sys.executable, "-c", launcher, str(script.parent), str(script), "--json"],
+                              capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, cwd=str(project_root), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"nk_doctor could not run: {exc}"
     text = done.stdout.strip()
-    return text if text else f"nk_doctor printed nothing (exit {done.returncode})."
+    if text:
+        return text
+    reason = next((line.strip() for line in reversed(done.stderr.splitlines()) if line.strip()), "")
+    return f"nk_doctor printed nothing (exit {done.returncode})" + (f": {reason}" if reason else "") + "."
+
+
+#: The region a disc id states, named as the player's disc check names it (tools/nk_core/iso_inspect.py).
+_REGION_BY_PREFIX = (("UCUS", "NA"), ("ULUS", "NA"), ("UCES", "EU"), ("ULES", "EU"),
+                     ("UCJS", "JP"), ("ULJS", "JP"), ("UCAS", "ASIA"), ("ULAS", "ASIA"))
+
+
+def disc_region(title_id: str) -> str:
+    """The region a PSP disc id states, or "" when it states none."""
+    upper = title_id.upper()
+    for prefix, region in _REGION_BY_PREFIX:
+        if upper.startswith(prefix):
+            return region
+    return ""
 
 
 def _memory_bytes() -> int | None:
@@ -468,8 +495,9 @@ def _gpu_lines() -> list[str]:
     return lines[:4]
 
 
-def _project_identity(project_root: Path) -> tuple[str, str]:
-    """The Nakagawa version and source commit, best effort."""
+def _project_identity(project_root: Path, build_commit: str = "") -> tuple[str, str]:
+    """The Nakagawa version and source commit, best effort. The commit is the player's own
+    (the About page's) when it was given; an installed copy has no git folder to ask (#4316)."""
     version = "unknown"
     header = project_root / "src" / "player" / "ui" / "player_ui_nk.h"
     try:
@@ -478,6 +506,8 @@ def _project_identity(project_root: Path) -> tuple[str, str]:
             version = match.group(1)
     except OSError:
         pass
+    if build_commit:
+        return version, build_commit
     commit = "unknown"
     try:
         done = subprocess.run(["git", "-C", str(project_root), "rev-parse", "--short=12", "HEAD"],
@@ -501,7 +531,7 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
                 now: _dt.datetime, gpu: Callable[[], list[str]] = _gpu_lines,
                 memory: Callable[[], int | None] = _memory_bytes) -> str:
     """``about.txt``: versions, machine, title, package state and the file list with times."""
-    version, commit = _project_identity(project_root)
+    version, commit = _project_identity(project_root, inputs.build_commit)
     ram = memory()
     lines = [
         "Nakagawa Recomp problem report",
@@ -524,7 +554,7 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     lines += [
         f"Title id: {inputs.title_id or 'none chosen'}",
         f"Title name: {inputs.title_name or 'none chosen'}",
-        f"Region: {inputs.region or 'unknown'}",
+        f"Region: {inputs.region or disc_region(inputs.title_id) or 'unknown'}",
         f"Package state: {package_state(inputs)}",
         "",
         "Files in this report:",
@@ -552,6 +582,8 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
     now = now or _dt.datetime.now(_dt.timezone.utc)
     if inputs.title_id and not _ID_OK.match(inputs.title_id):
         raise ReportError("The title id may hold only letters, digits, '-' and '_' (at most 32).")
+    if inputs.build_commit and not _COMMIT_OK.match(inputs.build_commit):
+        raise ReportError("The build commit may hold only lowercase hex digits (4 to 64).")
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     slug = _slug(inputs.title_name or inputs.title_id, "launcher")
     plan = BundlePlan(archive_name=f"{stamp}-{slug}.zip")
