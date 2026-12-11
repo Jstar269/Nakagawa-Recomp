@@ -1,5 +1,7 @@
 # Setup: requirements, install and build
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 Windows 11 x64 remains the supported desktop baseline. On Linux, a test route runs
 the two showcase demos without a screen. To play a game you own, start with
 [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md). For development, see
@@ -378,7 +380,8 @@ the commit exported into `source/` and stops with `INSTALL_PLAYER_SOURCE_MISMATC
 for another commit or an unfinished build; pass `--allow-player-source-mismatch` to downgrade that stop to a
 warning (executables without a stamp warn and still stage).
 
-**Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)). To start a game from Steam
+**Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)), on Windows and Linux; the
+player does not offer it on Android or macOS, where it cannot find Steam. To start a game from Steam
 (for Steam Input, Big Picture or a handheld), exit Steam, open the game's page in the player, and choose
 **Add to Steam**. Choose the Steam account if more than one has signed in on this system, then **Add to Steam**
 again. The shortcut starts the player executable with `--launch-title=<disc ID>` from the player's own folder, which
@@ -1115,7 +1118,7 @@ A file that covers both kana and Hangul, or neither, names no slot and is skippe
 
 If you already copied your own PSP's fonts into a folder for another program, point the import at that folder; replacement fonts that other programs ship in place of a PSP's are accepted too, but they are shown as stand-ins, never as your PSP's own.
 
-Fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
+Your PSP's own system fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
 
 #### Copying the fonts from your PSP
 
@@ -1209,7 +1212,7 @@ To verify that system fonts are in place:
    - **REMOVE IMPORTED FONTS** removes the imports.
 
    Each button reports its outcome on that page. The setup wizard's **Fonts and display** step shows the same line and has the same three buttons. Both work with a keyboard, a mouse or a controller.
-4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. The game starts either way.
+4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
 
 ## 3. Build
 
@@ -2223,7 +2226,7 @@ check (the one slow step).
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |

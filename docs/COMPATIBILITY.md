@@ -1,7 +1,9 @@
 # Compatibility
 
 Status: CURRENT. This page says how far each tested game, and each part of the PSP, gets in Nakagawa Recomp today,
-and what still needs work, with the issue that tracks it. Nakagawa never fakes what it can't do yet. When a game needs something Nakagawa
+and what still needs work, with the issue that tracks it. Nakagawa is built not to fake what it can't do yet; one
+known exception is the PSP's sound reverb (SAS effect), which a game can turn on and gets success with no reverb
+played and no log line ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something Nakagawa
 doesn't support, it usually stops and names the missing piece, but not always: some games end without naming a
 cause, and some keep running on a black screen ([whole library](#whole-library)). This page lists those stopping
 points.
@@ -248,7 +250,7 @@ listed disc whose hashes match no dump of it is labelled **Modified** on its own
 before its move to `redump.info`, such as the 2026-06-13 list the summary below was made with) names no disc
 IDs; with one, a modified image is **Modified** only when its retail disc is verified in the same library, and
 otherwise **Unknown**. Unknown means the image isn't shown to be a retail dump; it doesn't mean the image is
-modified or bad. A summary names the settings its discs were built with
+modified or bad. A summary names the settings its discs were run with
 (the commit, the time budget per disc and the first launch's time limit), and two summaries are compared only where
 those match.
 
@@ -318,7 +320,8 @@ later counts are higher. The [showcase video](https://youtu.be/mddOVOH1U6g) show
 ## Subsystem compatibility
 
 Each row comes from the maintained engineering contracts and the live GitHub issues. Where an API or feature isn't
-supported, Nakagawa Recomp stops at a named point instead of pretending it worked.
+supported, Nakagawa Recomp stops at a named point instead of pretending it worked; the known exception is the SAS
+reverb ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 | Subsystem | State | Current capability & boundaries | Tracking issue |
 | :--- | :--- | :--- | :--- |

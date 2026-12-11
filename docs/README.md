@@ -6,6 +6,8 @@ for open work. Private run notes and legal review documents are kept outside thi
 public repository on purpose, while pages clearly marked as historical stay here
 as a record.
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 ## For players
 
 Start here if you want to play or try the project rather than change it:

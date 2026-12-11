@@ -905,7 +905,8 @@ class CiPathAdversarialTests(unittest.TestCase):
             ("tools/test_pgd_c.py", "false"),
             ("tools/test_sdkver_c.py", "true"),
             ("tools/test_vfs_c.py", "true"),
-            ("tools/test_native_driver_hardening.py", "false"),
+            # Named by contrib_check.py (TREE_READER_HOSTED_ONLY and the TestRuntimeSetjmp class entry, #3320).
+            ("tools/test_native_driver_hardening.py", "true"),
             ("tools/test_ref_run_elf_hardening.py", "false"),
             ("tools/test_savedata_spans.py", "true"),
             ("tools/test_sched_invariants.py", "true"),
