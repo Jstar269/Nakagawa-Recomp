@@ -1526,6 +1526,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t op) {
 
 static int s_checks;
 static int s_failures;
+static int s_skipped_cases;
 static void expect(int condition, const char *description) {
     s_checks++;
     if (!condition) {
@@ -1533,6 +1534,42 @@ static void expect(int condition, const char *description) {
         fprintf(stderr, "FAIL: %s\n", description);
     }
 }
+
+#ifndef _WIN32
+/* Whether this host leaves a chmod 0 directory and a chmod 0 file readable (root, or a filesystem
+ * that ignores mode bits), measured on its own scratch entries next to `base`. A skip for
+ * "chmod 0 left it readable" must be backed by this: it is what makes a probe that wrongly says
+ * "readable" on a host that enforces mode bits fail instead of turning the case into a silent
+ * pass (#3619). A scratch entry that cannot be made counts as "enforced", so the skip fails. */
+static int sdt_host_ignores_mode_bits(const char *base) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    char folder[1100], file[1120];
+    int ignored = 0;
+    snprintf(folder, sizeof(folder), "%s.nk-modeprobe", base);
+    snprintf(file, sizeof(file), "%s/f", folder);
+    if (mkdir(folder, 0755) == 0) {
+        FILE *made = fopen(file, "wb");
+        if (made) {
+            fclose(made);
+            if (chmod(file, 0) == 0 && chmod(folder, 0) == 0) {
+                DIR *listed = opendir(folder);
+                chmod(folder, 0755);
+                FILE *read = fopen(file, "rb");
+                ignored = listed != NULL && read != NULL;
+                if (listed) closedir(listed);
+                if (read) fclose(read);
+            }
+            chmod(file, 0644);
+            remove(file);
+        }
+        chmod(folder, 0755);
+        rmdir(folder);
+    }
+    cached = ignored;
+    return cached;
+}
+#endif
 
 static void title_hle_write_cstr(uint32_t addr, const char *text) {
     size_t i = 0;
@@ -20815,10 +20852,13 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
             if (planted) {
                 DIR *probe = opendir(dir);
                 const int readable = probe != NULL;
-                const int denied = !readable && errno == EACCES;
+                const int denied = !readable && (errno == EACCES || errno == EPERM);
                 if (probe) closedir(probe);
                 if (readable) {
                     chmod(dir, 0755);
+                    ++s_skipped_cases;
+                    expect(sdt_host_ignores_mode_bits(root),
+                           "the unreadable-directory skip applies only where chmod 0 leaves a directory readable");
                     fprintf(stderr,
                             "SKIP: unreadable-directory save fixture: chmod(dir, 0) left the "
                             "directory readable (root, or a filesystem that ignores mode bits); "
@@ -20834,7 +20874,7 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                            "FILES, and its data is kept");
                 } else {
                     chmod(dir, 0755);
-                    expect(0, "opening the unreadable save directory fails with EACCES");
+                    expect(0, "opening the unreadable save directory fails with EACCES or EPERM");
                 }
             }
         }
@@ -26664,16 +26704,23 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
             expect(0, reason);
         } else {
             FILE *probe = fopen(SYSREG_SCRATCH_FILE, "rb");
+            const int open_errno = errno;
             if (probe) {
                 fclose(probe);
                 chmod(SYSREG_SCRATCH_FILE, 0644);
                 skipped = 1;
+                ++s_skipped_cases;
+                expect(sdt_host_ignores_mode_bits(SYSREG_SCRATCH_FILE),
+                       "the unreadable-overlay skip applies only where chmod 0 leaves a file readable");
                 fprintf(stderr,
                         "SKIP: the unreadable-overlay case: chmod 0 left the overlay readable "
                         "(root, or a filesystem that ignores mode bits); the case did not run "
                         "(#3619)\n");
-            } else {
+            } else if (open_errno == EACCES || open_errno == EPERM) {
                 locked = 1;
+            } else {
+                chmod(SYSREG_SCRATCH_FILE, 0644);
+                expect(0, "opening the unreadable overlay fails with EACCES or EPERM");
             }
         }
 #endif
@@ -80940,8 +80987,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     check_coroutine_lifecycle();
 
-    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures\n",
-            s_checks, s_failures);
+    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures", s_checks, s_failures);
+    if (s_skipped_cases) fprintf(stderr, ", %d skipped (#3619)", s_skipped_cases);
+    fputc(10, stderr);
     free(g_mem_base);
     return s_failures ? 1 : 0;
 }
