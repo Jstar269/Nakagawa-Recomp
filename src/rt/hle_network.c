@@ -98,6 +98,16 @@ typedef enum {
 static NetResolverState s_netresolver_state;
 static int s_netresolver_init_noted;
 static int s_netresolver_duplicate_noted;
+/* sceNetApctl's lifecycle in the same shape as the resolver's (see h_NetApctlInit). */
+typedef enum {
+    NET_APCTL_UNSTARTED,
+    NET_APCTL_ACTIVE,
+    NET_APCTL_TERMINATED,
+    NET_APCTL_INET_ENDED,
+} NetApctlLifecycle;
+#define NET_APCTL_HANDLER_MAX 2u
+static NetApctlLifecycle s_netapctl_state;
+static uint32_t s_netapctl_handler[NET_APCTL_HANDLER_MAX]; /* entry address; 0 is a free id */
 
 int hle_net_inet_initialized(void) { return s_netinet_inited; }
 
@@ -180,8 +190,12 @@ static uint32_t h_NetInetTerm(CpuState *s) {
         return hle_unmodelled_stop("sceNetInetTerm", "before a successful sceNetInetInit (UNMEASURED)");
     if (s_netresolver_state == NET_RESOLVER_ACTIVE)
         return hle_unmodelled_stop("sceNetInetTerm", "while sceNetResolver is initialized (UNMEASURED teardown order)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetInetTerm", "while sceNetApctl is initialized (UNMEASURED teardown order)");
     if (s_netresolver_state == NET_RESOLVER_TERMINATED)
         s_netresolver_state = NET_RESOLVER_INET_ENDED;
+    if (s_netapctl_state == NET_APCTL_TERMINATED)
+        s_netapctl_state = NET_APCTL_INET_ENDED;
     s_netinet_inited = 0;
     return 0u;
 }
@@ -196,15 +210,30 @@ static uint32_t h_NetInetTerm(CpuState *s) {
  * cell based on PPSSPP cdf563b85c42c275ec2835a0883f48d63a9c9406,
  * Core/HLE/sceNetResolver.cpp:sceNetResolverInit, which consults only the
  * initialized flag. The empty history is reference-derived, not a PSP
- * measurement. Resolver objects and DNS have separate imports. */
-static int net_resolver_offline_stack_ready(CpuState *s) {
+ * measurement. Resolver objects and DNS have separate imports. The probe ran
+ * the resolver after sceNetApctl's Term; with Apctl initialized each library
+ * consults only its own state, as in PPSSPP (net_apctl_resolver_overlap_note). */
+static int net_offline_inet_stack_ready(CpuState *s) {
     return s_netinet_inited && !adhocctl_inited() && h_WlanOn(s);
 }
 
+/* #4317: the resolver and Apctl initialized at once (a game may start Apctl after the resolver,
+ * which the recordings never do). No recording covers it; PPSSPP's sceNetResolverInit and
+ * sceNetApctlInit each consult only their own initialized flag (3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceNet.cpp;
+ * cdf563b85c42c275ec2835a0883f48d63a9c9406, Core/HLE/sceNetResolver.cpp). */
+static int s_netapctl_overlap_noted;
+static void net_apctl_resolver_overlap_note(void) {
+    if (s_netapctl_overlap_noted) return;
+    s_netapctl_overlap_noted = 1;
+    fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceNetResolver and sceNetApctl "
+                    "initialized at once, each answering from its own state\n");
+}
+
 static uint32_t h_NetResolverInit(CpuState *s) {
-    if (!net_resolver_offline_stack_ready(s))
+    if (!net_offline_inet_stack_ready(s))
         return hle_unmodelled_stop("sceNetResolverInit",
                                    "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE) net_apctl_resolver_overlap_note();
     if (s_netresolver_state == NET_RESOLVER_ACTIVE) {
         if (!s_netresolver_duplicate_noted) {
             s_netresolver_duplicate_noted = 1;
@@ -225,14 +254,148 @@ static uint32_t h_NetResolverInit(CpuState *s) {
 }
 
 static uint32_t h_NetResolverTerm(CpuState *s) {
-    if (!net_resolver_offline_stack_ready(s))
+    if (!net_offline_inet_stack_ready(s))
         return hle_unmodelled_stop("sceNetResolverTerm",
                                    "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE) net_apctl_resolver_overlap_note();
     if (s_netresolver_state == NET_RESOLVER_UNSTARTED ||
         s_netresolver_state == NET_RESOLVER_INET_ENDED)
         return hle_unmodelled_stop("sceNetResolverTerm",
                                    "before a successful Init in this Inet lifetime (UNMEASURED)");
     s_netresolver_state = NET_RESOLVER_TERMINATED;
+    return 0u;
+}
+
+/* ---- Disconnected sceNetApctl lifecycle and handlers (#4317). The access-point control library
+ * with no access point connected, in the stack the resolver cells above need (COMMON/INET, core
+ * Net and Inet ready, the WLAN switch on, no ad hoc control library). PSPAutotests
+ * e37443a681c6a4d562f32b6b48e1f4e36cd69c97 records on a PSP, with sceNetApctlInit(0x1600, 0x30):
+ * tests/net/adhoc/apctlinit: Init 0, Init again 0x80410a01, Term 0, Term again 0, and Init after
+ * Term 0, all in one Inet lifetime; tests/net/inet/offline: AddHandler gives an id, one more
+ * handler is added, and with those two in, the second function again and NULL return 0x80410a0f;
+ * DelHandler 0, again on the freed id 0x80410a09, the freed id is given again, and ids 100 and -1
+ * return 0x80410a82.
+ *
+ * No access point ever connects here, so the library stays disconnected and no handler is ever
+ * called: a game learns there is no network from its connection dialog (sceUtilityNetconf, which
+ * finishes CANCELLED). The library's thread is not created. PPSSPP-derived, not PSP-measured
+ * (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceNet.cpp,
+ * sceNetApctlInit, NetApctl_AddHandler and sceNetApctlDelHandler): Init with a stack size and
+ * priority other than the recorded pair returns 0 as well (here only within a user thread's
+ * priorities 0x08-0x77 and stacks from 0x200), the ids themselves (the lowest free one, from 0),
+ * 0x80410a0f for any other function once two are in, and the bad-id range of DelHandler (every
+ * id from the two-handler limit up). Each derived cell
+ * and each modelled error is noted once per run. Every other cell stops by name: Apctl outside
+ * that stack, Term before an Init in this Inet lifetime, Init in a later Inet lifetime, Term with
+ * handlers still added, a NULL handler or one already added while an id is free, and Inet's Term
+ * while Apctl is initialized. */
+enum {
+    NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_IDS, NET_APCTL_NOTE_FULL,
+    NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_COUNT
+};
+static int s_netapctl_noted[NET_APCTL_NOTE_COUNT];
+static void net_apctl_note(int cell, const char *line) {
+    if (s_netapctl_noted[cell]) return;
+    s_netapctl_noted[cell] = 1;
+    fprintf(stderr, "HLE: %s\n", line);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_net_apctl_note_reset(void) {
+    memset(s_netapctl_noted, 0, sizeof(s_netapctl_noted));
+    s_netapctl_overlap_noted = 0;
+}
+#endif
+
+static uint32_t h_NetApctlInit(CpuState *s) {
+    const uint32_t stack_size = A0, priority = A1;
+    if (!net_offline_inet_stack_ready(s))
+        return hle_unmodelled_stop("sceNetApctlInit",
+                                   "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE) {
+        net_apctl_note(NET_APCTL_NOTE_DUPLICATE, "sceNetApctlInit (NID 0xe2f91f9b): duplicate Init "
+                                                 "returns 0x80410a01 (already initialized)");
+        return 0x80410a01u;
+    }
+    if (s_netapctl_state == NET_APCTL_INET_ENDED)
+        return hle_unmodelled_stop("sceNetApctlInit", "in a later Inet lifetime than its Term "
+                                   "(UNMEASURED re-init order)");
+    if (priority < 0x08u || priority > 0x77u || stack_size < 0x200u)
+        return hle_unmodelled_stop("sceNetApctlInit", "with stack size 0x%x and priority 0x%x "
+                                   "(UNMEASURED: no user thread takes them)", stack_size, priority);
+    if (stack_size != 0x1600u || priority != 0x30u)
+        net_apctl_note(NET_APCTL_NOTE_ARGS, "PPSSPP-derived, not PSP-measured: sceNetApctlInit (NID "
+                                            "0xe2f91f9b) returns 0 with a stack size and priority "
+                                            "other than the recorded 0x1600 and 0x30");
+    if (s_netresolver_state == NET_RESOLVER_ACTIVE) net_apctl_resolver_overlap_note();
+    s_netapctl_state = NET_APCTL_ACTIVE;
+    return 0u;
+}
+
+static uint32_t h_NetApctlTerm(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s))
+        return hle_unmodelled_stop("sceNetApctlTerm",
+                                   "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_UNSTARTED || s_netapctl_state == NET_APCTL_INET_ENDED)
+        return hle_unmodelled_stop("sceNetApctlTerm", "before a successful Init in this Inet lifetime "
+                                   "(UNMEASURED)");
+    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++)
+        if (s_netapctl_handler[id])
+            return hle_unmodelled_stop("sceNetApctlTerm", "with handler %u still added (UNMEASURED: "
+                                       "the recording deletes its handlers first)", (unsigned)id);
+    s_netapctl_state = NET_APCTL_TERMINATED;
+    return 0u;
+}
+
+/* sceNetApctlAddHandler(handler, arg): the handler is kept only to give its id back to
+ * DelHandler; with no access point it is never called, so its argument is not kept. The full
+ * table is checked first: the recording's 0x80410a0f answers both a function already added and
+ * NULL once two handlers are in, so neither can be told apart from the limit there. */
+static uint32_t h_NetApctlAddHandler(CpuState *s) {
+    const uint32_t handler = A0;
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlAddHandler", "outside an initialized sceNetApctl "
+                                   "(UNMEASURED)");
+    uint32_t free_id = NET_APCTL_HANDLER_MAX;
+    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX && free_id == NET_APCTL_HANDLER_MAX; id++)
+        if (!s_netapctl_handler[id]) free_id = id;
+    if (free_id == NET_APCTL_HANDLER_MAX) {
+        net_apctl_note(NET_APCTL_NOTE_FULL, "sceNetApctlAddHandler (NID 0x8abadd51): with two handlers "
+                                            "added, another returns 0x80410a0f (too many handlers; "
+                                            "measured for a function already added and for NULL, for "
+                                            "any other function PPSSPP-derived, not PSP-measured)");
+        return 0x80410a0fu;
+    }
+    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++)
+        if (handler != 0u && s_netapctl_handler[id] == handler)
+            return hle_unmodelled_stop("sceNetApctlAddHandler", "with handler 0x%08x already added "
+                                       "and a free id (UNMEASURED)", handler);
+    if (handler == 0u)
+        return hle_unmodelled_stop("sceNetApctlAddHandler", "with a NULL handler and a free id "
+                                   "(UNMEASURED)");
+    net_apctl_note(NET_APCTL_NOTE_IDS, "PPSSPP-derived, not PSP-measured: sceNetApctlAddHandler (NID "
+                                       "0x8abadd51) gives the lowest free handler id, from 0");
+    s_netapctl_handler[free_id] = handler;
+    return free_id;
+}
+
+static uint32_t h_NetApctlDelHandler(CpuState *s) {
+    const uint32_t id = A0;
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlDelHandler", "outside an initialized sceNetApctl "
+                                   "(UNMEASURED)");
+    if (id >= NET_APCTL_HANDLER_MAX) {
+        net_apctl_note(NET_APCTL_NOTE_BAD_ID, "sceNetApctlDelHandler (NID 0x5963991b): an id that no "
+                                              "handler can have returns 0x80410a82 (measured for 100 "
+                                              "and -1; the range from 2 up is PPSSPP-derived, not "
+                                              "PSP-measured)");
+        return 0x80410a82u;
+    }
+    if (!s_netapctl_handler[id]) {
+        net_apctl_note(NET_APCTL_NOTE_FREE_ID, "sceNetApctlDelHandler (NID 0x5963991b): a free handler "
+                                               "id returns 0x80410a09");
+        return 0x80410a09u;
+    }
+    s_netapctl_handler[id] = 0u;
     return 0u;
 }
 
@@ -4029,6 +4192,8 @@ static uint32_t h_NetAdhocMatchingGetPoolStat(CpuState *s) {
 void hle_net_reset(void) {
     s_netinet_inited = 0;
     s_netresolver_state = NET_RESOLVER_UNSTARTED;
+    s_netapctl_state = NET_APCTL_UNSTARTED;
+    memset(s_netapctl_handler, 0, sizeof(s_netapctl_handler));
     adhoc_close_sockets_and_matching();
     adhoc_release_transport();
     s_netlib.inited = 0;
@@ -4079,6 +4244,10 @@ void hle_register_unregistered_import_network_1(void) {
     sr_hle_register(0xa9ed66b9u, "sceNetInetTerm", h_NetInetTerm);
     sr_hle_register(0xf3370e61u, "sceNetResolverInit", h_NetResolverInit);
     sr_hle_register(0x6138194au, "sceNetResolverTerm", h_NetResolverTerm);
+    sr_hle_register(0xe2f91f9bu, "sceNetApctlInit", h_NetApctlInit);
+    sr_hle_register(0xb3edd0ecu, "sceNetApctlTerm", h_NetApctlTerm);
+    sr_hle_register(0x8abadd51u, "sceNetApctlAddHandler", h_NetApctlAddHandler);
+    sr_hle_register(0x5963991bu, "sceNetApctlDelHandler", h_NetApctlDelHandler);
     /* The net stack's thread and memory bookkeeping, and ad hoc discovery, which has no peers to
      * find, stay refused with the offline network code 0x80010086 (SCE_KERNEL_ERROR_ERRNO_
      * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
@@ -4095,9 +4264,6 @@ void hle_register_unregistered_import_network_1(void) {
     /* The SSL library has no handler in this runtime, which has no network stack. sceSslEnd follows
      * the same offline policy as the HTTP family (0x80010086); the other SSL calls are not modelled. */
     sr_hle_register_unsupported(0x191cdeffu, "sceSslEnd", 0x80010086u);
-    /* sceNetApctl is the access-point control library; with no network stack the runtime refuses its
-     * handler calls under the offline network policy (0x80010086). */
-    sr_hle_register_unsupported(0x5963991bu, "sceNetApctlDelHandler", 0x80010086u);
     /* The public ad hoc libraries (#1139 phase 0) sit above sceNet: the PSPSDK prototypes in
      * pspnet_adhoc.h (22), pspnet_adhocctl.h (21) and pspnet_adhocmatching.h (16), each NID
      * sha1(name) as tools/nid_corpus.json records for its pspsdk-sourced names. With no network

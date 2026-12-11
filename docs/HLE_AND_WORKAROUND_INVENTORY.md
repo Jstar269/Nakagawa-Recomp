@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **725** (dedicated **675**, fake_success **3**, controlled_unsupported **47**).
-Semantic handler census: **652** handlers across **30** API families, covering **682** handler-associated NID registrations.
+Registered NIDs: **728** (dedicated **679**, fake_success **3**, controlled_unsupported **46**).
+Semantic handler census: **656** handlers across **30** API families, covering **686** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 425 | 438 |
+| `partial` | 429 | 442 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -76,7 +76,7 @@ Semantic handler census: **652** handlers across **30** API families, covering *
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
-| `sceNet` | 0 | 48 | 0 | 0 | 13 | 61 | 61 |
+| `sceNet` | 0 | 52 | 0 | 0 | 13 | 65 | 65 |
 | `sceNp` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceOpen` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
@@ -89,7 +89,7 @@ Semantic handler census: **652** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **425** | **1** | **3** | **209** | **652** | **682** |
+| **Total** | **14** | **429** | **1** | **3** | **209** | **656** | **686** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1389,6 +1389,25 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Limitation: PPSSPP-derived, not PSP-measured (derived-translated from PPSSPP rev 3bc60270eae3069f13dfbfdb7292a7e1375de6f6); stays fail-closed (0x80010086) unless SR_ADHOC_ENABLED=1 (#1139)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
+- **`h_NetApctlAddHandler`** (`sceNet`): `sceNetApctlAddHandler` (0x8abadd51)
+  - Limitation: the handler is kept only for its id and is never called, because no access point connects; the id values and 0x80410a0f for any other function once two are added are PPSSPP-derived and log once; a NULL handler or one already added while an id is free, and AddHandler outside an initialized Apctl, stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again
+  - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0
+- **`h_NetApctlDelHandler`** (`sceNet`): `sceNetApctlDelHandler` (0x5963991b)
+  - Limitation: 0x80410a82 for the ids from 2 up other than the recorded 100 and -1 is PPSSPP-derived; each modelled error logs once; DelHandler outside an initialized Apctl stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82
+  - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82
+- **`h_NetApctlInit`** (`sceNet`): `sceNetApctlInit` (0xe2f91f9b)
+  - Limitation: tracks only lifecycle in the disconnected Inet stack with WLAN on; no access point connects and the library's thread is not created; a stack size and priority other than the recorded pair is PPSSPP-derived and logs once, and is accepted only for a user thread's priorities 0x08-0x77 and stacks from 0x200; Init outside that Inet stack, in a later Inet lifetime, or with arguments outside those ranges stops by name; Inet Term while Apctl is initialized stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime
+  - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority
+- **`h_NetApctlTerm`** (`sceNet`): `sceNetApctlTerm` (0xb3edd0ec)
+  - Limitation: clears active Apctl in the disconnected Inet stack with WLAN on; Term before a successful Init in this Inet lifetime and Term with handlers still added stop by name; LoadExec resets the lifecycle and the handlers
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added
 - **`h_NetEtherNtostr`** (`sceNet`): `sceNetEtherNtostr` (0x89360950)
   - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns the text address; the return value (PPSSPP treats the call as void), invalid pointer precedence and the complete text domain are not hardware measured
   - Evidence: tests/native/hle_thread_selftest.c:test_named_refusals

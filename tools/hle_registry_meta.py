@@ -417,6 +417,41 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state",
     },
+    "h_NetApctlInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime",
+            "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority",
+        ],
+        "limitation": "tracks only lifecycle in the disconnected Inet stack with WLAN on; no access point connects and the library's thread is not created; a stack size and priority other than the recorded pair is PPSSPP-derived and logs once, and is accepted only for a user thread's priorities 0x08-0x77 and stacks from 0x200; Init outside that Inet stack, in a later Inet lifetime, or with arguments outside those ranges stops by name; Inet Term while Apctl is initialized stops by name",
+    },
+    "h_NetApctlTerm": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added",
+        ],
+        "limitation": "clears active Apctl in the disconnected Inet stack with WLAN on; Term before a successful Init in this Inet lifetime and Term with handlers still added stop by name; LoadExec resets the lifecycle and the handlers",
+    },
+    "h_NetApctlAddHandler": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again",
+            "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0",
+        ],
+        "limitation": "the handler is kept only for its id and is never called, because no access point connects; the id values and 0x80410a0f for any other function once two are added are PPSSPP-derived and log once; a NULL handler or one already added while an id is free, and AddHandler outside an initialized Apctl, stop by name",
+    },
+    "h_NetApctlDelHandler": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82",
+            "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82",
+        ],
+        "limitation": "0x80410a82 for the ids from 2 up other than the recorded 100 and -1 is PPSSPP-derived; each modelled error logs once; DelHandler outside an initialized Apctl stops by name",
+    },
     "h_NetGetLocalEtherAddr": {
         "status": "partial",
         "evidence": [

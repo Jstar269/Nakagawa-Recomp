@@ -1607,11 +1607,10 @@
     "status": "unreviewed"
   },
   "0x5963991b": {
-    "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "classification": "dedicated",
+    "handler": "h_NetApctlDelHandler",
     "name": "sceNetApctlDelHandler",
-    "refusal_error": "0x80010086",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0x5a014ce0": {
     "classification": "controlled_unsupported",
@@ -2440,6 +2439,12 @@
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
   },
+  "0x8abadd51": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlAddHandler",
+    "name": "sceNetApctlAddHandler",
+    "status": "partial"
+  },
   "0x8bea2b3e": {
     "classification": "dedicated",
     "handler": "h_NetAdhocPtpRecv",
@@ -3102,6 +3107,12 @@
     "handler": "h_AtracGetOutputChannel",
     "name": "sceAtracGetOutputChannel",
     "status": "unreviewed"
+  },
+  "0xb3edd0ec": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlTerm",
+    "name": "sceNetApctlTerm",
+    "status": "partial"
   },
   "0xb3edd801": {
     "classification": "dedicated",
@@ -3898,6 +3909,12 @@
     "handler": "h_AudioOutputPanned",
     "name": "sceAudioOutputPanned",
     "status": "unreviewed"
+  },
+  "0xe2f91f9b": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlInit",
+    "name": "sceNetApctlInit",
+    "status": "partial"
   },
   "0xe3eb004c": {
     "classification": "dedicated",
