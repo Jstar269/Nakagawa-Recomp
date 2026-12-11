@@ -347,6 +347,11 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
         self.assertEqual(len(defines), 1,
                          "exactly one build recipe may compile the instrumentation, got "
                          + repr(defines))
+        # "That target only": the one build that compiles it is the thread selftest's, the one
+        # whose source refuses to build without it, not another recipe that took the macro over.
+        self.assertIn("HLE_THREAD_SELFTEST", defines[0],
+                      "the instrumentation moved to a build that is not the thread selftest's: "
+                      + repr(defines))
 
     def test_instrumentation_is_macro_guarded_in_production_source(self):
         self.assertIn("#ifdef SR_CORO_LIFECYCLE_TEST", CORO)
