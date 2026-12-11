@@ -450,20 +450,32 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 # A package or symbol map nests a few levels. The decoder recurses once per level, so a file nested past
 # this is refused by name before it is decoded, whatever the interpreter's recursion limit or C stack.
 MAX_JSON_NESTING = 64
-_JSON_STRING_OR_BRACKET_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]', re.DOTALL)
 
 
 def _check_json_nesting(text: str, label: str) -> None:
-    """Refuse JSON text whose arrays and objects nest deeper than MAX_JSON_NESTING, without recursion."""
+    """Refuse JSON text whose arrays and objects nest deeper than MAX_JSON_NESTING, without recursion.
+
+    One pass over the characters with an in-string flag, an escape flag and a depth counter, so the work is
+    linear in the text's length whatever it holds (an unterminated string just ends the scan)."""
     depth = 0
-    for match in _JSON_STRING_OR_BRACKET_RE.finditer(text):
-        token = match.group()
-        if token in ("[", "{"):
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
             depth += 1
             if depth > MAX_JSON_NESTING:
                 raise EnhancementPackageError(
                     f"{label} nests JSON arrays or objects deeper than {MAX_JSON_NESTING} levels")
-        elif token in ("]", "}"):
+        elif char in "]}":
             depth -= 1
 
 

@@ -33,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 from typing import Any, BinaryIO, Literal, cast, overload
 import unittest
 from unittest import mock
@@ -3453,6 +3454,20 @@ class TestJsonNestingBound(unittest.TestCase):
         past = '{"v": ' + "[" * limit + "]" * limit + "}"
         with self.assertRaisesRegex(EnhancementPackageError, "nests JSON arrays or objects deeper than"):
             load_package(self._write(past))
+
+    def test_a_one_mebibyte_unterminated_escaped_string_is_scanned_in_linear_time(self) -> None:
+        """An unterminated string of escaped quotes cost a quadratic scan (64 KiB took 19.5 s) when a regex
+        skipped strings. The scan is one pass over the characters, so a 1 MiB one is handed to the decoder,
+        which refuses it as unparsable, well inside the bound (a quadratic scan would take over an hour)."""
+        path = self._write('{"v": "' + '\\"' * (1 << 19))
+        started = monotonic()
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Failed to parse JSON in "):
+            load_package(path)
+        self.assertLess(monotonic() - started, 10.0)
+        started = monotonic()
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Failed to parse symbol map JSON "):
+            enhancement_package.load_symbol_map(path)
+        self.assertLess(monotonic() - started, 10.0)
 
     def test_brackets_inside_strings_do_not_count(self) -> None:
         text = json.dumps({"v": "[" * 500 + '\\"' + "{" * 500, "w": ["a]"]})
