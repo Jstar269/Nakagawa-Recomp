@@ -2554,7 +2554,7 @@ static double coh_edge_coord(double c0, double c1, uint32_t n, uint32_t d, uint3
     return c;
 }
 
-typedef struct { float x0, x1, y0, y1; uint32_t tflt; float ul, ur, vt, vb; const char *name; } FracCell;
+typedef struct { float x0, x1, y0, y1; uint32_t tflt; float ul, ur, vt, vb; const char *name; int sprite; } FracCell;
 
 /* The coordinate at guest position q on an axis from e0 (coordinate c0) to e1 (c1), above 1x
  * clamped to the coordinates of the first and last pixel centres k + 0.5 the PSP covers there:
@@ -2621,6 +2621,14 @@ static int coherence_run_uv_edge_clamp(void) {
         { 60.75f, 72.75f, 70.25f, 82.25f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "strip-three-quarter-edges" },
         { 80.5f, 92.5f, 70.5f, 82.5f, 0x000u, 0.0f, 16.0f, 16.0f, 0.0f, "strip-ties-nearest" },
         { 100.5f, 112.5f, 70.5f, 82.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "strip-ties-flipped-u" },
+        /* The same rectangles as through-mode sprites (#1300): a sprite covers and samples as the
+         * strip over its rectangle does, its corners kept on the 28.4 grid (ge_sprite_axis). */
+        { 20.5f, 32.5f, 90.5f, 102.5f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-ties-flipped-v", 1 },
+        { 40.25f, 52.25f, 90.75f, 102.75f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-quarter-edges", 1 },
+        { 60.75f, 72.75f, 90.25f, 102.25f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-three-quarter-edges", 1 },
+        { 80.5f, 92.5f, 90.5f, 102.5f, 0x000u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-ties-nearest", 1 },
+        { 100.5f, 112.5f, 90.5f, 102.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "sprite-ties-flipped-u", 1 },
+        { 120.1875f, 133.75f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-glyph-magnified", 1 },
     };
     const int nfrac = (int)(sizeof(fcells) / sizeof(fcells[0]));
     const int y0 = 40, n = 12;
@@ -2679,6 +2687,13 @@ static int coherence_run_uv_edge_clamp(void) {
         uint32_t first = COH_SAMPLE_VERTS + (uint32_t)nv * (uint32_t)sizeof(RawSpriteVtx);
         DL_EMIT(0xC6, f->tflt);
         DL_EMIT(0xCB, 0);
+        if (f->sprite) {
+            vtx[nv++] = (RawSpriteVtx){ f->ul, f->vt, f->x0, f->y0, 0.0f };
+            vtx[nv++] = (RawSpriteVtx){ f->ur, f->vb, f->x1, f->y1, 0.0f };
+            DL_EMIT(0x01, first & 0x00FFFFFFu);
+            DL_EMIT(0x04, (6u << 16) | 2u);
+            continue;
+        }
         vtx[nv++] = (RawSpriteVtx){ f->ul, f->vb, f->x0, f->y1, 0.0f };
         vtx[nv++] = (RawSpriteVtx){ f->ur, f->vb, f->x1, f->y1, 0.0f };
         vtx[nv++] = (RawSpriteVtx){ f->ul, f->vt, f->x0, f->y0, 0.0f };
