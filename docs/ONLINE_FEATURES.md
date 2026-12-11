@@ -459,7 +459,8 @@ default 10000).
 1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
    - The settings keys are as item 2 below describes.
    - The switches live on Settings > ONLINE & DEVELOPER and on the wizard step "Online and developer options"
-     (right after Welcome), both saying that news and reports aren't built yet. CONTINUE is the step's
+     (right after Welcome), both telling the user to turn on online features in Settings
+     (#4259); neither offers a news or reports switch, which isn't built yet. CONTINUE is the step's
      default focus, so Enter never flips a switch; SKIP turns both off.
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, the game's exit code and the runtime's boot events (phases, the named stop boundary,
