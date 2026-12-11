@@ -439,17 +439,6 @@ PLAYER_UI_PSEUDO_OBJ_DIR := $(BUILD_ROOT)/player-objects/ui-pseudo
 PLAYER_UI_OBJS := $(patsubst %.c,$(PLAYER_UI_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
 PLAYER_UI_TEST_OBJS := $(patsubst %.c,$(PLAYER_UI_TEST_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
 PLAYER_UI_PSEUDO_OBJS := $(patsubst %.c,$(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o,$(PLAYER_UI_UNIT_SRCS))
-# An object does not depend on the options it was compiled with, so a changed NK_UI_OPT (or CC),
-# and a change back, would leave every UI object as it was. The options and the compiler are a
-# profile stamp, named after their hash and included by mk/housekeeping.mk like the others: a new
-# hash writes its stamp, deletes the old one and deletes the UI objects (deletion, not a newer
-# time, is what makes them out of date), and Make restarts before it looks at them.
-PLAYER_UI_FLAGS_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(CC)" --entry "NK_UI_OPT=$(NK_UI_OPT)")
-PLAYER_UI_FLAGS_STAMP := $(BUILD_ROOT)/.player-ui-flags-$(PLAYER_UI_FLAGS_HASH)
-PLAYER_UI_INVALIDATE_LIST := $(BUILD_ROOT)/.player-ui-invalidate.lst
-$(PLAYER_UI_FLAGS_STAMP): $(BUILD_PROFILE_TOOL)
-	$(file >$(PLAYER_UI_INVALIDATE_LIST),$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS))
-	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".player-ui-flags-*" --value "$(PLAYER_UI_FLAGS_HASH)" --invalidate-file "$(PLAYER_UI_INVALIDATE_LIST)"
 PLAYER_UI_UNIT_DEPS = $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP)
 PLAYER_UI_UNIT_COMPILE = $(CC) $(NK_UI_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(PLAYER_INCLUDES) $(DEPFLAGS)
 $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS): | player-vulkan-check sdl3-check
@@ -510,6 +499,28 @@ $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py
 	"$(PYTHON)" tests/native/test_player_ui.py --write-pseudo-catalog "$@"
 
 PLAYER_UI_PSEUDO_DEFS = -DNK_PLAYER_UI_REGRESSION_TEST -I"$(PLAYER_UI_PSEUDO_DIR)" -DNK_UI_TRANSLATION_HEADER=\"nk_ui_pseudo_text.h\"
+
+# An object does not depend on the command it was compiled with, so a changed option, a probed
+# feature (SDL3_ttf headers found or not, in PLAYER_NK_UI_DEFS), an include path or a define of
+# one program, and a change back, would leave the UI objects as they were. The stamp is a hash of
+# the whole compile command of each of the three object sets (the player, its UI test and the
+# pseudo-launcher), PLAYER_UI_UNIT_COMPILE and what each adds, so no input of the command can be
+# left out of it. The entries are written with $(file ...), as the runtime profile's are: they
+# hold quotes and spaces. A profile stamp named after the hash, included by mk/housekeeping.mk like
+# the others: a new hash writes its stamp, deletes the old one and deletes the three sets of
+# objects (deletion, not a newer time, is what makes them out of date), and Make restarts before
+# it looks at them.
+NK_PLAYER_UI_FLAGS_ENTRIES := PLAYER=$(PLAYER_UI_UNIT_COMPILE)$(NEWLINE)TEST=$(PLAYER_UI_UNIT_COMPILE) -DNK_PLAYER_UI_REGRESSION_TEST$(NEWLINE)PSEUDO=$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS)
+PLAYER_UI_FLAGS_ENTRIES_FILE := $(BUILD_DIR)/.player-ui-flags-entries
+ifdef NK_BUILD_DIR_READY
+$(file >$(PLAYER_UI_FLAGS_ENTRIES_FILE),$(NK_PLAYER_UI_FLAGS_ENTRIES))
+PLAYER_UI_FLAGS_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(CC)" --entries-file "$(PLAYER_UI_FLAGS_ENTRIES_FILE)")
+endif
+PLAYER_UI_FLAGS_STAMP := $(BUILD_ROOT)/.player-ui-flags-$(PLAYER_UI_FLAGS_HASH)
+PLAYER_UI_INVALIDATE_LIST := $(BUILD_ROOT)/.player-ui-invalidate.lst
+$(PLAYER_UI_FLAGS_STAMP): $(BUILD_PROFILE_TOOL)
+	$(file >$(PLAYER_UI_INVALIDATE_LIST),$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS))
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".player-ui-flags-*" --value "$(PLAYER_UI_FLAGS_HASH)" --invalidate-file "$(PLAYER_UI_INVALIDATE_LIST)"
 $(PLAYER_UI_PSEUDO_OBJS): $(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS) $(PLAYER_UI_PSEUDO_CATALOG)
 	@$(call nk_mkdir,$(@D))
 	$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS) -c $< -o $@

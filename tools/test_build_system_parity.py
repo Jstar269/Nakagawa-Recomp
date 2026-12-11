@@ -427,36 +427,100 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertTrue(any("nakagawa_player.dir" in command for command in unit_commands),
                             f"the player target does not compile {unit}")
 
-    def test_changed_ui_options_rebuild_the_ui_objects_in_an_incremental_build(self) -> None:
-        """An object does not depend on its options, so the options are a stamp (a hash of them
-        and the compiler) that the UI objects depend on: after a build at other options, the
-        object is out of date again under the first options, and a build under unchanged options
-        has nothing to do."""
+    # Every input of the UI objects' compile command that a build can change without touching a
+    # source: (name, the two settings, the object sets a change must rebuild). The list comes from
+    # the command itself (PLAYER_UI_UNIT_COMPILE and what each program adds to it): NK_UI_OPT, the
+    # compiler (CC), the defines of PLAYER_NK_UI_DEFS (SDL3_TTF_AVAILABLE decides one, the identity
+    # defines are the player's identity stamp's), PLAYER_INCLUDES, and the pseudo-launcher's own
+    # defines. test_ui_stamp_hashes_the_whole_compile_command checks the command against the hashed
+    # text, so an input added to the command without being listed here fails there.
+    UI_OBJECT_INPUTS: ClassVar[tuple[tuple[str, tuple[str, str], tuple[str, ...]], ...]] = (
+        ("NK_UI_OPT", ("NK_UI_OPT=-O2 -ffp-contract=off", "NK_UI_OPT=-O1"), ("ui", "ui-test", "ui-pseudo")),
+        ("SDL3_TTF_AVAILABLE", ("SDL3_TTF_AVAILABLE=no", "SDL3_TTF_AVAILABLE=yes"),
+         ("ui", "ui-test", "ui-pseudo")),
+        ("PLAYER_UI_PSEUDO_DIR (a define of the pseudo-launcher only)",
+         ("PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-a", "PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-b"), ("ui-pseudo",)),
+    )
+
+    def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
+                     force: bool = False) -> subprocess.CompletedProcess:
+        goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"
+                 for folder in ("ui", "ui-test", "ui-pseudo")]
+        command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                   "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title",
+                   *(["-n"] if dry else []), *(["-B"] if force else []),
+                   *[item.replace("@ROOT@", build_root) for item in assignments], *goals]
+        return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
+
+    @staticmethod
+    def _ui_recompiled(proc: subprocess.CompletedProcess, build_root: str) -> set[str]:
+        """The object folders whose waves object a run compiles."""
+        folders = set()
+        for line in proc.stdout.splitlines():
+            found = re.search(r" -c src/ui/nk_ui_waves\.c -o \S*/player-objects/([\w-]+)/src/ui/nk_ui_waves\.o",
+                              line)
+            if found:
+                folders.add(found.group(1))
+        return folders
+
+    def test_changed_ui_object_inputs_rebuild_every_program_that_has_them(self) -> None:
+        """An object does not depend on the command it was compiled with, so the command is a
+        stamp: for each input a build can change, objects built under one setting are rebuilt under
+        the other, and again when it goes back, in the folders that have the input (the player's, the
+        UI test's, the pseudo-launcher's; one stamp invalidates all three), and a build under unchanged settings has nothing to do."""
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make or not (shutil.which("gcc") or shutil.which("cc")):
             self.skipTest("GNU Make and a C compiler are required")
+        for name, (first, second), expected in self.UI_OBJECT_INPUTS:
+            with self.subTest(input=name), tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
+                build_root = Path(tmp).resolve().as_posix()
+                built = self._ui_make_run(make, build_root, [first])
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assertEqual(self._ui_recompiled(built, build_root), {"ui", "ui-test", "ui-pseudo"})
+                self.assertEqual(self._ui_recompiled(self._ui_make_run(make, build_root, [first], dry=True),
+                                                     build_root), set(), "a build under the same settings rebuilt")
+                other = self._ui_make_run(make, build_root, [second])
+                self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+                self.assertLessEqual(set(expected), self._ui_recompiled(other, build_root))
+                self.assertEqual(self._ui_recompiled(self._ui_make_run(make, build_root, [second], dry=True),
+                                                     build_root), set(), "a build under the same settings rebuilt")
+                back = self._ui_make_run(make, build_root, [first], dry=True)
+                self.assertLessEqual(set(expected), self._ui_recompiled(back, build_root),
+                                 f"the objects built under {second} would be kept when it goes back to {first}")
+
+    def test_ui_stamp_hashes_the_whole_compile_command(self) -> None:
+        """The stamp's text is the command each program's UI objects are compiled with, whatever
+        it is made of: the part of the command Make runs before ' -c' (but for the dependency-file
+        names) is the hashed entry of that program, so an input that is in the command and not in
+        the stamp fails here, whatever input it is."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make or not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("GNU Make and a C compiler are required")
+
+        def normal(text: str) -> str:
+            return " ".join(re.sub(r"-MF\s+(?:[^\s-]\S*\s+)?-MT\s+(?:[^\s-]\S*\s*)?", "", text).split())
+
         with tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
             build_root = Path(tmp).resolve().as_posix()
-            waves = f"{build_root}/player-objects/ui/src/ui/nk_ui_waves.o"
-            base = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
-                    "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title"]
-
-            def run(*assignments: str, dry: bool = False) -> subprocess.CompletedProcess:
-                return subprocess.run([*base, *(["-n"] if dry else []), *assignments, waves], cwd=ROOT,
-                                      capture_output=True, text=True, timeout=300)
-
-            def recompiles(proc: subprocess.CompletedProcess) -> bool:
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                return "nk_ui_waves.c" in proc.stdout and " -c " in proc.stdout
-
-            first = run()
-            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            self.assertTrue(Path(waves).is_file(), first.stdout + first.stderr)
-            self.assertFalse(recompiles(run(dry=True)), "a second build under the same options rebuilt")
-            other = run("NK_UI_OPT=-O1")
-            self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
-            self.assertTrue(recompiles(run(dry=True)),
-                            "the object built at -O1 would be kept when the options go back")
+            built = self._ui_make_run(make, build_root, [])
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            entries = {}
+            for line in (Path(build_root) / "title" / ".player-ui-flags-entries").read_text(
+                    encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                entries[key] = normal(value)
+            self.assertEqual(set(entries), {"PLAYER", "TEST", "PSEUDO"})
+            forced = self._ui_make_run(make, build_root, [], dry=True, force=True)
+            self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+            commands = {}
+            for line in forced.stdout.splitlines():
+                found = re.search(r"^(.*?) -c src/ui/nk_ui_waves\.c -o \S*/player-objects/([\w-]+)/", line)
+                if found:
+                    commands[found.group(2)] = normal(found.group(1))
+            self.assertEqual(set(commands), {"ui", "ui-test", "ui-pseudo"}, forced.stdout)
+            for folder, key in (("ui", "PLAYER"), ("ui-test", "TEST"), ("ui-pseudo", "PSEUDO")):
+                with self.subTest(program=key):
+                    self.assertEqual(commands[folder], entries[key])
 
     def test_disc_expand_malloc_wrap_is_conditional_in_both(self) -> None:
         """test_disc_expand's failing-allocator case links with -Wl,--wrap=malloc, which Apple's
