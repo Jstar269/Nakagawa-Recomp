@@ -4148,9 +4148,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                 *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_RESET);
                             } else {
                                 if (model->reset_step2_out != NULL) *model->reset_step2_out = true;
-                                if (model->reset_delete_logs_and_discs_out != NULL) {
-                                    *model->reset_delete_logs_and_discs_out = false;
-                                }
                                 nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL);
                             }
                         }
@@ -4159,10 +4156,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
         } else {
-            char toggle_label[160];
-            (void)snprintf(toggle_label, sizeof(toggle_label), NK_UI_STR(FORM_NAME_VALUE_FORMAT),
-                           NK_UI_STR(SETTINGS_RESET_DELETE_LOGS_DISCS),
-                           settings_on_off(model->reset_delete_logs_and_discs));
             scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_RESET_DELETE_EYEBROW),
                              theme->warning);
             nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_RESET_DELETE_TITLE),
@@ -4182,20 +4175,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0x221u + (NkUiId)i),
                                nk_ui_text_clamp(ui, folder, &data, inner - 32.0f, 1), &data);
                 }
-                nk_ui_divider(ui, SET_ID_TEXT + 0x22Fu, true);
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_LOGS_DISCS,
-                                 nk_ui_frame_text(ui, toggle_label),
-                                 NK_UI_BUTTON_GROW | NK_UI_BUTTON_NOT_DEFAULT |
-                                     (model->reset_delete_logs_and_discs ? NK_UI_BUTTON_PRIMARY
-                                                                         : 0u))) {
-                    if (model->reset_delete_logs_and_discs_out != NULL) {
-                        *model->reset_delete_logs_and_discs_out =
-                            !model->reset_delete_logs_and_discs;
-                    }
-                }
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x230u,
-                                NK_UI_STR(SETTINGS_RESET_DELETE_LOGS_DISCS_NOTE),
-                                NK_UI_TYPE_CAPTION, theme->muted);
                 nk_ui_end_container(ui);
             }
             {
@@ -4212,17 +4191,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL, cancel_text,
                                      NK_UI_BUTTON_PRIMARY)) {
                         if (model->reset_step2_out != NULL) *model->reset_step2_out = false;
-                        if (model->reset_delete_logs_and_discs_out != NULL) {
-                            *model->reset_delete_logs_and_discs_out = false;
-                        }
                         nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
                     }
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, del_text, del_flags));
                     if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE, del_text,
                                      del_flags)) {
-                        *result = settings_op(model->reset_delete_logs_and_discs
-                                                  ? PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL
-                                                  : PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE);
+                        *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE);
                     }
                     nk_ui_flow_end(ui, &flow);
                 }

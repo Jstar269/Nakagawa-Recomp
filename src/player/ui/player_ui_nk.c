@@ -230,7 +230,6 @@ struct PlayerUiNk {
     bool reset_folders_ready;
     bool reset_without_backup;
     bool reset_step2;
-    bool reset_delete_logs_and_discs;
     char update_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
     char report_lines[PLAYER_UI_REPORT_LINES][112];
@@ -1887,7 +1886,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.report_details_open = player->settings_report_details_open;
     model.reset_without_backup = player->reset_without_backup;
     model.reset_step2 = player->reset_step2;
-    model.reset_delete_logs_and_discs = player->reset_delete_logs_and_discs;
     model.data_root_line = player->data_root_line;
     model.credential_store_name = model.host == NK_HOST_WINDOWS
         ? NK_UI_STR(SETTINGS_CREDENTIAL_STORE_WINDOWS)
@@ -1904,7 +1902,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         bool report_details = player->settings_report_details_open;
         bool reset_without_backup = player->reset_without_backup;
         bool reset_step2 = player->reset_step2;
-        bool reset_delete_logs = player->reset_delete_logs_and_discs;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
         model.category_chosen = &chosen_cat;
@@ -1915,7 +1912,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.report_details_open_out = &report_details;
         model.reset_without_backup_out = &reset_without_backup;
         model.reset_step2_out = &reset_step2;
-        model.reset_delete_logs_and_discs_out = &reset_delete_logs;
         action = player_ui_screen_settings(player->ui, &model);
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
             player->enhanced_tab = chosen_tab;
@@ -1928,7 +1924,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player->settings_report_details_open = report_details;
         player->reset_without_backup = reset_without_backup;
         player->reset_step2 = reset_step2;
-        player->reset_delete_logs_and_discs = reset_delete_logs;
         return action;
     }
 }
@@ -2705,7 +2700,6 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         player->reset_folders_ready = false;
         player->reset_without_backup = false;
         player->reset_step2 = false;
-        player->reset_delete_logs_and_discs = false;
     }
     if (screen == player->flow_screen) return;
     if (player->flow_screen == 0u) {
@@ -3825,7 +3819,6 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             /* Back on permanent-delete step 2 returns cleanly to step 1 with safe focus. */
             if (translated[i].down) {
                 player->reset_step2 = false;
-                player->reset_delete_logs_and_discs = false;
                 nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
             }
         } else if (translated[i].type == NK_UI_EV_BACK) {

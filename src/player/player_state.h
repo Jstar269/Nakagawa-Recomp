@@ -1332,7 +1332,6 @@ struct PlayerApp {
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
     bool request_factory_reset_delete;
-    bool request_factory_reset_delete_logs_discs;
     /* The reset moved the user data aside: the player quits without saving
        anything and starts a fresh copy of itself, which opens on a first run. */
     bool factory_reset_done;
@@ -3277,13 +3276,12 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
 /* Permanent-delete choice of Factory reset (PR 2 §2.13): deletes the verified
  * user-data folders listed by player_app_factory_reset_folders without making
- * backups. When `delete_logs_and_discs` is false, NK_PATH_LOGS and imported
- * disc copies under <NK_PATH_DATA>/imports stay untouched; when true, both are
- * deleted too. Original disc images outside Nakagawa's folders and any
- * --runtime-root are never touched, and links/junctions are never followed.
- * Refuses under the same busy and root-verification guards as
- * player_app_factory_reset. On success sets factory_reset_done and should_quit. */
-bool player_app_factory_reset_delete(PlayerApp *app, bool delete_logs_and_discs);
+ * backups. NK_PATH_LOGS, imported disc copies under <NK_PATH_DATA>/imports,
+ * original disc images outside Nakagawa's folders, and any --runtime-root are
+ * never deleted, and links/junctions are never followed. Refuses under the
+ * same busy and root-verification guards as player_app_factory_reset. On
+ * success sets factory_reset_done and should_quit. */
+bool player_app_factory_reset_delete(PlayerApp *app);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */
 void player_app_clear_shared_library_cache(PlayerApp *app);
 /* Settings > Build tools and cache (#2632): measure/refresh cover art cache size

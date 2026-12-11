@@ -9826,7 +9826,7 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     return true;
 }
 
-bool player_app_factory_reset_delete(PlayerApp *app, bool delete_logs_and_discs) {
+bool player_app_factory_reset_delete(PlayerApp *app) {
     if (!app) return false;
     if (!player_factory_reset_check_busy(app, true)) return false;
     if (!player_factory_reset_check_root(app)) return false;
@@ -9834,6 +9834,7 @@ bool player_app_factory_reset_delete(PlayerApp *app, bool delete_logs_and_discs)
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
 
+    /* Logs and disc images are never deleted by factory reset. */
     char logs_dir[NK_MAX_PATH] = "";
     char data_dir[NK_MAX_PATH] = "";
     char imports_dir[NK_MAX_PATH] = "";
@@ -9847,10 +9848,8 @@ bool player_app_factory_reset_delete(PlayerApp *app, bool delete_logs_and_discs)
                          nk_platform_path_separator());
         if (w <= 0 || (size_t)w >= sizeof(imports_dir)) imports_dir[0] = '\0';
     }
-    if (!delete_logs_and_discs) {
-        if (logs_dir[0] != '\0') keeps[keep_count++] = logs_dir;
-        if (imports_dir[0] != '\0') keeps[keep_count++] = imports_dir;
-    }
+    if (logs_dir[0] != '\0') keeps[keep_count++] = logs_dir;
+    if (imports_dir[0] != '\0') keeps[keep_count++] = imports_dir;
 
     for (size_t i = 0u; i < count; ++i) {
         if (!player_factory_reset_remove_except(folders[i], keeps, keep_count)) {
@@ -9869,24 +9868,6 @@ bool player_app_factory_reset_delete(PlayerApp *app, bool delete_logs_and_discs)
             return false;
         }
         printf("[PLAYER] Factory reset: deleted %s\n", folders[i]);
-    }
-    if (delete_logs_and_discs && logs_dir[0] != '\0' && nk_platform_dir_exists(logs_dir)) {
-        if (!nk_platform_remove_tree(logs_dir, NULL)) {
-            int os_error = nk_platform_last_os_error();
-            char reason[160] = "";
-            char message[PLAYER_ERROR_DETAILS_MAX];
-            (void)nk_platform_describe_os_error(os_error, reason, sizeof(reason));
-            snprintf(message, sizeof(message),
-                     "%s could not be deleted%s%s. A program may be using a file in it: "
-                     "close it and reset again.",
-                     logs_dir, reason[0] ? ": " : "", reason);
-            player_dev_log_add(app, "settings", "factory reset delete stopped at %s (%s)",
-                               logs_dir, reason[0] ? reason : "delete failed");
-            player_app_set_error(app, "FACTORY_RESET_FAILED", "Factory reset didn't finish",
-                                 message, "Back to settings", VIEW_SETTINGS);
-            return false;
-        }
-        printf("[PLAYER] Factory reset: deleted %s\n", logs_dir);
     }
     app->factory_reset_done = true;
     app->should_quit = true;

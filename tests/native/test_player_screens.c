@@ -579,7 +579,6 @@ static bool g_flow_fonts_details_open = false;
 static bool g_flow_report_details_open = false;
 static bool g_flow_reset_without_backup = false;
 static bool g_flow_reset_step2 = false;
-static bool g_flow_reset_delete_logs_and_discs = false;
 static bool g_flow_reset_empty = false;
 static NkHostKind g_flow_reset_host = NK_HOST_WINDOWS;
 
@@ -604,8 +603,6 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.reset_without_backup_out = &g_flow_reset_without_backup;
     settings.reset_step2 = g_flow_reset_step2 || which == FLOW_SETTINGS_FACTORY_RESET_DELETE;
     settings.reset_step2_out = &g_flow_reset_step2;
-    settings.reset_delete_logs_and_discs = g_flow_reset_delete_logs_and_discs;
-    settings.reset_delete_logs_and_discs_out = &g_flow_reset_delete_logs_and_discs;
     if (which == FLOW_SETTINGS_FONTS) settings.font_own_count = 3u;
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
@@ -3184,7 +3181,6 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
 
     g_flow_reset_without_backup = false;
     g_flow_reset_step2 = false;
-    g_flow_reset_delete_logs_and_discs = false;
     g_flow_reset_empty = false;
     g_flow_reset_host = NK_HOST_WINDOWS;
 
@@ -3247,14 +3243,14 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
           "step 2 defaults focus to Cancel, never Delete files");
     (void)nk_ui_dump(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "\"Delete these files without a backup?\"") != NULL &&
-              dump_text_says(dump, "Your saves are deleted too. This can't be undone.") &&
-              strstr(dump, "ALSO DELETE LOGS AND IMPORTED DISC IMAGES: OFF") != NULL &&
-              dump_text_says(dump, "Original disc images outside Nakagawa's folders stay where they are.") &&
+              dump_text_says(dump, "Your saves are deleted too.") &&
+              dump_text_says(dump, "Your disc images and logs stay where they are.") &&
+              strstr(dump, "ALSO DELETE LOGS") == NULL &&
               strstr(dump, "\"CANCEL\"") != NULL &&
               strstr(dump, "\"DELETE FILES\"") != NULL,
-          "step 2 warns about saves, defaults logs/discs toggle Off, and shows Cancel + Delete files");
+          "step 2 warns about saves, keeps disc images and logs, omits any logs/discs toggle, and shows Cancel + Delete files");
 
-    /* Confirming Delete files with toggle OFF emits PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE. */
+    /* Confirming Delete files emits PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE. */
     nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE);
     nk_ui_push_event(ui, &ev);
     nk_ui_begin(ui, 0.0);
@@ -3262,30 +3258,13 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
     (void)nk_ui_end(ui);
     CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
               (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE,
-          "Delete files with toggle Off emits FACTORY_RESET_DELETE (keeps logs and imported discs)");
-
-    /* Toggle logs/discs ON -> Delete files emits PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL. */
-    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_LOGS_DISCS);
-    nk_ui_push_event(ui, &ev);
-    nk_ui_begin(ui, 0.0);
-    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
-    (void)nk_ui_end(ui);
-    CHECK(g_flow_reset_delete_logs_and_discs, "toggling logs/discs checkbox turns it On");
-    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE);
-    nk_ui_push_event(ui, &ev);
-    nk_ui_begin(ui, 0.0);
-    act = draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
-    (void)nk_ui_end(ui);
-    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
-              (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL,
-          "Delete files with toggle On emits FACTORY_RESET_DELETE_ALL");
+          "Delete files emits FACTORY_RESET_DELETE (user data only; logs and discs stay)");
 
     nk_ui_destroy(ui);
 
     /* Non-desktop host omits the rename-folder undo line; narrow 960x540 fits both steps. */
     g_flow_reset_without_backup = false;
     g_flow_reset_step2 = false;
-    g_flow_reset_delete_logs_and_discs = false;
     g_flow_reset_host = NK_HOST_ANDROID;
     CHECK(dump_flow_case(FLOW_SETTINGS_FACTORY_RESET, dump, sizeof(dump)) &&
               !dump_text_says(dump, "rename each folder back"),
@@ -3304,7 +3283,6 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
     g_flow_reset_empty = false;
     g_flow_reset_without_backup = false;
     g_flow_reset_step2 = false;
-    g_flow_reset_delete_logs_and_discs = false;
 }
 
 /* While the compile stage counts its parts, the build card's bar is filled to the

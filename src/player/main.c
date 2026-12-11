@@ -2728,17 +2728,10 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_FACTORY_RESET:
             app->request_factory_reset = true;
             app->request_factory_reset_delete = false;
-            app->request_factory_reset_delete_logs_discs = false;
             break;
         case PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE:
             app->request_factory_reset = true;
             app->request_factory_reset_delete = true;
-            app->request_factory_reset_delete_logs_discs = false;
-            break;
-        case PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE_ALL:
-            app->request_factory_reset = true;
-            app->request_factory_reset_delete = true;
-            app->request_factory_reset_delete_logs_discs = true;
             break;
         case PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE: player_app_set_view(app, VIEW_BUILD_CACHE); break;
         case PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES:
@@ -9014,10 +9007,8 @@ static void player_frame_render(PlayerRun *run) {
     }
     if (app->request_factory_reset) {
         bool deleting = app->request_factory_reset_delete;
-        bool delete_logs_discs = app->request_factory_reset_delete_logs_discs;
         app->request_factory_reset = false;
         app->request_factory_reset_delete = false;
-        app->request_factory_reset_delete_logs_discs = false;
         /* Cancelled, never joined here; a batch still writing its last PNG
            holds the cache mutex, and the reset waits for it like any worker. */
         player_cover_art_retire(&run->cover_art);
@@ -9040,7 +9031,7 @@ static void player_frame_render(PlayerRun *run) {
                                        "then reset again. Nothing was moved.",
                                  "Back to settings", VIEW_SETTINGS);
         } else if (deleting) {
-            (void)player_app_factory_reset_delete(app, delete_logs_discs);
+            (void)player_app_factory_reset_delete(app);
         } else {
             char stamp[32];
             time_t now = time(NULL);

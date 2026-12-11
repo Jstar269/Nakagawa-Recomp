@@ -30546,10 +30546,9 @@ int main(int argc, char **argv) {
         printf("[PLAYER_STATE_TEST] factory reset PASSED\n");
     }
     {
-        /* PR 2 Commit 9: permanent-delete factory reset removes user data only on
-           confirmed choice, preserves logs + imported disc copies + outside discs
-           when delete_logs_and_discs is false, and deletes logs + imported disc
-           copies while still leaving outside discs untouched when true. */
+        /* Permanent-delete factory reset removes user data only (config, data,
+           cache, saves) and ALWAYS leaves logs and disc images (both imported
+           under data/imports and outside Nakagawa's folders) in place. */
         char sep = nk_platform_path_separator();
         static const NkPathType types[] = {
             NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
@@ -30562,6 +30561,9 @@ int main(int argc, char **argv) {
         char imported_disc[NK_MAX_PATH + 64];
         char outside_dir[NK_MAX_PATH];
         char outside_disc[NK_MAX_PATH + 32];
+        const char log_body[] = "keep this log across factory reset\n";
+        const char imported_body[] = "imported disc copy stays in place\n";
+        const char outside_body[] = "original disc outside Nakagawa\n";
         for (size_t i = 0; i < 4u; ++i) {
             assert(nk_platform_get_path(types[i], dirs[i], sizeof(dirs[i])));
             assert(nk_platform_mkdir_p(dirs[i]));
@@ -30571,15 +30573,15 @@ int main(int argc, char **argv) {
         assert(nk_platform_get_path(NK_PATH_LOGS, logs_dir, sizeof(logs_dir)));
         assert(nk_platform_mkdir_p(logs_dir));
         snprintf(log_file, sizeof(log_file), "%.*s%crun.log", NK_MAX_PATH - 1, logs_dir, sep);
-        write_text_file(log_file, "keep me when opt-in is off\n");
+        write_text_file(log_file, log_body);
         snprintf(imports_dir, sizeof(imports_dir), "%.*s%cimports", NK_MAX_PATH - 1, dirs[1], sep);
         assert(nk_platform_mkdir_p(imports_dir));
         snprintf(imported_disc, sizeof(imported_disc), "%s%cimported.iso", imports_dir, sep);
-        write_text_file(imported_disc, "imported disc copy\n");
+        write_text_file(imported_disc, imported_body);
         snprintf(outside_dir, sizeof(outside_dir), "%s%coutside-discs", native_test_get_root(), sep);
         assert(nk_platform_mkdir_p(outside_dir));
         snprintf(outside_disc, sizeof(outside_disc), "%s%coriginal.iso", outside_dir, sep);
-        write_text_file(outside_disc, "original disc outside Nakagawa\n");
+        write_text_file(outside_disc, outside_body);
 
         PlayerApp *del = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(del != NULL);
@@ -30587,40 +30589,40 @@ int main(int argc, char **argv) {
 
         /* Busy guard refuses deletion and leaves every file intact. */
         del->is_game_running = true;
-        assert(!player_app_factory_reset_delete(del, false));
+        assert(!player_app_factory_reset_delete(del));
         assert(strcmp(del->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
         assert(!del->factory_reset_done && !del->should_quit);
         for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
         del->is_game_running = false;
 
-        /* delete_logs_and_discs = false: removes config/data/cache/saves, keeps logs,
-           imported disc copies, and outside discs. */
-        assert(player_app_factory_reset_delete(del, false));
+        /* Reset without a backup removes config/data/cache/saves user data while
+           leaving the log file, imported disc image, and outside disc image intact. */
+        assert(player_app_factory_reset_delete(del));
         assert(del->factory_reset_done && del->should_quit);
         for (size_t i = 0; i < 4u; ++i) assert(!nk_platform_file_exists(marks[i]));
         assert(nk_platform_file_exists(log_file));
         assert(nk_platform_file_exists(imported_disc));
         assert(nk_platform_file_exists(outside_disc));
-
-        /* delete_logs_and_discs = true: removes config/data/cache/saves, logs, and
-           imported disc copies, while leaving outside discs untouched. */
-        del->factory_reset_done = false;
-        del->should_quit = false;
-        for (size_t i = 0; i < 4u; ++i) {
-            assert(nk_platform_mkdir_p(dirs[i]));
-            write_text_file(marks[i], "delete me too\n");
+        {
+            size_t sz = 0u;
+            char *got = read_file_contents(log_file, &sz);
+            assert(got != NULL && sz == sizeof(log_body) - 1u && memcmp(got, log_body, sz) == 0);
+            free(got);
+            got = read_file_contents(imported_disc, &sz);
+            assert(got != NULL && sz == sizeof(imported_body) - 1u &&
+                   memcmp(got, imported_body, sz) == 0);
+            free(got);
+            got = read_file_contents(outside_disc, &sz);
+            assert(got != NULL && sz == sizeof(outside_body) - 1u &&
+                   memcmp(got, outside_body, sz) == 0);
+            free(got);
         }
-        assert(player_app_factory_reset_delete(del, true));
-        assert(del->factory_reset_done && del->should_quit);
-        for (size_t i = 0; i < 4u; ++i) assert(!nk_platform_file_exists(marks[i]));
-        assert(!nk_platform_file_exists(log_file));
-        assert(!nk_platform_file_exists(imported_disc));
-        assert(nk_platform_file_exists(outside_disc));
 
-        /* Restore the isolated directories for subtests that follow. */
+        /* Clean up test fixtures and restore isolated directories for later subtests. */
+        assert(nk_platform_remove_tree(imports_dir, NULL));
+        assert(nk_platform_remove_tree(outside_dir, NULL));
         for (size_t i = 0; i < 4u; ++i) assert(nk_platform_mkdir_p(dirs[i]));
         assert(nk_platform_mkdir_p(logs_dir));
-        assert(nk_platform_remove_tree(outside_dir, NULL));
         free(del);
         printf("[PLAYER_STATE_TEST] factory reset permanent delete PASSED\n");
     }
@@ -30669,7 +30671,7 @@ int main(int argc, char **argv) {
             assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
             assert(strstr(rooted->last_error.message, "Nothing was moved.") != NULL);
             assert(!rooted->factory_reset_done && !rooted->should_quit);
-            assert(!player_app_factory_reset_delete(rooted, true));
+            assert(!player_app_factory_reset_delete(rooted));
             assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
             assert(!rooted->factory_reset_done && !rooted->should_quit);
             assert(!nk_platform_dir_exists(backup));
