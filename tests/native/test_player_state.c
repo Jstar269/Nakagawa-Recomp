@@ -20901,6 +20901,7 @@ static void test_automatic_launch_save_backups(const char *self) {
         (void)started;
         assert(strcmp(app->last_error.error_code, "PACKAGE_REBUILD_REQUIRED") == 0);
         assert(strcmp(app->last_error.title, "Rebuild needed") == 0);
+        assert(strcmp(player_error_badge(&app->last_error), "Rebuild needed") == 0);
         assert(strstr(app->last_error.message, "Your saves are not changed") != NULL);
         assert(app->launch_session.output_relay_refused);
         assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
