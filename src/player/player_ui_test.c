@@ -297,6 +297,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_WINDOW_EXPOSED;
         return 1;
     }
+    /* An expose pushed from outside the event pump, as Windows' move loop sends one while
+       it holds the window (#4308): the window must present a frame before the pump runs. */
+    if (strcmp(token, "MODAL_EXPOSE") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE;
+        return 1;
+    }
     if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
         event->type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
         return 1;
@@ -1772,6 +1779,19 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
             player_app_runtime_package_cache_invalidate(app);
             printf("[PLAYER_UI_TEST] invalidate_package_cache generation=%llu\n",
                    (unsigned long long)app->runtime_package_cache_generation);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE) {
+            /* The expose is pushed here, outside the frame's event pump. SDL calls the
+               event watch for a pushed event at once, so a window that redraws from its
+               watch has presented by the time the push returns. */
+            uint32_t before = player_ui_nk_presented_count(g_ui_test_next_ui);
+            SDL_Event expose;
+            memset(&expose, 0, sizeof(expose));
+            expose.type = SDL_EVENT_WINDOW_EXPOSED;
+            expose.window.data1 = 1;
+            (void)SDL_PushEvent(&expose);
+            printf("[PLAYER_UI_TEST] modal_expose presents_before=%u presents_after=%u\n",
+                   before, player_ui_nk_presented_count(g_ui_test_next_ui));
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(

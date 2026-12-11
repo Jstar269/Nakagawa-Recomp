@@ -5405,6 +5405,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertGreater(sum(frame["presented"] == "0" for frame in idle),
                            len(idle) // 2, stdout)
 
+    def test_an_expose_from_a_move_loop_presents_before_the_pump_runs(self) -> None:
+        """#4308: Windows runs its own loop while the window is dragged, so the frame loop does
+        not run; SDL still sends the expose, and an event watch redraws from it. A pushed
+        expose must present a frame at once. Failing-before: no watch, so nothing presented."""
+        run = self.run_player("ready", ("WAIT_LAID_OUT=5000", "MODAL_EXPOSE", "WAIT_MS=500"))
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        match = re.search(r"modal_expose presents_before=(\d+) presents_after=(\d+)", stdout)
+        self.assertIsNotNone(match, stdout)
+        assert match is not None
+        before, after = (int(value) for value in match.groups())
+        self.assertGreater(after, before, stdout)
+
     def test_a_screen_that_changes_without_an_event_presents(self) -> None:
         """#4027: a change no SDL event reports (a synthetic build the frame loop polls to
         its end) still presents the frame that shows it: its draw list differs from the

@@ -5744,6 +5744,10 @@ struct PlayerRun {
     /* A compressed disc image or a PSN package given as --iso in an interactive run: taken
        once the window is open, as a picked file, so it is read and converted on the worker. */
     char deferred_pick_path[NK_MAX_PATH];
+    /* A UI action a redraw from the expose watch produced (#4308); the frame loop applies it,
+       since the watch runs inside SDL's event dispatch. */
+    PlayerUiAction expose_action;
+    bool expose_action_pending;
     /* Entries at or after this index were not loaded from library.json: they are
        the bundled demo samples (or prepared showcase demos). */
     int user_library_count;
@@ -8481,6 +8485,47 @@ static PlayerLauncherPace player_run_pace(PlayerRun *run, uint32_t ui_wait_ms) {
                                 run->app.is_game_running, ui_wait_ms);
 }
 
+/* Windows runs its own loop while the window is dragged or resized (#4308): the frame loop
+   below does not run, so nothing is drawn or advanced until the button is let go. SDL sends
+   SDL_EVENT_WINDOW_EXPOSED from that loop on the main thread, and SDL_events.h allows an event
+   watch to redraw the window from it. The watch redraws what the frame loop would draw from
+   the state now; input and worker events still wait for the frame loop. */
+static void player_redraw_from_expose(PlayerRun *run) {
+    static bool redrawing = false;
+    if (redrawing || run->expose_action_pending) return;
+    redrawing = true;
+    PlayerApp *app = &run->app;
+    /* The progress the frame loop copies from its worker jobs, copied here too. */
+    if (run->staging_job && !run->staging_job->completion_handled) {
+        sync_staging_progress(app, run->staging_job);
+    }
+    if (run->psn_job) sync_psn_progress(app, run->psn_job);
+    if (run->disc_check_job) sync_disc_check_progress(app, run->disc_check_job);
+    /* An expose says the window should be redrawn: the frame is presented even when its draw
+       list is the same (as the frame loop does for any event). The watch runs inside SDL's
+       event dispatch, so a UI action the draw produces (a dialog, a launch) is not applied
+       here: it waits for the frame loop (player_frame_render). */
+    PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    player_ui_nk_request_present(run->next_ui);
+    if (player_ui_nk_view_active(run->next_ui, app) &&
+        player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action) &&
+        action.kind != PLAYER_UI_ACTION_NONE) {
+        run->expose_action = action;
+        run->expose_action_pending = true;
+    }
+    redrawing = false;
+}
+
+static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
+    PlayerRun *run = (PlayerRun *)userdata;
+    if (event->type == SDL_EVENT_WINDOW_EXPOSED && run && run->window && run->renderer &&
+        run->next_ui) {
+        player_redraw_from_expose(run);
+    }
+    /* A watch's return value is ignored; the event stays in the queue. */
+    return true;
+}
+
 /* Waits for and dispatches the frame's input and worker events. */
 static void player_frame_events(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -8980,6 +9025,10 @@ static void player_frame_game_session(PlayerRun *run) {
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
     player_ui_test_begin_frame(&run->ui_test);
+    if (run->expose_action_pending) {
+        run->expose_action_pending = false;
+        player_ui_nk_apply_action(run, app, &run->expose_action);
+    }
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
     else
@@ -9047,6 +9096,7 @@ static void player_frame_render(PlayerRun *run) {
 /* Stops the jobs and the game, saves, and tears the window down; the exit code. */
 static int player_shutdown(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    SDL_RemoveEventWatch(player_window_expose_watch, run);
     /* A binding made in the same moment as the quit is written before closing; a
        write that fails now has nowhere left to be shown, so it goes to the log. */
     if (input_settings_flush(&app->input_settings) != NK_OK) {
@@ -9237,6 +9287,8 @@ int main(int argc, char *argv[]) {
     }
 
     player_loop_start(&run);
+    /* Removed in player_shutdown, before the window and its UI are destroyed. */
+    SDL_AddEventWatch(player_window_expose_watch, &run);
     if (run.deferred_pick_path[0]) {
         if (player_path_is_pbp_package(run.deferred_pick_path)) {
             player_take_picked_package(&run.app, run.deferred_pick_path);

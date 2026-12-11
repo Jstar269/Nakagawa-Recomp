@@ -2099,6 +2099,9 @@ void player_ui_nk_request_present(PlayerUiNk *player);
 /* Whether the last frame player_ui_nk_render finished was presented; false when it showed
    the same as the frame already in the window and was not drawn again. */
 bool player_ui_nk_last_presented(const PlayerUiNk *player);
+/* How many frames the window has presented (player_ui_nk_render). The UI test harness reads
+   it to tell whether a pushed expose presented a frame. NULL player counts as 0. */
+uint32_t player_ui_nk_presented_count(const PlayerUiNk *player);
 /* Lays out one launcher frame and presents it when something changed
    (player_launcher_present_due); an unchanged frame is laid out, not drawn, and still
    counts as drawn. False when it could not be drawn; *out_action still holds an action the
