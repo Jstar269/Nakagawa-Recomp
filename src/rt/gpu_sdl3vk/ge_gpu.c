@@ -10062,9 +10062,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 /* Lines draw ge.c draw_line_vtx's pixels exactly: its DDA runs here, and each pixel becomes a
  * one-pixel quad carrying the values ge.c gives that pixel, constant across it (a run of pixels
  * on one row or column with equal values shares one quad). The PSP steps the major axis one
- * pixel at a time from the first endpoint's pixel, leaves the last endpoint's pixel out, and
- * takes the minor coordinate at the centre of each major-axis pixel, truncated
- * (PSP-GE-RASTER-001 e-line0..2); colour, depth and fog are interpolated at that centre with the
+ * pixel at a time over the pixels whose diamond the segment leaves (ge_line_span, fitted to the
+ * measurements on #3340), and takes the minor coordinate at the centre of each major-axis pixel,
+ * truncated (PSP-GE-RASTER-001 e-line0..3); colour, depth and fog are interpolated at that centre with the
  * parameter clamped to the segment and truncated; a pixel outside the depth range is dropped.
  * psp.frag then runs the same fragment stage as for any primitive.
  *

@@ -1913,7 +1913,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	done
 
 # gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
-# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# breaks the textured line path one way: 1 draws one pixel past ge_line_span's last, 2 samples each pixel at its
 # leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
 # major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
