@@ -114,6 +114,29 @@ static int sdl3vk_window_mode_selftest(void) {
 static Sdl3VkInsets s_cutout_test_value;
 static Sdl3VkInsets cutout_test_read(void) { return s_cutout_test_value; }
 
+static int cutout_test_text_area(int image_w, int image_h, SDL_Rect want) {
+    const VkExtent2D saved_extent = s_swap_ext;
+    const int saved_y0 = s_text_area_y0, saved_y1 = s_text_area_y1;
+    s_swap_ext = (VkExtent2D){ (uint32_t)image_w, (uint32_t)image_h };
+    sdl3vk_set_text_area_rows(224, PSP_H);
+    set_text_input_area();
+    SDL_Rect area = { 0 };
+    const bool read = SDL_GetTextInputArea(s_win, &area, NULL);
+    sdl3vk_set_text_area_rows(saved_y0, saved_y1);
+    s_swap_ext = saved_extent;
+    if (!read) {
+        fprintf(stderr, "cutout_selftest: SDL_GetTextInputArea: %s\n", SDL_GetError());
+        return 0;
+    }
+    if (area.x != want.x || area.y != want.y || area.w != want.w || area.h != want.h) {
+        fprintf(stderr, "cutout_selftest: keyboard area for a %dx%d image: %d,%d %dx%d, "
+                        "want %d,%d %dx%d in window points\n",
+                image_w, image_h, area.x, area.y, area.w, area.h, want.x, want.y, want.w, want.h);
+        return 0;
+    }
+    return 1;
+}
+
 static int sdl3vk_cutout_selftest(void) {
     static const struct {
         Sdl3VkInsets cutout;
@@ -172,13 +195,14 @@ static int sdl3vk_cutout_selftest(void) {
         s_win = win;
         const Sdl3VkInsets in = sdl3vk_present_inset(1920, 1080);
         const Sdl3VkInsets same = sdl3vk_present_inset(1280, 720);
-        s_win = NULL;
         if (in.left != 62 || in.top != 0 || in.right != 0 || in.bottom != 0 || same.left != 41) {
             fprintf(stderr, "cutout_selftest: a 41-pixel strip of a 1280x720 window is %d,%d,%d,%d "
                             "in a 1920x1080 image (want 62,0,0,0) and %d in a 1280x720 one (want "
                             "41)\n", in.left, in.top, in.right, in.bottom, same.left);
             ok = 0;
         }
+        s_scaling = SDL3VK_SCALING_SHARP;
+        if (!cutout_test_text_area(1280, 720, (SDL_Rect){ 41, 587, 1239, 124 })) ok = 0;
     }
     if (win) SDL_DestroyWindow(win);
     s_scaling = saved_scaling;
