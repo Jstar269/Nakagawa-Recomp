@@ -140,16 +140,22 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             break;
     }
     {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
-        if (nk_ui_begin_container(ui, DISC_ID_CHIPS, &row, NULL)) {
-            nk_ui_status_pill(ui, DISC_ID_CHIPS + 1u, marker, badge, tone);
-            if (model->disc_id != NULL && model->disc_id[0] != '\0') {
-                nk_ui_tag(ui, DISC_ID_CHIPS + 2u, model->disc_id);
+        bool show_pill = model->kind != PLAYER_UI_DISC_CHECKING;
+        bool has_disc_id = model->disc_id != NULL && model->disc_id[0] != '\0';
+        if (show_pill || has_disc_id) {
+            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
+            if (nk_ui_begin_container(ui, DISC_ID_CHIPS, &row, NULL)) {
+                if (show_pill) {
+                    nk_ui_status_pill(ui, DISC_ID_CHIPS + 1u, marker, badge, tone);
+                }
+                if (has_disc_id) {
+                    nk_ui_tag(ui, DISC_ID_CHIPS + 2u, model->disc_id);
+                }
+                if (model->kind != PLAYER_UI_DISC_CHECKING) {
+                    nk_ui_tag(ui, DISC_ID_CHIPS + 3u, safe_text(model->badge, NK_UI_STR(DISC_YOUR_DISC)));
+                }
+                nk_ui_end_container(ui);
             }
-            if (model->kind != PLAYER_UI_DISC_CHECKING) {
-                nk_ui_tag(ui, DISC_ID_CHIPS + 3u, safe_text(model->badge, NK_UI_STR(DISC_YOUR_DISC)));
-            }
-            nk_ui_end_container(ui);
         }
     }
     if (model->kind == PLAYER_UI_DISC_CHECKING) {

@@ -300,10 +300,6 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
             nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, !stopped ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
-                     : model->held && model->building
-                         ? NK_UI_STR(BUILD_QUEUE_FOOTER_ACTIVE_PAUSE)
-                         : NK_UI_STR(BUILD_QUEUE_FOOTER_PAUSED),
-                 prompts, 3u);
+    scr_flow_end(ui, "", prompts, 3u);
     return result;
 }

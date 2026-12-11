@@ -32,7 +32,6 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     if (inner <= 0.0f) return result;
     if (!model->in_progress) {
         size_t shown = model->item_count;
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(PREREQ_CONSENT_EYEBROW), theme->info);
         nk_ui_text_role(ui, FLOW_ID_TITLE,
                         NK_UI_STR(PREREQ_CONSENT_HEADING),
                         NK_UI_TYPE_TITLE, theme->paper);

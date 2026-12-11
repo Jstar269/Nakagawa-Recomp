@@ -10,9 +10,7 @@
 #include "scr_shared.h"
 #include "player_enhanced_fixture.h"
 #include "nk_ui_image.h"
-#ifdef NK_UI_PSEUDO_LAYOUT_TEST
 #include "launcher_secret.h"
-#endif
 
 #include <ctype.h>
 #include <math.h>
@@ -1946,6 +1944,7 @@ static bool dump_row_x_extent(const char *dump, NkUiId id, int *out_x0, int *out
 
 static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int height,
                                             NkUi **out_ui);
+static bool dump_flow_case(FlowCase which, char *dump, size_t cap);
 
 /* The draw command of the text element `id` in `draw`, or NULL when it draws none. */
 static const NkUiDrawCmd *text_element_cmd(const NkUiDrawList *draw, NkUiId id) {
@@ -1988,6 +1987,107 @@ static void test_prereq_progress_title_is_the_heading(void) {
           "the reassurance line sits below the byte counts");
     CHECK(eyebrow == NULL || !text_run_is(eyebrow, NK_UI_STR(PREREQ_INSTALLING_HEADING)),
           "the eyebrow does not repeat the title");
+    nk_ui_destroy(ui);
+
+    /* Consent card must not claim "One-time" in its eyebrow (consent can recur). */
+    ui = NULL;
+    draw = flow_case_layout(FLOW_CONSENT, 1280, 800, &ui);
+    eyebrow = text_element_cmd(draw, FLOW_ID_EYEBROW);
+    CHECK(eyebrow == NULL || strstr(((const NkUiTextRun *)eyebrow->custom)->text, "ONE-TIME") == NULL,
+          "the consent card's eyebrow does not claim One-time");
+    nk_ui_destroy(ui);
+}
+
+static void test_build_queue_has_no_repeating_footer(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const PlayerUiQueueRow rows[2] = {
+        {"Synthetic Showcase Scene", "Building 40%", 4u, true, false, false},
+        {"Synthetic Showcase Breakout", "Next", 5u, false, false, true}
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiQueueModel queue;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (int mode = 0; mode < 3; ++mode) {
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create build queue UI for footer check");
+        if (ui == NULL) return;
+        memset(&queue, 0, sizeof(queue));
+        queue.rows = rows;
+        queue.row_count = 2u;
+        queue.total = 2u;
+        queue.logical_width = 1280.0f;
+        queue.logical_height = 800.0f;
+        if (mode == 1) {
+            queue.held = true;
+            queue.building = true;
+        } else if (mode == 2) {
+            queue.paused = true;
+        }
+        set_test_viewport(ui, 1280, 800);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_queue(ui, &queue);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "Pauses after this build.") == NULL &&
+                  strstr(dump, "Paused. Choose Resume") == NULL &&
+                  strstr(dump, "stays usable") == NULL,
+              "the build queue prompt bar does not repeat the card lead in any state");
+        nk_ui_destroy(ui);
+    }
+}
+
+static void test_disc_checking_does_not_repeat_title_in_pill(void) {
+    static char dump[CASE_DUMP_CAP];
+    CHECK(dump_flow_case(FLOW_DISC_CHECKING, dump, sizeof(dump)),
+          "lay out disc checking card");
+    CHECK(strstr(dump, "\"" NK_UI_EN_DISC_CHECKING_HEADING "\"") != NULL,
+          "disc checking card shows its heading");
+    CHECK(strstr(dump, "CHECKING YOUR DISC") == NULL,
+          "disc checking status pill does not repeat Checking your disc");
+}
+
+static void test_love_moment_toast_is_heading_not_title(void) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUi *ui;
+    LauncherMomentShapes shapes;
+    LauncherMomentFrame frame;
+    const NkUiDrawList *draw;
+    const NkUiDrawCmd *toast_cmd = NULL;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create UI for love moment toast check");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    memset(&shapes, 0, sizeof(shapes));
+    memset(&frame, 0, sizeof(frame));
+    frame.active = true;
+    frame.toast = true;
+    frame.toast_alpha = 1.0f;
+    nk_ui_begin(ui, 0.0);
+    launcher_moment_draw(ui, &shapes, &frame, "See you next time!", 1280.0f, 800.0f);
+    draw = end_frame(ui);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        if (draw->cmd[i].kind == NK_UI_DRAW_TEXT && text_run_is(&draw->cmd[i], "See you next time!")) {
+            toast_cmd = &draw->cmd[i];
+            break;
+        }
+    }
+    CHECK(toast_cmd != NULL, "love moment toast text is drawn");
+    if (toast_cmd != NULL) {
+        const NkUiTextRun *run = (const NkUiTextRun *)toast_cmd->custom;
+        NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_HEADING, 0xFFFFFFFFu);
+        NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, 0xFFFFFFFFu);
+        CHECK(run->size_px == heading.size_px && run->size_px < title.size_px,
+              "love moment toast uses heading role rather than title role");
+    }
     nk_ui_destroy(ui);
 }
 
@@ -12448,8 +12548,8 @@ static void test_build_queue_screens(void) {
           "a paused queue says so in its title");
     CHECK(strstr(dump, "The current build finishes, then the queue pauses.") != NULL,
           "a paused queue says the current build finishes first");
-    CHECK(strstr(dump, "Pauses after this build. Choose Resume to start the next game.") != NULL,
-          "a paused queue's hint says so");
+    CHECK(strstr(dump, "Pauses after this build. Choose Resume to start the next game.") == NULL,
+          "a paused queue has no footer repeating the card lead");
     CHECK(strstr(dump, "\"RESUME\"") != NULL && strstr(dump, "\"PAUSE\"") == NULL,
           "a paused queue's one button is Resume");
     nk_ui_destroy(ui);
@@ -14084,6 +14184,9 @@ int main(int argc, char **argv) {
     test_library_touch_prompts();
     test_build_bar_shows_compiled_parts();
     test_prereq_progress_title_is_the_heading();
+    test_build_queue_has_no_repeating_footer();
+    test_disc_checking_does_not_repeat_title_in_pill();
+    test_love_moment_toast_is_heading_not_title();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
