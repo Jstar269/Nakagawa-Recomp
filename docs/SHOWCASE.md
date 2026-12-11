@@ -2,7 +2,7 @@
 
 The showcase is a pair of PSP programs the project wrote itself: a lit, rotating 3D cube and a small Breakout game.
 They are built from source with PSPDEV/PSPSDK and go through the same analyzer, code generator, runtime and
-`nakagawa-aot-package` v1 path as any game. They contain no retail game, name or content, so anyone can build and run
+`nakagawa-aot-package` path as any game. They contain no retail game, name or content, so anyone can build and run
 them.
 
 ## Source and generated art

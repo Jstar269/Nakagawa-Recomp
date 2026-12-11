@@ -111,7 +111,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 
 | Limitation | What it means for you | Workaround |
 | --- | --- | --- |
-| **No screen-reader support.** The launcher draws its own interface with SDL3 and Vulkan and does not expose an accessibility tree to NVDA, JAWS or Narrator. | A screen reader cannot read the library, wizard, settings or error screens. | None inside the player. The documentation is plain Markdown. Setup can be done from the command line: see [`docs/SETUP.md`](docs/SETUP.md) and `python tools/nk_cli.py`. |
+| **No screen-reader support.** The launcher draws its own interface with SDL3 and Vulkan and does not expose an accessibility tree to NVDA, JAWS or Narrator. | A screen reader cannot read the library, wizard, settings or error screens. | None inside the player. The documentation is plain Markdown. From a source checkout, `python tools/nk_cli.py --help` lists text commands for parts of setup, such as importing fonts and building a game's package ([`docs/SETUP.md`](docs/SETUP.md)). No complete route from setup to play has been tested with a screen reader, and `nk_cli.py launch` prints how a game would be started without starting it. |
 | **Interface size needs room.** *Interface size* scales text and controls together, and the launcher keeps its 1280 x 720 layout, so it cannot grow beyond what the window holds. | In a 1280 x 720 window every interface size looks the same. | Use *Text size*, which works in any window, or maximise the window. |
 | **Text size stops at 150% and leaves the game alone.** *Text size* covers the launcher's screens; the in-game overlay and the game's own text stay as they are. Some dense rows, such as the Controls page's names and bindings, are cut short with an ellipsis at the larger sizes. | Very low vision may need more than 150%. | Combine it with a larger *Interface size* in a larger window, or with Windows' Magnifier. |
 | **Windows' contrast themes change only the focus ring.** A contrast theme turns on the high-contrast focus ring, but the launcher keeps its own colours. | The rest of the launcher does not take a contrast theme's colours. | None. |
@@ -130,7 +130,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
 | Linux (Ubuntu) | The runtime and the installed player are built and smoke-tested in hosted CI without a display. Interactive use of the launcher on Linux is not supported ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). |
 | Android | Not supported for play. A development build of the launcher and the showcase demos runs in the Android emulator ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). |
-| macOS and consoles | Not planned for the player. |
+| macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
 | Input | Keyboard and mouse; SDL3 gamepads. Touch, eye tracking, switch and voice devices are untested. |
 | Assistive technology | None tested. A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |
 
