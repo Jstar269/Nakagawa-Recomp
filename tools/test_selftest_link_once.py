@@ -95,8 +95,9 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         if gcc is not None:
             source = cls.tmp / "standin.c"
             source.write_text(
-                "#include <stdio.h>\nint main(int c, char **v) { printf(\"standin-ran\"); "
-                "for (int i = 1; i < c; i++) printf(\" %s\", v[i]); puts(\"\"); return 0; }\n",
+                "#include <stdio.h>\n#include <string.h>\nint main(int c, char **v) { printf(\"standin-ran\"); "
+                "for (int i = 1; i < c; i++) printf(\" %s\", v[i]); puts(\"\"); "
+                "return c > 1 && strcmp(v[1], \"fail\") == 0 ? 7 : 0; }\n",
                 encoding="utf-8",
             )
             built = subprocess.run([gcc, str(source), "-o", str(cls.tmp / "standin.exe")], capture_output=True, text=True)
@@ -366,7 +367,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         shutil.copy(self.standin, folder / "build" / "x.exe")
         (folder / "build" / "x.exe.cmd").write_text("@echo not the executable\r\n", encoding="utf-8")
         (folder / "Makefile").write_text(
-            "\n".join([f"PYTHON = {Path(sys.executable).as_posix()}", *helpers, "run:","\t$(call nk_run,build/x.exe) one", "\t$(call nk_run,build/x.exe)", ""]),
+            "\n".join([f"PYTHON = {Path(sys.executable).as_posix()}", *helpers, "run:","\t$(call nk_run,build/x.exe) one", "\t$(call nk_run,build/x.exe)", "fail:", "\t$(call nk_run,build/x.exe) fail", ""]),
             encoding="utf-8",
         )
         paths: list[str | None] = [None]
@@ -384,6 +385,11 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("standin-ran")],
                                  ["standin-ran one", "standin-ran"])
+                failed = subprocess.run([self.make, "-s", "-C", str(folder), "fail"], capture_output=True, text=True,
+                                        env=env, timeout=120)
+                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+                self.assertIn("standin-ran fail", failed.stdout)
+                self.assertIn("Error 7", failed.stderr)
 
     def test_a_linker_map_on_stdout_does_not_break_a_real_link(self) -> None:
         """A real compile and link with ``-Wl,-M`` (the map goes to stdout, after the dependency rules) through
