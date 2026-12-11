@@ -983,16 +983,71 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 		"HLE_THREAD_SELFTEST_EXTRA=$(HLE_THREAD_SELFTEST_EXTRA)" \
 		"HLE_THREAD_SELFTEST_FLAGS=$(HLE_THREAD_SELFTEST_FLAGS)"
 
-hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
-		$(HLE_INCLUDES) \
-		-ffunction-sections -fdata-sections \
-		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
-		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
-		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
-		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
+# The production-HLE selftest executables (hle-thread-selftest-build with its variants, and
+# hle-title-selftest-one) compile each source to an object of its own, then link the objects, so
+# make -j spreads the compiles and a compiler cache can keep them (#4169). They used to compile
+# and link every source in one compiler run, which neither could split. Each source gets the
+# flags that run gave it, and the link names the objects in the order it named the sources.
+#
+# One variant's objects share a folder beneath $(BUILD_DIR)/selftest-obj. An object compiles
+# again when its source, a header it read (its .d file) or the folder's compile record changes.
+# The record (compile.cmd) holds the compiler command, the runtime profile (which names the
+# compiler's identity) and the input list: a run whose record differs deletes the folder's objects
+# first, so an object compiled without a define, a flag, a harness copy or a compiler the run
+# names is never linked. The link runs on every build, as before.
+
+# The shared inputs, in link order: every runtime source, then the objects other rules build.
+HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
+	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
+	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c
+HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
+
+# nk_selftest_obj(folder, source): the source's object, at the source's own path beneath folder;
+# a source outside the checkout (a mutant's copy in a scratch folder) goes to abs/<its name>.
+nk_selftest_obj = $(1)/$(if $(filter /%,$(2))$(findstring :,$(2)),abs/$(notdir $(basename $(2))),$(subst ../,up/,$(basename $(2)))).o
+# nk_selftest_objs(folder, inputs): each .c input's object and each object input, in input order.
+nk_selftest_objs = $(foreach input,$(2),$(if $(filter %.c,$(input)),$(call nk_selftest_obj,$(1),$(input)),$(input)))
+# The compile record's writer: it creates the object folders, and when NK_SELFTEST_COMMAND plus
+# the text of the NK_SELFTEST_FOLD files differs from the record it deletes the objects and
+# dependency (and coverage) files beneath the record, then writes it. It also writes the link's
+# response file (link.rsp, the NK_SELFTEST_OBJS list) beside it: under a long scratch BUILD_ROOT
+# the link line is longer than the 8191 bytes cmd.exe runs (see psmf-media-selftest).
+NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv[1]); [pathlib.Path(f).mkdir(parents=True, exist_ok=True) for f in sys.argv[2:]]; text = os.environ['NK_SELFTEST_COMMAND'] + ''.join(pathlib.Path(f).read_text(encoding='utf-8') for f in os.environ['NK_SELFTEST_FOLD'].split()); stale = not (record.is_file() and record.read_text(encoding='utf-8') == text); [p.unlink() for p in (sorted(record.parent.rglob('*')) if stale else []) if p.suffix in ('.o', '.d', '.gcno', '.gcda')]; stale and record.write_text(text, encoding='utf-8'); (record.parent / 'link.rsp').write_text(os.environ['NK_SELFTEST_OBJS'], encoding='utf-8')
+
+# nk_selftest_rules(folder, flags variable, inputs, what every compile waits for, configure
+# variable, configured header): the compile record, one compile rule per .c input and the
+# dependency files the compiles wrote. Two inputs that would share one object stop the build by
+# name. The configure variable, if named, is a command the record runs first: it writes the
+# configured header, whose text the record holds, so every object is compiled after it and a
+# changed configuration recompiles them all. (A rule of its own for that header would clash with
+# the runtime's $(TITLE_CONFIG_HEADER) rule when a caller names the same file.)
+define nk_selftest_rules
+$(1)/compile.cmd: export NK_SELFTEST_COMMAND = $$(CC) $$($(2)) $$(RUNTIME_PROFILE_HASH) $(3)
+$(1)/compile.cmd: export NK_SELFTEST_FOLD = $(6)
+$(1)/compile.cmd: export NK_SELFTEST_OBJS = $(call nk_selftest_objs,$(1),$(3))
+$(1)/compile.cmd: FORCE
+	$(if $(5),$$($(5)))
+	$(if $(filter-out $(words $(call nk_selftest_objs,$(1),$(3))),$(words $(sort $(call nk_selftest_objs,$(1),$(3))))),$$(error two selftest inputs compile to one object in $(1)))"$$(PYTHON)" -c "$$(NK_SELFTEST_RECORD_PY)" "$$@" $(sort $(dir $(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3)))))
+$(foreach source,$(filter %.c,$(3)),
+$(call nk_selftest_obj,$(1),$(source)): $(source) $(1)/compile.cmd | $(4)
+	$$(CC) $$($(2)) $$(DEPFLAGS) -c $(source) -o $$@
+)
+-include $(patsubst %.o,%.d,$(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3))))
+endef
+
+# The thread selftest and its variants (the dialog renderer's, the AOT boundary's) each keep their
+# own objects, so switching between them relinks without recompiling.
+HLE_THREAD_SELFTEST_CFLAGS = $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
+	$(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_THREAD_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/$(basename $(notdir $(HLE_THREAD_SELFTEST_BIN)))$(if $(HLE_AOT_BOUNDARY_DEFINE),-aot-boundary)
+HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SELFTEST_LINK_INPUTS)
+HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
+$(eval $(call nk_selftest_rules,$(HLE_THREAD_SELFTEST_OBJ_DIR),HLE_THREAD_SELFTEST_CFLAGS,$(HLE_THREAD_SELFTEST_INPUTS),$(GENERIC_TITLE_CONFIG_HEADER)))
+
+# The objects' compile record wrote the link's response file (link.rsp).
+hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_OBJS)
+	$(CC) $(HLE_THREAD_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) @$(HLE_THREAD_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 
 hle-thread-selftest: hle-thread-selftest-build
 	$(BUILD_DIR)/hle_thread_selftest.exe
@@ -1040,16 +1095,17 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
-hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
-	"$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
-	$(CC) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) \
-		-ffunction-sections -fdata-sections \
-		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
-		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
-		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
-		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
+# Each configuration compiles its objects beside the others' (see hle-thread-selftest-build); its
+# compile record runs the configuration tool first and holds the header it writes.
+HLE_TITLE_SELFTEST_CFLAGS = $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_TITLE_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/hle-title-$(HLE_TITLE_CONFIG)
+HLE_TITLE_SELFTEST_INPUTS := tests/native/hle_thread_selftest.c $(HLE_SELFTEST_LINK_INPUTS)
+HLE_TITLE_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_TITLE_SELFTEST_OBJ_DIR),$(HLE_TITLE_SELFTEST_INPUTS))
+HLE_TITLE_SELFTEST_CONFIGURE = "$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
+$(eval $(call nk_selftest_rules,$(HLE_TITLE_SELFTEST_OBJ_DIR),HLE_TITLE_SELFTEST_CFLAGS,$(HLE_TITLE_SELFTEST_INPUTS),,HLE_TITLE_SELFTEST_CONFIGURE,$(HLE_TITLE_SELFTEST_HEADER)))
+
+hle-title-selftest-one: $(HLE_TITLE_SELFTEST_OBJS)
+	$(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 	$(HLE_TITLE_SELFTEST_EXE) --title-config
 
 # Emit one scalar production-HLE comparison stream. Keep this target separate from the normal
