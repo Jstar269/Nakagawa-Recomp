@@ -130,7 +130,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LOVE_ALL_CREDITS_FILES "The full list is in CREDITS.md and NOTICE.md."
 #define NK_UI_EN_LOVE_ALL_BACK "Back"
 #define NK_UI_EN_LOVE_ALL_PROMPT_SCROLL "Scroll"
-#define NK_UI_EN_SHARED_ONLINE_OFF_UNTIL_ON "Each online feature stays off until you turn it on in Settings. Until then " "Nakagawa makes no connection."
+#define NK_UI_EN_SHARED_ONLINE_OFF_UNTIL_ON "Turn on online features in Settings."
 #define NK_UI_EN_SHARED_NICKNAME_DESCRIPTION "What games show as this PSP's nickname. It is never taken from this PC's user name."
 #define NK_UI_EN_SHARED_ONLINE_STORED_ON "Online mode is on in your settings, but it does nothing yet: news and reports " "aren't built. Switch it off to keep it off."
 #define NK_UI_EN_SHARED_DISCORD_DESCRIPTION "Show the game you play and for how long in Discord, through the Discord app on this " "PC. Nakagawa itself connects to nothing."

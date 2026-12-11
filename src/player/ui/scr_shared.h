@@ -145,8 +145,8 @@ typedef struct {
     bool stacked;
 } WizardColumn;
 
-/* The online options are not built yet, so the wizard and Settings say so in one
-   line where the Online mode switch and its News and Reports buttons were (#2007).
+/* The wizard and Settings show this one line, telling the user to turn on online features in
+   Settings, where the Online mode switch and its News and Reports buttons were (#2007).
    The stored online_mode setting is unchanged; docs/ONLINE_FEATURES.md has the plan. */
 #define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */

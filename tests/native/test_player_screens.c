@@ -5086,11 +5086,10 @@ static void test_settings_pages(void) {
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
     /* #2007: "Online mode" has nothing to switch yet, so the options step and the Online and
-       developer page offer no switch, News or Reports button. #4259: their one line says what
-       holds for the online features that exist (each is off until it is turned on), never that
-       none are built. */
+       developer page offer no switch, News or Reports button. #4259: their one line tells the
+       player to turn on online features in Settings, never that none are built. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              strstr(dump, "Each online feature stays off until you turn it on in Settings.") != NULL &&
+              strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL && strstr(dump, "NEWS:") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
@@ -5275,7 +5274,7 @@ static void test_settings_pages(void) {
                                              "Online mode is on in your settings"),
           "wizard Options keeps the stored Online mode sentence beside its button at design size");
     CHECK(dump_flow_case(FLOW_WIZ_OPTIONS, dump, sizeof(dump)) &&
-              strstr(dump, "Each online feature stays off until you turn it on in Settings.") != NULL &&
+              strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS).kind ==
