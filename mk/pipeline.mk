@@ -518,17 +518,24 @@ PLAYER_UI_PSEUDO_DEFS = -DNK_PLAYER_UI_REGRESSION_TEST -I"$(PLAYER_UI_PSEUDO_DIR
 # the others: a new hash writes its stamp, deletes the old one and deletes the three sets of
 # objects (deletion, not a newer time, is what makes them out of date), and Make restarts before
 # it looks at them.
-NK_PLAYER_UI_FLAGS_ENTRIES := PLAYER=$(PLAYER_UI_UNIT_COMPILE)$(NEWLINE)TEST=$(PLAYER_UI_UNIT_COMPILE) -DNK_PLAYER_UI_REGRESSION_TEST$(NEWLINE)PSEUDO=$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS)
-PLAYER_UI_FLAGS_ENTRIES_FILE := $(BUILD_DIR)/.player-ui-flags-entries
+# Only the player goals below use these objects. Keep their bookkeeping in the shared
+# player build root even when the same invocation also prepares a title in BUILD_DIR.
+PLAYER_UI_PROFILE_GOALS := player player-ui-regressions player-ui-pseudo-smoke \
+	$(PLAYER_EXE) $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE) \
+	$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS)
 ifdef NK_BUILD_DIR_READY
+ifneq ($(filter $(PLAYER_UI_PROFILE_GOALS),$(MAKECMDGOALS)),)
+NK_PLAYER_UI_FLAGS_ENTRIES := PLAYER=$(PLAYER_UI_UNIT_COMPILE)$(NEWLINE)TEST=$(PLAYER_UI_UNIT_COMPILE) -DNK_PLAYER_UI_REGRESSION_TEST$(NEWLINE)PSEUDO=$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS)
+PLAYER_UI_FLAGS_ENTRIES_FILE := $(BUILD_ROOT)/.player-ui-flags-entries
 $(file >$(PLAYER_UI_FLAGS_ENTRIES_FILE),$(NK_PLAYER_UI_FLAGS_ENTRIES))
 PLAYER_UI_FLAGS_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(CC)" --entries-file "$(PLAYER_UI_FLAGS_ENTRIES_FILE)")
-endif
-PLAYER_UI_FLAGS_STAMP := $(BUILD_ROOT)/.player-ui-flags-$(PLAYER_UI_FLAGS_HASH)
+PLAYER_UI_FLAGS_STAMP := $(BUILD_ROOT)/.player-ui-flags-stamp-$(PLAYER_UI_FLAGS_HASH)
 PLAYER_UI_INVALIDATE_LIST := $(BUILD_ROOT)/.player-ui-invalidate.lst
 $(PLAYER_UI_FLAGS_STAMP): $(BUILD_PROFILE_TOOL)
 	$(file >$(PLAYER_UI_INVALIDATE_LIST),$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS))
-	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".player-ui-flags-*" --value "$(PLAYER_UI_FLAGS_HASH)" --invalidate-file "$(PLAYER_UI_INVALIDATE_LIST)"
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".player-ui-flags-stamp-*" --value "$(PLAYER_UI_FLAGS_HASH)" --invalidate-file "$(PLAYER_UI_INVALIDATE_LIST)"
+endif
+endif
 $(PLAYER_UI_PSEUDO_OBJS): $(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS) $(PLAYER_UI_PSEUDO_CATALOG)
 	@$(call nk_mkdir,$(@D))
 	$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS) -c $< -o $@

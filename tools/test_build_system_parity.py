@@ -486,6 +486,23 @@ class BuildSystemParityTests(unittest.TestCase):
                     self.assertEqual(inputs[:len(objects)], objects)
                     self.assertIn("src/player/main.c", inputs)
 
+    def test_title_compile_inputs_do_not_write_player_ui_build_files(self) -> None:
+        make = self._ui_make_tool()
+        with tempfile.TemporaryDirectory(prefix="nk-title-without-player-") as tmp:
+            root = Path(tmp).resolve()
+            build_root = root.as_posix()
+            title_dir = root / "title"
+            prepared = subprocess.run(
+                [make, "--no-print-directory", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
+                 f"BUILD_DIR={title_dir.as_posix()}", "compile-inputs"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+            self.assertTrue((title_dir / "sr_title_config.h").is_file())
+            player_files = [file.relative_to(root).as_posix() for file in root.rglob("*")
+                            if file.name.startswith(".player-ui-")
+                            or (file.name.startswith("player-") and file.suffix == ".rsp")]
+            self.assertEqual(player_files, [])
+
     def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
                      force: bool = False) -> subprocess.CompletedProcess:
         goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"
@@ -590,8 +607,9 @@ class BuildSystemParityTests(unittest.TestCase):
             build_root = Path(tmp).resolve().as_posix()
             built = self._ui_make_run(make, build_root, [])
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertFalse((Path(build_root) / "title" / ".player-ui-flags-entries").exists())
             entries = {}
-            for line in (Path(build_root) / "title" / ".player-ui-flags-entries").read_text(
+            for line in (Path(build_root) / ".player-ui-flags-entries").read_text(
                     encoding="utf-8").splitlines():
                 key, _, value = line.partition("=")
                 entries[key] = normal(value)
