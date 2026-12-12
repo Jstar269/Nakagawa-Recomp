@@ -12,6 +12,7 @@ that selects code.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -172,6 +173,124 @@ def cmake_disc_expand_opt(cmake_text: str) -> str | None:
     return match.group(1) if match else None
 
 
+# The Make variables whose files are the player's UI units, and the CMake lists that hold the
+# same files (mk/nk_ui.mk and the "Keep this explicit source inventory in sync" block).
+MAKE_UI_UNIT_LISTS = ("$(NK_UI_CORE_SRCS)", "$(NK_UI_EDGE_SRCS)", "src/ui/backend/nk_ui_sdlr.c",
+                      "$(NK_UI_PLAYER_C5_SRCS)", "$(NK_UI_PLAYER_HOST_SRCS)")
+CMAKE_UI_UNIT_LISTS = ("${NK_UI_CORE_SOURCES}", "${NK_UI_EDGE_SOURCES}", "${NK_UI_BACKEND_SOURCES}",
+                       "${NK_UI_PLAYER_C5_SOURCES}", "${NK_UI_PLAYER_HOST_SOURCES}")
+# Each player program and the UI objects it links: its own folder, compiled with its defines.
+MAKE_UI_PROGRAMS = (
+    ("$(PLAYER_EXE):", "$(PLAYER_UI_OBJS)", ""),
+    ("$(PLAYER_UI_TEST_EXE):", "$(PLAYER_UI_TEST_OBJS)", "-DNK_PLAYER_UI_REGRESSION_TEST"),
+    ("$(PLAYER_UI_PSEUDO_EXE):", "$(PLAYER_UI_PSEUDO_OBJS)", "$(PLAYER_UI_PSEUDO_DEFS)"),
+)
+
+
+def _make_rule(makefile_text: str, head: str) -> list[str] | None:
+    """The rule whose first line starts with head: that line, then its recipe lines."""
+    start = makefile_text.find(f"\n{head}")
+    if start < 0:
+        return None
+    lines = makefile_text[start + 1:].split("\n")
+    recipe_end = next((index for index, line in enumerate(lines[1:], 1) if not line.startswith("\t")),
+                      len(lines))
+    return lines[:recipe_end]
+
+
+def make_ui_opt(makefile_text: str) -> list[str] | None:
+    """The options the Makefile compiles the player's UI units with, when each player program
+    links UI objects of its own that are compiled with those options and its defines, and no
+    program compiles a UI source on its link line."""
+    match = re.search(r"^NK_UI_OPT\s*\?=\s*(.+?)\s*$", makefile_text, re.MULTILINE)
+    if match is None:
+        return None
+    if "\nPLAYER_UI_UNIT_SRCS := $(PLAYER_NK_UI_SRCS)\n" not in makefile_text:
+        return None
+    unit_list = re.search(r"^PLAYER_NK_UI_SRCS\s*:=\s*(.+)$", makefile_text, re.MULTILINE)
+    if unit_list is None or tuple(unit_list.group(1).split()) != MAKE_UI_UNIT_LISTS:
+        return None
+    compile_line = re.search(r"^PLAYER_UI_UNIT_COMPILE\s*=\s*(.+)$", makefile_text, re.MULTILINE)
+    if compile_line is None or not compile_line.group(1).startswith("$(CC) $(NK_UI_OPT) "):
+        return None
+    if "RUNTIME_OPT" in compile_line.group(1):
+        return None
+    link_srcs = re.search(r"^PLAYER_LINK_SRCS\s*=\s*(.+)$", makefile_text, re.MULTILINE)
+    if link_srcs is None or not link_srcs.group(1).startswith(
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS))"):
+        return None
+    for program, objects, defines in MAKE_UI_PROGRAMS:
+        link_rule = _make_rule(makefile_text, f"{program} $(PLAYER_SRCS) {objects} ")
+        if link_rule is None:
+            return None
+        link_command = " ".join(link_rule[1:])
+        if f"{objects} $(PLAYER_LINK_SRCS)" not in link_command or "$(PLAYER_SRCS)" in link_command:
+            return None
+        object_rule = _make_rule(makefile_text, f"{objects}: ")
+        if object_rule is None:
+            return None
+        commands = [line for line in object_rule[1:] if "$(PLAYER_UI_UNIT_COMPILE)" in line]
+        if len(commands) != 1 or " -c $< -o $@" not in commands[0]:
+            return None
+        if commands[0].split("$(PLAYER_UI_UNIT_COMPILE)")[1].split(" -c ")[0].strip() != defines:
+            return None
+    return match.group(1).split()
+
+
+def cmake_ui_opt(cmake_text: str) -> list[str] | None:
+    """The options CMake gives the same UI units through their source COMPILE_OPTIONS."""
+    options = re.search(r"^set\(NK_UI_COMPILE_OPTIONS\s+([^)]+)\)$", cmake_text, re.MULTILINE)
+    applied = re.search(r"set_source_files_properties\(\s*([^)]*?)\s+PROPERTIES\s+COMPILE_OPTIONS\s+"
+                        r"\"\$\{NK_UI_COMPILE_OPTIONS\}\"\)", cmake_text)
+    if options is None or applied is None:
+        return None
+    if not set(CMAKE_UI_UNIT_LISTS) <= set(applied.group(1).split()):
+        return None
+    return options.group(1).split()
+
+
+def ui_selftest_compiles(makefile_text: str) -> list[str]:
+    """Every compile command of a UI selftest that builds the nk_ui core from source: the
+    whole command, its continuation lines joined."""
+    joined = makefile_text.replace("\\\n", " ")
+    return [line for line in joined.split("\n")
+            if "$(CC) -std=c99" in line
+            and ("$(NK_UI_CORE_SRCS)" in line or "$(NK_UI_NATIVE_CORE_SRCS)" in line or "$$host_srcs" in line)]
+
+
+def effective_ui_flags(command: str) -> tuple[str | None, str | None]:
+    """The optimisation level and the floating-point contraction setting a compile command ends
+    up with: the last of each wins, as the compiler reads them."""
+    level = contraction = None
+    for token in command.split():
+        if re.fullmatch(r"-O(\d|s|g|fast)?", token):
+            level = token
+        elif token.startswith("-ffp-contract="):
+            contraction = token
+    return level, contraction
+
+
+def make_effective_ui_commands(make: str, assignments: list[str], build_root: str) -> dict[str, str]:
+    """Each player UI object's compile command as Make would run it with every object rebuilt
+    (a dry run), keyed by the source it compiles. The command is what Make expands from the
+    effective options, not the text of the Makefile."""
+    base = [make, "-s", "--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
+            f"BUILD_ROOT={build_root}", *assignments]
+    listing = subprocess.run(
+        [*base, "--eval=nkprint:;@echo $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS)", "nkprint"],
+        cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+    objects = listing.stdout.split()
+    dry = subprocess.run([make, "-n", "-B", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                          "--no-print-directory", *base[2:], *objects],
+                         cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+    commands: dict[str, str] = {}
+    for line in dry.stdout.splitlines():
+        found = re.search(r" -c (\S+\.c) -o (\S+\.o)", line)
+        if found:
+            commands[f"{found.group(2)}"] = line
+    return commands
+
+
 class BuildSystemParityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.makefile_text = read_makefile(ROOT)
@@ -194,6 +313,214 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertNotEqual(make_disc_expand_opt(self.makefile_text), cmake_disc_expand_opt(mutated))
         unlinked = self.makefile_text.replace("$(PLAYER_LINK_SRCS)", "$(PLAYER_SRCS)")
         self.assertIsNone(make_disc_expand_opt(unlinked))
+
+    def test_ui_units_are_optimised_in_both(self) -> None:
+        """Layout, text measuring, the draw list and the waves run on every launcher frame
+        (#4027), so both build systems compile the UI units at one optimised level, apart from
+        the player's RUNTIME_OPT, and neither lets the level fuse floating-point operations."""
+        make_options = make_ui_opt(self.makefile_text)
+        cmake_options = cmake_ui_opt(self.cmake_text)
+        self.assertIsNotNone(make_options, "the Makefile does not build the player's UI units as "
+                             "objects of each program at NK_UI_OPT")
+        assert make_options is not None
+        self.assertIn(make_options[0], ("-O1", "-O2", "-O3"))
+        self.assertIn("-ffp-contract=off", make_options)
+        self.assertEqual(make_options, cmake_options,
+                         "Make and CMake compile the UI units with different options")
+
+    def test_ui_unit_comparison_sees_a_one_sided_change(self) -> None:
+        """The comparison above can fail: an option changed in one build file only differs, and
+        a program that goes back to compiling the UI sources on its link line is not counted."""
+        self.assertIsNotNone(make_ui_opt(self.makefile_text))
+        self.assertIsNotNone(cmake_ui_opt(self.cmake_text))
+        mutated = self.cmake_text.replace("set(NK_UI_COMPILE_OPTIONS -O2 -ffp-contract=off)",
+                                          "set(NK_UI_COMPILE_OPTIONS -O2)")
+        self.assertNotEqual(mutated, self.cmake_text)
+        self.assertNotEqual(make_ui_opt(self.makefile_text), cmake_ui_opt(mutated))
+        unlisted = self.cmake_text.replace("${NK_UI_PLAYER_C5_SOURCES} ${NK_UI_PLAYER_HOST_SOURCES} ",
+                                           "${NK_UI_PLAYER_HOST_SOURCES} ")
+        self.assertNotEqual(unlisted, self.cmake_text)
+        self.assertIsNone(cmake_ui_opt(unlisted))
+        for program, objects, defines in MAKE_UI_PROGRAMS:
+            with self.subTest(program=program):
+                relinked = self.makefile_text.replace(f"{objects} $(PLAYER_LINK_SRCS)", "$(PLAYER_LINK_SRCS)")
+                self.assertNotEqual(relinked, self.makefile_text)
+                self.assertIsNone(make_ui_opt(relinked))
+                if defines:
+                    bare = self.makefile_text.replace(f"$(PLAYER_UI_UNIT_COMPILE) {defines} -c",
+                                                      "$(PLAYER_UI_UNIT_COMPILE) -c")
+                    self.assertNotEqual(bare, self.makefile_text)
+                    self.assertIsNone(make_ui_opt(bare))
+        unfiltered = self.makefile_text.replace(
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS))",
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC),$(PLAYER_SRCS))")
+        self.assertNotEqual(unfiltered, self.makefile_text)
+        self.assertIsNone(make_ui_opt(unfiltered))
+        slow = self.makefile_text.replace("PLAYER_UI_UNIT_COMPILE = $(CC) $(NK_UI_OPT) ",
+                                          "PLAYER_UI_UNIT_COMPILE = $(CC) $(RUNTIME_OPT) ")
+        self.assertNotEqual(slow, self.makefile_text)
+        self.assertIsNone(make_ui_opt(slow))
+
+    def test_ui_golden_selftests_build_at_the_ui_level(self) -> None:
+        """The draw-list goldens are compared by selftests that compile the nk_ui core from
+        source; each builds at NK_UI_OPT, so the goldens hold for the code the player runs."""
+        compiles = ui_selftest_compiles(self.makefile_text)
+        self.assertGreaterEqual(len(compiles), 12)
+        for command in compiles:
+            self.assertIn("$(CC) -std=c99 $(NK_UI_OPT) ", command)
+        dropped = self.makefile_text.replace("$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \\\n"
+                                             "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui",
+                                             "$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \\\n"
+                                             "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui")
+        self.assertNotEqual(dropped, self.makefile_text)
+        self.assertTrue(any("$(NK_UI_OPT)" not in command for command in ui_selftest_compiles(dropped)))
+
+    def test_effective_flags_read_the_last_option(self) -> None:
+        """A later option wins, so a per-source override after the group's is seen."""
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -c a.c"), ("-O2", "-ffp-contract=off"))
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -O0 -c a.c"), ("-O0", "-ffp-contract=off"))
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -ffp-contract=fast -c a.c"),
+                         ("-O2", "-ffp-contract=fast"))
+        self.assertEqual(effective_ui_flags("gcc -c a.c"), (None, None))
+
+    def test_every_ui_unit_compiles_at_the_same_effective_flags_in_make_and_cmake(self) -> None:
+        """What each build system would run for each UI unit, not the text that sets it: Make's
+        dry-run command for every UI object of the player and its UI test, and CMake's compile
+        database for every target that compiles those sources, all end with one level and with
+        contraction off, so an override of a single unit (the waves, the costliest) is seen."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        cmake = shutil.which("cmake")
+        if not make or not cmake:
+            self.skipTest("GNU Make and CMake are required")
+        make_options = make_ui_opt(self.makefile_text)
+        self.assertIsNotNone(make_options)
+        assert make_options is not None
+        wanted = (make_options[0], "-ffp-contract=off")
+        generator = "MinGW Makefiles" if sys.platform == "win32" else "Unix Makefiles"
+        with tempfile.TemporaryDirectory(prefix="nk-uiflags-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            commands = make_effective_ui_commands(make, [], build_root)
+            self.assertGreaterEqual(len(commands), 2 * 30, sorted(commands))
+            for obj, command in commands.items():
+                with self.subTest(make_object=obj):
+                    self.assertEqual(effective_ui_flags(command), wanted, command)
+            cmake_dir = Path(tmp) / "cmake"
+            configured = subprocess.run(
+                [cmake, "-S", str(ROOT), "-B", str(cmake_dir), "-G", generator,
+                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+                capture_output=True, text=True, timeout=600)
+            self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+            database = json.loads((cmake_dir / "compile_commands.json").read_text(encoding="utf-8"))
+        units = {re.search(r" -c (\S+\.c) -o ", command).group(1)  # type: ignore[union-attr]
+                 for command in commands.values()}
+        by_unit: dict[str, list[str]] = {}
+        for entry in database:
+            relative = Path(entry["file"]).resolve().relative_to(ROOT).as_posix() \
+                if Path(entry["file"]).is_absolute() else entry["file"]
+            if relative in units:
+                by_unit.setdefault(relative, []).append(entry.get("command") or " ".join(entry["arguments"]))
+        self.assertEqual(set(by_unit), units, "CMake does not compile these UI units")
+        for unit, unit_commands in sorted(by_unit.items()):
+            for command in unit_commands:
+                with self.subTest(cmake_unit=unit):
+                    self.assertEqual(effective_ui_flags(command), wanted, command)
+            self.assertTrue(any("nakagawa_player.dir" in command for command in unit_commands),
+                            f"the player target does not compile {unit}")
+
+    # Every input of the UI objects' compile command that a build can change without touching a
+    # source: (name, the two settings, the object sets a change must rebuild). The list comes from
+    # the command itself (PLAYER_UI_UNIT_COMPILE and what each program adds to it): NK_UI_OPT, the
+    # compiler (CC), the defines of PLAYER_NK_UI_DEFS (SDL3_TTF_AVAILABLE decides one, the identity
+    # defines are the player's identity stamp's), PLAYER_INCLUDES, and the pseudo-launcher's own
+    # defines. test_ui_stamp_hashes_the_whole_compile_command checks the command against the hashed
+    # text, so an input added to the command without being listed here fails there.
+    UI_OBJECT_INPUTS: ClassVar[tuple[tuple[str, tuple[str, str], tuple[str, ...]], ...]] = (
+        ("NK_UI_OPT", ("NK_UI_OPT=-O2 -ffp-contract=off", "NK_UI_OPT=-O1"), ("ui", "ui-test", "ui-pseudo")),
+        ("SDL3_TTF_AVAILABLE", ("SDL3_TTF_AVAILABLE=no", "SDL3_TTF_AVAILABLE=yes"),
+         ("ui", "ui-test", "ui-pseudo")),
+        ("PLAYER_UI_PSEUDO_DIR (a define of the pseudo-launcher only)",
+         ("PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-a", "PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-b"), ("ui-pseudo",)),
+    )
+
+    def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
+                     force: bool = False) -> subprocess.CompletedProcess:
+        goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"
+                 for folder in ("ui", "ui-test", "ui-pseudo")]
+        command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                   "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title",
+                   *(["-n"] if dry else []), *(["-B"] if force else []),
+                   *[item.replace("@ROOT@", build_root) for item in assignments], *goals]
+        return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
+
+    @staticmethod
+    def _ui_recompiled(proc: subprocess.CompletedProcess, build_root: str) -> set[str]:
+        """The object folders whose waves object a run compiles."""
+        folders = set()
+        for line in proc.stdout.splitlines():
+            found = re.search(r" -c src/ui/nk_ui_waves\.c -o \S*/player-objects/([\w-]+)/src/ui/nk_ui_waves\.o",
+                              line)
+            if found:
+                folders.add(found.group(1))
+        return folders
+
+    def test_changed_ui_object_inputs_rebuild_every_program_that_has_them(self) -> None:
+        """An object does not depend on the command it was compiled with, so the command is a
+        stamp: for each input a build can change, objects built under one setting are rebuilt under
+        the other, and again when it goes back, in the folders that have the input (the player's, the
+        UI test's, the pseudo-launcher's; one stamp invalidates all three), and a build under unchanged settings has nothing to do."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make or not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("GNU Make and a C compiler are required")
+        for name, (first, second), expected in self.UI_OBJECT_INPUTS:
+            with self.subTest(input=name), tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
+                build_root = Path(tmp).resolve().as_posix()
+                built = self._ui_make_run(make, build_root, [first])
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assertEqual(self._ui_recompiled(built, build_root), {"ui", "ui-test", "ui-pseudo"})
+                self.assertEqual(self._ui_recompiled(self._ui_make_run(make, build_root, [first], dry=True),
+                                                     build_root), set(), "a build under the same settings rebuilt")
+                other = self._ui_make_run(make, build_root, [second])
+                self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+                self.assertLessEqual(set(expected), self._ui_recompiled(other, build_root))
+                self.assertEqual(self._ui_recompiled(self._ui_make_run(make, build_root, [second], dry=True),
+                                                     build_root), set(), "a build under the same settings rebuilt")
+                back = self._ui_make_run(make, build_root, [first], dry=True)
+                self.assertLessEqual(set(expected), self._ui_recompiled(back, build_root),
+                                 f"the objects built under {second} would be kept when it goes back to {first}")
+
+    def test_ui_stamp_hashes_the_whole_compile_command(self) -> None:
+        """The stamp's text is the command each program's UI objects are compiled with, whatever
+        it is made of: the part of the command Make runs before ' -c' (but for the dependency-file
+        names) is the hashed entry of that program, so an input that is in the command and not in
+        the stamp fails here, whatever input it is."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make or not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("GNU Make and a C compiler are required")
+
+        def normal(text: str) -> str:
+            return " ".join(re.sub(r"-MF\s+(?:[^\s-]\S*\s+)?-MT\s+(?:[^\s-]\S*\s*)?", "", text).split())
+
+        with tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            built = self._ui_make_run(make, build_root, [])
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            entries = {}
+            for line in (Path(build_root) / "title" / ".player-ui-flags-entries").read_text(
+                    encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                entries[key] = normal(value)
+            self.assertEqual(set(entries), {"PLAYER", "TEST", "PSEUDO"})
+            forced = self._ui_make_run(make, build_root, [], dry=True, force=True)
+            self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+            commands = {}
+            for line in forced.stdout.splitlines():
+                found = re.search(r"^(.*?) -c src/ui/nk_ui_waves\.c -o \S*/player-objects/([\w-]+)/", line)
+                if found:
+                    commands[found.group(2)] = normal(found.group(1))
+            self.assertEqual(set(commands), {"ui", "ui-test", "ui-pseudo"}, forced.stdout)
+            for folder, key in (("ui", "PLAYER"), ("ui-test", "TEST"), ("ui-pseudo", "PSEUDO")):
+                with self.subTest(program=key):
+                    self.assertEqual(commands[folder], entries[key])
 
     def test_disc_expand_malloc_wrap_is_conditional_in_both(self) -> None:
         """test_disc_expand's failing-allocator case links with -Wl,--wrap=malloc, which Apple's

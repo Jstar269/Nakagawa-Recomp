@@ -139,7 +139,7 @@ nk-ui-player-screens-capture: export SDL_VIDEODRIVER := dummy
 nk-ui-player-screens-capture: export SDL_RENDER_DRIVER := software
 nk-ui-player-screens-capture:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c \
@@ -292,7 +292,7 @@ achievements-selftest: native-core-objects-core
 .PHONY: nk-ui-core-selftest
 nk-ui-core-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_core$(EXE_EXT)
@@ -301,7 +301,7 @@ nk-ui-core-selftest:
 .PHONY: nk-ui-player-screens-selftest
 nk-ui-player-screens-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) $(filter-out src/player/ui/player_ui_nk.c,$(NK_UI_PLAYER_C5_SRCS)) \
@@ -310,7 +310,7 @@ nk-ui-player-screens-selftest:
 
 # Generate a temporary pseudo catalog and run the same launcher models through
 # the screen and widget layout. English snapshots use the separate target above.
-NK_UI_PSEUDO_LAYOUT_COMPILE = $(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
+NK_UI_PSEUDO_LAYOUT_COMPILE = $(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \
 	-I"$(BUILD_ROOT)" -Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 	-DNK_UI_PSEUDO_LAYOUT_TEST -include nk_ui_pseudo_text.h -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(NK_UI_CORE_SRCS) $(filter-out src/player/ui/player_ui_nk.c,$(NK_UI_PLAYER_C5_SRCS)) \
@@ -331,7 +331,7 @@ nk-ui-player-pseudo-selftest:
 .PHONY: launcher-secret-selftest
 launcher-secret-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/player/ui/launcher_secret.c src/player/ui/launcher_themes.c \
@@ -344,7 +344,7 @@ launcher-secret-selftest:
 .PHONY: nk-ui-overlay-screens-selftest
 nk-ui-overlay-screens-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) $(NK_UI_OVERLAY_C9C_SRCS) $(NK_UI_OVERLAY_CORE_SRCS) \
 		tests/native/test_overlay_screens.c $(PLAYER_PLATFORM_LIBS) -lm \
@@ -363,7 +363,7 @@ nk-ui-overlay-screens-capture: export SDL_VIDEODRIVER := dummy
 nk-ui-overlay-screens-capture: export SDL_RENDER_DRIVER := software
 nk-ui-overlay-screens-capture:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
 		-Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c \
@@ -397,7 +397,7 @@ nk-ui-overlay-host-selftest:
 	else \
 		echo "nk-ui-overlay-host-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \
 	fi; \
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(SDL3_INC_FLAGS) $$sdl_defs $$host_srcs tests/native/test_overlay_host.c \
 		$$sdl_libs $(PLAYER_PLATFORM_LIBS) -lm -o $(BUILD_ROOT)/overlay-host/test_overlay_host$(EXE_EXT) || exit 1; \
@@ -421,7 +421,7 @@ nk-ui-sdlr-selftest:
 	else \
 		echo "nk-ui-sdlr-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \
 	fi; \
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(SDL3_INC_FLAGS) $$sdl_defs \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(SDL3_INC_FLAGS) $$sdl_defs \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c tests/native/test_nk_ui_sdlr.c \
 		$$sdl_libs -lm -o $(BUILD_ROOT)/test_nk_ui_sdlr$(EXE_EXT) || exit 1; \
@@ -449,7 +449,7 @@ nk-ui-vk-selftest:
 	else \
 		echo "nk-ui-vk-selftest: Vulkan headers not found; building the SKIP variant"; \
 	fi; \
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(VULKAN_INC_FLAGS) $$vk_defs \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(VULKAN_INC_FLAGS) $$vk_defs \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c tests/native/test_nk_ui_vk.c \
 		-lm $(NK_UI_VK_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_ui_vk$(EXE_EXT) || exit 1; \
@@ -547,7 +547,7 @@ anime4k-selftest: shader-verify
 # the pictures and that layout use the launcher's fonts: a font that does not load from the folder
 # fails, and an SDL3_ttf library that cannot be loaded at run time is a SKIP (exit 77). No Vulkan
 # headers, loader or device: SKIP (exit 77), visible in the log; NK_UI_VK_REQUIRE=1 makes a skip fail.
-ACE_UI_SELFTEST_BUILD = $(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt -Isrc/rt/gpu_sdl3vk -Ithird_party/clay \
+ACE_UI_SELFTEST_BUILD = $(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt -Isrc/rt/gpu_sdl3vk -Ithird_party/clay \
 	$(VULKAN_INC_FLAGS) $(SDL3_INC_FLAGS) -DNK_UI_WITH_VULKAN $$ttf_defs \
 	$(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c $$ttf_srcs src/rt/osk_overlay.c \
 	src/rt/msgdialog_overlay.c src/rt/dialog_ui.c \
@@ -586,12 +586,12 @@ NK_UI_FOCUS_SDL_LIBS := $(if $(NK_UI_FOCUS_SDL_READY),$(SDL3_LDFLAGS) -lSDL3,)
 nk-ui-focus-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_sdl_input.c tests/native/test_nk_ui_focus.c -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_focus$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_ui_focus$(EXE_EXT)
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(NK_UI_FOCUS_SDL_CFLAGS) \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(NK_UI_FOCUS_SDL_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_sdl_input.c tests/native/test_nk_ui_focus.c -lm \
 		$(NK_UI_FOCUS_SDL_LIBS) -o $(BUILD_ROOT)/test_nk_ui_focus_sdl$(EXE_EXT)
