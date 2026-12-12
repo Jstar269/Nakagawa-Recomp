@@ -5027,6 +5027,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # timer-order case from 22b027f6, the audio SRC case from 7fc1641e.
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-HLE-TIMER-ORDER-001",
                 "PSP-HLE-AUDIO-SRC-001",
+                # The 2026-12-12 WLAN-off run of case 204 at bfbfc20d63b1 (#4084).
+                "PSP-HLE-ADHOCCTL-SWITCH-001",
                 # The 2026-10-16 acceptance-eligible PSP-3000 VMIR3 run.
                 "PSP-VRAM-MIRROR-001",
                 # The 2026-11-02 game-context run of eded11ac.
@@ -18028,7 +18030,8 @@ int main(int argc, char **argv)
         record = next(test for test in manifest["tests"]
                       if test["id"] == "PSP-HLE-ADHOCCTL-SWITCH-001")
         self.assertEqual(set(record["apis"]), called)
-        self.assertEqual(record["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(record["hardware_evidence"], "MEASURED")
+        self.assertEqual(record["evidence_cases"], record["case_ids"])
         self.assertEqual(record["case_ids"][:-1],
                          [row for row, _ in parse_golden.HLE_ADHOCCTL_SWITCH_ROWS])
 
@@ -22349,7 +22352,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "NOT_RUN"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
-            ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "NOT_RUN"),
+            ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
