@@ -826,19 +826,12 @@ HOST_THREAD_CREATOR_PATTERN = (
 FRAME_SERVICE_SOURCE = "src/core/nk_platform_win32.c"
 
 
-def frame_service_creation_problems(source):
-    """What is wrong with nk_platform_win32.c's thread creation, or []: its one native thread
-    is the RetroAchievements frame service, created inside
-    nk_platform_guest_memory_channel_serve and running guest_memory_channel_service_main."""
-    code = strip_comments(source)
-    creations = [m.start(2) for m in re.finditer(
-        _posix_classes_to_python(HOST_THREAD_CREATOR_PATTERN), code, re.M)]
-    if len(creations) != 1:
-        return [f"{len(creations)} thread creations where only the frame service's is allowed"]
-    serve = re.search(r"^bool nk_platform_guest_memory_channel_serve\(", code, re.M)
-    if not serve:
-        return ["nk_platform_guest_memory_channel_serve not found"]
-    start = code.index("{", serve.end())
+def _function_body(code, signature):
+    """(start, end) of the body of the function whose definition matches signature, or None."""
+    found = re.search(signature, code, re.M)
+    if not found:
+        return None
+    start = code.index("{", found.end())
     depth = 0
     end = start
     for end in range(start, len(code)):
@@ -848,19 +841,58 @@ def frame_service_creation_problems(source):
             depth -= 1
             if depth == 0:
                 break
-    at = creations[0]
-    if not start < at < end:
-        return ["the thread is created outside nk_platform_guest_memory_channel_serve"]
-    if not re.match(r"CreateThread\s*\([^,;]*,[^,;]*,\s*guest_memory_channel_service_main\s*,",
-                    code[at:]):
-        return ["the thread created there does not run guest_memory_channel_service_main"]
-    return []
+    return start, end
+
+
+#: nk_platform_win32.c's native threads: the function that creates each, and the routine it runs.
+WIN32_THREAD_SITES = (
+    # The RetroAchievements frame service.
+    (r"^bool nk_platform_guest_memory_channel_serve\(", "guest_memory_channel_service_main"),
+    # The launcher's game-output relay (#3750), through nk_platform_thread_start.
+    (r"^bool nk_platform_thread_start\(", "win32_thread_main"),
+)
+
+
+def frame_service_creation_problems(source):
+    """What is wrong with nk_platform_win32.c's thread creation, or []: its native threads are
+    the RetroAchievements frame service, created inside nk_platform_guest_memory_channel_serve
+    and running guest_memory_channel_service_main, and the launcher's output relay, created
+    inside nk_platform_thread_start and running win32_thread_main, one site each."""
+    code = strip_comments(source)
+    creations = [m.start(2) for m in re.finditer(
+        _posix_classes_to_python(HOST_THREAD_CREATOR_PATTERN), code, re.M)]
+    if len(creations) != len(WIN32_THREAD_SITES):
+        return [f"{len(creations)} thread creations where only the frame service's and the "
+                "output relay's are allowed"]
+    problems = []
+    for signature, routine in WIN32_THREAD_SITES:
+        body = _function_body(code, signature)
+        if body is None:
+            problems.append(f"{signature} not found")
+            continue
+        inside = [at for at in creations if body[0] < at < body[1]]
+        if len(inside) != 1:
+            problems.append(f"{len(inside)} thread creations inside {signature}")
+            continue
+        if not re.match(r"CreateThread\s*\([^,;]*,[^,;]*,\s*" + routine + r"\s*,",
+                        code[inside[0]:]):
+            problems.append(f"the thread created in {signature} does not run {routine}")
+    return problems
+
+
+def thread_start_callers(root):
+    """The source files outside the platform backends that call nk_platform_thread_start."""
+    result = subprocess.run(
+        ["git", "grep", "-l", "-E", r"nk_platform_thread_start[[:space:]]*\(", "--", "src"],
+        cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    return sorted(path for path in result.stdout.splitlines()
+                  if not path.startswith("src/core/nk_platform"))
 
 
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
-    RetroAchievements frame service, texture-scaling workers and preemption timer may create a
-    native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
+    RetroAchievements frame service, texture-scaling workers, preemption timer and the
+    launcher's game-output relay may create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
         pattern = HOST_THREAD_CREATOR_PATTERN
@@ -877,18 +909,23 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         self.assertEqual(
             creators, ["src/core/nk_adhoc_relay_client.c",  # Win32 DNS worker (#1139)
                        "src/core/nk_adhoc_relay_client.c",  # POSIX DNS worker (#1139)
-                       "src/core/nk_platform_posix.c",
+                       "src/core/nk_platform_posix.c",  # the Android output pump
+                       "src/core/nk_platform_posix.c",  # the launcher's output relay (#3750)
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
+                       "src/core/nk_platform_win32.c",  # the launcher's output relay (#3750)
                        "src/rt/debug.c",
                        "src/rt/gpu_sdl3vk/tex_scale.c", "src/rt/osk_text_entry.c",
                        "src/rt/sched.c",    # the preemption timer
                        "src/rt/sched.c"],   # the host worker (#2361)
             "native thread creation needs a documented owner and guest-state quiescence rule",
         )
-        # nk_platform_win32.c's one entry is the frame service's own creation site, nothing
-        # else in that file.
+        # nk_platform_win32.c's entries are the frame service's and the output relay's own
+        # creation sites, nothing else in that file.
         source = (ROOT / FRAME_SERVICE_SOURCE).read_text(encoding="utf-8")
         self.assertEqual(frame_service_creation_problems(source), [])
+        # The platform's thread is the launcher's output relay only: the runtime never starts
+        # one through it.
+        self.assertEqual(thread_start_callers(ROOT), ["src/core/nk_launch.c"])
 
     def test_frame_service_allowance_admits_only_its_own_site(self):
         source = (ROOT / FRAME_SERVICE_SOURCE).read_text(encoding="utf-8")
@@ -909,6 +946,12 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                 "    (void)" + site),
             "a commented-out site with the thread made elsewhere": source.replace(
                 site, "/* " + site + " */ NULL;") + "\nvoid extra(void) { (void)" + site + " }\n",
+            "another routine at the relay's site": source.replace(
+                "win32_thread_main, thread, 0u", "other_main, thread, 0u"),
+            "a second thread beside the relay's": source.replace(
+                "thread->handle = CreateThread(",
+                "(void)CreateThread(NULL, 0u, other_main, NULL, 0u, NULL);\n"
+                "    thread->handle = CreateThread("),
         }
         for name, mutant in mutants.items():
             with self.subTest(mutant=name):
