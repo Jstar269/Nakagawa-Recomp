@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import codegen
 import scratch_dir
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules, with_selftest_link_inputs  # noqa: E402
 
 
 CPU_LLE_H = ROOT / "src" / "rt" / "cpu_lle.h"
@@ -110,8 +110,11 @@ def makefile_link_recipes(makefile, source):
     ``.c`` file a linked source ``#include``s (a white-box selftest) counts as linked.
     The command keeps its own text except the ``-o`` operand, which is expanded the same
     way, so an output named through a variable (HLE_THREAD_SELFTEST_BIN) is seen by name.
+    A link that reads a per-object selftest's ``@<folder>/link.rsp`` links that rule set's
+    inputs (tools/makefile_text.py, #4169), so they count as named on its line.
     """
     lines = _make_logical_lines(makefile)
+    selftest_rules = selftest_object_rules(makefile)
     values = {}
     for _number, line in lines:
         if line.startswith("\t"):
@@ -124,7 +127,8 @@ def makefile_link_recipes(makefile, source):
     for number, line in lines:
         if not line.startswith("\t") or not _MAKE_OUTPUT.search(line):
             continue
-        sources = set(_C_SOURCE.findall(_expand_make(line, variables)))
+        sources = set(_C_SOURCE.findall(_expand_make(with_selftest_link_inputs(line, selftest_rules),
+                                                     variables)))
         if source in sources:
             command = _MAKE_OUTPUT_OPERAND.sub(
                 lambda m: f"{m.group(1)}-o {_expand_make(m.group(2), variables)}",
