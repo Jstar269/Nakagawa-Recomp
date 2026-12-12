@@ -1048,9 +1048,8 @@ def make_file_writes(makefile: str) -> dict[str, str]:
 
     if len(thread_bin_overrides) > 1:
         raise ValueError("the recursive thread binary has ambiguous target-specific definitions")
-    thread_bins = (None, *thread_bin_overrides)
 
-    def resolve(target: str, thread_bin: str | None) -> str:
+    def resolve(target: str, thread_bin: str | None = None) -> str:
         def expand(name: str) -> str:
             values = definitions.get(name, set())
             if len(values) != 1:
@@ -1090,8 +1089,11 @@ def make_file_writes(makefile: str) -> dict[str, str]:
             calls = re.finditer(r"\$\(call " + re.escape(owner.group(1)) + ",", text)
             targets = [_make_arguments(_make_reference(text, call.start()))
                        [int(argument.group(1))] for call in calls]
-        resolved_targets = (resolve(each, thread_bin) for each in targets for thread_bin in thread_bins)
-        for resolved in resolved_targets:
+        # The scoped destinations go through the same placement checks.
+        targets += [resolve(each, variant) for each in targets for variant in thread_bin_overrides]
+
+        for each in targets:
+            resolved = resolve(each)
             named = _BUILD_DIR_FILE_RE.fullmatch(resolved)
             if named is None:
                 raise ValueError(f"{line!r} writes {resolved!r}, which is not a file "
