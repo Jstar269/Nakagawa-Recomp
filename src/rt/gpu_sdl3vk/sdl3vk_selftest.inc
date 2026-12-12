@@ -845,6 +845,7 @@ int sdl3vk_pause_input_selftest(void) {
     }
     SDL_CloseGamepad(s_pad);
     s_pad = NULL;
+    PAUSE_CHECK(SDL_GetGamepadFromID(extra_id) == NULL, "the stand-in gamepad is still open");
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
