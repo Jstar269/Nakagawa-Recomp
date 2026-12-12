@@ -389,7 +389,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
                                         env=env, timeout=120)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
                 self.assertIn("standin-ran fail", failed.stdout)
-                self.assertIn("Error 7", failed.stderr)
+                self.assertRegex(failed.stderr, r"\bError 7\b")
 
     def test_a_linker_map_on_stdout_does_not_break_a_real_link(self) -> None:
         """A real compile and link with ``-Wl,-M`` (the map goes to stdout, after the dependency rules) through
