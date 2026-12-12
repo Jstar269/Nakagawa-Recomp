@@ -104,7 +104,7 @@ class SelftestObjectTests(unittest.TestCase):
         env = {**os.environ, "NK_STUB_LOG": str(log), "NK_STUB_VERSION": version,
                "NK_STUB_HEADER": self.header.as_posix(), "NK_STUB_HEADER_FOR": HEADER_READER.name}
         # A path with spaces would split in the recipe, so fall back to the `python` the build itself uses.
-        python = sys.executable if " " not in sys.executable else "python"
+        python = Path(sys.executable).as_posix() if " " not in sys.executable else "python"
         result = subprocess.run(
             [self.make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
              f"BUILD_DIR={(build_root / 'ci').as_posix()}", f"CC={python} {(self.tmp / cc).as_posix()}",

@@ -112,7 +112,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         log.write_text("", encoding="utf-8")
         env = {**os.environ, "NK_STUB_LOG": str(log), "NK_STUB_HEADER": self.header.as_posix()}
         # A path with spaces would split in the recipe, so fall back to the `python` the build itself uses.
-        python = sys.executable if " " not in sys.executable else "python"
+        python = Path(sys.executable).as_posix() if " " not in sys.executable else "python"
         compiler = f"{python} {(self.tmp / cc).as_posix()}"
         result = subprocess.run(
             [self.make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
@@ -358,7 +358,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
                     root = Path(os.path.relpath(tree, ROOT)).as_posix()
                 except ValueError:
                     root = tree.as_posix()   # another volume than the checkout: the build folder is named absolutely
-                python = sys.executable if " " not in sys.executable else "python"
+                python = Path(sys.executable).as_posix() if " " not in sys.executable else "python"
                 command = [self.make, "--no-print-directory", f"BUILD_ROOT={root}", f"BUILD_DIR={root}",
                            f"CC={python} {(self.tmp / 'cc_a.py').as_posix()}", "GAME_NAME=ci", target, *assignments]
                 decoys = self._decoys(tree, exe)
