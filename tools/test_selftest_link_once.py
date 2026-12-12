@@ -396,7 +396,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         the build's own two helpers: make must read the dependency file the second time (#4200 review)."""
         gcc = shutil.which("gcc")
         if gcc is None:
-            raise unittest.SkipTest("no gcc")
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc not on PATH")
         text = (ROOT / "mk" / "build_common.mk").read_text(encoding="utf-8")
         helpers = [line for line in text.splitlines() if line.startswith(("nk_link_depflags =", "nk_keep_rules ="))]
         self.assertEqual(len(helpers), 2)
