@@ -263,6 +263,7 @@ struct PlayerUiNk {
     PlayerLauncherShown shown;
     bool present_requested;
     bool last_presented;
+    uint32_t presented_count;        /* frames presented since the window opened */
     /* Remove from library (#1304): the title the dialog is for, what it lists,
        and the saves box, which every dialog opens unticked. */
     PlayerRemovalPlan remove_plan;
@@ -6054,6 +6055,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player_launcher_note_presented(&player->shown, frame_key, now_ms);
     player->present_requested = false;
     player->last_presented = true;
+    player->presented_count++;
     return true;
 }
 
@@ -6063,4 +6065,8 @@ void player_ui_nk_request_present(PlayerUiNk *player) {
 
 bool player_ui_nk_last_presented(const PlayerUiNk *player) {
     return player != NULL && player->last_presented;
+}
+
+uint32_t player_ui_nk_presented_count(const PlayerUiNk *player) {
+    return player != NULL ? player->presented_count : 0u;
 }
