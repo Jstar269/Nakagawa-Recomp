@@ -1061,8 +1061,10 @@ NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv
 
 # nk_selftest_rules(folder, flags variable, inputs, what every compile waits for, configure
 # variable, configured header): the compile record, one compile rule per .c input and the
-# dependency files the compiles wrote. Two inputs that would share one object stop the build by
-# name. The configure variable, if named, is a command the record runs first: it writes the
+# dependency files the compiles wrote. A missing dependency file forces just its object to
+# rebuild so absent header prerequisites cannot make stale inputs look current.
+# Two inputs that would share one object stop the build by name. The configure variable,
+# if named, is a command the record runs first: it writes the
 # configured header, whose text the record holds, so every object is compiled after it and a
 # changed configuration recompiles them all. (A rule of its own for that header would clash with
 # the runtime's $(TITLE_CONFIG_HEADER) rule when a caller names the same file.)
@@ -1074,7 +1076,8 @@ $(1)/compile.cmd: FORCE
 	$(if $(5),$$($(5)))
 	$(if $(filter-out $(words $(call nk_selftest_objs,$(1),$(3))),$(words $(sort $(call nk_selftest_objs,$(1),$(3))))),$$(error two selftest inputs compile to one object in $(1)))"$$(PYTHON)" -c "$$(NK_SELFTEST_RECORD_PY)" "$$@" $(sort $(dir $(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3)))))
 $(foreach source,$(filter %.c,$(3)),
-$(call nk_selftest_obj,$(1),$(source)): $(source) $(1)/compile.cmd | $(4)
+$(call nk_selftest_obj,$(1),$(source)): $(source) $(1)/compile.cmd \
+	$(if $(wildcard $(basename $(call nk_selftest_obj,$(1),$(source))).d),,FORCE) | $(4)
 	$$(CC) $$($(2)) $$(DEPFLAGS) -c $(source) -o $$@
 )
 -include $(patsubst %.o,%.d,$(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3))))

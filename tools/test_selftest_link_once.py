@@ -162,6 +162,53 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
             os.utime(self.header, (earlier, earlier))
         self.assertEqual(len(again), 1, "a header newer than the executable must relink it")
 
+    def test_a_missing_dependency_rebuilds_only_its_object(self) -> None:
+        if shutil.which("gcc") is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc not on PATH")
+        cases = (
+            ("thread", "hle-thread-selftest-build", "HLE_THREAD_SELFTEST_INPUTS", (),
+             "hle_thread_selftest", "hle_thread_selftest.exe"),
+            ("title", "hle-title-selftest-one", "HLE_TITLE_SELFTEST_INPUTS", ("HLE_TITLE_CONFIG=fixture-a",),
+             "hle-title-fixture-a", "hle_title_production_selftest_fixture-a.exe"),
+        )
+        for name, target, inputs, config, obj_dir, exe_name in cases:
+            with self.subTest(target=target):
+                root = self.tmp / name
+                root.mkdir()
+                header = root / "value.h"
+                source = root / "value.c"
+                other = root / "other.c"
+                exe = root / exe_name
+                header.write_text("#define VALUE 4\n", encoding="utf-8")
+                source.write_text(
+                    '#include "value.h"\n#include <stdio.h>\nint other(void);\n'
+                    'int main(void) { printf("%d\\n", VALUE + other()); return 0; }\n',
+                    encoding="utf-8",
+                )
+                other.write_text("int other(void) { return 1; }\n", encoding="utf-8")
+                command = [
+                    self.make, "--no-print-directory", f"BUILD_ROOT={root.as_posix()}",
+                    f"BUILD_DIR={root.as_posix()}", "CC=gcc", "GAME_NAME=ci", "LIBS=",
+                    f"{inputs}={source.as_posix()} {other.as_posix()}", *config, target,
+                ]
+                first = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                self.assertEqual(subprocess.check_output([str(exe)], text=True, timeout=10).strip(), "5")
+
+                objects = root / "selftest-obj" / obj_dir
+                dep = objects / "abs" / "value.d"
+                self.assertIn("value.h", dep.read_text(encoding="utf-8"))
+                dep.unlink()
+                self.assertTrue(dep.with_suffix(".o").is_file())
+                self.assertTrue((objects / "compile.cmd").is_file())
+                header.write_text("#define VALUE 7\n", encoding="utf-8")
+                repaired = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+                self.assertEqual(subprocess.check_output([str(exe)], text=True, timeout=10).strip(), "8")
+                self.assertIn(f" -c {source.as_posix()} ", repaired.stdout)
+                self.assertNotIn(f" -c {other.as_posix()} ", repaired.stdout)
+                self.assertIn("value.h", dep.read_text(encoding="utf-8"))
+
     def test_a_missing_extra_object_is_not_served_from_the_old_executable(self) -> None:
         """An object the link names (HLE_THREAD_SELFTEST_EXTRA) is a prerequisite: with it gone, make
         must not report the old executable current. Here nothing builds the object, so the run

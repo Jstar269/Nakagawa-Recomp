@@ -198,6 +198,13 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             cls.shared_scratch = scratch_dir.TemporaryDirectory(prefix="nakagawa_hle_shared_")
         return Path(cls.shared_scratch.name)
 
+    def assert_hst_selftest_compiler_log(self, stdout: str, exe: Path, cached: bool) -> None:
+        links = [line for line in stdout.splitlines() if f" -o {exe.as_posix()} @" in line]
+        self.assertEqual(len(links), 0 if cached else 1, f"unexpected link count for shared HST fixture: {links}")
+        if cached:
+            compiles = [line for line in stdout.splitlines() if " -c " in line and f" -o {exe.parent.as_posix()}/" in line]
+            self.assertEqual(compiles, [], "the second HST case should also reuse its objects")
+
     def test_legacy_libfont_ready_binding_has_a_named_migration_error(self):
         manifest = synthetic_manifest()
         manifest["runtime_bindings"]["libfont_ready_flag_addr"] = 0x08905000
@@ -290,11 +297,12 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             build_dir.mkdir(exist_ok=True)
             header = build_dir / "sr_title_config.h"
             exe = build_dir / "hle_title_production_selftest_hst-synthetic.exe"
+            cached = exe.is_file()
             command = [
                 make,
                 "--no-print-directory",
                 "hle-title-selftest-one",
-                "HLE_TITLE_CONFIG=synthetic-positive",
+                "HLE_TITLE_CONFIG=hst-synthetic",
                 f"HLE_TITLE_MANIFEST={manifest.as_posix()}",
                 f"BUILD_ROOT={build_root.as_posix()}",
                 f"BUILD_DIR={build_dir.as_posix()}",
@@ -333,6 +341,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertIn("hle_title_production_selftest:", output)
         self.assertIn("0 failures", output)
         self.assertIn("title_config: expected data-file count 12345", output)
+        self.assert_hst_selftest_compiler_log(result.stdout, exe, cached)
         self.assertIsNotNone(wrong_count, "the selftest executable was not built")
         assert wrong_count is not None
         wrong_output = wrong_count.stdout + wrong_count.stderr
@@ -612,11 +621,12 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             build_dir.mkdir(exist_ok=True)
             header = build_dir / "sr_title_config.h"
             exe = build_dir / "hle_title_production_selftest_hst-synthetic.exe"
+            cached = exe.is_file()
             command = [
                 make,
                 "--no-print-directory",
                 "hle-title-selftest-one",
-                "HLE_TITLE_CONFIG=hst-nooptin",
+                "HLE_TITLE_CONFIG=hst-synthetic",
                 f"HLE_TITLE_MANIFEST={manifest.as_posix()}",
                 f"BUILD_ROOT={build_root.as_posix()}",
                 f"BUILD_DIR={build_dir.as_posix()}",
@@ -642,6 +652,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("hle_title_production_selftest:", output)
         self.assertIn("0 failures", output)
+        self.assert_hst_selftest_compiler_log(result.stdout, exe, cached)
 
 
 if __name__ == "__main__":

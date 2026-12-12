@@ -8,13 +8,10 @@ DEPFLAGS = -MMD -MP -MF $(@:.o=.d) -MT $@
 # `mkdir -p` is not: `@$(call nk_mkdir,$(BUILD_ROOT))`.
 nk_mkdir = "$(PYTHON)" -c "from pathlib import Path; Path('$(1)').mkdir(parents=True, exist_ok=True)"
 
-# An executable linked from source in one compiler run is reused only when its inputs are the
-# ones it was linked from (mk/selftests.mk, the production-HLE selftest). File times cover the
-# files it reads: the link's own compile lists every header it opened (nk_link_depflags). The command
-# line is recorded beside it after each successful link, as a make assignment the next run
-# includes, and a different command line (a define, a flag, a source list, the compiler) or a
-# missing record or dependency list relinks it whatever the times say: mingw32-make compares
-# times to the second, so a time alone cannot tell a flag change in the same second apart.
+# The production-HLE selftest's object prerequisites track source and header changes. The
+# successful link's command is recorded beside the executable. A missing or changed record
+# forces a new link even when timestamps coincide, including changes to flags, variants,
+# ordered inputs or the compiler.
 #
 # nk_command_stale(recorded command, current command, record file): non-empty when the
 # output must be linked again.
