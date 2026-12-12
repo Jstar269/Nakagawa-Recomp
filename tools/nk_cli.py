@@ -4988,7 +4988,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         inputs = report_bundle.ReportInputs(
             user_data_root=user_root, logs_dir=logs_dir, config_dir=config_dir,
             title_id=args.title or "", title_name=args.title_name or "", region=args.region or "",
-            flight_recorder=args.flight_recorder)
+            flight_recorder=args.flight_recorder, build_commit=args.build_commit or "")
         doctor = (
             (lambda _root: "nk_doctor was skipped (--no-doctor).")
             if args.no_doctor else report_bundle.run_doctor
@@ -8245,6 +8245,7 @@ def main() -> int:
     p_report.add_argument("--title", help="Disc id of the game the report is about")
     p_report.add_argument("--title-name", help="Display name, used in the file name")
     p_report.add_argument("--region", help="Region of the title, for about.txt")
+    p_report.add_argument("--build-commit", help="The source commit the player was built from (its About page)")
     p_report.add_argument("--user-data-root", type=Path, help="Override player per-user data directory")
     p_report.add_argument("--logs-dir", type=Path, help="The player's logs folder")
     p_report.add_argument("--config-dir", type=Path, help="The player's settings folder")
