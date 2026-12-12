@@ -244,6 +244,7 @@ the native player's separate staging transaction.
 | `PACKAGE_PRIVATE_IDENTITY_PATH` | route | A retail title's package, which records local executable and module hashes, would be written inside the repository. |
 | `PACKAGE_PSP_HEADER_REQUIRED` | route | The manifest takes BSS metadata from the PSP header, and no `--psp-header` was given. |
 | `PACKAGE_REBUILD_NOT_INCOMPATIBLE` | player | Rebuild was asked for, but the package is not marked incompatible (it is missing or already usable). |
+| `PACKAGE_REBUILD_REQUIRED` | player | The package's game program was built by an older Nakagawa and writes its log without a size limit, so it is not started (#3750). Rebuild the package; nothing was started, and the package and saves are unchanged. |
 | `PACKAGE_REPORT_TOO_LARGE` | route | The package's `build-report.json` would exceed the size or structure limits of the package reader. |
 | `PACKAGE_REUSE_INVALID` | route | The reusable generated-code source is missing, incomplete or fails its cache check, or the reuse options conflict. |
 | `PACKAGE_REUSE_REFUSED` | route | The reusable package's cache key differs from this build's, so its generated C is not reused. |
@@ -479,7 +480,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `null-code-pointer` | 1375 | The game jumped to address 0, a null code pointer. |
 | `null-data-pointer` | 363 | The game read or wrote through a null pointer. |
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
-| `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. |
+| `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |
 
 ## Adding a code

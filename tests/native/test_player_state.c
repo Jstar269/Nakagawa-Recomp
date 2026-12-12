@@ -33,6 +33,7 @@
 #include "nk_title_manifest.h"
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 #include "nk_zip.h"
 /* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
  * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
@@ -2186,6 +2187,17 @@ static const char *runtime_package_status_name(NkRuntimePackageStatus status) {
     }
 }
 
+/* The synthetic runtime's event stream, picked as the real runtime picks it (#3750): stderr
+   when the launcher relays its output (SR_OUTPUT_RELAY), else the event file, appended to. */
+static FILE *synthetic_event_open(const char *boot_event_path) {
+    if (nk_shared_output_relayed_env()) return stderr;
+    return boot_event_path && *boot_event_path ? fopen(boot_event_path, "ab") : NULL;
+}
+
+static int synthetic_event_close(FILE *events) {
+    return events == stderr ? fflush(stderr) : fclose(events);
+}
+
 /* Fake-runtime child mode for the repeat-launch subtest (#511): spawned by
  * nk_launch_start as `--image <path> ...`. Observes the save root the session
  * handed over (SR_MEMSTICK), reports what it saw BEFORE writing, then leaves
@@ -2280,20 +2292,20 @@ static int repeat_launch_child_mode(void) {
     fflush(stdout);
     const char *boot_entry = getenv("NK_REPEAT_LAUNCH_BOOT_ENTRY");
     if (boot_entry && *boot_entry && boot_event_path && *boot_event_path) {
-        FILE *events = fopen(boot_event_path, "ab");
+        FILE *events = synthetic_event_open(boot_event_path);
         if (!events) return 6;
         ok = fprintf(events, "BOOT_EVENT phase=boot reason=entry entry=%s\n", boot_entry) >= 0;
-        if (fclose(events) != 0) ok = 0;
+        if (synthetic_event_close(events) != 0) ok = 0;
         if (!ok) return 6;
     }
     const char *window_ready = getenv("NK_REPEAT_LAUNCH_BOOT_PHASE");
     if (window_ready && *window_ready && boot_event_path && *boot_event_path) {
         /* One boot event of the runtime's own form, such as window_ready or
            first_frame (src/rt/gui.c). */
-        FILE *events = fopen(boot_event_path, "ab");
+        FILE *events = synthetic_event_open(boot_event_path);
         if (!events) return 6;
         ok = fprintf(events, "BOOT_EVENT phase=%s source=cpu\n", window_ready) >= 0;
-        if (fclose(events) != 0) ok = 0;
+        if (synthetic_event_close(events) != 0) ok = 0;
         if (!ok) return 6;
     }
     if (stop_reason && strcmp(stop_reason, "hold-without-boot-event") == 0) {
@@ -2312,20 +2324,43 @@ static int repeat_launch_child_mode(void) {
     }
     if (stop_reason && strcmp(stop_reason, "semantic-boundary") == 0 &&
         boot_event_path && *boot_event_path) {
-        FILE *events = fopen(boot_event_path, "ab");
+        FILE *events = synthetic_event_open(boot_event_path);
         if (!events) return 6;
         ok = fputs("BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form issue=308\n",
                    events) >= 0;
-        if (fclose(events) != 0) ok = 0;
+        if (synthetic_event_close(events) != 0) ok = 0;
         if (!ok) return 6;
     } else if (stop_reason && strcmp(stop_reason, "host-fiber-stack-exhausted") == 0 &&
                boot_event_path && *boot_event_path) {
-        FILE *events = fopen(boot_event_path, "ab");
+        FILE *events = synthetic_event_open(boot_event_path);
         if (!events) return 6;
         ok = fputs("BOOT_EVENT phase=stop reason=semantic-boundary "
                    "boundary=host-fiber-stack-exhausted\n", events) >= 0;
-        if (fclose(events) != 0) ok = 0;
+        if (synthetic_event_close(events) != 0) ok = 0;
         if (!ok) return 6;
+    }
+    /* Output after the events above (#3750): enough of it, and the run file's middle, where
+       they are, is left out. */
+    const char *after_events = getenv("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS");
+    if (after_events && *after_events && boot_event_path && *boot_event_path) {
+        FILE *events = synthetic_event_open(boot_event_path);
+        if (!events) return 6;
+        for (int i = 1; i <= atoi(after_events); i++) {
+            if (fprintf(events, "BOOT_EVENT phase=synthetic-later n=%d\n", i) < 0) ok = 0;
+        }
+        if (synthetic_event_close(events) != 0) ok = 0;
+        if (!ok) return 6;
+    }
+    const char *after_bytes = getenv("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES");
+    if (after_bytes && *after_bytes) {
+        char filler[64];
+        memset(filler, 'f', sizeof(filler) - 1u);
+        filler[sizeof(filler) - 1u] = '\n';
+        unsigned long long total = strtoull(after_bytes, NULL, 10);
+        for (unsigned long long n = 0u; n < total; n += sizeof(filler)) {
+            if (fwrite(filler, 1u, sizeof(filler), stdout) != sizeof(filler)) return 6;
+        }
+        if (fflush(stdout) != 0) return 6;
     }
     if (marker[0]) {
         FILE *save = fopen(marker, "ab");
@@ -2347,10 +2382,10 @@ static int repeat_launch_child_mode(void) {
     const char *hold_open = getenv("NK_REPEAT_LAUNCH_HOLD_OPEN");
     if (hold_open && strcmp(hold_open, "1") == 0) {
         if (boot_event_path && *boot_event_path) {
-            FILE *events = fopen(boot_event_path, "ab");
+            FILE *events = synthetic_event_open(boot_event_path);
             if (!events) return 7;
             ok = fputs("BOOT_EVENT phase=display_flip source=synthetic\n", events) >= 0;
-            if (fclose(events) != 0) ok = 0;
+            if (synthetic_event_close(events) != 0) ok = 0;
             if (!ok) return 7;
         }
 #if defined(_WIN32) || defined(_WIN64)
@@ -2360,6 +2395,19 @@ static int repeat_launch_child_mode(void) {
 #endif
     }
     return exit_code;
+}
+
+/* How many lines of the whole file at `path` hold `needle`. */
+static unsigned run_log_count_lines(const char *path, const char *needle) {
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return 0u;
+    char line[2048];
+    unsigned count = 0u;
+    while (fgets(line, sizeof(line), file)) {
+        if (strstr(line, needle)) count++;
+    }
+    fclose(file);
+    return count;
 }
 
 /* True when the file at `path` holds `needle`. */
@@ -2373,7 +2421,13 @@ static bool run_log_contains(const char *path, const char *needle) {
     return strstr(text, needle) != NULL;
 }
 
+/* A runtime's event, written after the game started. A run whose output the launcher relays
+   (#3750) gets it through its relay, as if the game had written it; any other file is
+   appended to. */
 static bool append_runtime_event(const char *path, const char *event) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (nk_launch_test_feed_output(path, event, strlen(event))) return true;
+#endif
     FILE *file = path ? fopen(path, "ab") : NULL;
     if (!file) return false;
     bool ok = fputs(event, file) >= 0;
@@ -2821,9 +2875,9 @@ static void test_report_this_game(void) {
                         "loading " RP_HOME RP_SEP "Games" RP_SEP "disc.iso for Synthetic Example\n"
                         "BOOT_EVENT phase=window_ready backend=vulkan\n"
                         "BOOT_EVENT phase=stop reason=semantic-boundary "
-                        "boundary=unsupported-import-scenetadhocinit issue=308\n");
+                        "boundary=unsupported-import-scenetadhocinit issue=1139\n");
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY",
-                                       "unsupported-import-scenetadhocinit", 308u, 9, 9000u,
+                                       "unsupported-import-scenetadhocinit", 1139u, 9, 9000u,
                                        "TEST00042", run_log);
         snprintf(app->last_error.details, sizeof(app->last_error.details),
                  "Seen in " RP_HOME RP_SEP "AppData by Synthetic Example");
@@ -2887,17 +2941,17 @@ static void test_report_this_game(void) {
             assert(report_utf8_valid(value));
         }
 
-        /* The known cause: the card links issue 308; the copied details name
-           the boundary, the renderer and the known issue. Paths show as "~",
+        /* The known cause: the card links the ad hoc issue 1139 (#4317); the copied
+           details name the boundary, the renderer and the known issue. Paths show as "~",
            and the user name appears nowhere, in a path or out of it. */
-        assert(player_error_known_issue(&app->last_error) == 308u);
+        assert(player_error_known_issue(&app->last_error) == 1139u);
         static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
         assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
                                                   RP_HOME, user, report, sizeof(report)) > 0);
         assert(strstr(report, "Nakagawa Recomp v0.0.2-dev (commit 3efc890)\n") != NULL);
         assert(strstr(report, "Disc version: 1.00\n") != NULL);
         assert(strstr(report, "Boundary: unsupported-import-scenetadhocinit\n") != NULL);
-        assert(strstr(report, "Known issue: #308\n") != NULL);
+        assert(strstr(report, "Known issue: #1139\n") != NULL);
         assert(strstr(report, "Renderer: vulkan\n") != NULL);
         assert(strstr(report, "System: ") != NULL);
         assert(strstr(report, "Details: Seen in ~" RP_SEP "AppData by <user>\n") != NULL);
@@ -2996,9 +3050,15 @@ static void test_report_this_game(void) {
         free(app);
     }
 
-    /* The known causes: imports and interpreter boundaries are tracked by
+    /* The known causes: network imports are tracked by the ad hoc design (#1139) and the
+       offline infrastructure calls (#4323), other imports and interpreter boundaries by
        #308; boundaries whose issues are closed, and unknown names, are not. */
-    assert(player_known_issue_for_boundary("unsupported-import-scenetadhocinit") == 308u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetadhocinit") == 1139u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetinetinit") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetapctlgetinfo") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-scehttpinit") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-scesslinit") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-sceutilitynetconfinitstart") == 308u);
     assert(player_known_issue_for_boundary("unsupported-import-0x12345678") == 308u);
     assert(player_known_issue_for_boundary("unsupported-interpreter-form") == 308u);
     assert(player_known_issue_for_boundary("interpreter-rejection") == 308u);
@@ -21456,6 +21516,42 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 5u);
     puts("AUTO_SAVE_BACKUP rotation PASS");
 
+    /* #3750: a package whose game program writes its own log is refused by name before the
+       save backup: no backup is made or rotated away, and the saves are as they were. */
+    {
+        /* A whole package, valid but for a game program that predates the relay. */
+        char older[NK_MAX_PATH];
+        removal_test_path(older, sizeof(older), scratch, "older-runtime.exe", NULL, NULL);
+        write_text_file(older, "a game program from before the output relay");
+        write_runtime_package_fixture_with_source_media(
+            scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, older, source);
+        player_app_runtime_package_cache_invalidate(app);
+        write_text_file(renamed, "changed before a refused launch");
+        PlayerSaveBackup before_refusal[8], after_refusal[8];
+        size_t backups_before = player_app_list_save_backups(app, 0, before_refusal, 8, NULL);
+        bool started = player_app_launch_game(app, 0);
+        assert(!app->is_game_running);
+        (void)started;
+        assert(strcmp(app->last_error.error_code, "PACKAGE_REBUILD_REQUIRED") == 0);
+        assert(strcmp(app->last_error.title, "Rebuild needed") == 0);
+        assert(strcmp(player_error_badge(&app->last_error), "Rebuild needed") == 0);
+        assert(strstr(app->last_error.message, "Your saves are not changed") != NULL);
+        assert(app->launch_session.output_relay_refused);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+        assert(player_app_list_save_backups(app, 0, after_refusal, 8, NULL) == backups_before);
+        for (size_t i = 0; i < backups_before; ++i)
+            assert(strcmp(before_refusal[i].path, after_refusal[i].path) == 0);
+        assert(saves_test_has_text(renamed, "changed before a refused launch"));
+        write_runtime_package_fixture_with_source_media(
+            scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, source);
+        player_app_runtime_package_cache_invalidate(app);
+        assert(nk_remove_utf8(older) == 0);
+        write_text_file(renamed, "version 4");
+        puts("AUTO_SAVE_BACKUP refused package makes no backup PASS");
+    }
+
     write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 0}");
     assert(player_app_load_settings(app, settings) == NK_OK);
     assert(player_app_save_settings(app, settings) == NK_OK);
@@ -28860,6 +28956,58 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
         set_environment_value("NK_REPEAT_LAUNCH_CRASH_MARKER", "");
 
+        /* #3750: the same named stop, after more than a MiB of output and followed by 80 more
+           events and 40 MiB of output, so
+           the run file leaves out the part of the run that holds it and keeps only the latest
+           64 events of that part: the stop is in no file. The launcher read it from the
+           game's live output, and the card names it; the kept log stays within the bound,
+           with the marker. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "semantic-boundary");
+        set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "80");
+        /* Past the file's first MiB before the stop, so the head does not keep it either. */
+        set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "40000");
+        set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "41943040");
+        assert(player_app_launch_game(rep, 0));
+        assert(rep->launch_session.output_relay != NULL);
+        rep->launch_time_ms = 14600;
+        assert(nk_launch_wait(&rep->launch_session, 30000) == 9);
+        assert(player_app_monitor_game_session(rep, 15200));
+        assert(rep->launch_session.output_relay == NULL);
+        assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        assert(strstr(rep->last_error.boundary_text, "unsupported-interpreter-form") != NULL);
+        assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
+        {
+            FILE *kept = nk_fopen_utf8(run_log_last, "rb");
+            assert(kept != NULL);
+            assert(nk_fseek64(kept, 0, SEEK_END) == 0);
+            int64_t kept_size = nk_ftell64(kept);
+            assert(fclose(kept) == 0);
+            assert(kept_size > 0 && (uint64_t)kept_size <= NK_LAUNCH_RUN_LOG_MAX_BYTES);
+        }
+        assert(run_log_count_lines(run_log_last, "[nakagawa] OUTPUT_CUT: ") == 1u);
+        assert(run_log_count_lines(run_log_last,
+                                   "BOOT_EVENT phase=stop reason=semantic-boundary") == 0u);
+        assert(run_log_count_lines(run_log_last, "BOOT_EVENT phase=synthetic-later n=") == 64u);
+        assert(run_log_count_lines(run_log_last, "were kept; 17 more were left out.") == 1u);
+        assert(dev_log_contains(rep, "the run file keeps its first and latest parts"));
+        assert(dev_log_contains(rep, "(17 BOOT_EVENT lines among them not kept)"));
+        /* Copy details names the stop and the run's last eight events, which the kept log
+           still holds after its marker. */
+        {
+            char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
+            assert(player_app_format_error_report(rep, "test", report_text,
+                                                  sizeof(report_text)) > 0);
+            assert(strstr(report_text, "unsupported-interpreter-form") != NULL);
+            assert(strstr(report_text, "Last boot events:") != NULL);
+            assert(strstr(report_text, "BOOT_EVENT phase=synthetic-later n=80\n") != NULL);
+            assert(strstr(report_text, "BOOT_EVENT phase=synthetic-later n=73\n") != NULL);
+            assert(strstr(report_text, "BOOT_EVENT phase=synthetic-later n=72\n") == NULL);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "");
+        set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "");
+        set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "");
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
+
         /* A structured runtime stop must reach the player error view with a
            plain sentence first and machine detail kept below it. */
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "semantic-boundary");
@@ -28960,18 +29108,16 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, "after 5000 ms; still waiting"));
         assert(dev_log_contains(rep, "after 15000 ms; stopping it"));
 
+        /* Events reach a running game's player only through the relay; a build without the
+           test seam cannot feed it, so these legs run in the seam build. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         /* A child whose first boot event is in the session file is starting,
            however long its window takes: the deadline no longer applies. The
            test appends the event the runtime would write. */
         assert(player_app_launch_game(rep, 0));
         assert(rep->is_game_running);
         snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
-        {
-            FILE *events = nk_fopen_utf8(hold_event_path, "ab");
-            assert(events != NULL);
-            assert(fputs("BOOT_EVENT phase=init public_safe=1\n", events) >= 0);
-            assert(fclose(events) == 0);
-        }
+        assert(append_runtime_event(hold_event_path, "BOOT_EVENT phase=init public_safe=1\n"));
         rep->launch_time_ms = 40000;
         assert(!player_app_monitor_game_session(rep, 100000));
         assert(rep->is_game_running);
@@ -28979,6 +29125,9 @@ int main(int argc, char **argv) {
         player_app_stop_game(rep);
         assert(!rep->is_game_running);
         assert_session_released(&rep->launch_session);
+#else
+        (void)append_runtime_event;
+#endif
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* Audit 2026-11-17: Stop game deleted the cache file even when its copy to the
@@ -29026,6 +29175,7 @@ int main(int argc, char **argv) {
             rep->library.library_path[0] = '\0';
         }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         /* Audit 2026-11-17: the stop reader took any 511-byte chunk of the session file
            for a line, so a long output line whose later part reads like a stop event
            was shown as a semantic stop. Only a line's start is an event. */
@@ -29049,6 +29199,7 @@ int main(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(strcmp(rep->last_error.error_code, error_before) == 0);
         }
+#endif
 
         /* Two titles in a row. The owner's ModNation Racers report listed
            LocoRoco 2's boot events: the report read them from the developer
@@ -29127,6 +29278,9 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
 
+        /* Events reach a running game's player only through the relay; a build without the
+           test seam cannot feed it, so these legs run in the seam build. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a
            resumed frame, and let Stop game reach the existing early-stop card. */
@@ -29168,6 +29322,10 @@ int main(int argc, char **argv) {
                     uint64_t kept_offset = rep->boot_event_read_offset;
                     bool kept_ready = rep->child_window_ready;
                     bool kept_seen = rep->child_boot_event_seen;
+                    /* The file reader is what a run without the output relay uses (#3750):
+                       the relay steps aside while the file is read. */
+                    struct NkOutputRelay *kept_relay = rep->launch_session.output_relay;
+                    rep->launch_session.output_relay = NULL;
                     size_t big_length = strlen(big_path);
                     memcpy(kept_path, rep->boot_event_file_path, sizeof(kept_path));
                     assert(big_length < sizeof(rep->boot_event_file_path));
@@ -29184,6 +29342,7 @@ int main(int argc, char **argv) {
                     rep->boot_event_read_offset = kept_offset;
                     rep->child_window_ready = kept_ready;
                     rep->child_boot_event_seen = kept_seen;
+                    rep->launch_session.output_relay = kept_relay;
                     (void)nk_remove_utf8(big_path);
                 } else {
                     past_2_gib_skipped = true;
@@ -29777,6 +29936,10 @@ int main(int argc, char **argv) {
         assert(dark_cleared_on_picture);
         assert(dark_returned);
         assert(dark_stopped);
+#else
+        (void)write_sparse_event_file;
+        (void)dev_log_count;
+#endif
 
         /* (d) No repository-tracked file changed across the runs. */
         if (git_available) {

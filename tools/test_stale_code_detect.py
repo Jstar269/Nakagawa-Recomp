@@ -414,9 +414,18 @@ class TestStaleCodeWiring(unittest.TestCase):
                               MAKEFILE, re.MULTILINE | re.DOTALL)
             self.assertIsNotNone(block, var)
             self.assertIn("src/rt/stale_code.c", block.group(1))
-        for recipe in ("hle-thread-selftest-build:", "hle-title-selftest-one:"):
-            body = MAKEFILE.split(recipe, 1)[1].split("\n\n", 1)[0]
-            self.assertIn("src/rt/stale_code.c", body)
+        # Both production-HLE selftests compile the shared input list to objects and link them (#4169).
+        inputs = re.search(r"(?m)^HLE_SELFTEST_LINK_INPUTS :=(?:[^\n]*\\\n)*[^\n]*$", MAKEFILE)
+        self.assertIsNotNone(inputs)
+        self.assertIn("src/rt/stale_code.c", inputs.group(0).split())
+        for recipe, prefix in (("hle-thread-selftest-build:", "HLE_THREAD_SELFTEST"),
+                               ("hle-title-selftest-one:", "HLE_TITLE_SELFTEST")):
+            listed = re.search(rf"(?m)^{prefix}_INPUTS :=(.*)$", MAKEFILE)
+            self.assertIsNotNone(listed, prefix)
+            self.assertIn("$(HLE_SELFTEST_LINK_INPUTS)", listed.group(1))
+            self.assertIn(f"$({prefix}_INPUTS)", MAKEFILE.split(f"\n{prefix}_OBJS :=", 1)[1].split("\n", 1)[0])
+            body = MAKEFILE.split("\n" + recipe, 1)[1].split("\n\n", 1)[0]
+            self.assertIn(f"$({prefix}_OBJS)", body)
         self.assertIn("stale-code-selftest:", MAKEFILE)
         self.assertIn("tests/native/stale_code_selftest.c", MAKEFILE)
         self.assertIn("SR_STALE_DETECT", MAKEFILE)

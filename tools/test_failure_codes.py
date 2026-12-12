@@ -198,6 +198,8 @@ PLAYER_NOT_CODES = {
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
     # executable
     "FILE", "CHOICES",
+    # the word the launcher's output relay looks for in a game's output line (#3750)
+    "BOOT_EVENT",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",
