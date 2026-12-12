@@ -154,14 +154,15 @@ Record counter resets or wraparound; do not silently subtract across a reset.
   ([the counter](../src/rt/perf.c), `sr_perf_present_frame`; [the overlay](../src/rt/gpu_sdl3vk/sdl3vk.c);
   [how to read it](DEBUGGING.md#sr_perf-subsystem-attribution)).
 - The F3 **Presents** line (presents per second) counts presentation calls that returned success, so a title that hands
-  one finished frame to the window twice counts both. Skipped and busy presents are counted separately, and both
-  lines are one-second interval values that exist only while the performance counters are on.
+  one finished frame to the window twice counts both. Skipped and busy presents are counted separately. With
+  performance counters on, the HUD normally reports rates over intervals of at least one second. Before the first
+  interval closes, it can estimate both rates after more than a tenth of a second has elapsed.
 - The red `ENHANCEMENT_LOGIC_SLOWED` / `60 FPS logic: <n>/s - SLOWED` notice is not a wall-clock rate meter. It takes
   the change of the update counter over each window of at least 60 guest VBLANKs, about one second at the normal guest
-  clock, labels it per second, and shows when that stays under 57 for three windows in a row
-  ([the notice](../src/rt/hle_route.c), `hle_enhancement_speed_vblank`). A stalled host can stretch a window, and
-  a change of guest speed such as fast-forward changes how many real seconds a window covers. Use it to notice a slowdown, not to
-  state a rate.
+  clock, and labels that count per second. [The notice](../src/rt/hle_route.c) appears after three consecutive
+  windows with 1 to 56 update starts each. A window with zero starts or at least 57 clears the notice and resets
+  the count of slow windows (`hle_enhancement_speed_vblank`). A stalled host or fast-forward can change how many
+  real seconds a window covers. Use a host clock to measure the rate.
 
 If Game FPS and Presents are the available measurements, label them as such and leave the distinct-image or
 display-cadence result **NOT_RUN**.
