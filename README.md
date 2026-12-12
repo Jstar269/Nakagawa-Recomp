@@ -17,8 +17,10 @@ game's 3D scene on an ultrawide screen.
 
 **Ace mode for *Hot Shots Tennis: Get a Grip*.** This opt-in mode runs the game's own logic up to 60 times a second
 instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
-frames. It isn't a steady 60 yet: in a measured match, on a PC busy with other work, it ran at about 57 updates a
-second with short dips ([what was measured, and the known limits](docs/ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
+frames. "60" is the nominal label: the target is one update per guest VBLANK, 60000/1001 Hz, so about 59.94 updates
+a second against about 29.97 for the stock game. It isn't a steady 60 yet: in a measured match of package
+14.0.0-pre1, on a PC busy with other work, it ran at about 57 updates a second with short dips
+([what was measured, and the known limits](docs/ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
 LittleBigPlanet has an Experimental Ace package.
 
 Experimental pre-release. Windows 11 (64-bit) is the one released platform; Linux builds from source as a development
@@ -86,9 +88,9 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
 
 - **A native Windows program per game.** The game's code is translated once, before you play, so a package can
   change the game's own code when it is built.
-- **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets 60 updates per second for the game's own
-  logic and adjusts selected timing values for that target. It ships for Hot Shots Tennis, short of a steady
-  60, and as Experimental for LittleBigPlanet
+- **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets one update per guest VBLANK for the game's own
+  logic ("60", nominally; about 59.94 updates per second against about 29.97 stock) and adjusts selected timing
+  values for that target. It ships for Hot Shots Tennis, short of a steady 60, and as Experimental for LittleBigPlanet
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
 - **Control parts in Ace.** Two opt-in parts, both off by default: Late pad sampling can read the controller later
   in a 60 FPS update, when there is time before the next frame, so a press can reach the screen sooner, and Stick
@@ -143,9 +145,9 @@ has screenshots of Enhanced mode.
 
 v0.0.4 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
-Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of 60 updates per second to
-Enhanced. It ships for Hot Shots Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only).
-Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
+Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of one update per guest VBLANK to
+Enhanced (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
+Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
 each of its six modes and *Super Stardust Portable* reached gameplay on its first planet.
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) lists other titles and their test results. In an automated test
 of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay
