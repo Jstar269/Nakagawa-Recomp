@@ -4403,6 +4403,7 @@ not expected PSP values.
 | `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
 | `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `NOT_RUN` | Built #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189; no hardware result is claimed. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
+| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
@@ -4455,6 +4456,26 @@ bracket and the second one directly below the first, and the pool without it dir
 For the pool shape the probe used (partition 2, attribute exactly `0x4000`, four `0x100`-byte blocks, no options)
 the runtime's rule is therefore PSP-measured; for every other pool with the attribute, partition 6 among them,
 it stays PPSSPP-derived and is logged as such.
+
+### PSP-HLE-ADHOCCTL-SWITCH-001 WLAN-off measurement
+
+On 2026-12-11 (ET), case 204 ran once on a PSP-3000 with system software 6.61 and the
+probe built from `bfbfc20d63b1`. Transport-write passed first. Both runs returned 0
+and passed teardown. The case emitted 16 PASS rows and COMPLETE PASS. The switch
+reads in the first and last rows both reported OFF. PASS records probe completion,
+including calls that returned a PSP error.
+
+| Probe row | API returns in call order |
+| --- | --- |
+| `adhocsw-switch-begin`, `adhocsw-switch-end` | Switch and WLAN power queries each returned `0` both times. |
+| `adhocsw-load` | COMMON and ADHOC module loads both returned `0`. |
+| `adhocsw-init` | NetInit `0`, empty-name Connect before ad hoc Init `0x80410B08`, AdhocInit `0`, AdhocctlInit `0`. |
+| `adhocsw-handler` | AddHandler `0`, GetState `0`. |
+| `adhocsw-create`, `adhocsw-create-leave`, `adhocsw-connect`, `adhocsw-connect-leave`, `adhocsw-scan`, `adhocsw-connect-empty`, `adhocsw-connect-empty-leave` | Create, named Connect, Scan, empty-name Connect, each Disconnect and each subsequent GetState all returned `0`. |
+| `adhocsw-scan-info` | GetScanInfo with a NULL buffer returned `0`. |
+| `adhocsw-term` | DelHandler, AdhocctlTerm, AdhocTerm, NetTerm and both unloads returned `0`. |
+| `adhocsw-watchdog` | Both thread-end waits returned `0`. |
+| `hle-adhocctl-switch-done` | PASS. |
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 
