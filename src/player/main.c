@@ -2385,6 +2385,11 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     argv[argc++] = "--json";
     if (!job->create) argv[argc++] = "--preview";
     if (!job->create || job->skip_doctor) argv[argc++] = "--no-doctor";
+    /* The commit the About page shows: an installed copy has no git folder for the report to ask (#4316). */
+    if (NK_PLAYER_BUILD_COMMIT[0] != '\0') {
+        argv[argc++] = "--build-commit";
+        argv[argc++] = NK_PLAYER_BUILD_COMMIT;
+    }
     if (job->title_id[0] != '\0') {
         argv[argc++] = "--title";
         argv[argc++] = job->title_id;
