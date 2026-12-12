@@ -4079,7 +4079,8 @@ POOL_ROUTED = {
     "ci.yml": (SELF_HOSTED_RUNS_ON, SELF_HOSTED_RUNS_ON_2604),
     "codeql.yml": (CODEQL_RUNS_ON,),
 }
-_HOSTED_RUNS_ON = re.compile(r"^(ubuntu|windows|macos)-[0-9][0-9.]*$")
+#: A GitHub-hosted label; ``-arm`` names a hosted arm64 image (linux_arm64, #3444).
+_HOSTED_RUNS_ON = re.compile(r"^(ubuntu|windows|macos)-[0-9][0-9.]*(-arm)?$")
 
 
 def _uncommented(text: str) -> str:
@@ -5780,6 +5781,104 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
                 self.assertIn(fact, section)
 
 
+class LinuxArm64CanaryWiringTests(unittest.TestCase):
+    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2), in
+    linux_gcc16's pinned container, and blocks nothing (docs/CI.md, "Linux arm64 canary")."""
+
+    INSTALL_STEP = ("Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA "
+                    "repository")
+    CORE_STEP = "Run native core test suite on arm64"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["linux_arm64"]
+        self.text = "\n".join(self.block)
+        self.gcc16 = "\n".join(self.blocks["linux_gcc16"])
+
+    def _step_text(self, name: str) -> str:
+        step = _ci_step(self.block, name)
+        self.assertIsNotNone(step, f"linux_arm64 lost its step {name!r}")
+        assert step is not None
+        return "\n".join(step)
+
+    def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
+        self.assertIn("    name: Linux arm64 canary", self.text)
+        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
+        image = re.compile(r"(?m)^      image: (fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
+        mine, theirs = image.search(self.text), image.search(self.gcc16)
+        assert mine is not None and theirs is not None
+        # One digest for both: a multi-architecture index, so a bump moves both canaries together.
+        self.assertEqual(mine.group(1), theirs.group(1))
+        self.assertIn("      options: --init\n    permissions:\n      contents: read\n    needs:", self.text)
+        self.assertNotIn("id-token", self.text)
+        self.assertNotIn("secrets.", self.text)
+
+    def test_installs_exactly_the_gcc16_canary_packages(self) -> None:
+        def packages(block: list[str], name: str) -> list[str]:
+            step = _ci_step(block, name)
+            assert step is not None
+            command = " ".join(line.strip().rstrip("\\") for line in step)
+            return command.split(" install ", 1)[1].split(" ln -sf ", 1)[0].split()
+        self.assertEqual(packages(self.block, self.INSTALL_STEP),
+                         packages(self.blocks["linux_gcc16"], Gcc16CanaryWiringTests.INSTALL_STEP))
+        self.assertIn("dnf -y --repo=fedora --setopt=install_weak_deps=False install ",
+                      self._step_text(self.INSTALL_STEP))
+        self.assertNotIn("updates", self.text)
+        self.assertNotIn("--enablerepo", self.text)
+
+    def test_fails_unless_the_machine_is_aarch64(self) -> None:
+        # The first command of the first step: a container that sees x86-64 never passes. An
+        # emulated AArch64 process reports aarch64 too; the runs-on label selects the native runner.
+        first = next(line.strip()[len("- name: "):] for line in self.block
+                     if line.strip().startswith("- name: "))
+        self.assertEqual(first, self.INSTALL_STEP)
+        run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
+        self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
+
+    def test_runs_when_native_tools_does(self) -> None:
+        self.assertIn("    needs: [classify]", self.text)
+        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
+        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+
+    def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
+        self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
+        name = "Let git read the runner-owned checkout"
+        self.assertIn('run: git config --system --add safe.directory "$GITHUB_WORKSPACE"', self._step_text(name))
+        self.assertLess(_ci_step_index(self.block, "Check out repository"), _ci_step_index(self.block, name))
+        self.assertLess(_ci_step_index(self.block, name), _ci_step_index(self.block, self.CORE_STEP))
+
+    def test_runs_the_core_suite_the_fpu_conversion_selftest_and_the_display_smoke(self) -> None:
+        for name, command in (
+            (self.CORE_STEP, "run: make -j2 CC=gcc native-core-tests"),
+            ("Run the FPU conversion selftest on arm64", "run: make CC=gcc fp-convert-selftest"),
+            ("Build and run the vendored FFmpeg H.264 media selftest on arm64",
+             'run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest'),
+            ("Run the headless display smoke on arm64", "run: make -j2 CC=gcc display-smoke-run"),
+        ):
+            with self.subTest(step=name):
+                self.assertIn(command, self._step_text(name))
+
+    def test_the_core_suite_runs_the_asm_coroutine_switch_on_posix(self) -> None:
+        # The reason for an arm64 runner: the core suite reaches sr_coro.c's AArch64 switch.
+        selftests = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        self.assertRegex(selftests, r"(?m)^ifneq \(\$\(OS\),Windows_NT\)\nnative-core-tests: coro-selftest-asm$")
+
+    def test_is_not_required_and_never_reports_a_failure_green(self) -> None:
+        required = "\n".join(self.blocks["ci_required"])
+        self.assertNotIn("linux_arm64", required)
+        self.assertNotIn("linux_arm64", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_docs_describe_the_canary(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Linux arm64 canary")
+        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+                     "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
+                     "no `continue-on-error`", "#3444", "does not prove the run is native"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
 class MergeQueueTriggerWiringTests(unittest.TestCase):
     """``merge_group`` is additive: it adds a trigger and changes no existing event's behaviour."""
 
@@ -5972,8 +6071,8 @@ class CiRunHarness(unittest.TestCase):
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
-    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "android_build", "windows_runtime",
-                       "windows_installer", "coverage_upload", "guest_fixtures"})
+    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
+                       "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
     #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
     NIGHTLY = frozenset({"c_coverage"})
