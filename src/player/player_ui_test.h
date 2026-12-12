@@ -63,7 +63,8 @@ enum {
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
-    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -135,6 +136,7 @@ typedef struct PlayerUiTest {
     uint64_t wait_deadline;
     uint32_t wait_view_mask;
     bool fake_game_running;
+    bool modal_expose_before_render;
     char *drop_data;         /* a scripted file drop's data, until its event is handled */
     SDL_Texture *render_target;
     uint64_t first_frame_started_ns;
@@ -183,10 +185,10 @@ const char *player_ui_test_report_data_root(void);
 /* True when the script asked the Problem report worker thread to fail to start. */
 bool player_ui_test_fail_report_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
-void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
+void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
-void player_ui_test_begin_frame(PlayerUiTest *t);
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message);
 /* The launcher's factory reset restarts a new copy; a scripted run says it skipped it. */
@@ -282,13 +284,16 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
-                                              bool *running, bool background_pending) {
-    (void)t; (void)app; (void)running; (void)background_pending;
+                                              SDL_Window *window, bool *running,
+                                              bool background_pending) {
+    (void)t; (void)app; (void)window; (void)running; (void)background_pending;
 }
 static inline void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     (void)t; (void)event;
 }
-static inline void player_ui_test_begin_frame(PlayerUiTest *t) { (void)t; }
+static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
+    (void)t; (void)window;
+}
 static inline void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app,
                                             SDL_Renderer *renderer, bool running,
                                             const char *invalid_disc_message) {

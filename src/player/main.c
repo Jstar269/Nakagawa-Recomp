@@ -8460,7 +8460,7 @@ static void player_frame_begin(PlayerRun *run) {
         &run->build_check_cache_generation,
         &run->build_check_pending);
     if (player_ui_test_active(&run->ui_test)) {
-        player_ui_test_step_script(&run->ui_test, app, &run->running,
+        player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
                                    run->package_status_job != NULL || s_cheat_db_job != NULL);
     }
     uint64_t now_tick = SDL_GetTicks();
@@ -8507,9 +8507,11 @@ static void player_redraw_from_expose(PlayerRun *run) {
        here: it waits for the frame loop (player_frame_render). */
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
     player_ui_nk_request_present(run->next_ui);
-    if (player_ui_nk_view_active(run->next_ui, app) &&
-        player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action) &&
-        action.kind != PLAYER_UI_ACTION_NONE) {
+    if (player_ui_nk_view_active(run->next_ui, app)) {
+        (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
+    }
+    /* Rendering can fail after the UI commits its action. */
+    if (action.kind != PLAYER_UI_ACTION_NONE) {
         run->expose_action = action;
         run->expose_action_pending = true;
     }
@@ -9024,7 +9026,7 @@ static void player_frame_game_session(PlayerRun *run) {
    after a pass that drew nothing is. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    player_ui_test_begin_frame(&run->ui_test);
+    player_ui_test_begin_frame(&run->ui_test, run->window);
     if (run->expose_action_pending) {
         run->expose_action_pending = false;
         player_ui_nk_apply_action(run, app, &run->expose_action);
