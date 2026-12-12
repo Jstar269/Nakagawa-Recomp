@@ -254,6 +254,9 @@ else ifeq ($(CASE),hle-utility-attended-sharing)
 CASE_ID = 190
 else ifeq ($(CASE),hle-utility-attended-gamedata)
 CASE_ID = 191
+# 204: #4084's ad hoc control calls with the WLAN switch in the position the run finds it.
+else ifeq ($(CASE),hle-adhocctl-switch)
+CASE_ID = 204
 # 162: #1380's flash0:/ms0:/disc0: seek cells and sceIoIoctl file commands (probe_hle_measure.c).
 else ifeq ($(CASE),hle-io-seek)
 CASE_ID = 162
@@ -748,6 +751,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-utility-attended-gamedata)
 TARGET = $(BUILD_DIR)/hle_utility_attended_gamedata
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-adhocctl-switch)
+TARGET = $(BUILD_DIR)/hle_adhocctl_switch
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-io-seek)
 TARGET = $(BUILD_DIR)/hle_io_seek
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1203,6 +1209,23 @@ USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApc
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhoc --forbid-library sceNetAdhocctl
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocMatching --forbid-library sceNetResolver
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceHttp --forbid-library sceSsl --forbid-library sceReg
+endif
+# hle-adhocctl-switch (204): the WLAN switch and power state (never sceWlanGetEtherAddr, the
+# console's MAC), the net module pair, Init and Term of sceNet and sceNetAdhoc, and from
+# sceNetAdhocctl its Init, Term, AddHandler, DelHandler, GetState, Create, Connect, Scan,
+# Disconnect and GetScanInfo. No socket, matching, game mode, access point, resolver, HTTP or
+# registry call and no dialog can be linked (sceNetInet carries only the libc glue's four).
+ifeq ($(CASE),hle-adhocctl-switch)
+LIBS += -lpspnet_adhocctl -lpspnet_adhoc -lpspwlan
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x1579A159,0x64D50C56
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceWlanDrv=0xD7763699,0x93440B11
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhoc=0xE1D621D7,0xA62C6F57
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhocctl=0xE26F226E,0x9D689E13,0x20B317A0,0x6402490B,0x75ECD386,0xEC0635C1,0x0AD043ED,0x08FFF7A0,0x34401D65,0x81AEE1BE
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocMatching
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetResolver --forbid-library sceHttp --forbid-library sceSsl
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
 endif
 ifeq ($(CASE),cpu-timing)
 # The shared probe cleanup checks interrupt state; cpu-timing also calls the

@@ -28,6 +28,7 @@
    (hle-utility-attended-netconf) netconf's four calls and the net module pair, case 190
    (hle-utility-attended-sharing) game sharing's four calls and the net module pair, case 191
    (hle-utility-attended-gamedata) the gamedata install dialog's four calls.
+   Case 204 (hle-adhocctl-switch) declares the net module pair and no dialog call.
    The Makefile pins each build to exactly its sceUtility set (--exact-library). Each NID
    is the first four bytes, little-endian, of SHA-1 of the export name, and each matches
    src/rt/nid_names.h. */
@@ -121,4 +122,8 @@
     IMPORT_FUNC  "sceUtility", 0xB57E95D9, nkUtilGamedataInstallGetStatus
     IMPORT_FUNC  "sceUtility", 0x4AECD179, nkUtilGamedataInstallUpdate
     IMPORT_FUNC  "sceUtility", 0x32E32DCB, nkUtilGamedataInstallShutdownStart
+#endif
+#if PSP_ORACLE_CASE == 204
+    IMPORT_FUNC  "sceUtility", 0x1579A159, sceUtilityLoadNetModule
+    IMPORT_FUNC  "sceUtility", 0x64D50C56, sceUtilityUnloadNetModule
 #endif

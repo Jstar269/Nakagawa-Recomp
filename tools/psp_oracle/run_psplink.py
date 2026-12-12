@@ -324,6 +324,10 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # hle-savedata-getsize runs four savedata dialogs, each bounded at 1200 vblanks (about 20 s).
     # Stopping it mid-dialog would leave the utility using the probe's parameter block.
     "hle-savedata-getsize": 120,
+    # hle-adhocctl-switch ends itself: its own watchdogs allow the measuring worker 120 s and the
+    # teardown worker 30 s. Stopping it earlier would leave the net modules loaded and the ad hoc
+    # control library initialized.
+    "hle-adhocctl-switch": 240,
 }
 
 
