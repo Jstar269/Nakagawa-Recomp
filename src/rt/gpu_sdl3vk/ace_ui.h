@@ -20,8 +20,11 @@
 #define SR_ACE_UI_H
 
 #include "nk_ui.h"
+#include "nk_ui_widgets.h"
 #include "../osk_overlay.h"
 #include "../dialog_ui.h"
+/* NkTouchPadView and nk_touch_zones, which is inline: the pass links nothing of the core. */
+#include "../../core/nk_input_profile.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -93,6 +96,13 @@ typedef struct {
     const struct NkUiImage *host_toast_badge;
     int host_toast_unlock;
     float host_toast_alpha;
+    /* The on-screen touch pad (#4211), in any mode, or NULL: every zone of
+     * nk_touch_zones(&touch_pad->area), the table fingers are pressed by, drawn over the whole
+     * window exactly where a finger presses it, translucent, a zone a finger holds brighter, the
+     * face buttons' symbols, the D-pad's arrows, L, R, Select and Start named, and the stick's
+     * knob where the stick is. The presenter gives it (sdl3vk_touch_pad_view) only while
+     * fingers reach the game and no controller is open. */
+    const NkTouchPadView *touch_pad;
 } AceUiFrame;
 
 /* The swapchain image a present draws into, in TRANSFER_DST_OPTIMAL before and after. */
@@ -128,6 +138,19 @@ void ace_ui_viewport(const AceUiFrame *frame, NkUiViewport *out);
 /* CPU only, for tests and for ace_ui_record: the frame's layout in an open nk_ui frame whose
  * viewport is ace_ui_viewport's. */
 void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
+
+/* The touch pad's shapes for `view`, in the image's pixels (CPU only; ace_ui_layout draws them
+ * over the whole image). Shape i below NK_TOUCH_ZONE_COUNT is zone i's ground: its disc or its
+ * rectangle exactly as nk_touch_zones gives it. Writes at most `max` and returns how many
+ * (ACE_UI_TOUCH_PAD_SHAPES is enough); 0 for no view. */
+#define ACE_UI_TOUCH_PAD_SHAPES 96u
+size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_t max);
+/* The type size, in logical px, of the words on Select and Start: the overlay's label type
+ * (NK_UI_TYPE_LABEL, 12) a quarter larger. L and R, single letters in a large button, are set
+ * at this fraction of their button's height (the owner's look review), rounded to a whole
+ * logical px and never below ACE_UI_TOUCH_PAD_LABEL_PX. */
+#define ACE_UI_TOUCH_PAD_LABEL_PX 15
+#define ACE_UI_TOUCH_PAD_SHOULDER_TYPE 0.40f
 
 /* Element ids, in the overlay's family (nk_overlay.h) above its pages' range. */
 #define ACE_UI_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x00A000u + (offset))
@@ -191,6 +214,9 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
 #define ACE_UI_ID_SAVE_LIST_COUNT ACE_UI_ID(0x502u) /* "3 of 12" */
 #define ACE_UI_ID_SAVE_LIST_HINT ACE_UI_ID(0x503u)
 #define ACE_UI_ID_SAVE_LIST_ROWS ACE_UI_ID(0x510u)  /* + 4 * shown row: the row, its title, its date */
+#define ACE_UI_ID_TOUCH_PAD ACE_UI_ID(0x600u)       /* the layer over the whole window */
+#define ACE_UI_ID_TOUCH_PAD_ART ACE_UI_ID(0x601u)   /* its shapes */
+#define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
 /* The message wraps to at most this many lines; more ends in an ellipsis. */
 #define ACE_UI_DIALOG_LINES 10
 /* The list shows at most this many rows at once and scrolls to keep the cursor in view. */

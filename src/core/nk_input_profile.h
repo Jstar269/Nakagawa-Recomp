@@ -793,6 +793,150 @@ void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id);
 void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
                               uint8_t *out_lx, uint8_t *out_ly);
 
+/* ---- the touch pad's zones (#4211) -------------------------------------------
+ * Where each zone of the layout above lies. nk_touch_zones is the one table: the
+ * mapping above presses what it says, and a painter draws what it says, so a
+ * drawn zone and the place a finger presses it cannot drift apart. It is
+ * defined here, inline, so the in-game UI draws from it without linking the
+ * core.
+ *
+ * The pad lies in an area of the window (NkTouchArea, in any unit: the
+ * presenter's is the window's pixels), the window less the strips along its
+ * edges where a display cutout or the system's own gestures take the touches.
+ * The layout is measured in that area's height, as it is in the window's
+ * without one. The finger functions above take a finger in the area's own
+ * normalised coordinates and the area's aspect: nk_touch_area_point gives
+ * them for a finger in the window's, so a finger in a strip outside the area
+ * presses nothing.
+ * -------------------------------------------------------------------------- */
+
+typedef enum {
+    NK_TOUCH_ZONE_L,
+    NK_TOUCH_ZONE_R,
+    NK_TOUCH_ZONE_SELECT,
+    NK_TOUCH_ZONE_START,
+    NK_TOUCH_ZONE_TRIANGLE,
+    NK_TOUCH_ZONE_CROSS,
+    NK_TOUCH_ZONE_SQUARE,
+    NK_TOUCH_ZONE_CIRCLE,
+    NK_TOUCH_ZONE_DPAD,
+    NK_TOUCH_ZONE_STICK,
+    NK_TOUCH_ZONE_COUNT
+} NkTouchZoneId;
+
+typedef struct {
+    float x, y, w, h;
+} NkTouchArea;
+
+typedef struct {
+    bool round;         /* a disc round (cx, cy) of radius r; else the rectangle x, y, w, h */
+    uint32_t buttons;   /* what it presses: the D-pad all four directions, the stick none */
+    float x, y, w, h;   /* its bounds; a disc's are its square */
+    float cx, cy, r;    /* a disc's middle and radius */
+    float dead_r;       /* the D-pad: the disc of this radius in its middle presses nothing */
+} NkTouchZone;
+
+/* What the in-game UI draws the pad from (src/rt/gpu_sdl3vk/ace_ui.h): the area in the image's
+ * pixels, the buttons fingers hold, and the stick's bytes (128, 128 at rest). */
+typedef struct {
+    NkTouchArea area;
+    uint32_t pressed;
+    uint8_t lx, ly;
+} NkTouchPadView;
+
+static inline NkTouchZone nk_touch_zone_disc_(uint32_t buttons, float cx, float cy, float r,
+                                              float u) {
+    NkTouchZone z;
+    z.round = true;
+    z.buttons = buttons;
+    z.cx = cx;
+    z.cy = cy;
+    z.r = r * u;
+    z.x = cx - z.r;
+    z.y = cy - z.r;
+    z.w = 2.0f * z.r;
+    z.h = 2.0f * z.r;
+    z.dead_r = 0.0f;
+    return z;
+}
+
+static inline NkTouchZone nk_touch_zone_rect_(uint32_t buttons, float x, float y, float w,
+                                              float h) {
+    NkTouchZone z;
+    z.round = false;
+    z.buttons = buttons;
+    z.x = x;
+    z.y = y;
+    z.w = w;
+    z.h = h;
+    z.cx = x + 0.5f * w;
+    z.cy = y + 0.5f * h;
+    z.r = 0.0f;
+    z.dead_r = 0.0f;
+    return z;
+}
+
+/* The zones of a pad in `area`, in its unit. The layout in area heights: L and R this wide from
+ * their edge and this tall from the top; the D-pad and the stick placed from the left edge, the
+ * face buttons' diamond (each button its arm from the middle) from the right edge; Select and
+ * Start from near the middle to far from it on either side, from their top down to the bottom
+ * edge. An area that is not above 0 high or wide gives the PSP screen's shape at unit height. */
+static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
+    const float shoulder_w = 0.30f, shoulder_h = 0.18f;
+    const float dpad_x = 0.26f, dpad_y = 0.45f, dpad_r = 0.12f, dpad_dead_r = 0.02f;
+    const float stick_x = 0.26f, stick_y = 0.78f, stick_r = 0.14f;
+    const float face_x = 0.26f, face_y = 0.56f, face_arm = 0.15f, face_r = 0.075f;
+    const float menu_near = 0.04f, menu_far = 0.22f, menu_top = 0.84f;
+    NkTouchArea a = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
+    if (area && area->w > 0.0f && area->h > 0.0f) a = *area;
+    const float u = a.h;
+    const float left = a.x, top = a.y, right = a.x + a.w, middle = a.x + 0.5f * a.w;
+    const float face_cx = right - face_x * u, face_cy = top + face_y * u;
+    out[NK_TOUCH_ZONE_L] = nk_touch_zone_rect_(NK_PSP_BTN_LTRIGGER_BIT, left, top, shoulder_w * u,
+                                               shoulder_h * u);
+    out[NK_TOUCH_ZONE_R] = nk_touch_zone_rect_(NK_PSP_BTN_RTRIGGER_BIT, right - shoulder_w * u,
+                                               top, shoulder_w * u, shoulder_h * u);
+    out[NK_TOUCH_ZONE_SELECT] = nk_touch_zone_rect_(NK_PSP_BTN_SELECT_BIT, middle - menu_far * u,
+                                                    top + menu_top * u, (menu_far - menu_near) * u,
+                                                    (1.0f - menu_top) * u);
+    out[NK_TOUCH_ZONE_START] = nk_touch_zone_rect_(NK_PSP_BTN_START_BIT, middle + menu_near * u,
+                                                   top + menu_top * u, (menu_far - menu_near) * u,
+                                                   (1.0f - menu_top) * u);
+    out[NK_TOUCH_ZONE_TRIANGLE] = nk_touch_zone_disc_(NK_PSP_BTN_TRIANGLE_BIT, face_cx,
+                                                      face_cy - face_arm * u, face_r, u);
+    out[NK_TOUCH_ZONE_CROSS] = nk_touch_zone_disc_(NK_PSP_BTN_CROSS_BIT, face_cx,
+                                                   face_cy + face_arm * u, face_r, u);
+    out[NK_TOUCH_ZONE_SQUARE] = nk_touch_zone_disc_(NK_PSP_BTN_SQUARE_BIT, face_cx - face_arm * u,
+                                                    face_cy, face_r, u);
+    out[NK_TOUCH_ZONE_CIRCLE] = nk_touch_zone_disc_(NK_PSP_BTN_CIRCLE_BIT, face_cx + face_arm * u,
+                                                    face_cy, face_r, u);
+    out[NK_TOUCH_ZONE_DPAD] = nk_touch_zone_disc_(NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT |
+                                                      NK_PSP_BTN_LEFT_BIT | NK_PSP_BTN_RIGHT_BIT,
+                                                  left + dpad_x * u, top + dpad_y * u, dpad_r, u);
+    out[NK_TOUCH_ZONE_DPAD].dead_r = dpad_dead_r * u;
+    out[NK_TOUCH_ZONE_STICK] = nk_touch_zone_disc_(0u, left + stick_x * u, top + stick_y * u,
+                                                   stick_r, u);
+}
+
+/* A finger at (x, y) in the normalised coordinates of a window win_w x win_h (in the area's
+ * unit), in the area's normalised coordinates, with the area's aspect: what the finger
+ * functions above take. A NULL or empty area is the whole window. */
+static inline void nk_touch_area_point(const NkTouchArea *area, float win_w, float win_h,
+                                       float x, float y, float *out_x, float *out_y,
+                                       float *out_aspect) {
+    NkTouchArea a = {0.0f, 0.0f, win_w, win_h};
+    if (area && area->w > 0.0f && area->h > 0.0f) a = *area;
+    if (a.w <= 0.0f || a.h <= 0.0f) {
+        *out_x = x;
+        *out_y = y;
+        *out_aspect = 0.0f;
+        return;
+    }
+    *out_x = (x * win_w - a.x) / a.w;
+    *out_y = (y * win_h - a.y) / a.h;
+    *out_aspect = a.w / a.h;
+}
+
 #ifdef __cplusplus
 }
 #endif

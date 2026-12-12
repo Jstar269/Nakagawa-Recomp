@@ -1938,6 +1938,166 @@ static void test_touch_controls(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 14 PASSED!\n");
 }
 
+/* One finger put down alone at pixel (px, py) of a ww x wh window whose pad lies in `area`, as
+ * the presenter routes it (nk_touch_area_point), and what it gives. */
+static void touch_probe(const NkTouchArea *area, float ww, float wh, float px, float py,
+                        uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
+    NkTouchControls tc;
+    float x = 0.0f, y = 0.0f, aspect = 0.0f;
+    nk_touch_controls_init(&tc);
+    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &aspect);
+    nk_touch_controls_finger_down(&tc, 1, x, y, aspect);
+    nk_touch_controls_sample(&tc, buttons, lx, ly);
+}
+
+static void touch_probe_expect(const NkTouchArea *area, float ww, float wh, float px, float py,
+                               uint32_t want, uint32_t mask, const char *what, int zone) {
+    uint32_t b = 0;
+    uint8_t lx = 0, ly = 0;
+    if (px < 0.0f || py < 0.0f || px > ww || py > wh) return;   /* off the window: no finger */
+    touch_probe(area, ww, wh, px, py, &b, &lx, &ly);
+    if ((b & mask) != want) {
+        printf("[INPUT_SETTINGS_TEST] touch zones: %.0fx%.0f area %.1f,%.1f %.1fx%.1f zone %d %s "
+               "at %.2f,%.2f: got 0x%x, expected 0x%x of 0x%x\n", ww, wh, area->x, area->y,
+               area->w, area->h, zone, what, px, py, (unsigned)b, (unsigned)want, (unsigned)mask);
+    }
+    assert((b & mask) == want);
+}
+
+/* Two zone tables field by field (a struct's padding is not compared). */
+static bool touch_zones_equal(const NkTouchZone *a, const NkTouchZone *b) {
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+        if (a[i].round != b[i].round || a[i].buttons != b[i].buttons || a[i].x != b[i].x ||
+            a[i].y != b[i].y || a[i].w != b[i].w || a[i].h != b[i].h || a[i].cx != b[i].cx ||
+            a[i].cy != b[i].cy || a[i].r != b[i].r || a[i].dead_r != b[i].dead_r)
+            return false;
+    }
+    return true;
+}
+
+/* Subtest 15 (#4211): every zone nk_touch_zones gives a painter, in a window's pixels, is pressed
+ * exactly where it is drawn. For phones, a 16:9 screen, the PSP's shape and a 16:10 one, each
+ * with no insets and with a display cutout or the system's gesture strips along its edges, a
+ * finger half a pixel inside each edge of a zone presses it and one half a pixel outside does
+ * not; the D-pad's sectors and dead middle, the stick and a finger in a strip outside the area
+ * are checked the same way. */
+static void test_touch_zones(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 15: touch zones are pressed where they are drawn (#4211)\n");
+    static const struct {
+        float w, h, left, top, right, bottom;
+    } screens[] = {
+        {2400.0f, 1080.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {2400.0f, 1080.0f, 110.0f, 0.0f, 0.0f, 0.0f},     /* a cutout on the left */
+        {2340.0f, 1080.0f, 0.0f, 0.0f, 96.0f, 63.0f},     /* a cutout right, gestures below */
+        {1920.0f, 1080.0f, 48.0f, 24.0f, 48.0f, 72.0f},   /* gesture strips on every side */
+        {1920.0f, 1080.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {480.0f, 272.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {1280.0f, 800.0f, 0.0f, 40.0f, 0.0f, 0.0f},
+    };
+    const uint32_t dpad = NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT | NK_PSP_BTN_LEFT_BIT |
+                          NK_PSP_BTN_RIGHT_BIT;
+    for (size_t s = 0; s < sizeof(screens) / sizeof(screens[0]); s++) {
+        const float ww = screens[s].w, wh = screens[s].h;
+        const NkTouchArea area = {screens[s].left, screens[s].top,
+                                  ww - screens[s].left - screens[s].right,
+                                  wh - screens[s].top - screens[s].bottom};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&area, z);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            const NkTouchZone *q = &z[i];
+            /* Every zone lies in the area. */
+            assert(q->x >= area.x - 0.01f && q->y >= area.y - 0.01f &&
+                   q->x + q->w <= area.x + area.w + 0.01f && q->y + q->h <= area.y + area.h + 0.01f);
+            if (i == NK_TOUCH_ZONE_STICK || i == NK_TOUCH_ZONE_DPAD) continue;
+            const uint32_t m = q->buttons;
+            if (q->round) {
+                const float in = q->r - 0.5f, out = q->r + 0.5f;
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy, m, m, "middle", i);
+                touch_probe_expect(&area, ww, wh, q->cx - in, q->cy, m, m, "inside left", i);
+                touch_probe_expect(&area, ww, wh, q->cx + in, q->cy, m, m, "inside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy - in, m, m, "inside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy + in, m, m, "inside bottom", i);
+                touch_probe_expect(&area, ww, wh, q->cx - out, q->cy, 0u, m, "outside left", i);
+                touch_probe_expect(&area, ww, wh, q->cx + out, q->cy, 0u, m, "outside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy - out, 0u, m, "outside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy + out, 0u, m, "outside bottom", i);
+            } else {
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy, m, m, "middle", i);
+                touch_probe_expect(&area, ww, wh, q->x + 0.5f, q->cy, m, m, "inside left", i);
+                touch_probe_expect(&area, ww, wh, q->x + q->w - 0.5f, q->cy, m, m, "inside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y + 0.5f, m, m, "inside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y + q->h - 0.5f, m, m, "inside bottom", i);
+                touch_probe_expect(&area, ww, wh, q->x - 0.5f, q->cy, 0u, m, "outside left", i);
+                touch_probe_expect(&area, ww, wh, q->x + q->w + 0.5f, q->cy, 0u, m, "outside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y - 0.5f, 0u, m, "outside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y + q->h + 0.5f, 0u, m, "outside bottom", i);
+            }
+        }
+        /* The D-pad: its dead middle, a direction near each edge, a diagonal, and nothing past
+         * its rim. */
+        {
+            const NkTouchZone *q = &z[NK_TOUCH_ZONE_DPAD];
+            const float in = q->r - 0.5f, out = q->r + 0.5f;
+            assert(q->dead_r > 0.0f && q->dead_r < q->r);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy, 0u, dpad, "dead middle", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy - in, NK_PSP_BTN_UP_BIT, dpad, "up", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy + in, NK_PSP_BTN_DOWN_BIT, dpad, "down", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx - in, q->cy, NK_PSP_BTN_LEFT_BIT, dpad, "left", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx + in, q->cy, NK_PSP_BTN_RIGHT_BIT, dpad, "right", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx + 0.5f * q->r, q->cy + 0.5f * q->r,
+                               NK_PSP_BTN_RIGHT_BIT | NK_PSP_BTN_DOWN_BIT, dpad, "down right", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy - out, 0u, dpad, "past the top", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx - out, q->cy, 0u, dpad, "past the left", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx + out, q->cy, 0u, dpad, "past the right", NK_TOUCH_ZONE_DPAD);
+        }
+        /* The stick: a finger half a pixel inside its rim takes it and deflects it towards the
+         * rim; one half a pixel outside is not the stick. */
+        {
+            const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+            uint32_t b = 0;
+            uint8_t lx = 0, ly = 0;
+            touch_probe(&area, ww, wh, q->cx + q->r - 0.5f, q->cy, &b, &lx, &ly);
+            assert(b == 0u && lx > 240 && ly == 128);
+            touch_probe(&area, ww, wh, q->cx, q->cy - q->r + 0.5f, &b, &lx, &ly);
+            assert(b == 0u && lx == 128 && ly < 16);
+            touch_probe(&area, ww, wh, q->cx + q->r + 0.5f, q->cy, &b, &lx, &ly);
+            assert(lx == 128 && ly == 128);
+            touch_probe(&area, ww, wh, q->cx - q->r - 0.5f, q->cy, &b, &lx, &ly);
+            assert(lx == 128 && ly == 128);
+        }
+        /* A finger in a strip outside the area, beside a zone at that edge, presses nothing. */
+        if (area.x > 1.0f) {
+            uint32_t b = 1u;
+            uint8_t lx = 0, ly = 0;
+            touch_probe(&area, ww, wh, area.x * 0.5f, z[NK_TOUCH_ZONE_L].cy, &b, &lx, &ly);
+            assert(b == 0u && lx == 128 && ly == 128);
+        }
+        if (area.y + area.h < wh - 1.0f) {
+            uint32_t b = 1u;
+            uint8_t lx = 0, ly = 0;
+            touch_probe(&area, ww, wh, z[NK_TOUCH_ZONE_START].cx, (area.y + area.h + wh) * 0.5f,
+                        &b, &lx, &ly);
+            assert(b == 0u);
+        }
+    }
+    /* With no area, or an empty one, the pad is the whole window: the zones the window-height
+     * layout gives, as before areas. */
+    {
+        NkTouchZone whole[NK_TOUCH_ZONE_COUNT], none[NK_TOUCH_ZONE_COUNT];
+        const NkTouchArea psp = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
+        const NkTouchArea empty = {5.0f, 5.0f, 0.0f, 10.0f};
+        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        nk_touch_zones(&psp, whole);
+        nk_touch_zones(NULL, none);
+        assert(touch_zones_equal(whole, none));
+        nk_touch_zones(&empty, none);
+        assert(touch_zones_equal(whole, none));
+        nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &aspect);
+        assert(x == 0.25f && y == 0.75f && aspect == 1920.0f / 1080.0f);
+    }
+    printf("[INPUT_SETTINGS_TEST] Subtest 15 PASSED!\n");
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -1975,6 +2135,7 @@ int main(void) {
     test_per_title_rebind_persists();
     test_binding_glyphs();
     test_touch_controls();
+    test_touch_zones();
 
     native_test_assert_real_config_untouched();
 
