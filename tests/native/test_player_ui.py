@@ -3757,17 +3757,17 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(reported, list(documents), stderr)
 
     def test_settings_factory_reset_asks_then_moves_the_data_aside(self) -> None:
-        """Owner 2026-10-29: Factory reset asks first, with Keep everything focused.
+        """Owner 2026-10-29: Factory reset asks first, with Cancel focused.
 
-        Keep everything and Esc go back to Settings with nothing moved. Reset
-        renames this run's scratch user data folders to "-backup-<stamp>" and
-        quits; the test build skips starting the fresh copy and says so."""
+        Cancel and Esc go back to Settings with nothing moved. Reset and keep a
+        backup renames this run's scratch user data folders to "-backup-<stamp>"
+        and quits; the test build skips starting the fresh copy and says so."""
         keep = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
         self.assert_next_ui_active(keep["stdout"])
         frames = keep["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "confirm_factory_reset")
-        self.assertEqual(self.focus_trail(keep)[0], str(0x4517), "Keep everything has focus")
+        self.assertEqual(self.focus_trail(keep)[0], str(0x4517), "Cancel has focus")
         self.assertEqual(self.screens(keep)[-1][0], "settings")
         self.assertNotIn("Factory reset: moved", keep["stdout"])
         escape = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
@@ -3775,10 +3775,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("Factory reset: moved", escape["stdout"])
 
         reset = self.run_player("factory-reset",
-                                ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+                                ("WAIT_MS=100", "KEY_DOWN", "WAIT_MS=50", "KEY_RETURN",
                                  "WAIT_MS=300"))
         stdout = str(reset["stdout"])
-        self.assertIn(str(0x452A), self.focus_trail(reset), "Right reaches Reset")
+        self.assertIn(str(0x452A), self.focus_trail(reset), "Down reaches Reset and keep a backup")
         moved = re.findall(r"\[PLAYER\] Factory reset: moved (.+) to (.+)$", stdout, re.M)
         self.assertTrue(moved, stdout)
         for before, after in moved:

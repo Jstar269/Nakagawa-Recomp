@@ -577,7 +577,6 @@ static bool g_flow_settings_narrow_open = false;
 static bool g_flow_fonts_guide_open = false;
 static bool g_flow_fonts_details_open = false;
 static bool g_flow_report_details_open = false;
-static bool g_flow_reset_without_backup = false;
 static bool g_flow_reset_step2 = false;
 static bool g_flow_reset_empty = false;
 static NkHostKind g_flow_reset_host = NK_HOST_WINDOWS;
@@ -598,9 +597,6 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.fonts_guide_open = g_flow_fonts_guide_open;
     settings.fonts_details_open = g_flow_fonts_details_open;
     settings.report_details_open = g_flow_report_details_open;
-    settings.reset_without_backup =
-        g_flow_reset_without_backup || which == FLOW_SETTINGS_FACTORY_RESET_DELETE;
-    settings.reset_without_backup_out = &g_flow_reset_without_backup;
     settings.reset_step2 = g_flow_reset_step2 || which == FLOW_SETTINGS_FACTORY_RESET_DELETE;
     settings.reset_step2_out = &g_flow_reset_step2;
     if (which == FLOW_SETTINGS_FONTS) settings.font_own_count = 3u;
@@ -3235,13 +3231,13 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
     NkUiEvent ev;
     PlayerUiAction act;
 
-    g_flow_reset_without_backup = false;
     g_flow_reset_step2 = false;
     g_flow_reset_empty = false;
     g_flow_reset_host = NK_HOST_WINDOWS;
 
-    /* Step 1: default choice is Keep a backup (recommended); focus is Keep everything;
-       Delete files is unreachable on Step 1. */
+    /* Step 1: title "Reset Nakagawa?", lead, and THREE direct buttons:
+       Cancel (default focus), Reset and keep a backup (with folders & undo line under it),
+       Reset without a backup (opens Step 2 confirmation). No "Keep everything" or radio toggles. */
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
@@ -3255,43 +3251,44 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
         (void)nk_ui_end(ui);
     }
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_BACK,
-          "factory reset step 1 defaults focus to Keep everything");
+          "factory reset step 1 defaults focus to Cancel");
     (void)nk_ui_dump(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "\"Reset Nakagawa?\"") != NULL &&
               dump_text_says(dump, "Nakagawa closes after the reset; open it again to start setup.") &&
-              strstr(dump, "KEEP A BACKUP (RECOMMENDED)") != NULL &&
-              strstr(dump, "RESET WITHOUT A BACKUP") != NULL &&
-              strstr(dump, "RESET WITH BACKUP") != NULL &&
+              strstr(dump, "\"CANCEL\"") != NULL &&
+              strstr(dump, "\"RESET AND KEEP A BACKUP\"") != NULL &&
+              strstr(dump, "\"RESET WITHOUT A BACKUP\"") != NULL &&
+              strstr(dump, "KEEP EVERYTHING") == NULL &&
+              strstr(dump, "SELECTED:") == NULL &&
+              strstr(dump, "RESET WITH BACKUP") == NULL &&
               strstr(dump, "DELETE FILES") == NULL &&
-              dump_text_says(dump, "To undo, close Nakagawa and rename each folder back."),
-          "step 1 shows Reset Nakagawa?, close-and-reopen lead, both choices, and desktop undo line");
+              dump_text_says(dump, "Moves these folders to dated backup names:") &&
+              dump_text_says(dump, "To undo, close Nakagawa and rename each folder back.") &&
+              dump_text_says(dump, "Permanently deletes those folders."),
+          "step 1 shows Reset Nakagawa?, lead, three direct buttons (Cancel, Reset and keep a backup, Reset without a backup), folders and undo line");
 
-    /* Select Reset without a backup -> primary danger CTA becomes Continue to delete. */
-    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE);
+    /* Confirming Reset and keep a backup emits PLAYER_UI_SETTINGS_FACTORY_RESET directly. */
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET);
     memset(&ev, 0, sizeof(ev));
     ev.type = NK_UI_EV_ACTIVATE;
     ev.down = true;
     nk_ui_push_event(ui, &ev);
     nk_ui_begin(ui, 0.0);
-    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
+    act = draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
     (void)nk_ui_end(ui);
-    nk_ui_begin(ui, 0.0);
-    (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
-    (void)nk_ui_end(ui);
-    (void)nk_ui_dump(ui, dump, sizeof(dump));
-    CHECK(g_flow_reset_without_backup && !g_flow_reset_step2 &&
-              strstr(dump, "CONTINUE TO DELETE") != NULL &&
-              strstr(dump, "DELETE FILES") == NULL,
-          "choosing Reset without a backup switches action to Continue to delete without deleting yet");
+    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+              (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_FACTORY_RESET &&
+              !g_flow_reset_step2,
+          "Reset and keep a backup directly emits FACTORY_RESET");
 
-    /* Activate Continue to delete -> opens Step 2 with safe default focus on Cancel. */
-    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET);
+    /* Activate Reset without a backup -> opens Step 2 directly with safe default focus on Cancel. */
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE);
     nk_ui_push_event(ui, &ev);
     nk_ui_begin(ui, 0.0);
     act = draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
     (void)nk_ui_end(ui);
     CHECK(act.kind == PLAYER_UI_ACTION_NONE && g_flow_reset_step2,
-          "Continue to delete opens step 2 without emitting delete action");
+          "Reset without a backup opens step 2 without emitting delete action");
     nk_ui_begin(ui, 0.0);
     (void)draw_flow_case(ui, FLOW_SETTINGS_FACTORY_RESET);
     (void)nk_ui_end(ui);
@@ -3319,7 +3316,6 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
     nk_ui_destroy(ui);
 
     /* Non-desktop host omits the rename-folder undo line; narrow 960x540 fits both steps. */
-    g_flow_reset_without_backup = false;
     g_flow_reset_step2 = false;
     g_flow_reset_host = NK_HOST_ANDROID;
     CHECK(dump_flow_case(FLOW_SETTINGS_FACTORY_RESET, dump, sizeof(dump)) &&
@@ -3334,10 +3330,9 @@ static void test_factory_reset_two_choices_and_safe_delete_focus(void) {
     g_flow_reset_empty = true;
     CHECK(dump_flow_case(FLOW_SETTINGS_FACTORY_RESET, dump, sizeof(dump)) &&
               dump_text_says(dump, "Nothing to reset yet. Nakagawa has no user data on this device.") &&
-              strstr(dump, "RESET WITH BACKUP") == NULL,
+              strstr(dump, "RESET AND KEEP A BACKUP") == NULL,
           "empty user data state hides reset actions");
     g_flow_reset_empty = false;
-    g_flow_reset_without_backup = false;
     g_flow_reset_step2 = false;
 }
 

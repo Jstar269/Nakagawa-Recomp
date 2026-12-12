@@ -228,7 +228,6 @@ struct PlayerUiNk {
     char reset_folders[PLAYER_UI_RESET_FOLDERS][NK_MAX_PATH];
     size_t reset_folder_count;
     bool reset_folders_ready;
-    bool reset_without_backup;
     bool reset_step2;
     char update_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
@@ -1884,7 +1883,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.fonts_details_open = player->settings_fonts_details_open;
     model.fonts_guide_open = player->settings_fonts_guide_open;
     model.report_details_open = player->settings_report_details_open;
-    model.reset_without_backup = player->reset_without_backup;
     model.reset_step2 = player->reset_step2;
     model.data_root_line = player->data_root_line;
     model.credential_store_name = model.host == NK_HOST_WINDOWS
@@ -1900,7 +1898,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         bool fonts_details = player->settings_fonts_details_open;
         bool fonts_guide = player->settings_fonts_guide_open;
         bool report_details = player->settings_report_details_open;
-        bool reset_without_backup = player->reset_without_backup;
         bool reset_step2 = player->reset_step2;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
@@ -1910,7 +1907,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.fonts_details_open_out = &fonts_details;
         model.fonts_guide_open_out = &fonts_guide;
         model.report_details_open_out = &report_details;
-        model.reset_without_backup_out = &reset_without_backup;
         model.reset_step2_out = &reset_step2;
         action = player_ui_screen_settings(player->ui, &model);
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
@@ -1922,7 +1918,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player->settings_fonts_details_open = fonts_details;
         player->settings_fonts_guide_open = fonts_guide;
         player->settings_report_details_open = report_details;
-        player->reset_without_backup = reset_without_backup;
         player->reset_step2 = reset_step2;
         return action;
     }
@@ -2698,7 +2693,6 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     player->last_view = app->active_view;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) {
         player->reset_folders_ready = false;
-        player->reset_without_backup = false;
         player->reset_step2 = false;
     }
     if (screen == player->flow_screen) return;

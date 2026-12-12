@@ -1087,8 +1087,6 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside or delete */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
-    bool reset_without_backup;
-    bool *reset_without_backup_out;
     bool reset_step2;
     bool *reset_step2_out;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
@@ -1605,7 +1603,6 @@ enum {
     PLAYER_UI_ID_SETTINGS_FONTS_GUIDE = 0x45CAu,      /* PSP fonts: Copy guide */
     PLAYER_UI_ID_SETTINGS_FONTS_FILES = 0x45CBu,      /* PSP fonts: Font files (N of 18) */
     PLAYER_UI_ID_REPORT_DETAILS = 0x45CCu,            /* Diagnostic report: What's inside (N) */
-    PLAYER_UI_ID_SETTINGS_RESET_CHOICE_BACKUP = 0x45CDu,    /* Factory reset step 1: Keep a backup */
     PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE = 0x45CEu,    /* Factory reset step 1: Reset without a backup */
     PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE = 0x45D0u,   /* Factory reset step 2: Delete files (danger) */
     PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL = 0x45D1u,    /* Factory reset step 2: Cancel (primary/default) */

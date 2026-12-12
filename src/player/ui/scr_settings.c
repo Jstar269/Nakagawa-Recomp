@@ -4056,26 +4056,20 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     }
                 }
             } else {
-                const bool backup_selected = !model->reset_without_backup;
-                char backup_label[160];
-                char delete_label[160];
-                (void)snprintf(backup_label, sizeof(backup_label), "%s%s",
-                               backup_selected ? NK_UI_STR(REMOVE_STEAM_CHOSEN_PREFIX) : "",
-                               NK_UI_STR(SETTINGS_RESET_CHOICE_BACKUP));
-                (void)snprintf(delete_label, sizeof(delete_label), "%s%s",
-                               !backup_selected ? NK_UI_STR(REMOVE_STEAM_CHOSEN_PREFIX) : "",
-                               NK_UI_STR(SETTINGS_RESET_CHOICE_DELETE));
                 nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_FACTORY_RESET_LEAD),
                                 NK_UI_TYPE_BODY, theme->muted);
                 if (scr_wizard_box_begin(ui, 0u)) {
                     NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
-                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_RESET_CHOICE_BACKUP,
-                                     nk_ui_frame_text(ui, backup_label),
-                                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_NOT_DEFAULT |
-                                         (backup_selected ? NK_UI_BUTTON_PRIMARY : 0u))) {
-                        if (model->reset_without_backup_out != NULL) {
-                            *model->reset_without_backup_out = false;
-                        }
+                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK,
+                                     NK_UI_STR(SETTINGS_CANCEL),
+                                     NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_GROW)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+                    }
+                    nk_ui_divider(ui, SET_ID_TEXT + 0x20Eu, true);
+                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
+                                     NK_UI_STR(SETTINGS_RESET_ACTION_BACKUP),
+                                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_NOT_DEFAULT)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_RESET);
                     }
                     nk_ui_text_role(ui, SET_ID_TEXT + 0x200u,
                                     NK_UI_STR(SETTINGS_FACTORY_RESET_BACKUP_FOLDERS),
@@ -4097,49 +4091,16 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     }
                     nk_ui_divider(ui, SET_ID_TEXT + 0x210u, true);
                     if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE,
-                                     nk_ui_frame_text(ui, delete_label),
-                                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_NOT_DEFAULT |
-                                         (!backup_selected ? NK_UI_BUTTON_PRIMARY : 0u))) {
-                        if (model->reset_without_backup_out != NULL) {
-                            *model->reset_without_backup_out = true;
-                        }
+                                     NK_UI_STR(SETTINGS_RESET_CHOICE_DELETE),
+                                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_DANGER |
+                                         NK_UI_BUTTON_NOT_DEFAULT)) {
+                        if (model->reset_step2_out != NULL) *model->reset_step2_out = true;
+                        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL);
                     }
                     nk_ui_text_role(ui, SET_ID_TEXT + 0x211u,
                                     NK_UI_STR(SETTINGS_RESET_CHOICE_DELETE_DESC),
                                     NK_UI_TYPE_CAPTION, theme->muted);
                     nk_ui_end_container(ui);
-                }
-                {
-                    NkUiFlowRow flow;
-                    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                                 NK_UI_SPACE_3);
-                    const char *keep_text = NK_UI_STR(SETTINGS_KEEP_EVERYTHING);
-                    const char *next_text = backup_selected
-                        ? NK_UI_STR(SETTINGS_RESET_ACTION_BACKUP)
-                        : NK_UI_STR(SETTINGS_RESET_ACTION_NEXT_DELETE);
-                    const uint32_t next_flags = backup_selected
-                        ? NK_UI_BUTTON_NOT_DEFAULT
-                        : (NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT);
-                    row.padding_top = NK_UI_SPACE_1;
-                    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, keep_text, NK_UI_BUTTON_PRIMARY));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, keep_text,
-                                         NK_UI_BUTTON_PRIMARY)) {
-                            *result = settings_op(PLAYER_UI_SETTINGS_BACK);
-                        }
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, next_text, next_flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET, next_text,
-                                         next_flags)) {
-                            if (backup_selected) {
-                                *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_RESET);
-                            } else {
-                                if (model->reset_step2_out != NULL) *model->reset_step2_out = true;
-                                nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL);
-                            }
-                        }
-                        nk_ui_flow_end(ui, &flow);
-                    }
                 }
             }
         } else {
