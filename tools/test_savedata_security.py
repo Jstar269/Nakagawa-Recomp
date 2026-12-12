@@ -377,6 +377,7 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 #define SIZE_INFO 0x08a00000u
 #define SEC_ENTRIES 0x08a10000u
 #define NORM_ENTRIES 0x08a11000u
+#define LIST_NAMES 0x08a20000u
 #define ARENA 0x0c000000u
 
 static int g_fail;
@@ -1402,6 +1403,59 @@ static void check_load_lookup_cases(const char *base) {
         CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
               "%s recovered lookup keeps save bytes", names[i]);
     }
+
+    /* An explicit LISTLOAD entry must remain selectable when its lookup is unknown. Other
+     * present entries remain selectable by focus/name. */
+    set_save_request(root, SD_SAVE, "DATA.BIN");
+    set_guest_string(PARAM + SDP_saveName, "SLOT01");
+    sr_w32(PARAM + SDP_dataSize, 6u);
+    set_guest_string(DATA, "SECOND");
+    CHECK(sr_savedata_execute(PARAM) == 0, "explicit LISTLOAD second save fixture");
+    set_save_request(root, SD_LISTLOAD, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataBufSize, 64u);
+    sr_w32(PARAM + SDP_dataSize, 8u);
+    set_guest_string(DATA, "SENTINEL");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    g_load_lookup_fault = 1;
+    uint32_t result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0x80110305u,
+          "LISTLOAD explicit inaccessible entry returns access error (0x%08x)", result);
+    CHECK(MEM_R32(PARAM + SDP_dataSize) == 8u && !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+          "LISTLOAD explicit inaccessible entry leaves guest bytes unchanged");
+    CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+          "LISTLOAD explicit inaccessible entry keeps save bytes");
+
+    CHECK(rename(slot, held) == 0, "LISTLOAD explicit absent fixture moves save aside");
+    set_save_request(root, SD_LISTLOAD, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataBufSize, 64u);
+    sr_w32(PARAM + SDP_dataSize, 8u);
+    set_guest_string(DATA, "SENTINEL");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110307u && MEM_R32(PARAM + SDP_dataSize) == 8u &&
+                  !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+          "LISTLOAD explicit absent entry returns no data without changing guest bytes (0x%08x)", result);
+    CHECK(rename(held, slot) == 0, "LISTLOAD explicit recovery restores save");
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(PARAM + SDP_dataSize) == 8u &&
+                  !memcmp(SR_HOST(DATA), "ORIGINAL", 8u),
+          "LISTLOAD explicit recovered entry loads original bytes (0x%08x)", result);
+
+    set_save_request(root, SD_LISTLOAD, "DATA.BIN");
+    set_guest_string(PARAM + SDP_saveName, "SLOT01");
+    sr_w32(PARAM + SDP_dataBufSize, 64u);
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT01");
+    g_load_lookup_fault = 1;
+    result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0 && MEM_R32(PARAM + SDP_dataSize) == 6u &&
+                  !memcmp(SR_HOST(DATA), "SECOND", 6u),
+          "LISTLOAD explicit selection of another present entry still loads it (0x%08x)", result);
 #else
     (void)base;
     printf("SKIP: LOAD lookup fault requires the POSIX descriptor backend\n");
@@ -1751,6 +1805,7 @@ void sr_savestate_user_write(const char *what) { (void)what; }
 #define DATA 0x08900000u
 #define IDLIST 0x08a00000u
 #define ENTRIES 0x08a01000u
+#define LIST_NAMES 0x08a20000u
 #define ARENA 0x0c000000u
 
 static int g_fail;
@@ -1783,6 +1838,22 @@ static uint32_t run_mode(uint32_t mode, const char *file, const char *data) {
         sr_w32(PARAM + SDP_dataSize, (uint32_t)strlen(data));
         for (size_t i = 0; i < strlen(data); i++) sr_w8(DATA + (uint32_t)i, (uint8_t)data[i]);
     }
+    return sr_savedata_execute(PARAM);
+}
+
+static uint32_t run_explicit_listload(const char *choice, int two_entries) {
+    memset(g_mem - 0x08000000u, 0, ARENA);
+    sr_w32(PARAM + SDP_mode, SD_LISTLOAD);
+    set_guest_string(PARAM + SDP_gameName, "ULUS99999");
+    set_guest_string(PARAM + SDP_saveName, choice);
+    set_guest_string(PARAM + SDP_fileName, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataBuf, DATA);
+    sr_w32(PARAM + SDP_dataBufSize, 64u);
+    sr_w32(PARAM + SDP_dataSize, 8u);
+    set_guest_string(DATA, "SENTINEL");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    if (two_entries) set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT01");
     return sr_savedata_execute(PARAM);
 }
 
@@ -1882,6 +1953,46 @@ static void check_load_lookup_windows(void) {
         CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
               "%s Windows recovered lookup keeps save bytes", names[i]);
     }
+
+    /* A second, healthy save proves an inaccessible explicit entry need not eclipse another
+     * row the game selected. */
+    memset(g_mem - 0x08000000u, 0, ARENA);
+    sr_w32(PARAM + SDP_mode, SD_SAVE);
+    set_guest_string(PARAM + SDP_gameName, "ULUS99999");
+    set_guest_string(PARAM + SDP_saveName, "SLOT01");
+    set_guest_string(PARAM + SDP_fileName, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataBuf, DATA);
+    sr_w32(PARAM + SDP_dataSize, 6u);
+    set_guest_string(DATA, "SECOND");
+    CHECK(sr_savedata_execute(PARAM) == 0, "Windows explicit LISTLOAD second save fixture");
+    CHECK(MoveFileW(slot, held), "Windows explicit LISTLOAD moves the first save aside");
+    _snwprintf(data, MAX_PATH, L"%ls\\DATA.BIN", held);
+    data[MAX_PATH - 1] = 0;
+    FILE *blocker = _wfopen(slot, L"wb");
+    CHECK(blocker != NULL, "Windows explicit LISTLOAD obstruction exists");
+    if (blocker) fclose(blocker);
+    uint32_t result = run_explicit_listload("SLOT00", 0);
+    CHECK(result == 0x80110305u,
+          "Windows LISTLOAD explicit inaccessible entry returns access error (0x%08x)", result);
+    CHECK(MEM_R32(PARAM + SDP_dataSize) == 8u && !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+          "Windows LISTLOAD explicit inaccessible entry leaves guest bytes unchanged");
+    CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+          "Windows LISTLOAD explicit inaccessible entry keeps save bytes");
+
+    result = run_explicit_listload("SLOT01", 1);
+    CHECK(result == 0 && MEM_R32(PARAM + SDP_dataSize) == 6u &&
+                  !memcmp(SR_HOST(DATA), "SECOND", 6u),
+          "Windows LISTLOAD explicit selection of another present entry loads it (0x%08x)", result);
+    CHECK(DeleteFileW(slot), "Windows explicit LISTLOAD obstruction is removed");
+    result = run_explicit_listload("SLOT00", 0);
+    CHECK(result == 0x80110307u && MEM_R32(PARAM + SDP_dataSize) == 8u &&
+                  !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+          "Windows LISTLOAD explicit absent entry returns no data unchanged (0x%08x)", result);
+    CHECK(MoveFileW(held, slot), "Windows explicit LISTLOAD restores the first save");
+    result = run_explicit_listload("SLOT00", 0);
+    CHECK(result == 0 && MEM_R32(PARAM + SDP_dataSize) == 8u &&
+                  !memcmp(SR_HOST(DATA), "ORIGINAL", 8u),
+          "Windows LISTLOAD explicit recovered entry loads original bytes (0x%08x)", result);
 }
 
 static void check_refused_deletions(void) {
@@ -2231,6 +2342,8 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             for mode in ("LOAD", "AUTOLOAD", "LISTLOAD", "READDATA"):
                 self.assertIn("savedata: LOAD " + mode + " PSP/SAVEDATA/ULUS99999SLOT00 "
                               "lookup failed", run.stderr)
+            self.assertGreaterEqual(run.stderr.count("savedata: LOAD LISTLOAD "
+                                                     "PSP/SAVEDATA/ULUS99999SLOT00 lookup failed"), 2)
 
     @unittest.skipIf(os.name == "nt", "the POSIX savedata bounds cases run in the WSL POSIX lane")
     def test_guest_bounds_name_sizes_list_links_and_large_sfo(self):
@@ -2302,6 +2415,8 @@ class TestSavedataSecurityProduction(unittest.TestCase):
         for mode in ("LOAD", "AUTOLOAD", "LISTLOAD", "READDATA"):
             self.assertIn("savedata: LOAD " + mode + " PSP/SAVEDATA/ULUS99999SLOT00 "
                           "lookup failed", run.stderr)
+        self.assertGreaterEqual(run.stderr.count("savedata: LOAD LISTLOAD "
+                                                "PSP/SAVEDATA/ULUS99999SLOT00 lookup failed"), 2)
 
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_refused_deletions_are_access_errors(self):

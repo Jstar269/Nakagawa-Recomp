@@ -3324,8 +3324,24 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
             }
             continue;
         }
-        save_list_add(&rows[count], game, ent);
-        if (rows[count].exists || mode == SD_LISTSAVE) count++;
+        if (mode == SD_LISTLOAD) {
+            /* An explicit name whose directory cannot be looked up is still a candidate.
+             * Keeping its row lets focus select another healthy save; if this row is chosen,
+             * do_load reports the access error instead of claiming there is no save. */
+            char dir[PATH_MAX];
+            const int state = save_dir(dir, sizeof(dir), game, ent) ? save_dir_state(dir) : 0;
+            snprintf(rows[count].name, sizeof(rows[count].name), "%s", ent);
+            rows[count].exists = state > 0;
+            rows[count].time = 0;
+            if (state > 0) {
+                (void)savedata_recover(dir);
+                rows[count].time = savedata_save_time(dir);
+            }
+            if (state != 0) count++;
+        } else {
+            save_list_add(&rows[count], game, ent);
+            if (rows[count].exists || mode == SD_LISTSAVE) count++;
+        }
     }
     free_names(names, name_count);
     *count_out = count;
