@@ -8948,7 +8948,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for field in ("Nakagawa Recomp v", "Problem: Game stopped early",
                       "Code: RUNTIME_SEMANTIC_BOUNDARY",
                       "Reason: Stopped at unsupported-import-scenetadhocinit",
-                      "tracked in issue 308", "Last boot events:",
+                      "tracked in issue 1139", "Last boot events:",
                       "BOOT_EVENT phase=stop reason=semantic-boundary"):
             self.assertIn(field, report.group(2))
         frames = copied["frames"]
@@ -8979,9 +8979,9 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         disc = frames[0]["selected_disc"]
         repo = "https://github.com/Jstar269/nakagawa-recomp"
-        # A known cause (an unsupported import, #308) leads with its issue.
+        # An unsupported ad hoc import leads with its issue, #1139.
         self.assertEqual(len(urls), 3, stdout)
-        self.assertEqual(urls[0], f"{repo}/issues/308")
+        self.assertEqual(urls[0], f"{repo}/issues/1139")
         report = urlsplit(urls[1])
         self.assertEqual(f"{report.scheme}://{report.netloc}{report.path}",
                          f"{repo}/discussions/new")
