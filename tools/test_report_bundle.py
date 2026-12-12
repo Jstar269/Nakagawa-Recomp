@@ -774,17 +774,24 @@ class InstalledCopyGapTests(unittest.TestCase):
         self.assertNotIn(private_path, doctor)
         self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
 
-    def test_doctor_launch_failure_does_not_export_exception(self) -> None:
+    def bundled_doctor_failure(self, error: Exception) -> str:
         (self.staged / "tools" / "nk_doctor.py").touch()
-        launch_error = OSError("synthetic doctor launch diagnostic")
-        with mock.patch.object(rb.subprocess, "run", side_effect=launch_error) as launch:
+        with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
             plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
                                  gpu=no_gpu, memory=lambda: None)
         launch.assert_called_once()
         written = rb.write_bundle(plan, self.base / "reports", now=NOW)
         with zipfile.ZipFile(written) as archive:
-            doctor = archive.read("nk_doctor.txt").decode("utf-8")
-        self.assertEqual(doctor, "nk_doctor could not run.\n")
+            return archive.read("nk_doctor.txt").decode("utf-8")
+
+    def test_doctor_launch_failure_does_not_export_exception(self) -> None:
+        error = OSError("synthetic doctor launch diagnostic")
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor could not run.\n")
+
+    def test_doctor_timeout_does_not_export_command(self) -> None:
+        command = [r"Q:\SyntheticInstall\python.exe", r"Q:\SyntheticInstall\tools\nk_doctor.py", "--json"]
+        error = subprocess.TimeoutExpired(command, timeout=90)
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor timed out.\n")
 
 
 class NoNetworkTests(unittest.TestCase):
