@@ -835,14 +835,22 @@ int sdl3vk_pause_input_selftest(void) {
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         return 0;
     }
-    /* Exercise the already-open controller case even when the host has no gamepad. */
-    if (!s_pad) s_pad = SDL_OpenGamepad(extra_id);
+    if (s_pad) {
+        const SDL_JoystickID previous_id = SDL_GetGamepadID(s_pad);
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+        PAUSE_CHECK(previous_id && SDL_GetGamepadFromID(previous_id) == NULL,
+                    "the pre-existing gamepad is still open");
+    }
+    /* Exercise the already-open stand-in even when a controller was open on entry. */
+    s_pad = SDL_OpenGamepad(extra_id);
     if (!s_pad) {
         fprintf(stderr, "pause_input_selftest: could not open the stand-in gamepad: %s\n", SDL_GetError());
         SDL_DetachVirtualJoystick(extra_id);
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         return 0;
     }
+    PAUSE_CHECK(SDL_GetGamepadID(s_pad) == extra_id, "opened the wrong stand-in gamepad");
     SDL_CloseGamepad(s_pad);
     s_pad = NULL;
     PAUSE_CHECK(SDL_GetGamepadFromID(extra_id) == NULL, "the stand-in gamepad is still open");
