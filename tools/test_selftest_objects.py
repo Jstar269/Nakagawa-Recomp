@@ -123,7 +123,7 @@ class SelftestObjectTests(unittest.TestCase):
     def links(calls: list[str]) -> list[str]:
         return [call for call in calls if call.startswith("link ") and call.split()[1].endswith("hle_thread_selftest.exe")]
 
-    def test_an_unchanged_second_build_compiles_nothing_and_links(self) -> None:
+    def test_an_unchanged_second_build_compiles_and_links_nothing(self) -> None:
         first = self.build("unchanged")
         self.assertEqual(len(self.compiles(first)), 88, "one compile per selftest source")
         self.assertEqual(len(set(self.compiles(first))), 88, "every source has its own object")
@@ -134,7 +134,7 @@ class SelftestObjectTests(unittest.TestCase):
                          "the link's response file names every compiled object, in compile order")
         second = self.build("unchanged")
         self.assertEqual(self.compiles(second), [], "nothing changed, so nothing compiles")
-        self.assertEqual(len(self.links(second)), 1, "the link runs on every build, as before")
+        self.assertEqual(self.links(second), [], "nothing changed, so nothing links")
 
     def test_a_newer_header_recompiles_the_object_that_read_it(self) -> None:
         self.build("header")
@@ -223,8 +223,9 @@ class SelftestObjectRulesReaderTests(unittest.TestCase):
             [("$(HLE_THREAD_SELFTEST_OBJ_DIR)", "HLE_THREAD_SELFTEST_CFLAGS", "$(HLE_THREAD_SELFTEST_INPUTS)"),
              ("$(HLE_TITLE_SELFTEST_OBJ_DIR)", "HLE_TITLE_SELFTEST_CFLAGS", "$(HLE_TITLE_SELFTEST_INPUTS)")],
         )
-        for rule, target in zip(rules, ("hle-thread-selftest-build:", "hle-title-selftest-one:"), strict=True):
-            link = makefile.split("\n" + target, 1)[1].split("\n\n", 1)[0]
+        for rule, prefix in zip(rules, ("HLE_THREAD_SELFTEST", "HLE_TITLE_SELFTEST"), strict=True):
+            target = f"{prefix}_LINK ="
+            link = makefile.split("\n" + target, 1)[1].split("\n", 1)[0]
             self.assertIn(rule.response_file, link, target)
             self.assertIn(f"$({rule.flags})", link, target)
             self.assertEqual(makefile_text.with_selftest_link_inputs(link, rules), f"{link} {rule.inputs}")
