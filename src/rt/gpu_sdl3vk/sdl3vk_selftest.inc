@@ -103,6 +103,128 @@ static int sdl3vk_window_mode_selftest(void) {
     return ok;
 }
 
+/* ---- the display cutout (#4038): the insets Android reports for the game window reach the
+ * window present's placement (sdl3vk_window_plan), with a stand-in for the Android reader. A
+ * 1920x1080 phone with an 80-pixel camera hole at one short edge: a picture that fills the width
+ * without it (Sharp, or a Fill picture) is fitted beside it instead; Integer's 1440x816 already
+ * clears it and stays centred; no cutout places the picture exactly as before. Each case reads
+ * the insets through the input poll, as the game does, and a window smaller than the image scales
+ * them up to the image's pixels, rounding up so the strip still covers the cutout. The offscreen
+ * video driver, so the cell needs no display. */
+static Sdl3VkInsets s_cutout_test_value;
+static Sdl3VkInsets cutout_test_read(void) { return s_cutout_test_value; }
+
+static int cutout_test_text_area(int image_w, int image_h, SDL_Rect want) {
+    const VkExtent2D saved_extent = s_swap_ext;
+    const int saved_y0 = s_text_area_y0, saved_y1 = s_text_area_y1;
+    s_swap_ext = (VkExtent2D){ (uint32_t)image_w, (uint32_t)image_h };
+    sdl3vk_set_text_area_rows(224, PSP_H);
+    set_text_input_area();
+    SDL_Rect area = { 0 };
+    const bool read = SDL_GetTextInputArea(s_win, &area, NULL);
+    sdl3vk_set_text_area_rows(saved_y0, saved_y1);
+    s_swap_ext = saved_extent;
+    if (!read) {
+        fprintf(stderr, "cutout_selftest: SDL_GetTextInputArea: %s\n", SDL_GetError());
+        return 0;
+    }
+    if (area.x != want.x || area.y != want.y || area.w != want.w || area.h != want.h) {
+        fprintf(stderr, "cutout_selftest: keyboard area for a %dx%d image: %d,%d %dx%d, "
+                        "want %d,%d %dx%d in window points\n",
+                image_w, image_h, area.x, area.y, area.w, area.h, want.x, want.y, want.w, want.h);
+        return 0;
+    }
+    return 1;
+}
+
+static int sdl3vk_cutout_selftest(void) {
+    static const struct {
+        Sdl3VkInsets cutout;
+        int mode, srcw, x, y, w, h;
+    } cases[] = {
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_SHARP, 480, 80, 19, 1840, 1042 },
+        { { 0, 0, 80, 0 }, SDL3VK_SCALING_SHARP, 480, 0, 19, 1840, 1042 },
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_BILINEAR, 632, 80, 144, 1840, 791 },
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_INTEGER, 480, 240, 132, 1440, 816 },
+        { { 0, 0, 0, 0 }, SDL3VK_SCALING_SHARP, 480, 7, 0, 1905, 1080 },
+        { { 0, 0, 0, 0 }, SDL3VK_SCALING_BILINEAR, 632, 0, 127, 1920, 826 },
+    };
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved_driver[64];
+    (void)snprintf(saved_driver, sizeof saved_driver, "%s", driver ? driver : "");
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    const bool started = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved_driver[0] ? saved_driver : NULL);
+    if (!started) {
+        fprintf(stderr, "cutout_selftest: SDL video unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_Window *const saved_win = s_win;
+    Sdl3VkInsets (*const saved_read)(void) = s_read_cutout;
+    const Sdl3VkInsets saved_cutout = s_cutout;
+    const int saved_scaling = s_scaling;
+    int ok = 1, quit = 0;
+    s_win = NULL;   /* no window: the insets are already in the image's pixels */
+    s_read_cutout = cutout_test_read;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        s_cutout_test_value = cases[i].cutout;
+        poll_input(&quit);
+        s_scaling = cases[i].mode;
+        const Sdl3VkPresentPlan p = sdl3vk_window_plan(cases[i].srcw, 272, 1920, 1080);
+        const Sdl3VkInsets c = cases[i].cutout;
+        if (p.x != cases[i].x || p.y != cases[i].y || p.w != cases[i].w || p.h != cases[i].h ||
+            p.x < c.left || p.x + p.w > 1920 - c.right) {
+            fprintf(stderr, "cutout_selftest: %dx272 mode %d in 1920x1080 with cutout L%d R%d: "
+                            "picture at %d,%d %dx%d, want %d,%d %dx%d\n",
+                    cases[i].srcw, cases[i].mode, c.left, c.right, p.x, p.y, p.w, p.h,
+                    cases[i].x, cases[i].y, cases[i].w, cases[i].h);
+            ok = 0;
+        }
+    }
+    /* A 1280x720 window whose image is 1920x1080: a 41-pixel strip is 61.5 of the image's
+     * pixels, so 62; the other edges stay 0. */
+    s_cutout_test_value = (Sdl3VkInsets){ 41, 0, 0, 0 };
+    poll_input(&quit);
+    SDL_Window *const win = SDL_CreateWindow("cutout_selftest", 1280, 720, 0);
+    int ww = 0, wh = 0;
+    if (!win || !SDL_GetWindowSizeInPixels(win, &ww, &wh) || ww != 1280 || wh != 720) {
+        fprintf(stderr, "cutout_selftest: no 1280x720 offscreen window (%dx%d): %s\n", ww, wh,
+                SDL_GetError());
+        ok = 0;
+    } else {
+        s_win = win;
+        const Sdl3VkInsets in = sdl3vk_present_inset(1920, 1080);
+        const Sdl3VkInsets same = sdl3vk_present_inset(1280, 720);
+        if (in.left != 62 || in.top != 0 || in.right != 0 || in.bottom != 0 || same.left != 41) {
+            fprintf(stderr, "cutout_selftest: a 41-pixel strip of a 1280x720 window is %d,%d,%d,%d "
+                            "in a 1920x1080 image (want 62,0,0,0) and %d in a 1280x720 one (want "
+                            "41)\n", in.left, in.top, in.right, in.bottom, same.left);
+            ok = 0;
+        }
+        s_scaling = SDL3VK_SCALING_SHARP;
+        if (!cutout_test_text_area(1280, 720, (SDL_Rect){ 41, 587, 1239, 124 })) ok = 0;
+        if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 41, 586, 1239, 125 })) ok = 0;
+        /* Only the horizontal extent changes here. */
+        if (!cutout_test_text_area(1920, 720, (SDL_Rect){ 216, 592, 848, 128 })) ok = 0;
+#ifdef SR_VIDEOREC_SELFTEST
+        /* Keep the 1280x720 drawable and report a 640x360 window to the text area setter.
+         * The left edge at 62 image pixels maps to 20.66 points, rounded down to 20. */
+        s_selftest_text_area_window_size = (SDL_Point){ 640, 360 };
+        if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 20, 293, 620, 63 })) ok = 0;
+        s_selftest_text_area_window_size = (SDL_Point){ 0, 0 };
+#endif
+    }
+    if (win) SDL_DestroyWindow(win);
+    s_scaling = saved_scaling;
+    s_read_cutout = saved_read;
+    s_cutout = saved_cutout;
+    s_win = saved_win;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("cutout_selftest: OK\n");
+    return ok;
+}
+
 static void profile_test_setenv(const char *name, const char *value) {
 #ifdef _WIN32
     if (value && value[0]) {
@@ -3603,6 +3725,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- the display cutout (#4038); no Vulkan needed ------------------------------- */
+    if (!sdl3vk_cutout_selftest()) {
+        fprintf(stderr, "gpu capture selftest: cutout selftest failed\n");
+        return 1;
+    }
+
     /* ---- input profile mapping selftest (#357); no Vulkan needed ------------------- */
     if (!sdl3vk_input_profile_selftest()) {
         fprintf(stderr, "gpu capture selftest: input profile selftest failed\n");
@@ -4085,6 +4213,49 @@ static int sdl3vk_capture_selftest_body(void) {
                             "frame blits read %d, %d, then %d wide after a new swapchain (want "
                             "%d, %d, %d)\n", plan.prescale, shown, reached, sw[0], sw[1], sw[2],
                     PSP_W, PSP_W, plan.prescale * PSP_W);
+            ok = 0;
+        }
+    }
+
+    /* ---- a display cutout keeps the window's picture clear of it (#4038) ---------------
+     * The production present: the stand-in reader's 60-pixel strip at the left reaches the
+     * window through the input poll (sdl3vk_refresh_cutout) and the present's own plan
+     * (sdl3vk_window_plan), so the bilinear 480x272 frame in a 900x500 place is blitted beside
+     * the strip rather than at the plain plan's x. The extent stands in for the one
+     * create_swapchain stored; the strip is scaled from the window's pixels to it. */
+    {
+        const int saved_scaling = s_scaling;
+        const VkExtent2D saved_ext = s_swap_ext;
+        Sdl3VkInsets (*const saved_read)(void) = s_read_cutout;
+        const Sdl3VkInsets saved_cutout = s_cutout;
+        int quit = 0;
+        s_scaling = SDL3VK_SCALING_BILINEAR;
+        s_read_cutout = cutout_test_read;
+        s_cutout_test_value = (Sdl3VkInsets){ 60, 0, 0, 0 };
+        poll_input(&quit);
+        s_swap_ext.width = 900u;
+        s_swap_ext.height = 500u;
+        const Sdl3VkInsets strip = sdl3vk_present_inset(900, 500);
+        const Sdl3VkPresentPlan plain = sdl3vk_present_plan(s_scaling, PSP_W, PSP_H, 900, 500,
+                                                            (int)s_max_image_dim);
+        const Sdl3VkPresentPlan want = sdl3vk_present_plan_inset(s_scaling, PSP_W, PSP_H, 900, 500,
+                                                                 strip, (int)s_max_image_dim);
+        memset(&s_last_blit, 0, sizeof(s_last_blit));
+        const int shown = sdl3vk_present_rgba(px) == 1;
+        s_cutout_test_value = (Sdl3VkInsets){ 0, 0, 0, 0 };
+        poll_input(&quit);
+        s_read_cutout = saved_read;
+        s_cutout = saved_cutout;
+        s_swap_ext = saved_ext;
+        s_scaling = saved_scaling;
+        if (!shown || strip.left <= 0 || plain.x >= strip.left || s_last_blit.dx != want.x ||
+            s_last_blit.dy != want.y || s_last_blit.dw != want.w || s_last_blit.dh != want.h ||
+            s_last_blit.dx < strip.left) {
+            fprintf(stderr, "cutout present: shown %d; a %d-pixel strip in a 900x500 place: the "
+                            "frame was blitted at %d,%d %dx%d, want %d,%d %dx%d (without the "
+                            "strip %d,%d %dx%d)\n", shown, strip.left, s_last_blit.dx,
+                    s_last_blit.dy, s_last_blit.dw, s_last_blit.dh, want.x, want.y, want.w, want.h,
+                    plain.x, plain.y, plain.w, plain.h);
             ok = 0;
         }
     }

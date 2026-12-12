@@ -24,10 +24,15 @@ This page covers building and running the Android app from source. The plan it b
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
   bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
-  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that whole
+  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that
   window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
   Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
-  slightly narrower than 16:9, and Integer draws 1440x816. The
+  slightly narrower than 16:9, and Integer draws 1440x816. A cutout's strip stays clear of it
+  (#4038): `NakagawaHost.Surface` keeps the cutout's safe insets, and the presenter fits the
+  picture to the area beside them and centres it on the screen, moved only as far as it must be,
+  so an 80-pixel cutout at the left of that screen gives Sharp 1840x1042 at x = 80. A display
+  with no cutout draws as before; the gesture areas, which stay set while the bars are hidden,
+  are not counted. The
   launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
