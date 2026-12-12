@@ -7967,7 +7967,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             for frame in failed_frames), run["stdout"])
         self.assertTrue(all(frame["next_package"] == self.NEXT_PACKAGE_CHECK_FAILED
                             for frame in failed_frames), run["stdout"])
-        self.assertTrue(any(frame["next_primary_label"] == "RETRY_PACKAGE_CHECK"
+        self.assertTrue(any(frame["next_primary_label"] == "RETRY_BUILD_CHECK"
                             for frame in failed_frames), run["stdout"])
         self.assertTrue(all(frame["titles_failed"] == "1" and
                             frame["titles_pending"] == "0" and
@@ -8028,7 +8028,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(failed_frames, run["stdout"])
         self.assertTrue(all(frame["next_package"] == self.NEXT_PACKAGE_CHECK_FAILED
                             for frame in failed_frames), run["stdout"])
-        self.assertTrue(any(frame["next_primary_label"] == "RETRY_PACKAGE_CHECK"
+        self.assertTrue(any(frame["next_primary_label"] == "RETRY_BUILD_CHECK"
                             for frame in failed_frames), run["stdout"])
         self.assertTrue(any(frame["package_status_thread_attempts"] == "2"
                             and frame["view"] == "library"
@@ -8105,7 +8105,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] invalidate_package_cache", run["stdout"])
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertTrue(any(frame["next_primary_label"] == "RETRY_PACKAGE_CHECK"
+        self.assertTrue(any(frame["next_primary_label"] == "RETRY_BUILD_CHECK"
                             for frame in frames), run["stdout"])
         self.assertGreaterEqual(
             int(frames[-1]["package_status_thread_attempts"]), 3,
