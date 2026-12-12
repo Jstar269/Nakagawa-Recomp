@@ -125,7 +125,16 @@ def makefile_link_recipes(makefile, source):
     variables = {name: " ".join(parts) for name, parts in values.items()}
     recipes = []
     for number, line in lines:
-        if not line.startswith("\t") or not _MAKE_OUTPUT.search(line):
+        if not line.startswith("\t"):
+            continue
+        # File-target links can call a named command so the executable stamp and
+        # the recipe use exactly the same command. Resolve those response links.
+        command_ref = _MAKE_REF.fullmatch(line.strip())
+        if command_ref:
+            command_text = variables.get(command_ref.group(1), "")
+            if any(rule.response_file in command_text.split() for rule in selftest_rules):
+                line = command_text
+        if not _MAKE_OUTPUT.search(line):
             continue
         sources = set(_C_SOURCE.findall(_expand_make(with_selftest_link_inputs(line, selftest_rules),
                                                      variables)))
