@@ -2821,9 +2821,9 @@ static void test_report_this_game(void) {
                         "loading " RP_HOME RP_SEP "Games" RP_SEP "disc.iso for Synthetic Example\n"
                         "BOOT_EVENT phase=window_ready backend=vulkan\n"
                         "BOOT_EVENT phase=stop reason=semantic-boundary "
-                        "boundary=unsupported-import-scenetadhocinit issue=308\n");
+                        "boundary=unsupported-import-scenetadhocinit issue=1139\n");
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY",
-                                       "unsupported-import-scenetadhocinit", 308u, 9, 9000u,
+                                       "unsupported-import-scenetadhocinit", 1139u, 9, 9000u,
                                        "TEST00042", run_log);
         snprintf(app->last_error.details, sizeof(app->last_error.details),
                  "Seen in " RP_HOME RP_SEP "AppData by Synthetic Example");
@@ -2887,17 +2887,17 @@ static void test_report_this_game(void) {
             assert(report_utf8_valid(value));
         }
 
-        /* The known cause: the card links issue 308; the copied details name
-           the boundary, the renderer and the known issue. Paths show as "~",
+        /* The known cause: the card links the ad hoc issue 1139 (#4317); the copied
+           details name the boundary, the renderer and the known issue. Paths show as "~",
            and the user name appears nowhere, in a path or out of it. */
-        assert(player_error_known_issue(&app->last_error) == 308u);
+        assert(player_error_known_issue(&app->last_error) == 1139u);
         static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
         assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
                                                   RP_HOME, user, report, sizeof(report)) > 0);
         assert(strstr(report, "Nakagawa Recomp v0.0.2-dev (commit 3efc890)\n") != NULL);
         assert(strstr(report, "Disc version: 1.00\n") != NULL);
         assert(strstr(report, "Boundary: unsupported-import-scenetadhocinit\n") != NULL);
-        assert(strstr(report, "Known issue: #308\n") != NULL);
+        assert(strstr(report, "Known issue: #1139\n") != NULL);
         assert(strstr(report, "Renderer: vulkan\n") != NULL);
         assert(strstr(report, "System: ") != NULL);
         assert(strstr(report, "Details: Seen in ~" RP_SEP "AppData by <user>\n") != NULL);
@@ -2996,9 +2996,15 @@ static void test_report_this_game(void) {
         free(app);
     }
 
-    /* The known causes: imports and interpreter boundaries are tracked by
+    /* The known causes: network imports are tracked by the ad hoc design (#1139) and the
+       offline infrastructure calls (#4323), other imports and interpreter boundaries by
        #308; boundaries whose issues are closed, and unknown names, are not. */
-    assert(player_known_issue_for_boundary("unsupported-import-scenetadhocinit") == 308u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetadhocinit") == 1139u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetinetinit") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetapctlgetinfo") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-scehttpinit") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-scesslinit") == 4323u);
+    assert(player_known_issue_for_boundary("unsupported-import-sceutilitynetconfinitstart") == 308u);
     assert(player_known_issue_for_boundary("unsupported-import-0x12345678") == 308u);
     assert(player_known_issue_for_boundary("unsupported-interpreter-form") == 308u);
     assert(player_known_issue_for_boundary("interpreter-rejection") == 308u);
