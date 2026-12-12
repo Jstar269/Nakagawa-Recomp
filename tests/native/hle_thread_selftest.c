@@ -10174,8 +10174,6 @@ static void test_named_refusals(void) {
            "sceRtcGetAccumulativeTime is a named refusal (0x80020002): not in the PSPSDK RTC header");
     expect(refuse_call(0x191cdeffu) == REFUSE_NET_CODE,
            "sceSslEnd refuses with the offline network code 0x80010086 (no SSL or network stack)");
-    expect(refuse_call(0x5963991bu) == REFUSE_NET_CODE,
-           "sceNetApctlDelHandler refuses with the offline network code 0x80010086");
     /* Ad hoc discovery has no peers to find offline: all six calls refuse with the code Stop
      * already used, instead of stopping the run at an unknown NID (#3402). */
     expect(refuse_call(0x941b3877u) == REFUSE_NET_CODE &&
@@ -10953,6 +10951,201 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
     expect(resolver_test_start_inet_stack() &&
                net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u,
            "Resolver lifecycle: the new program can Init after an active predecessor");
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* #4317: the access-point control library with no access point, in an Infrastructure start a game
+ * may use (core Net, Inet and the resolver, then Apctl Init with arguments other than the recorded
+ * pair and one handler; teardown deletes the handlers and terms Apctl, the resolver, Inet and core
+ * Net), with the cells PSPAutotests e37443a6 records (net/adhoc/apctlinit, net/inet/offline).
+ * Before this, sceNetApctlInit had no handler and the run stopped there. */
+static int apctl_capture_contains(const char *log, const char *line) {
+    return log && strstr(log, line) != NULL;
+}
+
+static void test_net_apctl_lifecycle_without_network(void) {
+    enum {
+        NID_NET_TERM = 0x281928a9u, NID_INET_TERM = 0xa9ed66b9u,
+        NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
+        NID_APCTL_INIT = 0xe2f91f9bu, NID_APCTL_TERM = 0xb3edd0ecu,
+        NID_APCTL_ADD = 0x8abadd51u, NID_APCTL_DEL = 0x5963991bu,
+        NID_APCTL_GET_STATE = 0x5deac81bu, NID_APCTL_GET_INFO = 0x2befdf23u,
+        NID_UNLOAD_NET = 0x64d50c56u,
+        NET_COMMON = 1u, NET_INET = 3u,
+        HANDLER_A = 0x08942000u, HANDLER_B = 0x08942040u, HANDLER_C = 0x08942080u,
+        UNMAPPED_HANDLER = 0x0000fffcu, STATE = 0x08942100u,
+    };
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_net_pool_uid(void);
+    extern void sr_hle_test_net_apctl_note_reset(void);
+    extern unsigned hle_import_stop_issue(const char *import_name);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    sr_hle_init();
+    const int registered = sr_hle_test_is_registered(NID_APCTL_INIT) &&
+                           sr_hle_test_is_registered(NID_APCTL_TERM) &&
+                           sr_hle_test_is_registered(NID_APCTL_ADD) &&
+                           sr_hle_test_is_registered(NID_APCTL_DEL);
+    expect(registered, "Apctl: Init, Term, AddHandler and DelHandler have production registrations");
+    expect(!sr_hle_test_is_registered(NID_APCTL_GET_INFO), "Apctl: GetInfo stays unregistered (#4323)");
+    if (!registered) return;
+
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_loadexec_reset_guest_state();
+    sysreg_scratch_clean();
+    sysreg_restart();
+    sr_hle_test_net_apctl_note_reset();
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    FILE *capture;
+    int saved_fd;
+    char log[4096] = {0};
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t early_init = net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(early_init == SCE_KERNEL_ERROR_NOT_IMPLEMENTED && sr_hle_test_unmodelled_stops() == stops + 1u,
+           "Apctl: Init before Inet stops by name");
+    expect(capturing && apctl_capture_contains(log, "UNSUPPORTED_IMPORT: sceNetApctlInit outside the "
+                                                    "disconnected Inet stack with WLAN on (UNMEASURED); "
+                                                    "the run stops here (#4323)"),
+           "Apctl: a network import's named stop cites the offline infrastructure issue, not #308");
+    expect(hle_import_stop_issue("sceNetAdhocInit") == 1139u && hle_import_stop_issue("sceNetInetSocket") == 4323u &&
+               hle_import_stop_issue("sceHttpInit") == 4323u && hle_import_stop_issue("sceSslInit") == 4323u &&
+               hle_import_stop_issue("sceUtilityNetconfInitStart") == 308u &&
+               hle_import_stop_issue("sceKernelAllocMemoryBlock") == 308u && hle_import_stop_issue(NULL) == 308u,
+           "Apctl: import stops cite ad hoc #1139, other network #4323 and everything else #308");
+
+    expect(resolver_test_start_inet_stack(), "Apctl: the offline utility, Net and Inet startup");
+    const uint32_t pool = sr_hle_test_net_pool_uid();
+    expect(net_call(NID_APCTL_ADD, HANDLER_A, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 3u,
+           "Apctl: AddHandler and DelHandler before Init stop by name");
+    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u, "Apctl: the resolver starts first");
+
+    /* PSP evidence #4323, case 205 (PSP-3000, 6.61, WLAN on, disconnected, Resolver first):
+     * initial Term, GetState, handler ids including a duplicate, and the Init pairs below. */
+    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u, "Apctl: Term before first Init returns 0");
+    const int get_state = sr_hle_test_is_registered(NID_APCTL_GET_STATE);
+    sr_w32(STATE, 0x11223344u);
+    expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_r32(STATE) == 0x11223344u, "Apctl: GetState before Init stops without writing");
+    const uint32_t before_init = sr_hle_test_unmodelled_stops();
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t init = net_call(NID_APCTL_INIT, 0x1600u, 0x30u, 0, 0, 0);
+    const uint32_t init_again = net_call(NID_APCTL_INIT, 0x1600u, 0x30u, 0, 0, 0);
+    const uint32_t add_a = net_call(NID_APCTL_ADD, HANDLER_A, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(init == 0u && init_again == 0x80410a01u && add_a == 0u &&
+               sr_hle_test_unmodelled_stops() == before_init && sr_hle_test_net_pool_uid() == pool,
+           "Apctl: measured Init 0, again 0x80410a01, and the first handler id 0");
+    expect(capturing && apctl_capture_contains(log, "duplicate Init returns 0x80410a01") &&
+               !apctl_capture_contains(log, "PPSSPP-derived"),
+           "Apctl: measured Resolver-first Init and handler id do not log as derived");
+    sr_w32(STATE + 4u, 0x55667788u);
+    expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == 0u &&
+               sr_r32(STATE) == 0u && sr_r32(STATE + 4u) == 0x55667788u,
+           "Apctl: GetState returns 0 and writes disconnected state 0");
+    expect(get_state && net_call(NID_APCTL_GET_STATE, 0x13ffeu, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "Apctl: GetState stops for an output crossing the scratchpad end");
+    const uint32_t active_stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == active_stops + 1u,
+           "Apctl: Inet cannot tear down while Apctl is initialized");
+
+    expect(net_call(NID_APCTL_ADD, HANDLER_A, 0, 0, 0, 0) == 1u &&
+               net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0u,
+           "Apctl: a repeated callback gets its own removable id 1");
+    const uint32_t after_repeat = sr_hle_test_unmodelled_stops();
+    expect(net_call(NID_APCTL_ADD, HANDLER_B, 7u, 0, 0, 0) == 1u &&
+               net_call(NID_APCTL_ADD, HANDLER_B, 8u, 0, 0, 0) == 0x80410a0fu &&
+               net_call(NID_APCTL_ADD, 0, 0, 0, 0, 0) == 0x80410a0fu &&
+               net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 0x80410a0fu &&
+               sr_hle_test_unmodelled_stops() == after_repeat,
+           "Apctl: a second handler is added; with two in, the same function again (as recorded), "
+           "NULL and a third function return 0x80410a0f");
+    expect(net_call(NID_APCTL_ADD, UNMAPPED_HANDLER, 0, 0, 0, 0) == 0x80410a0fu &&
+               net_call(NID_APCTL_ADD, 0x0c000000u, 0, 0, 0, 0) == 0x80410a0fu &&
+               sr_hle_test_unmodelled_stops() == after_repeat,
+           "Apctl: a full table takes precedence over an unmapped handler");
+    expect(net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0x80410a09u &&
+               net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 0u,
+           "Apctl: Del 0, Del of the freed id 0x80410a09, and the freed id is given again");
+    expect(net_call(NID_APCTL_DEL, 100u, 0, 0, 0, 0) == 0x80410a82u &&
+               net_call(NID_APCTL_DEL, 0xffffffffu, 0, 0, 0, 0) == 0x80410a82u &&
+               net_call(NID_APCTL_DEL, 99u, 0, 0, 0, 0) == 0x80410a82u &&
+               net_call(NID_APCTL_DEL, 2u, 0, 0, 0, 0) == 0x80410a82u,
+           "Apctl: ids 100, -1, 99 and 2 return 0x80410a82");
+    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == after_repeat + 1u,
+           "Apctl: Term with handlers still added stops by name");
+    expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_ADD, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == after_repeat + 2u && net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: a NULL handler with a free id stops by name");
+
+    /* net/adhoc/apctlinit: Term, Term again, Init after Term, then the game's teardown. */
+    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_INIT, 0x1600u, 0x30u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: Term 0, Term again 0, Init after Term 0");
+    expect(net_call(NID_APCTL_INIT, 0x1600u, 0x07u, 0, 0, 0) == 0x80020193u,
+           "Apctl: priority 0x07 returns 0x80020193");
+    expect(net_call(NID_APCTL_INIT, 0x1600u, 0x08u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_INIT, 0x1600u, 0x77u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: priorities 0x08 and 0x77 can initialize and terminate");
+    expect(net_call(NID_APCTL_INIT, 0x1600u, 0x78u, 0, 0, 0) == 0x80020193u,
+           "Apctl: priority 0x78 returns 0x80020193");
+    expect(net_call(NID_APCTL_INIT, 0x1ffu, 0x30u, 0, 0, 0) == 0x80410a0eu,
+           "Apctl: stack 0x1ff returns 0x80410a0e");
+    expect(net_call(NID_APCTL_INIT, 0x200u, 0x30u, 0, 0, 0) == 0x80410a0eu,
+           "Apctl: stack 0x200 returns 0x80410a0e");
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t derived = net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(derived == 0u && capturing &&
+               apctl_capture_contains(log, "PPSSPP-derived, not PSP-measured: sceNetApctlInit") &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: unmeasured Init arguments still report their emulator origin");
+    expect(net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_UNLOAD_NET, NET_INET, 0, 0, 0, 0) == 0u &&
+               net_call(NID_UNLOAD_NET, NET_COMMON, 0, 0, 0, 0) == 0u,
+           "Apctl: the resolver, Inet and core Net tear down after Apctl Term");
+    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == after_repeat + 3u,
+           "Apctl: Term after Inet is gone stops by name");
+    expect(resolver_test_start_inet_stack() &&
+               net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == after_repeat + 4u,
+           "Apctl: Init in a later Inet lifetime stops by name (#4323)");
+    sr_hle_loadexec_reset_guest_state();
+    expect(resolver_test_start_inet_stack() && net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_ADD, HANDLER_B, 0, 0, 0, 0) == 0u,
+           "Apctl: a new program starts with Apctl and its handlers cleared");
+    expect(net_call(NID_APCTL_ADD, 0x0c000000u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "Apctl: a handler at the arena end stops");
+    const uint32_t stops_before_unmapped = sr_hle_test_unmodelled_stops();
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t add_unmapped = net_call(NID_APCTL_ADD, UNMAPPED_HANDLER, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(add_unmapped == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops_before_unmapped + 1u && capturing &&
+               apctl_capture_contains(log, "UNSUPPORTED_IMPORT: sceNetApctlAddHandler with unmapped handler"),
+           "Apctl: an unmapped handler with a free id stops by name");
+    expect(net_call(NID_APCTL_ADD, 0x00014000u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(NID_APCTL_ADD, SR_VRAM_CPU_END, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "Apctl: handlers in gaps after scratchpad and VRAM stop");
+    expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0x80410a09u &&
+               net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 1u,
+           "Apctl: rejecting an unmapped handler leaves id 1 available");
     sr_hle_loadexec_reset_guest_state();
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
@@ -80467,6 +80660,12 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--apctl-offline") == 0) {
+        test_net_apctl_lifecycle_without_network();
+        fprintf(stderr, "apctl-offline: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--inet-offline") == 0) {
         test_net_inet_lifecycle_without_network(0);
         fprintf(stderr, "inet-offline: %d checks, %d failures\n", s_checks, s_failures);
@@ -80693,6 +80892,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_net_core_without_network();
     test_net_inet_lifecycle_without_network(0);
     test_net_resolver_lifecycle_without_network(0);
+    test_net_apctl_lifecycle_without_network();
     test_refer_system_status();
     test_ctrl_read_latch();
     test_ctrl_peek_latch_keeps_the_latch();

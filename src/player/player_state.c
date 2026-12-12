@@ -6540,7 +6540,13 @@ static const struct {
     bool prefix;            /* every boundary that starts with it */
     unsigned int issue;
 } k_known_causes[] = {
-    /* An import with no handler (hle_record_unsupported_import_stop, src/rt/hle.c). */
+    /* An import with no handler (hle_record_unsupported_import_stop, src/rt/hle.c), by the
+       issue hle_import_stop_issue there gives it: ad hoc play, then the other network
+       imports (#4317), before the catch-all. */
+    {"unsupported-import-scenetadhoc", true, 1139u},
+    {"unsupported-import-scenet", true, 4323u},
+    {"unsupported-import-scehttp", true, 4323u},
+    {"unsupported-import-scessl", true, 4323u},
     {"unsupported-import-", true, 308u},
     /* The dispatcher's and interpreter's boundaries (dispatch_semantic_boundary_name,
        src/rt/recomp.c), which the runtime files under #308. */
