@@ -1462,6 +1462,141 @@ static void check_load_lookup_cases(const char *base) {
 #endif
 }
 
+/* #4164, the other modes: under the same descriptor fault on SLOT00, a "<>" LISTLOAD, LIST,
+ * SIZES and GETSIZE answer with their access error and leave the game's blocks as they were; a
+ * list row that cannot be looked up is never an empty row, for the in-window list's label or
+ * for a LISTSAVE focus. SLOT01 stays healthy throughout. */
+#define LOOKUP_IDLIST 0x08a30000u
+#define LOOKUP_ENTRIES 0x08a31000u
+#define LOOKUP_MSDATA 0x08a32000u
+static void check_listing_lookup_cases(const char *base) {
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+    char root[512], data[700], empty_row[700], content[64];
+    snprintf(root, sizeof(root), "%s/listing-lookup", base);
+    snprintf(data, sizeof(data), "%s/PSP/SAVEDATA/ULUS99999SLOT00/DATA.BIN", root);
+    snprintf(empty_row, sizeof(empty_row), "%s/PSP/SAVEDATA/ULUS99999SLOT02/DATA.BIN", root);
+    CHECK(run_save(root, "DATA.BIN", "ORIGINAL") == 0, "listing lookup fixture saves SLOT00");
+    set_save_request(root, SD_SAVE, "DATA.BIN");
+    set_guest_string(PARAM + SDP_saveName, "SLOT01");
+    sr_w32(PARAM + SDP_dataSize, 6u);
+    set_guest_string(DATA, "SECOND");
+    CHECK(sr_savedata_execute(PARAM) == 0, "listing lookup fixture saves SLOT01");
+
+    /* LISTLOAD "<>" stands for the game's first save in sorted order, SLOT00. */
+    set_save_request(root, SD_LISTLOAD, "DATA.BIN");
+    set_guest_string(PARAM + SDP_saveName, "");
+    sr_w32(PARAM + SDP_dataBufSize, 64u);
+    sr_w32(PARAM + SDP_dataSize, 8u);
+    set_guest_string(DATA, "SENTINEL");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "<>");
+    g_load_lookup_fault = 1;
+    uint32_t result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0x80110305u, "LISTLOAD \"<>\" inaccessible entry returns access error (0x%08x)",
+          result);
+    CHECK(MEM_R32(PARAM + SDP_dataSize) == 8u && !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+          "LISTLOAD \"<>\" inaccessible entry leaves guest bytes unchanged");
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && !memcmp(SR_HOST(DATA), "ORIGINAL", 8u),
+          "LISTLOAD \"<>\" recovered entry loads the original bytes (0x%08x)", result);
+
+    /* The in-window list's rows: a row that cannot be looked up is not an empty one. */
+    set_save_request(root, SD_LISTLOAD, "DATA.BIN");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT01");
+    SaveListEntry rows[4];
+    uint32_t list_mode = 0;
+    int focus = -1;
+    g_load_lookup_fault = 1;
+    int count = sr_savedata_list_rows(PARAM, 0x600u, &list_mode, rows, 4, &focus);
+    g_load_lookup_fault = 0;
+    CHECK(count == 2 && !strcmp(rows[0].name, "SLOT00") && rows[0].exists &&
+              !strcmp(rows[0].when, "Unavailable") && rows[1].exists,
+          "in-window LISTLOAD row that cannot be looked up is shown as unavailable, not empty "
+          "(%d rows, exists %d, when '%s')", count, count > 0 ? rows[0].exists : -1,
+          count > 0 ? rows[0].when : "");
+
+    /* LIST: an access error, not a list without SLOT00. */
+    set_save_request(root, SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, LOOKUP_IDLIST);
+    sr_w32(LOOKUP_IDLIST + 0u, 8u);
+    sr_w32(LOOKUP_IDLIST + 4u, 0xa5a5a5a5u);
+    sr_w32(LOOKUP_IDLIST + 8u, LOOKUP_ENTRIES);
+    g_load_lookup_fault = 1;
+    result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0x80110305u && MEM_R32(LOOKUP_IDLIST + 4u) == 0xa5a5a5a5u &&
+              MEM_R8(LOOKUP_ENTRIES + 52u) == 0,
+          "LIST with an inaccessible save returns access error, idList unchanged (0x%08x, %u rows)",
+          result, (unsigned)MEM_R32(LOOKUP_IDLIST + 4u));
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(LOOKUP_IDLIST + 4u) == 2u,
+          "LIST recovered lookup lists both saves (0x%08x, %u rows)", result,
+          (unsigned)MEM_R32(LOOKUP_IDLIST + 4u));
+
+    /* SIZES: SIZES_ACCESS_ERROR, never SIZES_NO_DATA ("a brand-new save"). */
+    set_save_request(root, SD_SIZES, "DATA.BIN");
+    sr_w32(PARAM + SDP_msData, LOOKUP_MSDATA);
+    set_guest_string(LOOKUP_MSDATA, "ULUS99999");
+    set_guest_string(LOOKUP_MSDATA + 16u, "SLOT00");
+    sr_w32(LOOKUP_MSDATA + 36u, 0xa5a5a5a5u);
+    g_load_lookup_fault = 1;
+    result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0x801103c5u && MEM_R32(LOOKUP_MSDATA + 36u) == 0xa5a5a5a5u,
+          "SIZES of an inaccessible save returns access error, msData unchanged (0x%08x)", result);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(LOOKUP_MSDATA + 36u) != 0xa5a5a5a5u &&
+              MEM_R32(LOOKUP_MSDATA + 36u) != 0,
+          "SIZES recovered lookup reports the save's size (0x%08x)", result);
+
+    /* GETSIZE: the family's access error, never RW_NO_DATA ("no save yet"). */
+    set_save_request(root, SD_GETSIZE, "DATA.BIN");
+    sr_w32(PARAM + SDP_sizeInfo, SIZE_INFO);
+    sr_w32(SIZE_INFO + 16u, 0xa5a5a5a5u);
+    g_load_lookup_fault = 1;
+    result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0x80110321u && MEM_R32(SIZE_INFO + 16u) == 0xa5a5a5a5u,
+          "GETSIZE of an inaccessible save returns access error, sizeInfo unchanged (0x%08x)",
+          result);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(SIZE_INFO + 16u) != 0xa5a5a5a5u,
+          "GETSIZE recovered lookup reports the save (0x%08x)", result);
+
+    /* LISTSAVE: the first-empty focus passes over the row that cannot be looked up. */
+    set_save_request(root, SD_LISTSAVE, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataSize, 7u);
+    set_guest_string(DATA, "NEWDATA");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT02");
+    sr_w32(PARAM + SDP_focus, FOCUS_FIRSTEMPTY);
+    g_load_lookup_fault = 1;
+    result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(result == 0 && read_file(empty_row, content, sizeof(content)) &&
+              !strcmp(content, "NEWDATA"),
+          "LISTSAVE first-empty focus saves to the empty row, not the inaccessible one (0x%08x)",
+          result);
+    CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+          "LISTSAVE first-empty focus keeps the inaccessible save's bytes");
+
+    /* A LISTSAVE that lands on that row keeps the version it would replace (stderr). */
+    sr_w32(PARAM + SDP_focus, FOCUS_NAME);
+    g_load_lookup_fault = 1;
+    result = sr_savedata_execute(PARAM);
+    g_load_lookup_fault = 0;
+    CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+          "LISTSAVE onto the inaccessible row keeps its bytes (0x%08x)", result);
+#else
+    (void)base;
+    printf("SKIP: listing lookup fault requires the POSIX descriptor backend\n");
+#endif
+}
+
 /* Guest-controlled bounds (audit 2026-11-17): a fileName that fills its 13-byte field, SIZES
  * sizes near 4 GiB, a LIST entry that is a link out of the Memory Stick, and a PARAM.SFO larger
  * than 4 GiB. */
@@ -1739,6 +1874,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "inject") && argc == 3) check_inject_cases(argv[2]);
     else if (!strcmp(argv[1], "edges") && argc == 3) check_edge_cases(argv[2]);
     else if (!strcmp(argv[1], "load-lookup") && argc == 3) check_load_lookup_cases(argv[2]);
+    else if (!strcmp(argv[1], "listing-lookup") && argc == 3) check_listing_lookup_cases(argv[2]);
     else if (!strcmp(argv[1], "bounds") && argc == 3) check_bounds_cases(argv[2]);
     else if (!strcmp(argv[1], "sfoalloc") && argc == 3) check_sfo_alloc_cases(argv[2]);
     else if (!strcmp(argv[1], "getsize")) check_getsize_cases();
@@ -1783,7 +1919,7 @@ uint32_t sr_get_ge_status(void) { return 0; }
 atomic_int_least32_t sr_preempt_due;
 int (*sr_sched_stop_requested)(void);
 void sched_preempt_point(void) {}
-int sr_hle_memstick_free_bytes(uint64_t *free_bytes) { *free_bytes = 0; return 0; }
+int sr_hle_memstick_free_bytes(uint64_t *free_bytes) { *free_bytes = 0x40000000ull; return 1; }
 /* src/rt/hle_io.c checks a new save file against the Memory Stick card (#3745); these cases
  * do not fill the card, so every file fits. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
@@ -1806,6 +1942,8 @@ void sr_savestate_user_write(const char *what) { (void)what; }
 #define IDLIST 0x08a00000u
 #define ENTRIES 0x08a01000u
 #define LIST_NAMES 0x08a20000u
+#define SIZE_INFO 0x08a30000u
+#define MS_DATA 0x08a31000u
 #define ARENA 0x0c000000u
 
 static int g_fail;
@@ -1995,6 +2133,140 @@ static void check_load_lookup_windows(void) {
           "Windows LISTLOAD explicit recovered entry loads original bytes (0x%08x)", result);
 }
 
+/* A request for SLOT00's game with every other field zero; the caller adds its own fields. */
+static void begin_request(uint32_t mode, const char *save) {
+    memset(g_mem - 0x08000000u, 0, ARENA);
+    sr_w32(PARAM + SDP_mode, mode);
+    set_guest_string(PARAM + SDP_gameName, "ULUS99999");
+    set_guest_string(PARAM + SDP_saveName, save);
+    set_guest_string(PARAM + SDP_fileName, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataBuf, DATA);
+    sr_w32(PARAM + SDP_dataBufSize, 64u);
+}
+
+static uint32_t save_slot(const char *save, const char *data) {
+    begin_request(SD_SAVE, save);
+    sr_w32(PARAM + SDP_dataSize, (uint32_t)strlen(data));
+    set_guest_string(DATA, data);
+    return sr_savedata_execute(PARAM);
+}
+
+static void begin_list(uint32_t mode, const char *first, const char *second) {
+    begin_request(mode, "SLOT00");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, first);
+    if (second) set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, second);
+}
+
+/* #4164, the other modes, with a file at SLOT00's name (its state is not known) and SLOT01
+ * healthy: LIST, SIZES and GETSIZE answer with their access error and leave the game's blocks as
+ * they were; a list row that cannot be looked up is never an empty row, for the in-window list's
+ * label or for a LISTSAVE focus. A "<>" LISTLOAD finds only directories, so its case uses
+ * ms-listing-junction, which the test prepares: SLOT00 there is a junction to a folder outside the
+ * Memory Stick, a directory the listing finds and the contained lookup refuses. */
+static void check_listing_lookup_windows(void) {
+    wchar_t root[MAX_PATH], slot[MAX_PATH], held[MAX_PATH], data[MAX_PATH], empty_row[MAX_PATH];
+    char content[64];
+    set_root(L"ms-listing-lookup", root, MAX_PATH);
+    CHECK(save_slot("SLOT00", "ORIGINAL") == 0 && save_slot("SLOT01", "SECOND") == 0,
+          "Windows listing lookup fixture");
+    _snwprintf(slot, MAX_PATH, L"%ls\\PSP\\SAVEDATA\\ULUS99999SLOT00", root);
+    _snwprintf(held, MAX_PATH, L"%ls.held", slot);
+    _snwprintf(data, MAX_PATH, L"%ls\\DATA.BIN", held);
+    _snwprintf(empty_row, MAX_PATH, L"%ls\\PSP\\SAVEDATA\\ULUS99999SLOT02\\DATA.BIN", root);
+    slot[MAX_PATH - 1] = held[MAX_PATH - 1] = data[MAX_PATH - 1] = empty_row[MAX_PATH - 1] = 0;
+    CHECK(MoveFileW(slot, held), "Windows listing lookup fixture moves the save aside");
+    FILE *blocker = _wfopen(slot, L"wb");
+    CHECK(blocker != NULL, "Windows listing lookup obstruction exists");
+    if (blocker) fclose(blocker);
+
+    begin_list(SD_LISTLOAD, "SLOT00", "SLOT01");
+    SaveListEntry rows[4];
+    uint32_t list_mode = 0;
+    int focus = -1;
+    int count = sr_savedata_list_rows(PARAM, 0x600u, &list_mode, rows, 4, &focus);
+    CHECK(count == 2 && !strcmp(rows[0].name, "SLOT00") && rows[0].exists &&
+              !strcmp(rows[0].when, "Unavailable") && rows[1].exists,
+          "Windows in-window LISTLOAD row that cannot be looked up is shown as unavailable, not "
+          "empty (%d rows, exists %d, when '%s')", count, count > 0 ? rows[0].exists : -1,
+          count > 0 ? rows[0].when : "");
+
+    begin_request(SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, IDLIST);
+    sr_w32(IDLIST + 0u, 8u);
+    sr_w32(IDLIST + 4u, 0xa5a5a5a5u);
+    sr_w32(IDLIST + 8u, ENTRIES);
+    uint32_t result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110305u && MEM_R32(IDLIST + 4u) == 0xa5a5a5a5u &&
+              MEM_R8(ENTRIES + 52u) == 0,
+          "Windows LIST with an inaccessible save returns access error, idList unchanged "
+          "(0x%08x, %u rows)", result, (unsigned)MEM_R32(IDLIST + 4u));
+
+    begin_request(SD_SIZES, "SLOT00");
+    sr_w32(PARAM + SDP_msData, MS_DATA);
+    set_guest_string(MS_DATA, "ULUS99999");
+    set_guest_string(MS_DATA + 16u, "SLOT00");
+    sr_w32(MS_DATA + 36u, 0xa5a5a5a5u);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x801103c5u && MEM_R32(MS_DATA + 36u) == 0xa5a5a5a5u,
+          "Windows SIZES of an inaccessible save returns access error, msData unchanged (0x%08x)",
+          result);
+
+    begin_request(SD_GETSIZE, "SLOT00");
+    sr_w32(PARAM + SDP_sizeInfo, SIZE_INFO);
+    sr_w32(SIZE_INFO + 16u, 0xa5a5a5a5u);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110321u && MEM_R32(SIZE_INFO + 16u) == 0xa5a5a5a5u,
+          "Windows GETSIZE of an inaccessible save returns access error, sizeInfo unchanged "
+          "(0x%08x)", result);
+
+    begin_list(SD_LISTSAVE, "SLOT00", "SLOT02");
+    sr_w32(PARAM + SDP_dataSize, 7u);
+    set_guest_string(DATA, "NEWDATA");
+    sr_w32(PARAM + SDP_focus, FOCUS_FIRSTEMPTY);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && read_wide(empty_row, content, sizeof(content)) &&
+              !strcmp(content, "NEWDATA"),
+          "Windows LISTSAVE first-empty focus saves to the empty row, not the inaccessible one "
+          "(0x%08x)", result);
+    sr_w32(PARAM + SDP_focus, FOCUS_NAME);
+    result = sr_savedata_execute(PARAM);
+    CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+          "Windows LISTSAVE onto the inaccessible row keeps the save's bytes (0x%08x)", result);
+    CHECK(DeleteFileW(slot), "Windows listing lookup obstruction is removed");
+    CHECK(MoveFileW(held, slot), "Windows listing lookup fixture restores the save");
+
+    begin_request(SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, IDLIST);
+    sr_w32(IDLIST + 0u, 8u);
+    sr_w32(IDLIST + 8u, ENTRIES);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(IDLIST + 4u) == 3u,
+          "Windows LIST recovered lookup lists every save (0x%08x, %u rows)", result,
+          (unsigned)MEM_R32(IDLIST + 4u));
+
+    set_root(L"ms-listing-junction", root, MAX_PATH);
+    CHECK(save_slot("SLOT01", "SECOND") == 0, "Windows junction fixture saves SLOT01");
+    begin_list(SD_LISTLOAD, "<>", NULL);
+    set_guest_string(PARAM + SDP_saveName, "");
+    sr_w32(PARAM + SDP_dataSize, 8u);
+    set_guest_string(DATA, "SENTINEL");
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110305u,
+          "Windows LISTLOAD \"<>\" inaccessible entry returns access error (0x%08x)", result);
+    CHECK(MEM_R32(PARAM + SDP_dataSize) == 8u && !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+          "Windows LISTLOAD \"<>\" inaccessible entry leaves guest bytes unchanged");
+    /* LIST still leaves a link out of the Memory Stick out, and lists the real save. */
+    begin_request(SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, IDLIST);
+    sr_w32(IDLIST + 0u, 8u);
+    sr_w32(IDLIST + 8u, ENTRIES);
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(IDLIST + 4u) == 1u && !memcmp(SR_HOST(ENTRIES + 52u), "SLOT01", 7u),
+          "Windows LIST leaves the junction out and lists the real save (0x%08x, %u rows)", result,
+          (unsigned)MEM_R32(IDLIST + 4u));
+}
+
 static void check_refused_deletions(void) {
     wchar_t root[MAX_PATH], path[MAX_PATH];
     char content[64];
@@ -2055,6 +2327,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "unicode")) check_unicode_root();
     else if (!strcmp(argv[1], "trailing")) check_trailing_separator_root();
     else if (!strcmp(argv[1], "load-lookup")) check_load_lookup_windows();
+    else if (!strcmp(argv[1], "listing-lookup")) check_listing_lookup_windows();
     else if (!strcmp(argv[1], "deletions")) check_refused_deletions();
     else if (!strcmp(argv[1], "mkdirs")) check_mkdirs_short_path();
     else { free(arena); return 2; }
@@ -2132,6 +2405,20 @@ def _run(exe, *args, timeout=10):
         return subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
+
+
+def _assert_listing_lookup_logged(test, stderr):
+    """Each mode of the listing lookup cases names the save it could not look up (#4164), and
+    the LISTSAVE focus rows are the ones the cases expect."""
+    for line in ("savedata: LOAD LISTLOAD PSP/SAVEDATA/ULUS99999SLOT00 lookup failed",
+                 "savedata: list row PSP/SAVEDATA/ULUS99999SLOT00 lookup failed",
+                 "savedata: LIST refused: PSP/SAVEDATA/ULUS99999SLOT00 lookup failed",
+                 "savedata: SIZES PSP/SAVEDATA/ULUS99999SLOT00 lookup failed",
+                 "savedata: GETSIZE PSP/SAVEDATA/ULUS99999SLOT00 lookup failed",
+                 "savedata: LISTSAVE list of 2 rows, focus 7: selects row 1 'SLOT02'",
+                 "savedata: LISTSAVE list of 2 rows, focus 0: selects row 0 'SLOT00'; "
+                 "the save it replaces is kept"):
+        test.assertIn(line, stderr)
 
 
 # A mutant runs the same harness as the production cases, with a budget that a loaded runner cannot
@@ -2345,6 +2632,19 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertGreaterEqual(run.stderr.count("savedata: LOAD LISTLOAD "
                                                      "PSP/SAVEDATA/ULUS99999SLOT00 lookup failed"), 2)
 
+    @unittest.skipIf(os.name == "nt", "the descriptor lookup fault runs in the WSL POSIX lane")
+    def test_listing_modes_never_report_an_inaccessible_save_as_absent(self):
+        """#4164: a "<>" LISTLOAD, LIST, SIZES, GETSIZE and the LISTSAVE and in-window list rows
+        treat a save whose lookup fails as unavailable, never as absent or empty."""
+        with scratch_dir.TemporaryDirectory(prefix="savedata_listing_lookup_") as tmp:
+            exe = _build(tmp, load_lookup=True)
+            run = _run(exe, "listing-lookup", tmp)
+            self.assertIsNotNone(run, "listing lookup selftest timed out")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("security_selftest: OK", run.stdout)
+            self.assertNotIn("SKIP", run.stdout)
+            _assert_listing_lookup_logged(self, run.stderr)
+
     @unittest.skipIf(os.name == "nt", "the POSIX savedata bounds cases run in the WSL POSIX lane")
     def test_guest_bounds_name_sizes_list_links_and_large_sfo(self):
         """fileName stops at its 13-byte field, SIZES does not wrap near 4 GiB, LIST leaves out a
@@ -2387,9 +2687,11 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("security_selftest: OK", run.stdout)
 
-    def _run_windows_case(self, case):
+    def _run_windows_case(self, case, setup=None):
         with scratch_dir.TemporaryDirectory(prefix="savedata_windows_") as tmp:
             exe = _build_windows(tmp)
+            if setup is not None:
+                setup(Path(tmp))
             try:
                 run = subprocess.run([exe, case], capture_output=True, text=True, cwd=tmp,
                                      timeout=30)
@@ -2417,6 +2719,22 @@ class TestSavedataSecurityProduction(unittest.TestCase):
                           "lookup failed", run.stderr)
         self.assertGreaterEqual(run.stderr.count("savedata: LOAD LISTLOAD "
                                                 "PSP/SAVEDATA/ULUS99999SLOT00 lookup failed"), 2)
+
+    @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
+    def test_windows_listing_modes_never_report_an_inaccessible_save_as_absent(self):
+        def junction_root(tmp):
+            # ms-listing-junction: SLOT00 is a junction to a folder outside the Memory Stick.
+            import _winapi  # Windows only; a junction needs no privilege, unlike a symbolic link
+
+            outside = tmp / "outside-save"
+            outside.mkdir()
+            (outside / "DATA.BIN").write_bytes(b"OUTSIDE")
+            savedata = tmp / "ms-listing-junction" / "PSP" / "SAVEDATA"
+            savedata.mkdir(parents=True)
+            _winapi.CreateJunction(str(outside), str(savedata / "ULUS99999SLOT00"))  # type: ignore[attr-defined,unused-ignore]
+
+        run = self._run_windows_case("listing-lookup", junction_root)
+        _assert_listing_lookup_logged(self, run.stderr)
 
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_refused_deletions_are_access_errors(self):

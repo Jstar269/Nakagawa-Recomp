@@ -2510,6 +2510,21 @@ static int save_dir_state(const char *dir) {
 #endif
 }
 
+/* 1 when the host reports `path` itself as a link (a symbolic link; on Windows any reparse
+ * point, a junction included), without following it. */
+static int sd_host_is_link(const char *path) {
+#ifdef _WIN32
+    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(path, NULL);
+    if (!wpath) return 0;
+    const DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+
 /* Read a host file into a guest PspUtilitySavedataFileData block {buf, bufSize, size, unk}.
  * PPSSPP loads ICON0/ICON1/PIC1/SND0 back on every Load; some games require it. */
 static void load_filedata(const char *dir, const char *name, uint32_t fd) {
@@ -2808,8 +2823,17 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
         if (!path_sanitize(name)) continue;
         if (!path_join(path, sizeof(path), root, name)) continue;
         /* Contained on every host: a link to a folder outside the Memory Stick is no save, so
-         * it is not listed and its target's time is never read (savedata_save_time). */
-        if (!dir_exists(path)) continue;
+         * it is not listed and its target's time is never read (savedata_save_time). Any other
+         * entry that cannot be looked up may be a save: an access error, never a shorter list
+         * that shows its slot as free (#4164); the game's buffers are untouched. */
+        const int state = save_dir_state(path);
+        if (state < 0 && !sd_host_is_link(path)) {
+            fprintf(stderr, "savedata: LIST refused: PSP/SAVEDATA/%s lookup failed; the list is "
+                    "not reported without it\n", name);
+            free(rows); free(times); free_names(names, name_count);
+            return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+        }
+        if (state <= 0) continue;
         (void)savedata_recover(path);     /* settle an unfinished SAVE before its time is read */
         rows[found] = name;
         times[found] = savedata_save_time(path);
@@ -2986,6 +3010,22 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
                 msFree, msData, ud);
         return ERR_SIZES_PARAM_UNMEASURED;
     }
+    /* The save msData names, looked up before any block is written: one that cannot be looked
+     * up is an access error, never SIZES_NO_DATA, which tells the game it may create the save
+     * (#4164). */
+    char game2[16], save2[24], dir[PATH_MAX];
+    int data_state = 0;
+    if (msData) {
+        rd_cstr(msData + 0, game2, 14);
+        rd_cstr(msData + 16, save2, 21);
+        const char *owner = game2[0] ? game2 : game;
+        data_state = save_dir(dir, sizeof(dir), owner, save2) ? save_dir_state(dir) : 0;
+        if (data_state < 0) {
+            fprintf(stderr, "savedata: SIZES PSP/SAVEDATA/%s%s lookup failed; no size is "
+                    "reported for it\n", owner, save2);
+            return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
+        }
+    }
     if (msFree) {
         SavedataFree fr;
         if (!savedata_free_space(&fr)) return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
@@ -2997,10 +3037,7 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
     int sizes_no_data = 0;
     if (msData) {
         /* info block at +36: used clusters/KB of the named save (0 if absent) */
-        char game2[16], save2[24], dir[PATH_MAX];
-        rd_cstr(msData + 0, game2, 14);
-        rd_cstr(msData + 16, save2, 21);
-        if (save_dir(dir, sizeof(dir), game2[0] ? game2 : game, save2) && dir_exists(dir)) {
+        if (data_state > 0) {
             if (!savedata_recover(dir)) return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
             uint64_t used = 0;
             char **names = NULL;
@@ -3164,9 +3201,16 @@ static uint32_t do_getsize(uint32_t param, uint32_t size, const char *game, cons
     (void)secSpan;
     (void)normSpan;
     char dir[PATH_MAX];
-    if (save_dir(dir, sizeof(dir), game, save) && !savedata_recover(dir))
+    /* A save that cannot be looked up is not reported as RW_NO_DATA, "no save yet": the
+     * family's access error, and sizeInfo is left as the game wrote it (#4164). */
+    const int state = save_dir(dir, sizeof(dir), game, save) ? save_dir_state(dir) : 0;
+    if (state < 0) {
+        fprintf(stderr, "savedata: GETSIZE PSP/SAVEDATA/%s%s lookup failed; sizeInfo is left as "
+                "it is\n", game, save);
         return ERR_RW_NO_MEMSTICK_UNMEASURED;
-    const int exists = dir[0] && dir_exists(dir);
+    }
+    if (state > 0 && !savedata_recover(dir)) return ERR_RW_NO_MEMSTICK_UNMEASURED;
+    const int exists = state > 0;
     const uint32_t result = exists ? 0u : ERR_RW_NO_DATA;
     uint64_t write_bytes = 0, overwrite_bytes = 0;
     if (!getsize_sum_entries(nSec, pSec, 0x10u, dir, &write_bytes, &overwrite_bytes) ||
@@ -3210,7 +3254,7 @@ enum { FOCUS_NAME = 0, FOCUS_FIRSTLIST = 1, FOCUS_LASTLIST = 2, FOCUS_LATEST = 3
 
 typedef struct {
     char name[24];
-    int exists;
+    int exists;             /* save_dir_state: 1 a save, 0 none, -1 cannot be looked up */
     int64_t time;
 } SaveListRow;
 
@@ -3221,18 +3265,29 @@ static int save_list_has(const SaveListRow *rows, size_t count, const char *name
 }
 
 /* One row: whether this game's save of that name exists, and its time ("save times"). An
- * unfinished SAVE in it is settled first, so a half-written save is never judged. */
+ * unfinished SAVE in it is settled first, so a half-written save is never judged. A row that
+ * cannot be looked up may hold a save, so it is never treated as empty (#4164). */
 static void save_list_add(SaveListRow *row, const char *game, const char *name) {
     char dir[PATH_MAX];
     snprintf(row->name, sizeof(row->name), "%s", name);
-    row->exists = save_dir(dir, sizeof(dir), game, name) && dir_exists(dir);
-    if (row->exists) (void)savedata_recover(dir);
-    row->time = row->exists ? savedata_save_time(dir) : 0;
+    row->exists = save_dir(dir, sizeof(dir), game, name) ? save_dir_state(dir) : 0;
+    if (row->exists > 0) (void)savedata_recover(dir);
+    row->time = row->exists > 0 ? savedata_save_time(dir) : 0;
+    if (row->exists < 0)
+        fprintf(stderr, "savedata: list row PSP/SAVEDATA/%s%s lookup failed\n", game, name);
+}
+
+/* Whether a row is listed. LISTLOAD keeps a row that cannot be looked up, so choosing it
+ * reports the access error rather than "no save" (do_load); LISTDELETE lists only saves that
+ * are there. Every LISTSAVE row is listed (save_list_rows). */
+static int save_list_keeps(const SaveListRow *row, uint32_t mode) {
+    return mode == SD_LISTDELETE ? row->exists > 0 : row->exists != 0;
 }
 
 /* The row the cursor starts on (PPSSPP PSPSaveDialog::Init). LATEST and OLDEST compare the
  * save times of rows that hold a save, earliest row on a tie; every rule falls back to row 0
- * when nothing matches, and so does an unknown focus, as there. */
+ * when nothing matches, and so does an unknown focus, as there. A row that cannot be looked up
+ * is neither data nor empty to any rule. */
 static size_t save_list_focus(const SaveListRow *rows, size_t count, uint32_t focus,
                               const char *save_name) {
     size_t pick = 0;
@@ -3250,7 +3305,7 @@ static size_t save_list_focus(const SaveListRow *rows, size_t count, uint32_t fo
         case FOCUS_LATEST:
         case FOCUS_OLDEST:
             for (size_t i = 0; i < count; i++) {
-                if (!rows[i].exists) continue;
+                if (rows[i].exists <= 0) continue;
                 int better = focus == FOCUS_LATEST ? rows[i].time > rows[pick].time
                                                    : rows[i].time < rows[pick].time;
                 if (!found || better) { pick = i; found = 1; }
@@ -3319,29 +3374,13 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
                 if (!sd_host_is_dir(path)) continue;
                 if (strlen(name + gl) > 20u || save_list_has(rows, count, name + gl)) continue;
                 save_list_add(&rows[count], game, name + gl);
-                if (rows[count].exists) count++;
+                if (save_list_keeps(&rows[count], mode)) count++;
                 break;
             }
             continue;
         }
-        if (mode == SD_LISTLOAD) {
-            /* An explicit name whose directory cannot be looked up is still a candidate.
-             * Keeping its row lets focus select another healthy save; if this row is chosen,
-             * do_load reports the access error instead of claiming there is no save. */
-            char dir[PATH_MAX];
-            const int state = save_dir(dir, sizeof(dir), game, ent) ? save_dir_state(dir) : 0;
-            snprintf(rows[count].name, sizeof(rows[count].name), "%s", ent);
-            rows[count].exists = state > 0;
-            rows[count].time = 0;
-            if (state > 0) {
-                (void)savedata_recover(dir);
-                rows[count].time = savedata_save_time(dir);
-            }
-            if (state != 0) count++;
-        } else {
-            save_list_add(&rows[count], game, ent);
-            if (rows[count].exists || mode == SD_LISTSAVE) count++;
-        }
+        save_list_add(&rows[count], game, ent);
+        if (save_list_keeps(&rows[count], mode) || mode == SD_LISTSAVE) count++;
     }
     free_names(names, name_count);
     *count_out = count;
@@ -3362,8 +3401,9 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  * (sr_savedata_execute_list_choice, below). Here SR_SAVEDATA_LIST_SELECT picks: a saveName
  * chooses that row, CANCEL (or a name that is not a row) cancels. Without it:
  *  - LISTLOAD loads the focus row, as a person pressing X at once would;
- *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
- *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
+ *  - LISTSAVE saves to the focus row, and when that row already holds a save, or cannot be
+ *    looked up and may hold one, the version it replaces is kept (SaveChoice.keep_previous),
+ *    because nobody chose to overwrite it;
  *  - LISTDELETE cancels: no save is deleted that nobody chose.
  * Every selection is logged. LISTLOAD or LISTSAVE whose list is absent or empty, or a LISTSAVE
  * list that yields no row, uses saveName. A LISTDELETE whose list is absent or empty lists
@@ -3394,7 +3434,7 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
          * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
          * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
         save_list_add(&rows[0], game, save);
-        if (!rows[0].exists) return 0;
+        if (!save_list_keeps(&rows[0], mode)) return 0;
         count = 1;
     }
 
@@ -3427,7 +3467,7 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
                 "is deleted that nobody chose (SR_SAVEDATA_LIST_SELECT=<saveName> chooses one)\n", count);
         choice->cancel = 1;
         return 0;
-    } else if (mode == SD_LISTSAVE && rows[pick].exists) {
+    } else if (mode == SD_LISTSAVE && rows[pick].exists != 0) {
         choice->keep_previous = 1;
     }
     snprintf(save, (size_t)cap, "%s", rows[pick].name);
@@ -3610,7 +3650,7 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
     if (!refused && !entries) {
         /* No list: the one save the operation would act on is the list. */
         save_list_add(&snap->rows[0], game, save);
-        count = snap->rows[0].exists || mode == SD_LISTSAVE ? 1u : 0u;
+        count = save_list_keeps(&snap->rows[0], mode) || mode == SD_LISTSAVE ? 1u : 0u;
     }
     if (refused || !count) {
         savedata_unlock(lock);
@@ -3622,8 +3662,12 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
         SaveListEntry *e = &out[i];
         memset(e, 0, sizeof(*e));
         snprintf(e->name, sizeof(e->name), "%s", snap->rows[i].name);
-        e->exists = snap->rows[i].exists;
-        if (!e->exists || !save_dir(dir, sizeof(dir), game, snap->rows[i].name)) continue;
+        /* A row that cannot be looked up may hold a save: it is shown by its name as
+         * unavailable, never as an empty row, and saving to it asks before an overwrite. */
+        e->exists = snap->rows[i].exists != 0;
+        if (snap->rows[i].exists < 0) snprintf(e->when, sizeof(e->when), "Unavailable");
+        if (snap->rows[i].exists <= 0 || !save_dir(dir, sizeof(dir), game, snap->rows[i].name))
+            continue;
         save_list_title(dir, e->title, sizeof(e->title));
         SdCivilTime c;
         sd_civil_time(snap->rows[i].time, &c);
@@ -3684,10 +3728,10 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
         memset(&choice, 0, sizeof(choice));
         snprintf(save, sizeof(save), "%s", chosen);
         /* The person confirmed an overwrite only for a row that showed a save. A row that was
-         * empty then and holds one now was filled behind the list: the version this save
-         * replaces is kept, as for a save nobody was asked about. */
+         * empty then and holds one now, or may (it cannot be looked up), was filled behind the
+         * list: the version this save replaces is kept, as for a save nobody was asked about. */
         if (mode == SD_LISTSAVE && !chosen_held_save && save_dir(dir, sizeof(dir), game, save) &&
-            dir_exists(dir))
+            save_dir_state(dir) != 0)
             choice.keep_previous = 1;
     } else {
         r = resolve_save(param, size, mode, game, save, 21, &choice);
