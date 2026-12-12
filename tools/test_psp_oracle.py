@@ -17749,9 +17749,9 @@ static int sceWlanDevIsPowerOn(void)
     return 0;
 }
 static void hle_step(const char *step) { (void)step; }
-static void interrupt_staging(void)
+static void interrupt_staging(const char *point)
 {
-    if (worker_active && worker == 1 && strcmp(scenario, "staging-timeout") == 0)
+    if (worker_active && worker == 1 && strcmp(scenario, point) == 0)
         longjmp(watchdog, 1);
 }
 static void hle_record(const char *id, const char *status, uint32_t result,
@@ -17829,9 +17829,15 @@ class HleAdhocctlSwitchProbeTests(unittest.TestCase):
             self.skipTest("TOOLCHAIN_MISSING: no host C compiler for the ad hoc probe")
         case = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1],
                       flags=re.MULTILINE)
-        # Interrupt the real row writer just before its first store in the host build.
+        # Interrupt the real row writer before its first or last store in the host build.
         case, hooks = re.subn(r"^    record->status = status;$",
-                              r"    interrupt_staging();\n\g<0>", case, flags=re.MULTILINE)
+                              r'    interrupt_staging("staging-timeout");\n\g<0>', case,
+                              flags=re.MULTILINE)
+        self.assertEqual(hooks, 1)
+        case, hooks = re.subn(r"^        record->out\[i\] = out\[i\];$",
+                              r"        if (i + 1u == k_hle_sw_rows[index].words) "
+                              r'interrupt_staging("last-output-timeout");\n\g<0>', case,
+                              flags=re.MULTILINE)
         self.assertEqual(hooks, 1)
         main = r"""
 int main(int argc, char **argv)
@@ -17856,6 +17862,7 @@ int main(int argc, char **argv)
                 ("failed-load", [], range(2, 12), (0, 2, 0, 14)),
                 ("record-timeout", ["terminated 1"], range(1, 12), (0xFFFFFFFF, 1, 0, 14)),
                 ("staging-timeout", ["terminated 1"], range(12), (0xFFFFFFFF, 0, 0, 14)),
+                ("last-output-timeout", ["terminated 1"], range(12), (0xFFFFFFFF, 0, 0, 14)),
                 ("teardown-timeout", ["terminated 2"], (13,), (0, 12, 0xFFFFFFFF, 13)),
             ):
                 with self.subTest(scenario=scenario):
@@ -17875,7 +17882,7 @@ int main(int argc, char **argv)
                                              ["00000000"] * (len(row) - 3))
                         else:
                             self.assertEqual(row[1], "PASS")
-                    if scenario != "staging-timeout":
+                    if 0 not in skipped:
                         self.assertEqual(rows[0][2:], ["00000001", "00000001", "00000000"])
                     if scenario == "failed-load":
                         self.assertEqual(rows[-3][3:], ["a5a5a5a5"] * 5 + ["00000000"])
