@@ -1725,6 +1725,13 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
  * whether that logic has stayed under 60 updates/s long enough to report (section 9.5).
  * sr_enhancement_logic_slowed() may be called from the presenter thread. */
 void sr_enhancement_register_updates(const volatile uint32_t *counter);
+/* A vblank_wait_test_first site (docs/ENHANCEMENT_CONTRACT.md section 9.2), from generated code at
+ * the site's jal to sceDisplayWaitVblankStart, after its delay slot, while SR_EXPERIMENTAL_60HZ=1 and
+ * the wait loop's VBLANK counter already passes its compare (src/rt/hle_display.c). Nonzero when waits
+ * are permitted: the call is then skipped, the thread blocks for 1 us as nk_ace_load_skip_wait's skip
+ * does (so ready threads of any priority run) and $v0 = 0. Where waits are not permitted it returns
+ * 0, so the stock call runs and returns CAN_NOT_WAIT. site and pc are the site's id and its jal. */
+int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc);
 /* From generated sr_register_all() once, before the package's data is applied, when a timing
  * package (category timing_frame_presentation) is built in and SR_EXPERIMENTAL_60HZ=1 turns it on
  * (#3946). It sets g_timing_package_on (ace.h), stamps the flight bundle's runtime.enhancements
@@ -3432,6 +3439,21 @@ static inline uint32_t sr_callback_dispatch_one(CpuState *cpu, uint32_t entry, i
 void sr_unimplemented(uint32_t pc, const char *reason);
 
 #include <setjmp.h>
+/* The runtime arms its non-local exits (g_hle_jmp, a guest thread's unwind point, the sweep and
+ * snapshot stops) with sr_setjmp, never with setjmp (#3320). Those jumps cross only this
+ * project's C frames, which hold nothing to unwind, so longjmp has only to restore the saved
+ * registers. On x86-64 MinGW, setjmp() passes __builtin_frame_address(0) as the frame for
+ * longjmp() to unwind to with the Windows unwinder, and taking that address makes GCC set the
+ * caller's frame pointer at the top of its frame while it still records its XMM saves from the
+ * stack pointer. The unwinder applies those offsets to the frame pointer and reads above the
+ * frame: off the stack when the frame is near the top, an access violation instead of the stop.
+ * A null frame is MinGW's own non-SEH setjmp (__USE_MINGW_SETJMP_NON_SEH): no unwinding, as on
+ * every other host. */
+#if defined(__MINGW32__) && defined(__x86_64__)
+#define sr_setjmp(buffer) _setjmp((buffer), NULL)
+#else
+#define sr_setjmp(buffer) setjmp(buffer)
+#endif
 extern jmp_buf g_hle_jmp;
 
 /* ---- register conflict resolution ---- */

@@ -460,7 +460,7 @@ int main(int argc, char **argv) {
             unsigned long oor_reads = g_oor_reads, oor_writes = g_oor_writes;
             int dispatch_rc = 0;
             s_aot_running = 1;
-            if (setjmp(s_stop_jmp) == 0) {
+            if (sr_setjmp(s_stop_jmp) == 0) {
                 dispatch_rc = dispatch_call_try(&g_aot_cpu, in->entry, SR_HOST_RETURN_PC);
             } else {
                 sr_aot_return_boundaries_reset();

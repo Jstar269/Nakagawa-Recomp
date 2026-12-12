@@ -430,13 +430,17 @@ typedef struct {
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out);
 
-/* The identity recorded by the package at <user_data_root>/packages/<DISC_ID>.
+/* The identity recorded by one package of a game: the authentic one at
+ * <user_data_root>/packages/<DISC_ID> when `enhancement_package_id` is NULL or
+ * empty, else the variant's own folder (nk_title_manifest_package_dir_name).
+ * Each package of a game is built on its own, so each records its own identity.
  * Reads package.json only (no validation, no hashing), so a library-wide scan
  * stays cheap. False when there is no package or it does not record all four
  * values: such a package is not judged here, and the validator says what is
  * wrong with it. */
 bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *disc_id,
+                                                  const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out);
 
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,

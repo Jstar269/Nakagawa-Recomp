@@ -39,7 +39,7 @@ import mypy_baseline  # noqa: E402
 import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
-from test_ci_test_shards import _bash_path, _step_bash  # noqa: E402
+from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
 
 
 _T = TypeVar("_T")
@@ -648,15 +648,20 @@ class PublicCiWiringTests(unittest.TestCase):
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("GNU Make is required for the behavioural check")
+        sh_env = _posix_sh_env()
+        if sh_env is None:
+            self.skipTest("POSIX_SH_MISSING: no POSIX sh on PATH or in the Git for Windows install; "
+                          "the tex-scale-selftest recipe needs one (docs/SETUP.md PATH order)")
         with tempfile.TemporaryDirectory() as tmp:
             build_root = Path(tmp) / "build"
             base = [make, "--no-print-directory", "tex-scale-selftest", "SDL3_PROVIDER=none",
                     f"BUILD_ROOT={build_root.as_posix()}", f"BUILD_DIR={(build_root / 'sdl3').as_posix()}"]
-            optional = subprocess.run(base, cwd=ROOT, capture_output=True, text=True, timeout=300)
+            optional = subprocess.run(base, cwd=ROOT, capture_output=True, text=True, timeout=300,
+                                      env=sh_env)
             self.assertEqual(optional.returncode, 0, optional.stdout + optional.stderr)
             self.assertIn("SKIP tex-scale-selftest (SDL3 not found by build discovery)", optional.stdout)
             required = subprocess.run(base + ["NK_REQUIRE_SDL3=1"], cwd=ROOT, capture_output=True,
-                                      text=True, timeout=300)
+                                      text=True, timeout=300, env=sh_env)
             self.assertNotEqual(required.returncode, 0, required.stdout + required.stderr)
             self.assertIn("FAIL tex-scale-selftest (SDL3 not found by build discovery, but NK_REQUIRE_SDL3=1 "
                           "requires it)", required.stdout)

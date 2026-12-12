@@ -1927,11 +1927,12 @@ static void texpack_utf8_trim(char *s) {
 }
 
 /* Why a folder cannot be kept as a texture pack, or NULL when it can: settings.json holds UTF-8
-   only (a file the loader refuses would lose every setting), the folder must be a full path, and
-   it must fit PlayerTitlePack.path. */
+   only (a file the loader refuses would lose every setting), the folder must be a full filesystem
+   path rather than a Windows device, and it must fit PlayerTitlePack.path. */
 static const char *texpack_path_problem(const char *path) {
     if (!path || !path[0]) return "no folder was chosen";
     if (!texpack_utf8_valid(path)) return "the folder's path is not valid UTF-8";
+    if (nk_platform_path_is_device(path)) return "the folder's path names a Windows device";
     /* A full path on this host (Win32: a drive letter, ':' and a separator, or two separators;
        POSIX: a leading '/'): a relative one would be read against the game's working folder,
        not the player's, and so could name another folder. */
@@ -3715,6 +3716,11 @@ const char *player_app_title_cull_problem(const PlayerApp *app, int game_index) 
    package is usable, with its culling package beside it (<timing id>+<hook id>) when an Ace
    launch has Wider culling on and that package is usable too; the culling package alone when
    only Wider culling asks for a build; else the authentic package. */
+static void player_app_choose_package_variant(GameRecord *game,
+                                              const PlayerTitleEnhancement *enhancement,
+                                              bool logic_60, bool cull);
+static void player_outdated_remove(PlayerApp *app, const char *disc_id);
+
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
     const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
@@ -3725,6 +3731,20 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     bool logic_60 = enhancement->available && logic_60_on;
     bool cull = enhancement->cull_available &&
                 player_app_title_cull_on_play(app, game_index, &play, logic_60_on);
+    char before[sizeof(game->enhancement_package_id)];
+    memcpy(before, game->enhancement_package_id, sizeof(before));
+    player_app_choose_package_variant(game, enhancement, logic_60, cull);
+    /* Another package of the game is the one PLAY starts now, and it has its
+       own age: which games an older Nakagawa built is read again (#4325). */
+    if (strncmp(before, game->enhancement_package_id, sizeof(before)) != 0) {
+        player_outdated_remove(app, game->disc_id);
+        app->outdated.scan_requested = true;
+    }
+}
+
+static void player_app_choose_package_variant(GameRecord *game,
+                                              const PlayerTitleEnhancement *enhancement,
+                                              bool logic_60, bool cull) {
     game->enhancement_hook_only = false;
     if (logic_60) {
         if (cull) {
@@ -15267,6 +15287,16 @@ static void psp_font_source_words(const char *folder, char *out, size_t out_size
     }
 }
 
+const char *player_psp_fonts_not_found_text(NkHostKind host) {
+    if (host == NK_HOST_ANDROID) {
+        return "No PSP fonts were found on this device. Copy the .pgf files from flash0:/font "
+               "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
+               "PSP\", describes, then pick them with Choose font files.";
+    }
+    return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
+           "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
+}
+
 bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *roots,
                                             int root_count) {
     char folder[NK_MAX_PATH];
@@ -15278,9 +15308,8 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
     found = roots != NULL ? nk_font_find_psp_folder_in(roots, root_count, folder, sizeof(folder))
                           : nk_font_find_psp_folder(folder, sizeof(folder));
     if (found <= 0) {
-        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
-                 "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
-                 "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.");
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+                 player_psp_fonts_not_found_text(nk_platform_host_kind()));
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
         player_app_refresh_font_status(app);
         return false;
@@ -16122,6 +16151,13 @@ static const PlayerOutdatedTitle *player_outdated_find(const PlayerApp *app,
         sizeof(app->outdated.titles[0]), player_outdated_compare);
 }
 
+static const PlayerOutdatedTitle *player_outdated_find_package(const PlayerApp *app,
+                                                               const GameRecord *game) {
+    if (!game) return NULL;
+    const PlayerOutdatedTitle *title = player_outdated_find(app, game->disc_id);
+    return title && strcmp(title->variant, game->enhancement_package_id) == 0 ? title : NULL;
+}
+
 static void player_outdated_remove(PlayerApp *app, const char *disc_id) {
     const PlayerOutdatedTitle *found = player_outdated_find(app, disc_id);
     if (!found) return;
@@ -16172,14 +16208,32 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size) {
     return true;
 }
 
+static bool player_outdated_package_root(const PlayerApp *app, char *out, size_t out_size) {
+    if (!app->runtime_root[0]) return nk_platform_resolve_app_data_dir(out, out_size);
+    int written = snprintf(out, out_size, "%s", app->runtime_root);
+    return written >= 0 && (size_t)written < out_size;
+}
+
+static bool player_outdated_scan_game(const GameRecord *game) {
+    /* The demos beside the player are rebuilt with the player itself. */
+    return game->disc_id[0] && game->title_id[0] && !game->is_sample &&
+           !game->is_showcase_package && !player_game_is_showcase(game) &&
+           strlen(game->disc_id) < MAX_DISC_ID_LEN;
+}
+
+static bool player_package_built_by_older_version(const char *root, const char *disc_id,
+                                                   const char *variant,
+                                                   const NkPackageBuildIdentity *current) {
+    NkPackageBuildIdentity built;
+    return nk_title_manifest_aot_package_build_identity(root, disc_id, variant, &built) &&
+           !nk_package_build_identity_equal(&built, current);
+}
+
 bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     if (!app || !scan) return false;
     memset(scan, 0, sizeof(*scan));
     app->outdated.scan_requested = false;
-    if (app->runtime_root[0]) {
-        snprintf(scan->user_data_root, sizeof(scan->user_data_root), "%s", app->runtime_root);
-    } else if (!nk_platform_resolve_app_data_dir(scan->user_data_root,
-                                                 sizeof(scan->user_data_root))) {
+    if (!player_outdated_package_root(app, scan->user_data_root, sizeof(scan->user_data_root))) {
         return false;
     }
     scan->identity_known = app->outdated.identity_known;
@@ -16196,15 +16250,13 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     }
     for (int i = 0; i < app->game_count && scan->count < MAX_LIBRARY_GAMES; i++) {
         const GameRecord *game = &app->games[i];
-        /* The demos beside the player are rebuilt with the player itself. */
-        if (game->disc_id[0] == '\0' || game->title_id[0] == '\0' || game->is_sample ||
-            game->is_showcase_package || player_game_is_showcase(game) ||
-            strlen(game->disc_id) >= sizeof(scan->disc_ids[0])) {
-            continue;
-        }
+        if (!player_outdated_scan_game(game)) continue;
         snprintf(scan->disc_ids[scan->count], sizeof(scan->disc_ids[0]), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
+        /* The package PLAY starts and a rebuild builds (#4325). */
+        snprintf(scan->variants[scan->count], sizeof(scan->variants[0]), "%s",
+                 game->enhancement_package_id);
         scan->count++;
     }
     app->outdated.scan_running = true;
@@ -16219,16 +16271,31 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     }
     if (!scan->identity_known) return;
     for (int i = 0; i < scan->count; i++) {
-        NkPackageBuildIdentity built;
-        if (!nk_title_manifest_aot_package_build_identity(scan->user_data_root,
-                                                          scan->disc_ids[i], &built) ||
-            nk_package_build_identity_equal(&built, &scan->identity)) {
+        if (!player_package_built_by_older_version(scan->user_data_root, scan->disc_ids[i],
+                                                    scan->variants[i], &scan->identity)) {
             continue;
         }
         scan->outdated[i] = true;
         scan->disc_missing[i] = scan->iso_paths[i][0] == '\0' ||
                                 !nk_platform_file_exists(scan->iso_paths[i]);
     }
+}
+
+bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
+    char root[NK_MAX_PATH];
+    if (!app || !game || !player_outdated_scan_game(game) ||
+        !player_outdated_package_root(app, root, sizeof(root))) return false;
+    if (!app->outdated.identity_known) {
+        char source_root[NK_MAX_PATH];
+        if (!player_app_build_source_root(app, source_root, sizeof(source_root)) ||
+            !nk_title_manifest_source_build_identity(source_root, &app->outdated.identity)) {
+            return false;
+        }
+        app->outdated.identity_known = true;
+    }
+    return player_package_built_by_older_version(root, game->disc_id,
+                                                  game->enhancement_package_id,
+                                                  &app->outdated.identity);
 }
 
 void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *scan,
@@ -16247,11 +16314,14 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     app->outdated.count = 0;
     for (int i = 0; scan->identity_known && i < scan->count; i++) {
         /* The library may have changed while the worker read the packages. */
-        if (!scan->outdated[i] || player_app_find_game_by_disc_id(app, scan->disc_ids[i]) < 0) {
+        if (!scan->outdated[i]) continue;
+        int index = player_app_find_game_by_disc_id(app, scan->disc_ids[i]);
+        if (index < 0 || strcmp(scan->variants[i], app->games[index].enhancement_package_id) != 0) {
             continue;
         }
         PlayerOutdatedTitle *title = &app->outdated.titles[app->outdated.count++];
         snprintf(title->disc_id, sizeof(title->disc_id), "%s", scan->disc_ids[i]);
+        snprintf(title->variant, sizeof(title->variant), "%s", scan->variants[i]);
         title->disc_missing = scan->disc_missing[i];
     }
     if (app->outdated.count > 1) {
@@ -16279,7 +16349,6 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     if (requeued) (void)player_app_rebuild_queue_save(app);
     if (app->outdated.count == 0) {
         app->outdated.prompt_visible = false;
-        app->outdated.reminder_visible = false;
     } else if (!app->rebuild_queue.active && app->outdated.player_version[0] &&
                strcmp(app->settings.rebuild_prompt_version,
                       app->outdated.player_version) != 0) {
@@ -16290,7 +16359,7 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
 }
 
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game) {
-    return game && player_outdated_find(app, game->disc_id) != NULL;
+    return player_outdated_find_package(app, game) != NULL;
 }
 
 int player_app_outdated_count(const PlayerApp *app) {
@@ -16356,6 +16425,30 @@ static bool player_rebuild_queue_running(const PlayerApp *app) {
            (!app->rebuild_queue.held || player_rebuild_active_index(&app->rebuild_queue) >= 0);
 }
 
+/* The games this run of the queue has finished with: built, failed, or skipped
+   for a missing disc. */
+static int player_rebuild_run_finished(const PlayerRebuildQueue *queue) {
+    int finished = 0;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildState state = queue->entries[i].state;
+        if (state != PLAYER_REBUILD_PENDING && state != PLAYER_REBUILD_ACTIVE) finished++;
+    }
+    return finished;
+}
+
+/* A waiting or building game's place in this run of the queue, from 1, and the
+   run's size in *out_total: the games the run has finished with come first.
+   The library header and the cards both show these numbers, so they agree
+   (#4311). 0 for a game that neither waits nor builds. */
+static int player_rebuild_run_place(const PlayerApp *app, const char *disc_id, int *out_total) {
+    int waiting = 0;
+    int place = player_app_build_queue_place(app, disc_id, &waiting);
+    int finished = app && app->rebuild_queue.active
+        ? player_rebuild_run_finished(&app->rebuild_queue) : 0;
+    if (out_total) *out_total = finished + waiting;
+    return place > 0 ? finished + place : 0;
+}
+
 bool player_app_rebuild_banner_visible(const PlayerApp *app) {
     if (!app || player_app_rebuild_prompt_visible(app)) return false;
     /* A running queue shows its count whether or not the notice was hidden,
@@ -16374,17 +16467,18 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
     if (!app) return 0;
     int written;
     if (player_rebuild_queue_running(app)) {
-        int finished = 0;
         bool first_builds = false;
         for (int i = 0; i < app->rebuild_queue.count; i++) {
-            PlayerRebuildState state = app->rebuild_queue.entries[i].state;
-            if (state != PLAYER_REBUILD_PENDING && state != PLAYER_REBUILD_ACTIVE) finished++;
             if (app->rebuild_queue.entries[i].kind == PLAYER_QUEUE_BUILD) first_builds = true;
         }
-        int current = finished < app->rebuild_queue.count ? finished + 1 : finished;
+        /* The game that builds, or the next one: the first that waits. Its
+           card shows the same two numbers (player_rebuild_run_place). */
+        int total = 0;
+        int finished = player_rebuild_run_finished(&app->rebuild_queue);
+        (void)player_rebuild_run_place(app, "", &total);
+        int current = finished < total ? finished + 1 : finished;
         written = snprintf(out, out_size, "%s %d of %d",
-                           first_builds ? "Building" : "Rebuilding", current,
-                           app->rebuild_queue.count);
+                           first_builds ? "Building" : "Rebuilding", current, total);
     } else if (player_app_build_queue_has_waiting(app) &&
                (app->outdated.count == 0 || app->outdated.banner_dismissed)) {
         /* Paused (the person's Pause, or a build could not start): nothing
@@ -16424,15 +16518,14 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
                            game->disc_id);
         return false;
     }
-    const PlayerOutdatedTitle *outdated = player_outdated_find(app, game->disc_id);
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
     bool queued = entry && app->rebuild_queue.active &&
                   (entry->state == PLAYER_REBUILD_PENDING ||
                    entry->state == PLAYER_REBUILD_ACTIVE);
     /* Ask only when a rebuild can follow: its disc is there and it is not
        already waiting its turn. */
-    if (outdated && !outdated->disc_missing && !queued &&
-        !player_played_anyway(app, game->disc_id)) {
+    if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
+        nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
         app->outdated.reminder_visible = true;
         snprintf(app->outdated.reminder_disc_id, sizeof(app->outdated.reminder_disc_id),
                  "%s", game->disc_id);
@@ -16772,7 +16865,7 @@ bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id) {
 bool player_app_build_queue_add(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
-    PlayerQueueKind kind = player_outdated_find(app, game->disc_id) ? PLAYER_QUEUE_REBUILD
+    PlayerQueueKind kind = player_app_game_is_outdated(app, game) ? PLAYER_QUEUE_REBUILD
                                                                     : PLAYER_QUEUE_BUILD;
     player_rebuild_queue_begin_run(app);
     if (!player_rebuild_queue_add(app, game->disc_id, kind)) return false;
@@ -16973,8 +17066,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         PlayerRebuildEntry *entry = &queue->entries[active];
         if (app->build_session.is_building) {
             /* The build the queue asked for, possibly started again after the
-               tool download: adopt its session. */
+               tool download: adopt its session. The download itself runs in
+               the session the queue's start made, with the title's disc ID,
+               and is not the build (#4309). */
             if (queue->build_generation == 0 &&
+                !player_app_build_session_is_prerequisite_fetch(app) &&
                 strcmp(app->build_session.disc_id, entry->disc_id) == 0) {
                 queue->build_generation = app->build_session.session_generation;
             }
@@ -17002,20 +17098,32 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        that ran when Pause came was followed above; no next one starts. */
     if (queue->paused || queue->held || app->build_session.is_building ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
-    for (int i = 0; i < queue->count; i++) {
-        PlayerRebuildEntry *entry = &queue->entries[i];
+    /* First, every waiting game the queue has nothing to build for leaves the
+       run, wherever it stands: gone from the library, or built some other way
+       since (Rebuild all can take a game whose own rebuild still runs or is
+       still being checked: it is outdated until that ends). Neither the
+       header's numbers nor the cards' count such a game (#4311). */
+    for (int i = queue->count - 1; i >= 0; i--) {
+        const PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_app_find_game_by_disc_id(app, entry->disc_id);
         bool rebuilt_since = entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
-            !player_outdated_find(app, entry->disc_id);
+            index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
+            !player_app_selected_package_outdated(app, &app->games[index]);
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
-            /* Gone from the library, or built some other way since. */
-            entry->state = PLAYER_REBUILD_DONE;
-            continue;
+            player_dev_log_add(app, "rebuild", "%s: needs no build; left the queue",
+                               entry->disc_id);
+            player_rebuild_queue_drop(queue, i);
         }
+    }
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        if (entry->state != PLAYER_REBUILD_PENDING) continue;
+        int index = player_app_find_game_by_disc_id(app, entry->disc_id);
+        if (index < 0) continue;                  /* dropped above */
         const GameRecord *game = &app->games[index];
         if ((app->is_game_running &&
              strcmp(app->launch_session.disc_id, game->disc_id) == 0)) {
@@ -17064,7 +17172,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
     if (entry) {
         out->kind = entry->kind;
-        out->queue_place = player_app_build_queue_place(app, game->disc_id, &out->queue_total);
+        out->queue_place = player_rebuild_run_place(app, game->disc_id, &out->queue_total);
     }
     if (entry && entry->kind == PLAYER_QUEUE_BUILD) {
         /* A first build from the queue: it waits, builds, or says it did not. */
@@ -17109,7 +17217,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
         }
         return true;
     }
-    const PlayerOutdatedTitle *outdated = player_outdated_find(app, game->disc_id);
+    const PlayerOutdatedTitle *outdated = player_outdated_find_package(app, game);
     if (!outdated) return false;
     if (outdated->disc_missing || (entry && entry->state == PLAYER_REBUILD_NO_DISC)) {
         out->word = "Disc missing";

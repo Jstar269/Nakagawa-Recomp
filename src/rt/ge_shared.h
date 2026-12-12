@@ -263,6 +263,138 @@ static inline int ge_vtx_finite(const GeVtx *v) {
     return isfinite(v->x) && isfinite(v->y) && isfinite(v->z) && isfinite(v->rw);
 }
 
+/* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
+static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
+
+/* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
+ * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
+ * (#1300). The corners `a` and `b` (either order) are snapped to the 28.4 grid as raster_tri snaps
+ * a triangle's vertices. A pixel k is covered when its centre lies in [lo, hi): a centre on the
+ * first edge is covered and one on the last is not, the top-left rule raster_tri applies. The
+ * texture coordinate runs linearly from the low corner's (`ca` or `cb`) to the high corner's, and
+ * the pixel samples it at its centre (PSP-GE-SAMPLE-001), so a corner off the pixel grid moves both
+ * the covered pixels and where each one samples. *first and *end bound the covered pixels
+ * [first, end), and *c_first and *c_end are the coordinate at those two pixel edges; a corner on
+ * a whole pixel keeps its own coordinate exactly, so a sprite with integer corners draws as it did
+ * when the corners were truncated.
+ *
+ * Evidence: PSP-GE-SAMPLE-001 measured integer rectangles only (a sprite and a triangle pair over
+ * the same rectangle gave the same pixels). The sub-pixel case is not PSP-measured; it treats a
+ * sprite as that triangle pair, and the reference it matches is PPSSPP's software renderer
+ * (v1.20.4-3761-gda92d72d81) on Hot Shots Tennis's dialog text, reference evidence only. */
+static inline void ge_sprite_axis(float a, float b, float ca, float cb,
+                                  int *first, int *end, float *c_first, float *c_end) {
+    const float lo = a <= b ? a : b, hi = a <= b ? b : a;
+    const float clo = a <= b ? ca : cb, chi = a <= b ? cb : ca;
+    const long long lo16 = (long long)floorf(lo * 16.0f + 0.375f);
+    const long long hi16 = (long long)floorf(hi * 16.0f + 0.375f);
+    /* ceil(e - 0.5) in sixteenths: the first pixel whose centre is at or past edge e */
+    const long long f = (lo16 + 7) >= 0 ? (lo16 + 7) / 16 : -((-(lo16 + 7) + 15) / 16);
+    const long long e = (hi16 + 7) >= 0 ? (hi16 + 7) / 16 : -((-(hi16 + 7) + 15) / 16);
+    *first = (int)f;
+    *end = (int)(e > f ? e : f);
+    const float slo = (float)lo16 * (1.0f / 16.0f), shi = (float)hi16 * (1.0f / 16.0f);
+    const float slope = hi16 > lo16 ? (chi - clo) / (shi - slo) : 0.0f;
+    *c_first = (float)*first == slo ? clo : clo + ((float)*first - slo) * slope;
+    *c_end = (float)*end == shi ? chi : clo + ((float)*end - slo) * slope;
+}
+
+/* ---- Which pixels a line segment draws (#3340) ----
+ * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond
+ * |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 before its end: the exit point lies on the segment, past
+ * its start and strictly before its end. Exact ties are broken as if both vertices sat an
+ * infinitesimal step toward +x and +y; a tie that step leaves a tie (the segment ends on a diamond
+ * edge parallel to that step) counts as not before the end. A strip draws each segment on its own.
+ * PSP measurement (PSP-3000, system software 6.61; #3340, issuecomments 7290360090 and 7291340849):
+ * the rule predicts every marked draw of the ge-aa-line probe (lines, strips, end pixels by direction
+ * and end fraction, short and zero-length segments) and the e-line cells of PSP-GE-RASTER-001. The
+ * vertices of those draws lie on the 1/16 grid, so taking a position to the nearest 1/16 (ge.c
+ * line_aa_grid) is this file's choice, not a measurement.
+ *
+ * Along its major axis a segment draws one pixel per pixel column (or row) it crosses, and only
+ * the first and last can be left out, so the rule reduces to a first pixel and a count. All
+ * arithmetic is exact, in 1/32 pixel: a position within ge.c's GE_RASTER_COORD_LIMIT (2^24 pixels)
+ * is within 2^29, a segment's length within 2^30, and every product below within 2^62. */
+
+static inline int64_t ge_line_floordiv(int64_t a, int64_t b) {   /* b > 0 */
+    const int64_t q = a / b;
+    return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
+/* v + v1 * eps > 0 for an infinitesimal eps > 0. */
+static inline int ge_line_lexpos(int64_t v, int64_t v1) { return v > 0 || (v == 0 && v1 > 0); }
+
+/* Does the exit (v + v1 * eps before the end) lie strictly before the end? SR_GE_AA_LINE_MUTANT 14
+ * (ge-aa-line-mutants, ge.c) counts a tie the step leaves a tie as before the end. */
+static inline int ge_line_before_end(int64_t v, int64_t v1) {
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 14
+    if (v == 0 && v1 == 0) return 1;
+#endif
+    return ge_line_lexpos(v, v1);
+}
+
+/* The position on the 1/16 grid (nearest), in 1/32 pixel. */
+static inline int64_t ge_line_grid32(float v) { return 2 * (int64_t)floorf(v * 16.0f + 0.5f); }
+
+/* Does the segment from (am, an) to (bm, bn), major then minor coordinate in 1/32 pixel with
+ * |bn - an| <= |bm - am| and bm != am, draw the pixel of major index p? Its minor index is the
+ * pixel the line passes through at p's centre. Along the segment's own direction, the line's
+ * minor offset from the diamond's centre is e(u) = e0 + (dn / L) u at major offset u from the
+ * centre, and it leaves the diamond at u = min((R - e0) / (1 + dn / L), (R + e0) / (1 - dn / L)),
+ * R = 1/2: so it draws p when it meets the diamond (|e0| < R), that exit lies past the start
+ * (both terms above it) and before the end (either term below it). E is e0 * L, and each *1 term
+ * is the infinitesimal step's coefficient: the vertices move by +eps on both axes, so a and b move
+ * by s * eps and E by (L - s * dn) * eps. */
+static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, int64_t p) {
+    const int64_t dm = bm - am, dn = bn - an;
+    const int64_t s = dm > 0 ? 1 : -1, L = dm > 0 ? dm : -dm, RL = 16 * L;
+    const int64_t cm = 32 * p + 16;
+    const int64_t a = s * (am - cm), b = s * (bm - cm);
+    /* The minor coordinate at the centre, times L, from the nearer vertex (smaller products). */
+    const int64_t fn = (a > -b) ? an * L - dn * a : bn * L - dn * b;
+    const int64_t cn = 32 * ge_line_floordiv(fn, 32 * L) + 16;
+    const int64_t E = fn - cn * L, E1 = L - s * dn;
+    if (!ge_line_lexpos(RL - E, -E1) || !ge_line_lexpos(RL + E, E1)) return 0;
+    int after_start = 1, before_end = 0;
+    if (L + dn > 0) {
+        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -E1 - s * (L + dn));
+        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), s * (L + dn) + E1);
+    }
+    if (L - dn > 0) {
+        after_start &= ge_line_lexpos(RL + E - a * (L - dn), E1 - s * (L - dn));
+        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), s * (L - dn) - E1);
+    }
+    return after_start && before_end;
+}
+
+/* Is the segment x-major? Its length on the 1/16 grid decides, and a 45-degree segment steps along
+ * x (the pixel set does not depend on the axis; the antialiased texel step does). */
+static inline int ge_line_xmajor(float ax, float ay, float bx, float by) {
+    const int64_t dx = ge_line_grid32(bx) - ge_line_grid32(ax), dy = ge_line_grid32(by) - ge_line_grid32(ay);
+    return (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
+}
+
+/* The pixels the segment from (ax, ay) to (bx, by) draws along x (xmajor, from ge_line_xmajor) or
+ * y: *count consecutive major indices from *first, toward the end vertex. A segment of length 0 on
+ * the grid draws nothing. */
+static inline void ge_line_span(float ax, float ay, float bx, float by, int xmajor, int *first, int *count) {
+    int64_t am = ge_line_grid32(xmajor ? ax : ay), an = ge_line_grid32(xmajor ? ay : ax);
+    int64_t bm = ge_line_grid32(xmajor ? bx : by), bn = ge_line_grid32(xmajor ? by : bx);
+    /* Relative to the first vertex's pixel, so every value stays small near the vertices. */
+    const int64_t pm = ge_line_floordiv(am, 32), pn = ge_line_floordiv(an, 32);
+    am -= 32 * pm; bm -= 32 * pm; an -= 32 * pn; bn -= 32 * pn;
+    *first = (int)pm;
+    *count = 0;
+    if (bm == am) return;
+    const int64_t dir = bm > am ? 1 : -1, last = ge_line_floordiv(bm, 32);
+    int64_t lo = 0, hi = last;
+    while (lo != hi && !ge_line_draws(am, an, bm, bn, lo)) lo += dir;
+    if (!ge_line_draws(am, an, bm, bn, lo)) return;
+    while (hi != lo && !ge_line_draws(am, an, bm, bn, hi)) hi -= dir;
+    *first = (int)(pm + lo);
+    *count = (int)((hi - lo) * dir + 1);
+}
+
 typedef enum GeCpuPhase {
     GE_CPU_LIST_TOTAL = 0,       /* inclusive; remaining phases partition this total */
     GE_CPU_COMMAND_DISPATCH,
@@ -961,6 +1093,11 @@ void      ge_cpu_profile_get(GeCpuProfileStats *out);
  * use an address twice (a non-indexed list, or a non-indexed strip with its rolling pair),
  * none counts. */
 extern unsigned long g_ge_vertex_cache_hits, g_ge_vertex_cache_misses, g_ge_vertex_cache_bypasses;
+/* Calls of the specular power light_vertex avoided, whole run: a term whose light or material
+ * specular colour is zero in every channel adds +0 for any finite power, so its power is not
+ * computed (#1296). A term whose coefficient is not positive takes ndh for its power and calls
+ * nothing either way, so its skip is not counted. */
+extern unsigned long g_ge_specular_skips;
 /* Vertex decodes, whole run, that read a vertex in VRAM from its host bytes after one check of
  * its span (ge_vram_quiet_span), in place of one read preparation per field. */
 extern unsigned long g_ge_vertex_vram_spans;
