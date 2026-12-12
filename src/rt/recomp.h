@@ -1725,6 +1725,13 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
  * whether that logic has stayed under 60 updates/s long enough to report (section 9.5).
  * sr_enhancement_logic_slowed() may be called from the presenter thread. */
 void sr_enhancement_register_updates(const volatile uint32_t *counter);
+/* A vblank_wait_test_first site (docs/ENHANCEMENT_CONTRACT.md section 9.2), from generated code at
+ * the site's jal to sceDisplayWaitVblankStart, after its delay slot, while SR_EXPERIMENTAL_60HZ=1 and
+ * the wait loop's VBLANK counter already passes its compare (src/rt/hle_display.c). Nonzero when waits
+ * are permitted: the call is then skipped, the thread blocks for 1 us as nk_ace_load_skip_wait's skip
+ * does (so ready threads of any priority run) and $v0 = 0. Where waits are not permitted it returns
+ * 0, so the stock call runs and returns CAN_NOT_WAIT. site and pc are the site's id and its jal. */
+int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc);
 /* From generated sr_register_all() once, before the package's data is applied, when a timing
  * package (category timing_frame_presentation) is built in and SR_EXPERIMENTAL_60HZ=1 turns it on
  * (#3946). It sets g_timing_package_on (ace.h), stamps the flight bundle's runtime.enhancements

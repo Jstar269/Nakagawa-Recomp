@@ -42833,6 +42833,125 @@ static void test_ge_set_callback_full_table_refuses(void) {
     }
 }
 
+/* #1300: a through-mode sprite whose corners lie off the pixel grid, as Hot Shots Tennis draws each
+ * glyph of its dialog text (a cell of its glyph atlas magnified and placed at fractional
+ * positions, bilinear). Each pixel whose centre lies inside the corners is covered, a centre on
+ * the first edge counting and one on the last not, and it samples the texture coordinate at its
+ * centre (PSP-GE-SAMPLE-001), measured from the corners themselves. Truncating the corners to whole
+ * pixels instead drew sharp, shifted text and covered a column too many. The sub-pixel rule is not
+ * PSP-measured; it is the one PPSSPP's software renderer draws that text with. Synthetic texture;
+ * the production path from sceGeListEnQueue through ge.c's software rasterizer. */
+static void test_ge_sprite_subpixel_corners(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t fb_base = 0x04000000u, fb_stride = 512u, fb_w = 480u, fb_h = 272u;
+    const uint32_t tex_base = 0x04100000u, dl_base = 0x08900000u, vtx_base = 0x08904000u;
+    const uint32_t bg = 0xFF102030u;
+    /* 8x8 texels: red follows u (32 per texel), green follows v */
+    for (uint32_t v = 0; v < 8u; v++)
+        for (uint32_t u = 0; u < 8u; u++)
+            MEM_W32(tex_base + (v * 8u + u) * 4u, 0xFF000000u | ((32u * v) << 8) | (32u * u));
+    #define W_FLOAT(addr, val) do { float _f = (val); uint32_t _u; memcpy(&_u, &_f, 4); MEM_W32((addr), _u); } while (0)
+    /* clear sprite: colour + position */
+    MEM_W32(vtx_base + 0x00, bg);
+    W_FLOAT(vtx_base + 0x04, 0.0f); W_FLOAT(vtx_base + 0x08, 0.0f); W_FLOAT(vtx_base + 0x0C, 0.0f);
+    MEM_W32(vtx_base + 0x10, bg);
+    W_FLOAT(vtx_base + 0x14, 480.0f); W_FLOAT(vtx_base + 0x18, 272.0f); W_FLOAT(vtx_base + 0x1C, 0.0f);
+    /* sprite A, bilinear: x 10.5..18.5, y 20.25..28.25 over texels 0..8 (a half and a quarter pixel off) */
+    W_FLOAT(vtx_base + 0x40, 0.0f); W_FLOAT(vtx_base + 0x44, 0.0f);
+    W_FLOAT(vtx_base + 0x48, 10.5f); W_FLOAT(vtx_base + 0x4C, 20.25f); W_FLOAT(vtx_base + 0x50, 0.0f);
+    W_FLOAT(vtx_base + 0x54, 8.0f); W_FLOAT(vtx_base + 0x58, 8.0f);
+    W_FLOAT(vtx_base + 0x5C, 18.5f); W_FLOAT(vtx_base + 0x60, 28.25f); W_FLOAT(vtx_base + 0x64, 0.0f);
+    /* sprite B, nearest: x 30.75..33.25, y 40.5..42.5, which covers centres 31.5 and 32.5 only */
+    W_FLOAT(vtx_base + 0x80, 0.0f); W_FLOAT(vtx_base + 0x84, 0.0f);
+    W_FLOAT(vtx_base + 0x88, 30.75f); W_FLOAT(vtx_base + 0x8C, 40.5f); W_FLOAT(vtx_base + 0x90, 0.0f);
+    W_FLOAT(vtx_base + 0x94, 8.0f); W_FLOAT(vtx_base + 0x98, 8.0f);
+    W_FLOAT(vtx_base + 0x9C, 33.25f); W_FLOAT(vtx_base + 0xA0, 42.5f); W_FLOAT(vtx_base + 0xA4, 0.0f);
+    #undef W_FLOAT
+
+    uint32_t *dl = (uint32_t *)SR_HOST(dl_base);
+    int p = 0;
+    #define DL_CMD(cmd, val) dl[p++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(val) & 0x00FFFFFFu)
+    DL_CMD(0x10, (vtx_base >> 8) & 0x000F0000u);
+    DL_CMD(0x13, 0); DL_CMD(0x4C, 0); DL_CMD(0x4D, 0);
+    DL_CMD(0x9C, fb_base & 0x00FFFFFFu);
+    DL_CMD(0x9D, fb_stride | ((fb_base & 0xFF000000u) >> 8));
+    DL_CMD(0xD2, 3);
+    DL_CMD(0x15, 0); DL_CMD(0x16, ((fb_h - 1) << 10) | (fb_w - 1));
+    DL_CMD(0xD4, 0); DL_CMD(0xD5, ((fb_h - 1) << 10) | (fb_w - 1));
+    DL_CMD(0x23, 0); DL_CMD(0x22, 0); DL_CMD(0x21, 0); DL_CMD(0x1E, 0);
+    DL_CMD(0xD3, 0x301);
+    DL_CMD(0x12, (7 << 2) | (3 << 7) | (1 << 23));
+    DL_CMD(0x01, vtx_base & 0x00FFFFFFu);
+    DL_CMD(0x04, (6 << 16) | 2);
+    DL_CMD(0xD3, 0);
+    DL_CMD(0xA0, tex_base & 0x00FFFFFFu);
+    DL_CMD(0xA8, 8 | ((tex_base & 0xFF000000u) >> 8));
+    DL_CMD(0xB8, (3 << 8) | 3);                    /* 8x8 */
+    DL_CMD(0xC0, 0); DL_CMD(0xC3, 3);              /* UV mapping, RGBA8888 */
+    DL_CMD(0xC7, 0x101);                           /* clamp u and v */
+    DL_CMD(0xC9, (1 << 8) | 3);                    /* replace, RGBA */
+    DL_CMD(0x1E, 1);
+    DL_CMD(0x12, (3 << 0) | (3 << 7) | (1 << 23)); /* float UV and position, through */
+    DL_CMD(0xC6, 0x101);                           /* bilinear */
+    DL_CMD(0xCB, 0);
+    DL_CMD(0x01, (vtx_base + 0x40) & 0x00FFFFFFu);
+    DL_CMD(0x04, (6 << 16) | 2);
+    DL_CMD(0xC6, 0);                               /* nearest */
+    DL_CMD(0xCB, 0);
+    DL_CMD(0x01, (vtx_base + 0x80) & 0x00FFFFFFu);
+    DL_CMD(0x04, (6 << 16) | 2);
+    DL_CMD(0x1E, 0);
+    DL_CMD(0x0F, 0);
+    DL_CMD(0x0C, 0);
+    #undef DL_CMD
+
+    memset(SR_HOST(fb_base), 0x5A, fb_stride * fb_h * 4u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = dl_base;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    expect((qid & 0xFF000000u) == 0x35000000u, "sub-pixel sprites: the list is queued");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    expect(sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u, "sub-pixel sprites: the list completes");
+    const uint32_t *fb = (const uint32_t *)SR_HOST(fb_base);
+
+    /* Sprite A covers x 10..17 and y 20..27 (centres 10.5 .. 17.5 and 20.5 .. 27.5). Pixel x samples
+     * u = x - 10, so the bilinear taps are texels x - 11 and x - 10 at 8/16 each (clamped at 0);
+     * pixel y samples v = y - 19.75: taps y - 21 and y - 20, the second at 12/16. Red depends on u
+     * alone and green on v alone, so each is the 1/16-weighted pair divided by 16, truncated. */
+    int a_exact = 1;
+    for (int y = 19; y <= 28; y++) {
+        for (int x = 9; x <= 18; x++) {
+            uint32_t want = bg;
+            if (x >= 10 && x <= 17 && y >= 20 && y <= 27) {
+                const int i0 = x - 11 < 0 ? 0 : x - 11, i1 = x - 10;
+                const int j0 = y - 21 < 0 ? 0 : y - 21, j1 = y - 20;
+                const uint32_t r = (uint32_t)((32 * i0 * 8 + 32 * i1 * 8) / 16);
+                const uint32_t g = (uint32_t)((32 * j0 * 4 + 32 * j1 * 12) / 16);
+                want = 0xFF000000u | (g << 8) | r;
+            }
+            if (fb[(uint32_t)y * fb_stride + (uint32_t)x] != want && a_exact) {
+                a_exact = 0;
+                fprintf(stderr, "sub-pixel sprite A: pixel (%d,%d) = 0x%08x, want 0x%08x\n",
+                        x, y, fb[(uint32_t)y * fb_stride + (uint32_t)x], want);
+            }
+        }
+    }
+    expect(a_exact, "a bilinear sprite at x 10.5..18.5, y 20.25..28.25 covers the pixel centres inside its "
+                    "corners and samples each at its centre: half-texel blends in u, 12/16 in v (#1300)");
+    /* Sprite B, nearest: pixel 31 samples u = (31.5 - 30.75) * 8 / 2.5 = 2.4 (texel 2) and pixel 32
+     * u = 5.6 (texel 5); row 40 samples v = (40.5 - 40.5) * 4 = 0 and row 41 v = 4. */
+    const uint32_t b31_40 = 0xFF000000u | (0u << 8) | 64u, b32_41 = 0xFF000000u | (128u << 8) | 160u;
+    expect(fb[40u * fb_stride + 30u] == bg, "the nearest sprite from x 30.75 leaves pixel 30 (centre 30.5) uncovered");
+    expect(fb[40u * fb_stride + 33u] == bg, "the nearest sprite to x 33.25 leaves pixel 33 (centre 33.5) uncovered");
+    expect(fb[40u * fb_stride + 31u] == b31_40, "pixel (31,40) shows texel (2,0) from its centre's coordinate");
+    expect(fb[41u * fb_stride + 32u] == b32_41, "pixel (32,41) shows texel (5,4) from its centre's coordinate");
+    expect(fb[42u * fb_stride + 31u] == bg, "a centre on the bottom edge (y 42.5) is not covered");
+    expect(fb[39u * fb_stride + 31u] == bg, "the row above the top edge is not covered");
+}
+
 static void test_ge_guest_sentinel(void) {
     CpuState cpu;
     reset_fixture();
@@ -80746,6 +80865,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_under_psp_callback_dispatch();
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
+    test_ge_sprite_subpixel_corners();
     test_ge_unset_callback_refuses_out_of_range_ids();
     test_ge_set_callback_full_table_refuses();
     test_hle_hot_log_switches_are_cached();

@@ -654,13 +654,14 @@ native-core-tests: ge-aa-line-mutants
 # bilinear filtering, 6 samples at the pixel's centre, 7 drops the size / 512 scale, 8 moves the
 # texel point along the line, 9 applies the coverage after the texture function, 10 measures the
 # distance to the line in float32 instead of on the 1/16 grid, 11 scales u by the texture's height,
-# 12 flips the side of a line drawn in reverse and 13 applies the coverage before flat shading
-# picks the alpha. Each builds its own ge.c object and binary in its own subdirectory and must fail
-# with its own message.
+# 12 flips the side of a line drawn in reverse, 13 applies the coverage before flat shading picks
+# the alpha, 14 counts a segment that ends on a pixel's diamond as leaving it before its end and 15
+# steps (int) len pixels from the first vertex's instead of the diamond-exit rule (#3340). Each
+# builds its own ge.c object and binary in its own subdirectory and must fail with its own message.
 ge-aa-line-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-aa-line-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
 		case $$m in \
 			1|2) kill="FAIL aa_line\[alpha-through\]: a coverage alpha is not the measured one";; \
 			3|5|8) kill="FAIL aa_line\[texel-nearest-through\]: a texel is not the measured one";; \
@@ -670,6 +671,8 @@ ge-aa-line-mutants: $(RT_GE_O)
 			11) kill="FAIL aa_line\[texel-256\]: a texel is not the measured one";; \
 			12) kill="FAIL aa_line\[texel-reverse\]: a texel is not the measured one";; \
 			13) kill="FAIL aa_line\[alpha-flat-shading\]: a coverage alpha is not the rule's";; \
+			14) kill="FAIL line_pixels\[py13-through-plain\]: a pixel the segment never leaves the diamond of was drawn";; \
+			15) kill="FAIL line_pixels\[st-through-plain\]: a pixel the segment leaves the diamond of was not drawn";; \
 			*) kill="FAIL aa_line\[replace-rgba\]: a pixel's alpha after the texture function is not the measured one";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m.o; \
@@ -681,6 +684,46 @@ ge-aa-line-mutants: $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "antialiased-line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "antialiased-line mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "ge-aa-line-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+native-core-tests: ge-specular-skip-mutants
+
+# ge-specular-skip-mutants — the selftest's black-specular cases (#1296) must kill each
+# SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 1 also skips a power above 1, so a black term whose power
+# is infinite no longer turns the vertex non-finite; 2, 4 and 5 leave the green, blue or red
+# channel untested, so a material specular of that channel alone is dropped; 3 tests the
+# specular colour register where MATERIALUPDATE takes the vertex colour; 6 never skips, which
+# only the skip count shows; 7 counts a skip where the coefficient is nonpositive, so no power
+# was ever due. Each builds its own ge.c object and binary and must fail the expected checks.
+ge-specular-skip-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-specular-skip-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6 7; do \
+		case $$m in \
+			1) kill="FAIL specular_skip\[infinite-power\]: a vertex whose specular power is infinite was drawn";; \
+			2) kill="FAIL specular_skip\[green-material\]: a lit colour is not the specular term's";; \
+			3) kill="FAIL specular_skip\[vertex-colour\]: a lit colour is not the specular term's";; \
+			4) kill="FAIL specular_skip\[blue-material\]: a lit colour is not the specular term's";; \
+			5) kill="FAIL specular_skip\[red-material\]: a lit colour is not the specular term's";; \
+			6) kill="FAIL specular_skip\[mixed-lights\]: a black specular term's power was computed";; \
+			*) kill="FAIL specular_skip\[black-material-coef0\]: a power call no path makes was counted as avoided";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_SPECULAR_SKIP_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "specular skip mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m failed for another reason" >&2; exit 1; fi; \
+		expected=1; \
+		if test $$m -eq 7; then \
+			negative="FAIL specular_skip\[black-material-coef-negative\]: a power call no path makes was counted as avoided"; \
+			if ! grep -Eq "$$negative" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m missed the negative coefficient case" >&2; exit 1; fi; \
+			expected=2; \
+		fi; \
+		if test $$(grep -c "^FAIL " $$bin.log) -ne $$expected; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
+		echo "ge-specular-skip-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # ge-tnl-census-selftest -- why ge.c keeps its own T&L for a PRIM it could offer to the GPU T&L
@@ -1929,7 +1972,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	done
 
 # gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
-# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# breaks the textured line path one way: 1 draws one pixel past ge_line_span's last, 2 samples each pixel at its
 # leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
 # major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of

@@ -1128,6 +1128,12 @@
         "player"
       ]
     },
+    "MIGRATION_PATH_TOO_LONG": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_PLAN_IO": {
       "stage": "run",
       "in": [

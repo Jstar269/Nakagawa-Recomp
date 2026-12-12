@@ -148,6 +148,26 @@ so use the table to find the key.
 game's own save feature before **Quit to library**: anything the game has not saved is lost. If a game stays on a
 black screen, go back to its library page and choose **Stop game**.
 
+### Turn on Ace mode
+
+Ace is the reason we recommend Hot Shots Tennis: the game's logic runs 60 times a second instead of 30, from a
+package made for this game, with the Enhanced picture options on top. The player starts every game in its library
+default, **Authentic**, which is the game as it shipped. Play one match that way first, so you know the game works on
+your PC, then turn Ace on:
+
+1. Quit to the library and open the game's page. Scroll down to the **Enhancements** card; it sits below
+   **What to expect**, under the **PLAY** button.
+2. Choose **PLAY MODE: AUTHENTIC (LIBRARY DEFAULT)**. Each press moves to the next mode: Authentic, then Enhanced,
+   then Ace. Stop when it reads **PLAY MODE: ACE**. A **60 FPS GAME LOGIC: ON** button appears beside it.
+3. The badge at the top changes to **NEEDS SETUP**, and the package card says the enhanced runtime package is
+   missing. That is expected: Ace is a second build of the game. Choose **BUILD PACKAGE**. It compiles only the parts
+   that differ and reuses the rest; in our run on 2026-12-10 it compiled 43 of 184 parts and took about nine minutes
+   on a busy 24-thread PC. Then choose **PLAY**.
+
+The page then reads **READY** again, and the game's logic runs 60 times a second. To go back, press **PLAY MODE**
+again until it reads **AUTHENTIC (LIBRARY DEFAULT)**. The first package is kept, so the badge reads **READY** at once
+and the game plays without a rebuild.
+
 ## 7. Find and protect your saves
 
 After you close the game, open its card, choose **Saves**, then **Open save folder**.

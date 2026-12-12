@@ -277,7 +277,10 @@ void nk_memstick_save_plan_free(NkMemstickSavePlan *plan);
 /* Apply the group starting with first_unit. The caller holds the stick lock and
  * supplies its original plan. Validate its source fingerprints before copying.
  * The existing moving-record and no-active-stick guards still apply. Refuse
- * plans with unreadable sources until the controller resolves those sources. */
+ * plans with unreadable sources until the controller resolves those sources.
+ * PATH_TOO_LONG: a folder or file some version of the group would create, in its scratch
+ * copy or at Memory Stick.moving/<parent>/<name>/... or Kept copies/<slot>/<parent>/<name>/...,
+ * would pass the platform limit; no version of the group is written. */
 NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
                                                       const NkMemstickSavePlan *plan,
                                                       size_t first_unit);
@@ -293,7 +296,11 @@ NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
  * max_groups limits new work per call (0 means all remaining groups).
  * The caller holds the stick lock for both operations. COPIED means success.
  * Only a successful resume sets *complete, which covers this plan's scope.
- * The outer layout remains MOVING. Neither operation promotes the stick. */
+ * The outer layout remains MOVING. Neither operation promotes the stick.
+ * PATH_TOO_LONG from begin: a journal file, a source record or a folder or file of some
+ * unit's copy (as for nk_memstick_replay_savedata) would pass the platform limit; the
+ * journal is not written. nk_memstick_prepare_shared and nk_memstick_open_shared name it
+ * SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG before writing the first layout record. */
 NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root,
                                                           const NkMemstickSavePlan *plan);
 NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_root,
@@ -316,7 +323,11 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
  * version. A retry verifies any output before completing a confirmed intent.
  * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
  * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
- * pass the platform limit; nothing is written. */
+ * pass the platform limit; nothing is written. The offer above reports the same code
+ * when the journal folder, the intent or the receipt path itself cannot be named (with a
+ * nine-character slot such as TEST00003, a saves folder of NK_MAX_PATH - 109 or longer where
+ * the host limit is NK_MAX_PATH; a longer slot, which the journal folder carries, moves the
+ * threshold in by its extra characters). */
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
