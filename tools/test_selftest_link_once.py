@@ -7,7 +7,7 @@
 it compiled changed, or when the command line differs from the one recorded after its last link.
 These cases run the real ``hle-thread-selftest-build`` rule with a stand-in compiler that records
 every invocation, so no 81k-line harness is compiled: they count links and prove that each input
-that must force one does (a flag, the compiler, a header the link read), and that an unchanged
+that must force one does (a flag, the compiler, a header the compiler read), and that an unchanged
 second run links nothing. A case that reused the old executable after such a change would fail.
 """
 
@@ -28,11 +28,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import scratch_dir  # noqa: E402
 
-#: The stand-in compiler. It writes the file named by ``-o``; a compile (``-c``) with a dependency
-#: file writes that file; a link that asks for its dependencies on stdout (``-MF -``) prints one rule
-#: for its output naming the extra header the test names in NK_STUB_HEADER (only the link reads it:
-#: a header newer than the executable must relink it through the link's own dependency file, not
-#: through an object that was compiled again). Every call is logged.
+#: The stand-in compiler logs every call and writes GCC-style dependencies for each object.
 STUB = textwrap.dedent(
     """\
     import os, sys
@@ -50,19 +46,10 @@ STUB = textwrap.dedent(
     if "-MF" in args:
         target = args[args.index("-MT") + 1]
         dep = args[args.index("-MF") + 1]
-        if dep == "-":
-            noise = os.environ.get("NK_STUB_NOISE")
-            if noise:
-                sys.stdout.write("/usr/bin/ld: x.o: in function `f':\\nx.c:(.text+0x1): warning: dangerous\\n")
-            sys.stdout.write(target + ": " + os.environ.get("NK_STUB_HEADER", "") + "\\n")
-            if noise:
-                sys.stdout.write("/usr/bin/ld: x.o: note: the message above does not take linker garbage collection into account\\n")
-                # What -Wl,-M prints: rows that start with a space, after the dependency rule.
-                sys.stdout.write("Linker script and memory map\\n .text           0x0000000000401000       0x7a x.o\\n                0x0000000000401000                main\\n")
-        else:
-            # A compile of a prerequisite object does not read the link-only header.
-            with open(dep, "w", encoding="utf-8") as handle:
-                handle.write(target + ":\\n")
+        source = args[args.index("-c") + 1]
+        header = os.environ["NK_STUB_HEADER"] if source == "tests/native/hle_thread_selftest.c" else ""
+        with open(dep, "w", encoding="utf-8") as handle:
+            handle.write(target + ": " + header + "\\n")
     """
 )
 
@@ -89,7 +76,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         for name in ("cc_a.py", "cc_b.py"):
             (cls.tmp / name).write_text(STUB, encoding="utf-8")
         cls.header = cls.tmp / "extra.h"
-        cls.header.write_text("// a header the link read\n", encoding="utf-8")
+        cls.header.write_text("// a header the compiler read\n", encoding="utf-8")
         cls.standin = None
         gcc = shutil.which("gcc")
         if gcc is not None:
@@ -159,13 +146,17 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         other = self.links(self.build("compiler", cc="cc_b.py"))
         self.assertEqual(len(other), 1, "a different compiler must not reuse the old executable")
 
-    def test_a_newer_header_the_link_read_links_again(self) -> None:
+    def test_a_newer_header_recompiles_its_object_and_relinks(self) -> None:
         self.assertEqual(len(self.links(self.build("header"))), 1)
         self.assertEqual(self.build("header"), [])
         newer = time.time() + 60  # later than the executable, whatever the builds' own times
         os.utime(self.header, (newer, newer))
         try:
-            again = self.links(self.build("header"))
+            calls = self.build("header")
+            again = self.links(calls)
+            compiles = [line for line in calls if line.startswith("compile ")]
+            self.assertEqual(len(compiles), 1, calls)
+            self.assertTrue(compiles[0].endswith("/tests/native/hle_thread_selftest.o"), compiles)
         finally:
             earlier = time.time() - 60
             os.utime(self.header, (earlier, earlier))
@@ -215,15 +206,27 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         self.assertEqual(list((self.tmp / "dry").glob("hle_thread_selftest.exe*")), [])
         self.assertEqual(len(self.links(self.build("dry"))), 1, "a dry run before must not make the real link look done")
 
-    def test_linker_output_on_stdout_does_not_break_the_dependency_file(self) -> None:
-        """GNU ld prints a note to stdout after a warning; the link's stdout is the dependency file (#4200)."""
-        noisy = ("NK_STUB_NOISE=1",)
-        self.assertEqual(len(self.links(self.build("noise", extra=noisy))), 1)
-        self.assertEqual(self.build("noise", extra=noisy), [], "make must read the dependency file and find nothing to do")
-        text = (self.tmp / "noise" / "hle_thread_selftest.exe.link-deps").read_text(encoding="utf-8")
-        self.assertNotIn("/usr/bin/ld", text)
-        self.assertNotIn(".text", text, "a linker map row is not a dependency")
-        self.assertIn(self.header.as_posix(), text, "the header the link read is still listed")
+    def test_switching_back_to_cached_plain_objects_relinks_the_shared_executable(self) -> None:
+        self.assertEqual(len(self.links(self.build("switch"))), 1)
+        variant = ("HLE_AOT_BOUNDARY_SELFTEST=1",)
+        self.assertEqual(len(self.links(self.build("switch", extra=variant))), 1)
+        calls = self.build("switch")
+        self.assertEqual(len(self.links(calls)), 1, "the last binary contains the AOT variant")
+        self.assertFalse(any(line.startswith("compile ") for line in calls), calls)
+
+    def test_generic_title_run_reuses_the_thread_link_and_configured_run_keeps_its_own(self) -> None:
+        if self.standin is None:
+            self.skipTest("TOOLCHAIN_MISSING: GCC stand-in unavailable")
+        runner = (f"NK_STUB_EXE={self.standin.as_posix()}", "hle-title-selftest-one")
+        first = self.build("combined", extra=runner)
+        self.assertEqual(len(self.links(first)), 1)
+        self.assertFalse(any("hle_title_production_selftest" in line for line in first), first)
+        self.assertEqual(self.build("combined", extra=runner), [], "thread and generic need no new link")
+        configured = (*runner, "HLE_TITLE_CONFIG=fixture-a")
+        first = self.build("combined", extra=configured)
+        self.assertEqual([line for line in first if line.startswith("link ")],
+                         [f"link {(self.tmp / 'combined').as_posix()}/hle_title_production_selftest_fixture-a.exe"])
+        self.assertEqual(self.build("combined", extra=configured), [], "unchanged configured objects and link")
 
     # Windows runs `<exe>.cmd` (any PATHEXT suffix) in place of `<exe>`: a recipe line that names the
     # executable without a shell resolves the name the way cmd.exe does, so a record file beside the
@@ -392,42 +395,31 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
                 self.assertRegex(failed.stderr, r"\bError 7\b")
 
     def test_a_linker_map_on_stdout_does_not_break_a_real_link(self) -> None:
-        """A real compile and link with ``-Wl,-M`` (the map goes to stdout, after the dependency rules) through
-        the build's own two helpers: make must read the dependency file the second time (#4200 review)."""
+        """Linker stdout is independent of the real object dependencies (#4200)."""
         gcc = shutil.which("gcc")
         if gcc is None:
             raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc not on PATH")
-        text = (ROOT / "mk" / "build_common.mk").read_text(encoding="utf-8")
-        helpers = [line for line in text.splitlines() if line.startswith(("nk_link_depflags =", "nk_keep_rules ="))]
-        self.assertEqual(len(helpers), 2)
         folder = self.tmp / "realmap"
         folder.mkdir(exist_ok=True)
         (folder / "a.h").write_text("#define A 1\n", encoding="utf-8")
-        (folder / "a.c").write_text('#include "a.h"\nint f(void) { return A; }\n', encoding="utf-8")
-        (folder / "b.c").write_text("int f(void);\nint main(void) { return f() - 1; }\n", encoding="utf-8")
-        makefile = folder / "Makefile"
-        python = sys.executable if " " not in sys.executable else "python"
-        makefile.write_text(
-            "\n".join([
-                f"PYTHON = {Path(python).as_posix()}",
-                *helpers,
-                "OUT = out.exe",
-                "$(OUT): a.c b.c a.h",
-                "\tgcc -Wl,-M -o $(OUT) a.c b.c $(call nk_link_depflags,$@) > $@.link-deps.tmp",
-                "\t$(call nk_keep_rules,$@.link-deps.tmp,$@.link-deps,$@)",
-                "-include $(OUT).link-deps",
-                "",
-            ]),
-            encoding="utf-8",
-        )
-        first = subprocess.run([self.make, "-s", "-C", str(folder)], capture_output=True, text=True, timeout=300)
+        source = folder / "a.c"
+        source.write_text('#include "a.h"\nint main(void) { return A - 1; }\n', encoding="utf-8")
+        command = [
+            self.make, "--no-print-directory", f"BUILD_ROOT={folder.as_posix()}",
+            f"BUILD_DIR={folder.as_posix()}", "CC=gcc", "GAME_NAME=ci",
+            f"HLE_THREAD_SELFTEST_INPUTS={source.as_posix()}", "LDFLAGS=-Wl,-M", "LIBS=",
+            "hle-thread-selftest-build",
+        ]
+        first = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        listed = (folder / "out.exe.link-deps").read_text(encoding="utf-8")
+        self.assertIn("Linker script and memory map", first.stdout)
+        listed = (folder / "selftest-obj/hle_thread_selftest/abs/a.d").read_text(encoding="utf-8")
         self.assertIn("a.h", listed)
         self.assertNotIn("Linker script and memory map", listed)
-        second = subprocess.run([self.make, "-C", str(folder)], capture_output=True, text=True, timeout=300)
+        second = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-        self.assertIn("up to date", second.stdout, "the second make read the dependency file and found nothing to do")
+        self.assertNotIn("Linker script and memory map", second.stdout, "the unchanged executable was relinked")
+
 
 
 if __name__ == "__main__":

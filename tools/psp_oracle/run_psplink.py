@@ -877,6 +877,8 @@ class _CaseProgress:
     unload_attempted: bool = False
     unload_status: str | None = None
     recorded: bool = False
+    # The teardown's `exprint` result once issued, so a later host error still evaluates it.
+    exprint: tuple[int | None, str, str, str] | None = None
 
 
 def _host_error_summary(exc: BaseException) -> str:
@@ -2700,6 +2702,8 @@ class PsplinkCampaignRunner:
                         self.intervention_case_id = cases[local_index - 1].case_id
                     self.resume_case_index = case_index
                 return False
+        if local_index == 0 and not self._boot_has_no_exception(case_index):
+            return False
         case_host0_log = (
             _campaign_host0_log_path(host0_path, case.case_id)
             if isinstance(host0_path, Path) else None
@@ -2932,6 +2936,7 @@ class PsplinkCampaignRunner:
         after_unload, s2_problem = self._take_snapshot()
         shell_qualified = self._shell_qualified()
         exprint = self._request("exprint", self.cleanup_timeout)
+        progress.exprint = exprint
         host0_roundtrip_ok = self._verify_host0_roundtrip()
         probe_succeeded = self._probe_case_succeeded(
             case,
@@ -3068,6 +3073,35 @@ class PsplinkCampaignRunner:
         self.state = "READY"
         return True
 
+    def _boot_has_no_exception(self, case_index: int) -> bool:
+        """#3471: read `exprint` before a session's first launch; False stops the session.
+
+        PSPLink keeps the first exception of a boot and repeats it, so a boot that already
+        faulted must launch nothing: a launch would run on it and its teardown would blame
+        the probe for the stale frame. Nothing launched, so the queue position is kept.
+        A missing or incomplete reply does not stop here: the case's teardown re-checks it.
+        """
+
+        exprint = self._request("exprint", self.cleanup_timeout)
+        if self.terminal_reason is not None:
+            return False
+        status, _issue, fields = evaluate_exception_report(exprint[3], exprint[1])
+        if status == "BLOCKED":
+            self.recovery_events.append(
+                f"EXPRINT: no complete reply before the first launch (command status {exprint[3]}); "
+                "the case's own teardown check repeats it"
+            )
+        if status != "FAIL":
+            return True
+        self._physical_intervention(
+            f"PSPLink exprint reports an exception before the first launch "
+            f"({_exception_report_summary(fields)}); nothing was launched and a newer qualified "
+            "device boot is required before continuing (a soft reset after a deliberate "
+            "exception, a power cycle if the console hangs)"
+        )
+        self.resume_case_index = case_index
+        return False
+
     def _contain_case_error(
         self,
         case: CampaignCase,
@@ -3127,6 +3161,27 @@ class PsplinkCampaignRunner:
                 f"host-side teardown attempt failed: {_host_error_summary(teardown_exc)}"
             )
             clean = False
+        # #3471: an exception PSPLink caught during the case is not cleaned up by a clean
+        # unload; evaluate the `exprint` reply here exactly as the teardown check does.
+        exception_summary: str | None = None
+        try:
+            exprint = progress.exprint or self._request("exprint", self.cleanup_timeout)
+            exprint_status, exprint_issue, exprint_fields = evaluate_exception_report(
+                exprint[3], exprint[1]
+            )
+            teardown["exprint_status"] = exprint_status
+            teardown["exprint_command_status"] = exprint[3]
+            teardown["exprint_reply"] = exprint[1]
+            teardown["exprint_exception"] = exprint_fields if exprint_status == "FAIL" else None
+            if exprint_issue is not None:
+                teardown["issues"].append(exprint_issue)
+            if exprint_status == "FAIL":
+                clean = False
+                exception_summary = _exception_report_summary(exprint_fields)
+        except Exception as exprint_exc:  # noqa: BLE001 - containment must not raise
+            teardown["issues"].append(
+                f"host-side exprint check failed: {_host_error_summary(exprint_exc)}"
+            )
         teardown["post_error_teardown_clean"] = clean
         self.intervention_case_id = case.case_id
         self.resume_case_index = case_index + 1
@@ -3137,6 +3192,13 @@ class PsplinkCampaignRunner:
             self.recovery_events.append(
                 f"HOST_ERROR: {case.case_id} teardown verified clean after the error; "
                 "the case is recorded as interrupted and needs no power cycle"
+            )
+        elif exception_summary is not None:
+            self._physical_intervention(
+                f"host-side error during {case.case_id}, and PSPLink exprint reported an "
+                f"exception ({exception_summary}); a newer qualified device boot is required "
+                "before continuing (a soft reset after a probe's deliberate exception, a power "
+                "cycle if the console hangs)"
             )
         else:
             self._physical_intervention(

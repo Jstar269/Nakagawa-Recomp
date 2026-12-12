@@ -256,11 +256,14 @@ def _settings_sentence(settings: list[dict[str, Any]]) -> str:
         # Whether the build decrypted the disc's own program; an older run didn't say.
         decrypt = {True: ", decrypting each disc's program",
                    False: ", without decrypting"}.get(cast(bool, row.get("decrypt")), "")
-        parts.append(f"{_number(row['discs'])} built from {commit}, with {budget} and {launch}"
+        # The count is every disc run with these settings, whatever its outcome: "built" would
+        # count the ones in Does not build as built too (#4090).
+        noun = "disc" if row["discs"] == 1 else "discs"
+        parts.append(f"{_number(row['discs'])} {noun} run at {commit}, with {budget} and {launch}"
                      f"{decrypt}")
     sentence = "; ".join(parts) + "."
     if len(settings) > 1:
-        sentence += (" These discs were not all built with the same settings, so compare this "
+        sentence += (" These discs were not all run with the same settings, so compare this "
                      "summary with another only row by row of the same settings.")
     return sentence[0].upper() + sentence[1:]
 
@@ -271,7 +274,8 @@ def render_markdown(summary: dict[str, Any], date: str) -> str:
     lines = [
         DOC_BEGIN,
         "",
-        f"Whole library, {date}: {_number(summary['counted'])} disc images counted. "
+        f"Whole library, {date}: {_number(summary['counted'])} "
+        f"{'disc image' if summary['counted'] == 1 else 'disc images'} counted. "
         + _settings_sentence(summary["settings"]),
         "`tools/library_build.py` gives each disc one hidden first launch with no input.",
         "",

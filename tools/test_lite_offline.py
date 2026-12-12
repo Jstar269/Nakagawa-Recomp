@@ -21,7 +21,9 @@ RT = ROOT / "src" / "rt"
 # The HLE registry the probe registers through, and the ad-hoc network HLE it refuses.
 HLE_REGISTRY = ROOT / hle_sources.defining_file("sr_hle_register")
 HLE_NETWORK = ROOT / hle_sources.defining_file("adhoc_online_mode")
-LITE_CFLAGS = ("-std=gnu11", "-O2", "-D__3DS__", "-DSR_LITE_COMPACT_MEMORY",
+# The 3DS contained-delete backend includes <3ds.h>, which a Linux host does not have:
+# SR_CD_TEST_FAT selects the same backend over libc, as its own host tests do.
+LITE_CFLAGS = ("-std=gnu11", "-O2", "-D__3DS__", "-DSR_LITE_COMPACT_MEMORY", "-DSR_CD_TEST_FAT",
                "-ffunction-sections", "-fdata-sections", f"-I{RT}",
                f"-I{ROOT / 'src/core'}", f"-I{RT / 'atrac3p'}")
 PROBE = r"""

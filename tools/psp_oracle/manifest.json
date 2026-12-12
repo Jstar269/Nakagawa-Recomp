@@ -3252,6 +3252,77 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-XFER-MIRROR-001",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "ctl-enq-empty",
+          "ctl-enq-ram",
+          "ctl-dst-plain",
+          "dst-cross-0420",
+          "dst-in-0420",
+          "dst-in-0460",
+          "dst-cross-0440",
+          "ctl-src-plain",
+          "src-cross-0420",
+          "src-in-0420",
+          "src-in-0460",
+          "src-cross-0440",
+          "gx-restore",
+          "ge-transfer-mirror-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-09 (UTC) PSP-3000 single-case run (system software 6.61, PSPLink, pspver 0x06060110 (\"6.6.1\") in the game context, boot 314) of commit beabf427d, case ge-transfer-mirror: 14 records (13 rows and the done record), all PASS, and the console's exception print was clean. Both no-VRAM controls finished (an empty list; a 64x4 RAM-to-RAM transfer, 256 of 256 words copied). Every 32-bit block transfer, RAM to VRAM and VRAM to RAM, put each word at the physical VRAM place a CPU access to its guest address uses (PSP-VRAM-MIRROR-001's CPU view): through the 0x04200000 view (offset ^ 0x2040) and the 0x04600000 view, 256 of 256 words at that place and none at the linear one; a 128x17 rectangle from 0x041fdf00 crossing 0x04200000 put its 0x40 mirror words at offset ^ 0x2040 and its 0x840 plain words in place; one from 0x043fdf00 crossing 0x04400000 put its 0x840 words in the 0x04200000 view at that view's place and its 0x40 plain words in place. No word was missing, unexpected or duplicated, no granule outside a cell's window changed, every list went idle, and every 256-byte VRAM granule read back as before the first write. The 2026-12-08 attempts of earlier commits took an exception in the enqueue: their lists wrote the texture registers 0xa0, 0xa8, 0xa1 and 0xa9 where the transfer registers belong. The raw stream stays in the private campaign directory.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_transfer_mirror.prx",
+        "apis": [
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceGeEdramGetAddr",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceIoClose",
+          "sceIoOpen",
+          "sceIoWrite",
+          "sceKernelDeleteThread",
+          "sceKernelExitThread",
+          "sceKernelGetThreadId",
+          "sceKernelSleepThread",
+          "sceKernelWaitThreadEnd",
+          "sceKernelWakeupThread",
+          "PSP GE block transfer (TRANSFERSRC/DST, TRXKICK)"
+        ],
+        "diagnostic_case_ids": [
+          "ge-transfer-mirror"
+        ],
+        "case_ids": [
+          "ctl-enq-empty",
+          "ctl-enq-ram",
+          "ctl-dst-plain",
+          "dst-cross-0420",
+          "dst-in-0420",
+          "dst-in-0460",
+          "dst-cross-0440",
+          "ctl-src-plain",
+          "src-cross-0420",
+          "src-in-0420",
+          "src-in-0460",
+          "src-cross-0440",
+          "gx-restore",
+          "ge-transfer-mirror-done"
+        ],
+        "invariant": "#3578: where a GE block transfer (TRANSFERSRC/SRCW, TRANSFERDST/DSTW, positions 0, TRANSFERSIZE, TRXKICK 32-bit) reads and writes when its rectangle lies in or crosses the 0x04200000 and 0x04600000 VRAM views. Two controls queue lists that touch no VRAM (FINISH and END only; a 64x4 RAM-to-RAM transfer), each record written before the next list is queued. Then five destination cells (RAM to VRAM) and five source cells (VRAM to RAM): a plain-view control 64x4 at 0x04100000; 128x17 at stride 128 from 0x041fdf00 and from 0x043fdf00; 64x4 at stride 128 from 0x04201fc0 and from 0x04601fc0. Each tagged word found is counted at the CPU-view place of its guest address, the linear place, both, or neither, with missing, unexpected and duplicated words, the cell's window size and the changed 256-byte granules outside it; gx-restore counts granules that differ from before the first VRAM write.",
+        "issues": [
+          3578
+        ],
+        "risk": "low; game context only: per the #3343 rule it runs only when sceDisplayGetFrameBuf succeeds and reports no framebuffer scanned out, and any scanout (one at 0x04000000 included) or a failed query makes every record SKIP before the GE or VRAM is touched; no VRAM row runs unless the RAM-to-RAM control finishes with all 256 words copied (if it finishes with fewer, it is FAIL and every later row SKIP with 0xa5a50100; if its enqueue is refused (FAIL) or its wait times out (TIMEOUT), every later row is SKIP with 0xa5a5a5a5, as every row after the empty list is when that list does not finish); VRAM writes only inside each cell's window (the transferred words and one 256-byte granule on each side), saved to a static buffer first and written back; bounded waits with sceGeBreak; the module refuses to stop while a list may still be queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-RASTER-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
@@ -8480,6 +8551,24 @@
       "issues": [341],
       "risk": "medium; a successful self-unload ends the helper's thread and may fault the launch; the argp-past-RAM form runs last, each form has a durable step before it",
       "reset": "one PRX launch with the helper PRX beside it on host0; a fresh boot before the next launch"
+    },
+    {
+      "id": "PSP-HLE-MODULE-NOSTART-001",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["nostart-load-query", "nostart-start", "nostart-unload-started", "nostart-unload-started-stop", "nostart-stop-unload", "nostart-stop-loaded", "nostart-start-twice", "nostart-reload-loaded", "nostart-reload-started", "nostart-reload-after-unload", "nostart-lib-load-start", "nostart-lib-reload-started", "nostart-lib-unload-started", "stoponly-load-query", "stoponly-unload-started", "stoponly-unload-started-stop", "stoponly-stop-unload", "nostart-cleanup"],
+      "measurement_note": "Measured by the 2026-12-08 PSP-3000 single-case run (firmware 6.61, which pspver reports as 6.6.0 in the XMB context; PSPLink v3.2.1; boot 302, XMB context) of commit ef9efd3df, case hle-module-nostart: 18 records and the done record, all PASS, teardown PASS, no exception report. The three helpers are linked without crt0: a start-less helper (module_info only), the same with one library export, and a stop-only helper (module_stop only, which writes a marker and returns 0). For the start-less helper: sceKernelQueryModuleInfo gave entry_addr 0xffffffff and nsegment 1, and sceKernelGetModuleIdByAddress answered right after the load; sceKernelStartModule returned the UID and wrote status 0; sceKernelUnloadModule right after the start returned 0x80020138 (NOT_REMOVABLE) and the module stayed (its query returned 0); sceKernelStopModule of the started module returned 0 and wrote no status; the unload after the stop returned the UID, and sceKernelGetModuleIdByAddress afterwards answered 0x8002012e. A stop before any start returned 0x80020134 and wrote no status; an unload of a never-started module returned the UID; a second sceKernelStartModule returned 0x80020001 and wrote no status. A second load of the same path while the first instance was loaded or started succeeded with a new UID and an image at the first one's text address + 0x200; a load after an unload got a new UID and reused the text address. The library helper behaved as the start-less one, and its second load succeeded with the library export declared twice. The stop-only helper: an unload while started returned 0x80020138 and did not run module_stop; sceKernelStopModule returned 0 with status 0 and module_stop ran once with argument size 4; the unload after it returned the UID. Not tested: the game context, a helper with a module_start, a module_stop that returns nonzero. The raw stream and the decoded tables stay in the private campaign directory.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_module_nostart.prx",
+      "apis": ["sceKernelLoadModule", "sceKernelQueryModuleInfo", "sceKernelGetModuleIdByAddress", "sceKernelStartModule", "sceKernelStopModule", "sceKernelUnloadModule"],
+      "diagnostic_case_ids": ["hle-module-nostart"],
+      "case_ids": ["nostart-load-query", "nostart-start", "nostart-unload-started", "nostart-unload-started-stop", "nostart-stop-unload", "nostart-stop-loaded", "nostart-start-twice", "nostart-reload-loaded", "nostart-reload-started", "nostart-reload-after-unload", "nostart-lib-load-start", "nostart-lib-reload-started", "nostart-lib-unload-started", "stoponly-load-query", "stoponly-unload-started", "stoponly-unload-started-stop", "stoponly-stop-unload", "nostart-cleanup"],
+      "invariant": "#3939: the return values, the status words and sceKernelGetModuleIdByAddress afterwards when modules that declare no module_start (one with no module_stop either, one with a library export, one with only a module_stop) are loaded, started, stopped, unloaded and loaded again from host0, each word preset to a sentinel so an unwritten one shows.",
+      "issues": [3939],
+      "risk": "low; user-mode module manager calls on three probe-owned helper PRXs with no thread; every instance left loaded is stopped and unloaded by the cleanup cell",
+      "reset": "one PRX launch with the three helper PRXs beside it on host0; a fresh boot before the next launch"
     },
     {
       "id": "PSP-HLE-UTILITY-DIALOG-001",

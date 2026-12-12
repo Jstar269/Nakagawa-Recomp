@@ -80,7 +80,9 @@ homebrew binaries, contact a PSP, or commit generated ELF/PRX/PBP/SFO files.
 
 ## Required local prerequisites
 
-Use a fresh worktree based on the implementation PR's exact head. Keep the normal
+This page is for checking a change to the PSPDEV pin, not for installing PSPDEV to build the showcase demos
+(for that, see [`SETUP.md`](SETUP.md#showcase-demos-on-windows-wsl-2-and-pspdev)). Use a fresh worktree at the
+exact head of the pull request that changes the pin, and record that commit in your report. Keep the normal
 HST build independent from PSPDEV.
 
 Required software for the first local verification:

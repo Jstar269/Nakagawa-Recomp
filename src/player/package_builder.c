@@ -361,6 +361,12 @@ bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
 #define PACKAGE_BUNDLE_RECORD "installed.json"
 #define PACKAGE_BUNDLE_INVENTORY "bundle-inventory.txt"
 #define PACKAGE_BUNDLE_FIX " Extract the release zip again into a short folder path and keep its bin, source and prereqs folders together."
+/* The bundle's MSYS2 UCRT64 prefix, which a bundle build names as its VULKAN_SDK
+ * (#4199), and the Vulkan header and loader import library the title build needs
+ * there: the mingw-w64-ucrt-x86_64-vulkan-headers and -vulkan-loader packages. */
+#define PACKAGE_BUNDLE_UCRT64_PREFIX "msys64/ucrt64"
+#define PACKAGE_BUNDLE_VULKAN_HEADER PACKAGE_BUNDLE_UCRT64_PREFIX "/include/vulkan/vulkan.h"
+#define PACKAGE_BUNDLE_VULKAN_IMPORT_LIB PACKAGE_BUNDLE_UCRT64_PREFIX "/lib/libvulkan-1.dll.a"
 
 static PackageBundleStatus bundle_invalid(char *error, size_t error_size,
                                           const char *detail, const char *subject) {
@@ -2621,6 +2627,7 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
     if (out->status != PACKAGE_BUNDLE_VALID) return out->status;
 
     char python_candidate[NK_MAX_PATH];
+    char vulkan_file[NK_MAX_PATH];
     if (!bundled_tool_path(out->root, "msys64/ucrt64/bin/gcc" PACKAGE_BUNDLE_EXE,
                            out->gcc_path, sizeof(out->gcc_path))) {
         out->status = bundle_invalid(out->error, sizeof(out->error), "the bundled compiler is missing",
@@ -2629,6 +2636,19 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
                                   out->make_path, sizeof(out->make_path))) {
         out->status = bundle_invalid(out->error, sizeof(out->error), "the bundled make is missing",
                                      "msys64/ucrt64/bin/mingw32-make" PACKAGE_BUNDLE_EXE);
+    } else if (!bundled_tool_path(out->root, PACKAGE_BUNDLE_VULKAN_HEADER, vulkan_file,
+                                  sizeof(vulkan_file))) {
+        /* A bundle build compiles and links against the bundle's Vulkan alone
+           (package_builder_start pins VULKAN_SDK to it, #4199), so a bundle without
+           it is refused here, by name, before any build starts. */
+        out->status = bundle_invalid(out->error, sizeof(out->error),
+                                     "the bundled Vulkan headers are missing",
+                                     PACKAGE_BUNDLE_VULKAN_HEADER);
+    } else if (!bundled_tool_path(out->root, PACKAGE_BUNDLE_VULKAN_IMPORT_LIB, vulkan_file,
+                                  sizeof(vulkan_file))) {
+        out->status = bundle_invalid(out->error, sizeof(out->error),
+                                     "the bundled Vulkan loader import library is missing",
+                                     PACKAGE_BUNDLE_VULKAN_IMPORT_LIB);
     } else if (!bundled_tool_path(out->root, "python/python" PACKAGE_BUNDLE_EXE,
                                   python_candidate, sizeof(python_candidate)) ||
                !accept_python_candidate(python_candidate, true, out->python_path,
@@ -2920,16 +2940,23 @@ NkResult package_builder_start(
     const char *ldir = (log_dir && log_dir[0]) ? log_dir : ".";
     nk_platform_mkdir_p(ldir);
 
+    /* A build for Android has its own log, so the PC build's log for the disc stays. */
+    const bool android = session->android_apk_path[0] != '\0';
     snprintf(session->progress_file_path, sizeof(session->progress_file_path),
-             "%s%cbuild_%s_progress.jsonl", ldir, nk_platform_path_separator(), session->disc_id);
+             "%s%cbuild_%s%s_progress.jsonl", ldir, nk_platform_path_separator(),
+             session->disc_id, android ? "_android" : "");
     snprintf(session->log_file_path, sizeof(session->log_file_path),
-             "%s%cbuild_%s.log", ldir, nk_platform_path_separator(), session->disc_id);
+             "%s%cbuild_%s%s.log", ldir, nk_platform_path_separator(), session->disc_id,
+             android ? "_android" : "");
 
     nk_remove_utf8(session->progress_file_path);
     nk_remove_utf8(session->log_file_path);
     session->progress_file_offset = 0;
 
-    const char *argv[20];
+    /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
+       2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
+       and the NULL: 22. */
+    const char *argv[24];
     int argc = 0;
     argv[argc++] = python_path;
     argv[argc++] = cli_path;
@@ -2954,7 +2981,14 @@ NkResult package_builder_start(
        title's <disc id>-cull.json the same way: beside the timing package, the build is
        packages/<disc_id>-enhanced-<timing id>+<hook id>, and alone it is the build's one
        package (docs/ENHANCEMENT_CONTRACT.md section 9.9). */
-    if (session->enhancement_package_id[0]) {
+    if (android) {
+        /* The stock package for the Android app: nk_cli.py refuses an enhanced one
+           (ANDROID_EXPORT_STOCK_ONLY), so none is asked for. */
+        argv[argc++] = "--target";
+        argv[argc++] = "android";
+        argv[argc++] = "--android-apk";
+        argv[argc++] = session->android_apk_path;
+    } else if (session->enhancement_package_id[0]) {
         if (!session->enhancement_hook_only) argv[argc++] = "--experimental-60hz";
         if (session->enhancement_hook_only || strchr(session->enhancement_package_id, '+')) {
             argv[argc++] = "--ace-cull";
@@ -2968,13 +3002,13 @@ NkResult package_builder_start(
 
     char path_override[32768];
     char path_environment[32784];
-#ifdef NK_APP_IDENTITY_RENAMED
-    /* A renamed build (#3395): the games it builds are this application's windows, so their
-       build gets its two settings (the Makefile reads NK_APP_NAME and NK_APP_ID). */
-    const char *envp[4] = { NULL, NULL, NULL, NULL };
-#else
-    const char *envp[2] = { NULL, NULL };
-#endif
+    /* "VULKAN_SDK=" + the bundle root (shorter than NK_MAX_PATH) + the UCRT64 prefix. */
+    char vulkan_environment[NK_MAX_PATH + 64];
+    /* PATH, the bundle's two Vulkan entries, and with a renamed build (#3395) its two
+       settings (the Makefile reads NK_APP_NAME and NK_APP_ID: the games it builds are this
+       application's windows), then the terminator. */
+    const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+    int envc = 0;
     char toolchain_bin[NK_MAX_PATH];
     const char *msys_hint = NULL;
     const char *msys_default = NULL;
@@ -2994,16 +3028,35 @@ NkResult package_builder_start(
         int written = snprintf(path_environment, sizeof(path_environment), "PATH=%s",
                                path_override);
         if (written > 0 && (size_t)written < sizeof(path_environment)) {
-            envp[0] = path_environment;
+            envp[envc++] = path_environment;
         }
     }
 
-#ifdef NK_APP_IDENTITY_RENAMED
-    {
-        int used = envp[0] ? 1 : 0;
-        envp[used++] = "NK_APP_NAME=" NK_APP_NAME;
-        envp[used] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    /* A verified release bundle (#1285) builds against its own Vulkan headers and loader
+       import library (#4199), as it builds with its own gcc: VULKAN_SDK names the bundle's
+       UCRT64 prefix, so the Makefile never runs its SDK discovery and never reaches an
+       installed C:\VulkanSDK, and VK_SDK_PATH, which the runtime DLL staging also reads, is
+       removed. Any other install keeps the environment it was given. */
+    if (session->prerequisites_root[0]) {
+        const char sep = nk_platform_path_separator();
+        int written = snprintf(vulkan_environment, sizeof(vulkan_environment),
+                               "VULKAN_SDK=%s%cmsys64%cucrt64", session->prerequisites_root,
+                               sep, sep);
+        if (written <= 0 || (size_t)written >= sizeof(vulkan_environment)) {
+            session->is_failed = true;
+            session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
+            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
+                          "The bundled build tools' folder path is too long. Extract the "
+                          "download again into a short folder path.");
+            return NK_ERROR_GENERIC;
+        }
+        envp[envc++] = vulkan_environment;
+        envp[envc++] = "VK_SDK_PATH"; /* no '=': removed from the child's environment */
     }
+
+#ifdef NK_APP_IDENTITY_RENAMED
+    envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
+    envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
 #endif
 
     /* Background starts the whole build tree low: Python, Make and every compiler

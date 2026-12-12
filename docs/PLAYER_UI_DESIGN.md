@@ -34,10 +34,11 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa never
-  uploads anything, and downloads only the build tools you approve.") appears on the setup wizard's Welcome step
-  and on About, and nowhere else: not in prompt-bar corners, not on the Add card, not in page footers. A screen
-  that asks for consent (the build-tool download) says exactly what it fetches, from where, and how big it is.
+- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa only
+  goes online when you say yes, and it tells you first what it will send or download.")
+  appears on the setup wizard's Welcome step and on About, and nowhere else: not in prompt-bar corners, not on the
+  Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
+  fetches, from where, and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
   waves, the palette and the seasonal arc are the project's own.
 - **No key-file UI anywhere.** The player decrypts the user's own disc with built-in tables (#1494) and reads no key
@@ -90,8 +91,10 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 ### Type
 
 Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
-back to Geist and then Noto Sans JP. Sizes are logical px; tracking is CSS letter-spacing (it follows every
-character).
+back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
+character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
+the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
 | --- | --- | --- | --- | --- |
@@ -305,6 +308,13 @@ The demos (their art is the project's own drawing), the find box and Reduce moti
 The launcher's loop asks nk_ui how long it may wait for input (`nk_ui_wait_s`, `test_wait_follows_motion`): one
 display frame while something moves, until the waves' next 30 Hz step while they play, else 50 ms. It used to wait
 50 ms whenever nothing scrolled, so the waves stepped at 20 Hz.
+
+Every wake lays the frame out, but the launcher presents it only when something changed (#4027), as the pause menu
+does: when an event reached the loop (input, focus, a window, display or render-device change, a worker's result),
+when the frame's draw list differs from the one the window shows (`nk_ui_draw_list_digest`, with the window's size
+and ground colour), or once a second (`PLAYER_LAUNCHER_HEARTBEAT_MS`). A launcher left alone on a still screen
+presents one frame a second instead of one a wake (`player_launcher_present_due`, `test_player_state.c`;
+`test_idle_launcher_presents_only_its_heartbeat` in `tests/native/test_player_ui.py`).
 
 Moves and colour changes are Clay transitions: a container's `NkUiStyle.transition` names what eases (its colours,
 its box) and `transition_s` over how long, with Clay's ease-out, from its old value to its new one. A container's
@@ -528,8 +538,9 @@ package builds), then a `BODY_S` line saying it is an optional enhancement made 
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
 primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
-STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
-button). ADD TO STEAM and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
+STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
+[Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
+button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
 Prompt bar: MOVE, SELECT, BACK.
@@ -630,7 +641,9 @@ saves stayed. Each of these writes holds the stick lock and stops at once with
 
 ### Add to Steam (built)
 
-ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). It finds Steam and its accounts on
+ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). The title page shows it only on
+Windows and Linux, the hosts that find Steam by themselves (`nk_steam_host_supported`); on Android and macOS it is
+not offered (#4002). It finds Steam and its accounts on
 this PC when it opens and writes nothing until ADD TO STEAM is chosen. The eyebrow is ADD TO STEAM with an
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Adds a shortcut to your
 Steam library that starts this game directly, for Steam Input and Big Picture. Nakagawa changes only Steam's list
@@ -650,6 +663,43 @@ and collections stay), already there (nothing changed), Steam running (nothing c
 Add to Steam again; no restart follows), the list unreadable (left as it was), or no verified backup (nothing
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
+
+### Build for Android (built)
+
+BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a flow card, 640 px wide, over it
+(#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
+[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
+stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
+this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
+anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
+the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD PACKAGE's, behind its consent
+card, per build.) A box follows: NAKAGAWA APK
+in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
+kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
+files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
+once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
+is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
+game), so when another image with the same disc ID has been built since the player started, this image's dialog
+shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
+across a restart.
+
+While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
+build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
+card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
+or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
+When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
+build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
+`ready`, the export's folder in `DATA`, how to put it on the phone (copy its `packages` and `title-input-identities`
+folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`, then choose Import and play on the game
+there), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
+
+Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
+screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
+installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
+CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
+BACK.
 
 ### Cheats (built)
 
@@ -858,6 +908,16 @@ CUSTOM. Going CUSTOM by any edit keeps what the pages showed: the parts the pres
 game keeps the preset, since the game's own value wins over it. A settings file from v0.0.2 with a preset chosen keeps
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
+The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
+failures name the missing compute queue or failed startup; later image-limit or allocation failures
+say affected frames used normal scaling, since another size can still work. Full 32-bit colour
+failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
+allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
+fallback) and say native colour is used; a reason this launcher does not know still says Full
+32-bit colour could not be used. When both fail, both complete messages appear as
+paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
+edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
+Authentic mode suppress a refusal note for an unrequested part.
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
 page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout below remains a design that is not built:
 
@@ -987,7 +1047,7 @@ step says the privacy promise once. The left rail below is a design that is not 
   primary, the way out last ("NOT NOW", "CANCEL"); a destructive action is a danger button and is never the
   default focus.
 - Focus is trapped in the dialog and starts on the first button; BACK closes it with the safe choice.
-- Cases to cover: unreadable or unsupported disc image (a store package is not a disc image), a different release of
+- Cases to cover: unreadable or unsupported disc image (a store package is not a disc image, except the PSN release of a UMD game, which is imported as its disc), a different release of
   a known game (add as Experimental), build failure (stage named, log path shown), controller disconnected, quit to
   library. A disc whose program can't be decrypted gets the plain reason and its folder, never a request for a
   key file.

@@ -12,9 +12,9 @@ You can send your results with the [Smoke Test Report issue template](https://gi
 
 - Windows 11 x64 with current Vulkan graphics drivers.
 - The player: build it with `mingw32-make player` (which makes `build/nakagawa_player.exe`), or use the packaged `bin/nakagawa_player.exe` with the `SDL3.dll` beside it.
-- One of the project's synthetic test ISOs or a showcase demo ISO ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).
+- One of the project's synthetic test ISOs or a showcase demo ISO ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)). The release ZIP carries the two demo images as `bin/demos/images/TEST00007.iso` and `TEST00008.iso`; a source build writes them to `build/demos/images/` ([`SHOWCASE.md`](SHOWCASE.md#build-and-package)).
 - For **BUILD PACKAGE**, one of: the release ZIP's `prereqs/` folder, which the player uses with no consent card and no download ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)); the package's prerequisite consent and download, with an internet connection; or Python, GCC and GNU Make already on `PATH`. Step 8 starts with a clean `PATH`: from the release ZIP it uses the bundled tools, and from a source build it goes through the consent route ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)).
-- For Step 11, the built display smoke fixture (`mingw32-make display-smoke`).
+- For Step 11, a package to start: a showcase demo from the release's **Test this PC** row, or from a source checkout the display smoke fixture (`mingw32-make display-smoke`).
 
 ---
 
@@ -51,19 +51,19 @@ moves or deletes it.
 ### Step 4: Settings persist across a restart
 
 1. Open Settings: click the **SETTINGS** tab, or press `S`.
-2. Change a setting, for example **Resolution**, **Frame pacing**, or **Reduce motion** under **Accessibility**.
+2. Change a setting, for example **Resolution**, **Frame pacing**, or **Motion** under **Settings > Accessibility**.
 3. Leave Settings with **DONE**.
 4. Quit the player (press `Esc` in the library, or close the window).
-5. Start `build/nakagawa_player.exe` again and reopen Settings.
+5. Start the player again, the same executable as in Step 2 (`build/nakagawa_player.exe` or `bin/nakagawa_player.exe`), and reopen Settings.
 
 **Expected result:** Pass if `%LOCALAPPDATA%\Nakagawa\config\settings.json` was written and the settings you changed come back after the restart.
 
 ### Step 5: Controller settings open
 
-1. In Settings, click **CONTROLLER SETTINGS**.
-2. Look over the controller screen.
+1. In Settings, open **Controls**.
+2. Look over the Controls screen.
 
-**Expected result:** Pass if the Controller Settings screen opens and shows whether a controller is connected, the mapping for all 14 PSP buttons, the analog stick dead zone and trigger threshold with **CALIBRATE STICK**, and the live input view.
+**Expected result:** Pass if the Controls screen opens and shows whether a controller is connected, the mapping for all 14 PSP buttons, the analog stick dead zone and trigger threshold with **CALIBRATE STICK**, and the live input view.
 
 ### Step 6: Add a disc image (synthetic or showcase image)
 
@@ -106,7 +106,7 @@ moves or deletes it.
 
 ### Step 11: F3 overlay and pause in a running package
 
-1. Start a package (such as the display smoke fixture, with `mingw32-make display-smoke-player` from a source checkout, or a showcase demo if you have one ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309))). The release archive doesn't include generated test packages.
+1. Start a package (such as the display smoke fixture, with `mingw32-make display-smoke-player` from a source checkout, or a showcase demo ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309))). The release archive includes the two showcase demos, in the library's **Test this PC** row; it doesn't include the display smoke fixture.
 2. In the running game window, press `F3`.
 3. Look at the performance overlay.
 4. Press `F3` again.
@@ -116,8 +116,9 @@ moves or deletes it.
 
 ### Step 12: Quit
 
-1. From the library or the game window, press `Alt+F4`, click the window's close button (`X`), or press `Esc` in the library.
-2. Check that the process has ended, in Task Manager or PowerShell (`Get-Process nakagawa_player -ErrorAction SilentlyContinue`).
+1. If a game is still running, close its window first (`Alt+F4` or the window's close button): the game ends and the player stays open.
+2. In the library, press `Alt+F4`, click the window's close button (`X`), or press `Esc`.
+3. Check that the process has ended, in Task Manager or PowerShell (`Get-Process nakagawa_player -ErrorAction SilentlyContinue`).
 
 **Expected result:** Pass if the process exits cleanly with return code 0, all its threads stop straight away, no stray processes are left behind, and any temporary locks are released.
 

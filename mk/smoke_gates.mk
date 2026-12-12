@@ -105,7 +105,63 @@ display-smoke-run: display-smoke
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) videorec --build-dir $(DISPLAY_SMOKE_DIR) --in-place \
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
+	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
+	$(MAKE) display-smoke-twin-refusal-run
+
+# display-smoke-twin-refusal (#2150) links the display-smoke title's runtime objects, driver.c's
+# main included, with a C guest in place of the recompiled one (generate.py twin-refusal-title), and
+# runs it as the player starts a title whose Ace line asks for the twin, with the software
+# renderer's twin allocation refused: the event file must hold the allocation_failed refusal that
+# only driver.c's registration (ge_set_twin_refusal_report) writes. The guest's link wraps calloc
+# with gpu-coherence-selftest's conditional option (GPU_COHERENCE_WRAP_CALLOC_LDFLAGS); Apple's ld64
+# has no --wrap, so there it prints a named SKIP.
+# display-smoke-run ends with it, so hosted CI runs it wherever it runs the display smoke.
+DISPLAY_SMOKE_TWIN_TITLE = $(DISPLAY_SMOKE_DIR)/twin-refusal-title
+DISPLAY_SMOKE_TITLE_ARGS = GAME_NAME=$(DISPLAY_SMOKE_NAME) GAME_ELF=$(DISPLAY_SMOKE_PRX) \
+	GAME_BASE=$(DISPLAY_SMOKE_BASE) GAME_ENTRY=$(DISPLAY_SMOKE_BASE) GAME_PSP_HEADER=$(DISPLAY_SMOKE_PSP) \
+	GAME_EXTRA_ELFS= TITLE_MANIFEST= BUILD_DIR=$(DISPLAY_SMOKE_DIR) FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1
+display-smoke-twin-refusal: display-smoke
+	$(MAKE) display-smoke-twin-refusal-run
+
+display-smoke-twin-refusal-run:
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+	@echo "DISPLAY_SMOKE_TWIN_REFUSAL status=SKIP reason=no_link_wrap (Apple's ld64 has no --wrap)"
+else
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) twin-refusal-title --out $(DISPLAY_SMOKE_TWIN_TITLE).c
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-twin-refusal-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) twin-refusal --build-dir $(DISPLAY_SMOKE_DIR)
+endif
+
+# Only display-smoke-twin-refusal-run calls it, with the display-smoke title's arguments, so the
+# runtime objects are the ones display-smoke built and nothing is compiled again.
+display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
+		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
+# display-smoke-timing-package builds the same guest with a synthetic timing package (category
+# timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
+# with the package on (SR_EXPERIMENTAL_60HZ=1) executes rewritten game logic, so it is never
+# Authentic evidence: asked for the acceptance checkpoint it must refuse and name the package
+# (gui.c), and its flight bundle must name the package beside an Ace line in one block that is
+# valid JSON and passes the schema. The same build with the package off (the switch unset, 0 or
+# 01) must not name it: its checkpoint launch gets the no-window presenter's reason, and its
+# bundle has no enhancements block. No window, GPU or game is needed, and display-smoke-run runs
+# it, so hosted CI runs it wherever it runs the display smoke.
+display-smoke-timing-package:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) generate --out-dir $(DISPLAY_SMOKE_TIMING_FIXTURE) \
+		--frames $(DISPLAY_SMOKE_FRAMES) --timing-package
+	$(MAKE) all \
+		GAME_NAME=$(DISPLAY_SMOKE_TIMING_NAME) \
+		GAME_ELF=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.prx \
+		GAME_BASE=$(DISPLAY_SMOKE_BASE) \
+		GAME_ENTRY=$(DISPLAY_SMOKE_BASE) \
+		GAME_PSP_HEADER=$(DISPLAY_SMOKE_TIMING_FIXTURE)/guest.psp \
+		GAME_EXTRA_ELFS= TITLE_MANIFEST= \
+		BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) \
+		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
+		ENHANCEMENT_PACKAGE=$(DISPLAY_SMOKE_TIMING_FIXTURE)/timing.json
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) timing-package --build-dir $(DISPLAY_SMOKE_TIMING_DIR)
 
 # display-smoke-cheats-base0 builds the same guest with its image at 0, as a title manifest with
 # "base": 0 has its image loaded, and runs the full runtime with a CWCheat file (#2639). A cheat
@@ -178,6 +234,7 @@ display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_RECORD_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean
+	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean
 
 # Public title qualification (issue #699). title-qualification validates the checked-in
 # public manifests, input profiles and staging declarations without building or launching.

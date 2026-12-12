@@ -155,6 +155,114 @@ static int test_ttf_japanese_shaping(void) {
     return 1;
 }
 
+/* #4027: a fallback registered with nk_ui_ttf_add_font_deferred is read only when a text first
+   needs one of its characters, and that text already measures, shapes and rasterises exactly as
+   with the fallback read at start-up: no frame draws it with a missing glyph. */
+static int test_ttf_deferred_fallback(void) {
+    NkUiTtf *lazy = nk_ui_ttf_create(NULL, 0);
+    NkUiTextBackend eager_text = nk_ui_ttf_backend(g_ttf);
+    NkUiTextBackend lazy_text;
+    NkUiGlyph eager[16];
+    NkUiGlyph glyphs[16];
+    NkUiGlyphBitmap bitmap;
+    NkUiTextSize eager_size;
+    NkUiTextSize size;
+    size_t latin_bytes;
+    SDL_PathInfo japanese;
+    int eager_count;
+    int count;
+    int i;
+    int ok = 0;
+    CHECK(lazy != NULL, "a second SDL3_ttf backend");
+    if (nk_ui_ttf_add_font_deferred(lazy, 1, "no-such-font.ttf")) {
+        printf("FAIL a deferred font that is not there fails at registration\n");
+        goto done;
+    }
+    if (!nk_ui_ttf_add_font(lazy, 0, GUDEA_PATH) ||
+        !nk_ui_ttf_add_font_deferred(lazy, 1, MPLUS_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 1)) {
+        printf("FAIL registering the deferred fixture fonts: %s\n", nk_ui_ttf_last_error());
+        goto done;
+    }
+    lazy_text = nk_ui_ttf_backend(lazy);
+    latin_bytes = nk_ui_ttf_loaded_bytes(lazy);
+    if (latin_bytes == 0u || latin_bytes >= nk_ui_ttf_loaded_bytes(g_ttf)) {
+        printf("FAIL only the Latin face is read at registration (%zu bytes, %zu with both)\n",
+               latin_bytes, nk_ui_ttf_loaded_bytes(g_ttf));
+        goto done;
+    }
+    /* Latin text, control characters included, never reads the Japanese face. */
+    size = lazy_text.measure(lazy_text.user, 0, 24, "Play\tagain\n", 11);
+    count = lazy_text.shape(lazy_text.user, 0, 24, "Play again", 10, glyphs, 16);
+    if (size.width <= 0.0f || count != 9 || nk_ui_ttf_loaded_bytes(lazy) != latin_bytes) {
+        printf("FAIL Latin text left the Japanese face unread (width %.1f, %d glyphs, %zu bytes)\n",
+               (double)size.width, count, nk_ui_ttf_loaded_bytes(lazy));
+        goto done;
+    }
+    /* The first Japanese text measures as it would with the face read at start-up. */
+    eager_size = eager_text.measure(eager_text.user, 0, 24, kJapaneseTitle, sizeof(kJapaneseTitle) - 1u);
+    size = lazy_text.measure(lazy_text.user, 0, 24, kJapaneseTitle, sizeof(kJapaneseTitle) - 1u);
+    if (size.width != eager_size.width || size.height != eager_size.height ||
+        size.baseline != eager_size.baseline) {
+        printf("FAIL the first Japanese measure matches the eager one (%.1f against %.1f)\n",
+               (double)size.width, (double)eager_size.width);
+        goto done;
+    }
+    if (!SDL_GetPathInfo(MPLUS_PATH, &japanese) ||
+        nk_ui_ttf_loaded_bytes(lazy) != latin_bytes + (size_t)japanese.size) {
+        printf("FAIL the Japanese face was read for the text that needed it (%zu bytes, %zu + %llu)\n",
+               nk_ui_ttf_loaded_bytes(lazy), latin_bytes, (unsigned long long)japanese.size);
+        goto done;
+    }
+    /* Same glyphs, depths, positions and bitmaps as the eager chain, mixed text included. */
+    {
+        static const char *const texts[] = {kJapaneseTitle, "A\xE6\x97\xA5\xE6\x9C\xAC V", "Play again"};
+        size_t t;
+        for (t = 0; t < sizeof(texts) / sizeof(texts[0]); ++t) {
+            unsigned char first[4096];
+            size_t first_bytes;
+            eager_count = eager_text.shape(eager_text.user, 0, 24, texts[t], strlen(texts[t]), eager, 16);
+            count = lazy_text.shape(lazy_text.user, 0, 24, texts[t], strlen(texts[t]), glyphs, 16);
+            if (count != eager_count || count <= 0) {
+                printf("FAIL text %zu shapes to %d glyphs, %d eagerly\n", t, count, eager_count);
+                goto done;
+            }
+            for (i = 0; i < count; ++i) {
+                if (glyphs[i].glyph != eager[i].glyph || glyphs[i].x != eager[i].x ||
+                    glyphs[i].y != eager[i].y || glyphs[i].advance_x != eager[i].advance_x ||
+                    glyphs[i].codepoint != eager[i].codepoint ||
+                    glyphs[i].text_index != eager[i].text_index) {
+                    printf("FAIL text %zu glyph %d differs from the eager chain\n", t, i);
+                    goto done;
+                }
+                memset(&bitmap, 0, sizeof(bitmap));
+                if (!eager_text.raster(eager_text.user, 0, 24, eager[i].glyph, &bitmap) ||
+                    (size_t)bitmap.height * (size_t)bitmap.pitch > sizeof(first)) {
+                    printf("FAIL rasterising text %zu glyph %d eagerly\n", t, i);
+                    goto done;
+                }
+                first_bytes = (size_t)bitmap.height * (size_t)bitmap.pitch;
+                memcpy(first, bitmap.pixels, first_bytes);
+                {
+                    NkUiGlyphBitmap eager_bitmap = bitmap;
+                    memset(&bitmap, 0, sizeof(bitmap));
+                    if (!lazy_text.raster(lazy_text.user, 0, 24, glyphs[i].glyph, &bitmap) ||
+                        bitmap.width != eager_bitmap.width || bitmap.height != eager_bitmap.height ||
+                        bitmap.pitch != eager_bitmap.pitch ||
+                        memcmp(bitmap.pixels, first, first_bytes) != 0) {
+                        printf("FAIL text %zu glyph %d rasterises unlike the eager chain\n", t, i);
+                        goto done;
+                    }
+                }
+            }
+        }
+    }
+    ok = 1;
+done:
+    if (!ok) ++g_failures;
+    nk_ui_ttf_destroy(lazy);
+    return ok;
+}
+
 /* ---- rendering ---- */
 
 typedef struct {
@@ -1778,6 +1886,7 @@ int main(void) {
     RUN(test_image_commands);
     RUN(test_ttf_measure_and_kerning);
     RUN(test_ttf_japanese_shaping);
+    RUN(test_ttf_deferred_fallback);
     RUN(test_scissor_and_custom);
     RUN(test_rounded_corner_fringe);
     RUN(test_rounded_border_and_waves);

@@ -33,8 +33,10 @@ Install with `sudo apt update && sudo apt install`:
 - `python3.15`, `python3.15-venv`, `python3.15-dev`. CPython 3.15.x is
   the supported version (3.14.x is also accepted, `>=3.14,<3.16`), and Ubuntu 24.04's own
   archive does not carry 3.15: enable the deadsnakes PPA first (`sudo add-apt-repository ppa:deadsnakes/ppa`). Create a
-  project environment (for example `~/.venvs/nakagawa`), and keep `ruff`,
-  `pre-commit` and the hash-locked tools in it.
+  project environment and activate it in every new terminal, so that `python` is 3.15 and not Ubuntu's own:
+  `python3.15 -m venv ~/.venvs/nakagawa`, then `source ~/.venvs/nakagawa/bin/activate`, then check with
+  `python --version`. Keep `ruff`, `pre-commit` and the hash-locked tools
+  ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
 - `libvulkan-dev`, `vulkan-tools`, `glslc`, `spirv-tools` (Vulkan headers and shader tools)
 - SDL3 3.4.22. When the distribution does not package SDL3, build the pinned
   3.4.22 source revision into `/usr/local`:
@@ -52,6 +54,24 @@ sudo cmake --install SDL/build
 sudo ldconfig
 pkg-config --modversion sdl3   # should print 3.4.22
 ```
+
+SDL3_ttf 3.2.2, which the player's launcher needs, after SDL3 is installed. These are the commands hosted CI
+builds it with ([`CI.md`](CI.md)): the pinned upstream commit, with its own FreeType and HarfBuzz built in.
+
+```bash
+git init SDL_ttf
+git -C SDL_ttf remote add origin https://github.com/libsdl-org/SDL_ttf.git
+git -C SDL_ttf fetch --depth 1 origin a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b
+git -C SDL_ttf checkout --detach FETCH_HEAD
+git -C SDL_ttf submodule update --init --depth 1
+cmake -S SDL_ttf -B SDL_ttf/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_PREFIX_PATH=/usr/local -DBUILD_SHARED_LIBS=ON -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON
+cmake --build SDL_ttf/build
+sudo cmake --install SDL_ttf/build
+sudo ldconfig
+pkg-config --modversion sdl3-ttf   # should print 3.2.2
+```
+
+Run both recipes in a folder outside the repository, so the downloaded source is not added to it.
 
 Install PSPDEV v20261101 at `/usr/local/pspdev` (the official
 `pspdev-ubuntu-latest-x86_64.tar.gz` release asset); CI downloads its archive from
@@ -127,10 +147,10 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
 
 On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
 window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
-atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest`, `hle-thread-selftest`,
-`heap-selftest`, `profiler-selftest`, `vfpu-tables-selftest`, `vfpu-interp-selftest`,
-`watchpoints-file-selftest` and `dispatch-isolation-selftest`; `native-core-tests` and
-`psmf-media-selftest` still need SDL3. Make refuses the switch when it finds SDL3, when
+atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest` and `hle-thread-selftest`;
+`native-core-tests` and `psmf-media-selftest` still need SDL3. `heap-selftest`, `profiler-selftest`,
+`vfpu-tables-selftest`, `vfpu-interp-selftest`, `watchpoints-file-selftest` and
+`dispatch-isolation-selftest` link neither SDL3 nor Vulkan, so they build and run without the switch. Make refuses the switch when it finds SDL3, when
 `NK_REQUIRE_SDL3=1` is set, and beside a clean goal (which skips the search for SDL3; run it on its
 own first), so a build with SDL3 is unchanged. `python -m unittest tools.test_sdl3_headless` checks
 those refusals and builds and runs the stand-in's own selftest, on a host with or without SDL3.
@@ -240,7 +260,7 @@ python tools/lint_docs.py
 | Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. Compatibility across consumer ISOs and title-specific semantics is not supported. | #306 |
 | Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. Interactive desktop presentation and a broader Linux device/display matrix are not supported. | #306 |
 | Python suites that call `git` | `tools/test_lint_docs.py`, `tools/test_publication_policy_gate.py`, and `tools/publish_audit.py` use `git` on the checkout. They work in an ordinary Linux clone; they fail in a Windows checkout opened from WSL, because its worktree paths are Windows paths. Never set `GIT_DIR` to work around it. | #306 |
-| Full `python -m unittest discover -s tools` | Takes several minutes; CI splits it into shards. Run the focused suites above while developing. | #306 |
+| Full `python -m unittest discover -s tools` | Takes over an hour on one machine ([`CONTRIBUTING.md`](../CONTRIBUTING.md#contributing-without-a-game-disc)); CI splits it into shards. Run the focused suites above while developing. | #306 |
 
 ## See also
 

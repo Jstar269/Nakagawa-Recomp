@@ -66,6 +66,7 @@ struct Fsr1Pass {
     uint32_t max_dim;                    /* the device's maxImageDimension2D */
     int fail_w, fail_h, fail_ow, fail_oh; /* the sizes whose images could not be made */
     unsigned size_builds;
+    void (*record_refused)(bool image_limit);
     Img in, mid, out;
     VkSampler linear, nearest;
     VkDescriptorSetLayout dsl;
@@ -244,6 +245,10 @@ static void run_pass(Fsr1Pass *p, VkCommandBuffer cmd, VkPipeline pipe, VkDescri
     p->CmdDispatch(cmd, ((uint32_t)p->ow + 7u) / 8u, ((uint32_t)p->oh + 7u) / 8u, 1);
 }
 
+void fsr1_set_record_refusal(Fsr1Pass *p, void (*report)(bool image_limit)) {
+    if (p) p->record_refused = report;
+}
+
 VkImage fsr1_record(Fsr1Pass *p, VkCommandBuffer cmd, VkImage src, int w, int h, int out_w,
                     int out_h, float sharpness) {
     if (!p || !cmd || !src || w <= 0 || h <= 0 || out_w <= 0 || out_h <= 0) return VK_NULL_HANDLE;
@@ -252,7 +257,8 @@ VkImage fsr1_record(Fsr1Pass *p, VkCommandBuffer cmd, VkImage src, int w, int h,
         if (w == p->fail_w && h == p->fail_h && out_w == p->fail_ow && out_h == p->fail_oh)
             return VK_NULL_HANDLE;
         const char *why = NULL;
-        if (!size_within_limit(p, w, h, out_w, out_h)) {
+        const bool image_limit = !size_within_limit(p, w, h, out_w, out_h);
+        if (image_limit) {
             /* Refused before anything is touched: the last good size's images may still be in
              * flight, and they stay (no wait, no free, no rebuild if the caller goes back to it). */
             why = "past the device's image limit";
@@ -268,6 +274,7 @@ VkImage fsr1_record(Fsr1Pass *p, VkCommandBuffer cmd, VkImage src, int w, int h,
             fprintf(stderr, "sdl3vk: FSR 1 cannot make its images for %dx%d to %dx%d: %s (the "
                             "device's limit is %u); this picture is scaled as before at this size\n",
                     w, h, out_w, out_h, why, p->max_dim);
+            if (p->record_refused) p->record_refused(image_limit);
             return VK_NULL_HANDLE;
         }
     }

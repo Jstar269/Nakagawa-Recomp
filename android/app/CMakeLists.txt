@@ -4,14 +4,15 @@
 # Native half of the Android app, driven by Gradle (android/app/build.gradle.kts) through the
 # NDK's CMake toolchain, once per ABI. It builds, from source:
 #   - SDL3 3.4.22 and SDL3_ttf 3.2.2 at the commits hosted CI pins for Linux (libSDL3.so,
-#     libSDL3_ttf.so; SDL3_ttf with its vendored FreeType and HarfBuzz);
+#     libSDL3_ttf.so; SDL3_ttf with its vendored FreeType, HarfBuzz, plutosvg and plutovg);
 #   - the player (launcher) as libmain.so, from the repository's own CMakeLists.txt;
 #   - one runtime library per bundled title, libnk_title_<id>.so, from a package's generated C
 #     (nk_add_title_runtime in the top-level CMakeLists.txt). Packages are built on a PC by the
 #     ordinary route (tests/fixtures/showcase/showcase.py for the showcase demos) and named by
 #     NK_ANDROID_TITLES; no game data and no generated C is part of the repository.
 # The dependency sources are fetched once into NK_ANDROID_DEPS_DIR (default build/android-deps,
-# ignored) and checked against the pinned commits (deps.cmake).
+# ignored), or declared there by the builder with NK_ANDROID_DEPS_FETCH OFF, and checked against
+# the pinned commits (deps.cmake).
 
 cmake_minimum_required(VERSION 3.22)
 project(nakagawa_android LANGUAGES C)

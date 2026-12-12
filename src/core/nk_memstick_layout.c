@@ -1687,6 +1687,115 @@ static bool unit_open_move(const char *saves_root, NkMemstickPaths *paths) {
     return moving;
 }
 
+/* Whether `relative` (when present) below `root` names a folder or file this system's
+ * file APIs accept. A name past NK_MAX_PATH does not fit either. */
+static bool unit_fits(const char *root, const char *relative, bool is_directory) {
+    char path[NK_MAX_PATH];
+    if (relative && relative[0]) {
+        if (!layout_join(root, relative, path)) return false;
+        root = path;
+    }
+    return !nk_platform_path_exceeds_limit(root, is_directory);
+}
+
+/* Whether the folder `relative` (when present) below `root` can be listed: its
+ * listing names `<folder><separator>*`, which must itself fit as a file path. */
+static bool unit_listable(const char *root, const char *relative) {
+    char folder[NK_MAX_PATH];
+    if (relative && relative[0]) {
+        if (!layout_join(root, relative, folder)) return false;
+        root = folder;
+    }
+    return unit_fits(root, "*", false);
+}
+
+/* Walk a whole unit and ask the platform about every folder and file in it, at its
+ * path below `unit_scratch` (the scratch copy) and below `target` (where it is
+ * published); either may be NULL when it could not be named. Each path is measured by
+ * nk_platform_path_exceeds_limit itself, which counts what this system's file APIs
+ * count (UTF-16 units on Windows), so no deepest path is guessed here. Clears *fits
+ * when one does not fit; returns false only when the unit cannot be read. */
+static bool unit_tree_fits(const char *path, const char *relative, const char *unit_scratch,
+                           const char *target, bool *fits) {
+    UnitEntries entries = {0};
+    bool ok = unit_read_entries(path, &entries);
+    for (size_t i = 0; ok && i < entries.count; ++i) {
+        const UnitEntry *entry = &entries.items[i];
+        char child[NK_MAX_PATH], below[NK_MAX_PATH];
+        ok = layout_join(path, entry->name, child) &&
+             (relative[0] ? layout_join(relative, entry->name, below)
+                          : nk_shared_text_copy(below, NK_MAX_PATH, entry->name,
+                                                NK_SHARED_TEXT_COPY_REQUIRE_FIT));
+        if (!ok) break;
+        if (*fits && unit_scratch && target) {
+            *fits = entry->is_dir ? unit_fits(unit_scratch, below, true) &&
+                                        unit_listable(target, below)
+                                  : unit_fits(unit_scratch, below, false) &&
+                                        unit_fits(target, below, false);
+        }
+        if (entry->is_dir) ok = unit_tree_fits(child, below, unit_scratch, target, fits);
+    }
+    unit_free_entries(&entries);
+    return ok;
+}
+
+/* The scratch folders are named unit-<16 hex digits>; this name has their length. */
+#define UNIT_SCRATCH_NAME_SHAPE "unit-0000000000000000"
+
+/* Every folder and file a publish of the whole save `source` to <store>/<relative>/<name>
+ * would create, in its migration scratch copy and at its destination, fits this system's
+ * file APIs and NK_MAX_PATH. The paths are named, not created, so a caller can check
+ * both outputs of a collision before writing either. Otherwise a long saves folder (a
+ * long TEMP, or a deep install on Windows without long paths) stopped part-way, after the
+ * loser was already kept, with a misleading DESTINATION_CONFLICT or IO, or published a
+ * copy whose deepest file no later verification could open. A folder made in place is
+ * held to the creation limit; a published folder arrives by rename and must stay
+ * listable. A single file (NK_MEMSTICK_UNIT_FILE, a loose file of a full legacy move) is
+ * copied to <scratch>/contents and published as a file, so it has no tree to walk. */
+static NkMemstickCollisionResult unit_check_publish_lengths(const NkMemstickPaths *paths,
+                                                            const char *source,
+                                                            const char *slot,
+                                                            const char *relative,
+                                                            const char *name, bool keep,
+                                                            NkMemstickUnitKind kind) {
+    char scratch[NK_MAX_PATH], parent[NK_MAX_PATH], next[NK_MAX_PATH], target[NK_MAX_PATH];
+    const char *store = keep ? paths->kept_copies : paths->staging;
+    bool named = layout_join(paths->migration, UNIT_SCRATCH_NAME_SHAPE, scratch) &&
+                 nk_shared_text_copy(parent, NK_MAX_PATH, store, NK_SHARED_TEXT_COPY_REQUIRE_FIT);
+    if (named && keep) {
+        named = layout_join(parent, slot, next) &&
+                nk_shared_text_copy(parent, NK_MAX_PATH, next, NK_SHARED_TEXT_COPY_REQUIRE_FIT);
+    }
+    while (named && *relative) {
+        char component[NK_MAX_PATH];
+        size_t length = strcspn(relative, "/");
+        if (!length || length >= sizeof(component)) return NK_MEMSTICK_COLLISION_INVALID;
+        memcpy(component, relative, length);
+        component[length] = '\0';
+        named = layout_join(parent, component, next);
+        if (named) memcpy(parent, next, strlen(next) + 1u);
+        relative += length;
+        if (*relative) ++relative;
+    }
+    named = named && layout_join(parent, name, target);
+    if (kind == NK_MEMSTICK_UNIT_FILE) {
+        if (!named || !unit_fits(scratch, NULL, true) || !unit_fits(scratch, "contents", false) ||
+            !unit_fits(parent, NULL, true) || !unit_fits(target, NULL, false))
+            return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+        return NK_MEMSTICK_COLLISION_COPIED;
+    }
+    /* An unreadable source is reported before any length; the walk is the same either way. */
+    bool tree_fits = true;
+    if (!unit_tree_fits(source, "", named ? scratch : NULL, named ? target : NULL, &tree_fits))
+        return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+    /* The scratch folder and each folder above the destination are made in place; the
+       deepest of those is the longest. */
+    if (!named || !unit_fits(scratch, NULL, true) || !unit_fits(parent, NULL, true) ||
+        !unit_listable(target, NULL) || !tree_fits)
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
 static NkMemstickCollisionResult unit_publish_to_layout(const NkMemstickPaths *paths,
                                                          const char *source,
                                                          const uint8_t expected[32],
@@ -1728,6 +1837,15 @@ NkMemstickCollisionResult nk_memstick_copy_save_collision(const char *saves_root
         return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
 
     const bool identical = memcmp(win_digest, lose_digest, sizeof(win_digest)) == 0;
+    /* Both outputs must fit before either is written: a kept loser with no staged winner
+       would leave a half-done collision behind. */
+    NkMemstickCollisionResult fit = identical ? NK_MEMSTICK_COLLISION_COPIED
+        : unit_check_publish_lengths(&paths, loser, loser_slot, "PSP/SAVEDATA", loser_name,
+                                     true, NK_MEMSTICK_UNIT_TREE);
+    if (fit == NK_MEMSTICK_COLLISION_COPIED)
+        fit = unit_check_publish_lengths(&paths, winner, winner_slot, "PSP/SAVEDATA", winner_name,
+                                         false, NK_MEMSTICK_UNIT_TREE);
+    if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
     if (!identical) {
         NkMemstickCollisionResult kept_result = unit_publish_to_layout(&paths, loser, lose_digest,
                                                                        loser_slot, "PSP/SAVEDATA",
@@ -2236,6 +2354,25 @@ static bool plan_source_matches(const NkMemstickPaths *paths, const NkMemstickPl
     return plan_unit_source(paths, row, path) && unit_matches_kind(path, row->digest, row->kind);
 }
 
+/* Every folder and file the group plan->units[first, end) would create or publish, each
+ * version in its scratch copy and at Memory Stick.moving/<parent>/<name> or Kept copies/
+ * <slot>/<parent>/<name>, fits the platform limit. A deduplicated row writes nothing. */
+static NkMemstickCollisionResult move_check_group_lengths(const NkMemstickPaths *paths,
+                                                          const NkMemstickSavePlan *plan,
+                                                          size_t first, size_t end) {
+    for (size_t i = first; i < end; ++i) {
+        const NkMemstickPlanUnit *row = &plan->units[i];
+        if (row->decision == NK_MEMSTICK_PLAN_DEDUPLICATE) continue;
+        char source[NK_MAX_PATH];
+        if (!plan_unit_source(paths, row, source)) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+        NkMemstickCollisionResult fit = unit_check_publish_lengths(
+            paths, source, row->slot, row->parent, row->name,
+            row->decision == NK_MEMSTICK_PLAN_KEEP, row->kind);
+        if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
+    }
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
 NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
                                                       const NkMemstickSavePlan *plan,
                                                       size_t first_unit) {
@@ -2268,6 +2405,11 @@ NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
         }
         if (!plan_source_matches(&paths, row, source)) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
     }
+    /* Every version of the group must fit before any is written: a kept alternate with no
+       staged winner would stop the move part-way with a misleading DESTINATION_CONFLICT or
+       IO, and a copy past NK_MAX_PATH could not be verified later. */
+    NkMemstickCollisionResult fit = move_check_group_lengths(&paths, plan, first_unit, end);
+    if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
 
     /* Publish recoverable alternates before the staged winner. Repetition uses the
        same destinations, fingerprints and no-clobber checks as the two-source copy. */
@@ -2706,6 +2848,45 @@ static bool move_matches_output(const NkMemstickPaths *paths, const NkMemstickPl
                            false, output) && unit_matches_kind(output, unit->digest, unit->kind);
 }
 
+/* Every path the first move would create, named before its journal is written: the journal
+ * (.nakagawa-migration/psp-savedata with plan.json, progress.json, promotion.json and the
+ * scratch folder each record is written through, the deepest of them, saves + 62), the
+ * records of the moved sources (.nakagawa-migration/<slot>.json, through a scratch folder in
+ * .nakagawa-migration) and every version of every group (move_check_group_lengths). Without
+ * it a long saves folder (a long TEMP, or a deep install on Windows without long paths)
+ * stopped the move part-way, named MIGRATION_PLAN_IO, MIGRATION_COPY_INCOMPLETE or
+ * MIGRATION_DESTINATION_CONFLICT, after the journal or some outputs were written. */
+static NkMemstickCollisionResult move_check_lengths(const NkMemstickPaths *paths,
+                                                    const NkMemstickSavePlan *plan) {
+    static const char *const journal_files[] = {SAVEDATA_MOVE_PLAN, SAVEDATA_MOVE_PROGRESS,
+                                                SAVEDATA_MOVE_PROMOTION};
+    char directory[NK_MAX_PATH], scratch[NK_MAX_PATH], sources_scratch[NK_MAX_PATH];
+    if (!layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, directory) ||
+        !layout_join(directory, UNIT_SCRATCH_NAME_SHAPE, scratch) ||
+        !layout_join(paths->migration, UNIT_SCRATCH_NAME_SHAPE, sources_scratch) ||
+        !unit_fits(directory, NULL, true) || !unit_fits(scratch, NULL, true) ||
+        !unit_fits(scratch, "record", false) || !unit_fits(sources_scratch, NULL, true) ||
+        !unit_fits(sources_scratch, "record", false))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    for (size_t i = 0; i < sizeof(journal_files) / sizeof(journal_files[0]); ++i) {
+        if (!unit_fits(directory, journal_files[i], false))
+            return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    }
+    for (size_t i = 0; i < plan->source_count; ++i) {
+        if (plan->sources[i].status != NK_MEMSTICK_PLAN_SOURCE_READABLE) continue;
+        char file[NK_MAX_PATH];
+        int n = snprintf(file, sizeof(file), "%s.json", plan->sources[i].slot);
+        if (n <= 0 || (size_t)n >= sizeof(file) || !unit_fits(paths->migration, file, false))
+            return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    }
+    for (size_t first = 0; first < plan->unit_count; first = move_group_end(plan, first)) {
+        NkMemstickCollisionResult fit = move_check_group_lengths(paths, plan, first,
+                                                                 move_group_end(plan, first));
+        if (fit != NK_MEMSTICK_COLLISION_COPIED) return fit;
+    }
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
 NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root,
                                                           const NkMemstickSavePlan *plan) {
     if (!move_plan_valid(plan)) return NK_MEMSTICK_COLLISION_INVALID;
@@ -2738,6 +2919,7 @@ NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root
                 result = NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
             } else {
                 result = move_match_inventory(&paths, plan);
+                if (result == NK_MEMSTICK_COLLISION_COPIED) result = move_check_lengths(&paths, plan);
                 if (result == NK_MEMSTICK_COLLISION_COPIED) {
                     result = unit_ensure_layout_directory(paths.saves, paths.migration) &&
                              unit_ensure_layout_directory(paths.migration, directory)
@@ -2938,7 +3120,8 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
             const char *name = result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
                 ? "MIGRATION_SOURCE_CHANGING" : result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT
                 ? "MIGRATION_DESTINATION_CONFLICT" : result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED
-                ? "MIGRATION_JOURNAL_DAMAGED" : "MIGRATION_COPY_INCOMPLETE";
+                ? "MIGRATION_JOURNAL_DAMAGED" : result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+                ? "MIGRATION_PATH_TOO_LONG" : "MIGRATION_COPY_INCOMPLETE";
             layout_error(err, err_size, "%s", name);
             return false;
         }
@@ -3036,6 +3219,17 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
             layout_error(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
         } else {
             if (!move_preflight_space(&paths, initial, err, err_size)) goto done;
+            /* Named before the first record is written, so a saves folder too deep for this
+               move leaves nothing behind. nk_memstick_savedata_move_begin checks again. */
+            NkMemstickCollisionResult fit = move_check_lengths(&paths, initial);
+            if (fit != NK_MEMSTICK_COLLISION_COPIED) {
+                layout_error(err, err_size, "SAVES_NOT_MOVED: %s",
+                             fit == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+                                 ? "MIGRATION_PATH_TOO_LONG"
+                             : fit == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
+                                 ? "MIGRATION_SOURCE_CHANGING" : "MIGRATION_SOURCE_UNREADABLE");
+                goto done;
+            }
             if (read == NK_MEMSTICK_LAYOUT_ABSENT) {
                 if (!written_by ||
                     !nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_MOVING, written_by)) {
@@ -3057,7 +3251,9 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
                              : journal == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE
                                  ? "MIGRATION_SOURCE_UNREADABLE"
                              : journal == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED
-                                 ? "MIGRATION_JOURNAL_DAMAGED" : "MIGRATION_PLAN_IO");
+                                 ? "MIGRATION_JOURNAL_DAMAGED"
+                             : journal == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+                                 ? "MIGRATION_PATH_TOO_LONG" : "MIGRATION_PLAN_IO");
             }
         }
     }
@@ -3519,13 +3715,20 @@ static NkMemstickCollisionResult bring_read_record(const char *path, NkMemstickP
     return result;
 }
 
-static bool bring_directory(const NkMemstickPaths *paths, const char *slot, bool create,
-                            char out[NK_MAX_PATH]) {
-    char root[NK_MAX_PATH], folded[NK_MAX_PATH];
+/* Names <migration>/bring-in/<folded slot> without looking at it. False only when the name
+ * does not fit NK_MAX_PATH (#3862): that is a path the host cannot hold, not damage. */
+static bool bring_directory_name(const NkMemstickPaths *paths, const char *slot,
+                                 char root[NK_MAX_PATH], char out[NK_MAX_PATH]) {
+    char folded[NK_MAX_PATH];
     size_t length = strlen(slot);
     for (size_t i = 0; i <= length; ++i) folded[i] = (char)ascii_fold((unsigned char)slot[i]);
-    if (!layout_join(paths->migration, BRING_IN_JOURNAL, root) || !layout_join(root, folded, out))
-        return false;
+    return layout_join(paths->migration, BRING_IN_JOURNAL, root) && layout_join(root, folded, out);
+}
+
+static bool bring_directory(const NkMemstickPaths *paths, const char *slot, bool create,
+                            char out[NK_MAX_PATH]) {
+    char root[NK_MAX_PATH];
+    if (!bring_directory_name(paths, slot, root, out)) return false;
     if (create)
         return unit_ensure_layout_directory(paths->saves, paths->migration) &&
                unit_ensure_layout_directory(paths->migration, root) &&
@@ -3547,7 +3750,7 @@ static NkMemstickCollisionResult bring_receipt(const char *directory,
                                                const NkMemstickPlanUnit *unit, bool pending) {
     char path[NK_MAX_PATH];
     NkMemstickPlanUnit receipt;
-    if (!bring_receipt_path(directory, unit, path)) return NK_MEMSTICK_COLLISION_IO;
+    if (!bring_receipt_path(directory, unit, path)) return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     NkMemstickCollisionResult result = bring_read_record(path, &receipt);
     if (result == NK_MEMSTICK_COLLISION_COPIED &&
         (!bring_unit_same(unit, &receipt) || (pending && unit->decision != receipt.decision)))
@@ -3696,9 +3899,16 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
     NkMemstickLayout layout;
     NkMemstickCollisionResult result = bring_open(saves_root, &paths, &layout);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-    char directory[NK_MAX_PATH], intent[NK_MAX_PATH];
-    if (!bring_directory(&paths, slot, false, directory) ||
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH], intent[NK_MAX_PATH];
+    /* A journal folder or intent this host cannot name is a path past the limit (#3862), the
+       same cause as a receipt it cannot name; a folder that can be named but is not a plain
+       folder is damage. */
+    if (!bring_directory_name(&paths, slot, root, directory) ||
         !layout_join(directory, BRING_IN_INTENT, intent)) {
+        nk_memstick_layout_free(&layout);
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    }
+    if (!bring_directory(&paths, slot, false, directory)) {
         nk_memstick_layout_free(&layout);
         return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     }
@@ -3738,58 +3948,6 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
     return result;
 }
 
-/* Whether `relative` (when present) below `root` names a folder or file this system's
- * file APIs accept. A name past NK_MAX_PATH does not fit either. */
-static bool bring_fits(const char *root, const char *relative, bool is_directory) {
-    char path[NK_MAX_PATH];
-    if (relative && relative[0]) {
-        if (!layout_join(root, relative, path)) return false;
-        root = path;
-    }
-    return !nk_platform_path_exceeds_limit(root, is_directory);
-}
-
-/* Whether the folder `relative` (when present) below `root` can be listed: its
- * listing names `<folder><separator>*`, which must itself fit as a file path. */
-static bool bring_listable(const char *root, const char *relative) {
-    char folder[NK_MAX_PATH];
-    if (relative && relative[0]) {
-        if (!layout_join(root, relative, folder)) return false;
-        root = folder;
-    }
-    return bring_fits(root, "*", false);
-}
-
-/* Walk a whole unit and ask the platform about every folder and file in it, at its
- * path below `unit_scratch` (the scratch copy) and below `target` (where it is
- * published); either may be NULL when it could not be named. Each path is measured by
- * nk_platform_path_exceeds_limit itself, which counts what this system's file APIs
- * count (UTF-16 units on Windows), so no deepest path is guessed here. Clears *fits
- * when one does not fit; returns false only when the unit cannot be read. */
-static bool bring_tree_fits(const char *path, const char *relative, const char *unit_scratch,
-                            const char *target, bool *fits) {
-    UnitEntries entries = {0};
-    bool ok = unit_read_entries(path, &entries);
-    for (size_t i = 0; ok && i < entries.count; ++i) {
-        const UnitEntry *entry = &entries.items[i];
-        char child[NK_MAX_PATH], below[NK_MAX_PATH];
-        ok = layout_join(path, entry->name, child) &&
-             (relative[0] ? layout_join(relative, entry->name, below)
-                          : nk_shared_text_copy(below, NK_MAX_PATH, entry->name,
-                                                NK_SHARED_TEXT_COPY_REQUIRE_FIT));
-        if (!ok) break;
-        if (*fits && unit_scratch && target) {
-            *fits = entry->is_dir ? bring_fits(unit_scratch, below, true) &&
-                                        bring_listable(target, below)
-                                  : bring_fits(unit_scratch, below, false) &&
-                                        bring_fits(target, below, false);
-        }
-        if (entry->is_dir) ok = bring_tree_fits(child, below, unit_scratch, target, fits);
-    }
-    unit_free_entries(&entries);
-    return ok;
-}
-
 /* Every folder and file this Bring In would create or publish, at its final path and in
  * the scratch copy, fits the platform limit (#3854). The paths are named, not created:
  * a later step would otherwise stop part-way with a misleading DESTINATION_CONFLICT, or
@@ -3802,8 +3960,7 @@ static NkMemstickCollisionResult bring_check_lengths(const NkMemstickPaths *path
     char source[NK_MAX_PATH], record[NK_MAX_PATH];
     char unit_scratch[NK_MAX_PATH], parent[NK_MAX_PATH], target[NK_MAX_PATH];
     char slot[NK_MAX_PATH], kept[NK_MAX_PATH], generation[NK_MAX_PATH], psp[NK_MAX_PATH];
-    /* The scratch folders are named unit-<16 hex digits>; this name has their length. */
-    static const char scratch_name[] = "unit-0000000000000000";
+    static const char scratch_name[] = UNIT_SCRATCH_NAME_SHAPE;
     bring_generation(unit, key);
     const char *store = paths->stick;
     bool named = layout_join(directory, BRING_IN_INTENT, intent) &&
@@ -3821,15 +3978,15 @@ static NkMemstickCollisionResult bring_check_lengths(const NkMemstickPaths *path
     /* An unreadable source is reported before any length; the walk is the same either way. */
     bool tree_fits = true;
     if (!plan_unit_source(paths, unit, source) ||
-        !bring_tree_fits(source, "", named ? unit_scratch : NULL, named ? target : NULL,
-                         &tree_fits))
+        !unit_tree_fits(source, "", named ? unit_scratch : NULL, named ? target : NULL,
+                        &tree_fits))
         return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
-    if (!named || !bring_fits(directory, NULL, true) || !bring_fits(intent, NULL, false) ||
-        !bring_fits(receipt, NULL, false) ||
-        !bring_fits(scratch, NULL, true) || !bring_fits(record, NULL, false) ||
-        !bring_fits(parent, NULL, true))
+    if (!named || !unit_fits(directory, NULL, true) || !unit_fits(intent, NULL, false) ||
+        !unit_fits(receipt, NULL, false) ||
+        !unit_fits(scratch, NULL, true) || !unit_fits(record, NULL, false) ||
+        !unit_fits(parent, NULL, true))
         return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
-    if (!bring_fits(unit_scratch, NULL, true) || !bring_listable(target, NULL) || !tree_fits)
+    if (!unit_fits(unit_scratch, NULL, true) || !unit_listable(target, NULL) || !tree_fits)
         return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     return NK_MEMSTICK_COLLISION_COPIED;
 }
@@ -3858,7 +4015,9 @@ static NkMemstickCollisionResult bring_publish(const NkMemstickPaths *paths,
 
 static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const char *slot,
                                              const NkMemstickPlanUnit *offer) {
-    char directory[NK_MAX_PATH], intent[NK_MAX_PATH], receipt[NK_MAX_PATH];
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH], intent[NK_MAX_PATH], receipt[NK_MAX_PATH];
+    if (!bring_directory_name(paths, slot, root, directory))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     if (!bring_directory(paths, slot, false, directory)) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     NkMemstickCollisionResult result = bring_receipt(directory, offer, true);
     if (result != NK_MEMSTICK_COLLISION_JOURNAL_MISSING) return result;
@@ -3869,10 +4028,12 @@ static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const
         return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
     result = bring_check_lengths(paths, directory, &current);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-    if (!bring_directory(paths, slot, true, directory) ||
-        !layout_join(directory, BRING_IN_INTENT, intent) ||
+    /* A folder the host cannot make is an I/O failure; a name it cannot hold is not (#3862).
+     * layout_join and bring_receipt_path fail only on the length of the name they build. */
+    if (!bring_directory(paths, slot, true, directory)) return NK_MEMSTICK_COLLISION_IO;
+    if (!layout_join(directory, BRING_IN_INTENT, intent) ||
         !bring_receipt_path(directory, &current, receipt))
-        return NK_MEMSTICK_COLLISION_IO;
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     LayoutText record = bring_record(&current);
     result = move_write(directory, intent, &record, true);
     if (result == NK_MEMSTICK_COLLISION_COPIED) result = bring_publish(paths, &current);

@@ -557,6 +557,14 @@ float nk_ui_backdrop_scrim(float fade);
    (backend/nk_ui_vk.h); NkUiDrawList itself is defined in nk_ui_draw.h and is
    opaque to hosts that only forward it. */
 const NkUiDrawList *nk_ui_end(NkUi *ui);
+
+/* A 64-bit digest of everything a list draws: each command's kind, box, clip and colour,
+   the vertices and indices, a text run's bytes, font and size, a waves command's phases
+   and colours, and an image's serial and size (a new serial is taken whenever its pixels
+   change). Lists with the same digest draw the same pixels at the same window size, so a
+   host that draws only when something changed (the launcher, #4027) compares digests.
+   0 for NULL. */
+uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list);
 bool nk_ui_next_wake(const NkUi *ui, double *at_s);
 /* How long a host may wait for input before it draws the next frame, at most
    idle_s: one display frame (NK_UI_MOTION_FRAME) while something moves

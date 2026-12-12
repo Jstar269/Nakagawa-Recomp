@@ -111,7 +111,9 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
                 continue;
             }
             if (!nk_platform_file_exists(candidate)) continue;
-            added = nk_ui_ttf_add_font(ttf, font, candidate);
+            /* The Japanese face is read when a text first needs it (#4027). */
+            added = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+                                           : nk_ui_ttf_add_font(ttf, font, candidate);
             if (!added && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
             }
@@ -451,6 +453,10 @@ void nk_overlay_host_unbind(NkOverlayHost *host) {
 
 const struct NkUiSdlr *nk_overlay_host_backend(const NkOverlayHost *host) {
     return host != NULL ? host->backend : NULL;
+}
+
+size_t nk_overlay_host_font_bytes(const NkOverlayHost *host) {
+    return host != NULL ? nk_ui_ttf_loaded_bytes(host->ttf) : 0u;
 }
 
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host) {

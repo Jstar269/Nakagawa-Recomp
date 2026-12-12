@@ -3095,7 +3095,7 @@ static void coro_body(void *param) {
         if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
         if (sched_uid_is_worker(t->uid)) fprintf(stderr, "DISPATCH uid=0x%x entry=0x%08x\n", t->uid, t->entry);
         t->has_unwind_jmp = 1;
-        if (setjmp(t->unwind_jmp) == 0) {
+        if (sr_setjmp(t->unwind_jmp) == 0) {
             if (t->service_body) {
                 t->service_body(s_cpu, t->service_arg);   /* a host body: until it returns */
                 s_cpu->r[2] = 0u;

@@ -1127,7 +1127,9 @@ static int ms0_remove_import_utf8(const char *host_path) {
 char *host_path_alloc(const char *guest) {
     if (!guest || !guest[0]) return NULL;
     const char *root = sr_ms0_root();
-#ifndef SR_CD_BACKEND_3DS
+#ifdef SR_CD_BACKEND_3DS
+    if (sr_cd_fat_ensure_root(root) != SR_CD_OK) return NULL;
+#else
     if (!sr_ensure_directory_utf8(root)) return NULL;
 #endif
     size_t root_len = strlen(root), guest_len = strlen(guest);
