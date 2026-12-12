@@ -2039,6 +2039,7 @@
     "tools/test_hle_focus_check.py",
     "tools/test_hle_manifest.py",
     "tools/test_hle_move_proof.py",
+    "tools/test_hle_permission_probes.py",
     "tools/test_hle_sources.py",
     "tools/test_hle_title_config_behavior.py",
     "tools/test_hle_title_isolation.py",
