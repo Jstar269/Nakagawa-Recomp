@@ -9,8 +9,8 @@ results, and ``about.txt`` with the versions and the machine. It is built from a
 only files this module names are ever opened, so nothing is "everything but a few exclusions".
 Each file is then checked against the exclusion rules (game files, decrypted modules, saves, frame
 or memory dumps, traces, keys and console-bound values) and must be plain text, and every line is
-redacted: the user's home folder becomes ``~``, the account name ``<user>`` and the machine name
-``<host>``.
+redacted: the user's home folder becomes ``~``, the account name ``<user>``, the machine name
+``<host>``, and a path on another drive or a UNC share ``<path>`` (#4327).
 
 Nothing here touches the network (AGENTS.md section 5): the module uses only the standard
 library, the bundle is written under the user's data folder, and the caller opens that folder.
@@ -94,6 +94,18 @@ _USERS_DIR = re.compile(
 _POSIX_HOME = re.compile(
     r"(?<![A-Za-z0-9_.\-])(?:/var)?/(?:home|Users)/(?P<name>[^/\"'<>|:*?,;(){}\[\]\r\n\t]+)"
 )
+# A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
+# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, in either slash, JSON-escaped or not. It runs
+# to the end of its line or to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;``, ``,`` or ``:``, so a
+# folder name with spaces or brackets is replaced whole and a comma or colon ends the path.
+_OUTSIDE_PATH_START = re.compile(
+    # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
+    # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
+    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
+    r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
+    r"[\\/]+"
+)
+_OUTSIDE_PATH_END = re.compile(r"[\r\n\t\"'<>|:*?,;]")
 
 
 @dataclass(frozen=True)
@@ -165,12 +177,30 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
+def _redact_outside_paths(text: str) -> str:
+    """Replace outside paths with ``<path>`` and keep generic profile folders readable."""
+    parts: list[str] = []
+    copied = 0
+    search_from = 0
+    while (start := _OUTSIDE_PATH_START.search(text, search_from)) is not None:
+        shape = _USERS_DIR.match(text, start.start())
+        if shape is not None and shape.group("name").lower() in GENERIC_PROFILE_NAMES:
+            # Resume inside the diagnostic so another path on this line can still be redacted.
+            search_from = shape.end()
+            continue
+        end = _OUTSIDE_PATH_END.search(text, start.end())
+        parts.extend((text[copied:start.start()], "<path>"))
+        copied = search_from = end.start() if end is not None else len(text)
+    parts.append(text[copied:])
+    return "".join(parts)
+
+
 def redact_text(text: str, identity: Identity) -> str:
     """The text with the home folder as ``~``, the account name as ``<user>`` and the machine
     name as ``<host>``. The home folder is found both as the known value and by shape
     (a Windows profile folder with or without a drive or ``/mnt/c`` mount, a Linux ``home`` or
     macOS ``Users`` folder), so a report from another account on the same machine is covered
-    too."""
+    too. A path on another drive or a UNC share is ``<path>``, the rest of its line too (#4327)."""
     for home in sorted(identity.home_dirs, key=len, reverse=True):
         pattern = _path_regex(home)
         if pattern is not None:
@@ -181,6 +211,7 @@ def redact_text(text: str, identity: Identity) -> str:
 
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
+    text = _redact_outside_paths(text)
     for name in sorted(identity.user_names, key=len, reverse=True):
         pattern = _name_regex(name)
         if pattern is not None:
