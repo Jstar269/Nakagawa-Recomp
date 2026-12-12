@@ -68,10 +68,28 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
 #include <sys/wait.h>
 #endif
 
+/* The frame pacing bench (below) models a host sleep that can wake late. Every other test
+ * leaves the overshoot 0, so its sleeps land exactly on the requested deadline. */
+static uint64_t g_test_delay_overshoot_ns;
+static uint64_t g_test_delay_seed;
+/* The selftest's own pseudo-random source (the PCG32 output step), so a run is reproducible. */
+static uint32_t sched_selftest_random(void) {
+    const uint64_t old = g_test_delay_seed;
+    g_test_delay_seed = old * 6364136223846793005ull + 1442695040888963407ull;
+    const uint32_t xorshifted = (uint32_t)(((old >> 18u) ^ old) >> 27u);
+    const uint32_t rot = (uint32_t)(old >> 59u);
+    return (xorshifted >> rot) | (xorshifted << ((32u - rot) & 31u));
+}
+
 static void sched_selftest_delay_precise(uint64_t ns) {
     if (s_host_ns_fn == test_host_ns) {
+        uint64_t extra = 0;
+        if (g_test_delay_overshoot_ns)
+            extra = (uint64_t)sched_selftest_random() % (g_test_delay_overshoot_ns + 1u);
         g_test_host_ns = ns > UINT64_MAX - g_test_host_ns
             ? UINT64_MAX : g_test_host_ns + ns;
+        g_test_host_ns = extra > UINT64_MAX - g_test_host_ns
+            ? UINT64_MAX : g_test_host_ns + extra;
     } else {
         SDL_DelayPrecise(ns);
     }
@@ -7594,6 +7612,119 @@ static void test_compact_display_math(void) {
     expect(1, "compact display arithmetic matches wide time, deadlines and phase");
 }
 
+/* ---- frame pacing bench (the player's frame limiter) ------------------------------------
+ * vblank_pace() is the limiter: it sleeps the guest to the next 60000/1001 Hz edge and
+ * advances the grid by exactly one period, skipping the edges a stall covered. The host clock
+ * and the sleep are the bench's: g_test_host_ns stands still except when the fake delay moves
+ * it, and a sleep can wake up to `overshoot_ns` late, which is how a 1 ms and a 15.6 ms host
+ * timer differ. One loop iteration is one frame update, the fake present.
+ *
+ * The stall cases add `late_ns` to one update before it is recorded, as a slow frame or a host
+ * stall would. The gap across it is reported apart from the worst gap, and the first gap after
+ * it as the recovery gap: the first is the stall itself, the second answers whether the pacer
+ * resumed on the grid (one edge away) or fell a whole edge behind. */
+typedef struct {
+    const char *name;
+    unsigned frames;
+    unsigned late_frame;    /* 1-based; 0 = none */
+    uint64_t late_ns;
+    uint64_t overshoot_ns;  /* host timer granularity; 0 = an exact wake */
+} PacingFrameCase;
+
+static void pacing_frame_case(const PacingFrameCase *c) {
+    const uint64_t period = sched_vblank_period_ns();
+    const double cap = 1e9 / (double)period;
+    const int ace_was = g_ace_on;
+    uint64_t first = 0, last = 0, prev = 0, worst = 0, stall_gap = 0, recovery = 0;
+    uint64_t post_first = 0, post_last = 0;
+    unsigned updates = 0, post_updates = 0;
+    int state = 0;   /* 0 before the late frame, 1 at it, 2 at the gap after it, 3 after */
+    reset_sched();
+    begin_clock_fixture(1, 0u);   /* the first frame sits on the grid's origin */
+    sched_auto_load_reset();
+    g_ace_on = 0;
+    s_ff_speed = 1u;
+    s_ff_pace_anchor_ns = 0;
+    s_ff_host_anchor_ns = 0;
+    g_test_delay_seed = 0x9e3779b97f4a7c15ull;
+    g_test_delay_overshoot_ns = c->overshoot_ns;
+    for (unsigned k = 1; k <= c->frames; k++) {
+        if (c->late_frame && k == c->late_frame) {
+            g_test_host_ns += c->late_ns;
+            state = 1;
+        }
+        vblank_pace();   /* wait for the next edge; a stall skips the edges it covered */
+        const uint64_t now = g_test_host_ns;
+        if (!updates) {
+            first = now;
+        } else {
+            const uint64_t gap = now - prev;
+            if (state == 1) {
+                stall_gap = gap;
+                state = 2;
+            } else if (state == 2) {
+                /* The rate after the stall starts at the first frame back on the grid. */
+                recovery = gap;
+                state = 3;
+                post_first = now;
+                post_last = now;
+                post_updates = 1u;
+            } else {
+                if (gap > worst) worst = gap;
+                if (state == 3) {
+                    post_updates++;
+                    post_last = now;
+                }
+            }
+        }
+        prev = now;
+        last = now;
+        updates++;
+    }
+    g_test_delay_overshoot_ns = 0;
+    g_ace_on = ace_was;
+
+    const double rate = (double)(updates - 1u) * 1e9 / (double)(last - first);
+    const double rate_after = post_updates > 1u
+        ? (double)(post_updates - 1u) * 1e9 / (double)(post_last - post_first) : 0.0;
+    printf("PACING_FRAME case=%s frames=%u rate=%.4f rate_after_stall=%.4f worst_gap_ms=%.3f "
+           "stall_gap_ms=%.3f recovery_gap_ms=%.3f cap_hz=%.4f\n",
+           c->name, c->frames, rate, rate_after, (double)worst / 1e6,
+           (double)stall_gap / 1e6, (double)recovery / 1e6, cap);
+
+    char what[256];
+    if (c->late_frame) {
+        snprintf(what, sizeof what, "frame pacing %s: %.4f updates/s after the stall", c->name,
+                 rate_after);
+        expect(rate_after > cap - 0.02 && rate_after < cap + 0.02, what);
+        snprintf(what, sizeof what, "frame pacing %s: the stall is in the record (%.3f ms)",
+                 c->name, (double)stall_gap / 1e6);
+        expect(stall_gap >= c->late_ns, what);
+        snprintf(what, sizeof what, "frame pacing %s: back on the grid within one edge (%.3f ms)",
+                 c->name, (double)recovery / 1e6);
+        expect(recovery > 0u && recovery <= period, what);
+    } else {
+        snprintf(what, sizeof what, "frame pacing %s: %.4f updates/s", c->name, rate);
+        expect(rate > cap - 0.02 && rate < cap + 0.02, what);
+        expect(stall_gap == 0u && recovery == 0u && post_updates == 0u,
+               "frame pacing: a run without a stall records no stall or recovery gap");
+    }
+    snprintf(what, sizeof what, "frame pacing %s: worst gap %.3f ms is within one edge plus the "
+             "host's lateness", c->name, (double)worst / 1e6);
+    expect(worst <= period + c->overshoot_ns + 1000000u, what);
+}
+
+static void pacing_frame_bench(void) {
+    static const PacingFrameCase cases[] = {
+        { "steady",      3596u, 0u,   0u,          0u },
+        { "late_40ms",   3596u, 300u, 40000000ull, 0u },
+        { "stall_500ms", 3596u, 300u, 500000000ull, 0u },
+        { "wake_1ms",    3596u, 0u,   0u,          1000000ull },
+        { "wake_15_6ms", 3596u, 0u,   0u,          15600000ull },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) pacing_frame_case(&cases[i]);
+}
+
 int main(int argc, char **argv) {
     g_self_path = argv[0];
     test_compact_display_math();
@@ -7726,6 +7857,7 @@ int main(int argc, char **argv) {
     test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank();
     test_host_work_runs_off_the_scheduler_thread();
     test_paced_vblank_has_one_authority();
+    pacing_frame_bench();
     test_busy_guest_observes_every_display_period();
     test_masked_window_keeps_the_enabled_backlog();
     test_handler_mask_mid_batch_keeps_the_rest_owed();

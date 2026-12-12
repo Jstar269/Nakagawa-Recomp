@@ -4040,6 +4040,132 @@ static void selftest_explicit_cap_halves_scanout_flips(void) {
     assert(presented >= 299u && presented <= 301u);
 }
 
+/* ---- present pacing bench ----------------------------------------------------------------
+ * present_slot_due_at() is the player's present pacing rule and already takes its clock as an
+ * argument, so this bench needs no window, GPU or wall clock. Its stream is the guest's
+ * presents, not the display's flips: the game calls sceDisplaySetFrameBuf on its own VBLANK,
+ * so a host display faster than the game only repeats a shown frame. The cases drive the rule
+ * with a producer that presents at 59.94, 60.000 or 144 Hz, and the rule decides which present
+ * reaches the queue. The bench prints measurements only; the test module holds the thresholds.
+ *
+ * `wake_ns` models the host's sleep granularity: a presenter cannot call the rule before its
+ * next timer tick, so each arrival is delayed by 0..wake_ns, drawn from a fixed seed. A case
+ * that injects a stall presents one flip late; the presents it covers are skipped, as a
+ * presenter that could not take them would skip them. The gap across the stall is reported
+ * apart from the worst gap, and the first gap after it as the recovery gap, so "the stall was
+ * long" and "did the pace come back" stay separate questions. */
+typedef struct {
+    const char *name;
+    uint64_t period_num;    /* producer present period = period_num / period_den ns */
+    uint64_t period_den;
+    uint64_t frames;        /* presents to run */
+    uint64_t late_frame;    /* 1-based present that arrives late; 0 = none */
+    uint64_t late_ns;       /* how late that present arrives */
+    uint64_t wake_ns;       /* host sleep granularity; 0 = exact wake */
+} PacingBenchCase;
+
+static const PacingBenchCase s_pacing_bench_cases[] = {
+    /* 59.94 Hz is the cap; 60.000 and 144 Hz are producers faster than it. */
+    { "producer_60hz",    1000000000ull, 60ull,    3600u, 0u, 0u, 0u },
+    { "producer_59_94hz", 1001000000000ull, 60000ull, 3596u, 0u, 0u, 0u },
+    { "producer_144hz",   1000000000ull, 144ull,   8640u, 0u, 0u, 0u },
+    { "late_frame",     1001000000000ull, 60000ull, 3596u, 600u, 40000000ull, 0u },
+    { "long_stall",     1001000000000ull, 60000ull, 3596u, 600u, 500000000ull, 0u },
+    { "wake_1ms",       1001000000000ull, 60000ull, 3596u, 0u, 0u, 1000000ull },
+    { "wake_15_6ms",    1001000000000ull, 60000ull, 3596u, 0u, 0u, 15600000ull },
+};
+
+static uint64_t pacing_bench_flip_ns(uint64_t k, uint64_t num, uint64_t den) {
+    return (uint64_t)(((__uint128_t)k * num) / den);
+}
+
+/* One case's numbers. */
+typedef struct {
+    uint64_t accepted, dropped, skipped;
+    uint64_t first_ns, last_ns;        /* first and last accepted present */
+    uint64_t worst_gap_ns;             /* longest accepted-to-accepted gap, stall excluded */
+    uint64_t min_gap_ns;               /* shortest such gap, 0 when there was none: a burst */
+    uint64_t stall_gap_ns;             /* across the injected stall, 0 when none */
+    uint64_t recovery_gap_ns;          /* the first gap after the stall, 0 when none */
+    uint64_t post_first_ns, post_last_ns, post_accepted;   /* after the stall */
+} PacingBenchResult;
+
+static void pacing_bench_run(const PacingBenchCase *c, PacingBenchResult *out) {
+    uint64_t rng = 0x243f6a8885a308d3ull;
+    uint64_t prev = 0;
+    /* 0 before the late flip, 1 waiting for the first present it lets through, 2 after it. */
+    int state = 0;
+    memset(out, 0, sizeof(*out));
+    selftest_reset_slots(NULL);   /* the production cap: PSP timing, 60000/1001 Hz */
+    for (uint64_t k = 1u; k <= c->frames; k++) {
+        uint64_t now = SELFTEST_T0_NS + pacing_bench_flip_ns(k, c->period_num, c->period_den);
+        if (c->wake_ns) now += (uint64_t)selftest_next_random(&rng) % (c->wake_ns + 1u);
+        if (c->late_frame && k == c->late_frame) {
+            now += c->late_ns;
+            state = 1;
+        }
+        /* The stall covers every present before the late one: a presenter that was not
+         * running could not take them, and they must not arrive out of order afterwards. */
+        if (out->last_ns && now <= out->last_ns) {
+            if (state) out->skipped++;
+            else out->dropped++;
+            continue;
+        }
+        if (!present_slot_due_at(now)) {
+            out->dropped++;
+            continue;
+        }
+        if (!out->accepted) {
+            out->first_ns = now;
+        } else {
+            const uint64_t gap = now - prev;
+            if (state == 1) {
+                out->stall_gap_ns = gap;
+                state = 2;
+                out->post_first_ns = now;
+                out->post_accepted = 1u;
+                out->post_last_ns = now;
+            } else if (state == 2) {
+                if (!out->recovery_gap_ns) out->recovery_gap_ns = gap;
+                out->post_accepted++;
+                out->post_last_ns = now;
+            } else {
+                if (gap > out->worst_gap_ns) out->worst_gap_ns = gap;
+                if (!out->min_gap_ns || gap < out->min_gap_ns) out->min_gap_ns = gap;
+            }
+        }
+        prev = now;
+        out->last_ns = now;
+        out->accepted++;
+    }
+}
+
+static double pacing_bench_rate(uint64_t presents, uint64_t first_ns, uint64_t last_ns) {
+    if (presents < 2u || last_ns <= first_ns) return 0.0;
+    return (double)(presents - 1u) * 1e9 / (double)(last_ns - first_ns);
+}
+
+static int selftest_pacing_bench(void) {
+    const double cap_ns = (double)present_period_ns();
+    for (size_t i = 0; i < sizeof(s_pacing_bench_cases) / sizeof(s_pacing_bench_cases[0]); i++) {
+        const PacingBenchCase *c = &s_pacing_bench_cases[i];
+        PacingBenchResult r;
+        pacing_bench_run(c, &r);
+        printf("PACING_BENCH case=%s flips=%llu accepted=%llu dropped=%llu skipped=%llu "
+               "rate=%.4f rate_after_stall=%.4f worst_gap_ms=%.3f min_gap_ms=%.3f "
+               "stall_gap_ms=%.3f recovery_gap_ms=%.3f cap_hz=%.4f\n",
+               c->name, (unsigned long long)c->frames,
+               (unsigned long long)r.accepted, (unsigned long long)r.dropped,
+               (unsigned long long)r.skipped,
+               pacing_bench_rate(r.accepted, r.first_ns, r.last_ns),
+               r.recovery_gap_ns
+                   ? pacing_bench_rate(r.post_accepted, r.post_first_ns, r.post_last_ns) : 0.0,
+               (double)r.worst_gap_ns / 1e6, (double)r.min_gap_ns / 1e6,
+               (double)r.stall_gap_ns / 1e6, (double)r.recovery_gap_ns / 1e6, 1e9 / cap_ns);
+    }
+    return 0;
+}
+
 #ifdef SR_SDL3VK
 /* ---- the input and quit hand-off after Ace Mode's held present (gui_ace_vblank) ----------
  * The sdl3vk and runtime calls that path makes, stubbed. Each stub either does what the test
@@ -6033,6 +6159,7 @@ static void selftest_renderer_lost_is_a_named_stop(const char *self) {
 #endif
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--pacing-bench") == 0) return selftest_pacing_bench();
     (void)argc;
     (void)argv;
 #ifdef SR_SDL3VK

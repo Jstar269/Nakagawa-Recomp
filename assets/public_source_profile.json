@@ -2119,6 +2119,7 @@
     "tools/test_ppsspp_ref.py",
     "tools/test_prep_fail_closed.py",
     "tools/test_prereq_fetcher.py",
+    "tools/test_present_pacing.py",
     "tools/test_production_smoke.py",
     "tools/test_profile_zero_e2e.py",
     "tools/test_progress_evidence.py",
