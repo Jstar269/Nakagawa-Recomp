@@ -480,7 +480,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `null-code-pointer` | 1375 | The game jumped to address 0, a null code pointer. |
 | `null-data-pointer` | 363 | The game read or wrote through a null pointer. |
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
-| `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. |
+| `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |
 
 ## Adding a code
