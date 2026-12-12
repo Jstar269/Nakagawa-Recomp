@@ -206,6 +206,13 @@ static int sdl3vk_cutout_selftest(void) {
         if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 41, 586, 1239, 125 })) ok = 0;
         /* Only the horizontal extent changes here. */
         if (!cutout_test_text_area(1920, 720, (SDL_Rect){ 216, 592, 848, 128 })) ok = 0;
+#ifdef SR_VIDEOREC_SELFTEST
+        /* Keep the 1280x720 drawable and report a 640x360 window to the text area setter.
+         * The left edge at 62 image pixels maps to 20.66 points, rounded down to 20. */
+        s_selftest_text_area_window_size = (SDL_Point){ 640, 360 };
+        if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 20, 293, 620, 63 })) ok = 0;
+        s_selftest_text_area_window_size = (SDL_Point){ 0, 0 };
+#endif
     }
     if (win) SDL_DestroyWindow(win);
     s_scaling = saved_scaling;

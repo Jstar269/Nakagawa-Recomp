@@ -2636,6 +2636,22 @@ void sdl3vk_set_text_area_rows(int y0, int y1) {
     s_text_area_y1 = y1;
 }
 
+#ifdef SR_VIDEOREC_SELFTEST
+/* Simulate a window with fewer points than drawable pixels on the offscreen driver. */
+static SDL_Point s_selftest_text_area_window_size;
+#endif
+
+static bool get_text_area_window_size(int *w, int *h) {
+#ifdef SR_VIDEOREC_SELFTEST
+    if (s_selftest_text_area_window_size.x > 0) {
+        *w = s_selftest_text_area_window_size.x;
+        *h = s_selftest_text_area_window_size.y;
+        return true;
+    }
+#endif
+    return SDL_GetWindowSize(s_win, w, h);
+}
+
 /* SDL hands the text input area to Android when the screen keyboard is shown, which pans the
  * window so the area stays above it; set it first. No area set leaves SDL's default. */
 static void set_text_input_area(void) {
@@ -2645,7 +2661,7 @@ static void set_text_input_area(void) {
         (void)SDL_SetTextInputArea(s_win, NULL, 0);
         return;
     }
-    if (!SDL_GetWindowSizeInPixels(s_win, &pw, &ph) || !SDL_GetWindowSize(s_win, &ww, &wh) ||
+    if (!SDL_GetWindowSizeInPixels(s_win, &pw, &ph) || !get_text_area_window_size(&ww, &wh) ||
         pw <= 0 || ph <= 0 || ww <= 0 || wh <= 0)
         return;
     const int dw = s_swap_ext.width ? (int)s_swap_ext.width : pw;
