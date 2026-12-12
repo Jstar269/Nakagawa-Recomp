@@ -1425,7 +1425,7 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
             const char *disc = app->game_count > 0 ? app->games[0].disc_id : "";
             static const char stop_event[] =
                 "BOOT_EVENT phase=stop reason=semantic-boundary "
-                "boundary=unsupported-import-scenetadhocinit issue=308";
+                "boundary=unsupported-import-scenetadhocinit issue=1139";
             player_dev_log_add(app, "runtime", "%s", stop_event);
             /* The run's output, kept as logs/game-<disc>-last.txt as a real
                stop keeps it (#1303); the report reads its boot events there. */
@@ -1441,7 +1441,7 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                 if (log && fclose(log) != 0) run_log[0] = '\0';
             }
             player_app_set_game_stop_error(app, t->error_code,
-                                           "unsupported-import-scenetadhocinit", 308u,
+                                           "unsupported-import-scenetadhocinit", 1139u,
                                            strcmp(t->error_code, "RUNTIME_ERROR_EXIT") == 0
                                                ? 3 : 9,
                                            strcmp(t->error_code,
