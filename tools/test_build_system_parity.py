@@ -453,6 +453,39 @@ class BuildSystemParityTests(unittest.TestCase):
             self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
         return make
 
+    def test_player_links_fit_the_windows_command_limit_with_a_long_build_root(self) -> None:
+        make = self._ui_make_tool()
+        exe_ext = ".exe" if os.name == "nt" else ""
+        programs = (
+            ("nakagawa_player", "ui", "player-link.rsp"),
+            ("nakagawa_player_ui_test", "ui-test", "player-ui-test-link.rsp"),
+            ("nakagawa_player_ui_pseudo_test", "ui-pseudo", "player-ui-pseudo-link.rsp"),
+        )
+        with tempfile.TemporaryDirectory(prefix="nk-player-link-") as tmp:
+            root = Path(tmp) / ("long-build-root-" * 6)
+            root.mkdir()
+            build_root = root.resolve().as_posix()
+            targets = [f"{build_root}/{name}{exe_ext}" for name, _, _ in programs]
+            dry = subprocess.run(
+                [make, "--no-print-directory", "-n", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                 "NK_INFO_ONLY=1", "GAME_NAME=probe", f"BUILD_ROOT={build_root}", *targets],
+                cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            commands = dry.stdout.splitlines()
+            for target, (_, folder, response_name) in zip(targets, programs, strict=True):
+                with self.subTest(program=Path(target).name):
+                    links = [line for line in commands if line.endswith(f" -o {target}")]
+                    self.assertEqual(len(links), 1, links)
+                    self.assertLessEqual(len(links[0]), 8191)
+                    self.assertIn(f"@{build_root}/{response_name}", links[0])
+                    inputs = (root / response_name).read_text(encoding="utf-8").split()
+                    object_dir = f"{build_root}/player-objects/{folder}/"
+                    objects = [command.rpartition(" -o ")[2] for command in commands
+                               if f" -o {object_dir}" in command]
+                    self.assertGreaterEqual(len(objects), 30)
+                    self.assertEqual(inputs[:len(objects)], objects)
+                    self.assertIn("src/player/main.c", inputs)
+
     def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
                      force: bool = False) -> subprocess.CompletedProcess:
         goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"

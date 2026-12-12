@@ -170,13 +170,15 @@ _CACHE_ENTRY_RE = re.compile(rb"/entries/(?:[0-9a-f]{%d}|[0-9A-F]{6}~[0-9]+)/"
 # agree, since the stem is a property of the guest.
 TITLE_IDENTIFIED = MANIFEST_IDENTIFIED + ("THIRD_PARTY_NOTICES.txt", "SOURCE.txt")
 # Every Makefile $(file >...) output is build-only and omitted from the runtime
-# package. The two selftest response files and cosim response file are not produced
-# by a package build, but stay classified as unpackaged for the inventory check.
+# package. Player, selftest and cosim response files are generated for their own
+# programs and stay classified as unpackaged for the inventory check.
 MAKE_WRITTEN_IDENTICAL: tuple[str, ...] = ()
 MAKE_WRITTEN_UNPACKAGED = (
     "link-objects.rsp", ".runtime-profile-entries", ".runtime-invalidate.lst",
     ".codegen-profile-entries", "psmf_media_selftest.rsp",
     "psmf_media_focused_selftest.rsp", "cosim_link_objs.rsp",
+    ".player-ui-flags-entries", ".player-ui-invalidate.lst",
+    "player-link.rsp", "player-ui-test-link.rsp", "player-ui-pseudo-link.rsp",
 )
 
 
@@ -937,7 +939,7 @@ _MAKE_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:override\s+)?(?:export\s+)?([A-Za-z0-9_]+)\s*(::?=|\?=|\+=|!=|=)\s*(.*?)\s*$")
 _MAKE_VARIABLE_RE = re.compile(r"\$\(([A-Za-z0-9_]+)\)")
 _MAKE_CALL_ARGUMENT_RE = re.compile(r"\$\(([0-9]+)\)")
-_BUILD_DIR_FILE_RE = re.compile(r"\$\(BUILD_DIR\)/([^\s$()/]+)")
+_BUILD_FILE_RE = re.compile(r"\$\((?:BUILD_DIR|BUILD_ROOT)\)/([^\s$()/\\]+)")
 # A tab-led line is a recipe, where `-include` is the compiler's force-include flag
 # (the H.264 subset's rule), not a make directive.
 _MAKE_INCLUDE_RE = re.compile(r"^ *-?include[ \t]+(.+)$", re.MULTILINE)
@@ -990,14 +992,14 @@ def _make_arguments(reference: str) -> list[str]:
 
 
 def make_file_writes(makefile: str) -> dict[str, str]:
-    """Each file a Makefile writes into ``$(BUILD_DIR)`` with ``$(file >...)`` or ``>>``.
+    """Each file a Makefile writes with ``$(file >...)`` or ``>>`` into a build directory.
 
     Maps the file's name to the line that writes it; the search for ``$(file >`` is a
     prefix of the append form, so both are found. The target is resolved through
     variables with a single definition and through the arguments of each ``$(call)``
     of the variable the write is defined in. A target that does not resolve to
-    ``$(BUILD_DIR)/<name>`` raises, so a write this reader cannot place fails the
-    inventory instead of escaping it.
+    file directly in ``$(BUILD_DIR)`` or ``$(BUILD_ROOT)`` raises, so a write this
+    reader cannot place fails the inventory instead of escaping it.
     """
     lines = [line for line in makefile.splitlines() if not line.lstrip().startswith("#")]
     text = "\n".join(lines)
@@ -1022,7 +1024,7 @@ def make_file_writes(makefile: str) -> dict[str, str]:
     def resolve(target: str) -> str:
         for _ in range(_MAKE_EXPANSION_ROUNDS):
             expanded = _MAKE_VARIABLE_RE.sub(
-                lambda m: m.group(0) if m.group(1) == "BUILD_DIR" else expand(m.group(1)),
+                lambda m: m.group(0) if m.group(1) in ("BUILD_DIR", "BUILD_ROOT") else expand(m.group(1)),
                 target)
             if expanded == target:
                 return target.strip()
@@ -1049,10 +1051,10 @@ def make_file_writes(makefile: str) -> dict[str, str]:
                        [int(argument.group(1))] for call in calls]
         for each in targets:
             resolved = resolve(each)
-            named = _BUILD_DIR_FILE_RE.fullmatch(resolved)
-            if named is None:
+            named = _BUILD_FILE_RE.fullmatch(resolved)
+            if named is None or named.group(1) in (".", ".."):
                 raise ValueError(f"{line!r} writes {resolved!r}, which is not a file "
-                                 "directly in $(BUILD_DIR)")
+                                 "directly in $(BUILD_DIR) or $(BUILD_ROOT)")
             writes[named.group(1)] = line
     return writes
 
@@ -1143,7 +1145,7 @@ class TestMakeWrittenFilesAreClassified(unittest.TestCase):
         classified = {*PATH_ECHOES, *MAKE_WRITTEN_IDENTICAL, *MAKE_WRITTEN_UNPACKAGED}
         self.assertEqual(
             {name: line for name, line in written.items() if name not in classified}, {},
-            "the Makefile writes these files into BUILD_DIR, and the package determinism "
+            "the Makefile writes these files into BUILD_DIR or BUILD_ROOT, and the package determinism "
             "contract does not classify them: add each to PATH_ECHOES, "
             "MAKE_WRITTEN_IDENTICAL or MAKE_WRITTEN_UNPACKAGED with its reason")
         self.assertEqual(
@@ -1153,14 +1155,18 @@ class TestMakeWrittenFilesAreClassified(unittest.TestCase):
 
     def test_the_reader_resolves_writes_and_refuses_what_it_cannot_place(self):
         synthetic = ("LIST := $(BUILD_DIR)/objects.lst\n"
+                     "SHARED := $(BUILD_ROOT)/shared.lst\n"
                      "record = $(file >$(2),$($(1)))\n"
                      "HASH := $(call record,ENTRIES,$(BUILD_DIR)/.entries)\n"
                      "out:\n\t$(file >$(LIST),$(subst \\,/,$(OBJS)))\n"
+                     "\t$(file >$(SHARED),$(OBJS))\n"
                      "\t$(file >>$(BUILD_DIR)/appended.lst,$(OBJS))\n")
         self.assertEqual(sorted(make_file_writes(synthetic)),
-                         [".entries", "appended.lst", "objects.lst"])
+                         [".entries", "appended.lst", "objects.lst", "shared.lst"])
         for unplaced in ("out:\n\t$(file >$@,x)\n",
-                         "out:\n\t$(file >$(BUILD_ROOT)/x.lst,x)\n",
+                         "out:\n\t$(file >$(BUILD_ROOT)/sub/x.lst,x)\n",
+                         "out:\n\t$(file >$(BUILD_ROOT)/sub\\x.lst,x)\n",
+                         "out:\n\t$(file >$(BUILD_ROOT)/..,x)\n",
                          "out:\n\t$(file >$(BUILD_DIR)/sub/x.lst,x)\n",
                          # An appended or shell-assigned target is not one plain value,
                          # even when the appended text repeats the first definition.

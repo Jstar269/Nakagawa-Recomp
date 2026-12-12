@@ -450,6 +450,12 @@ $(PLAYER_UI_TEST_OBJS): $(PLAYER_UI_TEST_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS
 	$(PLAYER_UI_UNIT_COMPILE) -DNK_PLAYER_UI_REGRESSION_TEST -c $< -o $@
 -include $(PLAYER_UI_OBJS:.o=.d) $(PLAYER_UI_TEST_OBJS:.o=.d) $(PLAYER_UI_PSEUDO_OBJS:.o=.d)
 PLAYER_LINK_SRCS = $(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS)) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS)
+# An absolute BUILD_ROOT is repeated in every UI and ATRAC object path and can push
+# the link past the Windows shell limit. Give each program its own GCC response file,
+# with forward slashes so GCC does not read Windows separators as escapes.
+PLAYER_LINK_RSP := $(BUILD_ROOT)/player-link.rsp
+PLAYER_UI_TEST_LINK_RSP := $(BUILD_ROOT)/player-ui-test-link.rsp
+PLAYER_UI_PSEUDO_LINK_RSP := $(BUILD_ROOT)/player-ui-pseudo-link.rsp
 
 # Both icon objects come from one rule over a per-target generated script: the player's
 # says the build's display name ("Nakagawa Recomp" unless APP_NAME renames it), a title's
@@ -472,7 +478,8 @@ $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
 $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(PLAYER_UI_OBJS) $(PLAYER_LINK_SRCS) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
+	$(file >$(PLAYER_LINK_RSP),$(subst \,/,$(PLAYER_UI_OBJS) $(PLAYER_LINK_SRCS)))
+	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
 # Stage the SDL3/SDL3_ttf runtime DLL closure and its licence notices beside
 # the player (#421) so launches from Explorer or a plain cmd.exe (no MSYS2 on
@@ -492,8 +499,9 @@ $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): | player-vulkan-check sdl3-check
 
 $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DEPS)
 	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(file >$(PLAYER_UI_TEST_LINK_RSP),$(subst \,/,$(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS)))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra -DNK_PLAYER_UI_REGRESSION_TEST $(PLAYER_NK_UI_DEFS) \
-		$(PLAYER_UI_TEST_LINK_FLAGS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+		$(PLAYER_UI_TEST_LINK_FLAGS) @$(PLAYER_UI_TEST_LINK_RSP) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py
 	"$(PYTHON)" tests/native/test_player_ui.py --write-pseudo-catalog "$@"
@@ -526,8 +534,9 @@ $(PLAYER_UI_PSEUDO_OBJS): $(PLAYER_UI_PSEUDO_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_
 	$(PLAYER_UI_UNIT_COMPILE) $(PLAYER_UI_PSEUDO_DEFS) -c $< -o $@
 
 $(PLAYER_UI_PSEUDO_EXE): $(PLAYER_SRCS) $(PLAYER_UI_PSEUDO_OBJS) $(PLAYER_UI_TEST_DEPS) $(PLAYER_UI_PSEUDO_CATALOG)
+	$(file >$(PLAYER_UI_PSEUDO_LINK_RSP),$(subst \,/,$(PLAYER_UI_PSEUDO_OBJS) $(PLAYER_LINK_SRCS)))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_UI_PSEUDO_DEFS) $(PLAYER_NK_UI_DEFS) \
-		$(PLAYER_UI_TEST_LINK_FLAGS) $(PLAYER_UI_PSEUDO_OBJS) $(PLAYER_LINK_SRCS) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+		$(PLAYER_UI_TEST_LINK_FLAGS) @$(PLAYER_UI_PSEUDO_LINK_RSP) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
 
 .PHONY: player-ui-pseudo-smoke
 player-ui-pseudo-smoke: private export NAKAGAWA_PLAYER_UI_TEST_EXE := $(PLAYER_UI_PSEUDO_EXE)
