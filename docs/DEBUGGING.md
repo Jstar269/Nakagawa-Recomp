@@ -1858,10 +1858,18 @@ names only the kinds of fatal marker, not the raw line, which can carry a host p
 reads the queue depth the blocking output paces against in `src/rt/hle_audio.c`
 (`hle_audio_queued()`), in the same place it computes the delay from it, and prints one reading per
 300 delivered vblanks (about five seconds) behind `SR_AUDIOSTAT`. That depth is the host mixer's
-queue less what the mixer holds for its output device: one device pull and one display period (736
-frames), so far as the channel's own two periods do not already cover them. Against the 441-frame
-pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1024-frame or
-2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
+queue less what the mixer holds for its output device: one device pull and how late the channel's
+blocking outputs were measured to wake, so far as the channel's own two periods do not already cover
+them. The lateness is the latest wake over the last five to ten seconds, one display period (736
+frames) at least and 100 ms at most; the scheduler's host thread wakes a waiting output late when it
+was doing host work at its deadline (a GE list, a GPU wait, a present). Against the 441-frame pulls of
+WASAPI and the 1024-frame pulls of DirectSound on the reference PC, with no wake later than a display
+period, a 1024-frame or 2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248
+frames. A wake later than before raises the hold at once (`audio: a blocking output on channel N woke
+T ms late; the host queue now covers that`, once per further display period of lateness), and the
+guest's next outputs return at once to fill it; a wake later than 100 ms is a stall the hold does not
+cover, reported as `... more than the 100.1 ms the host queue covers; N such wakes so far` on the
+first and each time the count doubles. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
 silence. The start-up line
