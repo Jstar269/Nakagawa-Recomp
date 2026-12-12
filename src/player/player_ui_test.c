@@ -297,6 +297,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_WINDOW_EXPOSED;
         return 1;
     }
+    /* An expose pushed from outside the event pump, as Windows' move loop sends one while
+       it holds the window (#4308): the window must present a frame before the pump runs. */
+    if (strcmp(token, "MODAL_EXPOSE") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE;
+        return 1;
+    }
+    if (strcmp(token, "MODAL_EXPOSE_AFTER_RETURN") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN;
+        return 1;
+    }
     if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
         event->type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
         return 1;
@@ -1581,7 +1593,22 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
 }
 
-void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
+static void player_ui_test_push_modal_expose(SDL_Window *window) {
+    /* SDL calls the event watch synchronously, outside the frame's event pump. */
+    uint32_t before = player_ui_nk_presented_count(g_ui_test_next_ui);
+    SDL_Event expose;
+    memset(&expose, 0, sizeof(expose));
+    expose.type = SDL_EVENT_WINDOW_EXPOSED;
+    expose.window.windowID = SDL_GetWindowID(window);
+    expose.window.data1 = 1;
+    printf("[PLAYER_UI_TEST] modal_expose window_id=%u launcher_id=%u\n",
+           expose.window.windowID, SDL_GetWindowID(window));
+    (void)SDL_PushEvent(&expose);
+    printf("[PLAYER_UI_TEST] modal_expose presents_before=%u presents_after=%u\n",
+           before, player_ui_nk_presented_count(g_ui_test_next_ui));
+}
+
+void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending) {
     if (!t->mode) return;
     if (app->active_view == VIEW_ONLINE_SETTINGS && app->cheat_db.busy) {
@@ -1756,6 +1783,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN) {
+            size_t cursor = 0;
+            (void)player_ui_test_next_event("KEY_RETURN", &cursor, &scripted_event);
+            t->modal_expose_before_render = true;
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
@@ -1772,6 +1805,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
             player_app_runtime_package_cache_invalidate(app);
             printf("[PLAYER_UI_TEST] invalidate_package_cache generation=%llu\n",
                    (unsigned long long)app->runtime_package_cache_generation);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE) {
+            player_ui_test_push_modal_expose(window);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(
@@ -1985,7 +2021,12 @@ void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     }
 }
 
-void player_ui_test_begin_frame(PlayerUiTest *t) {
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
+    if (t->modal_expose_before_render) {
+        /* The event pump delivered Return, but the regular draw has yet to consume it. */
+        t->modal_expose_before_render = false;
+        player_ui_test_push_modal_expose(window);
+    }
     t->frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->frame_validation_count = t->mode
         ? player_app_ui_test_validation_calls() : 0;
