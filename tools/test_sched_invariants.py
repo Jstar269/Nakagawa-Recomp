@@ -377,17 +377,18 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
         if cc is None:
             self.skipTest("TOOLCHAIN_MISSING: no native GCC or Clang on PATH")
         macro = "SR_CORO_LIFECYCLE_TEST"
-        for target, instrumented in (
-            ("hle-thread-selftest-build", True),
-            ("hle-title-selftest-one", True),
-            ("coro-selftest", False),
+        for target, extra, instrumented in (
+            ("hle-thread-selftest-build", (), True),
+            ("hle-title-selftest-one", (), True),
+            ("hle-title-selftest-one", ("HLE_TITLE_CONFIG=fixture-a",), True),
+            ("coro-selftest", (), False),
         ):
-            with self.subTest(target=target), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
+            with self.subTest(target=target, extra=extra), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
                 # Ask Make to resolve inherited flags in the real recipes. The marker
                 # identifies compiler invocations in the dry-run output.
                 result = subprocess.run(
                     [make, "--no-print-directory", "-n", "CC=nk-probe-cc", "GAME_NAME=ci",
-                     f"BUILD_ROOT={Path(scratch).as_posix()}", target],
+                     f"BUILD_ROOT={Path(scratch).as_posix()}", target, *extra],
                     cwd=ROOT, capture_output=True, text=True, timeout=120,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-4000:])

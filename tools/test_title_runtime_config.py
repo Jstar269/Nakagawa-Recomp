@@ -1017,7 +1017,7 @@ class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
         self.assertIn("GENERIC_TITLE_CONFIG_HEADER", makefile)
         # The thread selftest compiles and links with HLE_THREAD_SELFTEST_CFLAGS (#4169).
         thread_flags = makefile.split("\nHLE_THREAD_SELFTEST_CFLAGS =", 1)[1].split("\n\n", 1)[0]
-        thread_link = makefile.split("\nhle-thread-selftest-build:", 1)[1].split("\n\n", 1)[0]
+        thread_link = makefile.split("\nHLE_THREAD_SELFTEST_LINK =", 1)[1].split("\n", 1)[0]
         self.assertIn("$(HLE_THREAD_SELFTEST_CFLAGS)", thread_link)
         for target, recipe in (("hle-thread-selftest-build", thread_flags),
                                ("$(PSP_ORACLE_SMOKE_EXE)",
