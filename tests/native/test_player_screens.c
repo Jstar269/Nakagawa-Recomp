@@ -2909,6 +2909,39 @@ static void test_settings_rail_fits_1280x800_and_960x540_without_clipping(void) 
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
               strstr(dump, "\"DISPLAY\"") != NULL && strstr(dump, "\"SUPPORT\"") != NULL,
           "Settings home shows Display through Support categories");
+    CHECK(strstr(dump, "\"Launcher fullscreen\"") != NULL && strstr(dump, "(F11)") == NULL,
+          "Settings Display uses plain 'Launcher fullscreen' without a fixed (F11) key label");
+    {
+        PlayerUiSettingsModel dev_model;
+        NkUiConfig cfg;
+        NkUiTextBackend tb = screen_test_text_backend();
+        NkUi *dev_ui;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.host = NK_UI_HOST_LAUNCHER;
+        cfg.text = &tb;
+        dev_ui = screen_ui_create(&cfg);
+        CHECK(dev_ui != NULL, "create Support developer-mode UI");
+        if (dev_ui != NULL) {
+            memset(&dev_model, 0, sizeof(dev_model));
+            dev_model.page = PLAYER_UI_SETTINGS_PAGE_MAIN;
+            dev_model.category = PLAYER_UI_SETTINGS_CAT_SUPPORT;
+            dev_model.developer_mode = true;
+            dev_model.host = NK_HOST_WINDOWS;
+            dev_model.logical_width = 1280.0f;
+            dev_model.logical_height = 800.0f;
+            set_test_viewport(dev_ui, 1280, 800);
+            for (int f = 0; f < 2; ++f) {
+                nk_ui_begin(dev_ui, 0.0);
+                (void)player_ui_screen_settings(dev_ui, &dev_model);
+                (void)end_frame(dev_ui);
+            }
+            (void)dump_frame(dev_ui, dump, sizeof(dump));
+            CHECK(strstr(dump, "\"OPEN DEVELOPER LOG\"") != NULL &&
+                      strstr(dump, "(F12)") == NULL,
+                  "Settings Support uses plain 'Open developer log' without a fixed (F12) key label");
+            nk_ui_destroy(dev_ui);
+        }
+    }
 }
 
 static void test_settings_online_omits_developer_and_yellow_banner(void) {

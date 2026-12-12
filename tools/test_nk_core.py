@@ -106,6 +106,7 @@ _VOICE_ALLOWED: dict[str, str] = {
 _VOICE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("this PC", re.compile(r"\bPC\b")),
     ("package", re.compile(r"\bpackages?\b", re.I)),
+    ("fixed key in label", re.compile(r"\(F\d+\)")),
     ("British spelling", re.compile(
         r"\b(?:licen[cs]e[sd]?|licence|colour\w*|recognis\w*|cancell\w*|behaviour\w*|centre\w*|"
         r"grey|maths|favourite\w*|organis\w*|analys(?:e|ed|es|ing)|initialis\w*|customis\w*|"
@@ -347,12 +348,14 @@ class NkCoreTests(unittest.TestCase):
             "C": '"Open licence texts"', "D": '"The launcher\'s colours"',
             "E": '"Nakagawa recognises this disc."', "F": '"Download cancelled"',
             "G": '"The package for this game is not ready yet."',
+            "H": '"Launcher fullscreen (F11)"',
         }
         self.assertEqual(len(voice_rule_failures(bad)), len(bad))
         good = {"A": '"Your games stay on this device."', "B": '"BUILD GAME"',
                 "C": '"Open license texts"', "D": '"The launcher\'s colors"',
                 "E": '"Nakagawa recognizes this disc."', "F": '"Download canceled"',
-                "G": '"This game isn\'t built yet."'}
+                "G": '"This game isn\'t built yet."',
+                "H": '"Launcher fullscreen"'}
         self.assertEqual(voice_rule_failures(good), [])
 
     def test_user_facing_text_does_not_cite_issue_numbers(self) -> None:

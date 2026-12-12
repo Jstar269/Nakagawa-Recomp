@@ -359,12 +359,8 @@ static void settings_category_panel(NkUi *ui, const PlayerUiSettingsModel *model
             *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN);
         }
         if (pc) {
-            char fs_label[96];
-            (void)snprintf(fs_label, sizeof(fs_label),
-                           NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_KEY_FORMAT),
-                           NK_UI_STR(SETTINGS_KEY_F11));
             if (settings_row(ui, 6u, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
-                             nk_ui_frame_text(ui, fs_label),
+                             NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN),
                              settings_on_off(model->launcher_fullscreen),
                              model->launcher_fullscreen, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN);
@@ -524,17 +520,8 @@ static void settings_category_panel(NkUi *ui, const PlayerUiSettingsModel *model
         nk_ui_text_role(ui, SET_ID_TEXT + 0x27u, WIZARD_DEVELOPER_SENTENCE,
                         NK_UI_TYPE_CAPTION, theme->muted);
         if (model->developer_mode) {
-            char devlog_label[96];
-            if (pc) {
-                (void)snprintf(devlog_label, sizeof(devlog_label),
-                               NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG_KEY_FORMAT),
-                               NK_UI_STR(SETTINGS_KEY_F12));
-            } else {
-                (void)snprintf(devlog_label, sizeof(devlog_label), "%s",
-                               NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG));
-            }
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
-                             nk_ui_frame_text(ui, devlog_label), NK_UI_BUTTON_SMALL)) {
+                             NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG), NK_UI_BUTTON_SMALL)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG);
             }
         }
