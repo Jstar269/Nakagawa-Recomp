@@ -24,15 +24,40 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
     char elapsed[48];
+    char heading[256];
+    bool validated;
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
+    validated = model->built && model->validated;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 720.0f);
     if (inner <= 0.0f) return result;
-    scr_flow_eyebrow(ui, model->built ? FLOW_MARK_DOT : FLOW_MARK_DIAMOND,
-                 model->built ? NK_UI_STR(BUILD_PACKAGE_BUILT) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
-                 model->built ? theme->ready : theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)),
+    {
+        NkUiLayout top = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_2);
+        top.align_y = NK_UI_ALIGN_CENTER;
+        if (nk_ui_begin_container(ui, FLOW_ID(0x000025u), &top, NULL)) {
+            scr_flow_eyebrow(ui, validated ? FLOW_MARK_DOT : FLOW_MARK_DIAMOND,
+                             validated ? NK_UI_STR(BUILD_PACKAGE_BUILT) : NK_UI_STR(BUILD_EYEBROW),
+                             validated ? theme->ready : theme->accent_dark);
+            if (model->disc_id != NULL && model->disc_id[0] != '\0') {
+                nk_ui_spacer(ui, FLOW_ID(0x000026u), sizing_grow(), sizing_fixed(1.0f));
+                nk_ui_tag(ui, FLOW_ID(0x000027u), model->disc_id);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    if (validated) {
+        (void)snprintf(heading, sizeof(heading), "%s", NK_UI_STR(BUILD_PACKAGE_BUILT));
+    } else if (model->built) {
+        (void)snprintf(heading, sizeof(heading), "%s", NK_UI_STR(BUILD_CHECKING_TITLE));
+    } else if (model->game_name != NULL && model->game_name[0] != '\0') {
+        (void)snprintf(heading, sizeof(heading), NK_UI_STR(BUILD_HEADING_FORMAT), model->game_name);
+    } else if (model->title_line != NULL && model->title_line[0] != '\0') {
+        (void)snprintf(heading, sizeof(heading), "%s", model->title_line);
+    } else {
+        (void)snprintf(heading, sizeof(heading), "%s", NK_UI_STR(BUILD_FALLBACK_TITLE));
+    }
+    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, heading),
                     NK_UI_TYPE_TITLE, theme->paper);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
@@ -76,13 +101,16 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
         if (nk_ui_begin_container(ui, FLOW_ID_STATUS, &row, NULL)) {
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text(ui, FLOW_ID_MESSAGE,
-                       nk_ui_text_clamp(ui, model->built
-                           ? NK_UI_STR(BUILD_CHECKING_PACKAGE)
+                       nk_ui_text_clamp(ui, model->built && !validated
+                           ? NK_UI_STR(BUILD_CHECKING_DETAIL)
                            : safe_text(model->message, NK_UI_STR(BUILD_PROGRESS_FALLBACK)),
                            &text, inner - 140.0f, 2), &text);
             nk_ui_spacer(ui, FLOW_ID_STATUS_SPACER, sizing_grow(), sizing_fixed(1.0f));
-            (void)snprintf(elapsed, sizeof(elapsed), NK_UI_STR(BUILD_ELAPSED_SECONDS_FORMAT),
-                           model->elapsed_ms / 1000u, (model->elapsed_ms % 1000u) / 100u);
+            {
+                unsigned total_sec = model->elapsed_ms / 1000u;
+                (void)snprintf(elapsed, sizeof(elapsed), NK_UI_STR(BUILD_ELAPSED_FORMAT),
+                               total_sec / 60u, total_sec % 60u);
+            }
             nk_ui_text_role(ui, FLOW_ID_ELAPSED, elapsed, NK_UI_TYPE_DATA, theme->muted);
             nk_ui_end_container(ui);
         }
@@ -108,6 +136,30 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                    nk_ui_text_clamp(ui, model->queue_line, &text, inner, 1), &text);
     }
     {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
+        const char *details_label = model->details_open ? NK_UI_STR(BUILD_HIDE_DETAILS)
+                                                        : NK_UI_STR(BUILD_DETAILS);
+        const char *act_label = model->built ? NK_UI_STR(BUILD_BACK_TO_LIBRARY)
+                                             : NK_UI_STR(BUILD_CANCEL_BUILD);
+        uint32_t act_flags = model->built ? NK_UI_BUTTON_PRIMARY
+                                          : (NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, act_label, act_flags));
+            if (nk_ui_button(ui, PLAYER_UI_ID_BUILD_ACTION, act_label, act_flags)) {
+                result = action(model->built ? PLAYER_UI_ACTION_LEAVE_BUILD
+                                             : PLAYER_UI_ACTION_CANCEL_BUILD,
+                                0u, PLAYER_UI_PRIMARY_NONE);
+            }
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, details_label, 0u));
+            if (nk_ui_button(ui, PLAYER_UI_ID_BUILD_DETAILS, details_label, 0u)) {
+                result = action(PLAYER_UI_ACTION_BUILD_TOGGLE_DETAILS, 0u, PLAYER_UI_PRIMARY_NONE);
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    if (model->details_open) {
         NkUiLayout log = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fixed(104.0f),
                                      2.0f);
         NkUiStyle style = scr_flow_box_style(theme, 0x080B0FFFu);
@@ -123,20 +175,6 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
             }
             if (model->line_count == 0u) {
                 nk_ui_text(ui, FLOW_ID_LOG + 8u, NK_UI_STR(BUILD_WAITING_FOR_OUTPUT), &text);
-            }
-            nk_ui_end_container(ui);
-        }
-    }
-    {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_BUILD_ACTION,
-                             model->built ? NK_UI_STR(BUILD_BACK_TO_LIBRARY) : NK_UI_STR(BUILD_CANCEL_BUILD),
-                             model->built ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DANGER)) {
-                result = action(model->built ? PLAYER_UI_ACTION_LEAVE_BUILD
-                                             : PLAYER_UI_ACTION_CANCEL_BUILD,
-                                0u, PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_end_container(ui);
         }
@@ -210,7 +248,8 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                                               NK_UI_SPACE_3);
                 NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
                 uint32_t small = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW;
-                float buttons = row->building ? 0.0f
+                float buttons = row->building
+                    ? nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_SEE_BUILD), small) + NK_UI_SPACE_3
                     : nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_MOVE_UP), small) +
                       nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_MOVE_DOWN), small) +
                       nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_REMOVE), small) + 3.0f * NK_UI_SPACE_3;
@@ -230,7 +269,13 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                                 row->building ? theme->accent_dark : theme->muted);
                 nk_ui_spacer(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i), sizing_grow(),
                              sizing_fixed(1.0f));
-                if (!row->building) {
+                if (row->building) {
+                    if (nk_ui_button(ui, PLAYER_UI_ID_QUEUE_SEE_BUILD,
+                                     NK_UI_STR(BUILD_QUEUE_SEE_BUILD), small)) {
+                        result = action(PLAYER_UI_ACTION_QUEUE, row->title_index,
+                                        (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_SEE_BUILD);
+                    }
+                } else {
                     if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_UP_BASE + (NkUiId)i), NK_UI_STR(BUILD_QUEUE_MOVE_UP),
                                      small | (row->can_move_up ? 0u : NK_UI_BUTTON_DISABLED))) {
                         result = action(PLAYER_UI_ACTION_QUEUE, row->title_index,
@@ -270,7 +315,9 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
             if (model->total > 0u) {
                 /* One button, so the focus stays on it: Pause, then Resume. */
-                const char *label = stopped ? NK_UI_STR(BUILD_QUEUE_RESUME) : NK_UI_STR(BUILD_QUEUE_PAUSE);
+                const char *label = stopped ? NK_UI_STR(BUILD_QUEUE_RESUME)
+                    : (model->building ? NK_UI_STR(BUILD_QUEUE_PAUSE_AFTER)
+                                       : NK_UI_STR(BUILD_QUEUE_PAUSE));
                 uint32_t look = stopped ? NK_UI_BUTTON_PRIMARY : 0u;
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, look));
                 if (nk_ui_button(ui, PLAYER_UI_ID_QUEUE_PAUSE, label, look)) {
@@ -300,10 +347,6 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
             nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, !stopped ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
-                     : model->held && model->building
-                         ? NK_UI_STR(BUILD_QUEUE_FOOTER_ACTIVE_PAUSE)
-                         : NK_UI_STR(BUILD_QUEUE_FOOTER_PAUSED),
-                 prompts, 3u);
+    scr_flow_end(ui, "", prompts, 3u);
     return result;
 }

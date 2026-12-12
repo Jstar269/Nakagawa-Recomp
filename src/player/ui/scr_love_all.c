@@ -241,7 +241,7 @@ static void love_moment_toast(NkUi *ui, const LauncherMomentFrame *frame, const 
                                    0.0f);
     NkUiLayout pill = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 0.0f);
     NkUiStyle style;
-    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TITLE, love_alpha(theme->paper, frame->toast_alpha));
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_HEADING, love_alpha(theme->paper, frame->toast_alpha));
     layer.align_x = NK_UI_ALIGN_CENTER;
     layer.align_y = NK_UI_ALIGN_END;
     layer.padding_bottom = NK_UI_PROMPT_BAR_HEIGHT + NK_UI_SPACE_7 + frame->toast_rise;

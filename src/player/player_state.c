@@ -1288,8 +1288,8 @@ bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size
 
 const char *player_disc_tier_badge(uint32_t tier) {
     switch ((NkDiscTier)tier) {
-        case NK_DISC_TIER_VERIFIED_RETAIL: return "Verified retail";
-        case NK_DISC_TIER_MODIFIED: return "Modified disc";
+        case NK_DISC_TIER_VERIFIED_RETAIL: return "Matches Redump";
+        case NK_DISC_TIER_MODIFIED: return "No known retail match";
         case NK_DISC_TIER_UNKNOWN: return "Unknown dump";
         case NK_DISC_TIER_NOT_CHECKED:
         default: return NULL;
@@ -1301,9 +1301,8 @@ const char *player_disc_tier_note(uint32_t tier) {
         case NK_DISC_TIER_VERIFIED_RETAIL:
             return "Disc check: this image matches a retail disc in Redump's disc list.";
         case NK_DISC_TIER_MODIFIED:
-            return "Disc check: its disc ID is a retail disc's, but its contents match no "
-                   "dump of it in the disc list. A damaged dump does that as well as a changed "
-                   "copy; dump the disc again and check it to tell which.";
+            return "Its contents don't match Redump's records. A damaged image or a changed "
+                   "copy both do this; make a fresh image of your disc to tell which.";
         case NK_DISC_TIER_UNKNOWN:
             return "Disc check: not in the disc list. That doesn't mean it's bad: it is "
                    "only not shown to be retail, and its disc ID isn't one the list names.";
@@ -4283,11 +4282,14 @@ bool player_ace_last_session_line(const char *user_root, const char *disc_id, ch
         bool rated = dominant && (strcmp(dominant, "60 Hz") == 0 || strcmp(dominant, "30 Hz") == 0 ||
                                   strcmp(dominant, "20 Hz") == 0 || strcmp(dominant, "15 Hz") == 0);
         if (features[0] && rated) {
-            snprintf(out, cap, "Last session: %s; the game ran at %s.", features, dominant);
+            int hz = atoi(dominant);
+            snprintf(out, cap, "Last session: %s; typical new-frame cadence: about %d per second.",
+                     features, hz);
         } else if (features[0]) {
             snprintf(out, cap, "Last session: %s.", features);
         } else if (rated) {
-            snprintf(out, cap, "Last session: the game ran at %s.", dominant);
+            int hz = atoi(dominant);
+            snprintf(out, cap, "Last session: typical new-frame cadence: about %d per second.", hz);
         }
     }
     nk_json_free(root);
@@ -4653,9 +4655,9 @@ void player_app_close_achievements_sign_in(PlayerApp *app) {
 
 static const char *achievements_block_reason(bool cheats, bool timing_package) {
     if (cheats)
-        return "Cheats are on, and a changed game earns nothing.";
+        return "Achievements are off for this session because cheats are on.";
     if (timing_package)
-        return "60 FPS game logic changes the game's speed, so it earns nothing.";
+        return "Achievements are off for this session because this game uses a 60 FPS timing build.";
     return NULL;
 }
 
@@ -9231,9 +9233,16 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python) {
     if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT) return;
     app->prerequisite_cancel_sent = false;
+    app->prerequisites.work_phase = PACKAGE_PREREQ_PHASE_DOWNLOADING;
     app->prerequisites.phase = bootstrap_python
         ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
     app->active_view = VIEW_PREREQ_PROGRESS;
+}
+
+void player_app_prereq_set_work_phase(PlayerApp *app, PackagePrereqPhase phase) {
+    if (!app || (app->prerequisites.phase != PLAYER_PREREQ_BOOTSTRAP &&
+                 app->prerequisites.phase != PLAYER_PREREQ_DOWNLOAD)) return;
+    app->prerequisites.work_phase = phase;
 }
 
 void player_app_prereq_update_progress(PlayerApp *app, const char *item,
@@ -9607,10 +9616,9 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
     return kept < cap ? kept : cap;
 }
 
-bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
-    if (!app || !stamp || !stamp[0]) return false;
+static bool player_factory_reset_check_busy(PlayerApp *app, bool deleting) {
     /* A problem report reads and writes in the user data, and a package age scan reads
-       the packages there: either would run on into the moved or the fresh folders. */
+       the packages there: either would run on into the moved/deleted or the fresh folders. */
     if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
         app->prerequisite_job_started || app->prerequisite_fetcher_started ||
         app->update.phase == PLAYER_UPDATE_CHECKING ||
@@ -9619,11 +9627,133 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
         app->report.phase == PLAYER_REPORT_PREVIEWING ||
         app->report.phase == PLAYER_REPORT_CREATING || app->outdated.scan_running) {
         player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                             "Stop the game, and let any build, tool download, update or "
-                             "problem report finish, then reset again. Nothing was moved.",
+                             deleting
+                                 ? "Stop the game, and let any build, tool download, update or "
+                                   "problem report finish, then reset again. Nothing was deleted."
+                                 : "Stop the game, and let any build, tool download, update or "
+                                   "problem report finish, then reset again. Nothing was moved.",
                              "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    return true;
+}
+
+typedef struct {
+    char **names;
+    size_t count;
+    size_t cap;
+    bool oom;
+} FactoryResetNameList;
+
+static bool factory_reset_name_push(FactoryResetNameList *list, const char *name) {
+    if (!list || !name || !name[0]) return false;
+    if (list->count >= list->cap) {
+        size_t next_cap = list->cap == 0u ? 16u : list->cap * 2u;
+        char **grown = (char **)realloc(list->names, next_cap * sizeof(char *));
+        if (!grown) {
+            list->oom = true;
+            return false;
+        }
+        list->names = grown;
+        list->cap = next_cap;
+    }
+    size_t len = strlen(name);
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) {
+        list->oom = true;
+        return false;
+    }
+    memcpy(copy, name, len + 1u);
+    list->names[list->count++] = copy;
+    return true;
+}
+
+static bool factory_reset_collect_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    return factory_reset_name_push((FactoryResetNameList *)ctx, name);
+}
+
+static bool factory_reset_collect_skipped(const char *name, void *ctx) {
+    return factory_reset_name_push((FactoryResetNameList *)ctx, name);
+}
+
+static void factory_reset_names_free(FactoryResetNameList *list) {
+    if (!list) return;
+    for (size_t i = 0u; i < list->count; ++i) free(list->names[i]);
+    free(list->names);
+    list->names = NULL;
+    list->count = 0u;
+    list->cap = 0u;
+}
+
+static bool factory_reset_path_equals(const char *a, const char *b) {
+    return a && b && a[0] && b[0] && player_path_within(a, b) && player_path_within(b, a);
+}
+
+/* Remove `dir` and its descendants without following links/junctions, while
+   preserving any existing directory named in `keeps[0..keep_count-1]`. */
+static bool player_factory_reset_remove_except(const char *dir, const char *const *keeps,
+                                               size_t keep_count) {
+    if (!dir || !dir[0] || !nk_platform_dir_exists(dir)) return true;
+    for (size_t k = 0u; k < keep_count; ++k) {
+        if (keeps[k] && keeps[k][0] && factory_reset_path_equals(dir, keeps[k])) {
+            return true;
+        }
+    }
+    bool holds_keep = false;
+    for (size_t k = 0u; k < keep_count; ++k) {
+        if (keeps[k] && keeps[k][0] && nk_platform_dir_exists(keeps[k]) &&
+            player_path_within(keeps[k], dir)) {
+            holds_keep = true;
+            break;
+        }
+    }
+    if (!holds_keep) {
+        return nk_platform_remove_tree(dir, NULL);
+    }
+    FactoryResetNameList entries;
+    memset(&entries, 0, sizeof(entries));
+    if (!nk_platform_list_dir_report_skipped(dir, factory_reset_collect_entry,
+                                             factory_reset_collect_skipped, &entries) ||
+        entries.oom) {
+        factory_reset_names_free(&entries);
+        return false;
+    }
+    char sep = nk_platform_path_separator();
+    bool ok = true;
+    for (size_t i = 0u; i < entries.count && ok; ++i) {
+        char child[NK_MAX_PATH];
+        int w = snprintf(child, sizeof(child), "%s%c%s", dir, sep, entries.names[i]);
+        if (w <= 0 || (size_t)w >= sizeof(child)) {
+            ok = false;
+            break;
+        }
+        bool exact_keep = false;
+        bool child_holds_keep = false;
+        for (size_t k = 0u; k < keep_count; ++k) {
+            if (!keeps[k] || !keeps[k][0]) continue;
+            if (factory_reset_path_equals(child, keeps[k])) {
+                exact_keep = true;
+                break;
+            }
+            if (nk_platform_dir_exists(keeps[k]) && player_path_within(keeps[k], child)) {
+                child_holds_keep = true;
+            }
+        }
+        if (exact_keep) continue;
+        if (child_holds_keep) {
+            ok = player_factory_reset_remove_except(child, keeps, keep_count);
+        } else {
+            ok = nk_platform_remove_tree(child, NULL);
+        }
+    }
+    factory_reset_names_free(&entries);
+    return ok;
+}
+
+bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
+    if (!app || !stamp || !stamp[0]) return false;
+    if (!player_factory_reset_check_busy(app, false)) return false;
     if (!player_factory_reset_check_root(app)) return false;
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
@@ -9690,6 +9820,54 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
             }
             break;
         }
+    }
+    app->factory_reset_done = true;
+    app->should_quit = true;
+    return true;
+}
+
+bool player_app_factory_reset_delete(PlayerApp *app) {
+    if (!app) return false;
+    if (!player_factory_reset_check_busy(app, true)) return false;
+    if (!player_factory_reset_check_root(app)) return false;
+
+    char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
+
+    /* Logs and disc images are never deleted by factory reset. */
+    char logs_dir[NK_MAX_PATH] = "";
+    char data_dir[NK_MAX_PATH] = "";
+    char imports_dir[NK_MAX_PATH] = "";
+    const char *keeps[2];
+    size_t keep_count = 0u;
+    (void)nk_platform_resolve_path(NK_PATH_LOGS, logs_dir, sizeof(logs_dir));
+    if (nk_platform_resolve_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) && data_dir[0] != '\0') {
+        size_t n = strlen(data_dir);
+        while (n > 0u && (data_dir[n - 1u] == '/' || data_dir[n - 1u] == '\\')) --n;
+        int w = snprintf(imports_dir, sizeof(imports_dir), "%.*s%cimports", (int)n, data_dir,
+                         nk_platform_path_separator());
+        if (w <= 0 || (size_t)w >= sizeof(imports_dir)) imports_dir[0] = '\0';
+    }
+    if (logs_dir[0] != '\0') keeps[keep_count++] = logs_dir;
+    if (imports_dir[0] != '\0') keeps[keep_count++] = imports_dir;
+
+    for (size_t i = 0u; i < count; ++i) {
+        if (!player_factory_reset_remove_except(folders[i], keeps, keep_count)) {
+            int os_error = nk_platform_last_os_error();
+            char reason[160] = "";
+            char message[PLAYER_ERROR_DETAILS_MAX];
+            (void)nk_platform_describe_os_error(os_error, reason, sizeof(reason));
+            snprintf(message, sizeof(message),
+                     "%s could not be deleted%s%s. A program may be using a file in it: "
+                     "close it and reset again.",
+                     folders[i], reason[0] ? ": " : "", reason);
+            player_dev_log_add(app, "settings", "factory reset delete stopped at %s (%s)",
+                               folders[i], reason[0] ? reason : "delete failed");
+            player_app_set_error(app, "FACTORY_RESET_FAILED", "Factory reset didn't finish",
+                                 message, "Back to settings", VIEW_SETTINGS);
+            return false;
+        }
+        printf("[PLAYER] Factory reset: deleted %s\n", folders[i]);
     }
     app->factory_reset_done = true;
     app->should_quit = true;
@@ -15293,7 +15471,7 @@ const char *player_psp_fonts_not_found_text(NkHostKind host) {
                "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
                "PSP\", describes, then pick them with Choose font files.";
     }
-    return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
+    return "No PSP fonts found on connected USB devices. Connect your PSP by USB as "
            "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
 }
 
@@ -15318,7 +15496,7 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
     psp_font_source_words(folder, source, sizeof(source));
     snprintf(outcome, sizeof(outcome), "%s", app->wizard.font_message);
     snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "From %s%s: %.400s",
-             source, found > 1 ? ", the first of several drives with PSP fonts" : "", outcome);
+             source, found > 1 ? ", the first of several devices with PSP fonts" : "", outcome);
     return imported;
 }
 

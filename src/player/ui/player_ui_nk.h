@@ -112,8 +112,10 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SETTINGS,
     PLAYER_UI_ACTION_CANCEL_BUILD,     /* stop the running build, back to the library */
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
+    PLAYER_UI_ACTION_BUILD_TOGGLE_DETAILS, /* show or hide the build's raw output log */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
+    PLAYER_UI_ACTION_PREREQ_TOGGLE_DETAILS, /* show or hide build-tool manifest / item details */
     PLAYER_UI_ACTION_ERROR_RECOVER,    /* the error card's recovery action */
     PLAYER_UI_ACTION_ERROR_RETRY,      /* Restart game / Try again (ErrorState.retry) */
     PLAYER_UI_ACTION_ERROR_COPY,       /* put the problem report on the clipboard */
@@ -174,9 +176,12 @@ typedef enum {
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
                                            the op (PlayerUiAndroidOp) */
-    PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
+    PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS, /* the title page's font note on a device that is
                                                not a PC: Choose font files, which opens
                                                Settings > PSP fonts and its font picker (#4034) */
+    PLAYER_UI_ACTION_TITLE_TOGGLE_DISC_DETAILS,
+    PLAYER_UI_ACTION_TITLE_TOGGLE_SESSION_DETAILS,
+    PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -202,7 +207,8 @@ typedef enum {
     PLAYER_UI_QUEUE_RESUME,     /* a paused queue goes on */
     PLAYER_UI_QUEUE_PAGE_BACK,  /* the queue's earlier page */
     PLAYER_UI_QUEUE_PAGE_NEXT,  /* the queue's next page */
-    PLAYER_UI_QUEUE_PAUSE       /* Pause: the build that runs finishes, then the queue waits */
+    PLAYER_UI_QUEUE_PAUSE,      /* Pause: the build that runs finishes, then the queue waits */
+    PLAYER_UI_QUEUE_SEE_BUILD   /* open the live build card for the active build */
 } PlayerUiQueueOp;
 
 /* What an Add to Steam dialog control asks for (PLAYER_UI_ACTION_STEAM). Back is
@@ -578,7 +584,14 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    unsigned font_own_count;
     bool fonts_all_own;
+    bool fonts_details_open;
+    bool *fonts_details_open_out;
+    bool fonts_guide_open;
+    bool *fonts_guide_open_out;
+    bool report_details_open;
+    bool *report_details_open_out;
     /* Ready */
     bool runtime_ready;
     const char *summary_line;
@@ -612,7 +625,8 @@ typedef enum {
     PLAYER_UI_DISC_BACK,            /* back to the library, nothing added */
     PLAYER_UI_DISC_CHOOSE_ANOTHER,  /* open the file picker */
     PLAYER_UI_DISC_CHECK_AGAIN,     /* check the same disc again, with no new import */
-    PLAYER_UI_DISC_OPEN_FOLDER      /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_OPEN_FOLDER,     /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_TOGGLE_DETAILS   /* expand or collapse the disc check rows */
 } PlayerUiDiscOp;
 
 #define PLAYER_UI_DISC_CHECKS 10u
@@ -637,6 +651,8 @@ typedef struct {
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
+    /* Check details expanded on a supported or untested disc card. */
+    bool details_open;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -720,6 +736,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,  /* the release page, in the browser */
     PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET, /* the factory reset check */
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
+    PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE, /* permanently delete user data (logs & discs stay) */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
@@ -858,7 +875,7 @@ typedef enum {
     PLAYER_UI_REPORT_NO_PYTHON
 } PlayerUiReportStep;
 
-#define PLAYER_UI_SETTINGS_TOOLS 16u
+#define PLAYER_UI_SETTINGS_TOOLS 64u
 #define PLAYER_UI_RESET_FOLDERS 5u   /* PLAYER_FACTORY_RESET_FOLDERS */
 
 /* Where Check for updates is, in the order of player_state's PlayerUpdatePhase. */
@@ -874,8 +891,26 @@ typedef enum {
     PLAYER_UI_UPDATE_FAILED
 } PlayerUiUpdateStep;
 
+typedef enum {
+    PLAYER_UI_SETTINGS_CAT_DISPLAY = 0,
+    PLAYER_UI_SETTINGS_CAT_SOUND,
+    PLAYER_UI_SETTINGS_CAT_CONTROLS,
+    PLAYER_UI_SETTINGS_CAT_ACCESSIBILITY,
+    PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS,
+    PLAYER_UI_SETTINGS_CAT_ONLINE,
+    PLAYER_UI_SETTINGS_CAT_STORAGE,
+    PLAYER_UI_SETTINGS_CAT_SUPPORT,
+    PLAYER_UI_SETTINGS_CAT_COUNT
+} PlayerUiSettingsCategory;
+
 typedef struct {
     PlayerUiSettingsPage page;
+    PlayerUiSettingsCategory category;
+    PlayerUiSettingsCategory *category_chosen;
+    bool narrow_category_open;
+    bool *narrow_category_open_out;
+    const char *data_root_line;
+    const char *credential_store_name;
     /* Main page: the current value of each control, in words */
     const char *resolution;         /* "2x (960x544)" */
     const char *pacing;             /* "PSP timing" */
@@ -970,6 +1005,10 @@ typedef struct {
        under Settings > Build tools and cache. */
     bool download_cover_art;
     const char *cover_art_cache_size;
+    const char *shared_library_cache_size;
+    const char *build_tools_size;
+    bool notices_all_open;
+    bool *notices_all_open_out;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
@@ -1045,11 +1084,20 @@ typedef struct {
     size_t font_line_count;
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
-    /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
+    /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside or delete */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
+    bool reset_step2;
+    bool *reset_step2_out;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    unsigned font_own_count;
     bool fonts_all_own;
+    bool fonts_details_open;
+    bool *fonts_details_open_out;
+    bool fonts_guide_open;
+    bool *fonts_guide_open_out;
+    bool report_details_open;
+    bool *report_details_open_out;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
     double display_refresh_hz;
     float logical_width;
@@ -1202,9 +1250,13 @@ typedef struct {
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
-    const char *title_line;        /* "Game name (DISC-ID)" */
+    const char *title_line;        /* fallback when game_name is NULL */
+    const char *game_name;         /* game name for "Building %s" */
+    const char *disc_id;           /* disc ID shown in the muted eyebrow tag */
     int stage;
     bool built;                    /* written; being checked before PLAY */
+    bool validated;                /* written and checked: "Build complete" */
+    bool details_open;             /* raw output log expanded */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
     /* "Build speed: Balanced. 6 parts at a time, ..." while building, or NULL */
@@ -1214,10 +1266,16 @@ typedef struct {
     const char *lines[4];          /* the last output lines, oldest first */
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
-    const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    const char *queue_line;        /* "Up next: 2 more games", or NULL */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
+
+typedef enum {
+    PLAYER_UI_PREREQ_PHASE_DOWNLOADING = 0,
+    PLAYER_UI_PREREQ_PHASE_CHECKING,
+    PLAYER_UI_PREREQ_PHASE_INSTALLING
+} PlayerUiPrereqPhase;
 
 typedef struct {
     const char *name;
@@ -1227,10 +1285,12 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    PlayerUiPrereqPhase phase;
+    bool details_open;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1312,6 +1372,10 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    bool disc_details_open;
+    bool session_details_open;
+    bool achievements_can_sign_in;
+    const char *ace_group_summary;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1333,10 +1397,13 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND = 0x1007u,          /* FIND in the heading */
     PLAYER_UI_ID_LIBRARY_FIND_DONE = 0x1008u,     /* the find box keyboard's Done */
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
+    PLAYER_UI_ID_LIBRARY_HEADER_ADD = 0x100Au,    /* ADD GAME in the populated library header */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
+    PLAYER_UI_ID_BUILD_DETAILS = 0x4002u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
+    PLAYER_UI_ID_PREREQ_DETAILS = 0x4103u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
     PLAYER_UI_ID_ERROR_RETRY = 0x4202u,
     PLAYER_UI_ID_ERROR_COPY = 0x4203u,
@@ -1392,6 +1459,10 @@ enum {
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
+    PLAYER_UI_ID_TITLE_DISC_DETAILS = 0x2025u,
+    PLAYER_UI_ID_TITLE_SESSION_DETAILS = 0x2026u,
+    PLAYER_UI_ID_TITLE_ACHIEVEMENTS_SIGN_IN = 0x2027u,
+    PLAYER_UI_ID_TITLE_SEE_QUEUE = 0x2028u,
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
@@ -1414,6 +1485,7 @@ enum {
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
+    PLAYER_UI_ID_DISC_DETAILS = 0x4804u,
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */
@@ -1465,6 +1537,7 @@ enum {
     PLAYER_UI_ID_QUEUE_PAUSE = 0x4A03u,               /* one button: Pause, or Resume */
     PLAYER_UI_ID_QUEUE_PAGE_BACK = 0x4A04u,
     PLAYER_UI_ID_QUEUE_PAGE_NEXT = 0x4A05u,
+    PLAYER_UI_ID_QUEUE_SEE_BUILD = 0x4A06u,
     PLAYER_UI_ID_QUEUE_UP_BASE = 0x4A10u,             /* + the row on this page */
     PLAYER_UI_ID_QUEUE_DOWN_BASE = 0x4A20u,           /* + the row on this page */
     PLAYER_UI_ID_QUEUE_REMOVE_BASE = 0x4A30u,         /* + the row on this page */
@@ -1524,6 +1597,15 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN = 0x45B2u,      /* its SIGN IN */
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
+    PLAYER_UI_ID_SETTINGS_CAT_BASE = 0x45C0u,         /* + category (0..7) in Settings rail */
+    PLAYER_UI_ID_SETTINGS_CAT_BACK = 0x45C8u,         /* narrow drill-in Back to category list */
+    PLAYER_UI_ID_SETTINGS_NOTICES_TOGGLE = 0x45C9u,   /* Licenses and notices: See all / Hide */
+    PLAYER_UI_ID_SETTINGS_FONTS_GUIDE = 0x45CAu,      /* PSP fonts: Copy guide */
+    PLAYER_UI_ID_SETTINGS_FONTS_FILES = 0x45CBu,      /* PSP fonts: Font files (N of 18) */
+    PLAYER_UI_ID_REPORT_DETAILS = 0x45CCu,            /* Diagnostic report: What's inside (N) */
+    PLAYER_UI_ID_SETTINGS_RESET_CHOICE_DELETE = 0x45CEu,    /* Factory reset step 1: Reset without a backup */
+    PLAYER_UI_ID_SETTINGS_RESET_CONFIRM_DELETE = 0x45D0u,   /* Factory reset step 2: Delete files (danger) */
+    PLAYER_UI_ID_SETTINGS_RESET_DELETE_CANCEL = 0x45D1u,    /* Factory reset step 2: Cancel (primary/default) */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,

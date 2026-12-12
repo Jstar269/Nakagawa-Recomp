@@ -3618,9 +3618,9 @@ static void test_disc_check_after_add(void) {
            player_disc_tier_note(NK_DISC_TIER_NOT_CHECKED) == NULL);
     /* A hash mismatch names no cause: a damaged dump and a changed copy look
        alike, and the note says how to tell (#1731 review S2). */
-    assert(strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "A damaged dump does that as well "
-                                                                "as a changed copy") != NULL &&
-           strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "dump the disc again") != NULL &&
+    assert(strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "A damaged image or a changed "
+                                                                "copy both do this") != NULL &&
+           strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "make a fresh image") != NULL &&
            strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "fan translation") == NULL);
 
     /* The retail disc: its own card beside the translation, which becomes
@@ -13674,7 +13674,7 @@ static void test_play_mode_settings(void) {
             "  \"rate\": {\"dominant\": \"30 Hz\", \"seconds\": {\"30 Hz\": 50.0}},\n"
             "  \"frames\": {\"flips\": 10, \"new\": 5},\n  \"pc_limited_seconds\": 0\n}\n");
         assert(player_ace_last_session_line(root, "TEST90001", line, sizeof(line)));
-        assert(strcmp(line, "Last session: 16x filtering, crisp keyboard; the game ran at 30 Hz.") == 0);
+        assert(strcmp(line, "Last session: 16x filtering, crisp keyboard; typical new-frame cadence: about 30 per second.") == 0);
         write_text_file(report, "{not json");
         assert(!player_ace_last_session_line(root, "TEST90001", line, sizeof(line)));
         write_text_file(report, "{\"schema\": 2, \"effective\": {\"af\": 16}}");
@@ -15665,7 +15665,7 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     assert(expected_len > 0 && (size_t)expected_len < sizeof(expected));
 #else
     const char *expected =
-        "Ultra stays selected. Full 32-bit colour is off: this GPU cannot copy its colour and depth buffers. This session uses native colour.";
+        "Ultra stays selected. Full 32-bit color is off: this GPU can't copy its color and depth buffers. This session uses native color.";
 #endif
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
@@ -24295,7 +24295,7 @@ int main(int argc, char **argv) {
                       "None of the 18 PSP fonts is your PSP's original yet") != NULL);
 
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 2) == false);
-        assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
+        assert(strstr(psp_app->wizard.font_message, "No PSP fonts found on connected USB devices. "
                                                     "Connect your PSP by USB") != NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
         /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
@@ -24315,8 +24315,8 @@ int main(int argc, char **argv) {
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 4));
         assert(strncmp(psp_app->wizard.font_message,
-                       "From your PSP's Memory Stick (drive2), the first of several drives with "
-                       "PSP fonts: Imported 3 PSP font file(s)", 110) == 0);
+                       "From your PSP's Memory Stick (drive2), the first of several devices with "
+                       "PSP fonts: Imported 3 PSP font file(s)", 111) == 0);
         assert(strstr(psp_app->wizard.font_message, psp_test) == NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_DONE);
         /* Japanese, Korean and Latin index 1 (ltn0.pgf) are the user's own; the other fifteen
@@ -24376,7 +24376,7 @@ int main(int argc, char **argv) {
         }
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots + 2, 1));
         assert(strstr(psp_app->wizard.font_message, "Imported 18 PSP font file(s)") != NULL);
-        assert(strstr(psp_app->wizard.font_message, "several drives") == NULL);
+        assert(strstr(psp_app->wizard.font_message, "several devices") == NULL);
         assert(psp_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(strcmp(psp_app->wizard.font_summary, "All 18 PSP fonts are your PSP's originals.") == 0);
 
@@ -26924,11 +26924,11 @@ int main(int argc, char **argv) {
             assert(player_launch_achievements_block(&block_work) == NULL);
             block_work.settings.cheats = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
-                   strstr(player_launch_achievements_block(&block_work), "Cheats are on") != NULL);
+                   strstr(player_launch_achievements_block(&block_work), "because cheats are on") != NULL);
             block_work.settings.cheats = false;
             block_work.cheats_session = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
-                   strstr(player_launch_achievements_block(&block_work), "Cheats are on") != NULL);
+                   strstr(player_launch_achievements_block(&block_work), "because cheats are on") != NULL);
             block_work.cheats_session = false;
             snprintf(block_work.game.enhancement_package_id,
                      sizeof(block_work.game.enhancement_package_id), "%s", "synthetic-cull");
@@ -29405,7 +29405,7 @@ int main(int argc, char **argv) {
                 if (f == 1u) {
                     assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
                     assert(strstr(text, "Vulkan is running on the CPU") != NULL);
-                    assert(strstr(text, "precise shader maths") != NULL);
+                    assert(strstr(text, "precise shader math") != NULL);
                 } else {
                     assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
                     assert(strcmp(heading, "Graphics features unavailable") == 0);
@@ -30047,6 +30047,33 @@ int main(int argc, char **argv) {
         assert(strcmp(capp->prerequisites.current_item, "cpython-embed-amd64") == 0);
         assert(capp->prerequisites.item_received_bytes == 64);
         assert(capp->prerequisites.total_received_bytes == 64);
+        {
+            /* Three-phase prerequisite progress events preserve byte counts across phases. */
+            PackageBuildSession ps;
+            PackageProgressEvent ev;
+            const char *dl = "{\"event\":\"download-progress\",\"item_id\":\"tool\",\"received_bytes\":64,\"expected_bytes\":128,\"total_received_bytes\":64,\"total_bytes\":256}";
+            const char *ck = "{\"event\":\"prereq-phase\",\"phase\":\"checking\",\"item_id\":\"tool\"}";
+            const char *inst = "{\"event\":\"prereq-phase\",\"phase\":\"installing\",\"item_id\":\"tool\"}";
+            memset(&ps, 0, sizeof(ps));
+            assert(package_builder_parse_progress_line(dl, strlen(dl), &ev));
+            package_builder_apply_event(&ps, &ev);
+            assert(ps.prereq_phase == PACKAGE_PREREQ_PHASE_DOWNLOADING);
+            assert(ps.total_received_bytes == 64);
+            player_app_prereq_set_work_phase(capp, ps.prereq_phase);
+            assert(capp->prerequisites.work_phase == PACKAGE_PREREQ_PHASE_DOWNLOADING);
+            assert(package_builder_parse_progress_line(ck, strlen(ck), &ev));
+            package_builder_apply_event(&ps, &ev);
+            assert(ps.prereq_phase == PACKAGE_PREREQ_PHASE_CHECKING);
+            assert(ps.total_received_bytes == 64);
+            player_app_prereq_set_work_phase(capp, ps.prereq_phase);
+            assert(capp->prerequisites.work_phase == PACKAGE_PREREQ_PHASE_CHECKING);
+            assert(package_builder_parse_progress_line(inst, strlen(inst), &ev));
+            package_builder_apply_event(&ps, &ev);
+            assert(ps.prereq_phase == PACKAGE_PREREQ_PHASE_INSTALLING);
+            assert(ps.total_received_bytes == 64);
+            player_app_prereq_set_work_phase(capp, ps.prereq_phase);
+            assert(capp->prerequisites.work_phase == PACKAGE_PREREQ_PHASE_INSTALLING);
+        }
         player_app_prereq_cancel(capp);
         assert(capp->prerequisites.cancel_requested);
         assert(capp->active_view == VIEW_PREREQ_PROGRESS);
@@ -30519,6 +30546,87 @@ int main(int argc, char **argv) {
         printf("[PLAYER_STATE_TEST] factory reset PASSED\n");
     }
     {
+        /* Permanent-delete factory reset removes user data only (config, data,
+           cache, saves) and ALWAYS leaves logs and disc images (both imported
+           under data/imports and outside Nakagawa's folders) in place. */
+        char sep = nk_platform_path_separator();
+        static const NkPathType types[] = {
+            NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
+        };
+        char dirs[4][NK_MAX_PATH];
+        char marks[4][NK_MAX_PATH + 32];
+        char logs_dir[NK_MAX_PATH];
+        char log_file[NK_MAX_PATH + 32];
+        char imports_dir[NK_MAX_PATH + 32];
+        char imported_disc[NK_MAX_PATH + 64];
+        char outside_dir[NK_MAX_PATH];
+        char outside_disc[NK_MAX_PATH + 32];
+        const char log_body[] = "keep this log across factory reset\n";
+        const char imported_body[] = "imported disc copy stays in place\n";
+        const char outside_body[] = "original disc outside Nakagawa\n";
+        for (size_t i = 0; i < 4u; ++i) {
+            assert(nk_platform_get_path(types[i], dirs[i], sizeof(dirs[i])));
+            assert(nk_platform_mkdir_p(dirs[i]));
+            snprintf(marks[i], sizeof(marks[i]), "%.*s%c" RESET_MARK_NAME, NK_MAX_PATH - 1, dirs[i], sep);
+            write_text_file(marks[i], "delete me\n");
+        }
+        assert(nk_platform_get_path(NK_PATH_LOGS, logs_dir, sizeof(logs_dir)));
+        assert(nk_platform_mkdir_p(logs_dir));
+        snprintf(log_file, sizeof(log_file), "%.*s%crun.log", NK_MAX_PATH - 1, logs_dir, sep);
+        write_text_file(log_file, log_body);
+        snprintf(imports_dir, sizeof(imports_dir), "%.*s%cimports", NK_MAX_PATH - 1, dirs[1], sep);
+        assert(nk_platform_mkdir_p(imports_dir));
+        snprintf(imported_disc, sizeof(imported_disc), "%s%cimported.iso", imports_dir, sep);
+        write_text_file(imported_disc, imported_body);
+        snprintf(outside_dir, sizeof(outside_dir), "%s%coutside-discs", native_test_get_root(), sep);
+        assert(nk_platform_mkdir_p(outside_dir));
+        snprintf(outside_disc, sizeof(outside_disc), "%s%coriginal.iso", outside_dir, sep);
+        write_text_file(outside_disc, outside_body);
+
+        PlayerApp *del = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(del != NULL);
+        nk_library_init(&del->library);
+
+        /* Busy guard refuses deletion and leaves every file intact. */
+        del->is_game_running = true;
+        assert(!player_app_factory_reset_delete(del));
+        assert(strcmp(del->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(!del->factory_reset_done && !del->should_quit);
+        for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
+        del->is_game_running = false;
+
+        /* Reset without a backup removes config/data/cache/saves user data while
+           leaving the log file, imported disc image, and outside disc image intact. */
+        assert(player_app_factory_reset_delete(del));
+        assert(del->factory_reset_done && del->should_quit);
+        for (size_t i = 0; i < 4u; ++i) assert(!nk_platform_file_exists(marks[i]));
+        assert(nk_platform_file_exists(log_file));
+        assert(nk_platform_file_exists(imported_disc));
+        assert(nk_platform_file_exists(outside_disc));
+        {
+            size_t sz = 0u;
+            char *got = read_file_contents(log_file, &sz);
+            assert(got != NULL && sz == sizeof(log_body) - 1u && memcmp(got, log_body, sz) == 0);
+            free(got);
+            got = read_file_contents(imported_disc, &sz);
+            assert(got != NULL && sz == sizeof(imported_body) - 1u &&
+                   memcmp(got, imported_body, sz) == 0);
+            free(got);
+            got = read_file_contents(outside_disc, &sz);
+            assert(got != NULL && sz == sizeof(outside_body) - 1u &&
+                   memcmp(got, outside_body, sz) == 0);
+            free(got);
+        }
+
+        /* Clean up test fixtures and restore isolated directories for later subtests. */
+        assert(nk_platform_remove_tree(imports_dir, NULL));
+        assert(nk_platform_remove_tree(outside_dir, NULL));
+        for (size_t i = 0; i < 4u; ++i) assert(nk_platform_mkdir_p(dirs[i]));
+        assert(nk_platform_mkdir_p(logs_dir));
+        free(del);
+        printf("[PLAYER_STATE_TEST] factory reset permanent delete PASSED\n");
+    }
+    {
         /* #3742: names do not establish that a rooted layout belongs to the player.
            Keep both a personal library-prefixed file and a personal games folder in place. */
         char sep = nk_platform_path_separator();
@@ -30562,6 +30670,9 @@ int main(int argc, char **argv) {
             assert(!player_app_factory_reset(rooted, "20261204-010203"));
             assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
             assert(strstr(rooted->last_error.message, "Nothing was moved.") != NULL);
+            assert(!rooted->factory_reset_done && !rooted->should_quit);
+            assert(!player_app_factory_reset_delete(rooted));
+            assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
             assert(!rooted->factory_reset_done && !rooted->should_quit);
             assert(!nk_platform_dir_exists(backup));
             assert(nk_platform_file_exists(library) && nk_platform_file_exists(kept_log));

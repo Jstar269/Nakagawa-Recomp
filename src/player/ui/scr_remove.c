@@ -588,18 +588,23 @@ NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage) {
 
 /* The result card once built: where the export is, the steps to the phone, Open folder. */
 static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiAndroidModel *model,
-                               PlayerUiAction *result) {
+                               float inner, PlayerUiAction *result) {
     NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 6.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+    const NkUiTextStyle data_style = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+    const NkUiTextStyle body_style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+    const float text_w = inner > 36.0f ? inner - 28.0f : inner;
     card.padding_top = card.padding_bottom = 10.0f;
     card.padding_left = card.padding_right = 14.0f;
     if (nk_ui_begin_container(ui, FLOW_ID_DETAILS, &card, &style)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_READY)),
                         NK_UI_TYPE_LABEL_S, note_rgba(theme, PLAYER_UI_NOTE_DONE));
-        nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u, safe_text(model->folder, ""), NK_UI_TYPE_DATA,
-                        theme->paper);
-        nk_ui_text_role(ui, FLOW_ID_DETAILS + 3u, NK_UI_STR(REMOVE_ANDROID_STEPS),
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u,
+                        nk_ui_text_break(ui, safe_text(model->folder, ""), &data_style, text_w),
+                        NK_UI_TYPE_DATA, theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 3u,
+                        nk_ui_text_break(ui, NK_UI_STR(REMOVE_ANDROID_STEPS), &body_style, text_w),
                         NK_UI_TYPE_BODY_S, theme->paper);
         if (nk_ui_begin_container(ui, FLOW_ID_DETAILS + 4u, &row, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_OPEN_FOLDER,
@@ -682,7 +687,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
     if (model->stage == PLAYER_UI_ANDROID_READY) {
         /* Once built, the result card leads, so its copy steps are on screen at the largest
            text size too; what Build does is no longer the news. */
-        android_ready_card(ui, theme, model, &result);
+        android_ready_card(ui, theme, model, inner, &result);
     } else {
         nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(REMOVE_ANDROID_NOTE), NK_UI_TYPE_BODY_S,
                         theme->muted);

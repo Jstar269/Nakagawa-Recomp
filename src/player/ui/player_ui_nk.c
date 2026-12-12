@@ -128,6 +128,12 @@ struct PlayerUiNk {
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
+    PlayerUiSettingsCategory settings_category;
+    bool settings_narrow_open;
+    bool settings_notices_all_open;
+    bool settings_fonts_details_open;
+    bool settings_fonts_guide_open;
+    bool settings_report_details_open;
     /* The art rest: the card focus rests on and since when, and the game whose
        picture is behind the library (SIZE_MAX: none) and when it stopped being
        shown, so it is kept while it fades out. */
@@ -222,6 +228,7 @@ struct PlayerUiNk {
     char reset_folders[PLAYER_UI_RESET_FOLDERS][NK_MAX_PATH];
     size_t reset_folder_count;
     bool reset_folders_ready;
+    bool reset_step2;
     char update_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
     char report_lines[PLAYER_UI_REPORT_LINES][112];
@@ -375,7 +382,14 @@ struct PlayerUiNk {
     char queue_follow_disc[MAX_DISC_ID_LEN];
     NkUiId queue_follow_base;
     bool queue_follow_back;
-    char build_queue_line[96];   /* the build card's "2 more games wait..." */
+    char build_queue_line[96];   /* the build card's "Up next: 2 more games" */
+    bool prereq_details_open;
+    bool disc_details_open;
+    bool build_details_open;
+    int title_details_index;
+    bool title_disc_details_open;
+    bool title_session_details_open;
+    char ace_group_summary[128];
     /* After a removal the library focuses the tile that took its place. */
     bool library_focus_pending;
     size_t library_focus_index;
@@ -883,7 +897,12 @@ static const char *player_ui_resolution_word(int scale) {
    library is an error; anything else still to do is a warning (#1302). */
 static uint32_t player_ui_check_rgba(const NkUiTheme *theme, const PlayerPreflightCheck *check) {
     if (check->status == PREFLIGHT_OK) return theme->ready;
-    return player_preflight_check_blocks(check) ? theme->error : theme->warning;
+    if (player_preflight_check_blocks(check)) return theme->error;
+    if ((strcmp(check->code, "RUNTIME_PACKAGE") == 0 && check->status == PREFLIGHT_MISSING) ||
+        strcmp(check->code, "DATA_ROOT") == 0) {
+        return theme->muted;
+    }
+    return theme->warning;
 }
 
 static void player_ui_check_row(PlayerUiCheckRow *row, const NkUiTheme *theme,
@@ -1034,6 +1053,8 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_summary = app->wizard.font_summary;
+            model.font_own_count = app->wizard.font_own_count > 0
+                ? (unsigned)app->wizard.font_own_count : 0u;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
         case WIZARD_STEP_READY_LAUNCH:
@@ -1129,16 +1150,26 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
             printf("[PLAYER_UI_TEST] next_ui_disc_row status=%s tone=%s label=%s message=%s\n",
                    model.checks[i].status,
                    model.checks[i].rgba == theme->error ? "error"
-                       : model.checks[i].rgba == theme->ready ? "ready" : "warning",
+                       : model.checks[i].rgba == theme->ready ? "ready"
+                       : model.checks[i].rgba == theme->muted ? "neutral" : "warning",
                    model.checks[i].name, model.checks[i].message);
         }
         fflush(stdout);
     }
 #endif
+    model.details_open = player->disc_details_open;
     model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
-    return player_ui_screen_disc(player->ui, &model);
+    {
+        PlayerUiAction act = player_ui_screen_disc(player->ui, &model);
+        if (act.kind == PLAYER_UI_ACTION_DISC &&
+            (PlayerUiDiscOp)act.primary == PLAYER_UI_DISC_TOGGLE_DETAILS) {
+            player->disc_details_open = !player->disc_details_open;
+            act.kind = PLAYER_UI_ACTION_NONE;
+        }
+        return act;
+    }
 }
 
 /* PlayerUiUpdateStep follows PlayerUpdatePhase value for value. */
@@ -1515,6 +1546,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_summary = app->wizard.font_summary;
+            model.font_own_count = app->wizard.font_own_count > 0
+                ? (unsigned)app->wizard.font_own_count : 0u;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
         case VIEW_SETTINGS:
@@ -1844,15 +1877,48 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
+    model.category = player->settings_category;
+    model.narrow_category_open = player->settings_narrow_open;
+    model.notices_all_open = player->settings_notices_all_open;
+    model.fonts_details_open = player->settings_fonts_details_open;
+    model.fonts_guide_open = player->settings_fonts_guide_open;
+    model.report_details_open = player->settings_report_details_open;
+    model.reset_step2 = player->reset_step2;
+    model.data_root_line = player->data_root_line;
+    model.credential_store_name = model.host == NK_HOST_WINDOWS
+        ? NK_UI_STR(SETTINGS_CREDENTIAL_STORE_WINDOWS)
+        : NK_UI_STR(SETTINGS_CREDENTIAL_STORE_GENERIC);
     {
-        /* The tab is the page's session state: the screen hands a chosen one back here, apart
-           from the frame's action. */
+        /* The tab and Settings category are session UI state: the screen hands chosen values
+           back here, apart from the frame's action. */
         int chosen_tab = -1;
+        PlayerUiSettingsCategory chosen_cat = PLAYER_UI_SETTINGS_CAT_COUNT;
+        bool narrow_open = player->settings_narrow_open;
+        bool notices_open = player->settings_notices_all_open;
+        bool fonts_details = player->settings_fonts_details_open;
+        bool fonts_guide = player->settings_fonts_guide_open;
+        bool report_details = player->settings_report_details_open;
+        bool reset_step2 = player->reset_step2;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
+        model.category_chosen = &chosen_cat;
+        model.narrow_category_open_out = &narrow_open;
+        model.notices_all_open_out = &notices_open;
+        model.fonts_details_open_out = &fonts_details;
+        model.fonts_guide_open_out = &fonts_guide;
+        model.report_details_open_out = &report_details;
+        model.reset_step2_out = &reset_step2;
         action = player_ui_screen_settings(player->ui, &model);
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
             player->enhanced_tab = chosen_tab;
+        if (chosen_cat >= 0 && chosen_cat < PLAYER_UI_SETTINGS_CAT_COUNT)
+            player->settings_category = chosen_cat;
+        player->settings_narrow_open = narrow_open;
+        player->settings_notices_all_open = notices_open;
+        player->settings_fonts_details_open = fonts_details;
+        player->settings_fonts_guide_open = fonts_guide;
+        player->settings_report_details_open = report_details;
+        player->reset_step2 = reset_step2;
         return action;
     }
 }
@@ -2248,6 +2314,10 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                      queue->entries[list[at]].disc_id);
             player->queue_follow_base = op == PLAYER_UI_QUEUE_EARLIER
                 ? PLAYER_UI_ID_QUEUE_UP_BASE : PLAYER_UI_ID_QUEUE_DOWN_BASE;
+        } else if (op == PLAYER_UI_QUEUE_SEE_BUILD) {
+            if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_QUEUE) {
+                (void)nk_ui_router_pop(player->router);
+            }
         } else if (op == PLAYER_UI_QUEUE_REMOVE && at < total) {
             /* The next game's Remove takes the focus, or the one before. */
             size_t next = at + 1u < total ? at + 1u : at > 0u ? at - 1u : total;
@@ -2289,6 +2359,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         int first = count > 4 ? count - 4 : 0;
         memset(&model, 0, sizeof(model));
         if (build->title_name[0] != '\0') {
+            model.game_name = build->title_name;
             snprintf(player->flow_title, sizeof(player->flow_title), NK_UI_STR(ADAPTER_FLOW_TITLE_WITH_STATUS),
                      build->title_name, build->disc_id);
         } else {
@@ -2296,7 +2367,9 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                      build->disc_id);
         }
         model.title_line = player->flow_title;
+        model.disc_id = build->disc_id[0] != '\0' ? build->disc_id : NULL;
         model.built = build->is_complete && !build->is_failed;
+        model.details_open = player->build_details_open;
         player->build_built = model.built ? 1 : 0;
         switch (build->current_stage) {
             case PACKAGE_BUILD_STAGE_EXTRACT: model.stage = 1; break;
@@ -2333,7 +2406,14 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
-        return player_ui_screen_build(player->ui, &model);
+        {
+            PlayerUiAction act = player_ui_screen_build(player->ui, &model);
+            if (act.kind == PLAYER_UI_ACTION_BUILD_TOGGLE_DETAILS) {
+                player->build_details_open = !player->build_details_open;
+                act.kind = PLAYER_UI_ACTION_NONE;
+            }
+            return act;
+        }
     }
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) {
         const PlayerPrerequisiteState *pre = &app->prerequisites;
@@ -2350,6 +2430,12 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
             player->prereq_items[i].bytes = (unsigned long long)item->size_bytes;
         }
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
+        model.phase = pre->work_phase == PACKAGE_PREREQ_PHASE_CHECKING
+            ? PLAYER_UI_PREREQ_PHASE_CHECKING
+            : pre->work_phase == PACKAGE_PREREQ_PHASE_INSTALLING
+                ? PLAYER_UI_PREREQ_PHASE_INSTALLING
+                : PLAYER_UI_PREREQ_PHASE_DOWNLOADING;
+        model.details_open = player->prereq_details_open;
         model.items = player->prereq_items;
         model.item_count = count;
         model.total_bytes = (unsigned long long)pre->total_bytes;
@@ -2360,7 +2446,14 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.total_received_bytes = (unsigned long long)pre->total_received_bytes;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
-        return player_ui_screen_prereq(player->ui, &model);
+        {
+            PlayerUiAction act = player_ui_screen_prereq(player->ui, &model);
+            if (act.kind == PLAYER_UI_ACTION_PREREQ_TOGGLE_DETAILS) {
+                player->prereq_details_open = !player->prereq_details_open;
+                act.kind = PLAYER_UI_ACTION_NONE;
+            }
+            return act;
+        }
     }
     if (app->active_view == VIEW_ERROR) {
         const ErrorState *error = &app->last_error;
@@ -2444,13 +2537,12 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_BUILDING_PACKAGE:
                 /* CANCEL BUILD is never the default focus, so a stray Enter or
-                   South cannot stop a build; a move reaches it. A finished
-                   build focuses BACK TO LIBRARY. */
-                if (app->build_session.is_complete && !app->build_session.is_failed) {
-                    focus = PLAYER_UI_ID_BUILD_ACTION;
-                }
+                   South cannot stop a build; a move reaches it. A running build
+                   focuses BUILD DETAILS; a finished build focuses BACK TO LIBRARY. */
+                focus = (app->build_session.is_complete && !app->build_session.is_failed)
+                    ? PLAYER_UI_ID_BUILD_ACTION : PLAYER_UI_ID_BUILD_DETAILS;
                 break;
-            case VIEW_PREREQ_CONSENT: focus = PLAYER_UI_ID_PREREQ_ACCEPT; break;
+            case VIEW_PREREQ_CONSENT: focus = PLAYER_UI_ID_PREREQ_CANCEL; break;
             case VIEW_PREREQ_PROGRESS: focus = PLAYER_UI_ID_PREREQ_CANCEL; break;
             /* The error card draws its own buttons (scr_error.c), never the
                disc card's: its recovery action has the focus. */
@@ -2460,24 +2552,44 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_EXPERIMENTAL_TITLE:
             case VIEW_UNSUPPORTED_TITLE: focus = PLAYER_UI_ID_DISC_PRIMARY; break;
             case VIEW_SETTINGS:
-                /* Back from one of its pages, focus the button that opened it. */
-                focus = player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
-                    : player->last_view == VIEW_ACCESSIBILITY_SETTINGS
-                        ? PLAYER_UI_ID_SETTINGS_ACCESSIBILITY
-                    : player->last_view == VIEW_ACE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ACE_OPEN
-                    : player->last_view == VIEW_PREREQ_ABOUT ? PLAYER_UI_ID_SETTINGS_NOTICES
-                    : player->last_view == VIEW_BUILD_CACHE ||
-                            player->last_view == VIEW_CONFIRM_REMOVE_TOOLS
-                        ? PLAYER_UI_ID_SETTINGS_BUILD_CACHE
-                    : player->last_view == VIEW_PSP_FONTS ? PLAYER_UI_ID_SETTINGS_FONTS
-                    : player->last_view == VIEW_UPDATES ? PLAYER_UI_ID_SETTINGS_UPDATES
-                    : player->last_view == VIEW_PROBLEM_REPORT
-                        ? PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT
-                    : player->last_view == VIEW_CONFIRM_FACTORY_RESET
-                        ? PLAYER_UI_ID_SETTINGS_FACTORY_RESET
-                    : player->last_view == VIEW_CONTROLLER_SETTINGS
-                        ? PLAYER_UI_ID_SETTINGS_CONTROLLER
-                        : PLAYER_UI_ID_SETTINGS_RESOLUTION;
+                /* Back from one of its pages, restore the category and button that opened it. */
+                if (player->last_view == VIEW_ONLINE_SETTINGS ||
+                    player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_ONLINE;
+                    focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+                } else if (player->last_view == VIEW_ACCESSIBILITY_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_ACCESSIBILITY;
+                    focus = PLAYER_UI_ID_SETTINGS_ACCESSIBILITY;
+                } else if (player->last_view == VIEW_ACE_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS;
+                    focus = PLAYER_UI_ID_SETTINGS_ACE_OPEN;
+                } else if (player->last_view == VIEW_CHEAT_DB ||
+                           player->last_view == VIEW_CHEAT_DB_BUSY) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_GAME_DEFAULTS;
+                    focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+                } else if (player->last_view == VIEW_BUILD_CACHE ||
+                           player->last_view == VIEW_CONFIRM_REMOVE_TOOLS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
+                    focus = PLAYER_UI_ID_SETTINGS_BUILD_CACHE;
+                } else if (player->last_view == VIEW_PSP_FONTS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
+                    focus = PLAYER_UI_ID_SETTINGS_FONTS;
+                } else if (player->last_view == VIEW_CONFIRM_FACTORY_RESET) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_STORAGE;
+                    focus = PLAYER_UI_ID_SETTINGS_FACTORY_RESET;
+                } else if (player->last_view == VIEW_UPDATES) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_SUPPORT;
+                    focus = PLAYER_UI_ID_SETTINGS_UPDATES;
+                } else if (player->last_view == VIEW_PROBLEM_REPORT) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_SUPPORT;
+                    focus = PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT;
+                } else if (player->last_view == VIEW_CONTROLLER_SETTINGS) {
+                    player->settings_category = PLAYER_UI_SETTINGS_CAT_CONTROLS;
+                    focus = PLAYER_UI_ID_SETTINGS_CONTROLLER;
+                } else {
+                    player->settings_narrow_open = false;
+                    focus = PLAYER_UI_ID_SETTINGS_RESOLUTION;
+                }
                 break;
             case VIEW_CONTROLLER_SETTINGS: {
                 /* Each calibration step is a screen of its own; the mapping
@@ -2535,17 +2647,12 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* The Online mode switch is drawn only while online mode is stored
-                   On (scr_settings.c); otherwise Developer mode is the first row.
-                   Coming back from the Online play page returns to its row. */
+                /* Online mode shows only while stored On; otherwise Online play is first. */
                 if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
-                } else if (player->last_view == VIEW_CHEAT_DB ||
-                           player->last_view == VIEW_CHEAT_DB_BUSY) {
-                    focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
                 } else {
                     focus = app->settings.online_mode ? PLAYER_UI_ID_SETTINGS_ONLINE_MODE
-                                                      : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                                                      : PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 }
                 break;
             case VIEW_CHEAT_DB:
@@ -2584,7 +2691,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     player->last_view = app->active_view;
-    if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
+    if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) {
+        player->reset_folders_ready = false;
+        player->reset_step2 = false;
+    }
     if (screen == player->flow_screen) return;
     if (player->flow_screen == 0u) {
         player->pre_flow_focus = nk_ui_focused(player->ui);
@@ -2600,6 +2710,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         player->library_focus_index = (size_t)app->selected_game_index;
     } else if (player->pre_flow_focus != 0u) {
         nk_ui_focus(player->ui, player->pre_flow_focus);
+    }
+    if (screen != player->flow_screen) {
+        player->prereq_details_open = false;
+        player->disc_details_open = false;
+        player->build_details_open = false;
     }
     player->flow_screen = screen;
 }
@@ -3089,13 +3204,24 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
                        NK_UI_STR(ADAPTER_CHEATS_NOTE_NONE));
     } else if (refused > 0u) {
         model->note_kind = PLAYER_UI_NOTE_WARNING;
-        (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
-                       NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_REFUSED_FORMAT), (unsigned long)on,
-                       (unsigned long)refused);
+        if (on == 1u) {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_REFUSED_SINGLE),
+                           (unsigned long)refused);
+        } else {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_REFUSED_FORMAT), (unsigned long)on,
+                           (unsigned long)refused);
+        }
     } else {
         model->note_kind = PLAYER_UI_NOTE_DONE;
-        (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
-                       NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_FORMAT), (unsigned long)on);
+        if (on == 1u) {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note), "%s",
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_SINGLE));
+        } else {
+            (void)snprintf(player->cheats_note, sizeof(player->cheats_note),
+                           NK_UI_STR(ADAPTER_CHEATS_NOTE_ON_FORMAT), (unsigned long)on);
+        }
     }
     model->note = player->cheats_note;
 }
@@ -3682,6 +3808,13 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             /* The Saves card's question answers Back with Cancel and the card
                stays (docs/PLAYER_UI_DESIGN.md); the router would close it. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK &&
+                   player->last_view == VIEW_CONFIRM_FACTORY_RESET && player->reset_step2) {
+            /* Back on permanent-delete step 2 returns cleanly to step 1 with safe focus. */
+            if (translated[i].down) {
+                player->reset_step2 = false;
+                nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
+            }
         } else if (translated[i].type == NK_UI_EV_BACK) {
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_handle_event(player->router, &translated[i]);
@@ -4031,9 +4164,16 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
         out->enhancement_shown = false;
     }
     if (index != app->selected_game_index || !out->ace_shown) return;
+    player->ace_group_summary[0] = '\0';
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
         out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
     } else {
+        static const PlayerUiEnhancedGroup part_groups[] = {
+#define X(part, group) group,
+            PLAYER_UI_ENHANCED_LAYOUT(X)
+#undef X
+        };
+        unsigned g_counts[PLAYER_UI_ENHANCED_GROUP_COUNT] = {0u};
         /* Every part: each as long as its part[64], with the ", " before it. */
         char words[PLAYER_PART_COUNT * (64 + 2)] = "";
         size_t used = 0;
@@ -4042,6 +4182,9 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
             char part[64];
             if (info == NULL || play.part[p] == 0) continue;
+            if ((size_t)p < sizeof(part_groups) / sizeof(part_groups[0])) {
+                g_counts[(unsigned)part_groups[p]]++;
+            }
             /* "16x texture filtering" for a part with levels, else "crisp system text". */
             if (info->value_count > 2) {
                 snprintf(part, sizeof(part), NK_UI_STR(ADAPTER_TITLE_PART_WITH_VALUE),
@@ -4059,6 +4202,19 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             if (n < 0 || used + (size_t)n >= sizeof(words)) break;
             used += (size_t)n;
             count++;
+        }
+        {
+            size_t gu = 0u;
+            for (int g = 0; g < (int)PLAYER_UI_ENHANCED_GROUP_COUNT; ++g) {
+                if (g_counts[g] == 0u) continue;
+                int n = snprintf(player->ace_group_summary + gu,
+                                 sizeof(player->ace_group_summary) - gu,
+                                 "%s%s %u", gu > 0u ? " \xC2\xB7 " : "",
+                                 player_ui_enhanced_group_label((PlayerUiEnhancedGroup)g),
+                                 g_counts[g]);
+                if (n < 0 || gu + (size_t)n >= sizeof(player->ace_group_summary)) break;
+                gu += (size_t)n;
+            }
         }
         bool ace = play.mode == PLAYER_PLAY_ACE;
         /* Smooth motion turned on, but off for this launch: the line says why (contract
@@ -4230,9 +4386,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                      (int)(rebuild.fraction * 100.0f + 0.5f));
             out->library_status = player->rebuild_word[index];
         } else if (queued) {
-            snprintf(player->rebuild_word[index], sizeof(player->rebuild_word[index]),
-                     NK_UI_STR(ADAPTER_LIBRARY_ACTIVITY_PLACE), rebuild.word,
-                     rebuild.queue_place, rebuild.queue_total);
+            bool is_next = rebuild.queue_place == 1 ||
+                (rebuild.queue_place == 2 && app->build_session.is_building);
+            snprintf(player->rebuild_word[index], sizeof(player->rebuild_word[index]), "%s",
+                     is_next ? NK_UI_STR(ADAPTER_QUEUE_NEXT)
+                             : NK_UI_STR(ADAPTER_QUEUE_WAITING));
             out->library_status = player->rebuild_word[index];
         } else {
             out->library_status = rebuild.word;
@@ -5386,10 +5544,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
+            if (player->title_details_index != index) {
+                player->title_details_index = index;
+                player->title_disc_details_open = false;
+                player->title_session_details_open = false;
+            }
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
             model.title_index = (size_t)index;
+            model.disc_details_open = player->title_disc_details_open;
+            model.session_details_open = player->title_session_details_open;
+            model.ace_group_summary = player->ace_group_summary[0] ? player->ace_group_summary : NULL;
+            model.achievements_can_sign_in =
+                app->settings.achievements_enabled && !app->achievements_signed_in;
             player_ui_title_cheats(player, app, index, &model);
             if (app->settings.achievements_enabled) {
                 /* Static: the rows outlive this function, for the frame that draws them. */
@@ -5558,6 +5726,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player_app_open_title_enhanced(app, index);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TITLE_TOGGLE_DISC_DETAILS) {
+                player->title_disc_details_open = !player->title_disc_details_open;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TITLE_TOGGLE_SESSION_DETAILS) {
+                player->title_session_details_open = !player->title_session_details_open;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS) {
+                nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             } else if (action.kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS ||
                        action.kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS) {
                 /* main.c opens Settings > PSP fonts and looks for a PSP, or on a device that is
@@ -5946,7 +6122,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         memset(&model, 0, sizeof(model));
         model.version_line = player->version_line;
         model.build_commit = NK_PLAYER_BUILD_COMMIT;
-        model.data_root_line = player->data_root_line;
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;

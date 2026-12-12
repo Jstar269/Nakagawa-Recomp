@@ -110,7 +110,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     switch (model->kind) {
         case PLAYER_UI_DISC_CHECKING:
             marker = FLOW_MARK_DIAMOND;
-            badge = NK_UI_STR(DISC_CHECKING_BADGE);
+            badge = NK_UI_STR(DISC_ADD_EYEBROW);
             tone = theme->accent_dark;
             lead = NK_UI_STR(DISC_CHECKING_DETAILS);
             break;
@@ -193,41 +193,40 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         }
     }
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
-        NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
-        if (model->iso_path != NULL && model->iso_path[0] != '\0') {
-            nk_ui_text(ui, DISC_ID_TEXT + 4u,
-                       nk_ui_text_clamp(ui, model->iso_path, &path, inner, 2), &path);
-        }
         nk_ui_progress_bar(ui, DISC_ID_TEXT + 5u, inner, -1.0f, model->now_s);
-    } else if (!guided && (model->kind != PLAYER_UI_DISC_BLOCKED || height >= 680.0f)) {
-        /* A guided card gives the room to the files it needs; the other checks
-           come back once Check again lets the disc in. */
-        /* Two lines of each sentence from a 680 px tall window; one below it,
-           so the card still fits the 540 px minimum. A disc that can't be added
-           gives the room to its reason there. */
+    } else if ((model->kind == PLAYER_UI_DISC_BLOCKED && !guided && height >= 680.0f) ||
+               model->kind == PLAYER_UI_DISC_UNSUPPORTED) {
         disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
-    }
-    if (model->fonts_hint &&
-        (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED)) {
-        /* #4031: the way to the PSP's own fonts, from the card that adds the game. */
-        disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
     }
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
         row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_begin_container(ui, DISC_ID_TEXT + 0x40u, &row, NULL)) {
+        if (nk_ui_flow_begin(ui, &flow, DISC_ID_TEXT + 0x40u, &row, inner)) {
             switch (model->kind) {
                 case PLAYER_UI_DISC_CHECKING:
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_CANCEL), 0u));
                     if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
                     break;
                 case PLAYER_UI_DISC_SUPPORTED:
                 case PLAYER_UI_DISC_UNTESTED:
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_ADD_TO_LIBRARY),
+                                                                  NK_UI_BUTTON_PRIMARY));
                     if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_ADD_TO_LIBRARY),
                                      NK_UI_BUTTON_PRIMARY)) {
                         result = disc_op(PLAYER_UI_DISC_ADD);
                     }
+                    if (model->check_count > 0u) {
+                        const char *det = model->details_open ? NK_UI_STR(DISC_HIDE_DETAILS)
+                                                              : NK_UI_STR(DISC_CHECK_DETAILS);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, det, 0u));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_DISC_DETAILS, det, 0u)) {
+                            result = disc_op(PLAYER_UI_DISC_TOGGLE_DETAILS);
+                        }
+                    }
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_BACK), 0u));
                     if (nk_ui_button(ui, PLAYER_UI_ID_DISC_SECOND, NK_UI_STR(DISC_BACK), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
@@ -237,38 +236,61 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                        Files the user can supply get Check again, which reads
                        the same disc again, and the folder they go in (#308). */
                     if (guided) {
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_CHECK_AGAIN),
+                                                                      NK_UI_BUTTON_PRIMARY));
                         if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHECK_AGAIN),
                                          NK_UI_BUTTON_PRIMARY)) {
                             result = disc_op(PLAYER_UI_DISC_CHECK_AGAIN);
                         }
                         if (model->input_guide.folder != NULL &&
-                            model->input_guide.folder[0] != '\0' &&
-                            nk_ui_button(ui, PLAYER_UI_ID_DISC_OPEN_FOLDER, NK_UI_STR(DISC_OPEN_FOLDER), 0u)) {
-                            result = disc_op(PLAYER_UI_DISC_OPEN_FOLDER);
+                            model->input_guide.folder[0] != '\0') {
+                            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_OPEN_FOLDER), 0u));
+                            if (nk_ui_button(ui, PLAYER_UI_ID_DISC_OPEN_FOLDER, NK_UI_STR(DISC_OPEN_FOLDER), 0u)) {
+                                result = disc_op(PLAYER_UI_DISC_OPEN_FOLDER);
+                            }
                         }
-                    } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHOOSE_ANOTHER),
-                                            NK_UI_BUTTON_PRIMARY)) {
-                        result = disc_op(PLAYER_UI_DISC_CHOOSE_ANOTHER);
+                    } else {
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_CHOOSE_ANOTHER),
+                                                                      NK_UI_BUTTON_PRIMARY));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHOOSE_ANOTHER),
+                                         NK_UI_BUTTON_PRIMARY)) {
+                            result = disc_op(PLAYER_UI_DISC_CHOOSE_ANOTHER);
+                        }
                     }
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_BACK), 0u));
                     if (nk_ui_button(ui, PLAYER_UI_ID_DISC_SECOND, NK_UI_STR(DISC_BACK), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
                     break;
                 case PLAYER_UI_DISC_UNSUPPORTED:
                 default:
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_BACK_TO_LIBRARY),
+                                                                  NK_UI_BUTTON_PRIMARY));
                     if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_BACK_TO_LIBRARY),
                                      NK_UI_BUTTON_PRIMARY)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(DISC_CHOOSE_ANOTHER), 0u));
                     if (nk_ui_button(ui, PLAYER_UI_ID_DISC_SECOND, NK_UI_STR(DISC_CHOOSE_ANOTHER), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_CHOOSE_ANOTHER);
                     }
                     break;
             }
-            nk_ui_end_container(ui);
+            nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED
+    if ((model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED) &&
+        model->details_open) {
+        disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
+    }
+    if (model->fonts_hint &&
+        (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED)) {
+        /* #4031: the way to the PSP's own fonts, from the card that adds the game. */
+        disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
+    }
+    scr_flow_end(ui, model->kind == PLAYER_UI_DISC_CHECKING ||
+                     model->kind == PLAYER_UI_DISC_SUPPORTED ||
+                     model->kind == PLAYER_UI_DISC_UNTESTED
                      ? NK_UI_STR(DISC_PRIVACY_NOTE)
                      : "",
              prompts, 3u);

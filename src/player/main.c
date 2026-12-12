@@ -2725,7 +2725,14 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_open_factory_reset(app);
             break;
         /* The event loop runs the reset: it owns the background jobs. */
-        case PLAYER_UI_SETTINGS_FACTORY_RESET: app->request_factory_reset = true; break;
+        case PLAYER_UI_SETTINGS_FACTORY_RESET:
+            app->request_factory_reset = true;
+            app->request_factory_reset_delete = false;
+            break;
+        case PLAYER_UI_SETTINGS_FACTORY_RESET_DELETE:
+            app->request_factory_reset = true;
+            app->request_factory_reset_delete = true;
+            break;
         case PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE: player_app_set_view(app, VIEW_BUILD_CACHE); break;
         case PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES:
             player_app_toggle_share_system_libraries(app);
@@ -2935,6 +2942,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             (void)player_app_build_queue_resume(app);
         } else if (op == PLAYER_UI_QUEUE_PAUSE) {
             (void)player_app_build_queue_pause(app);
+        } else if (op == PLAYER_UI_QUEUE_SEE_BUILD) {
+            if (app->build_session.is_building) {
+                player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+            }
         } else if (action->title_index < (size_t)app->game_count) {
             int index = (int)action->title_index;
             const char *disc_id = app->games[index].disc_id;
@@ -2998,6 +3009,14 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_HIDE_FONT_NOTE) {
         player_app_hide_font_note(app, (int)action->title_index);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_TITLE_SIGN_IN_ACHIEVEMENTS) {
+        if (!app->settings.achievements_enabled) {
+            player_app_set_view(app, VIEW_ACHIEVEMENTS_CARD);
+        } else {
+            (void)player_app_open_achievements_sign_in(app);
+        }
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS) {
@@ -5627,6 +5646,7 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
             player_prerequisite_display_name(app, app->build_session.current_item_id),
             app->build_session.item_received_bytes, app->build_session.item_total_bytes,
             app->build_session.total_received_bytes, app->build_session.total_bytes);
+        player_app_prereq_set_work_phase(app, app->build_session.prereq_phase);
         if (!app->build_session.is_building) {
             app->prerequisite_fetcher_started = false;
             if (app->prerequisites.cancel_requested || app->build_session.is_cancelled ||
@@ -8986,7 +9006,9 @@ static void player_frame_render(PlayerRun *run) {
         app->launch_without_pack[0] = '\0';
     }
     if (app->request_factory_reset) {
+        bool deleting = app->request_factory_reset_delete;
         app->request_factory_reset = false;
+        app->request_factory_reset_delete = false;
         /* Cancelled, never joined here; a batch still writing its last PNG
            holds the cache mutex, and the reset waits for it like any worker. */
         player_cover_art_retire(&run->cover_art);
@@ -9000,10 +9022,16 @@ static void player_frame_render(PlayerRun *run) {
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */
             player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                                 "Nakagawa Recomp is still checking or setting up a "
-                                 "game, or writing a problem report. Wait a moment, "
-                                 "then reset again. Nothing was moved.",
+                                 deleting
+                                     ? "Nakagawa Recomp is still checking or setting up a "
+                                       "game, or writing a problem report. Wait a moment, "
+                                       "then reset again. Nothing was deleted."
+                                     : "Nakagawa Recomp is still checking or setting up a "
+                                       "game, or writing a problem report. Wait a moment, "
+                                       "then reset again. Nothing was moved.",
                                  "Back to settings", VIEW_SETTINGS);
+        } else if (deleting) {
+            (void)player_app_factory_reset_delete(app);
         } else {
             char stamp[32];
             time_t now = time(NULL);

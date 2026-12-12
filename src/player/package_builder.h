@@ -59,6 +59,15 @@ typedef enum {
     PACKAGE_PROGRESS_STATUS_FAIL
 } PackageProgressStatus;
 
+/* The build-tool installer's three visible phases: downloading bytes from the
+   pinned host, checking the archive's SHA-256 digest, and extracting/installing
+   the verified files. */
+typedef enum {
+    PACKAGE_PREREQ_PHASE_DOWNLOADING = 0,
+    PACKAGE_PREREQ_PHASE_CHECKING,
+    PACKAGE_PREREQ_PHASE_INSTALLING
+} PackagePrereqPhase;
+
 typedef struct {
     char stage[32];
     char status[32];
@@ -69,6 +78,9 @@ typedef struct {
     uint64_t item_total_bytes;
     uint64_t total_received_bytes;
     uint64_t total_bytes;
+    bool has_prereq_bytes;
+    bool has_prereq_phase;
+    PackagePrereqPhase prereq_phase;
     bool install_complete;
     /* Compile parts finished and planned ("completed"/"total"); total 0 when the
        event carries no part count. */
@@ -127,6 +139,7 @@ typedef struct {
     uint64_t item_total_bytes;
     uint64_t total_received_bytes;
     uint64_t total_bytes;
+    PackagePrereqPhase prereq_phase;
     bool prerequisite_install_complete;
     /* Compile parts finished and planned; parts_total stays 0 until the compile
        stage reports a count, and the build card then shows an indeterminate bar. */

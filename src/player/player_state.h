@@ -653,6 +653,7 @@ typedef struct {
     uint64_t item_received_bytes;
     uint64_t item_total_bytes;
     char current_item[96];
+    PackagePrereqPhase work_phase;
     char error_code[48];
     char error_message[512];
     bool cancel_requested;
@@ -1330,6 +1331,7 @@ struct PlayerApp {
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
+    bool request_factory_reset_delete;
     /* The reset moved the user data aside: the player quits without saving
        anything and starts a fresh copy of itself, which opens on a first run. */
     bool factory_reset_done;
@@ -3177,6 +3179,7 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
                                        uint64_t item_total,
                                        uint64_t total_received,
                                        uint64_t total_bytes);
+void player_app_prereq_set_work_phase(PlayerApp *app, PackagePrereqPhase phase);
 void player_app_prereq_complete(PlayerApp *app);
 void player_app_prereq_fail(PlayerApp *app, const char *code,
                             const char *message);
@@ -3271,6 +3274,14 @@ void player_app_open_factory_reset(PlayerApp *app);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
+/* Permanent-delete choice of Factory reset (PR 2 §2.13): deletes the verified
+ * user-data folders listed by player_app_factory_reset_folders without making
+ * backups. NK_PATH_LOGS, imported disc copies under <NK_PATH_DATA>/imports,
+ * original disc images outside Nakagawa's folders, and any --runtime-root are
+ * never deleted, and links/junctions are never followed. Refuses under the
+ * same busy and root-verification guards as player_app_factory_reset. On
+ * success sets factory_reset_done and should_quit. */
+bool player_app_factory_reset_delete(PlayerApp *app);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */
 void player_app_clear_shared_library_cache(PlayerApp *app);
 /* Settings > Build tools and cache (#2632): measure/refresh cover art cache size
