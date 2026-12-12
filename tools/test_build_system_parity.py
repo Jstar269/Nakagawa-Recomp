@@ -274,14 +274,14 @@ def make_effective_ui_commands(make: str, assignments: list[str], build_root: st
     """Each player UI object's compile command as Make would run it with every object rebuilt
     (a dry run), keyed by the source it compiles. The command is what Make expands from the
     effective options, not the text of the Makefile."""
-    base = [make, "-s", "--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
-            f"BUILD_ROOT={build_root}", *assignments]
+    common = ["--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe"]
     listing = subprocess.run(
-        [*base, "--eval=nkprint:;@echo $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS)", "nkprint"],
+        [make, "-s", *common, f"BUILD_ROOT={build_root}", *assignments,
+         "--eval=nkprint:;@echo $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS)", "nkprint"],
         cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
     objects = listing.stdout.split()
     dry = subprocess.run([make, "-n", "-B", "-o", "player-vulkan-check", "-o", "sdl3-check",
-                          "--no-print-directory", *base[2:], *objects],
+                          *common, f"BUILD_ROOT={build_root}", *assignments, *objects],
                          cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
     commands: dict[str, str] = {}
     for line in dry.stdout.splitlines():
@@ -487,6 +487,56 @@ class BuildSystemParityTests(unittest.TestCase):
                 back = self._ui_make_run(make, build_root, [first], dry=True)
                 self.assertLessEqual(set(expected), self._ui_recompiled(back, build_root),
                                  f"the objects built under {second} would be kept when it goes back to {first}")
+
+    def test_changed_ui_header_rebuilds_each_program(self) -> None:
+        """A header in GCC's dependency file rebuilds all three copies without changing the flags."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make or not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("GNU Make and a C compiler are required")
+        with tempfile.TemporaryDirectory(prefix="nk-uiheader-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            header = Path(tmp) / "waves-fixture.h"
+            header.write_text("#define NK_UI_TEST_HEADER 1\n", encoding="ascii")
+            options = ["NK_UI_OPT=-O2 -ffp-contract=off -include @ROOT@/waves-fixture.h"]
+            folders = {"ui", "ui-test", "ui-pseudo"}
+            built = self._ui_make_run(make, build_root, options)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(self._ui_recompiled(built, build_root), folders)
+            idle = self._ui_make_run(make, build_root, options, dry=True)
+            self.assertEqual(idle.returncode, 0, idle.stdout + idle.stderr)
+            self.assertEqual(self._ui_recompiled(idle, build_root), set())
+
+            newest_object = max(
+                (Path(tmp) / "player-objects" / folder / "src/ui/nk_ui_waves.o").stat().st_mtime_ns
+                for folder in folders
+            )
+            header.write_text("#define NK_UI_TEST_HEADER 2\n", encoding="ascii")
+            modified = max(header.stat().st_mtime_ns, newest_object + 1_000_000)
+            os.utime(header, ns=(modified, modified))
+            rebuilt = self._ui_make_run(make, build_root, options)
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+            self.assertEqual(self._ui_recompiled(rebuilt, build_root), folders, rebuilt.stdout + rebuilt.stderr)
+
+    def test_ui_objects_require_the_requested_profile_on_windows(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows refuses to unlink an open object")
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make or not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("GNU Make and a C compiler are required")
+        with tempfile.TemporaryDirectory(prefix="nk-uilock-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            built = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O2"])
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            waves = Path(tmp) / "player-objects/ui/src/ui/nk_ui_waves.o"
+            earlier = waves.read_bytes()
+            with waves.open("rb"):
+                blocked = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O1"])
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+                self.assertIn("PermissionError", blocked.stderr)
+                self.assertEqual(waves.read_bytes(), earlier)
+            retried = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O1"])
+            self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+            self.assertEqual(self._ui_recompiled(retried, build_root), {"ui", "ui-test", "ui-pseudo"})
 
     def test_ui_stamp_hashes_the_whole_compile_command(self) -> None:
         """The stamp's text is the command each program's UI objects are compiled with, whatever
