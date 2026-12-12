@@ -21,6 +21,7 @@ from typing import BinaryIO, cast
 from unittest import mock
 
 from tools import nkstate
+from tools.test_cpu_lle import makefile_link_recipes
 
 ROOT = Path(__file__).resolve().parents[1]
 RECOMP_H = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
@@ -318,11 +319,13 @@ class SaveStateWiringTest(unittest.TestCase):
         self.assertIn("src/rt/nkstate.c", cmake)
 
     def test_every_selftest_that_links_the_replay_links_the_container(self) -> None:
-        lines = [line for line in SELFTESTS_MK.splitlines()
-                 if "src/rt/replay_checkpoint.c" in line and not line.lstrip().startswith("#")]
-        self.assertGreaterEqual(len(lines), 4)
-        for line in lines:
-            self.assertIn("src/rt/nkstate.c", line, line[:160])
+        # A link names its sources on its own lines, through a variable, or through the response
+        # file of a per-object selftest (the production-HLE selftests, #4169): the link audit
+        # resolves all three, so each link is checked against everything it links.
+        links = makefile_link_recipes(SELFTESTS_MK, "src/rt/replay_checkpoint.c")
+        self.assertGreaterEqual(len(links), 4)
+        for number, command, linked in links:
+            self.assertIn("src/rt/nkstate.c", linked, f"mk/selftests.mk:{number}: {command[:160]}")
 
     def test_the_state_segment_is_pinned(self) -> None:
         self.assertIn('#define NKSTATE_RPLY_TAG "RPLY"', self.REPLAY_H)
