@@ -165,8 +165,8 @@ that ships hasn't been measured at 60 updates a second ([what is known](docs/COM
 **Linux** is Experimental: a release may carry a Linux x64 archive, from which one title has been built and run
 without a display; nobody has reported a window, sound or a controller on a real desktop yet
 ([install it and what to check](docs/SETUP.md#linux-x64-archive-experimental),
-[#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). The **Steam Deck** is untested. Wine and Proton aren't supported platforms either
-([details](docs/SETUP.md#wine-and-proton)).
+[#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). The **Steam Deck** is untested. Wine and Proton
+aren't supported platforms either ([details](docs/SETUP.md#wine-and-proton)).
 
 **Next:** `main` is the development line toward v0.1.0, and the
 [v0.1.0 milestone](https://github.com/Jstar269/Nakagawa-Recomp/milestone/3) lists the work planned for it.

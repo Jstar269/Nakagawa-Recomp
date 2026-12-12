@@ -3,8 +3,8 @@
 
 # Nakagawa Recomp v0.1.0 Release Notes
 
-Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy; the full change list and
-release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
+Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy and the Linux archive's
+status; the full change list and release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
 For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
 
 ## Player stability policy
@@ -30,3 +30,18 @@ sets out what users and later releases can rely on
 
 The policy's classes and notice period were adopted in
 [#3056](https://github.com/Jstar269/Nakagawa-Recomp/pull/3056). This entry records that policy without changing it.
+
+## Linux
+
+If this release carries `nakagawa-recomp-0.1.0-linux-x64.tar.gz`, that archive is **Experimental**
+([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)):
+
+- **Tested.** The trusted provenance attestation workflow builds the player on Ubuntu 24.04 (glibc 2.39 or newer
+  is needed) and starts the bundle on a runner with no system SDL3, with offscreen and dummy drivers. One title has
+  been imported, built and run through its scripted route from the archive on Ubuntu 24.04 without a display
+  ([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)).
+- **Untested.** A real window and GPU presentation, sound heard by ear, controllers, and the Steam Deck. Nobody has
+  reported them yet; the checklist in [Linux x64 archive](SETUP.md#linux-x64-archive-experimental) says what to try.
+- **Different from Windows.** There is no installer and no in-app update: **Check for updates** shows the release
+  page, and you unpack the new archive yourself. A game is built with your system's compiler, Make, CPython and
+  Vulkan files; no build tools are downloaded.

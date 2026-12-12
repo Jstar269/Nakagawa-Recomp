@@ -89,7 +89,8 @@ does not check SDL3, Vulkan or PSPDEV. The `run` and `all` scopes still need Win
 ## What works today
 
 Last verified on Ubuntu 24.04 with gcc 13.3.0, SDL tag `release-3.4.20`, Vulkan 1.3.275, CMake
-3.28, Ninja, glslc, and Python 3.14.6, before Python 3.15 became the requirement.
+3.28, Ninja, glslc, and Python 3.14.6, before Python 3.15 became the requirement; this manual check has not
+been repeated with 3.15.
 
 Linux `ms0:` file opens, reads, writes, renames, directory creation, and removal
 use the descriptor-relative containment seam. Absolute paths, traversal, symlinks,
@@ -259,8 +260,8 @@ python tools/lint_docs.py
 
 | Gate | Status | Issue |
 | --- | --- | --- |
-| Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. Compatibility across consumer ISOs and title-specific semantics is not supported. | #306 |
-| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. Interactive desktop presentation and a broader Linux device/display matrix are not supported. | #306 |
+| Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. One title has been imported, built and run through its scripted route from the player archive without a display; other games are untested. | #306 |
+| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. A window, GPU presentation, sound and controllers on a real desktop are unreported, so the player archive is Experimental ([what to check](SETUP.md#linux-x64-archive-experimental)). | #306 |
 | Python suites that call `git` | `tools/test_lint_docs.py`, `tools/test_publication_policy_gate.py`, and `tools/publish_audit.py` use `git` on the checkout. They work in an ordinary Linux clone; they fail in a Windows checkout opened from WSL, because its worktree paths are Windows paths. Never set `GIT_DIR` to work around it. | #306 |
 | Full `python -m unittest discover -s tools` | Takes over an hour on one machine ([`CONTRIBUTING.md`](../CONTRIBUTING.md#contributing-without-a-game-disc)); CI splits it into shards. Run the focused suites above while developing. | #306 |
 
