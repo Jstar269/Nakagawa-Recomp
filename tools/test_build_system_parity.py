@@ -442,6 +442,14 @@ class BuildSystemParityTests(unittest.TestCase):
          ("PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-a", "PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-b"), ("ui-pseudo",)),
     )
 
+    def _ui_make_tool(self) -> str:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("GNU Make is required")
+        if not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        return make
+
     def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
                      force: bool = False) -> subprocess.CompletedProcess:
         goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"
@@ -468,9 +476,7 @@ class BuildSystemParityTests(unittest.TestCase):
         stamp: for each input a build can change, objects built under one setting are rebuilt under
         the other, and again when it goes back, in the folders that have the input (the player's, the
         UI test's, the pseudo-launcher's; one stamp invalidates all three), and a build under unchanged settings has nothing to do."""
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if not make or not (shutil.which("gcc") or shutil.which("cc")):
-            self.skipTest("GNU Make and a C compiler are required")
+        make = self._ui_make_tool()
         for name, (first, second), expected in self.UI_OBJECT_INPUTS:
             with self.subTest(input=name), tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
                 build_root = Path(tmp).resolve().as_posix()
@@ -490,9 +496,7 @@ class BuildSystemParityTests(unittest.TestCase):
 
     def test_changed_ui_header_rebuilds_each_program(self) -> None:
         """A header in GCC's dependency file rebuilds all three copies without changing the flags."""
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if not make or not (shutil.which("gcc") or shutil.which("cc")):
-            self.skipTest("GNU Make and a C compiler are required")
+        make = self._ui_make_tool()
         with tempfile.TemporaryDirectory(prefix="nk-uiheader-") as tmp:
             build_root = Path(tmp).resolve().as_posix()
             header = Path(tmp) / "waves-fixture.h"
@@ -520,9 +524,7 @@ class BuildSystemParityTests(unittest.TestCase):
     def test_ui_objects_require_the_requested_profile_on_windows(self) -> None:
         if sys.platform != "win32":
             self.skipTest("Windows refuses to unlink an open object")
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if not make or not (shutil.which("gcc") or shutil.which("cc")):
-            self.skipTest("GNU Make and a C compiler are required")
+        make = self._ui_make_tool()
         with tempfile.TemporaryDirectory(prefix="nk-uilock-") as tmp:
             build_root = Path(tmp).resolve().as_posix()
             built = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O2"])
@@ -543,9 +545,7 @@ class BuildSystemParityTests(unittest.TestCase):
         it is made of: the part of the command Make runs before ' -c' (but for the dependency-file
         names) is the hashed entry of that program, so an input that is in the command and not in
         the stamp fails here, whatever input it is."""
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if not make or not (shutil.which("gcc") or shutil.which("cc")):
-            self.skipTest("GNU Make and a C compiler are required")
+        make = self._ui_make_tool()
 
         def normal(text: str) -> str:
             return " ".join(re.sub(r"-MF\s+(?:[^\s-]\S*\s+)?-MT\s+(?:[^\s-]\S*\s*)?", "", text).split())
