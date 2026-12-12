@@ -670,7 +670,7 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertEqual(stderr, refusal + "\n")
         self.assertTrue(refusal.startswith("BUILD_LIBRARIES_MISSING: "), refusal)
         for words in ("SDL3's development files", "Vulkan's headers (vulkan/vulkan.h)",
-                      "libvulkan-dev", "libsdl3-dev", "Ubuntu 24.04 has none",
+                      "libvulkan-dev", "libsdl3-dev", "SDL3-devel on Fedora", "Ubuntu 24.04 has none",
                       "docs/LINUX_DEVELOPMENT.md"):
             self.assertIn(words, refusal)
         self.assertNotIn("loader library", refusal)
