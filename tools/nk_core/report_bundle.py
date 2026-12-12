@@ -99,7 +99,9 @@ _POSIX_HOME = re.compile(
 # to the end of its line or to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;``, ``,`` or ``:``, so a
 # folder name with spaces or brackets is replaced whole and a comma or colon ends the path.
 _OUTSIDE_PATH_START = re.compile(
-    r"(?<![A-Za-z0-9_.\\\-])"
+    # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
+    # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
+    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
     r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
     r"[\\/]+"
 )

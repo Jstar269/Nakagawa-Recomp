@@ -757,6 +757,22 @@ class BundleTests(unittest.TestCase):
                     doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
                 self.assertEqual(doctor_out, f"Checked {public} then <path>\n")
 
+    def test_doctor_zip_redacts_share_after_json_escaped_newline(self) -> None:
+        for separator in ("\n", "\r", "\t"):
+            with self.subTest(separator=repr(separator)):
+                detail = "Toolchain found" + separator + BS * 2 + "SYNTHETIC-NAS" + BS + "media" + BS + "game.iso"
+                doctor_text = json.dumps({"checks": [{"name": "toolchain", "detail": detail}]})
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, text=doctor_text: text, gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(json.loads(doctor_out)["checks"][0],
+                                 {"name": "toolchain", "detail": "Toolchain found" + separator + "<path>"})
+                for marker in ("SYNTHETIC-NAS", "media", "game.iso"):
+                    self.assertNotIn(marker, doctor_out)
+
     def test_doctor_zip_redacts_the_last_wsl_drive_letter(self) -> None:
         plan = rb.build_plan(
             self.fx.inputs(), IDENTITY, ROOT, now=NOW,
