@@ -26,9 +26,9 @@ Classes are listed strongest first. A path takes the first class whose source na
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 201 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 401 | 187 |
+| `synthetic` | 402 | 187 |
 | `unverified` | 62 | 22 |
-| total | 728 | 374 |
+| total | 729 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -348,6 +348,7 @@ a title that translates none has generated code unchanged.
 | `0x5cf9d852` | `sceAtracSetMOutHalfwayBuffer` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x5d268707` | `sceAtracGetStreamDataInfo` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x5dd66588` | `sceAtracSetAA3HalfwayBufferAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x5deac81b` | `sceNetApctlGetState` | network | `synthetic` | HLE selftest dispatch |
 | `0x5e3d4b79` | `sceNetAdhocMatchingSelectTarget` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x5e7f79c9` | `sceNetAdhocctlJoin` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x5ec81c55` | `sceAudioChReserve` | audio | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |

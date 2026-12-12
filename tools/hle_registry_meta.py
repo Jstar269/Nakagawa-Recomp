@@ -421,36 +421,48 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime",
             "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority",
         ],
-        "limitation": "tracks only lifecycle in the disconnected Inet stack with WLAN on; no access point connects and the library's thread is not created; a stack size and priority other than the recorded pair is PPSSPP-derived and logs once, and is accepted only for a user thread's priorities 0x08-0x77 and stacks from 0x200; Init outside that Inet stack, in a later Inet lifetime, or with arguments outside those ranges stops by name; Inet Term while Apctl is initialized stops by name",
+        "limitation": "disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name",
     },
     "h_NetApctlTerm": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added",
         ],
-        "limitation": "clears active Apctl in the disconnected Inet stack with WLAN on; Term before a successful Init in this Inet lifetime and Term with handlers still added stop by name; LoadExec resets the lifecycle and the handlers",
+        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
+    },
+    "h_NetApctlGetState": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0",
+        ],
+        "limitation": "only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name",
     },
     "h_NetApctlAddHandler": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): the same callback gets ids 0 and 1. After deleting id 1 a distinct callback gets 1, then a third returns 0x80410a0f",
             "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again",
             "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0",
         ],
-        "limitation": "the handler is kept only for its id and is never called, because no access point connects; the id values and 0x80410a0f for any other function once two are added are PPSSPP-derived and log once; a NULL, unmapped or already-added handler while an id is free, and AddHandler outside an initialized Apctl, stop by name",
+        "limitation": "callbacks never run while disconnected. A full table takes precedence even over an unmapped handler (PPSSPP-derived). NULL or unmapped handlers with space available and calls outside initialized Apctl stop by name",
     },
     "h_NetApctlDelHandler": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds",
             "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82",
             "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82",
         ],
-        "limitation": "0x80410a82 for the ids from 2 up other than the recorded 100 and -1 is PPSSPP-derived; each modelled error logs once; DelHandler outside an initialized Apctl stops by name",
+        "limitation": "0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Calls outside initialized Apctl stop by name",
     },
     "h_NetGetLocalEtherAddr": {
         "status": "partial",

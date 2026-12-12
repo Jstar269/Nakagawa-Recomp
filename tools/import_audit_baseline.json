@@ -1655,6 +1655,12 @@
     "name": "sceAtracSetAA3HalfwayBufferAndGetID",
     "status": "unreviewed"
   },
+  "0x5deac81b": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlGetState",
+    "name": "sceNetApctlGetState",
+    "status": "partial"
+  },
   "0x5e3d4b79": {
     "classification": "dedicated",
     "handler": "h_NetAdhocMatchingSelectTarget",

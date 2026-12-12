@@ -217,8 +217,8 @@ static int net_offline_inet_stack_ready(CpuState *s) {
     return s_netinet_inited && !adhocctl_inited() && h_WlanOn(s);
 }
 
-/* #4317: the resolver and Apctl initialized at once (a game may start Apctl after the resolver,
- * which the recordings never do). No recording covers it; PPSSPP's sceNetResolverInit and
+/* #4323 measured Resolver first. For Resolver calls while Apctl is active,
+ * PPSSPP-derived, not PSP-measured: sceNetResolverInit and
  * sceNetApctlInit each consult only their own initialized flag (3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceNet.cpp;
  * cdf563b85c42c275ec2835a0883f48d63a9c9406, Core/HLE/sceNetResolver.cpp). */
 static int s_netapctl_overlap_noted;
@@ -278,19 +278,18 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
  *
  * No access point ever connects here, so the library stays disconnected and no handler is ever
  * called: a game learns there is no network from its connection dialog (sceUtilityNetconf, which
- * finishes CANCELLED). The library's thread is not created. PPSSPP-derived, not PSP-measured
- * (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceNet.cpp,
- * sceNetApctlInit, NetApctl_AddHandler and sceNetApctlDelHandler): Init with a stack size and
- * priority other than the recorded pair returns 0 as well (here only within a user thread's
- * priorities 0x08-0x77 and stacks from 0x200), the ids themselves (the lowest free one, from 0),
- * 0x80410a0f for any other function once two are in, and the bad-id range of DelHandler (every
- * id from the two-handler limit up). Each derived cell
- * and each modelled error is noted once per run. Every other cell stops by name: Apctl outside
- * that stack, Term before an Init in this Inet lifetime, Init in a later Inet lifetime, Term with
- * handlers still added, a NULL, unmapped or already-added handler while an id is free, and Inet's Term
- * while Apctl is initialized. */
+ * finishes CANCELLED). The library's thread is not created.
+ *
+ * PSP #4323 case 205 (6.61, Resolver first) also measured initial Term, the Init pairs below,
+ * GetState, ids 0 and 1 including a repeated callback, a third distinct callback when full,
+ * and invalid ids 2 and 99. The smallest successful stack is unknown.
+ * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+ * Core/HLE/sceNet.cpp, sceNetApctlInit, NetApctl_AddHandler and sceNetApctlDelHandler):
+ * other accepted Init pairs, full-table precedence for unmapped addresses and the remaining
+ * invalid ids. Unsupported calls stop by name. */
 enum {
-    NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_IDS, NET_APCTL_NOTE_FULL,
+    NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_STACK, NET_APCTL_NOTE_PRIORITY,
+    NET_APCTL_NOTE_FULL, NET_APCTL_NOTE_FULL_UNMAPPED,
     NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_COUNT
 };
 static int s_netapctl_noted[NET_APCTL_NOTE_COUNT];
@@ -319,14 +318,20 @@ static uint32_t h_NetApctlInit(CpuState *s) {
     if (s_netapctl_state == NET_APCTL_INET_ENDED)
         return hle_unmodelled_stop("sceNetApctlInit", "in a later Inet lifetime than its Term "
                                    "(UNMEASURED re-init order)");
-    if (priority < 0x08u || priority > 0x77u || stack_size < 0x200u)
+    if (stack_size == 0x1600u && (priority == 0x07u || priority == 0x78u)) {
+        net_apctl_note(NET_APCTL_NOTE_PRIORITY, "sceNetApctlInit: invalid priority returns 0x80020193");
+        return 0x80020193u;
+    }
+    if (priority == 0x30u && (stack_size == 0x1ffu || stack_size == 0x200u)) {
+        net_apctl_note(NET_APCTL_NOTE_STACK, "sceNetApctlInit: small stack returns 0x80410a0e");
+        return 0x80410a0eu;
+    }
+    if (priority < 0x08u || priority > 0x77u || stack_size <= 0x200u)
         return hle_unmodelled_stop("sceNetApctlInit", "with stack size 0x%x and priority 0x%x "
-                                   "(UNMEASURED: no user thread takes them)", stack_size, priority);
-    if (stack_size != 0x1600u || priority != 0x30u)
+                                   "(UNMEASURED)", stack_size, priority);
+    if (stack_size != 0x1600u || (priority != 0x30u && priority != 0x08u && priority != 0x77u))
         net_apctl_note(NET_APCTL_NOTE_ARGS, "PPSSPP-derived, not PSP-measured: sceNetApctlInit (NID "
-                                            "0xe2f91f9b) returns 0 with a stack size and priority "
-                                            "other than the recorded 0x1600 and 0x30");
-    if (s_netresolver_state == NET_RESOLVER_ACTIVE) net_apctl_resolver_overlap_note();
+                                            "0xe2f91f9b) returns 0 for other stack and priority pairs");
     s_netapctl_state = NET_APCTL_ACTIVE;
     return 0u;
 }
@@ -335,7 +340,8 @@ static uint32_t h_NetApctlTerm(CpuState *s) {
     if (!net_offline_inet_stack_ready(s))
         return hle_unmodelled_stop("sceNetApctlTerm",
                                    "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
-    if (s_netapctl_state == NET_APCTL_UNSTARTED || s_netapctl_state == NET_APCTL_INET_ENDED)
+    if (s_netapctl_state == NET_APCTL_UNSTARTED) return 0u;
+    if (s_netapctl_state == NET_APCTL_INET_ENDED)
         return hle_unmodelled_stop("sceNetApctlTerm", "before a successful Init in this Inet lifetime "
                                    "(UNMEASURED)");
     for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++)
@@ -346,10 +352,26 @@ static uint32_t h_NetApctlTerm(CpuState *s) {
     return 0u;
 }
 
-/* sceNetApctlAddHandler(handler, arg): the handler is kept only to give its id back to
- * DelHandler; with no access point it is never called, so its argument is not kept. The full
- * table is checked first: the recording's 0x80410a0f answers both a function already added and
- * NULL once two handlers are in, so neither can be told apart from the limit there. */
+/* The full arena also backs gaps between guest windows. Check the entire span
+ * in one window, including for uncached aliases. Width is 1 or 4. */
+static int net_apctl_mapped(uint32_t addr, uint32_t width) {
+    const uint32_t phys = SR_PHYS(addr);
+    return phys - SR_RAM_BASE <= SR_GUEST_RAM_SIZE - width ||
+           phys - SR_VRAM_CPU_BASE <= SR_VRAM_CPU_END - SR_VRAM_CPU_BASE - width ||
+           phys - 0x00010000u <= 0x4000u - width;
+}
+
+static uint32_t h_NetApctlGetState(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlGetState", "outside an initialized sceNetApctl (UNMEASURED)");
+    if (!net_apctl_mapped(A0, 4u) || !sr_guest_span_writable(A0, 4u))
+        return hle_unmodelled_stop("sceNetApctlGetState", "with output 0x%08x (UNMEASURED)", A0);
+    MEM_W32(A0, 0u); /* disconnected */
+    return 0u;
+}
+
+/* Each registration owns an id even for the same callback. No callback runs
+ * while disconnected. A full table takes precedence over handler validation. */
 static uint32_t h_NetApctlAddHandler(CpuState *s) {
     const uint32_t handler = A0;
     if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
@@ -359,24 +381,19 @@ static uint32_t h_NetApctlAddHandler(CpuState *s) {
     for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX && free_id == NET_APCTL_HANDLER_MAX; id++)
         if (!s_netapctl_handler[id]) free_id = id;
     if (free_id == NET_APCTL_HANDLER_MAX) {
-        net_apctl_note(NET_APCTL_NOTE_FULL, "sceNetApctlAddHandler (NID 0x8abadd51): with two handlers "
-                                            "added, another returns 0x80410a0f (too many handlers; "
-                                            "measured for a function already added and for NULL, for "
-                                            "any other function PPSSPP-derived, not PSP-measured)");
+        if (handler && !net_apctl_mapped(handler, 1u))
+            net_apctl_note(NET_APCTL_NOTE_FULL_UNMAPPED, "PPSSPP-derived, not PSP-measured: "
+                           "sceNetApctlAddHandler with an unmapped handler when full returns 0x80410a0f");
+        else
+            net_apctl_note(NET_APCTL_NOTE_FULL, "sceNetApctlAddHandler: full table returns 0x80410a0f");
         return 0x80410a0fu;
     }
-    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++)
-        if (handler != 0u && s_netapctl_handler[id] == handler)
-            return hle_unmodelled_stop("sceNetApctlAddHandler", "with handler 0x%08x already added "
-                                       "and a free id (UNMEASURED)", handler);
     if (handler == 0u)
         return hle_unmodelled_stop("sceNetApctlAddHandler", "with a NULL handler and a free id "
                                    "(UNMEASURED)");
-    if (!sr_inrange(handler))
+    if (!net_apctl_mapped(handler, 1u))
         return hle_unmodelled_stop("sceNetApctlAddHandler", "with unmapped handler 0x%08x and a free id "
                                    "(UNMEASURED)", handler);
-    net_apctl_note(NET_APCTL_NOTE_IDS, "PPSSPP-derived, not PSP-measured: sceNetApctlAddHandler (NID "
-                                       "0x8abadd51) gives the lowest free handler id, from 0");
     s_netapctl_handler[free_id] = handler;
     return free_id;
 }
@@ -388,8 +405,8 @@ static uint32_t h_NetApctlDelHandler(CpuState *s) {
                                    "(UNMEASURED)");
     if (id >= NET_APCTL_HANDLER_MAX) {
         net_apctl_note(NET_APCTL_NOTE_BAD_ID, "sceNetApctlDelHandler (NID 0x5963991b): an id that no "
-                                              "handler can have returns 0x80410a82 (measured for 100 "
-                                              "and -1; the range from 2 up is PPSSPP-derived, not "
+                                              "handler can have returns 0x80410a82 (measured for 2, 99, 100 "
+                                              "and -1; the remaining range is PPSSPP-derived, not "
                                               "PSP-measured)");
         return 0x80410a82u;
     }
@@ -4247,6 +4264,7 @@ void hle_register_unregistered_import_network_1(void) {
     sr_hle_register(0xa9ed66b9u, "sceNetInetTerm", h_NetInetTerm);
     sr_hle_register(0xf3370e61u, "sceNetResolverInit", h_NetResolverInit);
     sr_hle_register(0x6138194au, "sceNetResolverTerm", h_NetResolverTerm);
+    sr_hle_register(0x5deac81bu, "sceNetApctlGetState", h_NetApctlGetState);
     sr_hle_register(0xe2f91f9bu, "sceNetApctlInit", h_NetApctlInit);
     sr_hle_register(0xb3edd0ecu, "sceNetApctlTerm", h_NetApctlTerm);
     sr_hle_register(0x8abadd51u, "sceNetApctlAddHandler", h_NetApctlAddHandler);
