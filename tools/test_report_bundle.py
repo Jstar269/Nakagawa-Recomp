@@ -744,6 +744,29 @@ class BundleTests(unittest.TestCase):
         self.assertIn('"share": "<path>"', doctor_out)
         self.assertIn('"name": "toolchain"', doctor_out)
 
+    def test_doctor_zip_redacts_a_path_after_public_documents(self) -> None:
+        public = f"C:\\{USERS}\\Public\\Documents"
+        for private in (r"D:\SyntheticDrive\game.iso", "\\\\SYNTHETIC-NAS\\media\\game.iso"):
+            with self.subTest(private=private):
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, private=private: f"Checked {public} then {private}",
+                    gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(doctor_out, f"Checked {public} then <path>\n")
+
+    def test_doctor_zip_redacts_the_last_wsl_drive_letter(self) -> None:
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: "Checked /mnt/z/SyntheticMount/game.iso",
+            gpu=lambda: [], memory=lambda: None,
+        )
+        with self.written(plan) as archive:
+            doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertEqual(doctor_out, "Checked <path>\n")
+
     def test_write_bundle_clamps_pre_1980_timestamp_and_compresses_entries(self) -> None:
         """write_bundle must clamp pre-1980 clocks to 1980 and store entries with ZIP_DEFLATED."""
         plan = build(self.fx.inputs())

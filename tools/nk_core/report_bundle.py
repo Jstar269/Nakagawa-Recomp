@@ -98,12 +98,12 @@ _POSIX_HOME = re.compile(
 # prefix, or a WSL ``/mnt/x`` mount) or a UNC share, in either slash, JSON-escaped or not. It runs
 # to the end of its line or to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;``, ``,`` or ``:``, so a
 # folder name with spaces or brackets is replaced whole and a comma or colon ends the path.
-_OUTSIDE_PATH = re.compile(
+_OUTSIDE_PATH_START = re.compile(
     r"(?<![A-Za-z0-9_.\\\-])"
     r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
     r"[\\/]+"
-    r"[^\r\n\t\"'<>|:*?,;]*"
 )
+_OUTSIDE_PATH_END = re.compile(r"[\r\n\t\"'<>|:*?,;]")
 
 
 @dataclass(frozen=True)
@@ -175,13 +175,22 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
-def _outside_profile(match: re.Match[str]) -> str:
-    """``<path>``, except a generic public profile folder (``Public`` under the Users folder), which
-    keeps its shape as the profile rule keeps it."""
-    shape = _USERS_DIR.match(match.group(0))
-    if shape is not None and shape.group("name").lower() in GENERIC_PROFILE_NAMES:
-        return match.group(0)
-    return "<path>"
+def _redact_outside_paths(text: str) -> str:
+    """Replace outside paths with ``<path>`` and keep generic profile folders readable."""
+    parts: list[str] = []
+    copied = 0
+    search_from = 0
+    while (start := _OUTSIDE_PATH_START.search(text, search_from)) is not None:
+        shape = _USERS_DIR.match(text, start.start())
+        if shape is not None and shape.group("name").lower() in GENERIC_PROFILE_NAMES:
+            # Resume inside the diagnostic so another path on this line can still be redacted.
+            search_from = shape.end()
+            continue
+        end = _OUTSIDE_PATH_END.search(text, start.end())
+        parts.extend((text[copied:start.start()], "<path>"))
+        copied = search_from = end.start() if end is not None else len(text)
+    parts.append(text[copied:])
+    return "".join(parts)
 
 
 def redact_text(text: str, identity: Identity) -> str:
@@ -200,7 +209,7 @@ def redact_text(text: str, identity: Identity) -> str:
 
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
-    text = _OUTSIDE_PATH.sub(_outside_profile, text)
+    text = _redact_outside_paths(text)
     for name in sorted(identity.user_names, key=len, reverse=True):
         pattern = _name_regex(name)
         if pattern is not None:
