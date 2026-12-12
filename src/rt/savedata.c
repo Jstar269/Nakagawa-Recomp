@@ -2546,9 +2546,20 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
         return ERR_LOAD_NO_DATA;
     }
 
-    if (!save_dir(dir, sizeof(dir), game, save) || !dir_exists(dir)) {
+    if (!save_dir(dir, sizeof(dir), game, save)) return ERR_LOAD_NO_DATA;
+    const int state = save_dir_state(dir);
+    if (state == 0) {
         if (sdlog()) fprintf(stderr, "savedata: LOAD %s%s -> no data\n", game, save);
         return ERR_LOAD_NO_DATA;
+    }
+    if (state < 0) {
+        const uint32_t mode = MEM_R32(param + SDP_mode);
+        const char *name = mode == SD_AUTOLOAD ? "AUTOLOAD" : mode == SD_LISTLOAD ? "LISTLOAD"
+                         : mode == SD_READDATA ? "READDATA" : mode == SD_READDATASECURE
+                           ? "READDATASECURE" : "LOAD";
+        fprintf(stderr, "savedata: LOAD %s PSP/SAVEDATA/%s%s lookup failed; "
+                "the save is left exactly as it is\n", name, game, save);
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     }
     /* An unfinished SAVE is settled before anything is read: no read ever sees half of one. */
     if (!savedata_recover(dir)) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;

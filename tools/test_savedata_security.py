@@ -344,6 +344,26 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
  * PARAM.SFO allocation cases drive its allocation ceiling (sr_savedata_test_alloc_limit). */
 #define SR_HLE_THREAD_SELFTEST 1
 #endif
+#if defined(LOAD_LOOKUP_FAULT) && !defined(_WIN32)
+/* One failed descriptor lookup of an existing save, independent of the runner's uid. */
+static int g_load_lookup_fault;
+int __real_openat(int dirfd, const char *path, int flags, ...);
+int __wrap_openat(int dirfd, const char *path, int flags, ...) {
+    if (g_load_lookup_fault && (flags & O_DIRECTORY) &&
+        !strcmp(path, "ULUS99999SLOT00")) {
+        errno = EACCES;
+        return -1;
+    }
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode_t mode = va_arg(ap, mode_t);
+        va_end(ap);
+        return __real_openat(dirfd, path, flags, mode);
+    }
+    return __real_openat(dirfd, path, flags);
+}
+#endif
 #include "savedata.c"
 
 /* No GE in this harness: the VRAM coherence hooks the guest accessors call are inert. */
@@ -1329,6 +1349,65 @@ static void check_edge_cases(const char *base) {
 #endif
 }
 
+static void check_load_lookup_cases(const char *base) {
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+    static const uint32_t modes[] = { SD_LOAD, SD_AUTOLOAD, SD_LISTLOAD, SD_READDATA };
+    static const char *const names[] = { "LOAD", "AUTOLOAD", "LISTLOAD", "READDATA" };
+    char root[512], slot[600], held[620], data[700], content[64];
+    snprintf(root, sizeof(root), "%s/load-lookup", base);
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
+    snprintf(held, sizeof(held), "%s.held", slot);
+    snprintf(data, sizeof(data), "%s/DATA.BIN", slot);
+    CHECK(run_save(root, "DATA.BIN", "ORIGINAL") == 0, "LOAD lookup fixture saves bytes");
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        uint32_t result;
+        set_save_request(root, modes[i], "DATA.BIN");
+        sr_w32(PARAM + SDP_dataBufSize, 64u);
+        sr_w32(PARAM + SDP_dataSize, 0x12345678u);
+        for (int j = 0; j < 16; j++) sr_w8(DATA + (uint32_t)j, 0xa5u);
+        g_load_lookup_fault = 1;
+        result = sr_savedata_execute(PARAM);
+        g_load_lookup_fault = 0;
+        /* A game's "no save" branch would offer to create a replacement. */
+        const int would_offer_save = result == (modes[i] == SD_READDATA ? 0x80110327u
+                                                                  : 0x80110307u);
+        CHECK(result == (modes[i] == SD_READDATA ? 0x80110321u : 0x80110305u),
+              "%s inaccessible lookup must return access error (0x%08x)", names[i], result);
+        CHECK(!would_offer_save, "%s inaccessible lookup must not offer a replacement SAVE", names[i]);
+        int guest_unchanged = MEM_R32(PARAM + SDP_dataSize) == 0x12345678u;
+        for (int j = 0; j < 16; j++) guest_unchanged &= MEM_R8(DATA + (uint32_t)j) == 0xa5u;
+        CHECK(guest_unchanged,
+              "%s inaccessible lookup leaves guest bytes unchanged", names[i]);
+        CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+              "%s inaccessible lookup keeps save bytes", names[i]);
+
+        CHECK(rename(slot, held) == 0, "%s absent fixture moves save aside", names[i]);
+        set_save_request(root, modes[i], "DATA.BIN");
+        sr_w32(PARAM + SDP_dataBufSize, 64u);
+        sr_w32(PARAM + SDP_dataSize, 0x12345678u);
+        sr_w8(DATA, 0xa5u);
+        result = sr_savedata_execute(PARAM);
+        CHECK(result == (modes[i] == SD_READDATA ? 0x80110327u : 0x80110307u),
+              "%s absent save must return no data (0x%08x)", names[i], result);
+        CHECK(MEM_R32(PARAM + SDP_dataSize) == 0x12345678u && MEM_R8(DATA) == 0xa5u,
+              "%s absent save leaves guest bytes unchanged", names[i]);
+        CHECK(rename(held, slot) == 0, "%s recovery fixture restores save", names[i]);
+
+        set_save_request(root, modes[i], "DATA.BIN");
+        sr_w32(PARAM + SDP_dataBufSize, 64u);
+        result = sr_savedata_execute(PARAM);
+        CHECK(result == 0 && MEM_R32(PARAM + SDP_dataSize) == 8u &&
+                  MEM_R8(DATA) == 'O' && MEM_R8(DATA + 7u) == 'L',
+              "%s recovered lookup loads original bytes (0x%08x)", names[i], result);
+        CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+              "%s recovered lookup keeps save bytes", names[i]);
+    }
+#else
+    (void)base;
+    printf("SKIP: LOAD lookup fault requires the POSIX descriptor backend\n");
+#endif
+}
+
 /* Guest-controlled bounds (audit 2026-11-17): a fileName that fills its 13-byte field, SIZES
  * sizes near 4 GiB, a LIST entry that is a link out of the Memory Stick, and a PARAM.SFO larger
  * than 4 GiB. */
@@ -1605,6 +1684,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "preempt") && argc == 3) check_preempt_cases(argv[2]);
     else if (!strcmp(argv[1], "inject") && argc == 3) check_inject_cases(argv[2]);
     else if (!strcmp(argv[1], "edges") && argc == 3) check_edge_cases(argv[2]);
+    else if (!strcmp(argv[1], "load-lookup") && argc == 3) check_load_lookup_cases(argv[2]);
     else if (!strcmp(argv[1], "bounds") && argc == 3) check_bounds_cases(argv[2]);
     else if (!strcmp(argv[1], "sfoalloc") && argc == 3) check_sfo_alloc_cases(argv[2]);
     else if (!strcmp(argv[1], "getsize")) check_getsize_cases();
@@ -1753,6 +1833,57 @@ static void check_trailing_separator_root(void) {
           "a LOAD under a root that ends in a separator must read the save back");
 }
 
+static void check_load_lookup_windows(void) {
+    static const uint32_t modes[] = { SD_LOAD, SD_AUTOLOAD, SD_LISTLOAD, SD_READDATA };
+    static const char *const names[] = { "LOAD", "AUTOLOAD", "LISTLOAD", "READDATA" };
+    wchar_t root[MAX_PATH], slot[MAX_PATH], held[MAX_PATH], data[MAX_PATH];
+    char content[64];
+    set_root(L"ms-load-lookup", root, MAX_PATH);
+    CHECK(run_mode(SD_SAVE, "DATA.BIN", "ORIGINAL") == 0, "Windows LOAD lookup fixture");
+    _snwprintf(slot, MAX_PATH, L"%ls\\PSP\\SAVEDATA\\ULUS99999SLOT00", root);
+    _snwprintf(held, MAX_PATH, L"%ls.held", slot);
+    _snwprintf(data, MAX_PATH, L"%ls\\DATA.BIN", held);
+    slot[MAX_PATH - 1] = held[MAX_PATH - 1] = data[MAX_PATH - 1] = 0;
+    CHECK(MoveFileW(slot, held), "Windows LOAD lookup fixture moves the save aside");
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        /* A file at the save-directory name makes its state unknown. The original save stays
+         * in held until the obstruction is removed. */
+        FILE *blocker = _wfopen(slot, L"wb");
+        CHECK(blocker != NULL, "%s Windows obstruction exists", names[i]);
+        if (blocker) fclose(blocker);
+        uint32_t result = run_mode(modes[i], "DATA.BIN", "SENTINEL");
+        CHECK(result == (modes[i] == SD_READDATA ? 0x80110321u : 0x80110305u),
+              "%s Windows inaccessible lookup returns access error (0x%08x)", names[i], result);
+        CHECK(result != (modes[i] == SD_READDATA ? 0x80110327u : 0x80110307u),
+              "%s Windows inaccessible lookup must not offer a replacement SAVE", names[i]);
+        int guest_unchanged = MEM_R32(PARAM + SDP_dataSize) == 8u;
+        for (int j = 0; j < 8; j++) guest_unchanged &= MEM_R8(DATA + (uint32_t)j) == "SENTINEL"[j];
+        CHECK(guest_unchanged, "%s Windows inaccessible lookup leaves guest bytes unchanged", names[i]);
+        CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+              "%s Windows inaccessible lookup keeps save bytes", names[i]);
+        CHECK(DeleteFileW(slot), "%s Windows obstruction is removed", names[i]);
+
+        result = run_mode(modes[i], "DATA.BIN", "SENTINEL");
+        CHECK(result == (modes[i] == SD_READDATA ? 0x80110327u : 0x80110307u),
+              "%s Windows absent save returns no data (0x%08x)", names[i], result);
+        CHECK(MEM_R32(PARAM + SDP_dataSize) == 8u && MEM_R8(DATA) == 'S',
+              "%s Windows absent save leaves guest bytes unchanged", names[i]);
+        CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+              "%s Windows absent save keeps save bytes", names[i]);
+    }
+    CHECK(MoveFileW(held, slot), "Windows LOAD lookup fixture restores the save");
+    _snwprintf(data, MAX_PATH, L"%ls\\DATA.BIN", slot);
+    data[MAX_PATH - 1] = 0;
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        uint32_t result = run_mode(modes[i], "DATA.BIN", NULL);
+        CHECK(result == 0 && MEM_R32(PARAM + SDP_dataSize) == 8u &&
+                  MEM_R8(DATA) == 'O' && MEM_R8(DATA + 7u) == 'L',
+              "%s Windows recovered lookup loads original bytes (0x%08x)", names[i], result);
+        CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+              "%s Windows recovered lookup keeps save bytes", names[i]);
+    }
+}
+
 static void check_refused_deletions(void) {
     wchar_t root[MAX_PATH], path[MAX_PATH];
     char content[64];
@@ -1812,6 +1943,7 @@ int main(int argc, char **argv) {
     if (!GetCurrentDirectoryW(MAX_PATH, g_base)) return 2;
     if (!strcmp(argv[1], "unicode")) check_unicode_root();
     else if (!strcmp(argv[1], "trailing")) check_trailing_separator_root();
+    else if (!strcmp(argv[1], "load-lookup")) check_load_lookup_windows();
     else if (!strcmp(argv[1], "deletions")) check_refused_deletions();
     else if (!strcmp(argv[1], "mkdirs")) check_mkdirs_short_path();
     else { free(arena); return 2; }
@@ -1840,7 +1972,8 @@ def _build_windows(tmp, savedata_override=None):
 
 
 def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
-           unsupported=False, order=False, inject=False, fat=False, sfo_alloc=False):
+           unsupported=False, order=False, inject=False, fat=False, sfo_alloc=False,
+           load_lookup=False):
     harness = Path(tmp) / "savedata_security_selftest.c"
     harness.write_text(SECURITY_HARNESS, encoding="utf-8", newline="\n")
     if savedata_override is not None:
@@ -1870,6 +2003,8 @@ def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
             "-Wl,--wrap=" + name
             for name in ("openat", "fwrite", "fflush", "fsync", "fclose", "renameat",
                          "unlinkat", "futimens")]
+    if load_lookup:
+        flags += ["-DLOAD_LOOKUP_FAULT", "-Wl,--wrap=openat"]
     if unsupported:
         flags += ["-DSR_CD_FORCE_UNSUPPORTED_BACKEND", "-DSR_CD_ALLOW_UNSUPPORTED_HOST"]
     flags += ["-I", str(tmp), "-I", str(rt), "-I", str(ROOT / "src" / "core"),
@@ -2085,6 +2220,18 @@ class TestSavedataSecurityProduction(unittest.TestCase):
                 self.assertIn("savedata: ERASE PSP/SAVEDATA/ULUS99999SLOT00/DATA.BIN " + backend,
                               run.stderr)
 
+    @unittest.skipIf(os.name == "nt", "the descriptor lookup fault runs in the WSL POSIX lane")
+    def test_load_family_distinguishes_absent_from_inaccessible_and_recovers(self):
+        with scratch_dir.TemporaryDirectory(prefix="savedata_load_lookup_") as tmp:
+            exe = _build(tmp, load_lookup=True)
+            run = _run(exe, "load-lookup", tmp)
+            self.assertIsNotNone(run, "LOAD lookup selftest timed out")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("security_selftest: OK", run.stdout)
+            for mode in ("LOAD", "AUTOLOAD", "LISTLOAD", "READDATA"):
+                self.assertIn("savedata: LOAD " + mode + " PSP/SAVEDATA/ULUS99999SLOT00 "
+                              "lookup failed", run.stderr)
+
     @unittest.skipIf(os.name == "nt", "the POSIX savedata bounds cases run in the WSL POSIX lane")
     def test_guest_bounds_name_sizes_list_links_and_large_sfo(self):
         """fileName stops at its 13-byte field, SIZES does not wrap near 4 GiB, LIST leaves out a
@@ -2148,6 +2295,13 @@ class TestSavedataSecurityProduction(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_root_with_trailing_separator(self):
         self._run_windows_case("trailing")
+
+    @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
+    def test_windows_load_family_distinguishes_absent_from_obstructed_and_recovers(self):
+        run = self._run_windows_case("load-lookup")
+        for mode in ("LOAD", "AUTOLOAD", "LISTLOAD", "READDATA"):
+            self.assertIn("savedata: LOAD " + mode + " PSP/SAVEDATA/ULUS99999SLOT00 "
+                          "lookup failed", run.stderr)
 
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_refused_deletions_are_access_errors(self):
