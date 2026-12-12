@@ -405,9 +405,12 @@ class BuildSystemParityTests(unittest.TestCase):
                 with self.subTest(make_object=obj):
                     self.assertEqual(effective_ui_flags(command), wanted, command)
             cmake_dir = Path(tmp) / "cmake"
+            # This test only generates compile commands. Give CMake its fallback link name
+            # so it can still generate the player target on hosts without the SDL3 package.
             configured = subprocess.run(
                 [cmake, "-S", str(ROOT), "-B", str(cmake_dir), "-G", generator,
-                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DNK_BOOTSTRAP_SDL3=OFF",
+                 "-DSDL3_LIBRARIES=SDL3"],
                 capture_output=True, text=True, timeout=600)
             self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
             database = json.loads((cmake_dir / "compile_commands.json").read_text(encoding="utf-8"))
