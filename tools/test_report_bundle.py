@@ -153,8 +153,9 @@ class RedactionTests(unittest.TestCase):
                 self.assertEqual(rb._newest([vanished, present]), [present])
 
     def test_unrelated_text_is_unchanged(self) -> None:
+        # A drive path is a local path, so it is replaced (#4327); the other lines stay.
         text = "[PLAYER] boot ok\nD:/Games/psp/game.iso\n/opt/nakagawa/bin\n"
-        self.assertEqual(rb.redact_text(text, IDENTITY), text)
+        self.assertEqual(rb.redact_text(text, IDENTITY), "[PLAYER] boot ok\n<path>\n/opt/nakagawa/bin\n")
 
     def test_environment_identity_reads_the_account(self) -> None:
         env = {"USERPROFILE": f"C:\\{USERS}\\Zed", "HOME": f"/{HOMEDIR}/zed", "USERNAME": "Zed", "USER": "zed",
@@ -193,6 +194,48 @@ class RedactionTests(unittest.TestCase):
         scrubbed = rb._scrub_json({"accounts": [{"name": "ok", "password": marker}]})
         self.assertEqual(scrubbed, {"accounts": [{"name": "ok", "password": "<removed>"}]})
         self.assertNotIn(marker, json.dumps(scrubbed))
+
+
+class OutsideProfilePathTests(unittest.TestCase):
+    """A path outside the profile folder (a drive, a UNC share, a WSL drive mount) is replaced by
+    ``<path>`` to the end of its line, as a profile folder is; other text stays (#4327)."""
+
+    def test_drive_unc_and_mount_paths_are_replaced(self) -> None:
+        cases = {
+            "D:\\Games\\SyntheticTitle\\EBOOT.PBP": "<path>",
+            "D:/Games/SyntheticTitle/EBOOT.PBP": "<path>",
+            "d:\\\\Games\\\\SyntheticTitle\\\\x": "<path>",                 # JSON-escaped
+            "\\\\\\\\NASBOX\\\\media\\\\games": "<path>",                  # JSON-escaped UNC share
+            "\\\\NASBOX\\media\\games\\x.iso": "<path>",
+            "\\\\?\\D:\\Games\\x": "<path>",
+            "file:///D:/Games/x": "<path>",
+            "/mnt/d/Games/SyntheticTitle/x": "<path>",
+            "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>, then done",
+            "[Errno 2] No such file or directory: 'D:\\Games\\x.py'":
+                "[Errno 2] No such file or directory: '<path>'",
+            "D:\\Program Files (x86)\\Games\\x": "<path>",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, rb.Identity()), expected)
+
+    def test_a_posix_home_of_another_account_is_a_home_folder(self) -> None:
+        out = rb.redact_text(f"/{HOMEDIR}/otheruser/games/x and /{USERS}/otheruser/y", IDENTITY)
+        self.assertEqual(out, "~/games/x and ~/y")
+        self.assertNotIn("otheruser", out)
+
+    def test_other_text_and_the_disc_id_stay_readable(self) -> None:
+        keep = [
+            "nk_doctor printed nothing (exit 1): ModuleNotFoundError: No module named 'nk_core'",
+            "disc ULUS10591 region NA, 2.5/3 frames at 60 fps",
+            "src/player/main.c:2389 and tools/nk_cli.py:4991",
+            "time 12:30:44, a note: ok, a/b and /usr/lib/x",
+            "https://example.invalid/page and file:/x",
+            f"C:\\{USERS}\\Public\\Documents",          # a generic profile folder keeps its shape
+        ]
+        for text in keep:
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), text)
 
 
 class ExclusionTests(unittest.TestCase):
@@ -685,6 +728,60 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Title name: Title for <user>", about_out)
         self.assertIn("GPU on <host>", about_out)
         self.assertNotIn(HOST.lower(), about_out.lower())
+
+    def test_doctor_output_drive_and_unc_paths_never_reach_nk_doctor_txt(self) -> None:
+        """A drive or UNC path in what nk_doctor prints (#4327) is replaced in nk_doctor.txt."""
+        doctor_text = ('{"checks": [{"name": "toolchain", "detail": "D:\\\\Games\\\\SyntheticTitle\\\\x.iso"}],'
+                       ' "share": "\\\\\\\\NASBOX\\\\media"}')
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: doctor_text, gpu=lambda: ["GPU"], memory=lambda: None,
+        )
+        doctor_out = next(e for e in plan.entries if e.arcname == "nk_doctor.txt").data.decode("utf-8")
+        for needle in ("syntheticTitle", "nasbox", "games"):
+            self.assertNotIn(needle.lower(), doctor_out.lower())
+        self.assertIn('"detail": "<path>"', doctor_out)
+        self.assertIn('"share": "<path>"', doctor_out)
+        self.assertIn('"name": "toolchain"', doctor_out)
+
+    def test_doctor_zip_redacts_a_path_after_public_documents(self) -> None:
+        public = f"C:\\{USERS}\\Public\\Documents"
+        for private in (r"D:\SyntheticDrive\game.iso", "\\\\SYNTHETIC-NAS\\media\\game.iso"):
+            with self.subTest(private=private):
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, private=private: f"Checked {public} then {private}",
+                    gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(doctor_out, f"Checked {public} then <path>\n")
+
+    def test_doctor_zip_redacts_share_after_json_escaped_newline(self) -> None:
+        for separator in ("\n", "\r", "\t"):
+            with self.subTest(separator=repr(separator)):
+                detail = "Toolchain found" + separator + BS * 2 + "SYNTHETIC-NAS" + BS + "media" + BS + "game.iso"
+                doctor_text = json.dumps({"checks": [{"name": "toolchain", "detail": detail}]})
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, text=doctor_text: text, gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(json.loads(doctor_out)["checks"][0],
+                                 {"name": "toolchain", "detail": "Toolchain found" + separator + "<path>"})
+                for marker in ("SYNTHETIC-NAS", "media", "game.iso"):
+                    self.assertNotIn(marker, doctor_out)
+
+    def test_doctor_zip_redacts_the_last_wsl_drive_letter(self) -> None:
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: "Checked /mnt/z/SyntheticMount/game.iso",
+            gpu=lambda: [], memory=lambda: None,
+        )
+        with self.written(plan) as archive:
+            doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertEqual(doctor_out, "Checked <path>\n")
 
     def test_write_bundle_clamps_pre_1980_timestamp_and_compresses_entries(self) -> None:
         """write_bundle must clamp pre-1980 clocks to 1980 and store entries with ZIP_DEFLATED."""
