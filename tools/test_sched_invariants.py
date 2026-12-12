@@ -37,6 +37,8 @@ early warning, never as the safety argument.
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -47,7 +49,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
+from scratch_dir import TemporaryDirectory  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHED = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
@@ -332,9 +335,26 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
         # Recipe lines only: a comment mentioning the macro compiles nothing.
         defines = [line for line in makefile.splitlines()
                    if line.startswith("\t") and "-DSR_CORO_LIFECYCLE_TEST" in line]
+        # A per-object selftest (#4169) compiles each source and links with the flags variable its
+        # rule set names, so a macro in that variable's value is that one build recipe's. Any other
+        # recipe line that uses the variable compiles the instrumentation as well.
+        joined = makefile.replace("\\\n", " ")
+        for rules in selftest_object_rules(makefile):
+            value = re.search(rf"(?m)^{re.escape(rules.flags)}\s*[:?]?=(.*)$", joined)
+            if value is None or "-DSR_CORO_LIFECYCLE_TEST" not in value.group(1):
+                continue
+            defines.append(f"{rules.flags} (the selftest objects in {rules.folder})")
+            defines += [line for line in joined.splitlines()
+                        if line.startswith("\t") and f"$({rules.flags})" in line
+                        and rules.response_file not in line]
         self.assertEqual(len(defines), 1,
                          "exactly one build recipe may compile the instrumentation, got "
                          + repr(defines))
+        # "That target only": the one build that compiles it is the thread selftest's, the one
+        # whose source refuses to build without it, not another recipe that took the macro over.
+        self.assertIn("HLE_THREAD_SELFTEST", defines[0],
+                      "the instrumentation moved to a build that is not the thread selftest's: "
+                      + repr(defines))
 
     def test_instrumentation_is_macro_guarded_in_production_source(self):
         self.assertIn("#ifdef SR_CORO_LIFECYCLE_TEST", CORO)
@@ -348,6 +368,74 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
                                                      if symbol != "lc_note_destroy"
                                                      else "static int " + symbol) < guard_end,
                             symbol + " is defined outside the SR_CORO_LIFECYCLE_TEST guard")
+
+    def test_effective_compile_flags_for_hle_and_ordinary_coroutines(self):
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("no make on this host")
+        cc = shutil.which("gcc") or shutil.which("clang")
+        if cc is None:
+            self.skipTest("TOOLCHAIN_MISSING: no native GCC or Clang on PATH")
+        macro = "SR_CORO_LIFECYCLE_TEST"
+        for target, instrumented in (
+            ("hle-thread-selftest-build", True),
+            ("hle-title-selftest-one", True),
+            ("coro-selftest", False),
+        ):
+            with self.subTest(target=target), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
+                # Ask Make to resolve inherited flags in the real recipes. The marker
+                # identifies compiler invocations in the dry-run output.
+                result = subprocess.run(
+                    [make, "--no-print-directory", "-n", "CC=nk-probe-cc", "GAME_NAME=ci",
+                     f"BUILD_ROOT={Path(scratch).as_posix()}", target],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-4000:])
+                commands = [
+                    shlex.split(line) for line in result.stdout.replace("\\\n", " ").splitlines()
+                    if line.startswith("nk-probe-cc ")
+                ]
+                harness = ("tests/native/hle_thread_selftest.c" if instrumented
+                           else "tests/native/sr_coro_selftest.c")
+                sources = (harness, "src/rt/sr_coro.c")
+                probe = Path(scratch) / "lifecycle_macro.c"
+                probe.write_text(
+                    '#include <stdio.h>\n'
+                    'int main(void) {\n'
+                    f'#ifdef {macro}\n'
+                    '    puts("defined");\n'
+                    '#else\n'
+                    '    puts("undefined");\n'
+                    '#endif\n'
+                    '    return 0;\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                for source in sources:
+                    with self.subTest(source=source):
+                        compiles = [words for words in commands if source in words]
+                        self.assertEqual(len(compiles), 1, f"{target}: expected one compile of {source}")
+                        # Substitute a probe for the inputs and discard the original
+                        # output/dependency options. Preserve the order of the flags
+                        # so the compiler applies every definition and undefinition.
+                        flags = []
+                        args = iter(compiles[0][1:])
+                        for arg in args:
+                            if arg in ("-o", "-MF", "-MT"):
+                                next(args)
+                            elif arg not in sources and arg not in ("-c", "-MMD", "-MP"):
+                                flags.append(arg)
+                        program = probe.with_name(f"{Path(source).stem}_macro.exe")
+                        compiled = subprocess.run(
+                            [cc, *flags, str(probe), "-o", str(program)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                        run = subprocess.run([str(program)], capture_output=True, text=True, timeout=30)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        expected = "defined" if instrumented else "undefined"
+                        self.assertEqual(run.stdout.strip(), expected,
+                                         f"{target}: expected {macro} to be {expected} compiling {source}")
 
 
 class StackAllocationTests(unittest.TestCase):
