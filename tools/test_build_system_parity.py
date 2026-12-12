@@ -503,6 +503,39 @@ class BuildSystemParityTests(unittest.TestCase):
                             or (file.name.startswith("player-") and file.suffix == ".rsp")]
             self.assertEqual(player_files, [])
 
+    def test_display_smoke_player_rebuilds_ui_when_profile_changes(self) -> None:
+        make = self._ui_make_tool()
+        for goals in (["display-smoke-player"], ["compile-inputs", "display-smoke-player"]):
+            with self.subTest(goals=goals), tempfile.TemporaryDirectory(prefix="nk-display-profile-") as tmp:
+                root = Path(tmp).resolve()
+                build_root = root.as_posix()
+                title_dir = root / "title"
+                waves = root / "player-objects/ui/src/ui/nk_ui_waves.o"
+                command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                           "-o", "display-smoke-run", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
+                           f"BUILD_DIR={title_dir.as_posix()}"]
+                built = subprocess.run([*command, "NK_UI_OPT=-O2", waves.as_posix()], cwd=ROOT,
+                                       capture_output=True, text=True, timeout=120)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+
+                plan = [*command, "-n", "NK_UI_OPT=-O1", *goals]
+                if sys.platform == "win32":
+                    earlier = waves.read_bytes()
+                    with waves.open("rb"):
+                        blocked = subprocess.run(plan, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                        self.assertNotEqual(blocked.returncode, 0, "planned a link with a stale UI object")
+                        self.assertIn("PermissionError", blocked.stderr)
+                        self.assertIn("Could not install player UI compile profile", blocked.stderr)
+                        self.assertNotIn("/player-link.rsp", blocked.stdout)
+                        self.assertEqual(waves.read_bytes(), earlier)
+
+                rebuilt = subprocess.run(plan, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+                self.assertEqual(self._ui_recompiled(rebuilt, build_root), {"ui"})
+                entries = (root / ".player-ui-flags-entries").read_text(encoding="utf-8").splitlines()
+                self.assertIn("-O1", entries[0].split())
+                self.assertFalse((title_dir / ".player-ui-flags-entries").exists())
+
     def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
                      force: bool = False) -> subprocess.CompletedProcess:
         goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"

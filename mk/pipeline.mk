@@ -518,9 +518,10 @@ PLAYER_UI_PSEUDO_DEFS = -DNK_PLAYER_UI_REGRESSION_TEST -I"$(PLAYER_UI_PSEUDO_DIR
 # the others: a new hash writes its stamp, deletes the old one and deletes the three sets of
 # objects (deletion, not a newer time, is what makes them out of date), and Make restarts before
 # it looks at them.
-# Only the player goals below use these objects. Keep their bookkeeping in the shared
-# player build root even when the same invocation also prepares a title in BUILD_DIR.
-PLAYER_UI_PROFILE_GOALS := player player-ui-regressions player-ui-pseudo-smoke \
+# Include the public player aliases that reach these objects through prerequisites.
+# Keep their bookkeeping in the shared player build root even when the same invocation
+# also prepares a title in BUILD_DIR.
+PLAYER_UI_PROFILE_GOALS := player display-smoke-player player-ui-regressions player-ui-pseudo-smoke \
 	$(PLAYER_EXE) $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE) \
 	$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS)
 ifdef NK_BUILD_DIR_READY
