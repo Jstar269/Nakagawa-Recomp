@@ -456,6 +456,7 @@ def synthetic_ready_package(
     disc_id: str = "TEST00006",
     title_id: str = "display-smoke-v1",
     built_by: str | None = None,
+    supports_output_relay: bool = False,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
 
@@ -468,6 +469,8 @@ def synthetic_ready_package(
     executable_name = f"{title_id}.exe"
     image_name = f"{title_id}_image.bin"
     executable_bytes = b"synthetic ready package executable\n"
+    if supports_output_relay:
+        executable_bytes += b"nakagawa-output-relay-1\n"
     input_executable_hash = hashlib.sha256(source_executable).hexdigest()
     executable_hash = hashlib.sha256(executable_bytes).hexdigest()
     zero_hash = "0" * 64
@@ -10687,7 +10690,7 @@ class FirstRunRouteTests(unittest.TestCase):
             (enhancements / "test00006-60hz.json").write_text(json.dumps({
                 "id": "fixture-60hz", "target_title_id": "display-smoke-v1",
             }), encoding="utf-8")
-            synthetic_ready_package(runtime_root, eboot)
+            synthetic_ready_package(runtime_root, eboot, supports_output_relay=True)
             args = ["--empty", f"--user-data-root={user_root}", "--headless-launch"]
             checkpoint = "--headless-accept-presented-frames=1"
 
