@@ -1116,7 +1116,7 @@ $(HLE_THREAD_SELFTEST_BIN): $(HLE_THREAD_SELFTEST_LINK_OBJS)
 # The record is written only after the prerequisite link succeeds.
 $(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
 	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).link-record,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_SIGNATURE))
-	$(call nk_record_command,$@,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_SIGNATURE))
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).recorded,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_SIGNATURE))
 
 hle-thread-selftest: hle-thread-selftest-build
 	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe)
@@ -1197,7 +1197,7 @@ $(HLE_TITLE_SELFTEST_EXE): $(HLE_TITLE_SELFTEST_OBJS)
 
 $(HLE_TITLE_SELFTEST_EXE).recorded: $(HLE_TITLE_SELFTEST_EXE)
 	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).link-record,HLE_TITLE_SELFTEST_RECORDED,$(HLE_TITLE_SELFTEST_SIGNATURE))
-	$(call nk_record_command,$@,HLE_TITLE_SELFTEST_LINKED,$(HLE_TITLE_SELFTEST_SIGNATURE))
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).recorded,HLE_TITLE_SELFTEST_LINKED,$(HLE_TITLE_SELFTEST_SIGNATURE))
 
 # Emit one scalar production-HLE comparison stream. Keep this target separate from the normal
 # selftest so a deliberate FAIL remains visible in the record without turning the build recipe

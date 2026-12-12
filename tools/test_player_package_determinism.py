@@ -40,6 +40,7 @@ and does not pretend to be that tool.
 from __future__ import annotations
 
 import ctypes
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -180,6 +181,13 @@ MAKE_WRITTEN_UNPACKAGED = (
     "link-objects.rsp", ".runtime-profile-entries", ".runtime-invalidate.lst",
     ".codegen-profile-entries", "psmf_media_selftest.rsp",
     "psmf_media_focused_selftest.rsp", "cosim_link_objs.rsp",
+)
+
+# These records control selftest linking. The configured title chooses its record
+# basename at build time. None belongs in the runtime package.
+SELFTEST_LINK_RECORDS = (
+    "hle_thread_selftest.exe.link-record", "hle_thread_selftest.exe.recorded",
+    "hle_title_production_selftest_*.exe.link-record", "hle_title_production_selftest_*.exe.recorded",
 )
 
 
@@ -904,9 +912,10 @@ class TestPlayerPackageDeterminism(unittest.TestCase):
             self.assertIn(name, pair.identical,
                           f"{name} is missing from a package or differs between the two "
                           "manifest routes")
-        for name in MAKE_WRITTEN_UNPACKAGED:
-            self.assertNotIn(name, pair.left_names | pair.right_names,
-                             f"{name} is in a package, so it needs a comparison rule")
+        for pattern in (*MAKE_WRITTEN_UNPACKAGED, *SELFTEST_LINK_RECORDS):
+            leaked = sorted(name for name in pair.left_names | pair.right_names
+                            if fnmatchcase(name, pattern))
+            self.assertEqual(leaked, [], f"{pattern} matches packaged files that need a comparison rule")
 
         # No compiler intermediates are promoted, so only a compiled executable
         # could contribute to this set. The two routes link the same guest.
@@ -1025,6 +1034,9 @@ def make_file_writes(makefile: str) -> dict[str, str]:
         if len(values) != 1:
             raise ValueError(f"$({name}) has {len(values)} definitions, so a write to it "
                              "cannot be placed")
+        if name == "HLE_TITLE_CONFIG":
+            # Make callers select this component. Preserve the whole family for comparison.
+            return "*"
         return next(iter(values))
 
     def resolve(target: str) -> str:
@@ -1148,16 +1160,28 @@ class TestMakeWrittenFilesAreClassified(unittest.TestCase):
             written = make_file_writes(makefile_sources(ROOT))
         except ValueError as error:
             self.fail(f"the Makefile's $(file >...) writes cannot be inventoried: {error}")
-        classified = {*PATH_ECHOES, *MAKE_WRITTEN_IDENTICAL, *MAKE_WRITTEN_UNPACKAGED}
+        unpackaged = {*MAKE_WRITTEN_UNPACKAGED, *SELFTEST_LINK_RECORDS}
+        classified = {*PATH_ECHOES, *MAKE_WRITTEN_IDENTICAL, *unpackaged}
         self.assertEqual(
             {name: line for name, line in written.items() if name not in classified}, {},
             "the Makefile writes these files into BUILD_DIR, and the package determinism "
             "contract does not classify them: add each to PATH_ECHOES, "
-            "MAKE_WRITTEN_IDENTICAL or MAKE_WRITTEN_UNPACKAGED with its reason")
+            "MAKE_WRITTEN_IDENTICAL, MAKE_WRITTEN_UNPACKAGED or SELFTEST_LINK_RECORDS with its reason")
         self.assertEqual(
-            sorted({*MAKE_WRITTEN_IDENTICAL, *MAKE_WRITTEN_UNPACKAGED} - set(written)), [],
+            sorted({*MAKE_WRITTEN_IDENTICAL, *unpackaged} - set(written)), [],
             "these are classified as $(file >...) writes, but the Makefile no longer "
             "writes them that way")
+
+    def test_named_command_record_write_covers_each_title_config(self):
+        synthetic = ("HLE_TITLE_CONFIG ?= generic\n"
+                     "EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe\n"
+                     "record = $(file >$(1),$(2))\n"
+                     "$(EXE).recorded: $(EXE)\n"
+                     "\t$(call record,$(EXE).recorded,command)\n")
+        self.assertEqual(set(make_file_writes(synthetic)),
+                         {"hle_title_production_selftest_*.exe.recorded"})
+        with self.assertRaisesRegex(ValueError, "not a file directly"):
+            make_file_writes(synthetic.replace("$(EXE).recorded,command", "$@,command"))
 
     def test_the_reader_resolves_writes_and_refuses_what_it_cannot_place(self):
         synthetic = ("LIST := $(BUILD_DIR)/objects.lst\n"
