@@ -2264,7 +2264,7 @@ up to the last 2 MiB of log text, starting at a line boundary when possible. It 
 leaves out earlier bytes.
 Every line is redacted: your home folder (backslash or slash, the doubled slashes of
 JSON, the `\\?\` and `file:///` prefixes, the `/mnt/c` mount, and the Windows, Linux and macOS profile
-folders, found both by the account this PC names and by their shape) becomes `~`, your account name becomes `<user>` and this PC's name `<host>`. Read the ZIP before you
+folders, found both by the account this PC names and by their shape) becomes `~`, your account name becomes `<user>` and this PC's name `<host>`. A path on another drive (a drive letter, a colon and either slash, or a `/mnt/<letter>` mount), or a UNC share (two backslashes, a server name, then a share name), becomes `<path>`, and the rest of its line goes with it, so a diagnostic line keeps its words but not its path. The path ends early at a quote, `<`, `>`, `|`, `*`, `?`, `;`, `,` or `:`, so a folder name with one of those can leave its last part visible. Not covered: other absolute paths such as `/opt/...` or `/Volumes/...`, and a name that appears with no path around it, other than the account and machine names this PC knows. Read the ZIP before you
 attach it.
 
 In the launcher, **Settings > Problem report** does the same: it lists every file with its size, **Create the
