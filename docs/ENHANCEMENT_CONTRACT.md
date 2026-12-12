@@ -698,8 +698,15 @@ declares.
   is an artifact of the private test route, not of the package: the route as it was reproduces it (52 vertical
   blanks in the authentic game, 288 to 292 at 60 Hz), and the same route with a 12-vertical-blank delay after its
   menu checkpoint takes 0.88 s in the authentic game and 0.82 s at 60 Hz.
-- **Not run.** A run on a fully idle host; a side-by-side check of 15.0.0-pre1 itself; and a measurement of
-  whether 15.0.0-pre1 costs more per update than 13.0.0-pre1.
+- **Side-by-side comparison, 15.0.0-pre1.** The [November 14 report in #1732][hst-pre1-comparison] records
+  three pairs of authentic and 60 Hz runs on the shipped package, on the side-serve route. The 60 Hz runs
+  measured 58.99 to 59.20 logic updates per second on a host with 14 to 20 % background load. None of the
+  compared events differed, but the tool returned exit code 1 because it could not resolve 74 to 76
+  random-number generator steps in each pair. The comparison ran; it did not pass.
+- **Not run.** A run on a fully idle host, and a measurement of whether 15.0.0-pre1 costs more per update
+  than 13.0.0-pre1.
+
+[hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
 #### 9.10.2. *LittleBigPlanet* (UCUS98744): `lbp.timing.native_60hz`
 
