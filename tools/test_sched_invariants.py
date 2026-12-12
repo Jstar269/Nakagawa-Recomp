@@ -37,6 +37,7 @@ early warning, never as the safety argument.
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -372,14 +373,18 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
         make = shutil.which("mingw32-make") or shutil.which("make")
         if make is None:
             self.skipTest("no make on this host")
+        cc = shutil.which("gcc") or shutil.which("clang")
+        if cc is None:
+            self.skipTest("TOOLCHAIN_MISSING: no native GCC or Clang on PATH")
+        macro = "SR_CORO_LIFECYCLE_TEST"
         for target, instrumented in (
             ("hle-thread-selftest-build", True),
             ("hle-title-selftest-one", True),
             ("coro-selftest", False),
         ):
             with self.subTest(target=target), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
-                # Ask Make to resolve inherited flags in the real recipes. The
-                # marker identifies compiler invocations without running a compiler.
+                # Ask Make to resolve inherited flags in the real recipes. The marker
+                # identifies compiler invocations in the dry-run output.
                 result = subprocess.run(
                     [make, "--no-print-directory", "-n", "CC=nk-probe-cc", "GAME_NAME=ci",
                      f"BUILD_ROOT={Path(scratch).as_posix()}", target],
@@ -387,18 +392,50 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-4000:])
                 commands = [
-                    line.split() for line in result.stdout.replace("\\\n", " ").splitlines()
+                    shlex.split(line) for line in result.stdout.replace("\\\n", " ").splitlines()
                     if line.startswith("nk-probe-cc ")
                 ]
                 harness = ("tests/native/hle_thread_selftest.c" if instrumented
                            else "tests/native/sr_coro_selftest.c")
-                for source in (harness, "src/rt/sr_coro.c"):
-                    compiles = [words for words in commands if source in words]
-                    self.assertEqual(len(compiles), 1, f"{target}: expected one compile of {source}")
-                    define = "-DSR_CORO_LIFECYCLE_TEST"
-                    has_define = any(word == define or word.startswith(define + "=") for word in compiles[0])
-                    self.assertEqual(has_define, instrumented,
-                                     f"{target}: unexpected {define} state compiling {source}")
+                sources = (harness, "src/rt/sr_coro.c")
+                probe = Path(scratch) / "lifecycle_macro.c"
+                probe.write_text(
+                    '#include <stdio.h>\n'
+                    'int main(void) {\n'
+                    f'#ifdef {macro}\n'
+                    '    puts("defined");\n'
+                    '#else\n'
+                    '    puts("undefined");\n'
+                    '#endif\n'
+                    '    return 0;\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                for source in sources:
+                    with self.subTest(source=source):
+                        compiles = [words for words in commands if source in words]
+                        self.assertEqual(len(compiles), 1, f"{target}: expected one compile of {source}")
+                        # Substitute a probe for the inputs and discard the original
+                        # output/dependency options. Preserve the order of the flags
+                        # so the compiler applies every definition and undefinition.
+                        flags = []
+                        args = iter(compiles[0][1:])
+                        for arg in args:
+                            if arg in ("-o", "-MF", "-MT"):
+                                next(args)
+                            elif arg not in sources and arg not in ("-c", "-MMD", "-MP"):
+                                flags.append(arg)
+                        program = probe.with_name(f"{Path(source).stem}_macro.exe")
+                        compiled = subprocess.run(
+                            [cc, *flags, str(probe), "-o", str(program)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                        run = subprocess.run([str(program)], capture_output=True, text=True, timeout=30)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        expected = "defined" if instrumented else "undefined"
+                        self.assertEqual(run.stdout.strip(), expected,
+                                         f"{target}: expected {macro} to be {expected} compiling {source}")
 
 
 class StackAllocationTests(unittest.TestCase):
