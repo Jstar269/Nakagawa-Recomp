@@ -248,14 +248,14 @@ static const PlayerUiTitle k_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
-     "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     "", "", NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE), "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
-     "RETRY PACKAGE CHECK", "◆", 0xC29AF4FFu,
+     NK_UI_STR(ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK), "◆", 0xC29AF4FFu,
      PLAYER_UI_PRIMARY_RETRY_PACKAGE_CHECK, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
@@ -263,21 +263,21 @@ static const PlayerUiTitle k_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE), "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
-     "Player launch stops at the package boundary.", "", NULL, "",
-     "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     "Player launch stops at the build boundary.", "", NULL, "",
+     "", "", NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE), "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE), "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -303,7 +303,7 @@ static const PlayerUiTitle k_demo_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE), "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -1390,7 +1390,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     }
     if (which == FLOW_PAGE_REMOVE) {
         static const PlayerUiRemoveItem items[] = {
-            {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
+            {NK_UI_STR(ADAPTER_REMOVE_BUILT_PACKAGE), 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
             {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
         };
         PlayerUiRemoveModel remove;
@@ -2702,6 +2702,29 @@ static void test_title_has_no_package_card_or_back_button(void) {
     CHECK(strstr(dump, "HIDE DISC DETAILS") != NULL &&
               strstr(dump, "matches a retail disc") != NULL,
           "expanded Disc details reveals the disc check text");
+    nk_ui_destroy(ui);
+
+    /* Unbuilt game page says BUILD GAME and "This game isn't built yet." (never "package"). */
+    memset(&model, 0, sizeof(model));
+    model.title = &k_titles[4];
+    model.title_index = 4u;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create unbuilt title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int f = 0; f < 2; ++f) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"BUILD GAME\"") != NULL &&
+              strstr(dump, "PACKAGE") == NULL &&
+              strstr(dump, "This game isn't built yet.") != NULL &&
+              strstr(dump, "package") == NULL,
+          "unbuilt game page shows BUILD GAME and 'This game isn't built yet.' with no 'package'");
     nk_ui_destroy(ui);
 }
 
@@ -5251,7 +5274,7 @@ static void test_input_guides(void) {
         NkUiConfig config;
         NkUiTextBackend text = screen_test_text_backend();
         NkUi *ui;
-        title.primary_action_label = "BUILD PACKAGE";
+        title.primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE);
         title.primary_action_enabled = false;
         title.build_preflight_message = "The game's program is encrypted, and Nakagawa "
                                         "couldn't decrypt it.";
@@ -10799,13 +10822,13 @@ static void test_screen_actions(void) {
         PlayerUiTitle incompatible = k_titles[1];
         incompatible.library_status_detail =
             "Built for another player version, or its package file is unreadable.";
-        incompatible.primary_action_label = "REBUILD PACKAGE";
+        incompatible.primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
         incompatible.primary_action = PLAYER_UI_PRIMARY_REBUILD;
         detail.title = &incompatible;
         action = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &detail);
         CHECK(action.kind == PLAYER_UI_ACTION_PRIMARY &&
               action.primary == PLAYER_UI_PRIMARY_REBUILD,
-              "the REBUILD PACKAGE button returns the rebuild action");
+              "the REBUILD GAME button returns the rebuild action");
         detail.title = &k_titles[0];
     }
     action = activate_title_button(PLAYER_UI_ID_TITLE_SAVES, &detail);
@@ -11478,9 +11501,9 @@ static int capture_screens(const char *directory) {
     title.title = &setup_fixture;
     title.title_index = 4u;
     setup_fixture.library_status_detail =
-        "Build the package for this PC before playing. It takes a few minutes.";
+        "Build this game before playing. It takes a few minutes.";
     setup_fixture.input_note =
-        "Nakagawa decrypts this game's program from your own disc, on this PC.";
+        "Nakagawa decrypts this game's program from your own disc, on this device.";
     nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
     if (!capture_one(&rig, "title-needs-setup", NULL, &title)) goto done;
     {
@@ -11758,7 +11781,7 @@ static void test_default_focus_lands_on_the_main_action(void) {
         (void)end_frame(ui);
     }
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES,
-          "with BUILD PACKAGE off, focus lands on the next action, not a tab");
+          "with BUILD GAME off, focus lands on the next action, not a tab");
 
     {
         PlayerUiBuildModel build;
@@ -12059,8 +12082,8 @@ static void test_title_with_a_running_game(void) {
     (void)player_ui_screen_title(ui, &model);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "not ready yet") != NULL && strstr(dump, "decrypts this game's program") != NULL,
-          "a missing package keeps its text and the decryption note");
+    CHECK(strstr(dump, "This game isn't built yet.") != NULL && strstr(dump, "decrypts this game's program") != NULL,
+          "a missing build keeps its text and the decryption note");
     running.compatibility_category = "Boots to a named boundary";
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &model);
@@ -12188,7 +12211,7 @@ static void test_setting_label_holds_a_long_value(void) {
 static void test_remove_from_library(void) {
     static char dump[CASE_DUMP_CAP];
     static const PlayerUiRemoveItem items[] = {
-        {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
+        {NK_UI_STR(ADAPTER_REMOVE_BUILT_PACKAGE), 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
         {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
     };
     NkUiConfig config;
@@ -12243,7 +12266,7 @@ static void test_remove_from_library(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Remove Synthetic Untested Fixture?") != NULL,
           "the dialog names the game");
-    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
+    CHECK(strstr(dump, "Built game") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL &&
               strstr(dump, "Disc files Nakagawa copied") != NULL &&
               strstr(dump, "40.0 MB") != NULL,
@@ -12343,7 +12366,7 @@ static void test_remove_from_library(void) {
               strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
               strstr(dump, "Your original disc image stays.") != NULL,
           "each imported disc copy Remove deletes is named, and the original stays");
-    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
+    CHECK(strstr(dump, "Built game") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
           "the built files and their sizes still show beside the imported disc copies");
     nk_ui_destroy(ui);
@@ -13865,7 +13888,7 @@ static void test_build_queue_screens(void) {
         action = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &detail);
         CHECK(action.kind == PLAYER_UI_ACTION_PRIMARY &&
                   action.primary == PLAYER_UI_PRIMARY_BUILD,
-              "BUILD PACKAGE still builds it now");
+              "BUILD GAME still builds it now");
         ui = screen_ui_create(&config);
         CHECK(ui != NULL, "create the Add to queue title UI");
         if (ui == NULL) return;
@@ -13877,13 +13900,13 @@ static void test_build_queue_screens(void) {
         }
         (void)dump_frame(ui, dump, sizeof(dump));
         {
-            const char *build = strstr(dump, "\"BUILD PACKAGE\"");
+            const char *build = strstr(dump, "\"BUILD GAME\"");
             const char *add = strstr(dump, "\"ADD TO QUEUE\"");
             CHECK(build != NULL && add != NULL && build < add,
-                  "Add to queue sits after BUILD PACKAGE");
+                  "Add to queue sits after BUILD GAME");
         }
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
-              "BUILD PACKAGE keeps the default focus");
+              "BUILD GAME keeps the default focus");
         title.queue_add_offered = false;
         title.queue_remove_offered = true;
         title.library_status = "Queued 2 of 3";

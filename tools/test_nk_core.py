@@ -93,10 +93,19 @@ def launcher_english_catalog(repo_root: Path) -> dict[str, str]:
 # game a player builds is "Build game" (the word "package" stays in export, CLI and developer text),
 # and no line is bound to a PC. Developer or CLI lines that must keep one of these words are listed
 # here by catalog id with the reason; the test fails when an entry no longer needs its place.
-_VOICE_ALLOWED: dict[str, str] = {}
+_VOICE_ALLOWED: dict[str, str] = {
+    "REMOVE_ANDROID_STEPS": "Android export folder names (packages, package-import/)",
+    "REMOVE_ANDROID_NDK_STEPS": "Android Studio UI label (Show Package Details)",
+    "TITLE_ENHANCEMENT_60HZ_DETAIL": "Ace per-title enhancement package",
+    "ADAPTER_ACE_PACKAGE_REQUIRED": "Ace per-title enhancement package",
+    "ADAPTER_LOADING_DESCRIPTION": "Ace per-title enhancement package",
+    "ADAPTER_LOADING_ACE_REQUIRED": "Ace per-title enhancement package",
+    "ADAPTER_TITLE_ENHANCEMENT_MISSING": "Ace per-title enhancement package",
+    "ADAPTER_MODE_ENHANCED_DESCRIPTION": "Ace per-title enhancement package",
+}
 _VOICE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("this PC", re.compile(r"\bPC\b")),
-    ("Build package", re.compile(r"\bbuild package\b", re.I)),
+    ("package", re.compile(r"\bpackages?\b", re.I)),
     ("British spelling", re.compile(
         r"\b(?:licen[cs]e[sd]?|licence|colour\w*|recognis\w*|cancell\w*|behaviour\w*|centre\w*|"
         r"grey|maths|favourite\w*|organis\w*|analys(?:e|ed|es|ing)|initialis\w*|customis\w*|"
@@ -313,7 +322,7 @@ class NkCoreTests(unittest.TestCase):
         )
 
     def test_player_english_follows_the_wording_standard(self) -> None:
-        """No player-facing line says "this PC" or "Build package", or spells the British way."""
+        """No player-facing line says "this PC" or "package", or spells the British way."""
         repo_root = Path(__file__).resolve().parents[1]
         catalog = launcher_english_catalog(repo_root)
         self.assertEqual(voice_rule_failures(catalog), [])
@@ -324,17 +333,26 @@ class NkCoreTests(unittest.TestCase):
                 self.assertTrue(voice_rule_failures({key: catalog[key]}) == [] and
                                 any(p.search(catalog[key]) for _, p in _VOICE_RULES),
                                 "an allow-list entry still needs its place")
+        # Screen capture fixtures must not re-inject retired "BUILD/REBUILD PACKAGE" button labels.
+        screens_src = launcher_c_source(repo_root / "tests/native/test_player_screens.c")
+        fixture_package_buttons = [
+            tok for tok in _C_TOKEN_RE.findall(screens_src)
+            if tok.startswith('"') and re.search(r"\b(?:build|rebuild)\s+package\b", tok, re.I)
+        ]
+        self.assertEqual(fixture_package_buttons, [])
 
     def test_wording_rules_catch_each_banned_phrase(self) -> None:
         bad = {
             "A": '"Your games stay on this PC."', "B": '"BUILD PACKAGE"',
             "C": '"Open licence texts"', "D": '"The launcher\'s colours"',
             "E": '"Nakagawa recognises this disc."', "F": '"Download cancelled"',
+            "G": '"The package for this game is not ready yet."',
         }
         self.assertEqual(len(voice_rule_failures(bad)), len(bad))
         good = {"A": '"Your games stay on this device."', "B": '"BUILD GAME"',
                 "C": '"Open license texts"', "D": '"The launcher\'s colors"',
-                "E": '"Nakagawa recognizes this disc."', "F": '"Download canceled"'}
+                "E": '"Nakagawa recognizes this disc."', "F": '"Download canceled"',
+                "G": '"This game isn\'t built yet."'}
         self.assertEqual(voice_rule_failures(good), [])
 
     def test_user_facing_text_does_not_cite_issue_numbers(self) -> None:
