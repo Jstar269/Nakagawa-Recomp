@@ -150,10 +150,11 @@ black screen, go back to its library page and choose **Stop game**.
 
 ### Turn on Ace mode
 
-Ace is the reason we recommend Hot Shots Tennis: the game's logic runs 60 times a second instead of 30, from a
-package made for this game, with the Enhanced picture options on top. The player starts every game in its library
-default, **Authentic**, which is the game as it shipped. Play one match that way first, so you know the game works on
-your PC, then turn Ace on:
+We recommend Hot Shots Tennis because its Ace package targets one game update per guest VBLANK instead of one
+every two. At normal speed that means about 59.94 updates a second instead of 29.97. The button rounds the target
+to 60. Your PC may run the game more slowly. Ace also includes the Enhanced picture options.
+The player starts in **Authentic** by default. Play one match that way first to check the game works on your PC,
+then follow these steps to turn on Ace.
 
 1. Quit to the library and open the game's page. Scroll down to the **Enhancements** card; it sits below
    **What to expect**, under the **PLAY** button.
@@ -164,9 +165,8 @@ your PC, then turn Ace on:
    that differ and reuses the rest; in our run on 2026-12-10 it compiled 43 of 184 parts and took about nine minutes
    on a busy 24-thread PC. Then choose **PLAY**.
 
-The page then reads **READY** again, and the game's logic runs 60 times a second. To go back, press **PLAY MODE**
-again until it reads **AUTHENTIC (LIBRARY DEFAULT)**. The first package is kept, so the badge reads **READY** at once
-and the game plays without a rebuild.
+The **READY** badge means the Ace package is ready to play. To switch back, press **PLAY MODE** until it reads
+**AUTHENTIC (LIBRARY DEFAULT)**. The player keeps the first package, so you can play again without a rebuild.
 
 ## 7. Find and protect your saves
 
