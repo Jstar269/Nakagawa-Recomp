@@ -1240,6 +1240,12 @@ static void id_add(NkTexRepl *p, const uint64_t id[ID_WORDS], uint32_t row) {
 /* The selftest's seam: called once a pack's ZIP has passed its checks and before the ZIP reader
  * reads it, so the test can swap the name for another file in that window. */
 void (*nk_texrepl_test_zip_checked)(const char *zip_path) = NULL;
+
+/* Read parsed counts before the hash-time byte limit can mask a missing clamp. */
+void nk_texrepl_test_dxt1_skip_counts(const NkTexRepl *p, int *blocks_128x64, int *blocks_128x128) {
+    *blocks_128x64 = p->skip_dxt1_128x64;
+    *blocks_128x128 = p->skip_dxt1_128x128;
+}
 #endif
 
 /* A folder pack's file is read only when the handle it opens is a regular file on a disk, no larger

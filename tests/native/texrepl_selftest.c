@@ -501,6 +501,10 @@ static void test_palette_identity(void) {
     nk_texrepl_close(p);
 }
 
+#ifdef NK_TEXREPL_TEST_HOOKS
+extern void nk_texrepl_test_dxt1_skip_counts(const NkTexRepl *p, int *blocks_128x64, int *blocks_128x128);
+#endif
+
 /* Hashing a guest texture: contiguous and strided rows, the pack's hash kind, hash ranges. */
 static void test_texture_hash(void) {
     char dir[512], path[600], err[256];
@@ -578,11 +582,12 @@ static void test_texture_hash(void) {
     }
     nk_texrepl_close(p);
 
-    /* No ranges at all: unchanged. A range over 1024 is not read, and a huge DXT1 skip is clamped to
-     * the block count and not applied when it would take the whole hashed size. */
+    /* With no usable range, the texture hashes whole. The oversized DXT1 counts are clamped
+     * during parsing. They leave the hash unchanged when they would consume every block. */
     make_pack(dir, sizeof(dir), "texrepl_pack_noranges");
     pack_path(path, sizeof(path), "texrepl_pack_noranges", "textures.ini");
-    write_text(path, "[options]\nhash = xxh32\nskipLastDXT1Blocks128x64 = 999999\n[hashranges]\n08804000,2048,16 = 16,16\n");
+    write_text(path, "[options]\nhash = xxh32\nskipLastDXT1Blocks128x64 = 999999\n"
+                     "skipLastDXT1Blocks128x128 = 999999\n[hashranges]\n08804000,2048,16 = 16,16\n");
     p = nk_texrepl_open(dir, 0, err, sizeof(err));
     CHECK(p != NULL, "open: %s", err);
     if (!p) return;
@@ -591,13 +596,20 @@ static void test_texture_hash(void) {
         CHECK(hwhole == nk_texrepl_xxh32(mem, 16 * 16 * 4, 0xBACD7814u),
               "a pack with no usable ranges changed a hash (%08x)", hwhole);
         CHECK(has_diag(p, "source larger than 1024x1024"), "a source over 1024 was not reported");
-        static uint8_t dxt[128 * 64 / 2];
+#ifdef NK_TEXREPL_TEST_HOOKS
+        int blocks_128x64, blocks_128x128;
+        nk_texrepl_test_dxt1_skip_counts(p, &blocks_128x64, &blocks_128x128);
+        CHECK(blocks_128x64 == 512, "parsed 128x64 DXT1 skip is %d, expected 512", blocks_128x64);
+        CHECK(blocks_128x128 == 1024, "parsed 128x128 DXT1 skip is %d, expected 1024", blocks_128x128);
+#endif
+        static uint8_t dxt[128 * 128 / 2];
         for (size_t i = 0; i < sizeof(dxt); i++) dxt[i] = (uint8_t)(i * 3 + 2);
-        /* Clamped to (128/4)*(64/4) = 512 blocks = 4096 bytes; the hashed size is 4096 bytes, and the
-         * skip applies only when smaller, so the texture hashes whole. Unclamped, it would underflow. */
-        uint32_t hd = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 64, 8, 0);
-        CHECK(hd == nk_texrepl_xxh32(dxt, sizeof(dxt), 0xBACD7814u),
-              "the clamped DXT1 skip was applied (%08x)", hd);
+        uint32_t h64 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 64, 8, 0);
+        CHECK(h64 == nk_texrepl_xxh32(dxt, 128 * 64 / 2, 0xBACD7814u),
+              "the oversized 128x64 DXT1 skip was applied (%08x)", h64);
+        uint32_t h128 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 128, 8, 0);
+        CHECK(h128 == nk_texrepl_xxh32(dxt, sizeof(dxt), 0xBACD7814u),
+              "the oversized 128x128 DXT1 skip was applied (%08x)", h128);
     }
     nk_texrepl_close(p);
 
@@ -606,7 +618,7 @@ static void test_texture_hash(void) {
     make_pack(dir, sizeof(dir), "texrepl_pack_range_limit");
     pack_path(path, sizeof(path), "texrepl_pack_range_limit", "textures.ini");
     write_text(path, "[options]\nhash = xxh32\n[hashranges]\n08804000,1024,16 = 1024,8\n08804000,16,1024 = 16,8\n"
-                    "08804000,16,1025 = 16,16\n08804000,1025,16 = 16,16\n");
+                    "08804000,16,1025 = 16,16\n08804010,1025,16 = 16,16\n");
     p = nk_texrepl_open(dir, 0, err, sizeof(err));
     CHECK(p != NULL, "open: %s", err);
     if (!p) return;
@@ -617,15 +629,18 @@ static void test_texture_hash(void) {
         CHECK(hw == nk_texrepl_xxh32(tall, 1024 * 8 * 4, 0xBACD7814u), "a source 1024 wide was not read (%08x)", hw);
         uint32_t ht = nk_texrepl_hash_texture(p, tall, sizeof(tall), 0x08804000u, 16, 16, 1025, 3, 0);
         CHECK(ht == nk_texrepl_xxh32(tall, sizeof(tall), 0xBACD7814u), "a source 1025 high was read (%08x)", ht);
-        CHECK(has_diag(p, "source larger than 1024x1024"), "a source 1025 high was not reported");
+        CHECK(has_diag(p, "line for '08804000' has a source larger than 1024x1024"),
+              "a source 1025 high was not reported");
         /* Both limits are the same edge, 1024 inclusive: a source exactly 1024 high is read as one exactly
          * 1024 wide is, and one 1025 wide is refused as one 1025 high is. */
         uint32_t hh = nk_texrepl_hash_texture(p, tall, 16u * 1024u * 4u, 0x08804000u, 16, 16, 1024, 3, 0);
         CHECK(hh == nk_texrepl_xxh32(tall, 16 * 8 * 4, 0xBACD7814u), "a source 1024 high was not read (%08x)", hh);
         static uint8_t wide[1025 * 16 * 4];
         for (size_t i = 0; i < sizeof(wide); i++) wide[i] = (uint8_t)(i * 7 + 3);
-        uint32_t hx = nk_texrepl_hash_texture(p, wide, sizeof(wide), 0x08804000u, 1025, 1025, 16, 3, 0);
+        uint32_t hx = nk_texrepl_hash_texture(p, wide, sizeof(wide), 0x08804010u, 1025, 1025, 16, 3, 0);
         CHECK(hx == nk_texrepl_xxh32(wide, sizeof(wide), 0xBACD7814u), "a source 1025 wide was read (%08x)", hx);
+        CHECK(has_diag(p, "line for '08804010' has a source larger than 1024x1024"),
+              "a source 1025 wide was not reported");
     }
     nk_texrepl_close(p);
 
