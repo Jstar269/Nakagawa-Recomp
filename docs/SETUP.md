@@ -602,6 +602,62 @@ GPU. This confirms the Linux runtime builds and runs the showcase fixtures; gene
 consumer ISO compatibility and interactive Linux presentation are not supported
 ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 
+## Linux portable archive (Experimental)
+
+`make linux-portable` writes a `.tar.gz` of the native player that a Linux user can unpack and
+start without a compiler ([#4257](https://github.com/Jstar269/nakagawa-recomp/issues/4257)). It is
+Experimental and not a release: the release asset contract refuses its name, and the Windows ZIP is
+still the only player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+
+Build it on a Linux checkout with the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 built as in
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md):
+
+```bash
+make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-portable-<commit>-linux-x64.tar.gz
+```
+
+`LINUX_PORTABLE_OUT=<folder>` moves the output. `tools/linux_portable.py` stages the player with
+`tools/stage_install.py` in a temporary folder and packs it under one top-level folder that holds:
+
+- the launcher script, `nakagawa-recomp`;
+- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, the UI fonts, `THIRD_PARTY_NOTICES/`
+  and `runtime-manifest.json`;
+- `source/`, the source of the commit the player was built from;
+- `LICENSE`, `NOTICE.md`, `CREDITS.md`, a short `README.txt` and `SHA256SUMS.txt`, every other file's SHA-256.
+
+Nothing is installed. Unpack the archive into any folder and run `./nakagawa-recomp`. The player
+keeps its data in the per-user folders listed in [System requirements](#system-requirements); in
+[portable mode](#portable-mode-portabletxt), an empty `bin/portable.txt` keeps it in `bin/data` instead.
+Delete the folder to remove the program.
+
+The launcher checks the system before it starts the player. A missing requirement stops it with exit
+code 125 and a `LINUX_PORTABLE_` line that names it:
+
+- `LINUX_PORTABLE_ARCH`: the machine is not the architecture the player was built for.
+- `LINUX_PORTABLE_GLIBC_MISSING`: the system has no glibc program loader (for example a musl system).
+- `LINUX_PORTABLE_GLIBC_TOO_OLD`: the system's glibc is older than the newest `GLIBC_` version the bundled
+  files need, which `objdump -p` read when the archive was written.
+- `LINUX_PORTABLE_LIBRARY_MISSING` or `LINUX_PORTABLE_LIBRARY_VERSION_MISSING`: `ldd` found a library, or a
+  symbol version, that is neither in `bin/` nor on the system.
+
+`WARNING LINUX_PORTABLE_VULKAN_LOADER_MISSING` (no `libvulkan.so.1`) and
+`WARNING LINUX_PORTABLE_VULKAN_DRIVER_MISSING` (no Vulkan driver manifest in a `vulkan/icd.d` folder) do
+not stop it: the launcher window opens, but games need both.
+
+`./nakagawa-recomp --portable-check` only reports. `./nakagawa-recomp --portable-selftest` also runs
+the player's headless checks in a temporary data folder: `--version`, `--help` and an offscreen
+`--screenshot` of the launcher page, which loads the bundled SDL3, SDL3_ttf and fonts. It prints
+`LINUX_PORTABLE_SELFTEST: PASS` when all three pass.
+
+The archive needs the glibc of the system it was built on or newer: one built on Ubuntu 24.04 needs
+glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35). Build on an older distribution to reach older
+systems. Building a game for this PC still uses the system's build tools; the route without a
+compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
+game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
+launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
+`ldd` need against `bin/` and the host libraries (`host_library_patterns` in
+`assets/third_party_components.json`).
+
 ## Supported development baseline
 
 The supported and tested core development environment is:
