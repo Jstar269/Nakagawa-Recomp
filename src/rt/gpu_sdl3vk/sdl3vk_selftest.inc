@@ -2086,6 +2086,33 @@ static int sdl3vk_touch_controls_selftest(void) {
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 42, cross_x, cross_y);
             (void)mbtn_test_sample(&lx, &ly);
             (void)sdl3vk_take_pause_request();
+
+            /* A device with exactly one axis and no hat (the remote's buttons): one axis is not a
+             * stick, so it is not a game controller, and touch stays on as for the remote. */
+            SDL_VirtualJoystickDesc one_axis = remote;
+            one_axis.naxes = 1;
+            one_axis.name = "Nakagawa touch selftest one-axis pad";
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 43, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            const SDL_JoystickID aid = SDL_AttachVirtualJoystick(&one_axis);
+            TOUCH_CHECK(aid != 0, "the virtual one-axis pad is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(s_pad != NULL, "the virtual one-axis pad was not opened as a gamepad");
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & cross, "a finger held on Cross as a one-axis pad connected was let go "
+                        "(0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 44, circle_x, circle_y);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 44, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & circle, "with a one-axis pad connected a tap on Circle was not seen "
+                        "(0x%x)", seen);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "the pad hides with a one-axis pad connected");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 43, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            if (aid) SDL_DetachVirtualJoystick(aid);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
