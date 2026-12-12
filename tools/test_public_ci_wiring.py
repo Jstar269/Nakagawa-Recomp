@@ -850,7 +850,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("hle-thread-selftest", "\n".join(windows))
         # GNU ld has no --no-insert-timestamp: the link names the per-host reproducible flag.
         makefile = read_makefile(ROOT)
-        start = makefile.index("\nhle-thread-selftest-build:")
+        start = makefile.index("\nHLE_THREAD_SELFTEST_LINK =")
         recipe = makefile[start:makefile.index("\nhle-thread-selftest:", start)]
         self.assertIn("$(REPRODUCIBLE_LINK_FLAG)", recipe)
         self.assertNotIn("--no-insert-timestamp", recipe)

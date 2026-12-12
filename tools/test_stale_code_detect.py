@@ -418,14 +418,16 @@ class TestStaleCodeWiring(unittest.TestCase):
         inputs = re.search(r"(?m)^HLE_SELFTEST_LINK_INPUTS :=(?:[^\n]*\\\n)*[^\n]*$", MAKEFILE)
         self.assertIsNotNone(inputs)
         self.assertIn("src/rt/stale_code.c", inputs.group(0).split())
-        for recipe, prefix in (("hle-thread-selftest-build:", "HLE_THREAD_SELFTEST"),
-                               ("hle-title-selftest-one:", "HLE_TITLE_SELFTEST")):
+        for recipe, prefix in (("$(HLE_THREAD_SELFTEST_BIN): $(HLE_THREAD_SELFTEST_LINK_OBJS)", "HLE_THREAD_SELFTEST"),
+                               ("$(HLE_TITLE_SELFTEST_EXE): $(HLE_TITLE_SELFTEST_OBJS)", "HLE_TITLE_SELFTEST")):
             listed = re.search(rf"(?m)^{prefix}_INPUTS :=(.*)$", MAKEFILE)
             self.assertIsNotNone(listed, prefix)
             self.assertIn("$(HLE_SELFTEST_LINK_INPUTS)", listed.group(1))
             self.assertIn(f"$({prefix}_INPUTS)", MAKEFILE.split(f"\n{prefix}_OBJS :=", 1)[1].split("\n", 1)[0])
-            body = MAKEFILE.split("\n" + recipe, 1)[1].split("\n\n", 1)[0]
-            self.assertIn(f"$({prefix}_OBJS)", body)
+            self.assertIn("\n" + recipe + "\n", MAKEFILE)
+            if prefix == "HLE_THREAD_SELFTEST":
+                resolved = MAKEFILE.split("\nHLE_THREAD_SELFTEST_LINK_OBJS :=", 1)[1].split("\n", 1)[0]
+                self.assertIn(f"$({prefix}_OBJS)", resolved)
         self.assertIn("stale-code-selftest:", MAKEFILE)
         self.assertIn("tests/native/stale_code_selftest.c", MAKEFILE)
         self.assertIn("SR_STALE_DETECT", MAKEFILE)
