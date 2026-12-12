@@ -639,6 +639,16 @@ the 1/16-pixel grid, 11: u scaled by the texture's height, 12: the side of a rev
 diamond counted as leaving it before its end, 15: `(int) len` pixels stepped from the first vertex's)
 and requires each to fail with its own message.
 
+The same selftest lights one triangle per case to pin the T&L's black-specular skip (#1296): the
+power of a specular term whose light or material specular colour is zero in every channel is
+skipped only where it is finite, and a black material specular avoids its power calls
+(`g_ge_specular_skips`, which counts none at coefficient 0, where no power is called either way).
+`ge-specular-skip-mutants` compiles `src/rt/ge.c` seven more times with
+`SR_GE_SPECULAR_SKIP_MUTANT` (1: a power above 1 skipped too, so an infinite power no longer
+fails the vertex closed, 2, 4 and 5: the green, blue or red channel untested, 3: the specular
+colour register tested where MATERIALUPDATE takes the vertex colour, 6: no power skipped, 7: a
+skip counted at coefficient 0) and requires each to fail with its own message.
+
 ### Ubuntu packages and mirror outages
 
 Every step that installs Ubuntu packages (the native parts' dependencies, and
