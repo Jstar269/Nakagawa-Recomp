@@ -3224,29 +3224,13 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
                 session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             }
             if (!session->failure_boundary[0]) {
-                /* If no boundary message was recorded from JSON, extract last error from log */
-                if (session->log_file_path[0]) {
-                    FILE *lf = nk_fopen_utf8(session->log_file_path, "rb");
-                    if (lf) {
-                        char last_line[512] = "";
-                        char cur_line[512];
-                        while (fgets(cur_line, sizeof(cur_line), lf)) {
-                            size_t l = strlen(cur_line);
-                            while (l > 0 && (cur_line[l - 1] == '\r' || cur_line[l - 1] == '\n')) {
-                                cur_line[--l] = '\0';
-                            }
-                            if (l > 0) safe_str_copy(last_line, sizeof(last_line), cur_line);
-                        }
-                        fclose(lf);
-                        if (last_line[0]) {
-                            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), last_line);
-                        }
-                    }
-                }
-                if (!session->failure_boundary[0]) {
-                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                             "The build stopped with exit code %d. Use Copy details to see why, then try again.", session->exit_code);
-                }
+                /* The log can end mid-command. Only a progress event gives a reason. */
+                const char *stage = session->current_stage_name;
+                snprintf(session->failure_boundary, sizeof(session->failure_boundary),
+                         "The build helper ended unexpectedly during %s (exit %d). "
+                         "Run setup again to continue.",
+                         stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build",
+                         session->exit_code);
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
                    !session->is_failed) {

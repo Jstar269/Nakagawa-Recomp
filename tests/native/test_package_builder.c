@@ -2183,6 +2183,66 @@ static int run_build_speed_probe(int argc, char *argv[]) {
     if (fclose(f) != 0) return 4;
     return released ? 0 : 5;
 }
+/* Stand in for nk_cli.py. The last command spans more than one 512-byte log
+ * read, so the old fallback reported just its tail as the reason (#4202). */
+static int run_failed_build(int argc, char *argv[]) {
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--progress-json") != 0) continue;
+        FILE *progress = nk_fopen_utf8(argv[i + 1], "wb");
+        if (!progress) return 2;
+        fputs("{\"stage\":\"compile\",\"status\":\"START\",\"message\":\"Compiling\"}\n", progress);
+        if (strcmp(argv[1], "--reported-failure") == 0) {
+            fputs("{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"Compiler missing.\"}\n",
+                  progress);
+        }
+        if (fclose(progress) != 0) return 2;
+        printf("build-tool --input %0600d --command-tail\n", 1);
+        return -1;
+    }
+    return 2;
+}
+
+static void test_failed_build_reason(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: failed helper keeps the command in the log\n");
+    const char *modes[] = { "--interrupted-build", "--reported-failure" };
+    for (int i = 0; i < 2; ++i) {
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST80009", "Interrupted Build");
+        assert(package_builder_start(&session, s_self_executable, modes[i], native_test_get_root(),
+                                     native_test_get_root()) == NK_OK);
+        uint64_t deadline = route_now_ms() + 30000u;
+        while (session.is_building && route_now_ms() < deadline) {
+            package_builder_poll(&session, route_now_ms());
+            if (session.is_building) route_pause_ms(10);
+        }
+        assert(!session.is_building && session.is_failed && !session.is_complete);
+        assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
+        assert(strcmp(session.current_stage_name, "compile") == 0);
+#ifdef _WIN32
+        assert(session.exit_code == -1);
+#else
+        assert(session.exit_code == 255); /* POSIX keeps the low byte. */
+#endif
+        FILE *log = nk_fopen_utf8(session.log_file_path, "rb");
+        char line[1024];
+        assert(log && fgets(line, sizeof(line), log));
+        fclose(log);
+        assert(strlen(line) > 512 && strstr(line, "--command-tail"));
+        assert(!strstr(session.failure_boundary, "--command-tail"));
+        if (i == 0) {
+            char expected[160];
+            snprintf(expected, sizeof(expected),
+                     "The build helper ended unexpectedly during compile (exit %d). "
+                     "Run setup again to continue.", session.exit_code);
+            assert(strcmp(session.failure_boundary, expected) == 0);
+        } else {
+            assert(strcmp(session.failure_boundary, "Compiler missing.") == 0);
+        }
+        nk_remove_utf8(session.progress_file_path);
+        nk_remove_utf8(session.log_file_path);
+    }
+}
+
 /* Audit 2026-11-17: nk_cli.py reports the package PASS line before it has finished (it
  * still records the title's input identity and closes its reporter), and the child can
  * still fail after it. The session then ended both complete and failed, and the launcher's
@@ -2221,6 +2281,7 @@ static void test_pass_then_failed_exit_is_not_complete(void) {
     assert(session.is_failed);
     assert(!session.is_complete);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
+    assert(strstr(session.failure_boundary, "during package (exit 3)") != NULL);
     (void)nk_remove_utf8(session.progress_file_path);
 }
 
@@ -2824,6 +2885,10 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+    if (argc > 2 && (strcmp(argv[1], "--interrupted-build") == 0 ||
+                     strcmp(argv[1], "--reported-failure") == 0)) {
+        return run_failed_build(argc, argv);
+    }
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);
     }
@@ -2870,6 +2935,7 @@ int main(int argc, char *argv[]) {
     test_state_machine_transitions();
     test_clean_exit_without_completion_is_a_failure();
     test_poll_ends_a_session_whose_child_was_already_reaped();
+    test_failed_build_reason();
     test_pass_then_failed_exit_is_not_complete();
     test_install_complete_is_not_a_package_build();
     test_long_progress_lines_are_consumed();
