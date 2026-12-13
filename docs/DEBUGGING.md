@@ -294,6 +294,24 @@ Quiet-host evidence here is an operator observation. The runtime's guest idle
 counter measures guest scheduling. Keep the evidence JSON and raw captures local for owned
 titles. Compare repeated matched windows before claiming a speed difference.
 
+For the [release baseline](COMPATIBILITY.md#release-performance-baselines), also set
+`SR_PRESENT_TRACE=1` and `SR_PERF_FRAMES=frames.csv` during the paced run. Add
+`--flip-baseline frames.csv` to the strict command above. At capture time, record the lowercase
+SHA-256 hashes of the complete stderr log and CSV in the evidence JSON as `present_trace_sha256`
+and `perf_frames_sha256`. These detect later file changes. The CSV has no run ID and a dropped
+log line may leave no counter discrepancy. Verify the capture is complete, all files came from
+the same run and both route landmarks were reached.
+
+The tool counts address changes between the logged start and end records, including the
+first present of the run if it falls inside. When a present and an edge share a VBlank,
+log order decides. If the first observed present follows the start record in that same VBlank,
+the tool refuses the run because a missing earlier line could hide a repeat.
+FPS uses the full guarded wall time. The median and nearest-rank
+p95 use the milliseconds between successive flips in that window, including time spent on
+same-address redraws. The tool checks the CSV against the summary's frame counters and the
+ordered presents. It exits with status 2 and prints no report if the guard fails, pacing changes,
+the records disagree, a redraw cannot be matched uniquely or a window has no complete interval.
+
 ### Measured overhead of the perf counters (#282)
 
 Two switches exist. `SR_PERF=1` turns the counters and one-second telemetry on at run time, and

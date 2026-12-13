@@ -522,7 +522,7 @@ class TestSourcePins(unittest.TestCase):
         self.assertRegex(hits[0], r"^perf\.h:\d+: #define SR_DISPLAY_PERIOD_US 16683u\b")
 
 
-class TestBenchmarkWindows(unittest.TestCase):
+class _BenchmarkFixture(unittest.TestCase):
     def setUp(self) -> None:
         tree = tempfile.TemporaryDirectory()
         self.addCleanup(tree.cleanup)
@@ -582,6 +582,8 @@ class TestBenchmarkWindows(unittest.TestCase):
         )
         return cast("dict[str, Any]", result)
 
+
+class TestBenchmarkWindows(_BenchmarkFixture):
     def test_valid_paired_windows_have_load_columns_even_without_frames(self) -> None:
         report = self.analyze()
         bench = report["benchmark"]
@@ -741,6 +743,206 @@ class TestBenchmarkWindows(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertFalse(run.stdout)
         self.assertIn("successful route completion", run.stderr)
+
+
+class TestFlipBaseline(_BenchmarkFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.document["benchmark"].update(mode="load", planned=1, completed=1)
+        self.evidence["windows"] = [[2, 5]]
+        self.evidence["host_observation"]["end_wall_ns"] = 2_000_000_000
+        self.lines = [
+            self.lines[0].replace("planned=2 mode=ge.vertex_cache", "planned=1 mode=load"),
+            present_line(8, BUF_A),
+            self.edge(1, "begin", 2, 100_000_000, 8, 20000, 0),
+            present_line(8, BUF_A), present_line(8, BUF_B),
+            present_line(9, BUF_B), present_line(10, BUF_A), present_line(12, BUF_B),
+            self.edge(1, "end", 5, 200_000_000, 12, 23000, 0),
+            present_line(12, BUF_A),
+            "PERF_BENCH_END run_id=test-1 completed=1",
+            "ROUTE_OK: 5 steps completed by vblank 12",
+        ]
+        source = (ROOT / "src/rt/perf.c").read_text(encoding="utf-8")
+        self.header = c_literal_run(source, '"vcount,vblanks,').removesuffix("\\n")
+        self.gpu = c_literal_run(source, '",gpu_ms,gpu_render_ms,').removesuffix("\\n")
+        self.frames = self.root / "frames.csv"
+        self.set_frames([(8, 0, "20.000"), (9, 1, "10.000"), (10, 1, "20.001"),
+                         (12, 2, "40.000"), (12, 0, "50.000")])
+
+    def set_frames(self, rows: list[tuple[int, int, str]], *, gpu: bool = False) -> None:
+        # The first present starts the clock. Only subsequent new frames have a row.
+        lines = [self.header + (self.gpu if gpu else "")]
+        bins = [0] * 5
+        for f, step, wall in rows:
+            bins[min(step, 4)] += 1
+            tail = ["0.000" if name.endswith("_ms") else "0" for name in self.header.split(",")[4:]]
+            lines.append(f"{f},{step},,{wall}," + ",".join(tail) + ("," * 7 if gpu else ""))
+        self.frames.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.document["frames"] = {"new": len(rows) + 1, "intervals": len(rows),
+                                   "interval_vblanks": sum(row[1] for row in rows),
+                                   "work": {"frames": 0, "ns": 0, "max_ns": 0},
+                                   "intervals_by_vblanks": bins}
+
+    def args(self) -> list[str]:
+        log = write_log(self.root, self.lines)
+        self.evidence.update(present_trace_sha256=hashlib.sha256(log.read_bytes()).hexdigest(),
+                             perf_frames_sha256=hashlib.sha256(self.frames.read_bytes()).hexdigest())
+        return ["--perf", str(write_summary(self.root, self.document)),
+                "--stderr", str(log),
+                "--benchmark-evidence", str(write_summary(self.root, self.evidence, "evidence.json")),
+                "--benchmark-runtime", str(self.runtime), "--benchmark-route", str(self.route),
+                "--flip-baseline", str(self.frames)]
+
+    def baseline(self) -> list[dict[str, Any]]:
+        run = run_cli(*self.args(), "--format", "json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return cast("list[dict[str, Any]]", json.loads(run.stdout)["flip_baseline"])
+
+    def refused(self, reason: str) -> None:
+        run = run_cli(*self.args())
+        self.assertEqual(run.returncode, 2)
+        self.assertEqual(run.stdout, "")
+        self.assertIn(reason, run.stderr)
+
+    def test_log_order_at_edges_and_same_address_redraw(self) -> None:
+        # The first in-window present repeats the pre-window address. The redraw
+        # at 9 contributes 10 ms to the next flip, but does not add a flip.
+        self.assertEqual(self.baseline(), [{"id": 1, "flips": 3, "fps": 30.0, "intervals": 2,
+                                            "median_ms": 35.0005, "p95_ms": 40.0}])
+        self.assertIn("Guarded framebuffer flips", run_cli(*self.args()).stdout)
+        self.assertNotIn("flip_baseline", self.analyze())
+        self.assertIsNone(perf_attribution.scan_log(write_log(self.root, self.lines)).trace)
+
+    def test_two_windows_do_not_share_an_interval(self) -> None:
+        self.evidence["windows"].append([7, 9])
+        self.document["benchmark"].update(planned=2, completed=2)
+        self.lines = [self.lines[0].replace("planned=1", "planned=2"),
+                      self.edge(1, "begin", 2, 0, 0, 0, 0), *alternating_frames([1, 2]),
+                      self.edge(1, "end", 5, 100_000_000, 2, 20000, 0),
+                      self.edge(2, "begin", 7, 300_000_000, 3, 30000, 0), *alternating_frames([3, 4]),
+                      self.edge(2, "end", 9, 500_000_000, 4, 40000, 0),
+                      "PERF_BENCH_END run_id=test-1 completed=2", "ROUTE_OK: 9 steps completed by vblank 4"]
+        self.set_frames([(2, 1, "10.000"), (3, 1, "220.000"), (4, 1, "40.000")])
+        self.assertEqual([(row["fps"], row["median_ms"]) for row in self.baseline()], [(20, 10), (10, 40)])
+        # Even allowing for rounding, the third frame must precede its begin edge.
+        self.set_frames([(2, 1, "10.000"), (3, 1, "199.999"), (4, 1, "40.000")])
+        self.refused("wall times")
+
+    def test_first_present_starts_clock_and_nearest_rank(self) -> None:
+        for count, p95 in ((1, 1), (19, 19), (20, 19), (21, 20)):
+            with self.subTest(count=count):
+                self.lines[1:-2] = [self.edge(1, "begin", 2, 0, 0, 0, 0),
+                                    *alternating_frames(list(range(1, count + 2))),
+                                    self.edge(1, "end", 5, 1_000_000_000, count + 1, 23000, 0)]
+                self.lines[-1] = f"ROUTE_OK: 5 steps completed by vblank {count + 1}"
+                self.set_frames([(i + 1, 1, f"{i}.000") for i in range(1, count + 1)], gpu=True)
+                row, = self.baseline()
+                self.assertEqual((row["fps"], row["median_ms"], row["p95_ms"]),
+                                 (count + 1, (count + 1) / 2, p95))
+
+    def test_requires_evidence_and_respects_refused_guard(self) -> None:
+        args = self.args()
+        run = run_cli(*args[:4], *args[-2:])
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--benchmark-evidence", run.stderr)
+        self.evidence["host_observation"]["state"] = "busy"
+        self.refused("busy host")
+
+    def test_missing_redraw_or_first_present(self) -> None:
+        original = self.lines
+        for missing in ((5,), (1, 3), (6,), (9,)):
+            with self.subTest(missing=missing):
+                self.lines = [line for i, line in enumerate(original) if i not in missing]
+                self.refused("present")
+
+    def test_first_observed_present_on_begin_vblank_could_be_a_repeat(self) -> None:
+        self.lines.pop(1)
+        self.refused("ambiguous first present")
+
+    def test_post_capture_edits_are_refused_even_when_the_counters_still_match(self) -> None:
+        for index in (3, -1):
+            with self.subTest(index=index):
+                args = self.args()
+                path = Path(args[index])
+                data = path.read_bytes()
+                path.write_bytes(data.replace(b"20.001", b"20.002") if index == -1 else data + b"\n")
+                run = run_cli(*args)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(run.stdout, "")
+                self.assertIn("capture", run.stderr)
+                path.write_bytes(data)
+
+    def test_frame_work_counts_and_rounded_times(self) -> None:
+        csv = self.frames.read_text(encoding="utf-8").replace("8,0,,", "8,0,1.000,")
+        self.frames.write_text(csv, encoding="utf-8")
+        work = self.document["frames"]["work"]
+        work.update(frames=1, ns=1_000_490, max_ns=1_000_490)
+        self.assertEqual(self.baseline()[0]["flips"], 3)
+        for key, bad in (("frames", 2), ("ns", 1_000_501), ("max_ns", 1_000_501)):
+            with self.subTest(key=key):
+                old = work[key]
+                work[key] = bad
+                self.refused("work")
+                work[key] = old
+
+    def test_work_total_and_maximum_must_fit_the_same_samples(self) -> None:
+        csv = self.frames.read_text(encoding="utf-8").replace("8,0,,", "8,0,1.000,").replace("9,1,,", "9,1,2.000,")
+        self.frames.write_text(csv, encoding="utf-8")
+        work = self.document["frames"]["work"]
+        work.update(frames=2, ns=3_000_000, max_ns=1_999_510)
+        self.assertEqual(self.baseline()[0]["flips"], 3)
+        # Each summary value fits its own rounding budget. Together they force
+        # 1,001,470 ns for the smaller sample, which would print as 1.001.
+        work["ns"] = 3_000_980
+        self.refused("work")
+        work.update(ns=3_000_000, max_ns=2_000_501)
+        self.refused("work")
+
+    def test_csv_counter_overflow(self) -> None:
+        lines = self.frames.read_text(encoding="utf-8").splitlines()
+        row = lines[1].split(",")
+        row[lines[0].split(",").index("ge_cpu_calls")] = str(1 << 64)
+        lines[1] = ",".join(row)
+        self.frames.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.refused("ge_cpu_calls")
+
+    def test_automatic_loading_is_not_a_normally_paced_baseline(self) -> None:
+        self.evidence["load_treatment"] = "automatic"
+        self.lines[8] = self.lines[8].replace("clock_epoch=0", "clock_epoch=1")
+        self.lines[3:3] = ["AUTO_LOAD: on", "AUTO_LOAD: off"]
+        self.assertEqual(self.analyze()["benchmark"]["guard"], "PASS")
+        self.refused("normal pacing")
+
+    def test_ambiguous_redraw_and_disordered_edge(self) -> None:
+        self.lines.insert(6, present_line(9, BUF_B))
+        self.refused("ambiguous")
+        self.lines.pop(6)
+        self.lines[2] = self.lines[2].replace("vblank=8", "vblank=9")
+        self.refused("VBlank")
+
+    def test_frame_counts_and_histogram_must_reconcile(self) -> None:
+        for key, wrong in (("new", 5), ("intervals", 4), ("interval_vblanks", 5),
+                           ("intervals_by_vblanks", [2, 1, 2, 0, 0])):
+            with self.subTest(key=key):
+                original = self.document["frames"][key]
+                self.document["frames"][key] = wrong
+                self.refused("frames")
+                self.document["frames"][key] = original
+
+    def test_csv_truncation_discontinuity_and_impossible_wall_times(self) -> None:
+        csv = self.frames.read_text(encoding="utf-8")
+        for broken in (csv.rsplit("\n", 2)[0], csv.replace("9,1,,", "9,2,,").replace("12,2,,", "12,1,,"),
+                       csv.replace("20.001", "200.001"), csv.replace("20.001", "0.000"),
+                       csv.replace("10,1,,", "10,1,"), csv.replace("wall_ms", "wall_sec")):
+            with self.subTest(broken=broken):
+                self.frames.write_text(broken, encoding="utf-8")
+                self.refused("SR_PERF_FRAMES")
+
+    def test_no_complete_interval_is_a_baseline_refusal_only(self) -> None:
+        self.lines[3:8] = [present_line(9, BUF_B)]
+        self.set_frames([(9, 1, "50.000"), (12, 3, "100.000")])
+        self.assertEqual(self.analyze()["benchmark"]["guard"], "PASS")
+        self.refused("no complete interval")
 
 
 class TestCli(unittest.TestCase):
