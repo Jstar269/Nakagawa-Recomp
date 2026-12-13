@@ -5722,7 +5722,7 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
     _LIBRARIES_MISSING = (
         "BUILD_LIBRARIES_MISSING: building a game needs SDL3's development files (its headers "
         "and libSDL3.so), which this system does not have. For SDL3, install libsdl3-dev where "
-        "your distribution has it; Ubuntu 24.04 has none: build SDL3 as "
+        "available or SDL3-devel on Fedora. Ubuntu 24.04 has none: build SDL3 as "
         "docs/LINUX_DEVELOPMENT.md shows."
     )
 
