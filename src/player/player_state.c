@@ -5797,10 +5797,14 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         return false;
     }
     if (on_stick) {
-        /* What stayed on the shared stick, named by count on the library screen. */
-        snprintf(app->library_notice, sizeof(app->library_notice),
-                 NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
-                 (unsigned long)stayed_unclaimed);
+        if (stayed_shared == 0u && stayed_unclaimed == 0u) {
+            snprintf(app->library_notice, sizeof(app->library_notice), "%s",
+                     NK_UI_STR(REMOVE_SAVES_STICK_DONE));
+        } else {
+            snprintf(app->library_notice, sizeof(app->library_notice),
+                     NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
+                     (unsigned long)stayed_unclaimed);
+        }
         if (error && error_size) snprintf(error, error_size, "%s", app->library_notice);
     }
     return true;

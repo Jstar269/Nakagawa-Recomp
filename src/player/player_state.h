@@ -1630,9 +1630,10 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * entry stays and error says what was left; the rest may already be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
- * On success error (and library_notice) then says how many of the stick's units stayed: the
- * game's shared ones and those no game claims. While the first move runs, or with a layout
- * record that cannot be used, a removal with the saves is refused and nothing changes. */
+ * On success, error and library_notice confirm removal. They report both the game's shared
+ * units and all unclaimed units left on the stick, omitting the counts when both are zero.
+ * While the first move runs, or with a layout record that cannot be used, a removal with
+ * the saves is refused and nothing changes. */
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size);
 
