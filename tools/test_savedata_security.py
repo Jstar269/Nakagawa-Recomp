@@ -2457,6 +2457,43 @@ static void check_listing_lookup_windows(void) {
           (unsigned)MEM_R32(IDLIST + 4u));
 }
 
+/* LIST may report an absent SAVEDATA folder as empty. It must leave the
+ * caller's count and both output rows alone if the stick cannot be read. */
+static void check_list_root_windows(void) {
+    static const struct { const wchar_t *leaf; int refused; } cases[] = {
+        {L"fresh", 0}, {L"no-savedata", 0}, {L"empty", 0}, {L"missing-parent\\stick", 1},
+        {L"file-root", 1}, {L"file-psp", 1}, {L"file-savedata", 1},
+    };
+    wchar_t root[MAX_PATH];
+    uint8_t sentinel[2 * 72];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        set_root(cases[i].leaf, root, MAX_PATH);
+        begin_request(SD_LIST, "");
+        sr_w32(PARAM + SDP_idList, IDLIST);
+        sr_w32(IDLIST, 2u);
+        sr_w32(IDLIST + 4u, 0xa5a5a5a5u);
+        sr_w32(IDLIST + 8u, ENTRIES);
+        memcpy(SR_HOST(ENTRIES), sentinel, sizeof(sentinel));
+        uint32_t result = sr_savedata_execute(PARAM);
+        CHECK(result == (cases[i].refused ? 0x80110305u : 0u) &&
+                  MEM_R32(IDLIST + 4u) == (cases[i].refused ? 0xa5a5a5a5u : 0u) &&
+                  !memcmp(SR_HOST(ENTRIES), sentinel, sizeof(sentinel)),
+              "Windows LIST root %ls (result 0x%08x, count %u)", cases[i].leaf, result,
+              (unsigned)MEM_R32(IDLIST + 4u));
+    }
+    /* A successful retry must still be able to return actual entries. */
+    set_root(L"empty", root, MAX_PATH);
+    CHECK(save_slot("SLOT00", "RECOVERED") == 0, "Windows LIST recovery fixture");
+    begin_request(SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, IDLIST);
+    sr_w32(IDLIST, 2u);
+    sr_w32(IDLIST + 8u, ENTRIES);
+    uint32_t result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(IDLIST + 4u) == 1u && !memcmp(SR_HOST(ENTRIES + 52u), "SLOT00", 7u),
+          "Windows LIST recovers after root error (0x%08x)", result);
+}
+
 static void check_refused_deletions(void) {
     wchar_t root[MAX_PATH], path[MAX_PATH];
     char content[64];
@@ -2517,6 +2554,7 @@ int main(int argc, char **argv) {
     if (!GetCurrentDirectoryW(MAX_PATH, g_base)) return 2;
     if (!strcmp(argv[1], "unicode")) check_unicode_root();
     else if (!strcmp(argv[1], "trailing")) check_trailing_separator_root();
+    else if (!strcmp(argv[1], "list-root")) check_list_root_windows();
     else if (!strcmp(argv[1], "load-lookup")) check_load_lookup_windows();
     else if (!strcmp(argv[1], "listing-lookup")) check_listing_lookup_windows();
     else if (!strcmp(argv[1], "listdelete-lookup")) check_listdelete_lookup();
@@ -2956,6 +2994,21 @@ class TestSavedataSecurityProduction(unittest.TestCase):
 
         run = self._run_windows_case("listing-lookup", junction_root)
         _assert_listing_lookup_logged(self, run.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
+    def test_windows_list_distinguishes_missing_from_unusable_root(self):
+        def layout(tmp):
+            (tmp / "no-savedata" / "PSP").mkdir(parents=True)
+            (tmp / "empty" / "PSP" / "SAVEDATA").mkdir(parents=True)
+            for name in ("file-root", "file-psp/PSP", "file-savedata/PSP/SAVEDATA"):
+                path = tmp / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"ordinary file")
+
+        run = self._run_windows_case("list-root", layout)
+        self.assertEqual(run.stderr.count("savedata: LIST refused:"), 4)
+        self.assertEqual(run.stderr.count("could not resolve the Memory Stick folder"), 2)
+        self.assertIn("could not resolve the save folder", run.stderr)
 
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_refused_deletions_are_access_errors(self):
