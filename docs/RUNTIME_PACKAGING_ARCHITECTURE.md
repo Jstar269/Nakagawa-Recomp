@@ -459,8 +459,9 @@ rejected by the public-scope audit.
 
 Below the package entries, the compile phase shares objects between builds. Before
 Make compiles, the planner keys every object it plans from the compiler identity
-(driver hash and `gcc -v` report), the exact compile command with the build folder
-written as a placeholder (so the optimization level and every flag count), and the
+(the hashes of the driver, `cc1` and `as`, plus the `gcc -v` report), the exact
+compile command with the build folder written as a placeholder (so the
+optimization level and every flag count), and the
 preprocessed source. A cached object with that key is copied into place, and the
 compile writes the object's dependency file as Make would, so a later header change
 still rebuilds it. An object that is compiled is stored only when its key, taken
