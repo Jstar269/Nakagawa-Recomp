@@ -650,6 +650,20 @@ The live Makefile currently uses:
   adding a compressed disc image or a PSN package hashes every byte of it there, five to six
   times faster than at `-O0` on a 1 to 4 GiB file. `CMakeLists.txt` gives that file the same level, and
   `tools/test_build_system_parity.py` checks that the two agree.
+- **The UI units in the player:** the nk_ui sources and the player's screens (`PLAYER_NK_UI_SRCS`) are
+  compiled on their own at `NK_UI_OPT` (`-O2 -ffp-contract=off`, `mk/nk_ui.mk`), in the player, in its
+  UI test builds and in the UI selftests that compare the committed goldens (#4027). The launcher
+  lays out and draws on the CPU, and at `-O0` a frame of its background waves took about twice as
+  long (26 ms against 13 ms for a 480 x 270 frame on a Ryzen 9 5900X). `-ffp-contract=off` stops
+  the compiler joining a multiply and an add into one operation where the target has one (arm64),
+  which would round differently from x86-64. `CMakeLists.txt` sets the same options on the same
+  units and the parity test checks both. The same sources in a title's build keep `$(CFLAGS)`, so
+  `RUNTIME_OPT` and the package build's level still decide there.
+  A profile stamp named after the hash of each program's whole UI compile command (`.player-ui-flags-*`
+  in the build root: the options, the defines, the SDL3_ttf feature and the include paths) makes Make
+  rebuild the UI objects of the player, its UI test and the pseudo-launcher when any of them changes
+  and when it changes back, and the parity test reads the command each build system would run for
+  every one of these units.
 
 The opt-in guest-PC profiler uses an explicit occupied bit, so guest PC `0x00000000` is a valid
 profile key for zero-based images. Its bounded 64-probe lookup reports `lookup_drops` in every
