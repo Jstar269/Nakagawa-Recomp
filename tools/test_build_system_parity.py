@@ -1418,18 +1418,33 @@ class BuildSystemParityTests(unittest.TestCase):
         if not make or not python:
             self.skipTest("GNU Make and Python are required for the behavioural check")
         with tempfile.TemporaryDirectory() as tmp:
-            build_dir = Path(tmp) / "help-build"
+            build_root = Path(tmp) / "help-build"
+            build_dir = build_root / "probe"
+            command = [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
+                       f"BUILD_DIR={build_dir.as_posix()}"]
             proc = subprocess.run(
-                [make, "--no-print-directory", "help", f"BUILD_DIR={build_dir.as_posix()}"],
+                [*command, "help"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("help - list every public Make target", proc.stdout)
+            # Make can report success even when a parse-time shell command failed.
+            self.assertNotIn("build_profile:", proc.stderr)
             self.assertFalse(
-                build_dir.exists(),
+                build_root.exists(),
                 "make help created build state: "
-                + ", ".join(sorted(p.name for p in build_dir.rglob("*"))),
+                + ", ".join(sorted(p.name for p in build_root.rglob("*"))),
             )
+
+            # Even in a dry run, Make remakes included profile stamps for a build.
+            mixed = subprocess.run(
+                [*command, "-n", "help", "portable-core-objects"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(mixed.returncode, 0, mixed.stdout + mixed.stderr)
+            names = "\n".join(p.name for p in build_dir.iterdir())
+            for profile in ("codegen", "runtime", "recomp"):
+                self.assertRegex(names, rf"(?m)^\.{profile}-profile-[0-9a-f]{{20}}$")
 
 
 _RULE_LINE = re.compile(r"^([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*:(?![:=])[ \t]*(.*)$")

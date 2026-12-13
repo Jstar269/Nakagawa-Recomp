@@ -531,9 +531,8 @@ export NK_RUNTIME_PROFILE_ENTRIES := CFLAGS=$(CFLAGS)$(NEWLINE)GE_CFLAGS=$(GE_CF
 
 # profile_hash(ENTRIES_VAR, COMPILER): the parse-time hash of a build profile whose
 # entries are the newline-separated value of the exported ENTRIES_VAR, read from the
-# environment (--entries-env). Only a parse that creates no build directory (a clean
-# preview or an info-only parse) calls it; a build parse hashes every profile at once
-# below.
+# environment (--entries-env). Only a clean preview needs this fallback. Help
+# alone uses no profiles, and a build hashes all three at once below.
 profile_hash = $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(2)" --entries-env $(1) --file "$(CPU_STATE_ABI_HEADER)")
 
 # The codegen profile's entries never travel on a command line: EXTRA_ELF_ARGS names
@@ -554,8 +553,10 @@ _PROFILE_HASHES := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash-profiles --cod
 CODEGEN_PROFILE_HASH := $(word 1,$(_PROFILE_HASHES))
 RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))
 RECOMP_PROFILE_HASH := $(word 3,$(_PROFILE_HASHES))
-else
+else ifndef NK_INFO_ONLY
 CODEGEN_PROFILE_HASH := $(call profile_hash,NK_CODEGEN_PROFILE_ENTRIES,$(PYTHON))
+RUNTIME_PROFILE_HASH := $(call profile_hash,NK_RUNTIME_PROFILE_ENTRIES,$(CC))
+RECOMP_PROFILE_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(CC)" --entry "RECOMP_FLAGS=$(RECOMP_FLAGS)" --entry "TRACE=$(TRACE)" --entry "PERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)" $(RECOMP_LLVM_ENTRY_ARG) --file "$(CPU_STATE_ABI_HEADER)")
 endif
 CODEGEN_PROFILE_STAMP := $(BUILD_DIR)/.codegen-profile-$(CODEGEN_PROFILE_HASH)
 
