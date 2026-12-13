@@ -162,6 +162,7 @@ class CategorizeTests(unittest.TestCase):
         for prereq, family in cases.items():
             with self.subTest(prereq=prereq):
                 self.assertEqual(bgs._categorize(prereq, bd, "hst"), family)
+                self.assertEqual(bgs._categorize(prereq.replace("/", "\\"), bd, "hst"), family)
 
     def test_build_dir_prefix_wins_over_extension_rules(self) -> None:
         """A header under the build dir is a build product even when it ends in .h."""
@@ -295,8 +296,8 @@ class SnapshotContentTests(unittest.TestCase):
         self.assertEqual(snap["game"], "hst")
         self.assertIn("read-only", snap["method"])
 
-    def test_directory_named_like_an_object_adds_no_bytes(self) -> None:
-        """Only real object files count toward the object size total."""
+    def test_directory_named_like_an_object_is_not_counted(self) -> None:
+        """The object count and byte total cover the same files."""
         with tempfile.TemporaryDirectory() as td:
             bd = Path(td)
             (bd / "real.o").write_bytes(b"1" * 3)
@@ -304,6 +305,39 @@ class SnapshotContentTests(unittest.TestCase):
             (bd / "dir.o" / "inner.txt").write_bytes(b"1" * 50)
             snap = bgs.snapshot(bd, "hst")
         self.assertEqual(snap["outputs"]["object_bytes"], 3)
+        self.assertEqual(snap["outputs"]["object_count"], 1)
+
+    def test_mixed_separators_keep_prerequisites_in_their_families(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bd = root / "build" / "hst"
+            bd.mkdir(parents=True)
+            (bd / "a.d").write_text(
+                r"a.o: src\rt\a.c src\rt\b.h src/rt/b.h tests\fixtures\f.bin assets\a.bin "
+                r"build\hst\hst_recomp.c build\hst/other.h build\hst\portable-core\x.h",
+                encoding="utf-8",
+            )
+            old = bgs.ROOT
+            bgs.ROOT = root
+            try:
+                unit = bgs.snapshot(bd, "hst")["units"][0]
+            finally:
+                bgs.ROOT = old
+        self.assertEqual(unit["prereq_count"], 8)
+        self.assertEqual(
+            unit["prereqs"],
+            {
+                "runtime_source": ["src/rt/a.c"],
+                "runtime_header": ["src/rt/b.h"],
+                "data_or_fixture": ["assets/a.bin", "tests/fixtures/f.bin"],
+                "generated_source_or_header": ["build/hst/hst_recomp.c"],
+                "build_artifact": ["build/hst/other.h"],
+                "build_generated_or_objdir": ["build/hst/portable-core/x.h"],
+                "other_header": [],
+                "profile_stamp": [],
+                "other": [],
+            },
+        )
 
     def test_prereq_paths_are_normalised_and_sorted(self) -> None:
         """Windows-style separators in a prereq are reported with forward slashes, in sorted order."""
