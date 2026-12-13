@@ -311,10 +311,14 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_ADD);
             }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_OPEN_FOLDER, NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER), 0u)) {
-                result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
-                                (PlayerUiPrimaryAction)PLAYER_UI_SAVES_OPEN_FOLDER);
+            /* Android keeps saves in app-private storage. */
+            if (model->host != NK_HOST_ANDROID) {
+                const char *label = NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER);
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_OPEN_FOLDER, label, 0u)) {
+                    result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                                    (PlayerUiPrimaryAction)PLAYER_UI_SAVES_OPEN_FOLDER);
+                }
             }
             nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
             if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {

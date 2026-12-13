@@ -5740,6 +5740,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
+            model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
             model.rows = player->saves_rows;
