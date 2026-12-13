@@ -227,7 +227,8 @@ class CorpusPinTests(unittest.TestCase):
                     homebrew_corpus.validate(broken)
 
     def test_non_string_program_ids_are_refused(self) -> None:
-        for value in (None, 7, []):
+        invalid_ids: tuple[object, ...] = (None, 7, [])
+        for value in invalid_ids:
             with self.subTest(value=value):
                 broken = copy.deepcopy(self.corpus)
                 broken["programs"][0]["id"] = value
