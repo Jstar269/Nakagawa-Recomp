@@ -593,7 +593,7 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     adapters = gpu()
     lines.append("GPU and driver: " + (adapters[0] if adapters else "unknown"))
     lines.extend("                " + extra for extra in adapters[1:])
-    state, package_mtime_ns = _package_state(inputs)
+    state, package_times = _package_state(inputs)
     lines += [
         f"Title id: {inputs.title_id or 'none chosen'}",
         f"Title name: {inputs.title_name or 'none chosen'}",
@@ -610,29 +610,57 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
                 line += f"  last written {written:%Y-%m-%d %H:%M:%SZ}"
             except (OSError, OverflowError, ValueError):
                 line += "  last written time unknown"
-            if (entry.arcname.startswith("logs/game-") and package_mtime_ns is not None
-                    and entry.log_mtime_ns < package_mtime_ns):
-                line += "  (older than the package)"
+            # A game log names the title, not the variant that ran.
+            if (entry.arcname.startswith("logs/game-") and package_times
+                    and entry.log_mtime_ns < min(package_times)):
+                which = "the package" if len(package_times) == 1 else "all installed packages"
+                line += f"  (older than {which})"
         lines.append(line + ("  " + entry.note if entry.note else ""))
     return "\n".join(lines) + "\n"
 
 
-def _package_state(inputs: ReportInputs) -> tuple[str, int | None]:
-    """Report the selected title's package and its last write time without opening it."""
+def _package_for_title(name: str, title_id: str) -> bool:
+    """Match nk_title_manifest_package_dir_name, including a timing and hook pair."""
+    if os.path.normcase(name[:len(title_id)]) != os.path.normcase(title_id):
+        return False
+    suffix = name[len(title_id):]
+    if not suffix:
+        return True
+    if not suffix.startswith("-enhanced-"):
+        return False
+    variant = suffix.removeprefix("-enhanced-")
+    ids = variant.split("+")
+    return (len(variant) <= 64 and len(ids) <= 2 and len(set(ids)) == len(ids)
+            and all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", item) for item in ids))
+
+
+def _package_state(inputs: ReportInputs) -> tuple[str, list[int]]:
+    """Report the selected title's state and package times in ns, only if all are known."""
     if not inputs.title_id:
-        return "no title chosen", None
+        return "no title chosen", []
     root = inputs.user_data_root
-    modified = None
+    times: list[int] = []
+    unknown = False
     try:
-        marker = (root / "packages" / inputs.title_id / "package.json").stat()
-        modified = marker.st_mtime_ns if stat.S_ISREG(marker.st_mode) else None
-        state = "built" if modified is not None else "not built"
+        for folder in (root / "packages").iterdir():
+            if not _package_for_title(folder.name, inputs.title_id):
+                continue
+            try:
+                marker = (folder / "package.json").stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                unknown = True
+                continue
+            if stat.S_ISREG(marker.st_mode):
+                times.append(marker.st_mtime_ns)
     except (FileNotFoundError, NotADirectoryError):
-        state = "not built"
+        pass
     except OSError:
-        state = "unknown"
+        unknown = True
+    state = "built" if times else "unknown" if unknown else "not built"
     staged = (root / "titles" / inputs.title_id).is_dir()
-    return f"package {state}; game {'staged' if staged else 'not staged'}", modified
+    return f"package {state}; game {'staged' if staged else 'not staged'}", [] if unknown else times
 
 
 def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,

@@ -435,14 +435,60 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(about.count("older than the package"), 2 if age < 10 else 1)
 
     def test_about_does_not_infer_age_from_a_directory_or_another_title(self) -> None:
-        other = self.fx.package.parent.with_name("TEST000010")
-        other.mkdir()
-        self.fx.package.rename(other / "package.json")
+        self.fx.package.unlink()
+        for suffix in ("0", "-backup", "0-enhanced-fast", "-enhanced-", "-enhanced-.bad",
+                       "-enhanced-a+a", "-enhanced-a+b+c", "-enhanced-" + "a" * 65):
+            other = self.fx.package.parent.with_name("TEST00001" + suffix)
+            other.mkdir()
+            (other / "package.json").touch()
         os.utime(self.fx.logs / "game-TEST00001-last.txt", (1, 1))
         with self.written(build(self.fx.inputs())) as archive:
             about = archive.read("about.txt").decode()
         self.assertIn("package not built", about)
         self.assertNotIn("older than the package", about)
+
+    def test_about_compares_game_logs_with_every_installed_variant(self) -> None:
+        def about() -> str:
+            with self.written(build(self.fx.inputs())) as archive:
+                text = archive.read("about.txt").decode()
+            self.assertIn("package built", text)
+            return next(line for line in text.splitlines() if "game-TEST00001-last.txt" in line)
+
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (80, 80))
+        self.fx.package.unlink()
+        for variant in ("fast", "fast+hook"):
+            with self.subTest(variant=variant):
+                folder = self.fx.package.parent.with_name("TEST00001-enhanced-" + variant)
+                folder.mkdir()
+                enhanced = folder / "package.json"
+                enhanced.touch()
+                os.utime(enhanced, (100, 100))
+                self.assertIn("older than the package", about())
+                self.fx.package.touch()
+                os.utime(self.fx.package, (60, 60))
+                self.assertNotIn("older than", about())
+                os.utime(self.fx.package, (100, 100))
+                self.assertIn("older than all installed packages", about())
+                os.utime(enhanced, (60, 60))
+                self.assertNotIn("older than", about())
+                enhanced.unlink()
+                self.fx.package.unlink()
+
+    def test_about_skips_age_if_one_package_time_is_unavailable(self) -> None:
+        folder = self.fx.package.parent.with_name("TEST00001-enhanced-fast")
+        folder.mkdir()
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (80, 80))
+        original = Path.stat
+
+        def unavailable(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == folder / "package.json":
+                raise PermissionError()
+            return original(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(Path, "stat", unavailable), self.written(build(self.fx.inputs())) as archive:
+            about = archive.read("about.txt").decode()
+        self.assertIn("package built", about)
+        self.assertNotIn("older than", about)
 
     def test_without_a_title_the_newest_runtime_logs_are_taken(self) -> None:
         os.utime(self.fx.logs / "game-TEST00001-last.txt", (1, 1))
