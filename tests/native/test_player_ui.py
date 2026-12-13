@@ -10915,6 +10915,56 @@ class FirstRunRouteTests(unittest.TestCase):
                                   else "--launch-index must be a whole number", completed.stderr)
                     self.assertNotIn("SAMPLE", completed.stdout + completed.stderr)
 
+    def test_fresh_screenshot_checks_both_bundled_demos(self) -> None:
+        """#4270: the one frame a screenshot saves must not present unchecked demos as missing."""
+        with tempfile.TemporaryDirectory(prefix=".demo-shot-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            # Discovery looks beside the executable. Keep these packages out of the
+            # shared test player's sandbox, which must have no demos for other tests.
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            demos = scratch / "demos"
+            (demos / "images").mkdir(parents=True)
+            source = b"synthetic demo executable"
+            for disc_id, title_id in (("TEST00007", "showcase-scene-v1"),
+                                      ("TEST00008", "showcase-breakout-v1")):
+                synthetic_art_iso(demos / "images" / f"{disc_id}.iso", source_executable=source)
+                synthetic_ready_package(demos, source, disc_id=disc_id, title_id=title_id)
+
+            def capture(name: str, *, settle: bool = False, delay: bool = False) -> bytes:
+                shot = scratch / f"{name}.bmp"
+                env = self.scratch_env(scratch)
+                if delay:
+                    env["NK_UI_TEST_SCREENSHOT_DELAY_MS"] = "250"
+                args = (["--view=library", "--ui-test-events=", "--ui-test-wait-background",
+                         f"--ui-test-screenshot={shot}"] if settle else [f"--screenshot={shot}"])
+                run = subprocess.run(
+                    [str(exe), f"--user-data-root={scratch / name}",
+                     f"--runtime-root={scratch / 'runtime'}", *args],
+                    cwd=ROOT, env=env, capture_output=True, encoding="utf-8", errors="replace",
+                    timeout=120, check=False,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertTrue(shot.is_file(), run.stdout)
+                # The last status drawn for each demo, after any interactive frames.
+                shown = {disc: (pending, word) for disc, pending, word in re.findall(
+                    r"demo_status disc=(\S+) pending=(\d) text=\S+ (.+)", run.stdout)}
+                status = ("0", "READY") if settle else ("1", "CHECKING")
+                expected = {"TEST00008": status}
+                if name != "missing":
+                    expected["TEST00007"] = status
+                self.assertEqual(shown, expected, run.stdout)
+                return shot.read_bytes()
+
+            self.assertTrue(capture("fresh") == capture("delayed", delay=True),
+                            "a delay changed the demo screenshot")
+            capture("settled", settle=True)
+            # A genuinely missing package must still fail discovery.
+            (demos / "packages" / "TEST00007" / "package.json").unlink()
+            capture("missing")
+
     def test_screenshot_that_is_not_saved_fails_the_run(self) -> None:
         """Audit 2026-11-17: --screenshot logged a failed save and still exited 0, and a
         --width or --height of zero or less (read with atoi) went on to draw.

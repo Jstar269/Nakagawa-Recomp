@@ -6013,6 +6013,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (draw_list == NULL) return false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player_ui_report_enhanced_panel(player, draw_list);
+    /* The showcase cards draw their own status line (child 5). Observe its
+       actual text and the package check behind it, including on --screenshot. */
+    if (route == PLAYER_UI_ROUTE_LIBRARY) {
+        for (int i = 0; i < app->game_count; ++i) {
+            const GameRecord *game = &app->games[i];
+            if (!game->is_showcase_package) continue;
+            NkUiId status = nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(i), 5u);
+            for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+                const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+                if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != status) continue;
+                const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+                if (run && run->text) {
+                    printf("[PLAYER_UI_TEST] demo_status disc=%s pending=%d text=%.*s\n",
+                           game->disc_id, player_app_runtime_package_check_pending(app, game),
+                           (int)run->length, run->text);
+                }
+            }
+        }
+    }
 #endif
     {
         NkUiId focus_now = nk_ui_focused(player->ui);
