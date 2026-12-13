@@ -968,7 +968,7 @@ interlock is a SKIP that passes the target, and the hosted step fails on a dst-r
 A further step runs `gpu-ace-selftest` (Ace Mode's texture filtering: through-mode draws keep the PSP's
 sample points, a transformed linear draw gets the anisotropic sampler) and `gpu-mips-selftest` (host-built
 mip chains at render scales 4, 2 and 1, with 16x filtering and with mips off), then the mutants that must
-fail for their own reason: `gpu-mips-mutant`'s four, `tex-scale-gate-mutant` (texture scaling without its
+fail for their own reason: `gpu-mips-mutant`'s five, `tex-scale-gate-mutant` (texture scaling without its
 Ace gate) and `gpu-coherence-selftest-movie-mutant`'s three movie cells. A `SKIP` line in its log fails the
 step.
 `fsr3-pass-selftest` runs FSR 3's eight compute passes on
