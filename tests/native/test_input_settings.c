@@ -53,6 +53,44 @@ static void test_setenv(const char *name, const char *val) {
     native_test_set_env(name, val);
 }
 
+static void test_controller_name(void) {
+    static const struct {
+        const char *reported;
+        uint16_t vendor, product;
+        const char *expected;
+    } cases[] = {
+        {"Xbox One Controller", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"Xbox One Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
+        {"Xbox One Controller", 0x045e, 0x0b22, "Xbox Elite Series 2"},
+        {"Xbox Elite Wireless Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
+        {NULL, 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        /* Keep a specific SDL name even for a recognized pair. */
+        {"Xbox One Elite 2 Controller", 0x045e, 0x0b00, "Xbox One Elite 2 Controller"},
+        {"Xbox One Controller Custom", 0x045e, 0x0b00, "Xbox One Controller Custom"},
+        {"Xbox Elite Wireless Controller Series 2", 0x045e, 0x0b05,
+         "Xbox Elite Wireless Controller Series 2"},
+        /* The original Elite, another vendor and missing IDs do not identify a Series 2. */
+        {"Xbox One Controller", 0x045e, 0x02e3, "Xbox One Controller"},
+        {"Xbox One Controller", 0x1234, 0x0b00, "Xbox One Controller"},
+        {"Xbox One Controller", 0, 0x0b00, "Xbox One Controller"},
+        {"Xbox One Controller", 0x045e, 0, "Xbox One Controller"},
+        {"Xbox Elite Wireless Controller", 0x045e, 0x02e3, "Xbox Elite Wireless Controller"},
+        {"Xbox Elite Wireless Controller", 0x1234, 0x0b05, "Xbox Elite Wireless Controller"},
+        {"Xbox Elite Wireless Controller", 0, 0, "Xbox Elite Wireless Controller"},
+        {"Studio Pad", 0, 0, "Studio Pad"},
+        {"Xbox One Controller", 0x045e, 0x02ff, "Xbox One Controller"},
+        /* Unnamed pads use the localized fallback in each UI context. */
+        {NULL, 0, 0, ""},
+        {"", 0, 0, ""},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *name = input_settings_controller_name(cases[i].reported, cases[i].vendor,
+                                                          cases[i].product);
+        assert(strcmp(name, cases[i].expected) == 0);
+    }
+}
+
 /* -----------------------------------------------------------------------------
  * 1. Default Load
  * -------------------------------------------------------------------------- */
@@ -1953,6 +1991,7 @@ int main(void) {
     printf("Starting Nakagawa Native Player Input Settings Test Suite\n");
     printf("=================================================================\n");
 
+    test_controller_name();
     test_default_load();
     test_binding_words_fit();
     test_corrupt_file_load_diagnostic();
