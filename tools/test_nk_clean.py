@@ -831,6 +831,33 @@ class EntryPointWiringTests(unittest.TestCase):
         self.assertIn("$(if $(filter 1,$(INCLUDE_TITLE)),--include-title-outputs,)", recipe)
         self.assertIn("--older-than", recipe)
 
+    def test_make_preview_skips_profile_hashes_unless_a_build_is_requested(self) -> None:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("no make on PATH")
+        # Read the hashes' origins after the real Makefile. On Make 4.4 the
+        # unnecessary hashes succeed silently, so stderr alone cannot catch them.
+        profiles = ("CODEGEN_PROFILE_HASH", "RUNTIME_PROFILE_HASH", "RECOMP_PROFILE_HASH")
+        observe = "$(info profiles: " + " ".join(f"$(origin {p})" for p in profiles) + ")\n"
+        for extra in ([], ["help"], ["portable-core-objects"]):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "build"
+                proc = subprocess.run(
+                    [make, "--no-print-directory", "-n", "-f", "Makefile", "-f", "-",
+                     f"BUILD_ROOT={root.as_posix()}", f"BUILD_DIR={root.as_posix()}/ci",
+                     "GAME_NAME=ci", "CONFIRM=0", "clean-preview", *extra],
+                    cwd=ROOT, input=observe, capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("tools/nk_clean.py", proc.stdout)
+                self.assertNotIn("--yes", proc.stdout)
+                if "portable-core-objects" in extra:
+                    self.assertIn("profiles: file file file", proc.stdout)
+                else:
+                    self.assertNotIn("build_profile:", proc.stderr)
+                    self.assertIn("profiles: undefined undefined undefined", proc.stdout)
+                    self.assertFalse(root.exists())
+
     def test_make_confirms_only_from_its_command_line(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")
         if make is None:
