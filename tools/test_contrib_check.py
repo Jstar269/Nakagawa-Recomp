@@ -1890,6 +1890,51 @@ class TestGateStatusVocabulary(unittest.TestCase):
             self.assertEqual(contrib_check.docs_gate([page]).status, contrib_check.PASS)
         run.assert_called_once()
 
+    def test_markdown_uses_the_hosted_pin_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
+                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check.subprocess, "run") as run:
+            workflow = Path(tmp) / ".github/workflows/ci.yml"
+            workflow.parent.mkdir(parents=True)
+            for version in ("1.2.3", "4.5.6"):
+                package = f"markdownlint-cli2@{version}"
+                workflow.write_text(f"        run: npx --yes {package}\n", encoding="utf-8")
+                run.return_value = _Completed(0, f"markdownlint-cli2 v{version} (markdownlint v1.0.0)\n")
+                gate = contrib_check.markdown_gate(["docs/a.md", "tools/b.py", "page.mdx"])
+                self.assertEqual(run.call_args.args[0], [
+                    "npx", "--offline", "--no-install", package, "--no-globs", "docs/a.md", "page.mdx",
+                ])
+                self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+
+            # A different executable on PATH can still return zero. Check the lint run itself.
+            for banner in ("", "markdownlint-cli2 v4.5.60 (markdownlint v1.0.0)\n"):
+                run.return_value = _Completed(0, banner)
+                gate = contrib_check.markdown_gate(["docs/a.md"])
+                self.assertEqual(gate.status, contrib_check.FAIL)
+                self.assertIn("4.5.6", gate.detail)
+            run.return_value = _Completed(1, stderr="ENOTCACHED")
+            gate = contrib_check.markdown_gate(["docs/a.md"])
+            self.assertEqual(gate.status, contrib_check.FAIL)
+            self.assertIn("markdownlint-cli2@4.5.6", gate.detail)
+            self.assertIn("ENOTCACHED", gate.detail)
+
+    def test_markdown_refuses_a_missing_or_ambiguous_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
+                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check, "_run") as run:
+            workflow = Path(tmp) / ".github/workflows/ci.yml"
+            workflow.parent.mkdir(parents=True)
+            for body in (None, "  run: npx --yes markdownlint-cli2@latest\n",
+                         "  run: npx --yes markdownlint-cli2@1.2.3\n" * 2):
+                if body is not None:
+                    workflow.write_text(body, encoding="utf-8")
+                gate = contrib_check.markdown_gate(["docs/a.md"])
+                self.assertEqual(gate.status, contrib_check.FAIL)
+                self.assertIn("ci.yml", gate.detail)
+                run.assert_not_called()
+
     def test_a_runtime_change_runs_the_core_purity_gate(self) -> None:
         gate = contrib_check.purity_gate(["src/rt/hle.c"])
         self.assertEqual(gate.name, "core-purity")
