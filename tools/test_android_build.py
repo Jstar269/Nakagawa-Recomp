@@ -1243,6 +1243,7 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         self.assertEqual(application.get(f"{ANDROID_NS}description"), "@string/app_description")
         strings = self._strings()
         description = strings.get("app_description", "")
+        self.assertRegex(description, r"^[^.!?]+\.$", "Use one sentence for the app description")
         for fact in ("PSP games you own", "no game data", "Experimental on Android"):
             self.assertIn(fact, description)
         for name, text in strings.items():
