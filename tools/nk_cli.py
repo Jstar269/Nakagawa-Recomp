@@ -27,7 +27,7 @@ import tempfile
 import threading
 import traceback
 import time
-from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, Protocol, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, Protocol, TextIO, cast
 import zipfile
 import zlib
 
@@ -2981,6 +2981,21 @@ class _BuildProgressReporter:
                 self._log_stream.write("\n")
             self._log_stream.flush()
 
+    def log_output(self, text: str, stream: TextIO) -> None:
+        """Echo planner output only when the stream has a separate destination."""
+        self.log(text)
+        if self.is_json_stdout:
+            return
+        if self._log_stream is not None:
+            # The player also redirects stdout and stderr to --log-file.
+            try:
+                if os.path.sameopenfile(stream.fileno(), self._log_stream.fileno()):
+                    return
+            except (AttributeError, OSError, ValueError):
+                # A captured console stream may have no file descriptor.
+                pass
+        stream.write(text)
+
     def close(self) -> None:
         if self._saved_stdout is not None:
             sys.stdout = self._saved_stdout
@@ -4229,9 +4244,7 @@ def _package_codegen(st):
         else:
             import shlex
             cmd_line = "COMMAND: " + shlex.join(planner)
-        if not reporter.is_json_stdout:
-            print(cmd_line)
-        reporter.log(cmd_line)
+        reporter.log_output(cmd_line + "\n", sys.stdout)
 
     build_environment = _runtime_build_environment(
         instruction_trace=bool(getattr(args, "instruction_trace", False))
@@ -4271,13 +4284,9 @@ def _package_codegen(st):
         )
         stage_ms = int((time.perf_counter() - stage_started) * 1000)
         if staged.stdout:
-            reporter.log(staged.stdout)
-            if not reporter.is_json_stdout:
-                sys.stdout.write(staged.stdout)
+            reporter.log_output(staged.stdout, sys.stdout)
         if staged.stderr:
-            reporter.log(staged.stderr)
-            if not reporter.is_json_stdout:
-                sys.stderr.write(staged.stderr)
+            reporter.log_output(staged.stderr, sys.stderr)
         if staged.returncode != 0:
             if stage_observer is not None:
                 stage_observer("codegen", "FAIL", stage_ms)
@@ -4350,9 +4359,7 @@ def _package_compile(st):
                 check=False,
             )
     if completed.stdout:
-        reporter.log(completed.stdout)
-        if not reporter.is_json_stdout:
-            sys.stdout.write(completed.stdout)
+        reporter.log_output(completed.stdout, sys.stdout)
     if aot_stage_dir is not None and reuse_source is None:
         _record_aot_stage_decision(args, completed.stdout)
     if st.reuse_cache_stage:
@@ -4370,9 +4377,7 @@ def _package_compile(st):
                 int((time.perf_counter() - compile_started) * 1000),
             )
         if completed.stderr:
-            reporter.log(completed.stderr)
-            if not reporter.is_json_stdout:
-                sys.stderr.write(completed.stderr)
+            reporter.log_output(completed.stderr, sys.stderr)
         _report_planner_library_refusal(completed.stderr or "", reporter)
         if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
             completed.stderr + completed.stdout
