@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -1058,13 +1059,10 @@ class TestResolverGaps(unittest.TestCase):
             self._ref_resolve(pkg, words, data)
 
 class TestWordCountThreeBuildRefusal4218(unittest.TestCase):
-    """Known open bug #4218: validation accepts word_count 3..16, but the build refuses
-    every word_count except 1 and 2. This pins the current build refusal only; update
-    this test when #4218 is fixed. It tests nothing else about that mismatch."""
+    """Pin both the early refusal and the resolver's independent check."""
 
     def test_build_refuses_word_count_3_issue_4218(self) -> None:
-        # #4218: a synthetic site whose stock words are three addiu words. Validation
-        # accepts word_count 3 (range 1..16); the build resolver must refuse it, by name.
+        # The digest matches all three synthetic addiu words.
         words = {0x1000: 0x24020002, 0x1004: 0x24020002, 0x1008: 0x24020002}
         digest = compute_stock_words_digest([words[0x1000], words[0x1004], words[0x1008]])
         pkg: dict[str, Any] = {
@@ -1082,10 +1080,21 @@ class TestWordCountThreeBuildRefusal4218(unittest.TestCase):
                 return None
             return [words[addr + 4 * i] for i in range(count)]
 
+        reader = mock.Mock(wraps=read_words)
         with self.assertRaises(EnhancementPackageError) as ctx:
-            verify_and_resolve_sites(
-                pkg, executable_sha256="a" * 64, symbol_to_addr={"f": 0x1000},
-                read_words_fn=read_words)
+            verify_and_resolve_sites(pkg, executable_sha256="a" * 64, symbol_to_addr={"f": 0x1000},
+                                     read_words_fn=reader)
+        reader.assert_not_called()
+        self.assertIn("sites[0].word_count", str(ctx.exception))
+        self.assertIn("Only one-word sites and lui/ori float pairs have a defined rewrite", str(ctx.exception))
+
+        # Let the invalid declaration reach the resolver as if validation had missed it.
+        with mock.patch.object(enhancement_package, "validate_package", return_value=pkg):
+            with self.assertRaises(EnhancementPackageError) as ctx:
+                verify_and_resolve_sites(pkg, executable_sha256="a" * 64, symbol_to_addr={"f": 0x1000},
+                                         read_words_fn=reader)
+        reader.assert_called_once_with(0x1000, 3)
+        self.assertIn("sites[0](W3).word_count", str(ctx.exception))
         self.assertIn("Only one-word sites and lui/ori float pairs have a defined rewrite", str(ctx.exception))
 
 if __name__ == "__main__":
