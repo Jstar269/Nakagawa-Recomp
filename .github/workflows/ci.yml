@@ -3360,7 +3360,7 @@ jobs:
       # than skip, and a skipped test is not a pass either: the summary must be a bare OK.
       # The tests build the player themselves, so VULKAN_SDK names the UCRT64 Vulkan headers
       # as every other Windows step does, and MAKEFLAGS lets that build use the runner's cores.
-      # The --prepare cases share that player build. The Windows selftests lack Vulkan (#3299).
+      # The --prepare cases share the player built here with VULKAN_SDK set (#3299).
       - name: Run the homebrew import routes on the fixtures built from source
         if: contains(matrix.parts, 'homebrew')
         shell: msys2 {0}
