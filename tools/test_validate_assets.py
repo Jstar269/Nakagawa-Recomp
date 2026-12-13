@@ -502,15 +502,38 @@ class SgdStreamTests(ValidatorCliBase):
             "music/jingle.at3",
         )
         self.assertEqual(va._normalize_asset_path("/music/jingle.at3"), "music/jingle.at3")
+        self.assertEqual(
+            va._normalize_asset_path("/PSP_GAME/USRDIR2/music/jingle.at3"),
+            "psp_game/usrdir2/music/jingle.at3",
+        )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            sgd = Path(tmp) / "bgm.sgd"
-            sgd.write_bytes(b"SYNTHETIC\0PSP_GAME\\USRDIR\\music\\jingle.at3" + b"\0")
-            ok, msg = va.check_sgd_stream_links(
-                str(sgd), {"jingle.at3"}, {"music/jingle.at3"}
-            )
-            self.assertTrue(ok, msg)
-            self.assertEqual(msg, "OK (verified 1 stream references)")
+    def test_sgd_psp_stream_paths_match_in_full(self) -> None:
+        sgd = self.tree / "bgm.sgd"
+        for target in (
+            b"disc0:/PSP_GAME/USRDIR/music/jingle.at3",
+            b"/PSP_GAME/USRDIR/music/jingle.at3",
+            b"PSP_GAME\\USRDIR\\music\\jingle.at3",
+            b"music\\jingle.at3",
+        ):
+            with self.subTest(target=target):
+                sgd.write_bytes(b"SYNTHETIC\0" + target + b"\0")
+                ok, msg = va.check_sgd_stream_links(
+                    str(sgd), {"jingle.at3"}, {"music/jingle.at3"}
+                )
+                self.assertTrue(ok, msg)
+                self.assertEqual(msg, "OK (verified 1 stream references)")
+
+    def test_sgd_backslash_fallback_distinguishes_ambiguous_from_missing(self) -> None:
+        archive = _clean_tree(self.tree)
+        (archive / "bgm.sgd").write_bytes(b"SYNTHETIC\0other\\jingle.at3\0other\\ghost.at3\0")
+        _write_reference(self.ref, {})
+        proc = _run_validator(self.tree, self.ref)
+
+        self.assertEqual(proc.returncode, 1, _combined(proc))
+        self.assertIn(
+            r"Missing target stream files: other\ghost.at3 | ambiguous basename matches (kept): other\jingle.at3",
+            _combined(proc),
+        )
 
     def test_sgd_checks_all_supported_stream_extensions(self) -> None:
         """Stream link verification must guard .sgb, .vag, and .wav references, not only .at3."""
