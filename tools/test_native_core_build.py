@@ -186,6 +186,26 @@ class NativeCoreTestsContractTests(unittest.TestCase):
                     )
         self.assertGreater(checked, 50, "the dry run names too few test-binary links to check")
 
+    def test_linux_without_sdl3_skips_only_the_focused_media_prerequisite(self) -> None:
+        # Override discovery so both routes run on the same host, including a Windows builder.
+        linux = ("OS=", "HOST_KIND=Linux", "SDL3_DIR=", "NK_REQUIRE_SDL3=0", "native-core-tests")
+        absent = ("SDL3_PROVIDER=none", "SDL3_ERROR=missing")
+        full = _dry_run(*linux, "SDL3_PROVIDER=system", "SDL3_ERROR=")
+        subset = _dry_run(*linux, *absent)
+        skip = "SKIP psmf-media-focused-selftest"
+        self.assertTrue(any(skip in command for command in subset))
+        for source in ("src/rt/sched.c", "src/rt/audio_sdl3.c"):
+            self.assertFalse(any(source in command for command in subset), source)
+        media = "psmf_media_focused_selftest"
+        full_binaries = {name for name in _link_outputs(full) if not name.endswith(".o")}
+        self.assertIn(media, full_binaries)
+        self.assertEqual({name for name in _link_outputs(subset) if not name.endswith(".o")}, full_binaries - {media})
+        self.assertEqual(_test_runs(subset), [run for run in _test_runs(full) if media not in run])
+        for commands in (full, _dry_run(*linux, *absent, "NK_REQUIRE_SDL3=1"),
+                         _dry_run(*linux, *absent, "HOST_KIND=Darwin")):
+            self.assertFalse(any(skip in command for command in commands))
+            self.assertTrue(any(media in run and "--fuzz-iters 0" in run for run in _test_runs(commands)))
+
     def test_nk_ui_core_is_compiled_and_run_by_native_core_tests(self) -> None:
         compile_commands = [command for command in self.commands
                             if command.startswith("gcc") and "-o build/test_nk_ui_core" in command]
