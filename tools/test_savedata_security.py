@@ -345,18 +345,13 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 #define SR_HLE_THREAD_SELFTEST 1
 #endif
 #if defined(LOAD_LOOKUP_FAULT) && !defined(_WIN32)
-/* Fail SLOT00 directory lookups regardless of uid. LISTSAVE needs only the first
- * lookup at confirmation to fail so the subsequent SAVE can proceed. */
-static int g_load_lookup_fault;
-static int g_confirm_lookup_fault, g_confirm_faults;
+/* Refuse all lookups of SLOT00, or just the first one, independent of the runner's uid. */
+static int g_load_lookup_fault, g_load_lookup_once;
 int __real_openat(int dirfd, const char *path, int flags, ...);
 int __wrap_openat(int dirfd, const char *path, int flags, ...) {
-    if ((g_load_lookup_fault || g_confirm_lookup_fault) && (flags & O_DIRECTORY) &&
+    if ((g_load_lookup_fault || g_load_lookup_once) && (flags & O_DIRECTORY) &&
         !strcmp(path, "ULUS99999SLOT00")) {
-        if (g_confirm_lookup_fault) {
-            g_confirm_lookup_fault = 0;
-            g_confirm_faults++;
-        }
+        g_load_lookup_once = 0;
         errno = EACCES;
         return -1;
     }
@@ -1381,17 +1376,26 @@ static void check_listsave_recheck(const char *root) {
     SaveListEntry rows[2];
     uint32_t mode = 0;
     int focus = -1;
+    /* A reserved member stops SAVE before its own directory lookup. Only
+     * the list confirmation can consume this first fault. */
+    set_guest_string(PARAM + SDP_fileName, "PARAM.SFO");
+    CHECK(sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus) == 2 &&
+              !rows[0].exists, "open the empty row for the confirmation check");
+    g_load_lookup_once = 1;
+    CHECK(sr_savedata_execute_list_choice(PARAM, 0x600u, "SLOT00") == 0x80110388u,
+          "the reserved member must stop SAVE before its directory lookup");
+    CHECK(!g_load_lookup_once, "LISTSAVE skipped the confirmation lookup");
+
+    set_guest_string(PARAM + SDP_fileName, "DATA.BIN");
     int count = sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus);
     CHECK(mode == SD_LISTSAVE && count == 2 &&
               !strcmp(rows[0].name, "SLOT00") && !rows[0].exists &&
               !strcmp(rows[1].name, "SLOT01") && rows[1].exists,
           "LISTSAVE must show SLOT00 empty and SLOT01 occupied (%d rows)", count);
     CHECK(rename(held, slot) == 0, "restore SLOT00 while the list is open");
-    g_confirm_faults = 0;
-    g_confirm_lookup_fault = 1;
+    g_load_lookup_once = 1;
     uint32_t result = sr_savedata_execute_list_choice(PARAM, 0x600u, "SLOT00");
-    g_confirm_lookup_fault = 0;
-    CHECK(g_confirm_faults == 1, "expected one failed SLOT00 recheck, got %d", g_confirm_faults);
+    CHECK(!g_load_lookup_once, "expected a failed SLOT00 recheck");
     CHECK(result == 0, "LISTSAVE must publish the new save (0x%08x)", result);
 #else
     (void)root;
