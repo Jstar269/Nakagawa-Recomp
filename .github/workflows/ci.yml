@@ -3360,6 +3360,7 @@ jobs:
       # than skip, and a skipped test is not a pass either: the summary must be a bare OK.
       # The tests build the player themselves, so VULKAN_SDK names the UCRT64 Vulkan headers
       # as every other Windows step does, and MAKEFLAGS lets that build use the runner's cores.
+      # The --prepare cases share that player build. The Windows selftests lack Vulkan (#3299).
       - name: Run the homebrew import routes on the fixtures built from source
         if: contains(matrix.parts, 'homebrew')
         shell: msys2 {0}
@@ -3388,6 +3389,11 @@ jobs:
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_eboot_imports_and_builds_as_experimental \
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder \
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_second_folder_stop_keeps_folders_out_of_the_report \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_before_writing_anything \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_without_build_tools_stops_with_code_3 \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_build_failure_stops_with_code_4 \
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
 
