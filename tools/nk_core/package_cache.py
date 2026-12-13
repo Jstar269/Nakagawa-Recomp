@@ -1052,7 +1052,8 @@ def _compiler_executable(
 # executable: the compiler proper, the assembler and the linker. A toolchain update can
 # replace any one of them without changing the driver (binutils updates replace as and
 # ld alone), so each is named in the identity by its own content hash.
-COMPILER_PROGRAMS: tuple[str, ...] = ("cc1", "as", "ld")
+OBJECT_COMPILER_PROGRAMS: tuple[str, ...] = ("cc1", "as")
+COMPILER_PROGRAMS: tuple[str, ...] = (*OBJECT_COMPILER_PROGRAMS, "ld")
 
 
 def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> str | None:
@@ -1071,19 +1072,19 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
     return answer if completed.returncode == 0 and answer else None
 
 
-def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> str:
-    """``name:sha256`` of the program the driver runs for ``program``, or ``program:unavailable``.
+def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> str | None:
+    """``name:sha256`` of the program the driver runs for ``program``, or None if unavailable.
 
     The driver names the file it would run (``-print-prog-name``); a bare name back means
     it searches ``PATH``, as it would when compiling.
     """
     named = _compiler_query(executable, f"-print-prog-name={program}", env)
     if named is None:
-        return f"{program}:unavailable"
+        return None
     candidate = Path(named)
     resolved = str(candidate) if candidate.is_absolute() else shutil.which(named, path=env.get("PATH"))
     if resolved is None or not Path(resolved).is_file():
-        return f"{program}:unavailable"
+        return None
     return f"{Path(resolved).name}:{sha256_file(Path(resolved))}"
 
 
@@ -1111,7 +1112,8 @@ def compiler_identity(
         return f"{selected}:unavailable"
     version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
     parts = [f"{path.name}:{sha256_file(path)}", f"version={version}"]
-    parts.extend(_compiler_program(executable, program, env) for program in COMPILER_PROGRAMS)
+    parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
+                 for program in COMPILER_PROGRAMS)
     return "|".join(parts)
 
 
@@ -2349,7 +2351,7 @@ SHARED_LIBRARY_CACHE_ROOT_PARTS = ("cache", "shared-libraries")
 SHARED_LIBRARY_CACHE_DIR_ENV = "NK_SHARED_LIBRARY_CACHE_DIR"
 OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
-OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v1"
+OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
 _OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
@@ -2460,7 +2462,7 @@ def preprocess_command(command: CompileCommand) -> list[str]:
 def object_compiler_identity(
     compiler: str, *, environment: Mapping[str, str] | None = None
 ) -> str | None:
-    """The driver's hash plus its ``-v`` report (version, target and configuration)."""
+    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``."""
     env = dict(os.environ if environment is None else environment)
     executable = shutil.which(compiler, path=env.get("PATH"))
     if executable is None:
@@ -2473,7 +2475,13 @@ def object_compiler_identity(
         return None
     if completed.returncode != 0:
         return None
-    return f"{Path(executable).name}:{sha256_file(Path(executable))}\n{completed.stderr.strip()}"
+    parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip()]
+    for program in OBJECT_COMPILER_PROGRAMS:
+        identity = _compiler_program(executable, program, env)
+        if identity is None:
+            return None
+        parts.append(identity)
+    return "\n".join(parts)
 
 
 def object_cache_key(
