@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
@@ -297,6 +298,7 @@ class BundleEntry:
     arcname: str
     data: bytes
     note: str = ""
+    log_mtime_ns: int | None = None
 
 
 @dataclass
@@ -355,9 +357,10 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
         plan.skipped.append((label, reason))
         return None
     try:
-        size = path.stat().st_size
-        start = max(0, size - limit - _LOG_TAIL_MARGIN)
         with path.open("rb") as stream:
+            # A log may rotate. Take the size and time from the file we actually read.
+            info = os.fstat(stream.fileno())
+            start = max(0, info.st_size - limit - _LOG_TAIL_MARGIN)
             # Remember the byte order even when the retained window omits the BOM.
             encoding = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(stream.read(2))
             if encoding:
@@ -378,7 +381,7 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
     note = f"first {cut} bytes left out" if cut else ""
     if cut:
         text = f"[{cut} earlier bytes left out]\n" + text
-    return BundleEntry(label, text.encode("utf-8"), note)
+    return BundleEntry(label, text.encode("utf-8"), note, info.st_mtime_ns if label.startswith("logs/") else None)
 
 
 # A key naming a secret, or the console nickname the user chose (#2197), which can be a real
@@ -598,26 +601,74 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     adapters = gpu()
     lines.append("GPU and driver: " + (adapters[0] if adapters else "unknown"))
     lines.extend("                " + extra for extra in adapters[1:])
+    state, package_times = _package_state(inputs)
     lines += [
         f"Title id: {inputs.title_id or 'none chosen'}",
         f"Title name: {inputs.title_name or 'none chosen'}",
         f"Region: {inputs.region or disc_region(inputs.title_id) or 'unknown'}",
-        f"Package state: {package_state(inputs)}",
+        f"Package state: {state}",
         "",
         "Files in this report:",
     ]
-    lines.extend(f"  {e.arcname}  ({len(e.data)} bytes){('  ' + e.note) if e.note else ''}" for e in entries)
+    for entry in entries:
+        line = f"  {entry.arcname}  ({len(entry.data)} bytes)"
+        if entry.log_mtime_ns is not None:
+            try:
+                written = _dt.datetime.fromtimestamp(entry.log_mtime_ns // 1_000_000_000, _dt.timezone.utc)
+                line += f"  last written {written:%Y-%m-%d %H:%M:%SZ}"
+            except (OSError, OverflowError, ValueError):
+                line += "  last written time unknown"
+            # A game log names the title, not the variant that ran.
+            if (entry.arcname.startswith("logs/game-") and package_times
+                    and entry.log_mtime_ns < min(package_times)):
+                which = "the package" if len(package_times) == 1 else "all installed packages"
+                line += f"  (older than {which})"
+        lines.append(line + ("  " + entry.note if entry.note else ""))
     return "\n".join(lines) + "\n"
 
 
-def package_state(inputs: ReportInputs) -> str:
-    """Whether the title has a built package and a staged game, by name only."""
+def _package_for_title(name: str, title_id: str) -> bool:
+    """Match nk_title_manifest_package_dir_name, including a timing and hook pair."""
+    if os.path.normcase(name[:len(title_id)]) != os.path.normcase(title_id):
+        return False
+    suffix = name[len(title_id):]
+    if not suffix:
+        return True
+    if not suffix.startswith("-enhanced-"):
+        return False
+    variant = suffix.removeprefix("-enhanced-")
+    ids = variant.split("+")
+    return (len(variant) <= 64 and len(ids) <= 2 and len(set(ids)) == len(ids)
+            and all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", item) for item in ids))
+
+
+def _package_state(inputs: ReportInputs) -> tuple[str, list[int]]:
+    """Report the selected title's state and package times in ns, only if all are known."""
     if not inputs.title_id:
-        return "no title chosen"
+        return "no title chosen", []
     root = inputs.user_data_root
-    built = any((root / "packages").glob(f"{inputs.title_id}*")) if (root / "packages").is_dir() else False
+    times: list[int] = []
+    unknown = False
+    try:
+        for folder in (root / "packages").iterdir():
+            if not _package_for_title(folder.name, inputs.title_id):
+                continue
+            try:
+                marker = (folder / "package.json").stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                unknown = True
+                continue
+            if stat.S_ISREG(marker.st_mode):
+                times.append(marker.st_mtime_ns)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        unknown = True
+    state = "built" if times else "unknown" if unknown else "not built"
     staged = (root / "titles" / inputs.title_id).is_dir()
-    return f"package {'built' if built else 'not built'}; game {'staged' if staged else 'not staged'}"
+    return f"package {state}; game {'staged' if staged else 'not staged'}", [] if unknown else times
 
 
 def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
