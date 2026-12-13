@@ -334,7 +334,7 @@ HELP_DESCRIPTION_clean-fixtures := remove smoke, cosimulation, and oracle artifa
 HELP_DESCRIPTION_tidy := remove intermediates while preserving linked binaries
 HELP_DESCRIPTION_distclean := remove intermediates and ephemeral build logs
 HELP_DESCRIPTION_clean-all := remove all build and fixture outputs
-HELP_DESCRIPTION_clean-preview := preview allowlisted workspace clean (CONFIRM=1 to apply)
+HELP_DESCRIPTION_clean-preview := preview allowlisted workspace clean alone or with help (CONFIRM=1 to apply)
 HELP_DESCRIPTION_verify := compare generated output against external oracle data
 HELP_DESCRIPTION_selftest := run the runtime selftest
 HELP_DESCRIPTION_strbuf-selftest := run the checked-formatting selftest
