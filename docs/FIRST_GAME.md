@@ -58,9 +58,11 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 
 ## 3. Extract and start
 
-Right-click the checked ZIP, choose **Extract All** and extract everything into a new folder you can find again.
-Open the folder, then its `bin` folder, and start `nakagawa_player.exe`. Leave the other extracted files where they
-are ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
+Right-click the checked ZIP, choose **Extract All** and pick a new folder you can find again. The ZIP includes
+thousands of small files, so this can take a few minutes. Wait for Windows to finish extracting them.
+
+Open the new folder, then its `bin` folder, and start `nakagawa_player.exe`. Leave the other extracted files where
+they are ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
 
 The player is not code-signed, so Windows SmartScreen may show a warning the first time. That warning is about the
 missing publisher signature. Do the checks in section 2 first, and do not turn SmartScreen off. If your antivirus
