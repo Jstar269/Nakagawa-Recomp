@@ -9358,8 +9358,13 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
         }
         return player_app_start_android_export(app, game_index);
     }
-    /* On a refusal the state helper has already opened the actionable card. */
-    return player_app_start_package_build(app, game_index);
+    /* The queue adopts the build generation on its next step, after this fetch.
+       A pending entry for the same game can still be built from its own page. */
+    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, &app->games[game_index]);
+    bool queued = app->rebuild_queue.active && entry && entry->state == PLAYER_REBUILD_ACTIVE &&
+                  app->rebuild_queue.build_generation == 0 &&
+                  player_app_build_session_is_prerequisite_fetch(app);
+    return player_app_start_package_build_view(app, game_index, !queued, NULL);
 }
 
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app) {
