@@ -760,6 +760,48 @@ class AndroidAppContractTests(unittest.TestCase):
                       "    JNIEnv *env, jclass cls) {\n    (void)cls;\n    (void)android_import_environment(env);",
                       posix)
 
+    def test_the_cutout_insets_reach_the_presenter_by_name_and_order(self) -> None:
+        """#4038: the title window covers the display cutout, so the presenter keeps the picture
+        clear of it from the insets NakagawaHost.Surface records. Nothing but these strings joins
+        the two halves: a renamed field or a changed bit order puts the picture back under the
+        cutout with no error but a line in the log."""
+        java = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("static final class Surface extends SDLSurface {", java)
+        self.assertIn("static volatile long sCutoutInsets;", java)
+        self.assertIn("return field(left) | field(top) << 16 | field(right) << 32 | field(bottom) << 48;",
+                      java)
+        self.assertIn("cutout.getSafeInsetLeft(),\n                    cutout.getSafeInsetTop(), "
+                      "cutout.getSafeInsetRight(), cutout.getSafeInsetBottom())", java)
+        reader = sdl3vk[sdl3vk.index("static Sdl3VkInsets sdl3vk_android_cutout(void) {"):]
+        reader = reader[:reader.index("\n}\n")]
+        self.assertIn('"io.github.jstar269.nakagawa.NakagawaHost$Surface"', reader)
+        self.assertIn('GetStaticFieldID(env, found, "sCutoutInsets", "J")', reader)
+        self.assertIn("{ (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),\n"
+                      "                              (int)((packed >> 32) & 0xFFFFu), "
+                      "(int)((packed >> 48) & 0xFFFFu) }", reader)
+        # Sdl3VkInsets lists left, top, right, bottom, the order the reader fills it in.
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.h").read_text(encoding="utf-8")
+        self.assertIn("typedef struct {\n    int left, top, right, bottom;\n} Sdl3VkInsets;", header)
+        # The pictures it reaches: the reader runs on every input poll, and the window present
+        # and the pause menu's frame place the picture with the insets. The capture selftest
+        # checks the first two on the production present; gui.c is not in that binary.
+        poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
+        poll = poll[:poll.index("\n}\n")]
+        self.assertIn("sdl3vk_refresh_cutout();", poll)
+        present = sdl3vk[sdl3vk.index("static int present_common(VkImage src, int srcw, int srch, "
+                                      "const uint32_t *upload) {"):]
+        present = present[:present.index("\n}\n")]
+        self.assertIn("Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);", present)
+        self.assertNotIn("sdl3vk_present_plan(", present)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        pause = gui[gui.index("static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {"):]
+        pause = pause[:pause.index("\n}\n")]
+        self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
+                      "                                                               "
+                      "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
+
     def test_reduce_motion_follows_remove_animations(self) -> None:
         """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
         The setting puts the animator duration scale at 0, which ValueAnimator.areAnimatorsEnabled
