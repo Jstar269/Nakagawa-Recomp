@@ -41,7 +41,13 @@ Install with `sudo apt update && sudo apt install`:
 - SDL3 3.4.22. When the distribution does not package SDL3, build the pinned
   3.4.22 source revision into `/usr/local`:
 
-SDL3 from source (when `libsdl3-dev` is unavailable):
+On Debian or Ubuntu releases that provide it, install libsdl3-dev.
+On Fedora, `sudo dnf install SDL3-devel` installs the
+[Fedora SDL3 development package](https://packages.fedoraproject.org/pkgs/SDL3/SDL3-devel/).
+Check the installed version with `pkg-config --modversion sdl3`. If the packaged version does
+not match the pin above for development, use the source build below.
+
+SDL3 from source (when the distribution package is unavailable or does not match the pin):
 
 ```bash
 git init SDL
