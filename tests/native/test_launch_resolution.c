@@ -5539,12 +5539,31 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
     assert(nk_platform_mkdir_p(path));
     memstick_fixture_path(file, path, "DATA.BIN");
     write_file_utf8(file, "later save");
-    assert(nk_memstick_savedata_bring_in_offer(saves, "TEST02001", &offer) ==
-           NK_MEMSTICK_COLLISION_COPIED);
+    /* The receipt is this STAGE leg's deepest path. The offer must name it even before
+       Bring In checks whether the host can publish it (#4227). */
+    size_t deepest;
+    const bool fits = memstick_bring_in_fits(&paths, "TEST02001", "BETA00001", "DATA.BIN",
+                                            false, &deepest);
+    const NkMemstickCollisionResult offered =
+        nk_memstick_savedata_bring_in_offer(saves, "TEST02001", &offer);
+    if (deepest >= NK_MAX_PATH) {
+        assert(offered == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(offered), "BRING_IN_PATH_TOO_LONG"));
+        assert_file_text(file, "later save");
+        memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/BETA00001");
+        assert(nk_platform_path_missing(path));
+        memstick_fixture_path(path, paths.migration, "bring-in/test02001");
+        assert(nk_platform_path_missing(path));
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP memstick-bring-in-full: the offer returned BRING_IN_PATH_TOO_LONG "
+               "for a %lu-character receipt (#4227). Rerun with a shorter TEMP or TMPDIR\n",
+               (unsigned long)deepest);
+        return;
+    }
+    assert(offered == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "BETA00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE &&
            offer.kind == NK_MEMSTICK_UNIT_TREE && !strcmp(offer.parent, "PSP/SAVEDATA"));
-    size_t deepest;
-    if (!memstick_bring_in_fits(&paths, "TEST02001", "BETA00001", "DATA.BIN", false, &deepest)) {
+    if (!fits) {
         memstick_bring_in_skip_leg("memstick-bring-in-full", saves, "TEST02001", &paths, &offer,
                                    deepest);
         return;
