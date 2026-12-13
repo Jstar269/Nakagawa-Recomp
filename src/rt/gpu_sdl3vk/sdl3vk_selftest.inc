@@ -2087,44 +2087,49 @@ static int sdl3vk_touch_controls_selftest(void) {
             (void)mbtn_test_sample(&lx, &ly);
             (void)sdl3vk_take_pause_request();
 
-            /* A device with exactly one axis and no hat (the remote's buttons): one axis is not a
-             * stick, so it is not a game controller, and touch stays on as for the remote. */
-            SDL_VirtualJoystickDesc one_axis = remote;
-            one_axis.naxes = 1;
-            one_axis.name = "Nakagawa touch selftest one-axis pad";
-            /* Removing the hat pad can hand control to another gamepad. Leave the slot free
-             * for the one-axis pad's ADDED event. Its removal will pick up any remaining pad. */
-            if (s_pad) {
-                SDL_CloseGamepad(s_pad);
-                s_pad = NULL;
-                touch_pad_follow_pad();
+            /* With the remote's buttons and no hat, one axis leaves touch on and two axes
+             * make a stick that takes over. Check both sides of the boundary. */
+            for (int axes = 1; axes <= 2; axes++) {
+                const bool touch_expected = axes == 1;
+                SDL_VirtualJoystickDesc axis_pad = remote;
+                axis_pad.naxes = (Uint16)axes;
+                axis_pad.axis_mask = (1u << axes) - 1u;
+                axis_pad.name = "Nakagawa touch selftest axis pad";
+                /* Removing the previous pad can select another gamepad. Leave the slot free
+                 * for this pad's ADDED event. Removal will pick up any remaining pad. */
+                if (s_pad) {
+                    SDL_CloseGamepad(s_pad);
+                    s_pad = NULL;
+                    touch_pad_follow_pad();
+                }
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 43, cross_x, cross_y);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(seen & cross, "Cross was not held before the %d-axis pad connected", axes);
+                const SDL_JoystickID aid = SDL_AttachVirtualJoystick(&axis_pad);
+                TOUCH_CHECK(aid != 0, "the virtual %d-axis pad is unavailable: %s", axes, SDL_GetError());
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == aid,
+                            "the active gamepad is not the virtual %d-axis pad", axes);
+                SDL_Joystick *axis_joy = s_pad ? SDL_GetGamepadJoystick(s_pad) : NULL;
+                TOUCH_CHECK(axis_joy && SDL_GetNumJoystickAxes(axis_joy) == axes &&
+                                SDL_GetNumJoystickHats(axis_joy) == 0,
+                            "the active joystick must have %d axes and no hat", axes);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(((seen & cross) != 0) == touch_expected,
+                            "wrong held Cross state as the %d-axis pad connected (0x%x)", axes, seen);
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 44, circle_x, circle_y);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 44, circle_x, circle_y);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(((seen & circle) != 0) == touch_expected,
+                            "wrong Circle tap state with the %d-axis pad connected (0x%x)", axes, seen);
+                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == touch_expected,
+                            "wrong touch pad visibility with the %d-axis pad connected", axes);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 43, cross_x, cross_y);
+                (void)mbtn_test_sample(&lx, &ly);
+                if (aid) SDL_DetachVirtualJoystick(aid);
+                (void)mbtn_test_sample(&lx, &ly);
+                (void)sdl3vk_take_pause_request();
             }
-            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 43, cross_x, cross_y);
-            (void)mbtn_test_sample(&lx, &ly);
-            const SDL_JoystickID aid = SDL_AttachVirtualJoystick(&one_axis);
-            TOUCH_CHECK(aid != 0, "the virtual one-axis pad is unavailable: %s", SDL_GetError());
-            (void)mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == aid,
-                        "the active gamepad is not the virtual one-axis pad");
-            SDL_Joystick *axis_joy = s_pad ? SDL_GetGamepadJoystick(s_pad) : NULL;
-            TOUCH_CHECK(axis_joy && SDL_GetNumJoystickAxes(axis_joy) == 1 &&
-                            SDL_GetNumJoystickHats(axis_joy) == 0,
-                        "the active joystick must have exactly one axis and no hat");
-            seen = mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK(seen & cross, "a finger held on Cross as a one-axis pad connected was let go "
-                        "(0x%x)", seen);
-            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 44, circle_x, circle_y);
-            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 44, circle_x, circle_y);
-            seen = mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK(seen & circle, "with a one-axis pad connected a tap on Circle was not seen "
-                        "(0x%x)", seen);
-            TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
-                        "the pad hides with a one-axis pad connected");
-            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 43, cross_x, cross_y);
-            (void)mbtn_test_sample(&lx, &ly);
-            if (aid) SDL_DetachVirtualJoystick(aid);
-            (void)mbtn_test_sample(&lx, &ly);
-            (void)sdl3vk_take_pause_request();
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
