@@ -88,6 +88,17 @@ mingw32-make --no-print-directory display-smoke
 
 ## Recreate the package
 
+Start from the fresh clone above. The full-history check visits every local ref, including stashes,
+so a long-lived development checkout can make it much slower.
+
+Before running the recipe, set `$env:TEMP` in this PowerShell session to an existing, writable folder
+with a short absolute path near a drive root. Do not change the system-wide setting. Both layouts
+are built beneath this directory before the ZIP is written. The default per-user temp directory can
+make the staging path too long for Git for Windows. If the export stops at `git add .` with exit code
+128 and the staging path is long, use a shorter temp path and start again with a new artifact directory.
+[Issue #4194](https://github.com/Jstar269/Nakagawa-Recomp/issues/4194) records why the second layout
+can fail even if the first succeeds.
+
 The binary staging step passes `-ExcludeOptionalFonts` to `tools/copy_build_assets.ps1`, so the optional repository font directory is not copied into the attested bundle.
 
 The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.2) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`, which with `--require-identical` also fails unless `dist/bin/SDL3.dll` has the bytes of the locked UCRT64 install's `SDL3.dll` (`STAGED_FILE_MISMATCH`, or `STAGED_FILE_UNREADABLE` when one of the two cannot be read); a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.

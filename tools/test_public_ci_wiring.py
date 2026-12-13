@@ -3522,9 +3522,24 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("command -v git\n", step)
         self.assertIn('(cd "$dir" && sha256sum --check --strict SHA256SUMS)', step)
         self.assertIn('if [ "$built_from" != "$SR_SOURCE_COMMIT" ]; then', step)
-        self.assertIn("test_homebrew_eboot_imports_and_builds_as_experimental", step)
-        self.assertIn("test_homebrew_finds_its_own_files_in_its_memory_stick_folder", step)
-        self.assertIn("test_homebrew_second_folder_stop_keeps_folders_out_of_the_report", step)
+        # #3299: the --prepare cases need this step's player build too. Pin the
+        # arguments passed to the invocation whose summary the step checks.
+        invocation = _matched(re.search(
+            r'^ +PYTHONPATH=tools "\$py" -m unittest -v (.+) 2>&1 \| tee "\$log"$',
+            step.replace("\\\n", ""), re.MULTILINE,
+        ))
+        self.assertCountEqual(invocation.group(1).split(), [
+            f"test_player_package_route.TestPlayerPackageRoute.{method}" for method in (
+                "test_homebrew_eboot_imports_and_builds_as_experimental",
+                "test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+                "test_homebrew_second_folder_stop_keeps_folders_out_of_the_report",
+                "test_prepare_refuses_another_disc_before_writing_anything",
+                "test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing",
+                "test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
+                "test_prepare_without_build_tools_stops_with_code_3",
+                "test_prepare_build_failure_stops_with_code_4",
+            )
+        ])
         # A skip is not a pass.
         self.assertIn("tail -n 1 \"$log\" | tr -d '\\r' | grep -qx 'OK'", step)
         self.assertIn("    SR_SOURCE_COMMIT: ${{ github.sha }}", "\n".join(windows))
