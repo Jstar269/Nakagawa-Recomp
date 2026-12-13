@@ -549,14 +549,161 @@ A physical arm64 phone (Android 10 or later) can run the debug APK. Two routes:
 | A. Install the CI build on the phone | A GitHub sign-in on the phone | The launcher only |
 | B. Install from the PC with `adb` | A USB cable, and the PC build above for the showcase demos | The launcher, the showcase demos, and a log to attach |
 
-The debug APK is signed with a throwaway key, a different one for every build. To install a
-newer APK from another build, uninstall the old one first. Uninstalling deletes the app's
-`Nakagawa/` folder, and with it every disc, package, setting and save you added
-([Storage](#storage)). Android's backup and device-to-device transfer do not copy them, because the
-app turns both off ([Backup](#what-the-device-and-the-stores-read)). Android asks at uninstall
-whether to keep the app's data, but no one has tested whether an APK signed with another key can
-then use it, and no way to back up and restore the app's files has been tested, so do not count on
-either. If the app holds a save or a setup you want to keep, do not uninstall it.
+**Keep the old app if it holds a save or setup you want.** Android will not install an
+update signed with a different key over it. Debug builds from separate machines or CI runs
+may have different keys. Uninstalling can delete every disc, package, setting and save you
+added ([Storage](#storage)). Android's cloud backup and device transfer are off
+([Backup](#what-the-device-and-the-stores-read)). Do not rely on the uninstall prompt to keep
+files across a change of signing key.
+
+### Copy a debug installation to a second device
+
+This manual route requires a PC, a second device or emulator with an empty installation,
+and two **debuggable** APKs. It does not require uninstalling anything. It cannot read a release
+app or a device that disables `run-as`. In either case, keep the original installation.
+Use the standard app ID `io.github.jstar269.nakagawa` on primary Android user 0 on both
+systems. This procedure does not cover other users or work profiles. Use only your own local
+backup. The archive contains private files, including logs and any games
+and saves in the player folder. Keep it outside the repository and cloud storage.
+
+1. Finish saving, exit the game and wait for imports and builds to finish. Leave both apps
+   closed. The script stops the selected app. Avoid using the devices during the copy.
+2. On the PC, use a new private folder with room for two full copies. Install Android Platform
+   Tools and Python 3.11 or later. Set up USB debugging as in [route B](#route-b-install-from-the-pc-with-adb).
+   Check `adb devices -l`. Identify the two serials and confirm that each shows `device`.
+   Stop if either is unclear. Save the code below as `nakagawa-copy.py`.
+3. Replace `SOURCE` in `python nakagawa-copy.py backup SOURCE Nakagawa.tar` with the old
+   device's serial. Wait for **Verified** and a file count. Keep both `Nakagawa.tar` and
+   `Nakagawa.tar.sha256`. The script compares the PC copy with a SHA-256 digest calculated on Android.
+   It also compares file names and contents from two reads, including hidden files.
+   It covers the complete `files/Nakagawa` folder. It excludes files outside it,
+   such as the APK's bundled demos, the package import inbox and original images elsewhere.
+4. Replace `DESTINATION` below with the **second** serial. Check that
+   `adb -s DESTINATION shell pm list packages io.github.jstar269.nakagawa` returns no packages.
+   If it lists any, stop. Install with `adb -s DESTINATION install app-debug.apk`.
+   Do not open the new app yet. Library entries may contain absolute paths.
+   Run `python nakagawa-copy.py restore DESTINATION Nakagawa.tar`. The
+   script checks the archive digest, requires an empty destination and reads back the restored
+   files. Wait for **Verified** and the same count before launching the player.
+5. Check your library, settings, packages and saves in the second app. Keep the original and
+   backup until you have confirmed everything you need. A matching file count alone cannot
+   establish that a game can load its save.
+
+On any error, stop. Keep the original, archive and receipt. For a failed backup, start again
+with a new name. Never replace a missing or mismatched receipt with a new checksum. For an
+interrupted restore, leave the partial copy alone and retry with the verified archive on a
+fresh, empty installation. The script does not merge two installations.
+
+#### Python script for the local copy
+
+```python
+import hashlib
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+_, mode, serial, filename = sys.argv
+if not serial or mode not in ("backup", "restore"):
+    sys.exit("Use backup or restore, a device serial and an archive name.")
+archive = Path(filename)
+receipt = Path(filename + ".sha256")
+app = "io.github.jstar269.nakagawa"
+adb = ["adb", "-s", serial, "shell", "-T"]
+
+
+def local(*args, **streams):
+    return subprocess.run(adb + ["run-as", app, *args], check=True, **streams)
+
+
+def readback(out):
+    command = ["adb", "-s", serial, "exec-out", "run-as", app,
+               "tar", "-cf", "-", "-C", "files", "Nakagawa"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as transfer:
+        shutil.copyfileobj(transfer.stdout, out)
+        if transfer.wait():
+            sys.exit("Read failed. Stop.")
+    out.seek(0)
+    verify = "'set -o pipefail && cd files && tar -cf - Nakagawa | sha256sum'"
+    remote = local("sh", "-c", verify, stdout=subprocess.PIPE).stdout.split()
+    if not remote or digest(out) != remote[0].decode():
+        sys.exit("Device and PC copies differ. Stop.")
+    out.seek(0)
+    return inventory(out)
+
+
+def digest(stream):
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def inventory(stream):
+    items = {}
+    with tarfile.open(fileobj=stream, mode="r:") as tar:
+        for entry in tar:
+            path = PurePosixPath(entry.name)
+            if (not path.parts or path.parts[0] != "Nakagawa" or ".." in path.parts
+                    or path in items or not (entry.isfile() or entry.isdir())):
+                sys.exit("Unexpected entry. Stop.")
+            items[path] = digest(tar.extractfile(entry)) if entry.isfile() else None
+    if not any(items.values()):
+        sys.exit("No files. Stop.")
+    return items
+
+
+def stop_player():
+    user = subprocess.check_output(adb + ["am", "get-current-user"]).strip()
+    if user != b"0":
+        sys.exit("Use the primary Android user only.")
+    local("pwd")
+    subprocess.run(adb + ["am", "force-stop", "--user", "0", app], check=True)
+
+
+with tempfile.TemporaryFile(dir=archive.parent) as check:
+    if mode == "backup":
+        if receipt.exists():
+            sys.exit("Choose a new name.")
+        with archive.open("x+b") as out:
+            stop_player()
+            expected = readback(out)
+        if readback(check) != expected:
+            sys.exit("The two reads disagree. Keep the original.")
+        with archive.open("rb") as src, receipt.open("x") as note:
+            if inventory(src) != expected:
+                sys.exit("Backup mismatch. Stop.")
+            src.seek(0)
+            print(digest(src), file=note)
+    else:
+        with archive.open("rb") as src:
+            if digest(src) != receipt.read_text().strip():
+                sys.exit("Backup mismatch. Stop.")
+            src.seek(0)
+            expected = inventory(src)
+            stop_player()
+            local("mkdir", "-p", "files")
+            if local("ls", "-A", "files", stdout=subprocess.PIPE).stdout:
+                sys.exit("Destination is in use. Stop.")
+            src.seek(0)
+            command = ["adb", "-s", serial, "exec-in", "run-as", app,
+                       "tar", "-xf", "-", "-C", "files"]
+            with subprocess.Popen(command, stdin=subprocess.PIPE) as transfer:
+                shutil.copyfileobj(src, transfer.stdin)
+                transfer.stdin.close()
+                if transfer.wait():
+                    sys.exit("Write failed. Stop.")
+        if readback(check) != expected:
+            sys.exit("Restore mismatch. Keep both copies and stop.")
+print("Verified", sum(value is not None for value in expected.values()), "files.")
+```
+
+**What was tested.** Two Android 17 emulators with differently signed debug APKs copied 63
+synthetic and project demo files. The restored library displayed its test entry and Game
+volume showed 37%. The player's own **Back up saves** action made a new ZIP containing the
+original 21 test bytes. A truncated archive and an occupied destination were refused. The
+disc and package files matched byte for byte. The test entry needed setup on both systems,
+so this does not verify playing an imported package, loading a save in a game, or restoring
+after an uninstall on a physical device.
 
 ### Route A: install the CI build, no PC
 
