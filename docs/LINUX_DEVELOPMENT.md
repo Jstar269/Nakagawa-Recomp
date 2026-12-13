@@ -92,8 +92,14 @@ does not check SDL3, Vulkan or PSPDEV. The `run` and `all` scopes still need Win
 
 ## What works today
 
-Last verified on Ubuntu 24.04 with gcc 13.3.0, SDL tag `release-3.4.20`, Vulkan 1.3.275, CMake
-3.28, Ninja, glslc, and Python 3.14.6, before Python 3.15 became the requirement.
+The headless checks below ran on Ubuntu 24.04.5 under WSL 2 with Python 3.15.2, gcc 13.3.0,
+GNU Make 4.3 and CMake 3.28.3. CTest passed 38 tests and skipped `player_state_test`.
+Both showcase demos passed their smoke tests, and the player staged TEST00007 successfully.
+
+On that host CMake found version 3.4.18 of the system SDL3 package. For CTest and the player smoke checks,
+`LD_LIBRARY_PATH` pointed to a separate SDL3 3.4.22 build. The staged install included
+SDL3 3.4.22 and the system's SDL3_ttf 3.2.2.
+See [the no-disc checks](../CONTRIBUTING.md#contributing-without-a-game-disc) for timings.
 
 Linux `ms0:` file opens, reads, writes, renames, directory creation, and removal
 use the descriptor-relative containment seam. Absolute paths, traversal, symlinks,
@@ -112,7 +118,7 @@ The player binary builds, and its CLI help works without opening a display:
 
 ```bash
 SDL_VIDEODRIVER=offscreen ./build/cmake-linux/nakagawa_player --help
-# Usage: nakagawa_player [--user-data-root=<folder>] [--iso=<path> [--stage|--stage-only|--launch-now]] ...
+# Usage: nakagawa_player [options]
 ```
 
 The bounded headless staging smoke uses the source-owned TEST00007 showcase ISO. It needs
