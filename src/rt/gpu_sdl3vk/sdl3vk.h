@@ -242,6 +242,7 @@ typedef struct {
     uint64_t swapchain_gen;
     int logic_slowed;             /* the HUD is off and the logic has fallen behind: show it */
     unsigned logic_rate;          /* its rate in updates/s */
+    struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
 /* Whether the frame reached the presentation engine, and whether the renderer stopped.
@@ -251,10 +252,11 @@ void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 /* Ace Mode's smooth motion (src/rt/gpu_sdl3vk/ace_smooth.h). Called on every present, before the
  * frame blit, with `src` in TRANSFER_SRC_OPTIMAL, or VK_NULL_HANDLE when the present is
  * sdl3vk_present_held's. It may record into the command buffer, and returns the image to blit
- * to the swapchain instead (in TRANSFER_SRC_OPTIMAL, *w x *h) or NULL for `src`. A capture always
- * reads `src`, so what it returns is never captured. Registered only in an Ace run with smooth
- * motion; NULL removes it. */
-typedef void *(*Sdl3VkShowPass)(void *cmd, void *src, int *w, int *h);
+ * to the swapchain instead (in TRANSFER_SRC_OPTIMAL, *w x *h) or NULL for `src`. *keyboard is
+ * the software key map painted into `src`, or NULL. For a replacement image return its map
+ * or NULL there too. Both maps must live until Sdl3VkShowDone. A capture always reads `src`.
+ * Registered only in an Ace run with smooth motion; NULL removes it. */
+typedef void *(*Sdl3VkShowPass)(void *cmd, void *src, int *w, int *h, const struct OskHitMap **keyboard);
 void sdl3vk_set_show_pass(Sdl3VkShowPass pass);
 /* How the present a show pass recorded into ended, told once per show pass before that present
  * returns: `result` is what the present returns (1 shown, -1 failed), and `submission` is the
@@ -326,6 +328,8 @@ int  sdl3vk_present_rgba(const uint32_t *px);
  * it (a Fill picture: left wing, the frame, right wing). The window fits the picture's own
  * aspect. Another size is a recoverable failure (-1). Same return semantics. */
 int  sdl3vk_present_rgba_ex(const uint32_t *px, int w, int h);
+/* As above, with keys painted in the centre 480 x 272 of the upload. */
+int  sdl3vk_present_keyboard(const uint32_t *px, int w, const struct OskHitMap *hits);
 
 /* The size in pixels the picture is fitted into: the swapchain's, or the window's before
  * the first swapchain. Returns 0 (and 0 x 0) with no window. */
@@ -415,6 +419,7 @@ typedef enum {
     SDL3VK_KEY_ESCAPE,
     SDL3VK_KEY_TAB,
     SDL3VK_KEY_BACKSPACE,
+    SDL3VK_KEY_CELL,       /* the index of a tapped in-window keyboard key */
     SDL3VK_KEY_TEXT,       /* codepoint holds one Unicode character typed */
     SDL3VK_KEY_DONE        /* the system screen keyboard's Enter (Android's soft keyboard):
                             * finish the entry (#4003). A physical Enter stays ENTER. */
@@ -422,7 +427,8 @@ typedef enum {
 
 typedef struct {
     int      key;          /* an Sdl3VkKey */
-    uint32_t codepoint;    /* SDL3VK_KEY_TEXT only */
+    uint32_t codepoint;    /* Unicode for TEXT, zero-based key index for CELL */
+    uint64_t field;        /* CELL only, identifies the field on screen */
 } Sdl3VkKeyEvent;
 
 void sdl3vk_set_text_claim(int on);

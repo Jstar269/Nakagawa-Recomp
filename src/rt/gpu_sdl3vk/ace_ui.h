@@ -66,6 +66,7 @@ typedef struct {
      * be hidden: it shows for as long as the run applies cheats. */
     const char *cheats_marker;
     const OskOverlay *keyboard;          /* an open keyboard, or NULL */
+    OskHitMap *keyboard_hits;            /* optional output of ace_ui_record, in target pixels */
     /* The message dialog (sceUtilityMsgDialog) and the savedata list a person answers in the
      * window (#3389), in any mode: a panel in the middle of the window over a scrim, with the
      * message or the rows, the buttons with the cursor's highlighted, and the controls. An
@@ -128,6 +129,8 @@ void ace_ui_viewport(const AceUiFrame *frame, NkUiViewport *out);
 /* CPU only, for tests and for ace_ui_record: the frame's layout in an open nk_ui frame whose
  * viewport is ace_ui_viewport's. */
 void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
+/* The visible key caps of a completed layout, clipped to the target. */
+void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height);
 
 /* Element ids, in the overlay's family (nk_overlay.h) above its pages' range. */
 #define ACE_UI_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x00A000u + (offset))

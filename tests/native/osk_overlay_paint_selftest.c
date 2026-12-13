@@ -93,6 +93,41 @@ static void test_closed_keyboard_draws_nothing(void) {
           "a closed keyboard leaves the frame byte-for-byte unchanged");
 }
 
+static void test_tapped_keys(void) {
+    wchar_t out[16] = {0};
+    sr_osk_overlay_set_host(1);
+    CHECK(sr_osk_overlay_poll(L"", L"", out, 16, 0) == SR_OSK_TEXT_PENDING, "open tap entry");
+    OskHitMap hits;
+    osk_overlay_paint_with_hits(sr_osk_overlay_view(), s_frame, W, H, &hits);
+    uint64_t field = hits.field;
+    CHECK(field != 0, "the drawn caps identify the open field");
+    sr_osk_overlay_tap(field, -1);
+    sr_osk_overlay_tap(field, OSK_OVERLAY_CELLS);
+    sr_osk_overlay_tap(field, 11); /* B */
+    sr_osk_overlay_tap(field, 60); /* case */
+    sr_osk_overlay_tap(field, 10); /* a */
+    sr_osk_overlay_tap(field, 61); /* space */
+    sr_osk_overlay_tap(field, 0);
+    sr_osk_overlay_tap(field, 62); /* backspace */
+    sr_osk_overlay_tap(field, 64); /* OK */
+    sr_osk_overlay_tap(field, 63); /* already closed */
+    CHECK(sr_osk_overlay_poll(L"", L"", out, 16, 0) == 1 &&
+          out[0] == L'B' && out[1] == L'a' && out[2] == L' ' && !out[3],
+          "a tapped key uses the same editing and confirmation rules as Select");
+    CHECK(sr_osk_overlay_poll(L"", L"", out, 16, OSK_INPUT_LATIN_DIGIT) == SR_OSK_TEXT_PENDING,
+          "open numeric entry");
+    sr_osk_overlay_tap(field, 64);
+    CHECK(sr_osk_overlay_active(), "a second OK from the previous picture cannot finish the next field");
+    field = sr_osk_overlay_view()->field;
+    sr_osk_overlay_tap(field, 2);
+    sr_osk_overlay_tap(field, 11);
+    CHECK(sr_osk_overlay_view()->cursor == 2 && sr_osk_overlay_view()->len == 1,
+          "a disabled letter neither takes focus nor types");
+    sr_osk_overlay_tap(field, 63);
+    CHECK(sr_osk_overlay_poll(L"", L"", out, 16, OSK_INPUT_LATIN_DIGIT) == 0, "tap Cancel");
+    sr_osk_overlay_set_host(0);
+}
+
 static void test_open_keyboard(const char *bmp_path) {
     OskOverlay o;
     static const uint16_t desc[] = { 'E', 'n', 't', 'e', 'r', ' ', 'n', 'a', 'm', 'e', '.', 0 };
@@ -100,7 +135,18 @@ static void test_open_keyboard(const char *bmp_path) {
     osk_overlay_reset(&o);
     osk_overlay_open(&o, desc, initial, 16, 0);
     make_background();
-    osk_overlay_paint(&o, s_frame, W, H);
+    OskHitMap hits;
+    osk_overlay_paint_with_hits(&o, s_frame, W, H, &hits);
+    for (int i = 0; i < OSK_OVERLAY_CELLS; i++) {
+        int x = key_x(i < 60 ? i % 10 : (i - 60) * 2);
+        int y = key_y(i < 60 ? i / 10 : 6);
+        int w = i < 60 ? 40 : 84;
+        CHECK(osk_hit_cell(&hits, x, y) == i && osk_hit_cell(&hits, x + w / 2, y + 12) == i &&
+              osk_hit_cell(&hits, x + w - 1, y + 23) == i, "centre and inside edges hit the cap");
+        CHECK(osk_hit_cell(&hits, x - 1, y) == -1 && osk_hit_cell(&hits, x, y - 1) == -1 &&
+              osk_hit_cell(&hits, x + w, y) == -1 && osk_hit_cell(&hits, x, y + 24) == -1,
+              "the gaps around each cap do nothing");
+    }
 
     /* The highlighted key is A: row 1, column 0. Its fill is the highlight colour, away from the
      * glyph (which starts 16 pixels in). */
@@ -279,6 +325,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     test_closed_keyboard_draws_nothing();
+    test_tapped_keys();
     test_open_keyboard(bmp_path);
     test_input_type_dims_keys();
     test_outline_and_caret();

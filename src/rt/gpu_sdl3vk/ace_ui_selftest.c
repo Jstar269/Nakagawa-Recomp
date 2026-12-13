@@ -249,7 +249,63 @@ static int host_words(const NkUiDrawList *list, int bounds[4], char *joined, siz
 
 /* ---- layout ---------------------------------------------------------------------------------- */
 
+/* Check against the painter's own key caps, including the five double-width
+ * actions. Padding belongs to no key, even at a fractional display scale. */
+static void check_keyboard_hits(const NkUiDrawList *list, int w, int h) {
+    OskHitMap hits;
+    ace_ui_keyboard_hits(&hits, list, w, h);
+    OskCell cells[OSK_OVERLAY_CELLS];
+    const int n = osk_overlay_cells(&s_keyboard, cells, OSK_OVERLAY_CELLS);
+    int wide = 0;
+    for (int i = 0; i < n; i++) {
+        int r[4];
+        const int found = element_bounds(list, ACE_UI_ID_KEYBOARD_KEYS + 2u * (NkUiId)i, r);
+        CHECK(found, "%dx%d: missing key %d", w, h, i);
+        if (!found) continue;
+        const double x = (r[0] + r[2]) * 0.5, y = (r[1] + r[3]) * 0.5;
+        CHECK(osk_hit_cell(&hits, x, y) == i && osk_hit_cell(&hits, r[0], r[1]) == i &&
+              osk_hit_cell(&hits, r[2] - 0.25, r[3] - 0.25) == i,
+              "%dx%d: centre or inside edge missed key %d", w, h, i);
+        CHECK(osk_hit_cell(&hits, r[0] - 0.25, y) == -1 && osk_hit_cell(&hits, r[2], y) == -1 &&
+              osk_hit_cell(&hits, x, r[1] - 0.25) == -1 && osk_hit_cell(&hits, x, r[3]) == -1,
+              "%dx%d: padding around key %d registered a tap", w, h, i);
+        if (cells[i].span > 1) {
+            wide++;
+            CHECK(osk_hit_cell(&hits, (r[0] + x) * 0.5, y) == i &&
+                  osk_hit_cell(&hits, (r[2] + x) * 0.5, y) == i,
+                  "%dx%d: a half of wide key %d was missed", w, h, i);
+        }
+    }
+    CHECK(n == OSK_OVERLAY_CELLS && wide == 5, "%dx%d: incomplete keyboard", w, h);
+}
+
+static void check_key_clipping(void) {
+    const NkUiId base = ACE_UI_ID_KEYBOARD_KEYS;
+    NkUiDrawCmd cmd[] = {
+        { .kind = NK_UI_DRAW_RECTANGLE, .element_id = base, .count = 6,
+          .bounds = {-10, -8, 32, 40}, .clip = {-4, 5, 28, 38} },
+        { .kind = NK_UI_DRAW_RECTANGLE, .element_id = base + 2, .count = 6,
+          .bounds = {32, 0, 48, 12}, .clip = {32, 0, 48, 12} },
+        { .kind = NK_UI_DRAW_RECTANGLE, .element_id = base + 4, .count = 6,
+          .bounds = {0, 0, 20, 10}, .clip = {3, 0, 3, 10} },
+        { .kind = NK_UI_DRAW_RECTANGLE, .element_id = base + 1, .count = 6, .clip = {0, 0, 30, 30} },
+        { .kind = NK_UI_DRAW_BORDER, .element_id = base + 6, .count = 6, .clip = {0, 0, 30, 30} },
+        { .kind = NK_UI_DRAW_RECTANGLE, .element_id = ACE_UI_ID_NOTICE, .count = 6, .clip = {0, 0, 30, 30} },
+        { .kind = NK_UI_DRAW_RECTANGLE, .element_id = base + 8, .clip = {0, 0, 30, 30} }
+    };
+    const NkUiDrawList list = { .cmd = cmd, .ncmd = sizeof(cmd) / sizeof(cmd[0]) };
+    OskHitMap hits, expected = { .cell = {{0, 5, 28, 30}} };
+    memset(&hits, 1, sizeof(hits));
+    ace_ui_keyboard_hits(&hits, &list, 30, 30);
+    CHECK(memcmp(&hits, &expected, sizeof(hits)) == 0, "key clips, framebuffer or unrelated draws");
+    AceUiFrame f = frame_full(30, 30, 1.0f);
+    f.keyboard_hits = &hits;
+    CHECK(!ace_ui_record(NULL, NULL, &f, NULL) && osk_hit_cell(&hits, 12, 12) == -1,
+          "a failed recording left a stale key");
+}
+
 static void cell_layout(void) {
+    check_key_clipping();
     static const struct { int w, h; float scale; } sizes[] = {
         /* the overlay's three, a 1x and a 2x game window, 720p, and two ultrawide windows */
         {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {480, 272, 1.0f},
@@ -277,6 +333,7 @@ static void cell_layout(void) {
         CHECK(has_readout, "%dx%d: no readout", f.pixel_w, f.pixel_h);
         CHECK(has_notice, "%dx%d: no notice", f.pixel_w, f.pixel_h);
         CHECK(has_keys, "%dx%d: no keyboard", f.pixel_w, f.pixel_h);
+        check_keyboard_hits(list, f.pixel_w, f.pixel_h);
         /* No element draws outside the window. */
         for (uint32_t i = 0; i < list->ncmd; i++) {
             const NkUiDrawCmd *c = &list->cmd[i];
@@ -1828,7 +1885,15 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
         check_outside(text, &empty, w, h, frame_colour, "an empty frame");
         keyboard_open();
         AceUiFrame f = frame_full(w, h, 1.0f);
+        OskHitMap hits;
+        memset(&hits, 0, sizeof(hits));
+        f.keyboard_hits = &hits;
         CHECK(present(ui, &f, w, h, 0) == 1, "the full frame did not draw");
+        for (int i = 0; i < OSK_OVERLAY_CELLS; i++) {
+            const int *r = hits.cell[i];
+            CHECK(r[0] < r[2] && r[1] < r[3] && osk_hit_cell(&hits, r[0], r[1]) == i,
+                  "record did not return key %d", i);
+        }
         /* The game frame shows between the chips and above the keyboard. */
         CHECK(pixel(w, w / 2, 40) == frame_colour, "the frame between the chips changed: %06x",
               pixel(w, w / 2, 40));
@@ -1857,7 +1922,10 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
         host.host_notice_head = k_host_head;
         host.host_notice = k_host_words;
         host.host_notice_hint = k_host_hint;
+        host.keyboard_hits = &hits;
         CHECK(present(ui, &host, w, h, 0) == 1, "the render notice did not draw");
+        const OskHitMap no_keys = {0};
+        CHECK(memcmp(&hits, &no_keys, sizeof(hits)) == 0, "a render notice left stale keyboard hits");
         CHECK(pixel(w, 24, h - 24) != frame_colour, "no render notice at the bottom left");
         CHECK(pixel(w, 22, 22) == frame_colour && pixel(w, w - 22, 22) == frame_colour &&
               pixel(w, w / 2, h / 2) == frame_colour && pixel(w, w - 24, h - 24) == frame_colour,

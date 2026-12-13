@@ -429,6 +429,9 @@ static AcePresentKind s_ace_present_kind;
 static AceShow s_ace_show_pending;     /* what the show pass showed, until its present ends */
 static uint64_t s_ace_between_serial;  /* the in-between it showed, for its measurement */
 static AceMotionQueue s_ace_motion_queue;
+/* Software keys are part of a real picture. The next upload reuses its
+ * map, so keep a copy with the frame that smooth motion holds. */
+static const OskHitMap *s_ace_held_keyboard, *s_ace_recorded_keyboard;
 /* A measurement is read at the first show pass after its submission was seen finished. That pass
  * waited for its own frame slot, so fewer than SDL3VK_PRESENT_FRAMES later submissions can still
  * be in flight then, and fewer in-betweens than the ring keeps were measured over its record. */
@@ -449,7 +452,7 @@ static void gui_ace_collect_motion(void) {
     }
 }
 
-static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h) {
+static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHitMap **keyboard) {
     VkCommandBuffer vk_cmd = (VkCommandBuffer)cmd;
     s_ace_present_kind = ACE_PRESENT_REAL;
     s_ace_show_pending = ACE_SHOW_REAL;
@@ -461,16 +464,27 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h) {
         if (!held) return NULL;
         ace_smooth_size(s_ace_smooth, w, h);
         s_ace_present_kind = ACE_PRESENT_HELD;
+        *keyboard = s_ace_held_keyboard;
         return (void *)held;
     }
     /* What the GPU GE published for this image (its HUD boxes and depth), taken on every real
      * present so it never outlives its frame; NULL for a CPU frame or another image. */
     const AceSmoothAux *aux = ace_hud_take((VkImage)src);
     AceShow show = ace_smooth_take();
+    /* Show a software keyboard directly unless an older picture is owed.
+     * In that case keep this upload for the following VBLANK. Neither
+     * side of an in-between may contain painted keys. */
+    if (*keyboard && show != ACE_SHOW_OWED) {
+        ace_smooth_untake();
+        return NULL;
+    }
     VkImage between = VK_NULL_HANDLE;
-    if (show != ACE_SHOW_REAL)
+    if (show != ACE_SHOW_REAL) {
+        s_ace_recorded_keyboard = *keyboard;
+        s_ace_show_pending = ACE_SHOW_KEEP;
         between = ace_smooth_record_aux(s_ace_smooth, vk_cmd, (VkImage)src, *w, *h,
-                                        show == ACE_SHOW_BETWEEN, aux);
+                                        show == ACE_SHOW_BETWEEN && !s_ace_held_keyboard, aux);
+    }
     /* The report's counts of boxes, frames and pairs with and without mask or depth. */
     AceSmoothAuxStats st;
     memset(&st, 0, sizeof(st));
@@ -490,6 +504,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h) {
         ace_smooth_size(s_ace_smooth, w, h);
         s_ace_show_pending = ACE_SHOW_OWED;
         s_ace_present_kind = ACE_PRESENT_HELD;
+        *keyboard = s_ace_held_keyboard;
         return (void *)owed;
     }
     if (!between) return NULL;
@@ -519,6 +534,14 @@ static void gui_ace_show_done(int result, uint64_t submission) {
         ace_smooth_discard(s_ace_smooth);
         ace_smooth_untake();
     }
+    /* Commit the map only if the corresponding record survives discard
+     * and unrecord. The presenter has consumed the older map by now. */
+    if (submission && shown != ACE_SHOW_REAL && (shown != ACE_SHOW_OWED || result == 1)) {
+        static OskHitMap kept;
+        if (s_ace_recorded_keyboard) kept = *s_ace_recorded_keyboard;
+        s_ace_held_keyboard = s_ace_recorded_keyboard ? &kept : NULL;
+    }
+    s_ace_recorded_keyboard = NULL;
     if (shown == ACE_SHOW_OWED) {
         if (result == 1) {
             ace_smooth_shown_owed(SDL_GetTicksNS());
@@ -1022,7 +1045,7 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
  * A dialog takes the arrows, Enter and Esc, and the typed X and Z the window's control table
  * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
  * Civati's, with the calls renamed). */
-static void sr_gui_feed_keyboard(void) {
+static void gui_claim_keyboard(void) {
     /* A system screen keyboard (Android's) leaves the in-window keyboard's OK row and controls
      * line in view (#4003); a dialog asks for nothing. Read as the claim starts. */
     if (sr_osk_overlay_active())
@@ -1030,6 +1053,10 @@ static void sr_gui_feed_keyboard(void) {
     else
         sdl3vk_set_text_area_rows(0, 0);
     sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
+}
+
+static void sr_gui_feed_keyboard(void) {
+    gui_claim_keyboard();
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
     for (int i = 0; i < n; i++) {
@@ -1064,6 +1091,7 @@ static void sr_gui_feed_keyboard(void) {
          * the text as if OK were chosen. */
         case SDL3VK_KEY_DONE:      sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
         case SDL3VK_KEY_BACKSPACE: sr_osk_overlay_key(OSK_KEY_BACKSPACE); break;
+        case SDL3VK_KEY_CELL:      sr_osk_overlay_tap(ev[i].field, (int)ev[i].codepoint); break;
         case SDL3VK_KEY_TEXT:      sr_osk_overlay_type(ev[i].codepoint); break;
         default: break;
         }
@@ -1205,8 +1233,8 @@ static NkOverlayFonts *s_ace_fonts;
 static int s_ui_ready;                            /* the UI exists and its pass is registered */
 #endif
 static AceUi *s_ace_ui;
-static int s_ace_ui_ready;                        /* ... and it is Ace Mode's: its features are on */
 static int s_ace_keyboard_now;                    /* this present's keyboard is the UI pass's */
+static int s_ace_ui_ready;                        /* ... and it is Ace Mode's: its features are on */
 static uint64_t s_ace_first_frame_ns;             /* the first accepted present: the notice starts */
 static char s_ace_words[ACE_WORDS_MAX];
 static char s_host_toast_text[NK_GUEST_MEMORY_NOTIFICATION_MAX];
@@ -1521,7 +1549,10 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
             if (edge < NK_UI_MOTION_BASE) f.notice_alpha = (float)(edge / NK_UI_MOTION_BASE);
         }
     }
-    if (s_ace_keyboard_now) f.keyboard = sr_osk_overlay_view();
+    if (s_ace_keyboard_now && p->keyboard_hits) {
+        f.keyboard = sr_osk_overlay_view();
+        f.keyboard_hits = p->keyboard_hits;
+    }
     /* The message dialog and the save list (#3389), in any mode: they are the console's own
      * dialogs, drawn over the frame at the window's resolution, never into it. */
     if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
@@ -1729,6 +1760,7 @@ static void gui_ace_smooth_init(void) {
         return;
     }
     ace_motion_queue_reset(&s_ace_motion_queue);
+    s_ace_held_keyboard = NULL;
     sdl3vk_set_show_pass(gui_ace_show_pass);
     sdl3vk_set_show_done(gui_ace_show_done);
     /* The HUD mask and depth: on with smooth motion; SR_ACE_SMOOTH_HUD=0 and SR_ACE_SMOOTH_DEPTH=0
@@ -2634,6 +2666,7 @@ static void gui_present_end(int accepted, int display_busy) {
 void gui_ace_vblank(uint32_t vcount) {
 #ifdef SR_SDL3VK
     if (!ace_smooth_vblank(vcount)) return;
+    if (sr_osk_overlay_active()) gui_claim_keyboard();
     if (!s_ace_smooth || s_quit_requested || !s_on || !s_sdl3 || s_offscreen ||
         sr_capture_is_armed()) return;
 #ifndef SR_GUI_PRESENT_SELFTEST
@@ -2717,6 +2750,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
          * keyboard is drawn on, so the GPU fast path steps aside (the CPU path below). The
          * decision is taken once: osk_open also gates the guest-VRAM sync before that copy. */
         int osk_open = sr_osk_overlay_active();
+        /* The resident GPU path polls before its first sync_sdl_input. */
+        if (osk_open) gui_claim_keyboard();
         /* Ace Mode's crisp keyboard (ace.h): the GPU frame stays on and the UI pass draws the
          * keyboard over it at the window's resolution. A file or evidence capture takes the
          * CPU path for its frame, so the capture holds the keyboard; the picture probe changes
@@ -2798,17 +2833,24 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         convert_fb(fbaddr, fmt, stride);
         /* The keyboard is drawn on the host copy only: the same pixels the window and the
          * frame capture receive, and guest VRAM is untouched. */
-        if (osk_cpu && sr_osk_overlay_active())
-            osk_overlay_paint(sr_osk_overlay_view(), s_px, PSP_W, PSP_H);
 #ifndef SR_GUI_PRESENT_SELFTEST
+        static OskHitMap keyboard;
+        const int painted = osk_cpu && sr_osk_overlay_active();
+        if (painted)
+            osk_overlay_paint_with_hits(sr_osk_overlay_view(), s_px, PSP_W, PSP_H, &keyboard);
         const int wide_cols = gui_wide_compose(fbaddr);
-        if (wide_cols) {
+        if (painted)
+            cpu_result = sdl3vk_present_keyboard(wide_cols ? s_wide_px : s_px,
+                                                wide_cols ? wide_cols : PSP_W, &keyboard);
+        else if (wide_cols)
             cpu_result = sdl3vk_present_rgba_ex(s_wide_px, wide_cols, PSP_H);
-            /* Shown: the buffer's next draw begins a new frame and clears its canvas. */
-            if (cpu_result == 1) ge_wide_shown(fbaddr);
-        } else
-#endif
+        else
+            cpu_result = sdl3vk_present_rgba(s_px);
+        /* Shown: the buffer's next draw begins a new frame and clears its canvas. */
+        if (wide_cols && cpu_result == 1) ge_wide_shown(fbaddr);
+#else
         cpu_result = sdl3vk_present_rgba(s_px);
+#endif
         sync_sdl_input();
         if (cpu_result == 0) gui_quit_request();
         if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled) sr_perf_present_busy();
@@ -4098,6 +4140,7 @@ static int      s_stub_key_count;
 static int      s_stub_keys_expected;
 static int      s_stub_osk_keys[8];
 static int      s_stub_osk_key_count;
+static int      s_stub_osk_cell;
 static int      s_stub_dialog_keys[8];
 static int      s_stub_dialog_key_count;
 void sdl3vk_set_text_claim(int on) {
@@ -4132,6 +4175,10 @@ void sr_dialog_ui_key(MsgDialogKey key) {
 void sr_osk_overlay_key(OskKey key) {
     if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
     s_stub_osk_keys[s_stub_osk_key_count++] = (int)key;
+}
+void sr_osk_overlay_tap(uint64_t field, int index) {
+    assert(field == 73);
+    s_stub_osk_cell = index;
 }
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
@@ -4298,6 +4345,7 @@ enum { BUSY_FRAMES = 240, BUSY_FB = 0x44000, BUSY_IMG_FRAME = 0x10000, BUSY_IMG_
 typedef struct {
     int real[BUSY_FRAMES];      /* times the frame's own picture reached the screen */
     uint32_t real_at[BUSY_FRAMES]; /* the VBLANK it first did in */
+    uint64_t field[BUSY_FRAMES]; /* the keyboard request on each real picture, zero for none */
     int between[BUSY_FRAMES];   /* times its in-between did */
     AceRate rate[BUSY_FRAMES];  /* the detector's class at the frame's flip */
     int order_ok;               /* real pictures reached the screen in the game's order */
@@ -4416,9 +4464,10 @@ int ace_smooth_motion(const AceBetween *s, uint64_t serial, AceSmoothMotion *out
     return 1;
 }
 
-static void busy_run_shown(BusyRun *r, VkImage image) {
+static void busy_run_shown(BusyRun *r, VkImage image, const OskHitMap *keyboard) {
     const int name = (int)(uintptr_t)image;
     if (name >= BUSY_IMG_BETWEEN) {
+        assert(!keyboard);
         r->between[name - BUSY_IMG_BETWEEN]++;
         return;
     }
@@ -4427,6 +4476,10 @@ static void busy_run_shown(BusyRun *r, VkImage image) {
     r->last_real = frame;
     if (!r->real[frame]) r->real_at[frame] = r->vcount;
     r->real[frame]++;
+    if (keyboard) {
+        assert(osk_hit_cell(keyboard, frame, 0) == 10);
+        r->field[frame] = keyboard->field;
+    }
 }
 
 /* present_common, as far as the show pass sees it. */
@@ -4442,7 +4495,18 @@ static int busy_present(VkImage src) {
     if (next > SDL3VK_PRESENT_FRAMES) s_stub_smooth.completed = next - SDL3VK_PRESENT_FRAMES;
     const uint64_t made = s_stub_smooth.serial;
     int w = PSP_W, h = PSP_H;
-    VkImage alt = (VkImage)gui_ace_show_pass((void *)&s_stub_held, (void *)src, &w, &h);
+    /* Like the CPU painter, reuse the same map for successive uploads. */
+    static OskHitMap upload;
+    const OskHitMap *keyboard = NULL;
+    if (src && s_stub_osk_active) {
+        const int n = (int)(uintptr_t)src - BUSY_IMG_FRAME;
+        upload.field = (uint64_t)n + 1u;
+        upload.cell[10][0] = n;
+        upload.cell[10][2] = n + 1;
+        upload.cell[10][3] = 1;
+        keyboard = &upload;
+    }
+    VkImage alt = (VkImage)gui_ace_show_pass((void *)&s_stub_held, (void *)src, &w, &h, &keyboard);
     VkImage shown = alt ? alt : src;
     uint64_t submission = 0;
     if (!shown) {
@@ -4454,7 +4518,7 @@ static int busy_present(VkImage src) {
         submission = ++r->submitted;
         if (s_stub_smooth.serial != made)
             s_stub_smooth.submission[s_stub_smooth.serial % ACE_SMOOTH_MOTION_RING] = submission;
-        if (result == 1) busy_run_shown(r, shown);
+        if (result == 1) busy_run_shown(r, shown, keyboard);
     }
     gui_ace_show_done(result, submission);
     return result;
@@ -4482,6 +4546,7 @@ typedef struct {
     uint8_t gap[BUSY_FRAMES];
     int flip_after;
     int early;
+    uint32_t keyboard_at, keyboard_end; /* VBLANKs with software keys, if keyboard_at is set */
 } BusyCadence;
 
 /* 30 FPS, except that the intervals of frames `from` to `to` - 1 repeat `pattern`. */
@@ -4490,6 +4555,7 @@ static void busy_cadence(BusyCadence *c, int from, int to, const uint8_t *patter
         c->gap[n] = n >= from && n < to ? pattern[(n - from) % count] : 2u;
     c->flip_after = flip_after;
     c->early = -1;
+    c->keyboard_at = c->keyboard_end = 0;
 }
 
 /* The VBLANK of frame n's flip. */
@@ -4497,6 +4563,11 @@ static uint32_t busy_vcount(const BusyCadence *c, int n) {
     uint32_t v = 0;
     for (int i = 1; i <= n; i++) v += c->gap[i];
     return v;
+}
+
+static void busy_set_vcount(BusyRun *r, const BusyCadence *c, uint32_t v) {
+    r->vcount = v;
+    if (c->keyboard_at) s_stub_osk_active = v >= c->keyboard_at && v < c->keyboard_end;
 }
 
 static void busy_run_cadence(BusyRun *r, int reflip, const BusyCadence *c, int (*busy_at)(uint32_t),
@@ -4514,13 +4585,14 @@ static void busy_run_cadence(BusyRun *r, int reflip, const BusyCadence *c, int (
     s_stub_smooth.lost = lost;
     ace_motion_queue_reset(&s_ace_motion_queue);
     s_ace_show_pending = ACE_SHOW_REAL;
+    s_ace_held_keyboard = NULL;
     s_busy = r;
     s_stub_presenter = busy_present;
     selftest_reset_slots(NULL);
     uint64_t now = 1000000u;
     uint32_t v = 0;
     for (int n = 0; n < BUSY_FRAMES; n++) {
-        r->vcount = v;
+        busy_set_vcount(r, c, v);
         if (c->flip_after) gui_ace_vblank(v);
         ace_note_target_draw(BUSY_FB);
         (void)ace_flip(BUSY_FB, 512u * 272u * 4u, v, now);
@@ -4534,7 +4606,7 @@ static void busy_run_cadence(BusyRun *r, int reflip, const BusyCadence *c, int (
          * that flips each frame twice flips it again in the first. */
         const uint32_t next = n + 1 < BUSY_FRAMES ? c->gap[n + 1] : 2u;
         for (uint32_t k = 1; k < next; k++) {
-            r->vcount = v;
+            busy_set_vcount(r, c, v);
             if (reflip && k == 1) {
                 (void)ace_flip(BUSY_FB, 512u * 272u * 4u, v, now);
                 if (present_slot_due_at(now)) busy_flip(n);
@@ -4557,6 +4629,7 @@ static void busy_run(BusyRun *r, int reflip, int (*busy_at)(uint32_t), uint32_t 
 
 static int busy_never(uint32_t v) { (void)v; return 0; }
 static int busy_one_held(uint32_t v) { return v == 401u; }          /* frame 200's held present */
+static int busy_keyboard_held(uint32_t v) { return v == 401u || v == 403u || v == 405u; }
 static int busy_every_odd(uint32_t v) { return v >= 301u && (v & 1u); }
 static int busy_stretch(uint32_t v) { return v >= 401u && v <= 404u; }
 
@@ -4602,6 +4675,36 @@ static void busy_check_report(const char *want) {
 static void selftest_busy_display_keeps_real_frames(void) {
     BusyRun r;
     AcePaceStats st;
+    /* A steady software keyboard needs no in-betweens at stable 30 FPS. */
+    s_stub_osk_active = 1;
+    s_stub_text_claim_expected = 1;
+    busy_run(&r, 0, busy_never, BUSY_NO_FAIL, 0, 0u);
+    assert(busy_count(r.real, 0, BUSY_FRAMES) == BUSY_FRAMES && r.order_ok);
+    assert(busy_count(r.between, 0, BUSY_FRAMES) == 0);
+    /* Open after a busy held VBLANK, or just before a held present the
+     * display accepts. Neither transition can throw away real frame 200.
+     * One miss stores the keyboard across its closing edge. Three misses
+     * change its field while held, then retry a failed present on exit. */
+    static int (*const handoff[])(uint32_t) = { busy_never, busy_one_held, busy_keyboard_held };
+    for (int busy = 0; busy < 3; busy++) {
+        BusyCadence c;
+        busy_cadence(&c, 0, 0, NULL, 0, 0);
+        c.keyboard_at = busy ? 402u : 401u;
+        c.keyboard_end = busy == 1 ? 404u : 406u;
+        busy_run_cadence(&r, 0, &c, handoff[busy], busy == 2 ? 406u : BUSY_NO_FAIL, 1, 0u);
+        ace_pace_stats(&st);
+        assert(r.between[200] && r.real[200] == 1 && r.real_at[200] == c.keyboard_at);
+        assert(r.real_at[201] == 402u + (uint32_t)busy);
+        assert(r.real_at[202] == (busy == 2 ? 406u : 404u));
+        assert(!r.field[200] && r.field[201] == 202u && !r.field[203]);
+        assert(r.field[202] == (busy == 1 ? 0u : 203u));
+        assert(!r.between[201] && !r.between[202] && r.between[203] == (busy == 1) && r.between[204]);
+        assert(busy_count(r.real, 0, BUSY_FRAMES) == BUSY_FRAMES && r.order_ok);
+        assert(st.superseded == 0u);
+        if (busy == 2) assert(!r.fails && r.real_at[203] == 407u);
+    }
+    s_stub_osk_active = 0;
+    s_stub_text_claim_expected = 0;
     static const uint64_t busy_one[2] = { 1u, 2u };     /* reflip: its flip's present and its VBLANK */
     static const uint64_t busy_odd[2] = { 90u, 180u };
     static const uint64_t busy_four[2] = { 4u, 5u };
@@ -5655,12 +5758,17 @@ static void selftest_screen_keyboard_enter_finishes(void) {
     s_stub_text_claim_expected = 1;
     s_stub_keys_expected = 1;
     s_stub_key_count = 0;
-    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u };
+    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u, 0 };
+    s_stub_osk_cell = -1;
+    s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ SDL3VK_KEY_CELL, 37u, 73 };
     s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    gui_claim_keyboard();
+    assert(s_stub_text_claim && s_stub_key_count == 4);
     sr_gui_feed_keyboard();
     assert(s_stub_text_claim == 1);
     assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
     assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
+    assert(s_stub_osk_cell == 37);
     assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
     assert(s_stub_osk_keys[0] == OSK_KEY_SELECT);
     assert(s_stub_osk_keys[1] == OSK_KEY_CONFIRM);
@@ -5668,12 +5776,15 @@ static void selftest_screen_keyboard_enter_finishes(void) {
 
     s_stub_osk_active = 0;
     s_stub_msg_active = 1;
-    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DONE, 0u };
+    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DONE, 0u, 0 };
     s_stub_key_count = 1;
+    s_stub_osk_cell = -1;
+    s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ SDL3VK_KEY_CELL, 37u, 73 };
     s_stub_osk_key_count = s_stub_dialog_key_count = 0;
     sr_gui_feed_keyboard();
     assert(s_stub_text_claim == 1);
     assert(s_stub_text_rows[0] == 0 && s_stub_text_rows[1] == 0);
+    assert(s_stub_osk_cell == -1);
     assert(s_stub_osk_key_count == 0 && s_stub_dialog_key_count == 1);
     assert(s_stub_dialog_keys[0] == MSGDIALOG_KEY_SELECT);
 
