@@ -2012,6 +2012,9 @@ bool player_ui_nk_draws_view(int view);
 /* True while the library's find box is open on the library: what the keyboard
    types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
+/* A pick belongs to the Saves card that opened it, through both Add questions. */
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
+void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,

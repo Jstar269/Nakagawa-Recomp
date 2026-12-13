@@ -264,6 +264,147 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         )
 
 
+_SAVE_TREE_PROBE = r"""
+    static final class Document {
+        static final int COLUMN_DOCUMENT_ID = 0, COLUMN_DISPLAY_NAME = 1, COLUMN_MIME_TYPE = 2,
+                         COLUMN_SIZE = 3, COLUMN_FLAGS = 4, FLAG_PARTIAL = 8192;
+        static final String MIME_TYPE_DIR = "folder";
+    }
+
+    static final class Cursor {
+        int flags;
+        long size;
+        int getColumnIndexOrThrow(int index) { return index; }
+        int getColumnIndex(int index) { return index; }
+        String getString(int index) { return new String[]{"opaque", "file.bin", "data"}[index]; }
+        boolean isNull(int index) { return index == Document.COLUMN_SIZE && size == -1; }
+        int getInt(int index) { assert index == Document.COLUMN_FLAGS; return flags; }
+        long getLong(int index) { assert index == Document.COLUMN_SIZE; return size; }
+    }
+
+    static final class Provider implements SaveTree.Source {
+        final String mode;
+        final SaveTree owner;
+        final java.util.concurrent.CountDownLatch reading = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        Provider(String mode, SaveTree owner) { this.mode = mode; this.owner = owner; }
+        public SaveTree.Entry root() {
+            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" : "TEST00005_SAVE",
+                                      true, -1);
+        }
+        public void children(String id, SaveTree.Visitor visitor) throws IOException {
+            if (id.equals("opaque:root/42")) {
+                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2));
+                visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0));
+                visitor.visit(new SaveTree.Entry("c", "nested", true, -1));
+                if (mode.equals("listing")) throw new IOException("incomplete listing");
+                if (mode.equals("duplicate")) visitor.visit(new SaveTree.Entry("e", "empty.bin", false, 0));
+                if (mode.equals("invalid")) visitor.visit(new SaveTree.Entry("f", "../other", false, 0));
+                if (mode.equals("cycle")) visitor.visit(new SaveTree.Entry(id, "again", true, -1));
+            } else {
+                assert id.equals("c");
+                long size = mode.equals("short") || mode.equals("conflict") ? 4
+                        : mode.equals("long") ? 2 : mode.equals("changed") ? 3 : -1;
+                visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size));
+            }
+        }
+        public SaveTree.OpenFile open(String id) throws IOException {
+            if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
+            if (id.equals("b")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[0]), 0);
+            if (mode.equals("denied")) throw new SecurityException("unavailable");
+            assert id.equals("opaque:123/456");
+            byte[] contents = mode.equals("changed") ? new byte[]{3, 4, 5, 6} : new byte[]{3, 4, 5};
+            InputStream input = new java.io.ByteArrayInputStream(contents) {
+                public int read(byte[] b, int off, int n) {
+                    if (mode.equals("cancel")) owner.cancel();
+                    if (mode.equals("block")) {
+                        reading.countDown();
+                        try {
+                            if (!closed.await(15, TimeUnit.SECONDS)) throw new AssertionError("still blocked");
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.read(b, off, n);
+                }
+                public void close() throws IOException {
+                    closed.countDown();
+                    if (mode.equals("close")) throw new IOException("close failed");
+                    if (mode.equals("late")) owner.cancel();
+                }
+            };
+            long length = mode.equals("descriptor") || mode.equals("changed") ? 4 : mode.equals("conflict") ? 3 : -1;
+            return new SaveTree.OpenFile(input, length);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Cursor cursor = new Cursor();
+        for (long size : new long[]{3, -1}) {
+            cursor.flags = 0;
+            cursor.size = size;
+            assert entry(cursor).size == size;
+            cursor.flags = Document.FLAG_PARTIAL;
+            try {
+                entry(cursor);
+                throw new AssertionError("Provider marked a partial document");
+            } catch (IOException expected) {}
+        }
+        File inbox = new File(args[0], "owned");
+        for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
+                                       "short", "long", "denied", "close", "depth", "count", "bytes",
+                                       "descriptor", "conflict", "changed", "cancel", "late", "ok"}) {
+            SaveTree tree = new SaveTree(mode.equals("depth") ? 1 : 2, mode.equals("count") ? 3 : 4,
+                                         mode.equals("bytes") ? 4 : mode.equals("ok") ? 5 : 6);
+            assert tree.poll() == null;
+            tree.prepare(new Provider(mode, tree), inbox);
+            if (mode.equals("ok")) {
+                File save = new File(tree.poll());
+                assert save.getName().equals("TEST00005_SAVE");
+                assert new File(save, "empty.bin").isFile() && new File(save, "empty.bin").length() == 0;
+                assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "PARAM.SFO").toPath()),
+                                               new byte[]{1, 2});
+                assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "nested/file.bin").toPath()),
+                                               new byte[]{3, 4, 5});
+                assert tree.poll().equals(save.getAbsolutePath());
+                File work = tree.cancel();
+                assert work.equals(save.getParentFile()) && work.getParentFile().equals(inbox);
+                SaveTree.remove(work);
+            } else if (mode.equals("cancel") || mode.equals("late")) {
+                assert tree.poll() == null : mode;
+            } else {
+                assert "unreadable".equals(tree.poll()) : mode;
+            }
+            assert tree.cancel() == null : mode;
+            assert !inbox.exists() || inbox.list().length == 0 : mode;
+        }
+        // A provider can block after opening its stream. Back must retire the old result
+        // even if its final read returns successfully after the same title's retry.
+        ExecutorService copies = saveWorkers();
+        SaveTree old = new SaveTree(2, 4, 5);
+        Provider blocked = new Provider("block", old);
+        try {
+            java.util.concurrent.Future<?> reading = copies.submit(() -> old.prepare(blocked, inbox));
+            assert blocked.reading.await(5, TimeUnit.SECONDS);
+            assert old.cancel() == null;
+            SaveTree retry = new SaveTree(2, 4, 5);
+            copies.submit(() -> retry.prepare(new Provider("ok", retry), inbox)).get(5, TimeUnit.SECONDS);
+            File save = new File(retry.poll());
+            assert save.isDirectory();
+            old.closeInput();
+            reading.get(5, TimeUnit.SECONDS);
+            assert old.poll() == null && save.isDirectory() && inbox.list().length == 1;
+            SaveTree.remove(retry.cancel());
+            assert inbox.list().length == 0;
+        } finally {
+            blocked.closed.countDown();
+            copies.shutdownNow();
+        }
+    }
+}
+"""
+
+
 class AndroidAppContractTests(unittest.TestCase):
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
@@ -635,6 +776,44 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
         self.assertEqual(source.count("player_host_import_content_uri("), 2)
+
+    def test_saves_use_a_transient_directory_grant(self) -> None:
+        java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                ).read_text(encoding="utf-8")
+        for call in ("Intent.ACTION_OPEN_DOCUMENT_TREE", "DocumentsContract.getTreeDocumentId(",
+                     "DocumentsContract.buildChildDocumentsUriUsingTree(", "DocumentsContract.EXTRA_LOADING",
+                     "long length = file.getLength();", "new SaveTree.OpenFile(file.createInputStream(), length)",
+                     "super.onActivityResult("):
+            self.assertIn(call, java)
+        self.assertNotIn("takePersistableUriPermission", java)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn('"saveFolder"', host)
+        self.assertIn("NK_ZIP_MAX_TOTAL_BYTES", host)
+
+    def test_save_tree_staging_and_cancellation(self) -> None:
+        """Run the launcher's actual copy worker with an offline, opaque-ID document provider."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        imports = re.findall(r"^import java\..*?;", launcher, re.MULTILINE)
+        start = launcher.index("    static final class SaveTree {")
+        worker = launcher[start:launcher.index("\n    }", start) + 6]
+        entry_start = launcher.index("        private static SaveTree.Entry entry(")
+        entry = launcher[entry_start:launcher.index("\n        }", entry_start) + 10]
+        pool_start = launcher.index("    private static ExecutorService saveWorkers()")
+        pool = launcher[pool_start:launcher.index("\n    }", pool_start) + 6]
+        probe = "\n".join(imports) + "\nclass SaveProbe {\n" + worker + entry + pool + _SAVE_TREE_PROBE
+        with tempfile.TemporaryDirectory(prefix="save-tree-") as directory:
+            source = Path(directory) / "SaveProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            subprocess.run([java, "-ea", "-cp", directory, "SaveProbe", directory],
+                           check=True, timeout=60)
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"

@@ -698,6 +698,11 @@ typedef struct {
 
 /* Saves > Add a save (#1883), handed to the Saves dialog. */
 static PlayerFolderPick s_save_pick;
+/* Only the player thread owns the request. A document provider may finish
+   after Back or after the same title's Saves card has been reopened. */
+static uint64_t s_save_sequence;
+static uint64_t s_save_request;
+static bool s_save_prepared;
 /* A title's Enhanced page > Texture pack folder. */
 static PlayerFolderPick s_texpack_pick;
 
@@ -789,10 +794,49 @@ static void player_take_apk_pick(PlayerApp *app) {
     }
 }
 
-static void player_take_save_folder_pick(PlayerApp *app) {
+static void player_release_save_folder(void) {
+    if (!s_save_request) return;
+    (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
+    s_save_request = 0;
+    s_save_prepared = false;
+}
+
+static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
+    PlayerSaveOperation operation = PLAYER_SAVE_POLL;
+    if (s_save_prepared) return;
+    if (!s_save_request) {
+        app->request_save_folder_picker = false;
+        s_save_request = ++s_save_sequence;
+        operation = PLAYER_SAVE_OPEN;
+    }
+    PlayerSaveSelection result = player_host_save_folder(
+        s_save_request, operation, app->saves_picked, sizeof(app->saves_picked));
+    if (result == PLAYER_SAVE_PENDING) return;
+    if (result == PLAYER_SAVE_PREPARED) {
+        app->saves_pick_ready = true;
+        s_save_prepared = true;
+        return;
+    }
+    player_release_save_folder();
+    player_ui_nk_cancel_save_pick(ui, app);
+    if (result == PLAYER_SAVE_UNAVAILABLE) {
+        player_app_set_error(app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
+                             "Android couldn't open the folder picker. Choose Back and try "
+                             "Add a save again. No save was added.", "Back", app->active_view);
+    } else if (result == PLAYER_SAVE_UNREADABLE) {
+        player_app_set_error(app, "SAVES_ADD_FAILED", "Save not added",
+                             "Nakagawa couldn't read the whole save. Choose Back and pick one "
+                             "save folder that contains PARAM.SFO. Check that its files are "
+                             "available and that there's room to copy them.", "Back", app->active_view);
+    }
+}
+
+static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_save_pick.state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_save_pick.state, 0);
+    if (!player_ui_nk_holds_save_pick(ui, app)) return;
+    if (state != 1) player_ui_nk_cancel_save_pick(ui, app);
     if (state == 1) {
         (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", s_save_pick.path);
         app->saves_pick_ready = true;
@@ -8668,13 +8712,23 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_cheat_db_poll_picker(app);
-    if (app->request_save_folder_picker) {
+    if (!run->running || app->should_quit ||
+        ((app->request_save_folder_picker || s_save_request) &&
+         !player_ui_nk_holds_save_pick(run->next_ui, app))) {
+        player_release_save_folder();
+        player_ui_nk_cancel_save_pick(run->next_ui, app);
+    } else if (s_save_request || (app->request_save_folder_picker &&
+               nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test))) {
+        player_poll_save_tree(run->next_ui, app);
+    } else if (app->request_save_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_save_folder_picker = false;
             trigger_save_folder_picker(run->window, app);
+        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_save_pick)) {
+            app->request_save_folder_picker = false;
         }
     }
-    player_take_save_folder_pick(app);
+    player_take_save_folder_pick(run->next_ui, app);
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
@@ -9152,6 +9206,7 @@ static int player_shutdown(PlayerRun *run) {
     destroy_staging_job(&run->staging_job);
     destroy_psn_job(&run->psn_job);
     content_import_shutdown();
+    player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
     player_cover_art_shutdown(&run->cover_art);

@@ -3172,6 +3172,33 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    int index = app->saves_pick_index;
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+           !player_ui_nk_flow_view(app->active_view) && player->saves_index == index &&
+           (player->saves_waiting_pick || player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+            player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) &&
+           player_app_saves_blocker(app, index) == NULL &&
+           strcmp(app->games[index].disc_id, player->saves_disc) == 0;
+}
+
+void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
+    app->request_save_folder_picker = false;
+    app->saves_pick_ready = false;
+    app->saves_picked[0] = '\0';
+    if (!player) return;
+    if (player->saves_waiting_pick) {
+        player->saves_waiting_pick = false;
+        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    }
+    if (player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+        player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    }
+    player->saves_ask_path[0] = '\0';
+    player->saves_ask_other_name = false;
+}
+
 static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
                                 const char *picked, bool replace, bool other_name) {
     char stamp[24];
@@ -5722,16 +5749,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
-            if (app->saves_pick_ready) {
-                /* The folder Add a save picked (main.c takes it from the picker). */
-                bool ours = player->saves_waiting_pick && app->saves_pick_index == index;
-                app->saves_pick_ready = false;
-                player->saves_waiting_pick = false;
-                player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-                if (ours && blocked == NULL) {
-                    player_ui_saves_add(player, app, index, app->saves_picked, false, false);
-                }
-            }
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
@@ -5768,6 +5785,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
+            if (!blocked && player->saves_waiting_pick && nk_platform_host_kind() == NK_HOST_ANDROID) {
+                model.blocked = NK_UI_STR(ADAPTER_SAVES_READING);
+                model.status = "";
+            }
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
             action = player_ui_screen_saves(player->ui, &model);
@@ -5776,12 +5797,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     /* Back answers the question with Cancel first. */
                     player_ui_saves_op(player, app, index, PLAYER_UI_SAVES_CANCEL, NULL);
                 } else {
-                    player->saves_waiting_pick = false;
+                    player_ui_nk_cancel_save_pick(player, app);
                     (void)nk_ui_router_pop(player->router);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_SAVES) {
-                player_ui_saves_op(player, app, index, (unsigned)action.primary, out_action);
+                if (!player->saves_waiting_pick) {
+                    player_ui_saves_op(player, app, index, (unsigned)action.primary, out_action);
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
@@ -5986,7 +6009,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
     player_ui_secret_draw(player, scale, now_s);
     draw_list = nk_ui_end(player->ui);
-    if (nk_ui_take_prompt_back(player->ui)) player_ui_push_system_back(player);
+    if (nk_ui_take_prompt_back(player->ui)) {
+        if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
+        player_ui_push_system_back(player);
+    } else if (app->saves_pick_ready) {
+        /* Consume a completed save only after the card and prompt bar have both
+           handled this frame's input. Back must beat a simultaneous completion,
+           and Enter cannot also answer a new question or start another pick. */
+        if (player->saves_waiting_pick && player_ui_nk_holds_save_pick(player, app)) {
+            app->saves_pick_ready = false;
+            player->saves_waiting_pick = false;
+            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+            player_ui_saves_add(player, app, player->saves_index, app->saves_picked, false, false);
+        } else {
+            player_ui_nk_cancel_save_pick(player, app);
+        }
+    }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (g_title_achievement_count) {
         player_ui_title_report_achievement_rows(draw_list, g_title_achievement_count,

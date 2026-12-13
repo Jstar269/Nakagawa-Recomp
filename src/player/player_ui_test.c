@@ -498,13 +498,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = token[5] == 'B' ? SDL_EVENT_DROP_BEGIN : SDL_EVENT_DROP_COMPLETE;
         return 1;
     }
-    if (strncmp(token, "PICK_FILE=", 10) == 0) {
+    if (strncmp(token, "PICK_FILE=", 10) == 0 || strncmp(token, "PICK_WITH_INPUT=", 16) == 0) {
         /* The file the next host picker returns (player_ui_test_answer_picker). */
-        if (!token[10] || strlen(token + 10) >= sizeof(s_ui_test_pick)) return -1;
-        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 10);
+        bool with_input = token[5] == 'W';
+        const char *path = token + (with_input ? 16 : 10);
+        if (!*path || strlen(path) >= sizeof(s_ui_test_pick)) return -1;
+        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", path);
         s_ui_test_pick_count = 1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        event->user.windowID = with_input ? 1u : 0u;
         return 1;
     }
     if (strncmp(token, "PICK_FILES=", 11) == 0) {
@@ -1787,6 +1790,18 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             size_t cursor = 0;
             (void)player_ui_test_next_event("KEY_RETURN", &cursor, &scripted_event);
             t->modal_expose_before_render = true;
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE && scripted_event.user.windowID) {
+            /* A worker delivers the folder in the same frame as the following physical input. */
+            s_ui_test_pick_pending = true;
+            if (player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) != 1 ||
+                scripted_event.type == SDL_EVENT_USER) {
+                fprintf(stderr, "[PLAYER_UI_TEST] PICK_WITH_INPUT needs an input event.\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
         }
         if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {

@@ -3870,6 +3870,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(shown[asked + 2][0], title,
                          f"the next Back closes the card to the title page: {shown}")
 
+    def test_next_ui_add_save_picker_and_replacement(self) -> None:
+        """A desktop pick is borrowed through the entire confirmation and survives either answer."""
+        name = "TEST00005_SLOT"
+        unit = f"TEST00005/PSP/SAVEDATA/{name}"
+        files = {"PARAM.SFO": b"metadata", "nested/data.bin": b"new contents", "empty": b""}
+        with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
+            picked = Path(folder) / name
+            for relative, data in files.items():
+                path = picked / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            for answer in ("add", "cancel", "replace"):
+                with self.subTest(answer=answer):
+                    initial = {} if answer == "add" else {f"{unit}/PARAM.SFO": b"original"}
+                    focus_add = () if not initial else ("KEY_RIGHT", "WAIT_MS=100")
+                    confirm = {"add": (), "cancel": ("KEY_ESCAPE",),
+                               "replace": ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")}[answer]
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         *focus_add, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={picked}",
+                         "WAIT_MS=300", *confirm, "WAIT_MS=200"),
+                        dedicated_data_root=True, save_fixture=initial,
+                    )
+                    expected = initial if answer == "cancel" else {
+                        f"{unit}/{relative}": data for relative, data in files.items()}
+                    self.assertEqual(run["save_fixture"], {".nakagawa-stick.lock": b"", **expected})
+                    self.assertEqual({p.relative_to(picked).as_posix(): p.read_bytes()
+                                      for p in picked.rglob("*") if p.is_file()}, files)
+                    if initial:
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        self.assertIn((8, 0x4426), [(int(f["next_route"]), int(f["next_focus"]))
+                                                   for f in frames], "Cancel must have first focus")
+
+    def test_next_ui_save_pick_completion_respects_same_frame_input(self) -> None:
+        """Back wins even if the first complete copy arrives on that input frame."""
+        with tempfile.TemporaryDirectory(prefix="save-input-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"new")
+            for key in ("KEY_AC_BACK", "TOUCH_UP", "KEY_RETURN"):
+                with self.subTest(key=key):
+                    touch = ("MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+                             "MOUSE_MOVE=1202,692", "TOUCH_DOWN") if key == "TOUCH_UP" else ()
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         "KEY_RETURN", "WAIT_MS=100", *touch, f"PICK_WITH_INPUT={picked}", key,
+                         "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=200"),
+                        dedicated_data_root=True, save_fixture={},
+                    )
+                    if key == "KEY_RETURN":
+                        self.assertEqual(run["save_fixture"], {
+                            ".nakagawa-stick.lock": b"", "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"new"})
+                        self.assertEqual(str(run["stdout"]).count("pick_file answered"), 1)
+                    else:
+                        self.assertEqual(run["save_fixture"], {})
+                        self.assertEqual(self.screens(run)[-1], ("library", "2"))
+
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
         unit = "PSP/SAVEDATA/TEST00005_SLOT"

@@ -1128,6 +1128,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR_TITLE "Your saves were not backed up"
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR "Nakagawa could not write the backup."
 #define NK_UI_EN_ADAPTER_SAVES_PICK_FOLDER "Pick the save's folder: the one that holds its PARAM.SFO, " "inside a SAVEDATA folder."
+#define NK_UI_EN_ADAPTER_SAVES_READING "Reading the save folder. Choose Back to cancel."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_RESULT "Restored the backup from %s.%s%s"
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_OLD_FOLDER " Your saves from before are the newest backup, and their " "folder is kept beside the save folder."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_ERROR_TITLE "Your saves were not restored"
