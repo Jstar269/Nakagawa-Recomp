@@ -262,7 +262,8 @@ function New-WindowsReleaseLayout([string]$Layout) {
     @(
         "Nakagawa Recomp $Version",
         '',
-        'To start: open the bin folder and run nakagawa_player.exe.',
+        'Extract the whole ZIP into a new folder first. This can take a few minutes.',
+        'When extraction finishes, open the bin folder and run nakagawa_player.exe.',
         'To check the download first, see docs\RELEASE_NOTES_v0.0.4.md, "Checking your download".',
         'You need your own copy of a PSP game; nothing in this folder contains game data.'
     ) | Set-Content -LiteralPath (Join-Path $Layout 'START HERE.txt') -Encoding utf8NoBOM
